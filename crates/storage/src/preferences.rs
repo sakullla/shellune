@@ -158,6 +158,11 @@ pub struct Preferences {
     /// `system`, `light` or `dark`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Linked shell+terminal theme preset: `"default"`, `"obsidian"`, `"warm_paper"`,
+    /// `"tokyo_night"`, `"catppuccin_mocha"`, or `"catppuccin_latte"` (R1).
+    /// Shared across devices in `SharedPreferences`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_theme_preset: Option<String>,
     /// `en` or `zh`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
@@ -726,6 +731,15 @@ impl Preferences {
     pub fn monitor_status_pill(&self) -> bool {
         self.monitor_status_pill.unwrap_or(true)
     }
+
+    /// Saved linked shell+terminal theme preset identifier, trimmed when non-empty (R1).
+    #[must_use]
+    pub fn ui_theme_preset(&self) -> Option<&str> {
+        self.ui_theme_preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
 }
 
 /// A preferences file at a known location.
@@ -817,6 +831,7 @@ mod tests {
         let store = PreferencesStore::at(&dir);
         let preferences = Preferences {
             theme: Some("dark".to_owned()),
+            ui_theme_preset: Some("tokyo_night".to_owned()),
             language: Some("zh".to_owned()),
             text_size: Some(115),
             ui_density: Some("compact".to_owned()),
@@ -1601,5 +1616,44 @@ mod tests {
                 "{device_local} leaked into PlatformData: {platform_json}"
             );
         }
+    }
+
+    #[test]
+    fn ui_theme_preset_round_trips_and_syncs_via_shared_preferences() {
+        let dir = scratch("ui-theme-preset");
+        let store = PreferencesStore::at(&dir);
+        let prefs = Preferences {
+            theme: Some("system".to_owned()),
+            ui_theme_preset: Some("catppuccin_mocha".to_owned()),
+            ..Preferences::default()
+        };
+        store.save(&prefs).expect("saves preferences");
+        let (loaded, problem) = store.load_reported();
+        assert_eq!(problem, None);
+        assert_eq!(loaded.ui_theme_preset(), Some("catppuccin_mocha"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // SharedPreferences carries ui_theme_preset across devices.
+        let shared = crate::portable::SharedPreferences::from_preferences(&prefs);
+        assert_eq!(shared.ui_theme_preset.as_deref(), Some("catppuccin_mocha"));
+        let shared_json = serde_json::to_string(&shared).expect("encodes shared");
+        assert!(shared_json.contains("ui_theme_preset"), "{shared_json}");
+
+        let mut target = Preferences::default();
+        shared.apply_to(&mut target, true);
+        assert_eq!(target.ui_theme_preset(), Some("catppuccin_mocha"));
+
+        // Merge with unset ui_theme_preset preserves local choice; replacement clears it.
+        let empty_shared = crate::portable::SharedPreferences::default();
+        empty_shared.apply_to(&mut target, true);
+        assert_eq!(target.ui_theme_preset(), Some("catppuccin_mocha"));
+        empty_shared.apply_to(&mut target, false);
+        assert_eq!(target.ui_theme_preset(), None);
+
+        // Legacy preferences without ui_theme_preset default cleanly to None.
+        let legacy: Preferences =
+            serde_json::from_str(r#"{"theme":"light"}"#).expect("parses legacy");
+        assert_eq!(legacy.ui_theme_preset, None);
+        assert_eq!(legacy.ui_theme_preset(), None);
     }
 }

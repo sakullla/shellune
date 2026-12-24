@@ -480,7 +480,7 @@ fn the_marks_of_rules_and_notes_are_whole(cx: &mut TestAppContext) {
                   what: &str| {
         let caption = metrics.caption_size();
         let needed =
-            caption * 0.6 * text.chars().count() as f32 + metrics.scale(spacing::TIGHT) * 2.0;
+            caption * 0.6 * text.chars().count() as f32 + metrics.space(spacing::TIGHT) * 2.0;
         cut.room(
             needed,
             bounds_of(cx, selector).size.width,

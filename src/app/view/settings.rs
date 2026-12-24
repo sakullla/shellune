@@ -2227,11 +2227,11 @@ impl ShelluneView {
         let ux = copy::ux();
         let label = item.label(self.workspace.locale());
         match item {
-            Item::Theme => self.settings_row(
+            Item::Theme => self.settings_stacked_row(
                 "theme",
                 label,
                 ux.settings_theme_hint,
-                self.settings_theme_control(cx),
+                self.settings_theme_appearance_block(cx),
             ),
             Item::Language => self.settings_row(
                 "language",
@@ -2885,6 +2885,253 @@ impl ShelluneView {
             ));
         }
         card
+    }
+
+    /// Combined appearance mode + linked shell+terminal theme preset picker (R1).
+    fn settings_theme_appearance_block(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::SNUG))
+            .child(self.settings_theme_control(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.space(spacing::HALF))
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                    .child(wb.theme_preset_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(wb.theme_preset_hint),
+                            ),
+                    )
+                    .child(self.settings_theme_preset_control(cx)),
+            );
+        if let Some(unknown_id) = &self.theme_preset_fallback_notice {
+            let detail = wb.theme_preset_fallback_detail.replace("{id}", unknown_id);
+            block = block.child(self.settings_tone_row(
+                Tone::Warning,
+                "settings.theme.preset.fallback",
+                format!("{} — {detail}", wb.theme_preset_fallback_title),
+                None,
+            ));
+        }
+        block
+    }
+
+    /// Six curated linked shell+terminal theme preset tiles (R1).
+    fn settings_theme_preset_control(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = self.strings();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let current = self.ui_theme_preset;
+        let window_appearance = theme::appearance();
+        let hover = theme::swatch(palette::SURFACE_HOVER);
+        let hover_border = theme::swatch(palette::BORDER_STRONG);
+
+        let mut grid = div()
+            .debug_selector(|| "settings.theme.presets".to_owned())
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT));
+
+        for preset in crate::app::theme::UiThemePreset::ALL {
+            let active = preset == current;
+            let selector = format!("settings.theme.preset.{}", preset.id());
+            let label = match preset {
+                crate::app::theme::UiThemePreset::Default => wb.theme_preset_default,
+                crate::app::theme::UiThemePreset::Obsidian => wb.theme_preset_obsidian,
+                crate::app::theme::UiThemePreset::WarmPaper => wb.theme_preset_warm_paper,
+                crate::app::theme::UiThemePreset::TokyoNight => wb.theme_preset_tokyo_night,
+                crate::app::theme::UiThemePreset::CatppuccinMocha => {
+                    wb.theme_preset_catppuccin_mocha
+                }
+                crate::app::theme::UiThemePreset::CatppuccinLatte => {
+                    wb.theme_preset_catppuccin_latte
+                }
+            };
+            let polarity = match preset.fixed_appearance() {
+                None => wb.theme_preset_adaptive,
+                Some(theme::Appearance::Dark) => strings.theme_dark,
+                Some(theme::Appearance::Light) => strings.theme_light,
+            };
+            let preview = preset.preview(window_appearance);
+
+            let swatch = div()
+                .flex()
+                .w_full()
+                .h(metrics.scale(SCHEME_SWATCH_HEIGHT))
+                .rounded(metrics.radius_small())
+                .border_1()
+                .border_color(gpui::rgb(preview.border))
+                .overflow_hidden()
+                .child(
+                    // Mini shell sidebar chrome + accent rail indicator
+                    div()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(metrics.space(spacing::HALF))
+                        .w(metrics.space(spacing::LOOSE))
+                        .h_full()
+                        .px(metrics.space(spacing::HAIRLINE))
+                        .bg(gpui::rgb(preview.chrome))
+                        .border_r_1()
+                        .border_color(gpui::rgb(preview.border))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(metrics.space(spacing::HAIRLINE))
+                                .rounded_full()
+                                .bg(gpui::rgb(preview.accent)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(metrics.space(spacing::HALF))
+                                .rounded_full()
+                                .bg(gpui::rgb(preview.border)),
+                        ),
+                )
+                .child(
+                    // Linked terminal canvas preview
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_between()
+                        .px(metrics.space(spacing::TIGHT))
+                        .bg(gpui::rgb(preview.terminal_bg))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.space(spacing::HALF))
+                                .font_family(terminal::monospace_family())
+                                .text_size(px(SCHEME_TAG_TEXT))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(
+                                    div()
+                                        .text_color(gpui::rgb(preview.terminal_green))
+                                        .child("~"),
+                                )
+                                .child(div().text_color(gpui::rgb(preview.terminal_fg)).child("$")),
+                        )
+                        .child(
+                            div()
+                                .size(metrics.space(spacing::NARROW))
+                                .rounded_full()
+                                .bg(gpui::rgb(preview.accent)),
+                        ),
+                );
+
+            let footer = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(metrics.space(spacing::TIGHT))
+                .w_full()
+                .min_w_0()
+                .pt(metrics.space(spacing::HALF))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::HALF))
+                        .when(active, |row| {
+                            row.child(icons::icon(
+                                Icon::Check,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::ACCENT_ON_TINT),
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(theme::swatch(if active {
+                                    palette::ACCENT_ON_TINT
+                                } else {
+                                    palette::TEXT_PRIMARY
+                                }))
+                                .child(label),
+                        ),
+                )
+                .child(components::settings_pill_badge(
+                    polarity,
+                    if active { Tone::Accent } else { Tone::Neutral },
+                    metrics,
+                ));
+
+            grid = grid.child(
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector({
+                        let selector = selector.clone();
+                        move || selector.clone()
+                    })
+                    .flex()
+                    .flex_col()
+                    .w(metrics.scale(SCHEME_TILE_WIDTH))
+                    .min_w(metrics.scale(SCHEME_TILE_MIN_WIDTH))
+                    .gap(metrics.space(spacing::HALF))
+                    .p(metrics.space(spacing::TIGHT))
+                    .rounded(metrics.radius_medium())
+                    .border_1()
+                    .border_color(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }))
+                    .bg(theme::swatch(if active {
+                        palette::ACCENT_TINT
+                    } else {
+                        palette::SURFACE
+                    }))
+                    .cursor_pointer()
+                    .when(!active, |tile| {
+                        tile.hover(move |style| style.bg(hover).border_color(hover_border))
+                    })
+                    .when(active, |tile| tile.elevation(Elevation::Raised))
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.set_ui_theme_preset(preset, cx);
+                    }))
+                    .child(swatch)
+                    .child(footer),
+            );
+        }
+
+        grid
     }
 
     /// The theme choice.

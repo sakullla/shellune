@@ -374,12 +374,24 @@ pub fn reopen_main_window(cx: &mut App) -> Result<(), String> {
 
 /// The `0xRRGGBB` floor a window opens on: the canvas of the palette `choice` gives
 /// under the system's `appearance` (R7).
+#[cfg_attr(not(test), allow(dead_code))]
 fn initial_floor(choice: theme::ThemeChoice, appearance: gpui::WindowAppearance) -> u32 {
+    initial_floor_with_preset(choice, theme::UiThemePreset::Default, appearance)
+}
+
+/// The `0xRRGGBB` floor a window opens on for a linked shell+terminal [`theme::UiThemePreset`]
+/// and [`theme::ThemeChoice`] under the system's `appearance` (R1, R7).
+fn initial_floor_with_preset(
+    choice: theme::ThemeChoice,
+    preset: theme::UiThemePreset,
+    appearance: gpui::WindowAppearance,
+) -> u32 {
     let system_dark = matches!(
         appearance,
         gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
     );
-    theme::palette::CANVAS.value(choice.appearance(system_dark))
+    let effective = preset.effective_appearance(choice, system_dark);
+    preset.canvas_color(effective)
 }
 
 /// Builds standard [`WindowOptions`] enforcing [`MIN_WINDOW_SIZE`] (`720x480`) and
@@ -388,8 +400,9 @@ pub(crate) fn shellune_window_options(bounds: WindowBounds, cx: &App) -> WindowO
     // The window is filled with the floor its first frame paints, in the palette the
     // saved theme gives, before that frame exists: a light window no longer opens on
     // a black flash (R7). The platform applies it where it can (Windows).
-    gpui::set_initial_window_background(gpui::rgb(initial_floor(
+    gpui::set_initial_window_background(gpui::rgb(initial_floor_with_preset(
         view::saved_theme_choice(),
+        view::saved_ui_theme_preset(),
         cx.window_appearance(),
     )));
     WindowOptions {

@@ -449,6 +449,9 @@ pub struct SharedPreferences {
     /// `system`, `light` or `dark`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Linked shell+terminal theme preset (R1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_theme_preset: Option<String>,
     /// `en` or `zh`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
@@ -511,6 +514,7 @@ impl SharedPreferences {
     pub fn from_preferences(preferences: &Preferences) -> Self {
         Self {
             theme: preferences.theme.clone(),
+            ui_theme_preset: preferences.ui_theme_preset.clone(),
             language: preferences.language.clone(),
             motion: preferences.motion.clone(),
             terminal_font_size: preferences.terminal_font_size,
@@ -543,6 +547,11 @@ impl SharedPreferences {
             }
         }
         put(&mut preferences.theme, &self.theme, only_set);
+        put(
+            &mut preferences.ui_theme_preset,
+            &self.ui_theme_preset,
+            only_set,
+        );
         put(&mut preferences.language, &self.language, only_set);
         put(&mut preferences.motion, &self.motion, only_set);
         put(

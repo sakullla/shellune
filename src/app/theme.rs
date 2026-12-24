@@ -38,6 +38,70 @@ use shellune_core::{SessionFailure, SessionKind, SessionState, TabAccent, Transf
 /// black at a few percent, laid over whatever layer the element is on, so a hovered
 /// row lifts off a panel, a menu and a dialog alike, and a tag on a chosen row is one
 /// step lighter again instead of vanishing into it.
+/// Identifies a semantic palette slot so [`swatch`] can resolve the active
+/// [`UiThemePreset`] table while [`Token`] retains its default dark/light values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum PaletteSlot {
+    Canvas,
+    Chrome,
+    Surface,
+    Card,
+    Raised,
+    Overlay,
+    SurfaceHover,
+    SurfaceSelected,
+    SurfacePressed,
+    Border,
+    BorderStrong,
+    BorderSubtle,
+    SurfaceSunken,
+    SegmentTrack,
+    SegmentThumb,
+    TextPrimary,
+    TextSecondary,
+    TextMuted,
+    TextPlaceholder,
+    Accent,
+    AccentHover,
+    AccentPressed,
+    OnAccent,
+    AccentTint,
+    AccentOnTint,
+    Positive,
+    Warning,
+    Danger,
+    Info,
+    Planned,
+    PositiveTint,
+    WarningTint,
+    DangerTint,
+    InfoTint,
+    DangerSolid,
+    OnDanger,
+    TrackOff,
+    TrackOffHover,
+    TrackOn,
+    TrackOnHover,
+    Knob,
+    FocusRing,
+    DisabledSurface,
+    DisabledText,
+    LoadingTrack,
+    LoadingFill,
+    Scrim,
+    Shadow,
+    Selection,
+    SyntaxKeyword,
+    SyntaxString,
+    SyntaxComment,
+    SyntaxNumber,
+    SyntaxVariable,
+    SyntaxKey,
+    SyntaxFlag,
+    HostInk(u8),
+    TabAccent(u8),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Token {
     dark: u32,
@@ -45,6 +109,7 @@ pub struct Token {
     /// The opacity in each palette, in percent; 100 for an opaque token.
     dark_alpha: u8,
     light_alpha: u8,
+    slot: Option<PaletteSlot>,
 }
 
 impl Token {
@@ -56,6 +121,7 @@ impl Token {
             light,
             dark_alpha: 100,
             light_alpha: 100,
+            slot: None,
         }
     }
 
@@ -67,7 +133,13 @@ impl Token {
             light: light.0,
             dark_alpha: dark.1,
             light_alpha: light.1,
+            slot: None,
         }
+    }
+
+    const fn with_slot(mut self, slot: PaletteSlot) -> Self {
+        self.slot = Some(slot);
+        self
     }
 
     /// The 24-bit sRGB value in the dark palette (a veil's ink, without its opacity).
@@ -113,17 +185,8 @@ impl Token {
     /// first laid on the window's floor.
     #[must_use]
     pub fn over(self, under: Token) -> Token {
-        fn blend(top: u32, alpha: u8, under: u32) -> u32 {
-            let alpha = f64::from(alpha) / 100.0;
-            let channel = |shift: u32| {
-                let top = f64::from((top >> shift) & 0xff);
-                let under = f64::from((under >> shift) & 0xff);
-                // A rounded blend of two bytes is a byte.
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let mixed = (top * alpha + under * (1.0 - alpha)).round() as u32;
-                mixed
-            };
-            (channel(16) << 16) | (channel(8) << 8) | channel(0)
+        if self.is_opaque() {
+            return self;
         }
         let under = if under.is_opaque() {
             under
@@ -131,10 +194,27 @@ impl Token {
             under.over(palette::CANVAS)
         };
         Token::new(
-            blend(self.dark, self.dark_alpha, under.dark),
-            blend(self.light, self.light_alpha, under.light),
+            blend_srgb(self.dark, self.dark_alpha, under.dark),
+            blend_srgb(self.light, self.light_alpha, under.light),
         )
     }
+}
+
+/// Blends `top` at `alpha` percent (0..=100) over `under` in sRGB channel space.
+fn blend_srgb(top: u32, alpha: u8, under: u32) -> u32 {
+    if alpha >= 100 {
+        return top;
+    }
+    let alpha = f64::from(alpha) / 100.0;
+    let channel = |shift: u32| {
+        let top = f64::from((top >> shift) & 0xff);
+        let under = f64::from((under >> shift) & 0xff);
+        // A rounded blend of two bytes is a byte.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mixed = (top * alpha + under * (1.0 - alpha)).round() as u32;
+        mixed
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 impl std::fmt::LowerHex for Token {
@@ -371,149 +451,155 @@ pub mod light {
 /// action and focus. Nothing else in the regular interface is saturated; the status
 /// colours are low-chroma and only appear where a state is being stated.
 pub mod palette {
-    use super::{Token, dark, light};
+    use super::{PaletteSlot, Token, dark, light};
 
     macro_rules! tokens {
-        ($($(#[$doc:meta])* $name:ident;)*) => {
-            $($(#[$doc])* pub const $name: Token = Token::new(dark::$name, light::$name);)*
+        ($($(#[$doc:meta])* $name:ident => $slot:ident;)*) => {
+            $($(#[$doc])* pub const $name: Token = Token::new(dark::$name, light::$name).with_slot(PaletteSlot::$slot);)*
         };
     }
 
     tokens! {
         /// The window's floor: the content area and the frame around the terminal.
-        CANVAS;
+        CANVAS => Canvas;
         /// The chrome: the title bar, the tab strip, the sidebar and the status bar.
         /// It is the panel layer, the same value as [`SURFACE`].
-        CHROME;
+        CHROME => Chrome;
         /// The panel layer: sidebars, inputs, rows and cards.
-        SURFACE;
+        SURFACE => Surface;
         /// A card, a settings group, a list panel or a resting secondary control laid
         /// on the page: the panel layer in the dark, a white sheet in the light.
-        CARD;
+        CARD => Card;
         /// Things that float over content: menus, popovers, tooltips, toasts.
-        RAISED;
+        RAISED => Raised;
         /// Dialogs: the front-most surface, drawn over the scrim.
-        OVERLAY;
+        OVERLAY => Overlay;
         /// The weak hairline between regions and around cards.
-        BORDER;
+        BORDER => Border;
         /// The strong edge of controls, floating layers and an element under the pointer.
-        BORDER_STRONG;
+        BORDER_STRONG => BorderStrong;
         /// The faintest hairline: between the rows of one settings group or the parts of
         /// one card, where [`BORDER`] would draw a box inside a box.
-        BORDER_SUBTLE;
+        BORDER_SUBTLE => BorderSubtle;
         /// The sunken well read-only text sits in: code, a configuration preview, a
         /// diagnostic. A step below the panel, so it reads as content, not a control.
-        SURFACE_SUNKEN;
+        SURFACE_SUNKEN => SurfaceSunken;
         /// The sunken track a segmented control's options sit in.
-        SEGMENT_TRACK;
+        SEGMENT_TRACK => SegmentTrack;
         /// The raised thumb under the chosen option of a segmented control.
-        SEGMENT_THUMB;
+        SEGMENT_THUMB => SegmentThumb;
         /// Primary text: titles and the current object.
-        TEXT_PRIMARY;
+        TEXT_PRIMARY => TextPrimary;
         /// Secondary text: body copy and list metadata.
-        TEXT_SECONDARY;
+        TEXT_SECONDARY => TextSecondary;
         /// Muted text: hints, counts and the status bar. It keeps the body floor on the
         /// pressed surface too, not just on the resting ones.
-        TEXT_MUTED;
+        TEXT_MUTED => TextMuted;
         /// The hint an empty field shows in place of its value. It is deliberately a
         /// step below [`TEXT_MUTED`] so a hint ("root", "22") is never mistaken for a
         /// value the user typed; it keeps the graphic floor on every resting layer.
-        TEXT_PLACEHOLDER;
+        TEXT_PLACEHOLDER => TextPlaceholder;
         /// The selected destination and the primary action.
-        ACCENT;
+        ACCENT => Accent;
         /// A solid primary button under the pointer.
-        ACCENT_HOVER;
+        ACCENT_HOVER => AccentHover;
         /// A pressed primary button: one step down, so a press sinks.
-        ACCENT_PRESSED;
+        ACCENT_PRESSED => AccentPressed;
         /// Text on a solid [`ACCENT`] fill.
-        ON_ACCENT;
+        ON_ACCENT => OnAccent;
         /// A soft accent fill.
-        ACCENT_TINT;
+        ACCENT_TINT => AccentTint;
         /// Text and icons on [`ACCENT_TINT`].
-        ACCENT_ON_TINT;
+        ACCENT_ON_TINT => AccentOnTint;
         /// Live and completed status; also its text on [`POSITIVE_TINT`].
-        POSITIVE;
+        POSITIVE => Positive;
         /// Waiting, verifying or in-progress status.
-        WARNING;
+        WARNING => Warning;
         /// Failed, rejected or unavailable status.
-        DANGER;
+        DANGER => Danger;
         /// Neutral information that still wants attention.
-        INFO;
+        INFO => Info;
         /// Planned-but-not-shipped status; deliberately desaturated.
-        PLANNED;
+        PLANNED => Planned;
         /// The tint behind a positive chip or banner.
-        POSITIVE_TINT;
+        POSITIVE_TINT => PositiveTint;
         /// The tint behind a warning chip or banner.
-        WARNING_TINT;
+        WARNING_TINT => WarningTint;
         /// The tint behind a danger chip, banner or destructive button.
-        DANGER_TINT;
+        DANGER_TINT => DangerTint;
         /// The tint behind an information banner.
-        INFO_TINT;
+        INFO_TINT => InfoTint;
         /// A solid destructive fill, such as the window's close button under the
         /// pointer.
-        DANGER_SOLID;
+        DANGER_SOLID => DangerSolid;
         /// Text and icons on [`DANGER_SOLID`].
-        ON_DANGER;
+        ON_DANGER => OnDanger;
         /// The track of a switch that is off. The knob keeps the graphic floor on it.
-        TRACK_OFF;
+        TRACK_OFF => TrackOff;
         /// [`TRACK_OFF`] under the pointer.
-        TRACK_OFF_HOVER;
+        TRACK_OFF_HOVER => TrackOffHover;
         /// The track of a switch that is on: the accent's hue, deep enough in the dark
         /// that the light knob keeps the graphic floor on it.
-        TRACK_ON;
+        TRACK_ON => TrackOn;
         /// [`TRACK_ON`] under the pointer.
-        TRACK_ON_HOVER;
+        TRACK_ON_HOVER => TrackOnHover;
         /// The knob of a switch, in either state.
-        KNOB;
+        KNOB => Knob;
         /// The ring around the control the keyboard is on. Always drawn together with a
         /// thicker edge, never instead of one.
-        FOCUS_RING;
+        FOCUS_RING => FocusRing;
         /// A control that cannot be used right now.
-        DISABLED_SURFACE;
+        DISABLED_SURFACE => DisabledSurface;
         /// Text on [`DISABLED_SURFACE`]; it keeps the graphic floor.
-        DISABLED_TEXT;
+        DISABLED_TEXT => DisabledText;
         /// The groove a progress bar or an in-flight indicator travels in.
-        LOADING_TRACK;
+        LOADING_TRACK => LoadingTrack;
         /// The progress itself.
-        LOADING_FILL;
+        LOADING_FILL => LoadingFill;
         /// What a dialog lays over the page beneath it, at [`super::scrim_alpha`].
-        SCRIM;
+        SCRIM => Scrim;
         /// The ink of an elevation shadow.
-        SHADOW;
+        SHADOW => Shadow;
         /// The terminal's selected cells, derived from the accent. It is resolved in the
         /// terminal's own palette, which may differ from the window's.
-        SELECTION;
+        SELECTION => Selection;
         /// Markdown code-block syntax token: keywords.
-        SYNTAX_KEYWORD;
+        SYNTAX_KEYWORD => SyntaxKeyword;
         /// Markdown code-block syntax token: string literals.
-        SYNTAX_STRING;
+        SYNTAX_STRING => SyntaxString;
         /// Markdown code-block syntax token: comments.
-        SYNTAX_COMMENT;
+        SYNTAX_COMMENT => SyntaxComment;
         /// Markdown code-block syntax token: numeric literals.
-        SYNTAX_NUMBER;
+        SYNTAX_NUMBER => SyntaxNumber;
         /// Markdown code-block syntax token: variables and template placeholders.
-        SYNTAX_VARIABLE;
+        SYNTAX_VARIABLE => SyntaxVariable;
         /// Markdown code-block syntax token: config/object keys and directives.
-        SYNTAX_KEY;
+        SYNTAX_KEY => SyntaxKey;
         /// Markdown code-block syntax token: CLI flags and options.
-        SYNTAX_FLAG;
+        SYNTAX_FLAG => SyntaxFlag;
     }
 
     /// A surface under the pointer: a veil over whatever layer it is on.
-    pub const SURFACE_HOVER: Token = Token::veil(dark::SURFACE_HOVER, light::SURFACE_HOVER);
+    pub const SURFACE_HOVER: Token =
+        Token::veil(dark::SURFACE_HOVER, light::SURFACE_HOVER).with_slot(PaletteSlot::SurfaceHover);
     /// The selected navigation entry, tab, row or choice; also the quiet fill of a tag
     /// or a neutral chip. A veil, so a tag on a chosen row still stands out.
     pub const SURFACE_SELECTED: Token =
-        Token::veil(dark::SURFACE_SELECTED, light::SURFACE_SELECTED);
+        Token::veil(dark::SURFACE_SELECTED, light::SURFACE_SELECTED)
+            .with_slot(PaletteSlot::SurfaceSelected);
     /// A control under the pressed pointer, one step past selected. A veil.
-    pub const SURFACE_PRESSED: Token = Token::veil(dark::SURFACE_PRESSED, light::SURFACE_PRESSED);
+    pub const SURFACE_PRESSED: Token = Token::veil(dark::SURFACE_PRESSED, light::SURFACE_PRESSED)
+        .with_slot(PaletteSlot::SurfacePressed);
 
     /// The inks of host tiles' marks: one per hue, chosen by the record's name.
     pub const HOST_INKS: [Token; 12] = {
         let mut inks = [CANVAS; 12];
         let mut index = 0;
         while index < 12 {
-            inks[index] = Token::new(dark::HOST_INKS[index], light::HOST_INKS[index]);
+            #[allow(clippy::cast_possible_truncation)]
+            let slot = PaletteSlot::HostInk(index as u8);
+            inks[index] =
+                Token::new(dark::HOST_INKS[index], light::HOST_INKS[index]).with_slot(slot);
             index += 1;
         }
         inks
@@ -529,7 +615,10 @@ pub mod palette {
         let mut accents = [CANVAS; 6];
         let mut index = 0;
         while index < 6 {
-            accents[index] = Token::new(dark::TAB_ACCENTS[index], light::TAB_ACCENTS[index]);
+            #[allow(clippy::cast_possible_truncation)]
+            let slot = PaletteSlot::TabAccent(index as u8);
+            accents[index] =
+                Token::new(dark::TAB_ACCENTS[index], light::TAB_ACCENTS[index]).with_slot(slot);
             index += 1;
         }
         accents
@@ -695,15 +784,759 @@ pub mod weight {
     pub const SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
 }
 
+/// Complete resolved colour table for one concrete shell palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresetPalette {
+    canvas: u32,
+    chrome: u32,
+    surface: u32,
+    card: u32,
+    raised: u32,
+    overlay: u32,
+    surface_hover: (u32, u8),
+    surface_selected: (u32, u8),
+    surface_pressed: (u32, u8),
+    border: u32,
+    border_strong: u32,
+    border_subtle: u32,
+    surface_sunken: u32,
+    segment_track: u32,
+    segment_thumb: u32,
+    text_primary: u32,
+    text_secondary: u32,
+    text_muted: u32,
+    text_placeholder: u32,
+    accent: u32,
+    accent_hover: u32,
+    accent_pressed: u32,
+    on_accent: u32,
+    accent_tint: u32,
+    accent_on_tint: u32,
+    positive: u32,
+    warning: u32,
+    danger: u32,
+    info: u32,
+    planned: u32,
+    positive_tint: u32,
+    warning_tint: u32,
+    danger_tint: u32,
+    info_tint: u32,
+    danger_solid: u32,
+    on_danger: u32,
+    track_off: u32,
+    track_off_hover: u32,
+    track_on: u32,
+    track_on_hover: u32,
+    knob: u32,
+    focus_ring: u32,
+    disabled_surface: u32,
+    disabled_text: u32,
+    loading_track: u32,
+    loading_fill: u32,
+    scrim: u32,
+    shadow: u32,
+    selection: u32,
+    syntax_keyword: u32,
+    syntax_string: u32,
+    syntax_comment: u32,
+    syntax_number: u32,
+    syntax_variable: u32,
+    syntax_key: u32,
+    syntax_flag: u32,
+    host_inks: [u32; 12],
+    tab_accents: [u32; 6],
+}
+
+impl PresetPalette {
+    const fn resolve(&self, slot: PaletteSlot) -> (u32, u8) {
+        match slot {
+            PaletteSlot::Canvas => (self.canvas, 100),
+            PaletteSlot::Chrome => (self.chrome, 100),
+            PaletteSlot::Surface => (self.surface, 100),
+            PaletteSlot::Card => (self.card, 100),
+            PaletteSlot::Raised => (self.raised, 100),
+            PaletteSlot::Overlay => (self.overlay, 100),
+            PaletteSlot::SurfaceHover => self.surface_hover,
+            PaletteSlot::SurfaceSelected => self.surface_selected,
+            PaletteSlot::SurfacePressed => self.surface_pressed,
+            PaletteSlot::Border => (self.border, 100),
+            PaletteSlot::BorderStrong => (self.border_strong, 100),
+            PaletteSlot::BorderSubtle => (self.border_subtle, 100),
+            PaletteSlot::SurfaceSunken => (self.surface_sunken, 100),
+            PaletteSlot::SegmentTrack => (self.segment_track, 100),
+            PaletteSlot::SegmentThumb => (self.segment_thumb, 100),
+            PaletteSlot::TextPrimary => (self.text_primary, 100),
+            PaletteSlot::TextSecondary => (self.text_secondary, 100),
+            PaletteSlot::TextMuted => (self.text_muted, 100),
+            PaletteSlot::TextPlaceholder => (self.text_placeholder, 100),
+            PaletteSlot::Accent => (self.accent, 100),
+            PaletteSlot::AccentHover => (self.accent_hover, 100),
+            PaletteSlot::AccentPressed => (self.accent_pressed, 100),
+            PaletteSlot::OnAccent => (self.on_accent, 100),
+            PaletteSlot::AccentTint => (self.accent_tint, 100),
+            PaletteSlot::AccentOnTint => (self.accent_on_tint, 100),
+            PaletteSlot::Positive => (self.positive, 100),
+            PaletteSlot::Warning => (self.warning, 100),
+            PaletteSlot::Danger => (self.danger, 100),
+            PaletteSlot::Info => (self.info, 100),
+            PaletteSlot::Planned => (self.planned, 100),
+            PaletteSlot::PositiveTint => (self.positive_tint, 100),
+            PaletteSlot::WarningTint => (self.warning_tint, 100),
+            PaletteSlot::DangerTint => (self.danger_tint, 100),
+            PaletteSlot::InfoTint => (self.info_tint, 100),
+            PaletteSlot::DangerSolid => (self.danger_solid, 100),
+            PaletteSlot::OnDanger => (self.on_danger, 100),
+            PaletteSlot::TrackOff => (self.track_off, 100),
+            PaletteSlot::TrackOffHover => (self.track_off_hover, 100),
+            PaletteSlot::TrackOn => (self.track_on, 100),
+            PaletteSlot::TrackOnHover => (self.track_on_hover, 100),
+            PaletteSlot::Knob => (self.knob, 100),
+            PaletteSlot::FocusRing => (self.focus_ring, 100),
+            PaletteSlot::DisabledSurface => (self.disabled_surface, 100),
+            PaletteSlot::DisabledText => (self.disabled_text, 100),
+            PaletteSlot::LoadingTrack => (self.loading_track, 100),
+            PaletteSlot::LoadingFill => (self.loading_fill, 100),
+            PaletteSlot::Scrim => (self.scrim, 100),
+            PaletteSlot::Shadow => (self.shadow, 100),
+            PaletteSlot::Selection => (self.selection, 100),
+            PaletteSlot::SyntaxKeyword => (self.syntax_keyword, 100),
+            PaletteSlot::SyntaxString => (self.syntax_string, 100),
+            PaletteSlot::SyntaxComment => (self.syntax_comment, 100),
+            PaletteSlot::SyntaxNumber => (self.syntax_number, 100),
+            PaletteSlot::SyntaxVariable => (self.syntax_variable, 100),
+            PaletteSlot::SyntaxKey => (self.syntax_key, 100),
+            PaletteSlot::SyntaxFlag => (self.syntax_flag, 100),
+            PaletteSlot::HostInk(index) => (self.host_inks[index as usize], 100),
+            PaletteSlot::TabAccent(index) => (self.tab_accents[index as usize], 100),
+        }
+    }
+}
+
+const DEFAULT_DARK_PALETTE: PresetPalette = PresetPalette {
+    canvas: dark::CANVAS,
+    chrome: dark::CHROME,
+    surface: dark::SURFACE,
+    card: dark::CARD,
+    raised: dark::RAISED,
+    overlay: dark::OVERLAY,
+    surface_hover: dark::SURFACE_HOVER,
+    surface_selected: dark::SURFACE_SELECTED,
+    surface_pressed: dark::SURFACE_PRESSED,
+    border: dark::BORDER,
+    border_strong: dark::BORDER_STRONG,
+    border_subtle: dark::BORDER_SUBTLE,
+    surface_sunken: dark::SURFACE_SUNKEN,
+    segment_track: dark::SEGMENT_TRACK,
+    segment_thumb: dark::SEGMENT_THUMB,
+    text_primary: dark::TEXT_PRIMARY,
+    text_secondary: dark::TEXT_SECONDARY,
+    text_muted: dark::TEXT_MUTED,
+    text_placeholder: dark::TEXT_PLACEHOLDER,
+    accent: dark::ACCENT,
+    accent_hover: dark::ACCENT_HOVER,
+    accent_pressed: dark::ACCENT_PRESSED,
+    on_accent: dark::ON_ACCENT,
+    accent_tint: dark::ACCENT_TINT,
+    accent_on_tint: dark::ACCENT_ON_TINT,
+    positive: dark::POSITIVE,
+    warning: dark::WARNING,
+    danger: dark::DANGER,
+    info: dark::INFO,
+    planned: dark::PLANNED,
+    positive_tint: dark::POSITIVE_TINT,
+    warning_tint: dark::WARNING_TINT,
+    danger_tint: dark::DANGER_TINT,
+    info_tint: dark::INFO_TINT,
+    danger_solid: dark::DANGER_SOLID,
+    on_danger: dark::ON_DANGER,
+    track_off: dark::TRACK_OFF,
+    track_off_hover: dark::TRACK_OFF_HOVER,
+    track_on: dark::TRACK_ON,
+    track_on_hover: dark::TRACK_ON_HOVER,
+    knob: dark::KNOB,
+    focus_ring: dark::FOCUS_RING,
+    disabled_surface: dark::DISABLED_SURFACE,
+    disabled_text: dark::DISABLED_TEXT,
+    loading_track: dark::LOADING_TRACK,
+    loading_fill: dark::LOADING_FILL,
+    scrim: dark::SCRIM,
+    shadow: dark::SHADOW,
+    selection: dark::SELECTION,
+    syntax_keyword: dark::SYNTAX_KEYWORD,
+    syntax_string: dark::SYNTAX_STRING,
+    syntax_comment: dark::SYNTAX_COMMENT,
+    syntax_number: dark::SYNTAX_NUMBER,
+    syntax_variable: dark::SYNTAX_VARIABLE,
+    syntax_key: dark::SYNTAX_KEY,
+    syntax_flag: dark::SYNTAX_FLAG,
+    host_inks: dark::HOST_INKS,
+    tab_accents: dark::TAB_ACCENTS,
+};
+
+const DEFAULT_LIGHT_PALETTE: PresetPalette = PresetPalette {
+    canvas: light::CANVAS,
+    chrome: light::CHROME,
+    surface: light::SURFACE,
+    card: light::CARD,
+    raised: light::RAISED,
+    overlay: light::OVERLAY,
+    surface_hover: light::SURFACE_HOVER,
+    surface_selected: light::SURFACE_SELECTED,
+    surface_pressed: light::SURFACE_PRESSED,
+    border: light::BORDER,
+    border_strong: light::BORDER_STRONG,
+    border_subtle: light::BORDER_SUBTLE,
+    surface_sunken: light::SURFACE_SUNKEN,
+    segment_track: light::SEGMENT_TRACK,
+    segment_thumb: light::SEGMENT_THUMB,
+    text_primary: light::TEXT_PRIMARY,
+    text_secondary: light::TEXT_SECONDARY,
+    text_muted: light::TEXT_MUTED,
+    text_placeholder: light::TEXT_PLACEHOLDER,
+    accent: light::ACCENT,
+    accent_hover: light::ACCENT_HOVER,
+    accent_pressed: light::ACCENT_PRESSED,
+    on_accent: light::ON_ACCENT,
+    accent_tint: light::ACCENT_TINT,
+    accent_on_tint: light::ACCENT_ON_TINT,
+    positive: light::POSITIVE,
+    warning: light::WARNING,
+    danger: light::DANGER,
+    info: light::INFO,
+    planned: light::PLANNED,
+    positive_tint: light::POSITIVE_TINT,
+    warning_tint: light::WARNING_TINT,
+    danger_tint: light::DANGER_TINT,
+    info_tint: light::INFO_TINT,
+    danger_solid: light::DANGER_SOLID,
+    on_danger: light::ON_DANGER,
+    track_off: light::TRACK_OFF,
+    track_off_hover: light::TRACK_OFF_HOVER,
+    track_on: light::TRACK_ON,
+    track_on_hover: light::TRACK_ON_HOVER,
+    knob: light::KNOB,
+    focus_ring: light::FOCUS_RING,
+    disabled_surface: light::DISABLED_SURFACE,
+    disabled_text: light::DISABLED_TEXT,
+    loading_track: light::LOADING_TRACK,
+    loading_fill: light::LOADING_FILL,
+    scrim: light::SCRIM,
+    shadow: light::SHADOW,
+    selection: light::SELECTION,
+    syntax_keyword: light::SYNTAX_KEYWORD,
+    syntax_string: light::SYNTAX_STRING,
+    syntax_comment: light::SYNTAX_COMMENT,
+    syntax_number: light::SYNTAX_NUMBER,
+    syntax_variable: light::SYNTAX_VARIABLE,
+    syntax_key: light::SYNTAX_KEY,
+    syntax_flag: light::SYNTAX_FLAG,
+    host_inks: light::HOST_INKS,
+    tab_accents: light::TAB_ACCENTS,
+};
+
+/// Deep Carbon Dark preset (`obsidian`): deeper floor with crisp ice-azure accent.
+const OBSIDIAN_PALETTE: PresetPalette = PresetPalette {
+    canvas: 0x0a_0c_10,
+    chrome: 0x11_14_1a,
+    surface: 0x11_14_1a,
+    card: 0x11_14_1a,
+    raised: 0x18_1c_24,
+    overlay: 0x1f_24_2e,
+    surface_hover: (0xff_ff_ff, 5),
+    surface_selected: (0xff_ff_ff, 8),
+    surface_pressed: (0xff_ff_ff, 10),
+    border: 0x22_24_2a,
+    border_strong: 0x2e_30_36,
+    border_subtle: 0x18_1b_21,
+    surface_sunken: 0x0d_0f_14,
+    segment_track: 0x0b_0d_12,
+    segment_thumb: 0x25_2b_36,
+    text_primary: 0xf0_f4_fa,
+    text_secondary: 0xcf_d6_e2,
+    text_muted: 0xb0_b8_c7,
+    text_placeholder: 0x75_7d_8c,
+    accent: 0x76_ba_ff,
+    accent_hover: 0x8e_c7_ff,
+    accent_pressed: 0x64_ab_f4,
+    on_accent: 0x08_0a_0e,
+    accent_tint: 0x25_35_48,
+    accent_on_tint: 0xcb_e3_ff,
+    positive: 0x6a_d6_a4,
+    warning: 0xe8_be_6b,
+    danger: 0xfb_a6_a0,
+    info: 0x7e_c4_ff,
+    planned: 0xb0_b8_c7,
+    positive_tint: 0x1d_2f_2d,
+    warning_tint: 0x2f_2c_25,
+    danger_tint: 0x32_28_2d,
+    info_tint: 0x20_2d_3a,
+    danger_solid: 0xc4_2b_1c,
+    on_danger: 0xf7_f8_fa,
+    track_off: 0x52_59_68,
+    track_off_hover: 0x60_68_78,
+    track_on: 0x37_70_d8,
+    track_on_hover: 0x44_7c_e4,
+    knob: 0xf2_f5_fa,
+    focus_ring: 0x8e_c7_ff,
+    disabled_surface: 0x16_1a_22,
+    disabled_text: 0x85_8d_9b,
+    loading_track: 0x26_2b_36,
+    loading_fill: 0x76_ba_ff,
+    scrim: 0x00_00_00,
+    shadow: 0x00_00_00,
+    selection: 0x2c_44_5d,
+    syntax_keyword: 0xc6_a9_fb,
+    syntax_string: 0x6a_d6_a4,
+    syntax_comment: 0xb0_b8_c7,
+    syntax_number: 0xe8_be_6b,
+    syntax_variable: 0x76_ba_ff,
+    syntax_key: 0x66_d7_df,
+    syntax_flag: 0xf6_aa_80,
+    host_inks: dark::HOST_INKS,
+    tab_accents: dark::TAB_ACCENTS,
+};
+
+/// Warm Alabaster Light preset (`warm_paper`): Flexoki-inspired warm paper with deep cobalt accent.
+const WARM_PAPER_PALETTE: PresetPalette = PresetPalette {
+    canvas: 0xfa_f8_f4,
+    chrome: 0xf1_ee_e8,
+    surface: 0xf1_ee_e8,
+    card: 0xff_ff_ff,
+    raised: 0xff_ff_ff,
+    overlay: 0xff_ff_ff,
+    surface_hover: (0x00_00_00, 4),
+    surface_selected: (0x00_00_00, 6),
+    surface_pressed: (0x00_00_00, 8),
+    border: 0xde_db_d5,
+    border_strong: 0xcf_cd_c7,
+    border_subtle: 0xe7_e4_df,
+    surface_sunken: 0xf4_f1_eb,
+    segment_track: 0xe6_e2_da,
+    segment_thumb: 0xff_ff_ff,
+    text_primary: 0x1a_18_15,
+    text_secondary: 0x41_3d_37,
+    text_muted: 0x5c_57_4f,
+    text_placeholder: 0x82_7c_73,
+    accent: 0x1d_4e_d8,
+    accent_hover: 0x19_45_c2,
+    accent_pressed: 0x16_3c_a8,
+    on_accent: 0xff_ff_ff,
+    accent_tint: 0xe4_ea_fa,
+    accent_on_tint: 0x16_3c_a8,
+    positive: 0x14_68_3e,
+    warning: 0x7a_4e_00,
+    danger: 0xb0_28_30,
+    info: 0x1a_58_a3,
+    planned: 0x56_52_4b,
+    positive_tint: 0xe7_f0_ec,
+    warning_tint: 0xf2_ef_e9,
+    danger_tint: 0xf4_ef_ed,
+    info_tint: 0xe8_ee_f6,
+    danger_solid: 0xc4_2b_1c,
+    on_danger: 0xff_ff_ff,
+    track_off: 0x83_7e_75,
+    track_off_hover: 0x74_6f_67,
+    track_on: 0x1d_4e_d8,
+    track_on_hover: 0x19_45_c2,
+    knob: 0xff_ff_ff,
+    focus_ring: 0x19_45_c2,
+    disabled_surface: 0xea_e6_de,
+    disabled_text: 0x72_6d_65,
+    loading_track: 0xdf_da_cf,
+    loading_fill: 0x1d_4e_d8,
+    scrim: 0x14_12_10,
+    shadow: 0x00_00_00,
+    selection: 0xd4_df_f6,
+    syntax_keyword: 0x6b_28_d1,
+    syntax_string: 0x14_68_3e,
+    syntax_comment: 0x5c_57_4f,
+    syntax_number: 0x7a_4e_00,
+    syntax_variable: 0x1d_4e_d8,
+    syntax_key: 0x0d_61_6e,
+    syntax_flag: 0x9c_2a_3c,
+    host_inks: light::HOST_INKS,
+    tab_accents: light::TAB_ACCENTS,
+};
+
+/// Deep Indigo-Slate Dark preset (`tokyo_night`): linked to `TerminalScheme::TokyoNight`.
+const TOKYO_NIGHT_PALETTE: PresetPalette = PresetPalette {
+    canvas: 0x16_16_1e,
+    chrome: 0x1a_1b_26,
+    surface: 0x1a_1b_26,
+    card: 0x1a_1b_26,
+    raised: 0x21_23_31,
+    overlay: 0x27_2a_3b,
+    surface_hover: (0xff_ff_ff, 5),
+    surface_selected: (0xff_ff_ff, 8),
+    surface_pressed: (0xff_ff_ff, 10),
+    border: 0x2a_2b_35,
+    border_strong: 0x36_36_40,
+    border_subtle: 0x21_22_2d,
+    surface_sunken: 0x13_14_1c,
+    segment_track: 0x13_14_1d,
+    segment_thumb: 0x2e_32_48,
+    text_primary: 0xe4_e9_ff,
+    text_secondary: 0xc4_cc_f0,
+    text_muted: 0xb4_bc_e0,
+    text_placeholder: 0x7c_84_a3,
+    accent: 0x86_ae_fb,
+    accent_hover: 0x99_bb_fd,
+    accent_pressed: 0x76_a1_f6,
+    on_accent: 0x10_12_1a,
+    accent_tint: 0x30_38_50,
+    accent_on_tint: 0xd2_e1_ff,
+    positive: 0x9e_ce_6a,
+    warning: 0xe5_b9_6f,
+    danger: 0xfc_a4_b5,
+    info: 0x7d_cf_ff,
+    planned: 0xb4_bc_e0,
+    positive_tint: 0x2c_34_2f,
+    warning_tint: 0x36_31_30,
+    danger_tint: 0x3a_2e_3a,
+    info_tint: 0x28_34_44,
+    danger_solid: 0xc4_2b_1c,
+    on_danger: 0xf7_f8_fa,
+    track_off: 0x56_5d_78,
+    track_off_hover: 0x64_6c_8a,
+    track_on: 0x44_72_d9,
+    track_on_hover: 0x51_7e_e5,
+    knob: 0xf2_f4_fc,
+    focus_ring: 0x99_bb_fd,
+    disabled_surface: 0x20_22_30,
+    disabled_text: 0x8c_94_b2,
+    loading_track: 0x2d_31_45,
+    loading_fill: 0x86_ae_fb,
+    scrim: 0x00_00_00,
+    shadow: 0x00_00_00,
+    selection: 0x33_46_7c,
+    syntax_keyword: 0xc6_a8_fa,
+    syntax_string: 0x9e_ce_6a,
+    syntax_comment: 0xb4_bc_e0,
+    syntax_number: 0xe5_b9_6f,
+    syntax_variable: 0x86_ae_fb,
+    syntax_key: 0x7d_cf_ff,
+    syntax_flag: 0xf7_b2_86,
+    host_inks: dark::HOST_INKS,
+    tab_accents: dark::TAB_ACCENTS,
+};
+
+/// Espresso-Slate Dark preset (`catppuccin_mocha`): linked to `TerminalScheme::CatppuccinMocha`.
+const CATPPUCCIN_MOCHA_PALETTE: PresetPalette = PresetPalette {
+    canvas: 0x18_18_25,
+    chrome: 0x1e_1e_2e,
+    surface: 0x1e_1e_2e,
+    card: 0x1e_1e_2e,
+    raised: 0x25_25_38,
+    overlay: 0x2c_2c_42,
+    surface_hover: (0xff_ff_ff, 5),
+    surface_selected: (0xff_ff_ff, 8),
+    surface_pressed: (0xff_ff_ff, 10),
+    border: 0x2e_2e_3d,
+    border_strong: 0x39_39_47,
+    border_subtle: 0x25_25_34,
+    surface_sunken: 0x14_14_20,
+    segment_track: 0x15_15_22,
+    segment_thumb: 0x34_34_4e,
+    text_primary: 0xe4_e9_fb,
+    text_secondary: 0xcb_d2_ec,
+    text_muted: 0xb8_c0_dc,
+    text_placeholder: 0x81_88_a3,
+    accent: 0x89_b4_fa,
+    accent_hover: 0x9e_c2_fc,
+    accent_pressed: 0x7a_a7_f5,
+    on_accent: 0x11_11_1b,
+    accent_tint: 0x33_3c_57,
+    accent_on_tint: 0xd6_e5_ff,
+    positive: 0xa6_e3_a1,
+    warning: 0xf2_cf_8a,
+    danger: 0xfb_a9_be,
+    info: 0x89_dc_eb,
+    planned: 0xb8_c0_dc,
+    positive_tint: 0x31_3a_3e,
+    warning_tint: 0x3c_37_3b,
+    danger_tint: 0x3d_31_42,
+    info_tint: 0x2d_39_48,
+    danger_solid: 0xc4_2b_1c,
+    on_danger: 0xf7_f8_fa,
+    track_off: 0x5b_60_78,
+    track_off_hover: 0x69_6f_8a,
+    track_on: 0x45_73_d9,
+    track_on_hover: 0x52_80_e6,
+    knob: 0xf2_f4_fc,
+    focus_ring: 0x9e_c2_fc,
+    disabled_surface: 0x23_23_36,
+    disabled_text: 0x91_98_b3,
+    loading_track: 0x32_32_4a,
+    loading_fill: 0x89_b4_fa,
+    scrim: 0x00_00_00,
+    shadow: 0x00_00_00,
+    selection: 0x45_47_5a,
+    syntax_keyword: 0xcb_a6_f7,
+    syntax_string: 0xa6_e3_a1,
+    syntax_comment: 0xb8_c0_dc,
+    syntax_number: 0xf2_cf_8a,
+    syntax_variable: 0x89_b4_fa,
+    syntax_key: 0x94_e2_d5,
+    syntax_flag: 0xfa_b3_87,
+    host_inks: dark::HOST_INKS,
+    tab_accents: dark::TAB_ACCENTS,
+};
+
+/// Soft Cool-Milk Light preset (`catppuccin_latte`): linked to `TerminalScheme::CatppuccinLatte`.
+const CATPPUCCIN_LATTE_PALETTE: PresetPalette = PresetPalette {
+    canvas: 0xef_f1_f5,
+    chrome: 0xe6_e9_ef,
+    surface: 0xe6_e9_ef,
+    card: 0xff_ff_ff,
+    raised: 0xff_ff_ff,
+    overlay: 0xff_ff_ff,
+    surface_hover: (0x00_00_00, 4),
+    surface_selected: (0x00_00_00, 6),
+    surface_pressed: (0x00_00_00, 8),
+    border: 0xd4_d6_dc,
+    border_strong: 0xc6_c8_ce,
+    border_subtle: 0xdd_e0_e5,
+    surface_sunken: 0xeb_ed_f2,
+    segment_track: 0xdc_e0_e8,
+    segment_thumb: 0xff_ff_ff,
+    text_primary: 0x1e_20_30,
+    text_secondary: 0x3c_40_57,
+    text_muted: 0x52_56_6e,
+    text_placeholder: 0x78_7c_91,
+    accent: 0x1b_4f_d1,
+    accent_hover: 0x17_45_ba,
+    accent_pressed: 0x14_3b_a2,
+    on_accent: 0xff_ff_ff,
+    accent_tint: 0xe4_ea_fa,
+    accent_on_tint: 0x14_3b_a2,
+    positive: 0x14_65_37,
+    warning: 0x76_4b_00,
+    danger: 0xad_20_32,
+    info: 0x17_56_9e,
+    planned: 0x52_56_6e,
+    positive_tint: 0xe7_f0_eb,
+    warning_tint: 0xed_f0_f5,
+    danger_tint: 0xf0_ee_f3,
+    info_tint: 0xe8_ee_f5,
+    danger_solid: 0xc4_2b_1c,
+    on_danger: 0xff_ff_ff,
+    track_off: 0x7a_7f_91,
+    track_off_hover: 0x6b_70_82,
+    track_on: 0x1b_4f_d1,
+    track_on_hover: 0x17_45_ba,
+    knob: 0xff_ff_ff,
+    focus_ring: 0x17_45_ba,
+    disabled_surface: 0xdc_e0_e8,
+    disabled_text: 0x66_6a_7d,
+    loading_track: 0xd3_d7_e0,
+    loading_fill: 0x1b_4f_d1,
+    scrim: 0x11_13_18,
+    shadow: 0x00_00_00,
+    selection: 0xcc_d0_da,
+    syntax_keyword: 0x69_26_c9,
+    syntax_string: 0x14_65_37,
+    syntax_comment: 0x52_56_6e,
+    syntax_number: 0x76_4b_00,
+    syntax_variable: 0x1b_4f_d1,
+    syntax_key: 0x0b_5e_6b,
+    syntax_flag: 0x96_25_3b,
+    host_inks: light::HOST_INKS,
+    tab_accents: light::TAB_ACCENTS,
+};
+
+/// Linked shell + terminal theme preset (R1).
+///
+/// `Default` adapts automatically to light/dark [`ThemeChoice`]; the five curated
+/// fixed-polarity presets drive both chrome surfaces and the linked terminal palette
+/// (when `terminal_scheme` is `TerminalScheme::FollowApp`) cohesively.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UiThemePreset {
+    /// Graphite Dark & Cool Paper Light, system-adaptive.
+    #[default]
+    Default,
+    /// Deep Carbon Dark with crisp ice-azure accent.
+    Obsidian,
+    /// Flexoki-inspired Warm Alabaster Light with deep cobalt accent.
+    WarmPaper,
+    /// Deep Indigo-Slate Dark linked to `TerminalScheme::TokyoNight`.
+    TokyoNight,
+    /// Espresso-Slate Dark linked to `TerminalScheme::CatppuccinMocha`.
+    CatppuccinMocha,
+    /// Soft Cool-Milk Light linked to `TerminalScheme::CatppuccinLatte`.
+    CatppuccinLatte,
+}
+
+/// Preview swatch colours for rendering a [`UiThemePreset`] tile in Settings without
+/// exposing raw hex literals outside `theme.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiThemePresetPreview {
+    pub chrome: u32,
+    pub border: u32,
+    pub accent: u32,
+    pub terminal_bg: u32,
+    pub terminal_fg: u32,
+    pub terminal_green: u32,
+}
+
+impl UiThemePreset {
+    /// Every curated preset, in display order.
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Obsidian,
+        Self::WarmPaper,
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+    ];
+
+    /// Stable preference identifier persisted in `Preferences::ui_theme_preset`
+    /// and `SharedPreferences::ui_theme_preset`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Obsidian => "obsidian",
+            Self::WarmPaper => "warm_paper",
+            Self::TokyoNight => "tokyo_night",
+            Self::CatppuccinMocha => "catppuccin_mocha",
+            Self::CatppuccinLatte => "catppuccin_latte",
+        }
+    }
+
+    /// Parses a stored preference identifier into a [`UiThemePreset`].
+    #[must_use]
+    pub fn from_id(value: &str) -> Option<Self> {
+        match value.trim() {
+            "default" => Some(Self::Default),
+            "obsidian" => Some(Self::Obsidian),
+            "warm_paper" => Some(Self::WarmPaper),
+            "tokyo_night" => Some(Self::TokyoNight),
+            "catppuccin_mocha" => Some(Self::CatppuccinMocha),
+            "catppuccin_latte" => Some(Self::CatppuccinLatte),
+            _ => None,
+        }
+    }
+
+    /// Fixed polarity for single-polarity presets, or `None` when adaptive (`Default`).
+    #[must_use]
+    pub const fn fixed_appearance(self) -> Option<Appearance> {
+        match self {
+            Self::Default => None,
+            Self::Obsidian | Self::TokyoNight | Self::CatppuccinMocha => Some(Appearance::Dark),
+            Self::WarmPaper | Self::CatppuccinLatte => Some(Appearance::Light),
+        }
+    }
+
+    /// Resolves the window's effective [`Appearance`] for this preset and [`ThemeChoice`].
+    #[must_use]
+    pub fn effective_appearance(self, choice: ThemeChoice, system_dark: bool) -> Appearance {
+        self.fixed_appearance()
+            .unwrap_or_else(|| choice.appearance(system_dark))
+    }
+
+    /// Resolves the concrete shell palette table for `(self, appearance)`.
+    ///
+    /// If a fixed-polarity preset is temporarily asked for the opposite polarity
+    /// (e.g., a light terminal pane drawing its own chrome inside a dark preset window),
+    /// it falls back to the matching default polarity table so contrast stays intact.
+    const fn palette(self, appearance: Appearance) -> &'static PresetPalette {
+        match (self, appearance) {
+            (Self::Default, Appearance::Dark) => &DEFAULT_DARK_PALETTE,
+            (Self::Default, Appearance::Light) => &DEFAULT_LIGHT_PALETTE,
+            (Self::Obsidian, Appearance::Dark) => &OBSIDIAN_PALETTE,
+            (Self::Obsidian, Appearance::Light) => &DEFAULT_LIGHT_PALETTE,
+            (Self::WarmPaper, Appearance::Light) => &WARM_PAPER_PALETTE,
+            (Self::WarmPaper, Appearance::Dark) => &DEFAULT_DARK_PALETTE,
+            (Self::TokyoNight, Appearance::Dark) => &TOKYO_NIGHT_PALETTE,
+            (Self::TokyoNight, Appearance::Light) => &DEFAULT_LIGHT_PALETTE,
+            (Self::CatppuccinMocha, Appearance::Dark) => &CATPPUCCIN_MOCHA_PALETTE,
+            (Self::CatppuccinMocha, Appearance::Light) => &DEFAULT_LIGHT_PALETTE,
+            (Self::CatppuccinLatte, Appearance::Light) => &CATPPUCCIN_LATTE_PALETTE,
+            (Self::CatppuccinLatte, Appearance::Dark) => &DEFAULT_DARK_PALETTE,
+        }
+    }
+
+    /// The window canvas colour (`0xRRGGBB`) for initial window fill before first frame.
+    #[must_use]
+    pub const fn canvas_color(self, appearance: Appearance) -> u32 {
+        self.palette(appearance).canvas
+    }
+
+    /// Linked terminal colour palette used when `terminal_scheme` is `TerminalScheme::FollowApp`.
+    #[must_use]
+    pub fn terminal_palette(self, appearance: Appearance) -> TerminalThemePalette {
+        match self {
+            Self::Default => match appearance {
+                Appearance::Dark => TerminalScheme::Dark.palette(Appearance::Dark),
+                Appearance::Light => TerminalScheme::Light.palette(Appearance::Light),
+            },
+            Self::Obsidian => TerminalThemePalette {
+                foreground: 0xe6_ea_f2,
+                background: 0x0a_0c_10,
+                cursor: 0x76_ba_ff,
+                selection: OBSIDIAN_PALETTE.selection,
+                ansi: [
+                    0x2e_33_3d, 0xf9_96_90, 0x6a_d6_a4, 0xe8_be_6b, 0x76_ba_ff, 0xcf_a2_f5,
+                    0x5c_d0_df, 0xc3_ca_d6, 0x8c_95_a6, 0xff_a8_a2, 0x7c_e5_b3, 0xfd_d1_75,
+                    0x8e_c7_ff, 0xdd_b4_fc, 0x70_e0_ed, 0xf2_f5_fa,
+                ],
+            },
+            Self::WarmPaper => TerminalThemePalette {
+                foreground: 0x26_23_1e,
+                background: 0xfa_f8_f4,
+                cursor: 0x1d_4e_d8,
+                selection: WARM_PAPER_PALETTE.selection,
+                ansi: [
+                    0x3b_38_33, 0xb5_32_30, 0x17_78_3d, 0x8f_5b_00, 0x1a_5f_c2, 0x8a_3d_9c,
+                    0x09_73_80, 0xd8_d3_c9, 0x75_6f_66, 0x94_1b_1e, 0x0a_61_2e, 0x73_48_00,
+                    0x0b_48_a3, 0x70_28_82, 0x04_5d_67, 0xf0_ec_e3,
+                ],
+            },
+            Self::TokyoNight => TerminalScheme::TokyoNight.palette(Appearance::Dark),
+            Self::CatppuccinMocha => TerminalScheme::CatppuccinMocha.palette(Appearance::Dark),
+            Self::CatppuccinLatte => TerminalScheme::CatppuccinLatte.palette(Appearance::Light),
+        }
+    }
+
+    /// Preview swatch colours for the Settings preset picker.
+    #[must_use]
+    pub fn preview(self, window_appearance: Appearance) -> UiThemePresetPreview {
+        let appearance = self.fixed_appearance().unwrap_or(window_appearance);
+        let shell = self.palette(appearance);
+        let term = self.terminal_palette(appearance);
+        UiThemePresetPreview {
+            chrome: shell.chrome,
+            border: shell.border,
+            accent: shell.accent,
+            terminal_bg: term.background,
+            terminal_fg: term.foreground,
+            terminal_green: term.ansi[2],
+        }
+    }
+}
+
+fn resolve_token(token: Token, preset: UiThemePreset, appearance: Appearance) -> (u32, u8) {
+    if let Some(slot) = token.slot {
+        preset.palette(appearance).resolve(slot)
+    } else {
+        let alpha = match appearance {
+            Appearance::Dark => token.dark_alpha,
+            Appearance::Light => token.light_alpha,
+        };
+        (token.value(appearance), alpha)
+    }
+}
+
 /// Resolves a token in the palette the window is being drawn in.
 ///
 /// Views never call `rgb` with a literal; this is the one place a token turns into a
 /// colour.
 pub fn swatch(token: Token) -> Rgba {
     let appearance = appearance();
+    let (value, alpha) = resolve_token(token, ui_theme_preset(), appearance);
     Rgba {
-        a: token.alpha(appearance),
-        ..rgb(token.value(appearance))
+        a: f32::from(alpha) / 100.0,
+        ..rgb(value)
     }
 }
 
@@ -711,7 +1544,23 @@ pub fn swatch(token: Token) -> Rgba {
 /// hide what is beneath it (an input method's composition over terminal text) and
 /// still wear an interaction fill.
 pub fn swatch_over(token: Token, under: Token) -> Rgba {
-    swatch(token.over(under))
+    let preset = ui_theme_preset();
+    let appearance = appearance();
+    let (top_rgb, top_alpha) = resolve_token(token, preset, appearance);
+    if top_alpha >= 100 {
+        return Rgba {
+            a: 1.0,
+            ..rgb(top_rgb)
+        };
+    }
+    let (under_rgb, under_alpha) = resolve_token(under, preset, appearance);
+    let base_rgb = if under_alpha >= 100 {
+        under_rgb
+    } else {
+        let (canvas_rgb, _) = resolve_token(palette::CANVAS, preset, appearance);
+        blend_srgb(under_rgb, under_alpha, canvas_rgb)
+    };
+    rgb(blend_srgb(top_rgb, top_alpha, base_rgb))
 }
 
 /// Which palette the window is drawn in.
@@ -937,13 +1786,24 @@ impl TerminalScheme {
     }
 
     /// Concrete terminal RGB palette for this scheme under `window` appearance.
+    ///
+    /// When `self` is [`Self::FollowApp`], the active [`UiThemePreset`]'s linked
+    /// terminal palette is inherited automatically.
     #[must_use]
     pub fn palette(self, window: Appearance) -> TerminalThemePalette {
+        self.palette_for_preset(ui_theme_preset(), window)
+    }
+
+    /// Pure resolution of this terminal scheme paired with a specific [`UiThemePreset`]
+    /// and `window` appearance.
+    #[must_use]
+    pub fn palette_for_preset(
+        self,
+        preset: UiThemePreset,
+        window: Appearance,
+    ) -> TerminalThemePalette {
         match self {
-            Self::FollowApp => match window {
-                Appearance::Dark => Self::Dark.palette(window),
-                Appearance::Light => Self::Light.palette(window),
-            },
+            Self::FollowApp => preset.terminal_palette(window),
             Self::Dark => TerminalThemePalette {
                 foreground: 0xdd_e0_e5,
                 background: 0x0e_10_14,
@@ -1062,6 +1922,8 @@ thread_local! {
     /// The palette the window is being drawn in; per thread, so tests that each run a
     /// window on their own thread never see another test's choice.
     static APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::Dark) };
+    /// The active linked shell+terminal theme preset for this thread (R1).
+    static UI_THEME_PRESET: std::cell::Cell<UiThemePreset> = const { std::cell::Cell::new(UiThemePreset::Default) };
     /// The palette the terminal grid is drawn in.
     static TERMINAL_APPEARANCE: std::cell::Cell<Appearance> = const { std::cell::Cell::new(Appearance::Dark) };
     /// The active terminal colour theme (may be a named palette beyond Dark/Light).
@@ -1084,6 +1946,17 @@ pub fn appearance() -> Appearance {
 /// Sets the palette the next draws use; the window calls it before drawing.
 pub fn set_appearance(appearance: Appearance) {
     APPEARANCE.with(|current| current.set(appearance));
+}
+
+/// The linked shell+terminal theme preset active for this thread (R1).
+#[must_use]
+pub fn ui_theme_preset() -> UiThemePreset {
+    UI_THEME_PRESET.with(std::cell::Cell::get)
+}
+
+/// Sets the linked shell+terminal theme preset the next draws use.
+pub fn set_ui_theme_preset(preset: UiThemePreset) {
+    UI_THEME_PRESET.with(|current| current.set(preset));
 }
 
 /// The palette the terminal grid is drawn in now.
@@ -1570,12 +2443,16 @@ pub fn terminal_color_in(color: u32, appearance: Appearance) -> u32 {
     }
 }
 
-/// A terminal colour in the current palette (respecting custom terminal colour themes).
+/// A terminal colour in the current palette (respecting linked [`UiThemePreset`] and
+/// explicit [`TerminalScheme`] overrides).
 #[must_use]
 pub fn terminal_color(color: u32) -> u32 {
     let scheme = terminal_scheme();
     match scheme {
-        TerminalScheme::FollowApp => terminal_color_in(color, terminal_appearance()),
+        TerminalScheme::FollowApp => {
+            let pal = ui_theme_preset().terminal_palette(terminal_appearance());
+            terminal_color_in_palette(color, &pal)
+        }
         TerminalScheme::Dark => color,
         TerminalScheme::Light => terminal_color_in(color, Appearance::Light),
         custom => terminal_color_in_palette(color, &custom.palette(appearance())),
@@ -3685,5 +4562,268 @@ mod tests {
         assert!(regular.radius_large() < comfortable.radius_large());
         assert!(compact.radius_xlarge() < regular.radius_xlarge());
         assert!(regular.radius_xlarge() < comfortable.radius_xlarge());
+    }
+
+    #[test]
+    fn all_six_ui_theme_presets_pass_wcag_aa_and_layer_monotonicity() {
+        use super::{Appearance, TerminalScheme, UiThemePreset, blend_srgb};
+
+        assert_eq!(UiThemePreset::ALL.len(), 6);
+        assert_eq!(UiThemePreset::from_id("unknown_preset"), None);
+        assert_eq!(UiThemePreset::from_id(""), None);
+        for preset in UiThemePreset::ALL {
+            assert_eq!(UiThemePreset::from_id(preset.id()), Some(preset));
+        }
+
+        // All 7 concrete (preset, appearance) shell palettes.
+        let concrete: [(&str, UiThemePreset, Appearance); 7] = [
+            ("default/dark", UiThemePreset::Default, Appearance::Dark),
+            ("default/light", UiThemePreset::Default, Appearance::Light),
+            ("obsidian", UiThemePreset::Obsidian, Appearance::Dark),
+            ("warm_paper", UiThemePreset::WarmPaper, Appearance::Light),
+            ("tokyo_night", UiThemePreset::TokyoNight, Appearance::Dark),
+            (
+                "catppuccin_mocha",
+                UiThemePreset::CatppuccinMocha,
+                Appearance::Dark,
+            ),
+            (
+                "catppuccin_latte",
+                UiThemePreset::CatppuccinLatte,
+                Appearance::Light,
+            ),
+        ];
+
+        for (label, preset, appearance) in concrete {
+            let p = preset.palette(appearance);
+            let layers = [
+                ("canvas", p.canvas),
+                ("chrome", p.chrome),
+                ("surface", p.surface),
+                ("card", p.card),
+                ("raised", p.raised),
+                ("overlay", p.overlay),
+            ];
+            let veils = [
+                ("hover", p.surface_hover),
+                ("selected", p.surface_selected),
+                ("pressed", p.surface_pressed),
+            ];
+
+            // 1. Surface-layer luminance monotonicity.
+            let lum = contrast::relative_luminance;
+            match appearance {
+                Appearance::Dark => {
+                    assert!(
+                        lum(p.canvas) < lum(p.surface)
+                            && lum(p.surface) < lum(p.raised)
+                            && lum(p.raised) < lum(p.overlay),
+                        "{label}: dark surface layers must climb monotonically"
+                    );
+                    assert_eq!(p.chrome, p.surface, "{label}: chrome matches surface");
+                    assert!(
+                        lum(p.surface_sunken) < lum(p.surface),
+                        "{label}: sunken well must sit below surface"
+                    );
+                }
+                Appearance::Light => {
+                    assert!(
+                        lum(p.surface) < lum(p.canvas)
+                            && lum(p.canvas) < lum(p.raised)
+                            && lum(p.overlay) > lum(p.canvas),
+                        "{label}: light layers must step surface < canvas < raised/overlay"
+                    );
+                    assert!(
+                        lum(p.surface_sunken) < lum(p.card),
+                        "{label}: light sunken well must sit below card"
+                    );
+                }
+            }
+            // Subtle hairline sits strictly between card and border.
+            let card_lum = lum(p.card);
+            let subtle_diff = (card_lum - lum(p.border_subtle)).abs();
+            let border_diff = (card_lum - lum(p.border)).abs();
+            assert!(
+                subtle_diff > 0.0 && subtle_diff < border_diff,
+                "{label}: subtle hairline must sit between card and border"
+            );
+
+            // 2. Build all surfaces: resting layers, sunken well, and every veil on every layer.
+            let mut all_surfaces: Vec<(String, u32)> =
+                layers.iter().map(|(n, v)| ((*n).to_owned(), *v)).collect();
+            all_surfaces.push(("surface_sunken".to_owned(), p.surface_sunken));
+            for (vname, (vrgb, valpha)) in veils {
+                for (lname, lrgb) in layers {
+                    let blended = blend_srgb(vrgb, valpha, lrgb);
+                    all_surfaces.push((format!("{vname} on {lname}"), blended));
+                    let step = contrast::ratio(blended, lrgb);
+                    assert!(
+                        step >= FILL_STEP,
+                        "{label}: {vname} on {lname} step {step:.3}:1 below {FILL_STEP}:1"
+                    );
+                }
+            }
+
+            // 3. Body, muted, accent, status, and syntax tokens >= 4.5:1 on every surface;
+            //    focus ring >= 3.0:1 on every surface.
+            let text_tokens = [
+                ("text_primary", p.text_primary),
+                ("text_secondary", p.text_secondary),
+                ("text_muted", p.text_muted),
+                ("accent", p.accent),
+                ("positive", p.positive),
+                ("warning", p.warning),
+                ("danger", p.danger),
+                ("info", p.info),
+                ("planned", p.planned),
+                ("syntax_keyword", p.syntax_keyword),
+                ("syntax_string", p.syntax_string),
+                ("syntax_comment", p.syntax_comment),
+                ("syntax_number", p.syntax_number),
+                ("syntax_variable", p.syntax_variable),
+                ("syntax_key", p.syntax_key),
+                ("syntax_flag", p.syntax_flag),
+            ];
+            for (sname, srgb) in &all_surfaces {
+                for (tname, trgb) in text_tokens {
+                    let ratio = contrast::ratio(trgb, *srgb);
+                    assert!(
+                        ratio >= BODY,
+                        "{label}: {tname} ({trgb:06x}) on {sname} ({srgb:06x}) is {ratio:.2}:1 < {BODY}:1"
+                    );
+                }
+                let focus_ratio = contrast::ratio(p.focus_ring, *srgb);
+                assert!(
+                    focus_ratio >= GRAPHIC,
+                    "{label}: focus_ring on {sname} is {focus_ratio:.2}:1 < {GRAPHIC}:1"
+                );
+            }
+
+            // 4. Placeholder >= 3.0:1 on every resting layer and clearly below muted.
+            for (lname, lrgb) in layers {
+                let ph = contrast::ratio(p.text_placeholder, lrgb);
+                let mu = contrast::ratio(p.text_muted, lrgb);
+                assert!(
+                    ph >= GRAPHIC,
+                    "{label}: placeholder on {lname} is {ph:.2}:1 < {GRAPHIC}:1"
+                );
+                assert!(
+                    mu / ph >= 1.4,
+                    "{label}: placeholder too close to muted on {lname} ({mu:.2}/{ph:.2})"
+                );
+            }
+
+            // 5. Status tints, accent buttons, disabled, loading, and switch tracks.
+            for (pair_name, fg, bg, floor) in [
+                ("positive on tint", p.positive, p.positive_tint, BODY),
+                ("warning on tint", p.warning, p.warning_tint, BODY),
+                ("danger on tint", p.danger, p.danger_tint, BODY),
+                ("info on tint", p.info, p.info_tint, BODY),
+                ("on_accent on accent", p.on_accent, p.accent, BODY),
+                (
+                    "on_accent on accent_hover",
+                    p.on_accent,
+                    p.accent_hover,
+                    BODY,
+                ),
+                (
+                    "on_accent on accent_pressed",
+                    p.on_accent,
+                    p.accent_pressed,
+                    BODY,
+                ),
+                (
+                    "accent_on_tint on accent_tint",
+                    p.accent_on_tint,
+                    p.accent_tint,
+                    BODY,
+                ),
+                (
+                    "on_danger on danger_solid",
+                    p.on_danger,
+                    p.danger_solid,
+                    BODY,
+                ),
+                (
+                    "disabled_text on disabled_surface",
+                    p.disabled_text,
+                    p.disabled_surface,
+                    GRAPHIC,
+                ),
+                (
+                    "loading_fill on loading_track",
+                    p.loading_fill,
+                    p.loading_track,
+                    GRAPHIC,
+                ),
+                ("knob on track_off", p.knob, p.track_off, GRAPHIC),
+                (
+                    "knob on track_off_hover",
+                    p.knob,
+                    p.track_off_hover,
+                    GRAPHIC,
+                ),
+                ("knob on track_on", p.knob, p.track_on, GRAPHIC),
+                ("knob on track_on_hover", p.knob, p.track_on_hover, GRAPHIC),
+            ] {
+                let ratio = contrast::ratio(fg, bg);
+                assert!(
+                    ratio >= floor,
+                    "{label}: {pair_name} ({fg:06x}/{bg:06x}) is {ratio:.2}:1 < {floor}:1"
+                );
+            }
+
+            // 6. Linked terminal palette meets WCAG AA body contrast.
+            let term = preset.terminal_palette(appearance);
+            assert!(
+                contrast::ratio(term.foreground, term.background) >= BODY,
+                "{label}: linked terminal fg/bg contrast below {BODY}:1"
+            );
+            if preset == UiThemePreset::WarmPaper {
+                for slot in (1..=6).chain(9..=14) {
+                    let lc = apca(term.ansi[slot], term.background);
+                    assert!(
+                        lc >= 60.0,
+                        "warm_paper terminal ANSI[{slot}] Lc {lc:.1} < 60"
+                    );
+                }
+            }
+        }
+
+        // 7. FollowApp inherits active UiThemePreset linked terminal palette; explicit overrides win.
+        super::set_ui_theme_preset(UiThemePreset::TokyoNight);
+        super::set_appearance(Appearance::Dark);
+        super::set_terminal_scheme(TerminalScheme::FollowApp, Appearance::Dark);
+        assert_eq!(
+            super::terminal_palette_now(),
+            TerminalScheme::TokyoNight.palette(Appearance::Dark)
+        );
+        assert_eq!(
+            super::terminal_color(0x0e_10_14),
+            TerminalScheme::TokyoNight
+                .palette(Appearance::Dark)
+                .background
+        );
+        assert_eq!(
+            super::swatch(palette::CANVAS),
+            gpui::rgb(super::TOKYO_NIGHT_PALETTE.canvas)
+        );
+        // Explicit terminal scheme overrides the linked preset palette.
+        super::set_terminal_scheme(TerminalScheme::Dracula, Appearance::Dark);
+        assert_eq!(
+            super::terminal_palette_now(),
+            TerminalScheme::Dracula.palette(Appearance::Dark)
+        );
+        assert_eq!(
+            super::terminal_color(0x0e_10_14),
+            TerminalScheme::Dracula.palette(Appearance::Dark).background
+        );
+        // Opposite-polarity temporary chrome inside a dark preset stays light & legible.
+        super::set_appearance(Appearance::Light);
+        assert_eq!(super::swatch(palette::CANVAS), gpui::rgb(light::CANVAS));
+        // Reset thread-locals for other tests.
+        super::set_ui_theme_preset(UiThemePreset::Default);
+        super::set_appearance(Appearance::Dark);
+        super::set_terminal_scheme(TerminalScheme::FollowApp, Appearance::Dark);
     }
 }

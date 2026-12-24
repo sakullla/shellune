@@ -628,7 +628,7 @@ fn chip_frame(tone: Tone, metrics: Metrics) -> Div {
         .items_center()
         .gap(metrics.space(spacing::NARROW))
         .h(metrics.text_scale(CHIP_HEIGHT))
-        .px(metrics.scale(spacing::TIGHT))
+        .px(metrics.space(spacing::TIGHT))
         .rounded_full()
         .bg(tone.chip_background())
         .border_1()
@@ -666,7 +666,7 @@ fn tag_frame(metrics: Metrics) -> Div {
         .flex_none()
         .items_center()
         .h(metrics.text_scale(CHIP_HEIGHT))
-        .px(metrics.scale(spacing::TIGHT))
+        .px(metrics.space(spacing::TIGHT))
         .rounded_full()
         .bg(theme::swatch(palette::SURFACE_SELECTED))
         .text_size(metrics.caption_size())
@@ -1150,7 +1150,7 @@ pub fn segment(label: impl Into<SharedString>, selected: bool, metrics: Metrics)
         .flex_none()
         .items_center()
         .h(metrics.compact_control_height())
-        .px(metrics.scale(spacing::TIGHT + spacing::HALF))
+        .px(metrics.space(spacing::TIGHT + spacing::HALF))
         .rounded(metrics.radius_small())
         .text_size(metrics.label_size())
         .cursor_pointer()
@@ -1258,7 +1258,7 @@ pub(crate) fn settings_row_content_cap(metrics: Metrics) -> Pixels {
 /// Border-box floor for one [`segment`], capped so it still fits in the track.
 pub(crate) fn segment_reserved_width(label: &str, metrics: Metrics) -> Pixels {
     let text = reserved_text_width(label, metrics.label_size());
-    let padding = metrics.scale(spacing::TIGHT + spacing::HALF) * 2.0;
+    let padding = metrics.space(spacing::TIGHT + spacing::HALF) * 2.0;
     let border = px(HAIRLINE_WIDTH) * 2.0;
     let track_pad = metrics.space(spacing::HALF) * 2.0;
     let track_border = px(HAIRLINE_WIDTH) * 2.0;

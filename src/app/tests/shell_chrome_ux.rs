@@ -1820,3 +1820,133 @@ async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestA
     });
     assert!(!vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id_a)));
 }
+
+#[gpui::test]
+fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, vcx) = chrome_window(
+        cx,
+        size(px(1280.0), px(800.0)),
+        Locale::English,
+        Zoom::Regular,
+    );
+    redraw(vcx);
+
+    // 1. Home card uses unified inset-sheet framing (home.card + sheet.corners).
+    assert!(
+        vcx.debug_bounds("home.card").is_some(),
+        "home.card must render"
+    );
+    assert!(
+        vcx.debug_bounds("sheet.corners").is_some(),
+        "home.card must use unified workspace_inset_sheet framing with sheet.corners"
+    );
+
+    // 2. At Zoom::Compact (90%) + UiDensity::Compact, every Home card tool button
+    //    stays >= 24px (HIT_TARGET) in both dimensions.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.set_zoom_for_test(theme::Zoom::Compact, cx);
+            v.set_ui_density_for_test(theme::UiDensity::Compact, cx);
+        });
+    });
+    redraw(vcx);
+    let floor = px(theme::HIT_TARGET);
+    for selector in [
+        "hosts.connect.0",
+        "hosts.edit.0",
+        "hosts.duplicate.0",
+        "hosts.delete.0",
+    ] {
+        let bounds = bounds_of(vcx, selector);
+        assert!(
+            bounds.size.height >= floor && bounds.size.width >= floor,
+            "{selector} dropped below 24px floor at 90% Compact: {bounds:?}"
+        );
+    }
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.set_zoom_for_test(theme::Zoom::Regular, cx);
+            v.set_ui_density_for_test(theme::UiDensity::Regular, cx);
+        });
+    });
+
+    // 3. Unknown saved ui_theme_preset falls back cleanly to Default with recoverable notice.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.apply_preferences_for_test(
+                shellune_storage::Preferences {
+                    ui_theme_preset: Some("nonexistent_future_theme".to_owned()),
+                    ..shellune_storage::Preferences::default()
+                },
+                cx,
+            );
+        });
+    });
+    redraw(vcx);
+    vcx.update(|_window, app| {
+        let v = view.read(app);
+        assert_eq!(v.ui_theme_preset(), theme::UiThemePreset::Default);
+        assert_eq!(
+            v.theme_preset_fallback_notice(),
+            Some("nonexistent_future_theme")
+        );
+    });
+
+    // 4. Open Settings -> Appearance: verify fallback notice & all 6 preset tiles,
+    //    select Tokyo Night, verify linked terminal palette inherits Tokyo Night when
+    //    terminal_scheme is FollowApp, and explicit override (Dracula) still wins.
+    click(vcx, "nav.settings");
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("settings.theme.preset.fallback").is_some(),
+        "Settings Appearance must display recoverable fallback notice for unknown preset"
+    );
+    for selector in [
+        "settings.theme.preset.default",
+        "settings.theme.preset.obsidian",
+        "settings.theme.preset.warm_paper",
+        "settings.theme.preset.tokyo_night",
+        "settings.theme.preset.catppuccin_mocha",
+        "settings.theme.preset.catppuccin_latte",
+    ] {
+        assert!(
+            vcx.debug_bounds(selector).is_some(),
+            "missing preset tile {selector}"
+        );
+    }
+    click(vcx, "settings.theme.preset.tokyo_night");
+    redraw(vcx);
+    vcx.update(|_window, app| {
+        let v = view.read(app);
+        assert_eq!(v.ui_theme_preset(), theme::UiThemePreset::TokyoNight);
+        assert_eq!(v.theme_preset_fallback_notice(), None);
+        assert_eq!(v.terminal_scheme(), theme::TerminalScheme::FollowApp);
+    });
+    assert_eq!(
+        theme::terminal_palette_now(),
+        theme::TerminalScheme::TokyoNight.palette(theme::Appearance::Dark),
+        "FollowApp terminal must inherit Tokyo Night linked palette"
+    );
+
+    // Explicit terminal_scheme override continues to work independently of UiThemePreset.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.set_terminal_scheme(theme::TerminalScheme::Dracula, cx);
+        });
+    });
+    redraw(vcx);
+    assert_eq!(
+        theme::terminal_palette_now(),
+        theme::TerminalScheme::Dracula.palette(theme::Appearance::Dark),
+        "explicit terminal_scheme override must override linked UiThemePreset terminal palette"
+    );
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.set_ui_theme_preset_for_test(theme::UiThemePreset::Default, cx);
+            v.set_terminal_scheme(theme::TerminalScheme::FollowApp, cx);
+        });
+    });
+    redraw(vcx);
+}

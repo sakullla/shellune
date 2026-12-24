@@ -23,7 +23,7 @@ use crate::app::icons::Icon;
 use crate::app::layout::{Direction, LayoutNotice, Node};
 use crate::app::nav::Destination;
 use crate::app::terminal::FOCUS_EXIT_BAR_HEIGHT;
-use crate::app::theme::{self, Tone, palette, radius, spacing};
+use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::view::{ShelluneView, SplitDrag};
 
 /// The width of the band between two split panes that the pointer drags, before scaling (R4).
@@ -1203,8 +1203,8 @@ impl ShelluneView {
             column = column.child(
                 div()
                     .flex_none()
-                    .px(metrics.scale(spacing::SNUG))
-                    .pt(metrics.scale(spacing::TIGHT))
+                    .px(metrics.space(spacing::SNUG))
+                    .pt(metrics.space(spacing::TIGHT))
                     .child(self.notice_line(reason.clone(), Tone::Danger)),
             );
         }
@@ -1275,11 +1275,11 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .justify_center()
-                    .px(metrics.scale(spacing::SNUG))
-                    .pt(metrics.scale(spacing::SNUG))
+                    .px(metrics.space(spacing::SNUG))
+                    .pt(metrics.space(spacing::SNUG))
                     // Room for the card's floating shadow: the page under it is painted
                     // after it and would cut the shadow off in a hard line (R6).
-                    .pb(px(spacing::LOOSE))
+                    .pb(metrics.space(spacing::LOOSE))
                     .child(notice),
             );
         }
@@ -1341,8 +1341,8 @@ impl ShelluneView {
             .flex()
             .items_start()
             .justify_center()
-            .pt(metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::BASE))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::BASE))
             .h(metrics.scale(FOCUS_EXIT_BAR_HEIGHT))
             .child(
                 div()
@@ -1354,7 +1354,7 @@ impl ShelluneView {
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .items_center()
-                    .rounded(px(radius::MEDIUM))
+                    .rounded(metrics.radius_medium())
                     .bg(theme::faded(theme::swatch(palette::CHROME), 0.92))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER_STRONG))
@@ -1383,7 +1383,7 @@ impl ShelluneView {
                     .absolute()
                     .top_0()
                     .right_0()
-                    .pr(metrics.scale(spacing::TIGHT))
+                    .pr(metrics.space(spacing::TIGHT))
                     .flex()
                     .justify_end()
                     .child(zone),
@@ -1434,15 +1434,15 @@ impl ShelluneView {
         Some(
             div()
                 .absolute()
-                .bottom(metrics.scale(spacing::TIGHT))
-                .right(metrics.scale(spacing::TIGHT))
+                .bottom(metrics.space(spacing::TIGHT))
+                .right(metrics.space(spacing::TIGHT))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .flex()
                 .items_center()
-                .rounded(px(radius::MEDIUM))
+                .rounded(metrics.radius_medium())
                 .bg(theme::faded(theme::swatch(palette::CHROME), 0.92))
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER_STRONG))
@@ -1542,7 +1542,7 @@ impl ShelluneView {
                     .min_h_0()
                     .max_h_full()
                     .overflow_y_scroll()
-                    .p(metrics.scale(spacing::BASE))
+                    .p(metrics.space(spacing::BASE))
                     .children(card),
             )
     }
@@ -2291,9 +2291,9 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .h(metrics.hit_target().max(metrics.space(PANE_HEAD_HEIGHT)))
-            .px(metrics.scale(spacing::TIGHT))
+            .px(metrics.space(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             // The active pane is marked by its own fill and an accent bar, not only by
@@ -2545,8 +2545,8 @@ impl ShelluneView {
             .flex_1()
             .items_center()
             .justify_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
+            .p(metrics.space(spacing::SNUG))
             .debug_selector(|| "pane.pending".to_owned())
             .child(
                 div()
@@ -2554,8 +2554,8 @@ impl ShelluneView {
                     .items_center()
                     .justify_center()
                     .size(metrics.scale(PENDING_EMBLEM_SIZE))
-                    .mb(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::MEDIUM))
+                    .mb(metrics.space(spacing::HAIRLINE))
+                    .rounded(metrics.radius_medium())
                     .bg(theme::swatch(palette::ACCENT_TINT))
                     .child(crate::app::icons::icon(
                         Icon::Terminal,
@@ -2567,7 +2567,7 @@ impl ShelluneView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
                             .text_size(metrics.title_size())
@@ -2592,7 +2592,7 @@ impl ShelluneView {
             .child(
                 div()
                     .max_w(metrics.scale(PENDING_WORDS_MAX_WIDTH))
-                    .mb(metrics.scale(spacing::HAIRLINE))
+                    .mb(metrics.space(spacing::HAIRLINE))
                     .text_size(metrics.label_size())
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .text_center()
@@ -2612,7 +2612,7 @@ impl ShelluneView {
         card.child(
             div()
                 .flex()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .when(!missing, |row| {
                     // The click hands over its window, so a local shell that starts
                     // here takes the keyboard at once, as one started anywhere else
@@ -2697,7 +2697,9 @@ impl ShelluneView {
         .when_some(focus, |frame, focus| frame.track_focus(&focus))
         // A waiting tab the keyboard is on wears the same focus ring as a live one:
         // the current tab shows its close button anyway (R2).
-        .when(keyboard_on, |frame| super::tab_focus_ring(frame, index))
+        .when(keyboard_on, |frame| {
+            super::tab_focus_ring(frame, index, metrics)
+        })
         .on_key_down(
             cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
                 this.tab_key(index, event, window, cx);
@@ -2833,8 +2835,8 @@ impl ShelluneView {
                 .ceil()
         };
         let icon = metrics.scale(TAB_PANES_ICON);
-        let pad = metrics.scale(spacing::HALF + 1.0);
-        let gap = metrics.scale(spacing::HALF);
+        let pad = metrics.space(spacing::HALF + 1.0);
+        let gap = metrics.space(spacing::HALF);
         let room = icon + gap + digits_width + pad * 2.0 + metrics.scale(super::TAB_BODY_GAP);
         let badge = div()
             .id(("session.tab.panes", index))
@@ -2845,7 +2847,7 @@ impl ShelluneView {
             .gap(gap)
             .h(metrics.scale(TAB_PANES_HEIGHT))
             .px(pad)
-            .rounded(px(radius::SMALL))
+            .rounded(metrics.radius_small())
             .bg(theme::swatch(palette::SURFACE_SELECTED))
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_SECONDARY))

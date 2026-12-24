@@ -20,6 +20,17 @@ locale_table! {
         density_compact: "Compact", "紧凑";
         density_regular: "Regular", "标准";
         density_comfortable: "Comfortable", "宽松";
+        theme_preset_label: "Theme preset", "联动主题预设";
+        theme_preset_hint: "Coordinates window chrome, panels, syntax highlighting, and terminals when terminal scheme is set to Follow app.", "统一协调窗体壳层、面板、代码高亮与终端配色（终端配色设为跟随应用时自动联动）。";
+        theme_preset_default: "Default", "默认";
+        theme_preset_obsidian: "Obsidian", "曜石黑";
+        theme_preset_warm_paper: "Warm Paper", "暖纸白";
+        theme_preset_tokyo_night: "Tokyo Night", "东京夜";
+        theme_preset_catppuccin_mocha: "Catppuccin Mocha", "摩卡深";
+        theme_preset_catppuccin_latte: "Catppuccin Latte", "拿铁浅";
+        theme_preset_adaptive: "Adaptive", "自适应";
+        theme_preset_fallback_title: "Unknown theme preset reset to Default", "未知主题预设已回退为默认主题";
+        theme_preset_fallback_detail: "Saved theme preset \"{id}\" is not recognized by this build. Default theme is active; pick any preset in Appearance to save a new choice.", "此版本无法识别已保存的主题预设“{id}”，已自动回退为默认主题；可在外观设置中重新选择并保存。";
 
         // R2: Unified collapsible left workbench sidebar & quick host tree
         sidebar_toggle_tooltip: "Toggle workbench sidebar", "切换左侧工作台栏";

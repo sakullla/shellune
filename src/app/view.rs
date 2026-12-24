@@ -638,9 +638,9 @@ impl Render for FileDragLabel {
         // pass, so it reads the zoom the window drew with.
         let metrics = theme::metrics();
         div()
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HAIRLINE))
-            .rounded(px(radius::SMALL))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
+            .rounded(metrics.radius_small())
             .bg(theme::swatch(palette::RAISED))
             .border_1()
             .border_color(theme::swatch(palette::BORDER_STRONG))
@@ -665,7 +665,7 @@ fn files_actions_width(metrics: Metrics, source: FileSource) -> gpui::Pixels {
         FileSource::Local => 3.0,
     };
     let slot = f32::from(metrics.hit_target());
-    let gap = f32::from(metrics.scale(spacing::HALF));
+    let gap = f32::from(metrics.space(spacing::HALF));
     px(slot * slots + gap * (slots - 1.0))
 }
 
@@ -1950,6 +1950,12 @@ pub struct ShelluneView {
     catalog_held: bool,
     /// What the user chose for the palette.
     theme_choice: theme::ThemeChoice,
+    /// Linked shell+terminal theme preset (R1).
+    ui_theme_preset: theme::UiThemePreset,
+    /// Persisted `ui_theme_preset` preference value (`None` when unset / default-unset).
+    ui_theme_preset_pref: Option<String>,
+    /// Unrecognized `ui_theme_preset` ID that fell back to `Default` on load (recoverable notice).
+    theme_preset_fallback_notice: Option<String>,
     /// The terminal's palette: the window's, or always dark/light or a named theme (R7).
     terminal_scheme: theme::TerminalScheme,
     /// Preferred monospace terminal font family (`None` = platform default) (R7).
@@ -4838,6 +4844,9 @@ impl ShelluneView {
             #[cfg(test)]
             desktop_starts: 0,
             theme_choice: theme::ThemeChoice::default(),
+            ui_theme_preset: theme::UiThemePreset::default(),
+            ui_theme_preset_pref: None,
+            theme_preset_fallback_notice: None,
             terminal_scheme: theme::TerminalScheme::default(),
             terminal_font_family: None,
             terminal_cjk_font_family: None,
@@ -4999,6 +5008,37 @@ impl ShelluneView {
         }) {
             self.workspace.set_locale(locale);
         }
+        match saved.ui_theme_preset() {
+            None => {
+                self.ui_theme_preset = theme::UiThemePreset::Default;
+                self.ui_theme_preset_pref = None;
+                self.theme_preset_fallback_notice = None;
+            }
+            Some(raw) => match theme::UiThemePreset::from_id(raw) {
+                Some(preset) => {
+                    self.ui_theme_preset = preset;
+                    self.ui_theme_preset_pref = Some(preset.id().to_owned());
+                    self.theme_preset_fallback_notice = None;
+                }
+                None => {
+                    self.ui_theme_preset = theme::UiThemePreset::Default;
+                    self.ui_theme_preset_pref = None;
+                    let already_noticed = self.theme_preset_fallback_notice.as_deref() == Some(raw);
+                    self.theme_preset_fallback_notice = Some(raw.to_owned());
+                    if !already_noticed {
+                        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                        let detail = wb.theme_preset_fallback_detail.replace("{id}", raw);
+                        self.toast(
+                            Tone::Warning,
+                            wb.theme_preset_fallback_title,
+                            Some(detail),
+                            cx,
+                        );
+                    }
+                }
+            },
+        }
+        theme::set_ui_theme_preset(self.ui_theme_preset);
         // A size this build no longer offers - 200% used to be one - is not half
         // applied: launch, restore and the sync read all land on 100%, so a window that
         // is already at 90% or 115% does not keep it when the file says 200.
@@ -5281,6 +5321,7 @@ impl ShelluneView {
     fn preferences_match_non_keymap(&self, prefs: &shellune_storage::Preferences) -> bool {
         let shellune_storage::Preferences {
             theme,
+            ui_theme_preset,
             language,
             text_size,
             ui_density,
@@ -5386,6 +5427,7 @@ impl ShelluneView {
         let attention = self.workspace.attention_settings();
         let notify = self.workspace.notify_settings();
         theme.as_deref() == Some(expected_theme)
+            && *ui_theme_preset == self.ui_theme_preset_pref
             && language.as_deref() == Some(expected_language)
             && *text_size == Some(zoom_percent(self.workspace.zoom()))
             && *ui_density == self.ui_density_pref
@@ -5466,6 +5508,7 @@ impl ShelluneView {
                 }
                 .to_owned(),
             ),
+            ui_theme_preset: self.ui_theme_preset_pref.clone(),
             language: Some(
                 match self.workspace.locale() {
                     Locale::English => "en",
@@ -6463,7 +6506,7 @@ impl ShelluneView {
                 let pos = gpui::point(
                     (self.viewport_width
                         - metrics.scale(overlays::HOST_MENU_WIDTH + spacing::WIDE))
-                    .max(metrics.scale(spacing::WIDE)),
+                    .max(metrics.space(spacing::WIDE)),
                     metrics.header_height() + metrics.scale(KEYBOARD_HOST_MENU_TOP),
                 );
                 self.open_host_menu_at(id, pos, window, cx);
@@ -6545,7 +6588,7 @@ impl ShelluneView {
                     let pos = gpui::point(
                         (self.viewport_width
                             - metrics.scale(overlays::HOST_MENU_WIDTH + spacing::WIDE))
-                        .max(metrics.scale(spacing::WIDE)),
+                        .max(metrics.space(spacing::WIDE)),
                         metrics.header_height() + metrics.scale(KEYBOARD_HOST_MENU_TOP),
                     );
                     self.open_host_menu_at(id, pos, window, cx);
@@ -10609,7 +10652,7 @@ impl ShelluneView {
             if !active.is_empty() {
                 list = list.child(
                     div()
-                        .pt(metrics.scale(spacing::HAIRLINE))
+                        .pt(metrics.space(spacing::HAIRLINE))
                         .text_size(metrics.caption_size())
                         .font_weight(metrics.medium_weight())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -10656,10 +10699,10 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
+            .gap(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::TIGHT))
+            .rounded(metrics.radius_medium())
             .bg(theme::swatch(palette::CHROME))
             .border_1()
             .border_color(theme::swatch(palette::BORDER))
@@ -10702,9 +10745,9 @@ impl ShelluneView {
         let body = div()
             .flex()
             .flex_col()
-            .px(metrics.scale(spacing::LOOSE))
-            .pt(metrics.scale(spacing::TIGHT))
-            .pb(metrics.scale(spacing::BASE))
+            .px(metrics.space(spacing::LOOSE))
+            .pt(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::BASE))
             .child(list)
             .into_any_element();
         let [cancel, confirm] = actions;
@@ -11388,6 +11431,33 @@ impl ShelluneView {
         self.set_theme(choice, cx);
     }
 
+    /// Sets the linked shell+terminal theme preset through the real window path, for tests.
+    #[cfg(test)]
+    pub fn set_ui_theme_preset_for_test(
+        &mut self,
+        preset: theme::UiThemePreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_ui_theme_preset(preset, cx);
+    }
+
+    /// Applies a `Preferences` payload through the real restore path, for tests.
+    #[cfg(test)]
+    pub fn apply_preferences_for_test(
+        &mut self,
+        saved: shellune_storage::Preferences,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_preferences(saved, None, cx);
+    }
+
+    /// The unrecognized saved theme preset ID that fell back to Default, when any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn theme_preset_fallback_notice(&self) -> Option<&str> {
+        self.theme_preset_fallback_notice.as_deref()
+    }
+
     /// Sets the zoom level through the real workspace path, for tests.
     #[cfg(test)]
     pub fn set_zoom_for_test(&mut self, zoom: theme::Zoom, cx: &mut Context<Self>) {
@@ -11745,7 +11815,7 @@ impl ShelluneView {
         if !rules.is_empty() && !active.is_empty() {
             list = list.child(
                 div()
-                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .pt(metrics.space(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
                     .font_weight(metrics.medium_weight())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -11757,7 +11827,7 @@ impl ShelluneView {
             if !active.is_empty() || !rules.is_empty() {
                 list = list.child(
                     div()
-                        .pt(metrics.scale(spacing::HAIRLINE))
+                        .pt(metrics.space(spacing::HAIRLINE))
                         .text_size(metrics.caption_size())
                         .font_weight(metrics.medium_weight())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -18861,7 +18931,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .w_full()
-            .gap(metrics.scale(spacing::SNUG + 2.0))
+            .gap(metrics.space(spacing::SNUG + 2.0))
             .debug_selector(|| "quick.panel".to_owned())
             .child(self.remote_field(
                 SharedString::from("quick.address"),
@@ -18871,7 +18941,7 @@ impl ShelluneView {
             .child(
                 div()
                     .flex()
-                    .gap(metrics.scale(spacing::SNUG))
+                    .gap(metrics.space(spacing::SNUG))
                     .child(
                         div()
                             .w(metrics.scale(QUICK_PORT_WIDTH))
@@ -18946,7 +19016,7 @@ impl ShelluneView {
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(self.text_button(
                     SharedString::from("quick.cancel"),
                     strings.host_cancel,
@@ -18988,7 +19058,7 @@ impl ShelluneView {
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "attempt.others".to_owned())
             .child(components::section_label(strings.attempt_others, metrics));
         for (index, id) in others {
@@ -19059,7 +19129,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .w_full()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .debug_selector(|| "remote.panel".to_owned());
         let forward_only = self
             .active_forward_dial
@@ -19108,8 +19178,8 @@ impl ShelluneView {
             };
             column = column.child(
                 components::banner(Tone::Warning, metrics)
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::SNUG))
                     .debug_selector(move || {
                         if is_additional {
                             "remote.trust.additional".to_owned()
@@ -19139,14 +19209,14 @@ impl ShelluneView {
                             .items_start()
                             .justify_between()
                             .w_full()
-                            .gap(metrics.scale(spacing::SNUG))
+                            .gap(metrics.space(spacing::SNUG))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(metrics.scale(spacing::TIGHT))
+                                    .gap(metrics.space(spacing::TIGHT))
                                     .child(self.trust_line(
                                         strings.trust_algorithm,
                                         "remote.trust.algorithm",
@@ -19168,8 +19238,8 @@ impl ShelluneView {
                                             .items_center()
                                             .w_full()
                                             .justify_end()
-                                            .pt(metrics.scale(spacing::HAIRLINE))
-                                            .gap(metrics.scale(spacing::TIGHT))
+                                            .pt(metrics.space(spacing::HAIRLINE))
+                                            .gap(metrics.space(spacing::TIGHT))
                                             .child(self.text_button(
                                                 SharedString::from("remote.trust.reject"),
                                                 strings.trust_reject,
@@ -19192,7 +19262,7 @@ impl ShelluneView {
                                         .flex()
                                         .flex_col()
                                         .flex_none()
-                                        .gap(metrics.scale(spacing::HAIRLINE))
+                                        .gap(metrics.space(spacing::HAIRLINE))
                                         .child(
                                             div()
                                                 .text_size(metrics.caption_size())
@@ -19201,8 +19271,8 @@ impl ShelluneView {
                                         )
                                         .child(
                                             div()
-                                                .p(metrics.scale(spacing::HAIRLINE))
-                                                .rounded(px(radius::SMALL))
+                                                .p(metrics.space(spacing::HAIRLINE))
+                                                .rounded(metrics.radius_small())
                                                 .bg(theme::swatch(palette::CANVAS))
                                                 .border_1()
                                                 .border_color(theme::swatch(palette::BORDER))
@@ -19227,8 +19297,8 @@ impl ShelluneView {
             let command = command.to_owned();
             column = column.child(
                 components::banner(Tone::Warning, metrics)
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::SNUG))
                     .debug_selector(|| "remote.proxy".to_owned())
                     .child(
                         div()
@@ -19257,7 +19327,7 @@ impl ShelluneView {
                             .items_center()
                             .w_full()
                             .justify_end()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .child(self.text_button(
                                 SharedString::from("remote.proxy.refuse"),
                                 strings.remote_proxy_refuse,
@@ -19286,8 +19356,8 @@ impl ShelluneView {
             let instructions = challenge.instructions.clone();
             let prompts = challenge.prompts.clone();
             let mut card = components::banner(Tone::Warning, metrics)
-                .gap(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::SNUG))
+                .gap(metrics.space(spacing::TIGHT))
+                .py(metrics.space(spacing::SNUG))
                 .debug_selector(|| "remote.challenge".to_owned())
                 .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
                     if event.keystroke.key.as_str() == "escape" {
@@ -19338,7 +19408,7 @@ impl ShelluneView {
                             .flex()
                             .flex_col()
                             .w_full()
-                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .gap(metrics.space(spacing::HAIRLINE))
                             .debug_selector(move || format!("remote.challenge.prompt.{index}"))
                             .child(
                                 div()
@@ -19356,7 +19426,7 @@ impl ShelluneView {
                     .items_center()
                     .w_full()
                     .justify_end()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(self.text_button(
                         SharedString::from("remote.challenge.cancel"),
                         strings.remote_challenge_cancel,
@@ -19378,8 +19448,8 @@ impl ShelluneView {
         if let Some(_mode) = status.x11_question() {
             column = column.child(
                 components::banner(Tone::Warning, metrics)
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::SNUG))
                     .debug_selector(|| "remote.x11".to_owned())
                     .child(
                         div()
@@ -19402,7 +19472,7 @@ impl ShelluneView {
                             .w_full()
                             .justify_end()
                             .flex_wrap()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .child(self.text_button(
                                 SharedString::from("remote.x11.answer.cancel"),
                                 strings.x11_trusted_cancel,
@@ -19438,8 +19508,8 @@ impl ShelluneView {
             // below, so the card carries no second primary action.
             column = column.child(
                 components::banner(Tone::Danger, metrics)
-                    .gap(metrics.scale(spacing::HAIRLINE + 2.0))
-                    .py(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::HAIRLINE + 2.0))
+                    .py(metrics.space(spacing::TIGHT))
                     .debug_selector(|| "remote.failure".to_owned())
                     .child(match failure.phase() {
                         // A proxied connection says which side failed: the proxy,
@@ -19547,13 +19617,13 @@ impl ShelluneView {
                                 div()
                                     .flex()
                                     .flex_wrap()
-                                    .gap(metrics.scale(spacing::SNUG))
+                                    .gap(metrics.space(spacing::SNUG))
                                     .when_some(stored_art, |row, art| {
                                         row.child(
                                             div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(metrics.scale(spacing::HAIRLINE))
+                                                .gap(metrics.space(spacing::HAIRLINE))
                                                 .child(
                                                     div()
                                                         .text_size(metrics.caption_size())
@@ -19564,8 +19634,8 @@ impl ShelluneView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .p(metrics.scale(spacing::HAIRLINE))
-                                                        .rounded(px(radius::SMALL))
+                                                        .p(metrics.space(spacing::HAIRLINE))
+                                                        .rounded(metrics.radius_small())
                                                         .bg(theme::swatch(palette::CANVAS))
                                                         .border_1()
                                                         .border_color(theme::swatch(
@@ -19591,7 +19661,7 @@ impl ShelluneView {
                                             div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(metrics.scale(spacing::HAIRLINE))
+                                                .gap(metrics.space(spacing::HAIRLINE))
                                                 .child(
                                                     div()
                                                         .text_size(metrics.caption_size())
@@ -19604,8 +19674,8 @@ impl ShelluneView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .p(metrics.scale(spacing::HAIRLINE))
-                                                        .rounded(px(radius::SMALL))
+                                                        .p(metrics.space(spacing::HAIRLINE))
+                                                        .rounded(metrics.radius_small())
                                                         .bg(theme::swatch(palette::CANVAS))
                                                         .border_1()
                                                         .border_color(theme::swatch(
@@ -19658,7 +19728,7 @@ impl ShelluneView {
                     .flex_none()
                     .w_full()
                     .h(px(REMOTE_TERMINAL_HEIGHT))
-                    .rounded(px(radius::LARGE))
+                    .rounded(metrics.radius_large())
                     .bg(theme::swatch(palette::CANVAS))
                     .border_1()
                     .border_color(theme::swatch(palette::BORDER))
@@ -19683,7 +19753,7 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         components::compact_button(
                             copy::ux().connect_change_sign_in,
@@ -19709,7 +19779,7 @@ impl ShelluneView {
                             |view, cx| view.retry_remote(cx),
                         )
                         .h(metrics.control_height())
-                        .px(metrics.scale(spacing::BASE)),
+                        .px(metrics.space(spacing::BASE)),
                     ),
             );
         } else if !matches!(status, RemoteStatus::Live)
@@ -19729,7 +19799,7 @@ impl ShelluneView {
         div()
             .flex()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .min_w_0()
             .child(
                 div()
@@ -19767,7 +19837,7 @@ impl ShelluneView {
         let mut form = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG - 2.0))
+            .gap(metrics.space(spacing::SNUG - 2.0))
             .debug_selector(|| "remote.form".to_owned());
 
         if let Some(hop_label) = hop_label {
@@ -19936,7 +20006,7 @@ impl ShelluneView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
                             .id("remote.x11.label")
@@ -19996,7 +20066,7 @@ impl ShelluneView {
                         .id(SharedString::from(selector))
                         .debug_selector(move || selector.to_owned())
                         .h(metrics.control_height())
-                        .px(metrics.scale(spacing::BASE)),
+                        .px(metrics.space(spacing::BASE)),
                     ),
                 );
         } else {
@@ -20013,7 +20083,7 @@ impl ShelluneView {
                 .flex_wrap()
                 .items_center()
                 .justify_end()
-                .gap(metrics.scale(spacing::TIGHT));
+                .gap(metrics.space(spacing::TIGHT));
             if self.vault_locked() && self.chain_reads_vault() {
                 let security = copy::security_for(self.workspace.locale());
                 action_row = action_row.child(
@@ -20031,7 +20101,7 @@ impl ShelluneView {
                         },
                     )
                     .h(metrics.control_height())
-                    .px(metrics.scale(spacing::BASE)),
+                    .px(metrics.space(spacing::BASE)),
                 );
             }
             action_row = action_row.child(
@@ -20050,7 +20120,7 @@ impl ShelluneView {
                     },
                 )
                 .h(metrics.control_height())
-                .px(metrics.scale(spacing::BASE)),
+                .px(metrics.space(spacing::BASE)),
             );
             form = form.child(action_row);
         }
@@ -20068,7 +20138,7 @@ impl ShelluneView {
         div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE + 2.0))
+            .gap(metrics.space(spacing::HAIRLINE + 2.0))
             .child(
                 div()
                     .text_size(metrics.caption_size())
@@ -20121,7 +20191,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .w_full()
-            .gap(metrics.scale(spacing::SNUG + 2.0))
+            .gap(metrics.space(spacing::SNUG + 2.0))
             .debug_selector(|| "hosts.import.panel".to_owned())
             .children(guard)
             .child(self.import_source_chooser(window, cx))
@@ -20174,7 +20244,7 @@ impl ShelluneView {
             div()
                 .flex()
                 .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .debug_selector(|| "hosts.import.source".to_owned())
                 .child(
                     div()
@@ -20203,7 +20273,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "hosts.import.search".to_owned());
         if let Some(field) = &self.import_search {
             search_row = search_row.child(
@@ -20558,12 +20628,12 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .min_w_0()
                             .child(components::stacked(
                                 host.alias().to_owned(),
@@ -20576,7 +20646,7 @@ impl ShelluneView {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .children(jump_chip)
                             .children(duplicate_chip)
                             .children(credential)
@@ -20641,10 +20711,10 @@ impl ShelluneView {
             .relative()
             .flex()
             .items_start()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .w_full()
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(move || format!("hosts.import.row.{index}"));
@@ -20715,10 +20785,10 @@ impl ShelluneView {
         let body = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::LOOSE))
-            .pt(metrics.scale(spacing::TIGHT))
-            .pb(metrics.scale(spacing::BASE))
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::LOOSE))
+            .pt(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::BASE))
             .child(
                 div()
                     .w_full()
@@ -20907,10 +20977,10 @@ impl ShelluneView {
         let body = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::LOOSE))
-            .pt(metrics.scale(spacing::TIGHT))
-            .pb(metrics.scale(spacing::BASE))
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::LOOSE))
+            .pt(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::BASE))
             .child(names_list)
             .child(
                 div()
@@ -21027,8 +21097,8 @@ impl ShelluneView {
         let selector = id.to_string();
         components::icon_label_button(icon, label, variant, metrics)
             .h(metrics.compact_control_height())
-            .pl(metrics.scale(spacing::TIGHT))
-            .pr(metrics.scale(spacing::TIGHT + 2.0))
+            .pl(metrics.space(spacing::TIGHT))
+            .pr(metrics.space(spacing::TIGHT + 2.0))
             .text_size(metrics.caption_size())
             .id(id)
             .debug_selector(move || selector.clone())
@@ -21064,7 +21134,35 @@ impl ShelluneView {
     /// Steps the theme: system, light, dark.
     pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme_choice = self.theme_choice.next();
+        if self.ui_theme_preset.fixed_appearance().is_some() {
+            self.ui_theme_preset = theme::UiThemePreset::Default;
+            self.ui_theme_preset_pref = None;
+            self.theme_preset_fallback_notice = None;
+            theme::set_ui_theme_preset(self.ui_theme_preset);
+        }
         self.repaint_terminals(cx);
+        cx.notify();
+    }
+
+    /// Selects a linked shell+terminal theme preset and repaints live terminals (R1).
+    pub(super) fn set_ui_theme_preset(
+        &mut self,
+        preset: theme::UiThemePreset,
+        cx: &mut Context<Self>,
+    ) {
+        let next_pref = Some(preset.id().to_owned());
+        if self.ui_theme_preset == preset
+            && self.ui_theme_preset_pref == next_pref
+            && self.theme_preset_fallback_notice.is_none()
+        {
+            return;
+        }
+        self.ui_theme_preset = preset;
+        self.ui_theme_preset_pref = next_pref;
+        self.theme_preset_fallback_notice = None;
+        theme::set_ui_theme_preset(preset);
+        self.repaint_terminals(cx);
+        self.persist_preferences();
         cx.notify();
     }
 
@@ -21135,6 +21233,13 @@ impl ShelluneView {
         self.theme_choice
     }
 
+    /// The active linked shell+terminal theme preset (R1).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub fn ui_theme_preset(&self) -> theme::UiThemePreset {
+        self.ui_theme_preset
+    }
+
     /// The terminal's palette choice.
     pub fn terminal_scheme(&self) -> theme::TerminalScheme {
         self.terminal_scheme
@@ -21150,7 +21255,8 @@ impl ShelluneView {
             cx.window_appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
-        self.theme_choice.appearance(system_dark)
+        self.ui_theme_preset
+            .effective_appearance(self.theme_choice, system_dark)
     }
 
     fn terminal_appearance_now(&self, cx: &gpui::App) -> theme::Appearance {
@@ -21985,6 +22091,7 @@ impl ShelluneView {
     /// palette, font, line height, cursor, scrollback or clipboard setting reaches all
     /// open panes immediately (R7).
     fn repaint_terminals(&self, cx: &mut Context<Self>) {
+        theme::set_ui_theme_preset(self.ui_theme_preset);
         let window_appearance = self.window_appearance_now(cx);
         let style_config = self.terminal_style_config();
         for pane in self.panes.iter().filter_map(|open| open.content.terminal()) {
@@ -22701,8 +22808,8 @@ impl ShelluneView {
         Some(
             div()
                 .flex_none()
-                .px(metrics.scale(spacing::LOOSE - 4.0))
-                .pt(metrics.scale(spacing::SNUG))
+                .px(metrics.space(spacing::LOOSE - 4.0))
+                .pt(metrics.space(spacing::SNUG))
                 .debug_selector(|| "notice".to_owned())
                 .child(
                     components::banner(Tone::Warning, metrics)
@@ -22773,7 +22880,7 @@ impl ShelluneView {
                 SHELL_PICKER_WIDTH
             }))
             .max_h(
-                (viewport.height - metrics.header_height() - metrics.scale(spacing::LOOSE))
+                (viewport.height - metrics.header_height() - metrics.space(spacing::LOOSE))
                     .max(metrics.scale(components::MENU_MIN_WIDTH)),
             )
             .overflow_y_scroll()
@@ -22796,8 +22903,8 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .p(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HALF))
+                    .p(metrics.space(spacing::HAIRLINE))
                     .debug_selector(|| "launcher.search".to_owned())
                     .children(self.launcher_target_chip(cx))
                     .child(div().flex_1().min_w_0().child(field)),
@@ -22866,8 +22973,8 @@ impl ShelluneView {
             children += 1;
             menu = menu.child(
                 div()
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
+                    .px(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
                     .text_color(Tone::Warning.text())
                     .child(strings.shell_none_found),
@@ -23099,16 +23206,16 @@ impl ShelluneView {
                         })
                         .position(if self.shell_menu_home {
                             gpui::point(
-                                anchor.right() + metrics.scale(spacing::HAIRLINE),
+                                anchor.right() + metrics.space(spacing::HAIRLINE),
                                 anchor.bottom(),
                             )
                         } else {
                             gpui::point(
                                 anchor.left(),
-                                anchor.bottom() + metrics.scale(spacing::NARROW),
+                                anchor.bottom() + metrics.space(spacing::NARROW),
                             )
                         })
-                        .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
+                        .snap_to_window_with_margin(metrics.space(spacing::TIGHT))
                         .child(
                             div()
                                 .occlude()
@@ -23137,10 +23244,10 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT + 2.0))
+            .gap(metrics.space(spacing::TIGHT + 2.0))
             .h(metrics.scale(SHELL_ENTRY_HEIGHT))
-            .px(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM - 2.0))
+            .px(metrics.space(spacing::TIGHT))
+            .rounded(metrics.radius(radius::MEDIUM - 2.0))
             .text_size(metrics.label_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .cursor_pointer()
@@ -23152,7 +23259,7 @@ impl ShelluneView {
                     .items_center()
                     .justify_center()
                     .size(metrics.scale(components::ICON_TILE))
-                    .rounded(px(radius::SMALL))
+                    .rounded(metrics.radius_small())
                     .bg(theme::swatch(if accent {
                         palette::ACCENT_TINT
                     } else {
@@ -23285,11 +23392,11 @@ impl ShelluneView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .h(metrics.compact_control_height())
-                .pl(metrics.scale(spacing::TIGHT))
-                .pr(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::SMALL))
+                .pl(metrics.space(spacing::TIGHT))
+                .pr(metrics.space(spacing::HAIRLINE))
+                .rounded(metrics.radius_small())
                 .bg(theme::swatch(palette::ACCENT_TINT))
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::ACCENT))
@@ -23297,7 +23404,7 @@ impl ShelluneView {
                 .child(label)
                 .child(
                     components::icon_only_button(Icon::Close, metrics)
-                        .size(metrics.small_icon_size() + metrics.scale(spacing::HALF) * 2.0)
+                        .size(metrics.small_icon_size() + metrics.space(spacing::HALF) * 2.0)
                         .id("launcher.target.clear")
                         .debug_selector(|| "launcher.target.clear".to_owned())
                         .tooltip(components::tooltip(redesign.launcher_chip_clear))
@@ -23330,7 +23437,7 @@ impl ShelluneView {
                     axis: SplitAxis,
                     item: LaunchItem| {
             components::icon_only_button(glyph, metrics)
-                .size(metrics.compact_control_height() - metrics.scale(spacing::HAIRLINE))
+                .size(metrics.compact_control_height() - metrics.space(spacing::HAIRLINE))
                 .id(SharedString::from(format!("{base}.{suffix}")))
                 .debug_selector({
                     let selector = format!("{base}.{suffix}");
@@ -23349,7 +23456,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             // Faded out rather than hidden, so the row keeps one width and the icons
             // are there the moment the pointer comes onto the row.
             .when(!marked, |icons| {
@@ -23383,7 +23490,7 @@ impl ShelluneView {
         let action = |selector: &'static str, glyph: Icon, label: &'static str| {
             components::icon_label_button(glyph, label, components::Variant::Ghost, metrics)
                 .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::TIGHT))
+                .px(metrics.space(spacing::TIGHT))
                 .text_size(metrics.caption_size())
                 .whitespace_nowrap()
                 .flex_shrink()
@@ -23402,8 +23509,8 @@ impl ShelluneView {
             foot = foot.child(
                 div()
                     .debug_selector(|| "launcher.hint".to_owned())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .pb(metrics.scale(spacing::HALF))
+                    .px(metrics.space(spacing::TIGHT))
+                    .pb(metrics.space(spacing::HALF))
                     .truncate()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -23419,7 +23526,7 @@ impl ShelluneView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .child(
                     action("menu.quick", Icon::Plug, redesign.launcher_quick).on_click(
                         cx.listener(|this, _event, window, cx| {
@@ -23839,7 +23946,7 @@ impl ShelluneView {
                 None,
                 metrics,
             ),
-            SectionState::Populated => div().flex().flex_col().gap(metrics.scale(spacing::TIGHT)),
+            SectionState::Populated => div().flex().flex_col().gap(metrics.space(spacing::TIGHT)),
         }
     }
 
@@ -24132,7 +24239,7 @@ impl ShelluneView {
             .flex_1()
             .min_w_0()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HALF))
             .overflow_hidden();
         if items.is_empty() {
             chips = chips.child(
@@ -24164,9 +24271,9 @@ impl ShelluneView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .px(metrics.scale(spacing::SNUG))
-                .py(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::TIGHT))
+                .px(metrics.space(spacing::SNUG))
+                .py(metrics.space(spacing::HAIRLINE))
                 .bg(theme::swatch(palette::CHROME))
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
@@ -24176,7 +24283,7 @@ impl ShelluneView {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .gap(metrics.space(spacing::HAIRLINE))
                         .text_size(metrics.caption_size())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -24225,8 +24332,8 @@ impl ShelluneView {
             column = column.child(
                 div()
                     .flex_none()
-                    .px(metrics.scale(spacing::SNUG))
-                    .pt(metrics.scale(spacing::TIGHT))
+                    .px(metrics.space(spacing::SNUG))
+                    .pt(metrics.space(spacing::TIGHT))
                     .child(self.notice_line(reason.clone(), Tone::Danger)),
             );
         }
@@ -24252,8 +24359,8 @@ impl ShelluneView {
             frame = frame.child(
                 div()
                     .flex_none()
-                    .px(metrics.scale(spacing::SNUG))
-                    .pt(metrics.scale(spacing::TIGHT))
+                    .px(metrics.space(spacing::SNUG))
+                    .pt(metrics.space(spacing::TIGHT))
                     .child(notice),
             );
         }
@@ -24389,7 +24496,7 @@ impl ShelluneView {
             components::toolbar(metrics)
                 .when(compact, |el| {
                     el.min_h(metrics.compact_control_height())
-                        .py(metrics.scale(spacing::HAIRLINE))
+                        .py(metrics.space(spacing::HAIRLINE))
                 })
                 .bg(theme::swatch(palette::CHROME))
                 .debug_selector(|| "files.toolbar".to_owned())
@@ -24451,7 +24558,7 @@ impl ShelluneView {
                         cx.stop_propagation();
                     }
                 }))
-                .px(metrics.scale(spacing::BASE))
+                .px(metrics.space(spacing::BASE))
                 // Top padding keeps the title's glyphs inside the strip. The bottom
                 // padding is smaller so the failure and its Retry still fit the scroller
                 // at 720×480 and 200% text (R4).
@@ -24460,7 +24567,7 @@ impl ShelluneView {
                 } else {
                     spacing::TIGHT
                 }))
-                .pb(metrics.scale(spacing::HAIRLINE))
+                .pb(metrics.space(spacing::HAIRLINE))
                 .bg(theme::swatch(palette::CHROME))
                 .border_b_1()
                 .border_color(theme::swatch(palette::BORDER))
@@ -25005,9 +25112,9 @@ impl ShelluneView {
                 .items_center()
                 .max_w_full()
                 .overflow_hidden()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .p(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::MEDIUM))
+                .gap(metrics.space(spacing::HAIRLINE))
+                .p(metrics.space(spacing::HAIRLINE))
+                .rounded(metrics.radius_medium())
                 .bg(theme::swatch(palette::SEGMENT_TRACK))
                 .border_1()
                 .border_color(theme::faded(theme::swatch(palette::BORDER), 0.8))
@@ -25032,10 +25139,10 @@ impl ShelluneView {
                     .min_w_0()
                     .items_center()
                     .justify_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .px(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::HAIRLINE))
+                    .rounded(metrics.radius_small())
                     .text_size(metrics.caption_size())
                     .cursor_pointer()
                     .child(
@@ -25100,10 +25207,10 @@ impl ShelluneView {
                     .min_w_0()
                     .items_center()
                     .justify_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .px(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::HAIRLINE))
+                    .rounded(metrics.radius_small())
                     .text_size(metrics.caption_size())
                     .cursor_pointer()
                     .child(
@@ -25125,8 +25232,8 @@ impl ShelluneView {
                     seg = seg.child(
                         div()
                             .flex_none()
-                            .px(metrics.scale(spacing::HAIRLINE))
-                            .rounded(px(radius::SMALL))
+                            .px(metrics.space(spacing::HAIRLINE))
+                            .rounded(metrics.radius_small())
                             .bg(theme::swatch(palette::ACCENT_TINT))
                             .text_size(metrics.caption_size())
                             .font_weight(FontWeight::SEMIBOLD)
@@ -25197,7 +25304,7 @@ impl ShelluneView {
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(icons::icon(icon, metrics.small_icon_size(), tint))
                 .child(
                     div()
@@ -25242,9 +25349,9 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "side_panel.header".to_owned())
@@ -27639,9 +27746,9 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::BASE))
+            .py(metrics.space(spacing::TIGHT))
             .bg(theme::swatch(tone.tint()))
             .border_b_1()
             .border_color(theme::faded(tone.text(), 0.35))
@@ -27656,7 +27763,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT));
+            .gap(metrics.space(spacing::TIGHT));
 
         if edit.mode == RemoteEditMode::Preview {
             header = header.child(
@@ -27936,7 +28043,7 @@ impl ShelluneView {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .debug_selector(|| "files.edit.reconnected_confirm".to_owned())
                         .child(
                             div()
@@ -27994,7 +28101,7 @@ impl ShelluneView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .gap(metrics.space(spacing::HAIRLINE))
                         .debug_selector(|| "files.edit.conflict".to_owned())
                         .child(
                             div()
@@ -28007,7 +28114,7 @@ impl ShelluneView {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(metrics.scale(spacing::TIGHT))
+                                .gap(metrics.space(spacing::TIGHT))
                                 .child(
                                     components::compact_button(
                                         sftp_ux.edit_conflict_overwrite,
@@ -28090,9 +28197,9 @@ impl ShelluneView {
             .debug_selector(|| "files.edit.preview_body".to_owned())
             .max_h(metrics.scale(REMOTE_PREVIEW_MAX_HEIGHT))
             .overflow_y_scroll()
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HALF))
-            .rounded(px(radius::SMALL))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HALF))
+            .rounded(metrics.radius_small())
             .bg(theme::swatch(palette::CANVAS))
             .border_1()
             .border_color(theme::swatch(palette::BORDER))
@@ -28141,7 +28248,7 @@ impl ShelluneView {
                 frame
                     .flex()
                     .flex_col()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .debug_selector(|| "files.preview.markdown".to_owned())
                     .child(crate::app::markdown::render_markdown(
                         &blocks, &options, metrics,
@@ -28174,7 +28281,7 @@ impl ShelluneView {
                         div()
                             .flex()
                             .items_start()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .min_w_0()
                             .child(
                                 div()
@@ -28196,7 +28303,7 @@ impl ShelluneView {
                 if *truncated {
                     list = list.child(
                         div()
-                            .pt(metrics.scale(spacing::HAIRLINE))
+                            .pt(metrics.space(spacing::HAIRLINE))
                             .text_color(theme::swatch(palette::TEXT_MUTED))
                             .child(sftp_ux.preview_truncated_notice),
                     );
@@ -28214,8 +28321,8 @@ impl ShelluneView {
                     let mut hdr = div()
                         .flex()
                         .flex_none()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .pb(metrics.scale(spacing::HAIRLINE))
+                        .gap(metrics.space(spacing::TIGHT))
+                        .pb(metrics.space(spacing::HAIRLINE))
                         .border_b_1()
                         .border_color(theme::swatch(palette::BORDER))
                         .font_weight(metrics.medium_weight())
@@ -28242,7 +28349,7 @@ impl ShelluneView {
                     let mut line = div()
                         .flex()
                         .flex_none()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .py(px(components::HAIRLINE_WIDTH))
                         .border_b_1()
                         .border_color(theme::faded(theme::swatch(palette::BORDER), 0.45))
@@ -28272,7 +28379,7 @@ impl ShelluneView {
                     );
                     container = container.child(
                         div()
-                            .pt(metrics.scale(spacing::HAIRLINE))
+                            .pt(metrics.space(spacing::HAIRLINE))
                             .text_color(theme::swatch(palette::TEXT_MUTED))
                             .child(SharedString::from(note)),
                     );
@@ -28313,7 +28420,7 @@ impl ShelluneView {
                 frame
                     .flex()
                     .flex_col()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .debug_selector(|| "files.preview.fallback".to_owned())
                     .child(
                         div()
@@ -28326,7 +28433,7 @@ impl ShelluneView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .child(
                                 components::compact_button(
                                     sftp_ux.preview_download,
@@ -30442,7 +30549,7 @@ impl ShelluneView {
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .child(self.text_button(
                 refresh_id,
                 strings.files_refresh,
@@ -30491,14 +30598,14 @@ impl ShelluneView {
         // sentence, the reason and the ways on under it (R6).
         let mut card = components::card(metrics)
             .flex_none()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
+            .p(metrics.space(spacing::SNUG))
             .debug_selector(move || failure_id.to_string())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::modal_icon(
                         Icon::FolderOpen,
                         Some(Tone::Danger),
@@ -30552,7 +30659,7 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .child(
                         self.text_button(
                             upload_id,
@@ -30698,7 +30805,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HALF))
             .child(self.row_icon_button(
                 files_element_id(source, "up"),
                 Icon::ArrowUp,
@@ -30799,7 +30906,7 @@ impl ShelluneView {
                     cx,
                     move |view, cx| view.files_ask_upload(id, cx),
                 )
-                .ml(metrics.scale(spacing::HAIRLINE))
+                .ml(metrics.space(spacing::HAIRLINE))
                 .track_focus(&self.files_toolbar_upload_focus)
                 .focus(files_focus_ring),
             );
@@ -30817,7 +30924,7 @@ impl ShelluneView {
                         cx,
                         move |view, cx| view.files_ask_download(id, None, cx),
                     )
-                    .ml(metrics.scale(spacing::HAIRLINE))
+                    .ml(metrics.space(spacing::HAIRLINE))
                     .track_focus(&self.files_toolbar_download_focus)
                     .focus(files_focus_ring),
                 );
@@ -30831,7 +30938,7 @@ impl ShelluneView {
         let header = components::toolbar(metrics)
             .when(compact, |el| {
                 el.min_h(metrics.compact_control_height())
-                    .py(metrics.scale(spacing::HAIRLINE))
+                    .py(metrics.space(spacing::HAIRLINE))
             })
             .flex_wrap()
             .debug_selector({
@@ -30894,7 +31001,7 @@ impl ShelluneView {
             .items_center()
             .min_w_0()
             .overflow_hidden()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HALF))
             .debug_selector({
                 let path_id = path_id.clone();
                 move || path_id.to_string()
@@ -30999,15 +31106,15 @@ impl ShelluneView {
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .gap(metrics.scale(spacing::HALF))
+                    .gap(metrics.space(spacing::HALF))
                     .debug_selector({
                         let loading_id = loading_id.clone();
                         move || loading_id.to_string()
                     })
                     .child(
                         div()
-                            .px(metrics.scale(spacing::SNUG))
-                            .py(metrics.scale(spacing::HALF))
+                            .px(metrics.space(spacing::SNUG))
+                            .py(metrics.space(spacing::HALF))
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_MUTED))
                             .child(SharedString::from(strings.files_loading)),
@@ -31069,13 +31176,13 @@ impl ShelluneView {
                             .flex_col()
                             .flex_none()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .px(metrics.scale(spacing::BASE))
-                            .py(metrics.scale(spacing::LOOSE))
+                            .gap(metrics.space(spacing::TIGHT))
+                            .px(metrics.space(spacing::BASE))
+                            .py(metrics.space(spacing::LOOSE))
                             .debug_selector(move || empty_id.to_string())
                             .child(
                                 components::leading_icon(Icon::FolderOpen, Tone::Accent, metrics)
-                                    .rounded(px(radius::LARGE)),
+                                    .rounded(metrics.radius_large()),
                             )
                             .child(components::capped_text(
                                 metrics.scale(CRUMB_ROOM * 2.0),
@@ -31112,9 +31219,9 @@ impl ShelluneView {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .px(metrics.scale(spacing::SNUG))
-                            .py(metrics.scale(spacing::BASE))
+                            .gap(metrics.space(spacing::TIGHT))
+                            .px(metrics.space(spacing::SNUG))
+                            .py(metrics.space(spacing::BASE))
                             .text_size(metrics.label_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .debug_selector(move || none_id.to_string())
@@ -31175,7 +31282,7 @@ impl ShelluneView {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .child(self.files_filter_row(id, source, cx))
                     // The column header stays above the rows it sorts while they turn.
                     .child(self.files_list_header(id, source, cx))
@@ -31280,7 +31387,7 @@ impl ShelluneView {
             } else {
                 spacing::TIGHT
             }))
-            .px(metrics.scale(spacing::SNUG))
+            .px(metrics.space(spacing::SNUG))
             .pt(metrics.scale(if compact {
                 spacing::HAIRLINE
             } else {
@@ -31307,7 +31414,7 @@ impl ShelluneView {
             };
             content = content.child(
                 components::inline_banner_frame(Tone::Warning, Icon::Refresh, metrics)
-                    .rounded(px(radius::MEDIUM))
+                    .rounded(metrics.radius_medium())
                     .border_1()
                     .debug_selector(move || pending_id.to_string())
                     .child(
@@ -31351,10 +31458,10 @@ impl ShelluneView {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .px(metrics.scale(spacing::LOOSE))
-                        .py(metrics.scale(spacing::BASE))
-                        .rounded(px(radius::LARGE))
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .px(metrics.space(spacing::LOOSE))
+                        .py(metrics.space(spacing::BASE))
+                        .rounded(metrics.radius_large())
                         .bg(theme::swatch(palette::SURFACE))
                         .border_2()
                         .border_color(theme::swatch(palette::ACCENT))
@@ -31449,7 +31556,7 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .flex_wrap()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.space(spacing::HAIRLINE));
         if active > 0 {
             actions = actions.child(self.text_button(
                 SharedString::from("transfers.cancel_all"),
@@ -31484,13 +31591,13 @@ impl ShelluneView {
             .items_center()
             .justify_between()
             .flex_wrap()
-            .gap(metrics.scale(spacing::NARROW))
+            .gap(metrics.space(spacing::NARROW))
             .debug_selector(|| "transfers.heading".to_owned())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(metrics.scale(spacing::NARROW))
+                    .gap(metrics.space(spacing::NARROW))
                     .child(icons::icon(
                         Icon::Transfer,
                         metrics.small_icon_size(),
@@ -31538,7 +31645,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HALF))
             .debug_selector(|| "transfers.panel".to_owned());
         // A line the strip states about the whole batch: the tone's mark, then the
         // words, wrapping inside the strip.
@@ -31547,10 +31654,10 @@ impl ShelluneView {
                 .flex()
                 .flex_none()
                 .items_start()
-                .gap(metrics.scale(spacing::NARROW))
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::MEDIUM))
+                .gap(metrics.space(spacing::NARROW))
+                .px(metrics.space(spacing::TIGHT))
+                .py(metrics.space(spacing::HAIRLINE))
+                .rounded(metrics.radius_medium())
                 .bg(tone.chip_background())
                 .text_size(metrics.caption_size())
                 .text_color(tone.text())
@@ -31562,7 +31669,7 @@ impl ShelluneView {
                         .h(metrics.caption_size() * 1.4)
                         .child(components::status_mark(
                             tone,
-                            metrics.scale(spacing::NARROW),
+                            metrics.space(spacing::NARROW),
                         )),
                 )
                 .child(
@@ -31607,7 +31714,7 @@ impl ShelluneView {
             card = card.child(
                 div()
                     .flex_none()
-                    .p(metrics.scale(spacing::HAIRLINE))
+                    .p(metrics.space(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .debug_selector(|| "transfers.empty".to_owned())
@@ -31644,9 +31751,9 @@ impl ShelluneView {
         // The same inline form a file question is, in its danger edge: the answer
         // decides whether a file that already exists is replaced (ADR-7).
         components::inline_form(Tone::Danger, metrics)
-            .gap(metrics.scale(spacing::NARROW))
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::NARROW))
+            .gap(metrics.space(spacing::NARROW))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::NARROW))
             .text_size(metrics.caption_size())
             .debug_selector(move || format!("transfers.overwrite.{index}"))
             .child(
@@ -31666,7 +31773,7 @@ impl ShelluneView {
                     .items_center()
                     .flex_wrap()
                     .justify_end()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(self.text_button(
                         SharedString::from(format!("transfers.overwrite.keep.{index}")),
                         strings.transfers_overwrite_keep,
@@ -32028,7 +32135,7 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .flex_wrap()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.space(spacing::HAIRLINE));
         actions = self.transfer_actions(actions, "transfers", index, task, false, cx);
         // A finished download is a file on this computer: one press shows it in the
         // system's file manager, which is the next thing a person does with it.
@@ -32084,10 +32191,10 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(metrics.scale(spacing::HALF))
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::NARROW))
-            .rounded(px(radius::MEDIUM))
+            .gap(metrics.space(spacing::HALF))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::NARROW))
+            .rounded(metrics.radius_medium())
             .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
             .text_size(metrics.caption_size())
             .child(
@@ -32095,7 +32202,7 @@ impl ShelluneView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .min_w_0()
                     .child(icons::icon(arrow, metrics.small_icon_size(), tone.text()))
                     .child(
@@ -32127,7 +32234,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .whitespace_normal()
-                    .pl(metrics.small_icon_size() + metrics.scale(spacing::TIGHT))
+                    .pl(metrics.small_icon_size() + metrics.space(spacing::TIGHT))
                     .text_color(tone.text())
                     .debug_selector(move || format!("transfers.state.{index}"))
                     .child(SharedString::from(detail)),
@@ -32137,7 +32244,7 @@ impl ShelluneView {
                 div()
                     .id(("transfers.route", index))
                     .truncate()
-                    .pl(metrics.small_icon_size() + metrics.scale(spacing::TIGHT))
+                    .pl(metrics.small_icon_size() + metrics.space(spacing::TIGHT))
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .tooltip(components::tooltip(SharedString::from(format!(
                         "{from} → {to}"
@@ -32163,7 +32270,7 @@ impl ShelluneView {
             .child(
                 div()
                     .flex_none()
-                    .px(metrics.scale(spacing::HAIRLINE))
+                    .px(metrics.space(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(SharedString::from(strings.transfers_protocol)),
@@ -32307,7 +32414,7 @@ impl ShelluneView {
                             .flex()
                             .flex_col()
                             .flex_none()
-                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .gap(metrics.space(spacing::HAIRLINE))
                             .debug_selector(|| "files.question.remote".to_owned())
                             .child(components::form_label(label, metrics))
                             .child(div().flex_none().child(field.clone())),
@@ -32404,8 +32511,8 @@ impl ShelluneView {
                                     metrics,
                                 )
                                 .min_h(metrics.hit_target())
-                                .px(metrics.scale(spacing::HAIRLINE))
-                                .rounded(px(radius::SMALL))
+                                .px(metrics.space(spacing::HAIRLINE))
+                                .rounded(metrics.radius_small())
                                 // The ring's edge is there unlit, so focus does not
                                 // move the box by a pixel.
                                 .border_1()
@@ -32462,7 +32569,7 @@ impl ShelluneView {
                         .items_center()
                         .flex_wrap()
                         .justify_end()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .child(
                             self.text_button(
                                 SharedString::from("files.question.cancel"),
@@ -32566,7 +32673,7 @@ impl ShelluneView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(metrics.scale(spacing::TIGHT))
+                                .gap(metrics.space(spacing::TIGHT))
                                 .text_size(metrics.caption_size())
                                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                 .debug_selector(move || format!("files.question.item.{index}"))
@@ -32626,7 +32733,7 @@ impl ShelluneView {
                         .items_center()
                         .flex_wrap()
                         .justify_end()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .child(
                             self.text_button(
                                 SharedString::from("files.question.cancel"),
@@ -32714,7 +32821,7 @@ impl ShelluneView {
         let report_heading = files_element_id(source, "report.heading");
         let mut card =
             components::banner(if done { Tone::Positive } else { Tone::Danger }, metrics)
-                .gap(metrics.scale(spacing::HALF))
+                .gap(metrics.space(spacing::HALF))
                 .debug_selector(move || report.to_string())
                 .child(
                     div()
@@ -32819,9 +32926,9 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .h(metrics.compact_control_height())
-            .px(metrics.scale(spacing::SNUG) + px(components::HAIRLINE_WIDTH))
+            .px(metrics.space(spacing::SNUG) + px(components::HAIRLINE_WIDTH))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             .text_size(metrics.caption_size())
@@ -32946,7 +33053,7 @@ impl ShelluneView {
             .child(
                 div()
                     .w(px(if active { 2.0 } else { 1.0 }))
-                    .h(metrics.scale(spacing::SNUG))
+                    .h(metrics.space(spacing::SNUG))
                     .rounded(px(components::HAIRLINE_WIDTH))
                     .bg(theme::swatch(if active {
                         palette::ACCENT
@@ -33057,8 +33164,8 @@ impl ShelluneView {
             .debug_selector(move || cell_id.clone())
             .flex()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
-            .rounded(px(radius::SMALL))
+            .gap(metrics.space(spacing::HALF))
+            .rounded(metrics.radius_small())
             .cursor_pointer()
             .when(key == SortKey::Name, |cell| cell.flex_1().min_w_0())
             // Numbers line up on their last digit, so the size and its header are
@@ -33095,7 +33202,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.space(spacing::HAIRLINE));
         if let Some(field) = self
             .files_filter_fields
             .get(&(id, source))
@@ -33207,7 +33314,7 @@ impl ShelluneView {
             .flex_row()
             .items_center()
             .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(move || format!("{prefix}.selection"))
             .child(
                 div()
@@ -33215,7 +33322,7 @@ impl ShelluneView {
                     .flex_col()
                     .flex_1()
                     .min_w(metrics.scale(FILES_SELECTION_WORDS_MIN))
-                    .gap(metrics.scale(spacing::HALF))
+                    .gap(metrics.space(spacing::HALF))
                     .child(
                         div()
                             .text_size(metrics.label_size())
@@ -33249,7 +33356,7 @@ impl ShelluneView {
         // use was not added to the bar's height either (a button drawn past its bottom
         // edge at 720 wide and 115%). The bottom margin is what separates two rows once
         // they do wrap: a wrapped group has no row gap of its own.
-        let spacing = metrics.scale(spacing::HAIRLINE);
+        let spacing = metrics.space(spacing::HAIRLINE);
         let mut actions = div()
             .flex()
             .flex_shrink()
@@ -33383,7 +33490,7 @@ impl ShelluneView {
             .flex_1()
             .min_w_0()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .h_full()
             .child(icons::icon(
                 if openable { Icon::Folder } else { Icon::File },
@@ -33400,7 +33507,7 @@ impl ShelluneView {
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .child(
                         div()
                             .min_w_0()
@@ -33507,7 +33614,7 @@ impl ShelluneView {
             .items_center()
             .justify_end()
             .w(files_actions_width(metrics, source))
-            .gap(metrics.scale(spacing::HALF));
+            .gap(metrics.space(spacing::HALF));
         // Only a file has content to copy; a folder button would promise a transfer
         // the connection cannot do. Dragging a file does the same.
         if !openable {
@@ -34214,7 +34321,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .min_w_0();
         // The next step is the button itself, beside the reason it answers: a sentence
         // naming "Reconnect" while the button sits in the bar at the other end of the
@@ -34463,7 +34570,7 @@ impl ShelluneView {
         // The tab the keyboard is on wears the focus ring, the current tab too: the
         // close button alone does not say where the keys are, since the current tab
         // shows it anyway (R2).
-        .when(keyboard_on, |tab| tab_focus_ring(tab, index))
+        .when(keyboard_on, |tab| tab_focus_ring(tab, index, metrics))
         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
             this.tab_key(index, event, window, cx);
         }))
@@ -34618,10 +34725,15 @@ impl ShelluneView {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .right(metrics.scale(spacing::HALF))
+                    .right(metrics.space(spacing::HALF))
                     .flex()
                     .items_center()
-                    .child(div().rounded(px(radius::SMALL)).bg(backing).child(close)),
+                    .child(
+                        div()
+                            .rounded(metrics.radius_small())
+                            .bg(backing)
+                            .child(close),
+                    ),
             )
         } else {
             tab.child(body).child(close)
@@ -35114,7 +35226,7 @@ impl ShelluneView {
             .overflow_x_scroll()
             .flex()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HALF))
             .h_full()
             .min_w_0()
             .debug_selector(|| "session.tabs".to_owned());
@@ -35123,7 +35235,7 @@ impl ShelluneView {
         let monograms = self.monograms_cached();
         let count = layout.tabs().len();
         let current = |index: usize| active == Some(index);
-        let gap = metrics.scale(spacing::HALF);
+        let gap = metrics.space(spacing::HALF);
         for index in (0..count).filter(|index| shown(*index)) {
             // A faint rule between two tabs that are neither current gives a resting tab
             // an edge of its own; beside the current tab its raised pill is the edge.
@@ -35407,7 +35519,7 @@ impl ShelluneView {
         fade.child(
             components::icon_only_button(icon, metrics)
                 .size(metrics.hit_target())
-                .rounded(px(radius::MEDIUM))
+                .rounded(metrics.radius_medium())
                 .bg(chrome)
                 .id(selector)
                 .debug_selector(move || selector.to_owned())
@@ -35731,7 +35843,7 @@ impl ShelluneView {
         let viewport = window.viewport_size();
         const SECURITY_POPOVER_WIDTH: f32 = 420.0;
         const SECURITY_POPOVER_MIN_WIDTH: f32 = 260.0;
-        let edge = metrics.scale(spacing::BASE);
+        let edge = metrics.space(spacing::BASE);
         let card_width = metrics
             .scale(SECURITY_POPOVER_WIDTH)
             .min((viewport.width - edge - edge).max(metrics.scale(SECURITY_POPOVER_MIN_WIDTH)));
@@ -35744,8 +35856,8 @@ impl ShelluneView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
+            .p(metrics.space(spacing::SNUG))
             .rounded(metrics.scale(radius::MEDIUM))
             .bg(theme::swatch(palette::OVERLAY))
             .border_1()
@@ -35757,7 +35869,7 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
                             .text_size(metrics.label_size())
@@ -35807,9 +35919,9 @@ impl ShelluneView {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .p(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::SMALL))
+                .gap(metrics.space(spacing::HAIRLINE))
+                .p(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
                 .bg(theme::swatch(palette::CANVAS))
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER))
@@ -35819,7 +35931,7 @@ impl ShelluneView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .child(
                             div()
                                 .min_w_0()
@@ -35854,9 +35966,9 @@ impl ShelluneView {
                 let mut warn_box = div()
                     .flex()
                     .flex_col()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .mt(metrics.scale(spacing::HAIRLINE))
-                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .mt(metrics.space(spacing::HAIRLINE))
+                    .pt(metrics.space(spacing::HAIRLINE))
                     .border_t_1()
                     .border_color(theme::swatch(palette::BORDER))
                     .child(
@@ -35909,7 +36021,7 @@ impl ShelluneView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 div()
                     .flex_none()
@@ -36092,7 +36204,7 @@ impl ShelluneView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(metrics.scale(spacing::SNUG))
+                    .gap(metrics.space(spacing::SNUG))
                     .min_w_0()
                     .child(components::status_dot(tone, metrics))
                     .child(components::kind_badge(
@@ -36115,7 +36227,7 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::chip(
                         copy::session_state_label(session.state(), locale),
                         tone,
@@ -36145,7 +36257,7 @@ impl ShelluneView {
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(metrics.scale(spacing::HAIRLINE)),
+                .gap(metrics.space(spacing::HAIRLINE)),
             "transfers.center",
             index,
             transfer,
@@ -36228,13 +36340,13 @@ impl ShelluneView {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .min_w_0()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(metrics.scale(spacing::SNUG))
+                            .gap(metrics.space(spacing::SNUG))
                             .min_w_0()
                             .child(components::kind_badge(
                                 self.direction_label(transfer.direction()),
@@ -36502,7 +36614,10 @@ impl Render for ShelluneView {
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
-        let appearance = self.theme_choice.appearance(system_dark);
+        theme::set_ui_theme_preset(self.ui_theme_preset);
+        let appearance = self
+            .ui_theme_preset
+            .effective_appearance(self.theme_choice, system_dark);
         theme::set_appearance(appearance);
         theme::set_terminal_scheme(self.terminal_scheme, appearance);
         if !self.installed_fonts_override {
@@ -37659,11 +37774,11 @@ fn browser_tab(
         .relative()
         .flex()
         .items_center()
-        .gap(metrics.scale(spacing::HAIRLINE))
+        .gap(metrics.space(spacing::HAIRLINE))
         .h(metrics.tab_height())
-        .pl(metrics.scale(spacing::SNUG - 2.0))
-        .pr(metrics.scale(spacing::HALF))
-        .rounded(px(radius::MEDIUM))
+        .pl(metrics.space(spacing::SNUG - 2.0))
+        .pr(metrics.space(spacing::HALF))
+        .rounded(metrics.radius_medium())
         // Every tab keeps the edge's room, so the current one does not shift its words
         // by a pixel against the others.
         .border_1()
@@ -37672,16 +37787,20 @@ fn browser_tab(
     // The wash is the first thing drawn inside the tab, so the words, the icon and
     // the close button stand on it.
     let tab = match hue {
-        Some(hue) => tab.child(div().absolute().inset_0().rounded(px(radius::MEDIUM)).bg(
-            theme::faded(
-                hue,
-                if selected {
-                    TAB_TINT_CURRENT
-                } else {
-                    TAB_TINT_RESTING
-                },
-            ),
-        )),
+        Some(hue) => tab.child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(metrics.radius_medium())
+                .bg(theme::faded(
+                    hue,
+                    if selected {
+                        TAB_TINT_CURRENT
+                    } else {
+                        TAB_TINT_RESTING
+                    },
+                )),
+        ),
         None => tab,
     };
     let tab = if selected {
@@ -37719,8 +37838,8 @@ fn browser_tab(
     tab.child(
         div()
             .absolute()
-            .left(metrics.scale(spacing::SNUG))
-            .right(metrics.scale(spacing::SNUG))
+            .left(metrics.space(spacing::SNUG))
+            .right(metrics.space(spacing::SNUG))
             .bottom(px(0.0))
             .h(px(spacing::HALF))
             .when(selected, |line| {
@@ -37738,13 +37857,13 @@ fn browser_tab(
 /// tab's fill, so the tab keeps its width and its words do not move. It is drawn over
 /// the current tab's raised fill and over a coloured tab's wash alike, in either
 /// palette.
-fn tab_focus_ring(tab: Stateful<Div>, index: usize) -> Stateful<Div> {
+fn tab_focus_ring(tab: Stateful<Div>, index: usize, metrics: Metrics) -> Stateful<Div> {
     let ring = theme::swatch(palette::FOCUS_RING);
     tab.border_color(ring).child(
         div()
             .absolute()
             .inset_0()
-            .rounded(px(radius::MEDIUM - 1.0))
+            .rounded((metrics.radius_medium() - px(SHEET_HAIRLINE)).max(px(SHEET_HAIRLINE)))
             .border_1()
             .border_color(ring)
             .debug_selector(move || format!("session.tab.focus.{index}")),
@@ -37997,9 +38116,9 @@ const SHEET_HAIRLINE: f32 = 1.0;
 /// whose inner curve is the sheet's own, so it covers exactly what lies outside the
 /// curve and nothing inside it, and the hairline is drawn again on top. It has no
 /// handlers, so the pointer passes through it.
-pub(super) fn sheet_corners() -> Div {
-    let reach = px(radius::XLARGE);
-    let edge = px(radius::XLARGE) - px(SHEET_HAIRLINE);
+pub(super) fn sheet_corners(metrics: Metrics) -> Div {
+    let reach = metrics.radius_xlarge();
+    let edge = reach - px(SHEET_HAIRLINE);
     div()
         .debug_selector(|| "sheet.corners".to_owned())
         .absolute()
@@ -38019,7 +38138,7 @@ pub(super) fn sheet_corners() -> Div {
                 .bottom(-px(SHEET_HAIRLINE))
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER))
-                .rounded(px(radius::XLARGE)),
+                .rounded(reach),
         )
 }
 
@@ -38035,7 +38154,7 @@ pub(super) fn workspace_inset_sheet(
     selector: Option<&'static str>,
     metrics: Metrics,
 ) -> Div {
-    let gutter = metrics.scale(SESSION_SHEET_GUTTER);
+    let gutter = metrics.space(SESSION_SHEET_GUTTER);
     div()
         .flex()
         .flex_1()
@@ -38054,7 +38173,7 @@ pub(super) fn workspace_inset_sheet(
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .rounded(px(radius::XLARGE))
+                .rounded(metrics.radius_xlarge())
                 .bg(theme::swatch(PAGE_FLOOR))
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER))
@@ -38062,7 +38181,7 @@ pub(super) fn workspace_inset_sheet(
                 .overflow_hidden()
                 .relative()
                 .child(content)
-                .child(sheet_corners()),
+                .child(sheet_corners(metrics)),
         )
 }
 
@@ -38630,6 +38749,15 @@ pub fn saved_theme_choice() -> theme::ThemeChoice {
         .unwrap_or_default()
 }
 
+/// The linked shell+terminal theme preset the preferences file records, or `Default`.
+pub fn saved_ui_theme_preset() -> theme::UiThemePreset {
+    let (saved, _problem) = PreferencesStore::at(default_store().root()).load_reported();
+    saved
+        .ui_theme_preset()
+        .and_then(theme::UiThemePreset::from_id)
+        .unwrap_or_default()
+}
+
 /// The theme choice the preferences file writes as `value`.
 fn theme_choice_named(value: &str) -> Option<theme::ThemeChoice> {
     match value {
@@ -38992,7 +39120,11 @@ fn host_avatar_sized(
         .items_center()
         .justify_center()
         .size(metrics.scale(size))
-        .rounded(metrics.scale(radius::LARGE * share).max(px(radius::SMALL)))
+        .rounded(
+            metrics
+                .radius(radius::LARGE * share)
+                .max(metrics.radius_small()),
+        )
         .bg(fill)
         .text_size(metrics.label_size() * share.max(AVATAR_MIN_TEXT_SHARE) * AVATAR_TEXT_SHARE)
         .font_weight(FontWeight::SEMIBOLD)
