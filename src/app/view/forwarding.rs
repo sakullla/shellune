@@ -113,6 +113,84 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Opens the Forwards bottom drawer with a new Local forward prefilled for an SSH
+    /// session's remote listening port or container port mapping (R10).
+    ///
+    /// Never saves or starts the rule automatically: defaults listen address to safe
+    /// loopback (`127.0.0.1`), preserves `ForwardStart::Exposure` warnings if changed to
+    /// a non-loopback address, and requires explicit user confirmation.
+    pub(super) fn open_forward_prefilled(
+        &mut self,
+        session_id: SessionId,
+        remote_host: &str,
+        remote_port: u16,
+        label_hint: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let host = match self.workspace.session(session_id).map(|s| s.kind()) {
+            Some(shellune_core::SessionKind::Remote { host })
+                if self.book.host(*host).is_some() =>
+            {
+                self.forwards.set_scope(ForwardScope::Host(*host));
+                Some(*host)
+            }
+            Some(shellune_core::SessionKind::Remote { .. }) => {
+                self.book.hosts().first().map(HostConfig::id)
+            }
+            _ => return,
+        };
+
+        let target_host = match remote_host.trim() {
+            "" | "*" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+            other => other,
+        };
+        let local_port = self.suggest_local_forward_port(remote_port);
+        let label = match label_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hint) => format!("{hint} :{remote_port}"),
+            None => format!("{target_host}:{remote_port}"),
+        };
+
+        self.forwards.begin_new(host);
+        self.forward_host_picker = None;
+        self.fill_forward_fields(
+            &label,
+            "127.0.0.1",
+            &local_port.to_string(),
+            target_host,
+            &remote_port.to_string(),
+            cx,
+        );
+        self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Forwards, cx);
+    }
+
+    /// Picks a non-privileged local loopback port for a prefilled forward, avoiding ports
+    /// already configured in saved local forwarding rules.
+    fn suggest_local_forward_port(&self, remote_port: u16) -> u16 {
+        let used: std::collections::HashSet<u16> = self
+            .forwards
+            .book()
+            .rules()
+            .iter()
+            .filter(|rule| rule.kind() == ForwardKind::Local)
+            .map(|rule| rule.listen().port().get())
+            .collect();
+        let initial = if remote_port >= 1024 {
+            remote_port
+        } else {
+            remote_port.saturating_add(8000)
+        };
+        if !used.contains(&initial) {
+            return initial;
+        }
+        for offset in 1u16..=1000 {
+            let candidate = initial.saturating_add(offset);
+            if candidate >= 1024 && !used.contains(&candidate) {
+                return candidate;
+            }
+        }
+        initial
+    }
+
     /// Whether the through-host picker is open over a tunnel form on screen.
     pub(super) fn forward_host_picker_shown(&self) -> bool {
         self.forward_host_picker.is_some()
@@ -304,6 +382,23 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn forward_host_control_focused_for_test(&self, window: &Window) -> bool {
         self.forward_host_focus.is_focused(window)
+    }
+
+    /// The current forward editor's `(label, listen_host, listen_port, target_host, target_port)`,
+    /// for tests verifying cross-module Monitor -> Forward Port prefilling (R10).
+    #[cfg(test)]
+    pub(crate) fn forward_editor_fields_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<(String, String, String, String, String)> {
+        self.forwards.editor()?;
+        Some((
+            self.forward_label.read(cx).text().to_owned(),
+            self.forward_listen_host.read(cx).text().to_owned(),
+            self.forward_listen_port.read(cx).text().to_owned(),
+            self.forward_target_host.read(cx).text().to_owned(),
+            self.forward_target_port.read(cx).text().to_owned(),
+        ))
     }
 
     /// The through-host control: the chosen host as a field that opens a searchable

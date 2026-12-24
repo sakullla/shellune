@@ -1977,6 +1977,7 @@ impl ShelluneView {
         let log_badge = pane_handle
             .as_ref()
             .and_then(|pane| pane.read(cx).log_badge(metrics));
+        let telemetry_pill = self.monitor_telemetry_pill(id, logical_w, cx);
 
         let mut right_row = div()
             .flex()
@@ -1984,6 +1985,7 @@ impl ShelluneView {
             .items_center()
             .gap(metrics.space(spacing::HALF))
             .debug_selector(|| "terminal.bar.tools".to_owned())
+            .children(telemetry_pill)
             .children(log_badge);
         for control in parts.controls.into_iter().take(max_visible_controls) {
             right_row = right_row.child(control);

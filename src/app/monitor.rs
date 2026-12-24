@@ -6,18 +6,24 @@
 //! layout or starts network I/O on its own; `src/app/view/monitor.rs` drives polling and
 //! rendering on top of this model.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{Pixels, Point, ScrollHandle};
 use shellune_core::SessionId;
-use shellune_core::monitor::ProcessAction;
+use shellune_core::monitor::{
+    ContainerLiveStats, ContainerMountSummary, ContainerRuntimeDetails, CpuCoreUsage, DiskIoRate,
+    ExtendedResourceSample, ExtendedResourceSnapshot, MonitorModuleStatus, MonitorTimeWindow,
+    NetworkPortEntry, ProcessAction, ProcessTreeRow, ServiceManagerKind, ServiceState,
+    SystemServiceEntry, SystemServiceOverview, TrendSeriesF32, TrendSeriesF64, build_process_tree,
+};
 use shellune_ssh::Cancel;
+#[cfg(test)]
+use shellune_ssh::monitor::RawResourceSample;
 use shellune_ssh::monitor::{
     ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerImage, ContainerInfo,
     ContainerNetwork, ContainerOverview, ContainerPrivilege, ContainerVolume, DiskMountUsage,
-    MonitorError, NetInterfaceRate, ProcessEntry, RawResourceSample, ResourceSampler,
-    ResourceSnapshot,
+    MonitorError, NetInterfaceRate, ProcessEntry, ResourceSampler, ResourceSnapshot,
 };
 use shellune_storage::{
     DEFAULT_MONITOR_INTERVAL_SECS, MAX_MONITOR_INTERVAL_SECS, MIN_MONITOR_INTERVAL_SECS,
@@ -60,6 +66,8 @@ pub struct MonitorPrefs {
     pub containers_enabled: Option<bool>,
     /// Polling interval in seconds (`None` = `3`, clamped to `1..=60`).
     pub interval_secs: Option<u16>,
+    /// Bottom-bar live telemetry pill toggle (`None` = `true`, R8).
+    pub status_pill: Option<bool>,
 }
 
 impl MonitorPrefs {
@@ -72,7 +80,14 @@ impl MonitorPrefs {
             processes_enabled: saved.monitor_processes_enabled,
             containers_enabled: saved.monitor_containers_enabled,
             interval_secs: saved.monitor_interval_secs,
+            status_pill: saved.monitor_status_pill,
         }
+    }
+
+    /// Whether the bottom-bar live telemetry status pill is enabled (R8).
+    #[must_use]
+    pub fn status_pill_enabled(&self) -> bool {
+        self.status_pill.unwrap_or(true)
     }
 
     /// Whether the master switch is on.
@@ -115,7 +130,9 @@ impl MonitorPrefs {
         match tab {
             MonitorTab::Resources => self.resources_enabled(),
             MonitorTab::Processes => self.processes_enabled(),
+            MonitorTab::Ports => self.any_enabled(),
             MonitorTab::Containers => self.containers_enabled(),
+            MonitorTab::Services => self.any_enabled(),
         }
     }
 
@@ -150,21 +167,31 @@ impl MonitorPrefs {
     }
 }
 
-/// Top-level sub-tabs inside the remote Monitor side panel (R1, R2).
+/// Top-level sub-tabs inside the remote Monitor side panel (R1, R2, R9).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MonitorTab {
-    /// System metrics overview and history trend charts (R1).
+    /// System metrics overview and interactive history trend charts (R1, R8, R9).
     #[default]
     Resources,
-    /// Process list, search, sort, inspection, and signals (R2).
+    /// Process table/tree, search, sort, inspection, and signals (R2, R9).
     Processes,
-    /// Docker / Podman containers, images, networks, and volumes (R2).
+    /// Listening TCP/UDP ports and network sockets (R9, R10).
+    Ports,
+    /// Docker / Podman containers, live stats, images, networks, and volumes (R2, R9, R10).
     Containers,
+    /// System services (`systemd`, `launchd`, Windows SCM) (R9, R10).
+    Services,
 }
 
 impl MonitorTab {
     /// All sub-tabs in display order.
-    pub const ALL: [Self; 3] = [Self::Resources, Self::Processes, Self::Containers];
+    pub const ALL: [Self; 5] = [
+        Self::Resources,
+        Self::Processes,
+        Self::Ports,
+        Self::Containers,
+        Self::Services,
+    ];
 
     /// Stable selector suffix.
     #[must_use]
@@ -172,7 +199,86 @@ impl MonitorTab {
         match self {
             Self::Resources => "resources",
             Self::Processes => "processes",
+            Self::Ports => "ports",
             Self::Containers => "containers",
+            Self::Services => "services",
+        }
+    }
+}
+
+/// Display mode for the Processes tab: flat sortable table or parent-child tree (R9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessViewMode {
+    #[default]
+    Table,
+    Tree,
+}
+
+impl ProcessViewMode {
+    /// Stable selector suffix.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Tree => "tree",
+        }
+    }
+}
+
+/// Status filter pills on the System Services tab (R9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServiceFilterState {
+    #[default]
+    All,
+    Active,
+    Failed,
+}
+
+impl ServiceFilterState {
+    /// All filter pills in display order.
+    pub const ALL: [Self; 3] = [Self::All, Self::Active, Self::Failed];
+
+    /// Stable selector suffix.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Whether `state` matches this filter.
+    #[must_use]
+    pub const fn matches(self, state: ServiceState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => matches!(state, ServiceState::Active | ServiceState::Activating),
+            Self::Failed => matches!(state, ServiceState::Failed),
+        }
+    }
+}
+
+/// Identifies one interactive resource trend chart for pointer hover state (R8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorChartKind {
+    Cpu,
+    Memory,
+    Disk,
+    DiskIo,
+    Network,
+}
+
+impl MonitorChartKind {
+    /// Stable selector suffix.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::DiskIo => "disk_io",
+            Self::Network => "network",
         }
     }
 }
@@ -391,13 +497,15 @@ impl MonitorFailure {
     }
 }
 
-/// Which inline dropdown of the monitor panel is open (R3).
+/// Which inline dropdown of the monitor panel is open (R3, R9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MonitorDropdown {
     /// The refresh interval picker in the toolbar.
     Interval,
     /// The disk mount picker on the Resources tab.
     DiskMount,
+    /// The block-device disk I/O picker on the Resources tab (R9).
+    DiskIoDevice,
     /// The network interface picker on the Resources tab.
     NetIface,
     /// The "Send signal" / process action menu of the selected process row.
@@ -428,36 +536,67 @@ pub struct SessionMonitorState {
     /// Inline dropdown currently expanded, if any (R3).
     pub open_dropdown: Option<MonitorDropdown>,
 
-    // --- Resources (R1) ---
+    // --- Resources (R1, R8, R9) ---
     /// Whether the host facts at the end of the page are unfolded (R7).
     pub host_expanded: bool,
+    /// Selected chart history time window (`1m` / `5m` / `15m`, R8).
+    pub time_window: MonitorTimeWindow,
+    /// Currently hovered `(chart, sample_index)` for crosshair + tooltip readout (R8).
+    pub chart_hover: Option<(MonitorChartKind, usize)>,
+    /// Whether the per-core CPU bar grid is expanded inside the CPU card (R9).
+    pub cpu_cores_expanded: bool,
+    /// Latest isolated per-core CPU utilization snapshot (R9).
+    pub latest_cpu_cores: MonitorModuleStatus<Vec<CpuCoreUsage>>,
+    /// Latest isolated block-device disk I/O throughput snapshot (R9).
+    pub latest_disk_io: MonitorModuleStatus<Vec<DiskIoRate>>,
+    /// Selected block device for the disk I/O card/chart (R9).
+    pub selected_disk_io_device: Option<String>,
     pub resources_scroll: MonitorScroll,
     pub sampler: ResourceSampler,
     pub latest_resource: Option<ResourceSnapshot>,
     pub selected_disk_mount: Option<String>,
     pub selected_net_iface: Option<String>,
 
-    // --- Processes (R2) ---
+    // --- Processes (R2, R9) ---
     pub processes: Vec<ProcessEntry>,
     pub process_filter: String,
     pub process_filter_preset: ProcessFilterPreset,
     pub process_sort_key: ProcessSortKey,
     pub process_sort_desc: bool,
+    pub process_view_mode: ProcessViewMode,
+    pub collapsed_tree_pids: HashSet<u32>,
     pub selected_pid: Option<u32>,
     pub process_action_busy: bool,
     pub process_notice: Option<(Tone, String)>,
     pub processes_scroll: MonitorScroll,
 
-    // --- Containers (R2) ---
+    // --- Listening Ports & Connections (R9, R10) ---
+    pub ports: MonitorModuleStatus<Vec<NetworkPortEntry>>,
+    pub ports_filter: String,
+    pub ports_scroll: MonitorScroll,
+
+    // --- Containers (R2, R9, R10) ---
     pub container_sub_tab: ContainerSubTab,
     pub engine_pref: ContainerEnginePreference,
     pub privilege: ContainerPrivilege,
     pub container_filter: String,
     pub container_overview: Option<ContainerOverview>,
+    pub container_runtime: ContainerRuntimeDetails,
     pub container_action_busy: bool,
     pub container_notice: Option<(Tone, String)>,
     /// One per container view, in [`ContainerSubTab::ALL`]'s order.
     pub container_scrolls: [MonitorScroll; 4],
+
+    // --- System Services (R9, R10) ---
+    pub services: MonitorModuleStatus<SystemServiceOverview>,
+    pub services_filter: String,
+    pub service_state_filter: ServiceFilterState,
+    pub services_scroll: MonitorScroll,
+
+    // --- Cross-module AI keepalive (R10) ---
+    /// Deadline (Unix ms) until which background resource sampling continues while the
+    /// user switched from Monitor to AI on a narrow single-slot dock.
+    pub background_keepalive_until_ms: Option<u64>,
 
     // --- Destructive confirmation (R2) ---
     pub pending_confirm: Option<MonitorConfirm>,
@@ -556,15 +695,21 @@ impl SessionMonitorState {
     }
 
     fn scrolls_mut(&mut self) -> impl Iterator<Item = &mut MonitorScroll> {
-        [&mut self.resources_scroll, &mut self.processes_scroll]
-            .into_iter()
-            .chain(self.container_scrolls.iter_mut())
+        [
+            &mut self.resources_scroll,
+            &mut self.processes_scroll,
+            &mut self.ports_scroll,
+            &mut self.services_scroll,
+        ]
+        .into_iter()
+        .chain(self.container_scrolls.iter_mut())
     }
 
-    /// Toggles pause; pausing immediately cancels any in-flight probe.
+    /// Toggles pause; pausing immediately cancels any in-flight probe and stops AI keepalive.
     pub fn toggle_paused(&mut self) {
         self.paused = !self.paused;
         if self.paused {
+            self.background_keepalive_until_ms = None;
             self.cancel_in_flight();
         }
     }
@@ -576,16 +721,49 @@ impl SessionMonitorState {
     }
 
     /// Applies a successful resource probe sample and updates selected disk/interface defaults.
+    #[cfg(test)]
     pub fn apply_resource_sample(&mut self, sample: RawResourceSample) {
         let snapshot = self.sampler.record_sample(sample);
         self.adopt_resource_snapshot(snapshot);
     }
 
+    /// Applies a successful extended resource probe sample with isolated per-core CPU
+    /// and block-device disk I/O counters (R9).
+    pub fn apply_extended_resource_sample(&mut self, sample: ExtendedResourceSample) {
+        let snapshot = self.sampler.record_extended_sample(sample);
+        self.adopt_extended_resource_snapshot(snapshot);
+    }
+
     /// Applies a resource snapshot whose rates the local collector already computed (R2),
     /// sharing the same trend history and `None`-gap semantics as SSH samples.
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn apply_resource_snapshot(&mut self, snapshot: ResourceSnapshot) {
         self.sampler.record_snapshot(&snapshot);
         self.adopt_resource_snapshot(snapshot);
+    }
+
+    /// Applies a pre-computed extended resource snapshot (e.g. from [`LocalMonitor`]) (R9).
+    pub fn apply_extended_resource_snapshot(&mut self, snapshot: ExtendedResourceSnapshot) {
+        self.sampler.record_extended_snapshot(&snapshot);
+        self.adopt_extended_resource_snapshot(snapshot);
+    }
+
+    fn adopt_extended_resource_snapshot(&mut self, snapshot: ExtendedResourceSnapshot) {
+        self.latest_cpu_cores = snapshot.cpu_cores;
+        if let Some(rates) = snapshot.disk_io.data()
+            && self
+                .selected_disk_io_device
+                .as_deref()
+                .is_none_or(|dev| !rates.iter().any(|r| r.device == dev))
+        {
+            self.selected_disk_io_device = rates
+                .iter()
+                .find(|r| r.active)
+                .or_else(|| rates.first())
+                .map(|r| r.device.clone());
+        }
+        self.latest_disk_io = snapshot.disk_io;
+        self.adopt_resource_snapshot(snapshot.base);
     }
 
     fn mark_success(&mut self, captured_at_ms: Option<u64>) {
@@ -636,9 +814,32 @@ impl SessionMonitorState {
     }
 
     /// Applies a successful container overview probe result.
+    #[cfg(test)]
     pub fn apply_containers(&mut self, overview: ContainerOverview) {
         self.mark_success(None);
         self.container_overview = Some(overview);
+    }
+
+    /// Applies a successful container overview paired with isolated live stats and mounts (R9).
+    pub fn apply_containers_with_runtime(
+        &mut self,
+        (overview, runtime): (ContainerOverview, ContainerRuntimeDetails),
+    ) {
+        self.mark_success(None);
+        self.container_overview = Some(overview);
+        self.container_runtime = runtime;
+    }
+
+    /// Applies an isolated listening-ports probe result (R9).
+    pub fn apply_ports(&mut self, status: MonitorModuleStatus<Vec<NetworkPortEntry>>) {
+        self.mark_success(None);
+        self.ports = status;
+    }
+
+    /// Applies an isolated system-services probe result (R9).
+    pub fn apply_services(&mut self, status: MonitorModuleStatus<SystemServiceOverview>) {
+        self.mark_success(None);
+        self.services = status;
     }
 
     /// Records a probe failure, appending a trend gap on the Resources tab and stopping
@@ -776,6 +977,173 @@ impl SessionMonitorState {
         rows
     }
 
+    /// Flattened process tree rows ordered by the active sort column, retaining ancestor
+    /// nodes when a filter/preset is active and skipping children of collapsed PIDs (R9).
+    #[must_use]
+    pub fn filtered_process_tree(&self) -> Vec<(ProcessTreeRow, &ProcessEntry)> {
+        let mut sorted: Vec<ProcessEntry> = self.processes.clone();
+        let desc = self.process_sort_desc;
+        let sort_key = self.process_sort_key;
+        let by_optional_f32 = |a: Option<f32>, b: Option<f32>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let ord = a.total_cmp(&b);
+                if desc { ord.reverse() } else { ord }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let by_optional_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let ord = a.cmp(&b);
+                if desc { ord.reverse() } else { ord }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        sorted.sort_by(|a, b| {
+            let ord = match sort_key {
+                ProcessSortKey::Cpu => {
+                    return by_optional_f32(a.cpu_percent, b.cpu_percent)
+                        .then_with(|| a.pid.cmp(&b.pid));
+                }
+                ProcessSortKey::Mem => {
+                    return by_optional_f32(a.mem_percent, b.mem_percent)
+                        .then_with(|| a.pid.cmp(&b.pid));
+                }
+                ProcessSortKey::Rss => {
+                    return by_optional_u64(a.rss_kib, b.rss_kib).then_with(|| a.pid.cmp(&b.pid));
+                }
+                ProcessSortKey::User => a
+                    .user
+                    .to_ascii_lowercase()
+                    .cmp(&b.user.to_ascii_lowercase()),
+                ProcessSortKey::Pid => a.pid.cmp(&b.pid),
+                ProcessSortKey::Name => a
+                    .command
+                    .to_ascii_lowercase()
+                    .cmp(&b.command.to_ascii_lowercase()),
+            };
+            let ordered = if desc { ord.reverse() } else { ord };
+            ordered.then_with(|| a.pid.cmp(&b.pid))
+        });
+
+        let filter_active = !self.process_filter.trim().is_empty()
+            || self.process_filter_preset != ProcessFilterPreset::All;
+        let matched_set: Option<HashSet<u32>> = filter_active.then(|| {
+            self.filtered_processes()
+                .into_iter()
+                .map(|p| p.pid)
+                .collect()
+        });
+
+        let tree_rows = build_process_tree(&sorted, matched_set.as_ref());
+        let by_pid: HashMap<u32, &ProcessEntry> = self
+            .processes
+            .iter()
+            .map(|entry| (entry.pid, entry))
+            .collect();
+
+        // Hide descendants of collapsed nodes when no search filter is forcing expansion.
+        let mut hidden_depth: Option<usize> = None;
+        let mut out = Vec::with_capacity(tree_rows.len());
+        for row in tree_rows {
+            if let Some(depth) = hidden_depth {
+                if row.depth > depth {
+                    continue;
+                }
+                hidden_depth = None;
+            }
+            if !filter_active && row.has_children && self.collapsed_tree_pids.contains(&row.pid) {
+                hidden_depth = Some(row.depth);
+            }
+            if let Some(&entry) = by_pid.get(&row.pid) {
+                out.push((row, entry));
+            }
+        }
+        out
+    }
+
+    /// Toggles collapsed/expanded state for a parent node in the process tree (R9).
+    pub fn toggle_tree_node(&mut self, pid: u32) {
+        if !self.collapsed_tree_pids.remove(&pid) {
+            self.collapsed_tree_pids.insert(pid);
+        }
+    }
+
+    /// Listening ports / sockets matching `ports_filter` (R9).
+    #[must_use]
+    pub fn filtered_ports(&self) -> Vec<&NetworkPortEntry> {
+        let Some(entries) = self.ports.data() else {
+            return Vec::new();
+        };
+        let query = self.ports_filter.trim().to_ascii_lowercase();
+        entries
+            .iter()
+            .filter(|entry| {
+                if query.is_empty() {
+                    return true;
+                }
+                entry.local_port.to_string().contains(&query)
+                    || entry.protocol.label().contains(&query)
+                    || entry.local_address.to_ascii_lowercase().contains(&query)
+                    || entry.state.to_ascii_lowercase().contains(&query)
+                    || entry.pid.is_some_and(|p| p.to_string().contains(&query))
+                    || entry
+                        .process_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    /// Counts `(total, active, failed)` system services in the current snapshot (R9).
+    #[must_use]
+    pub fn service_state_counts(&self) -> (usize, usize, usize) {
+        let Some(overview) = self.services.data() else {
+            return (0, 0, 0);
+        };
+        let total = overview.services.len();
+        let active = overview
+            .services
+            .iter()
+            .filter(|s| matches!(s.state, ServiceState::Active | ServiceState::Activating))
+            .count();
+        let failed = overview
+            .services
+            .iter()
+            .filter(|s| matches!(s.state, ServiceState::Failed))
+            .count();
+        (total, active, failed)
+    }
+
+    /// System services matching `service_state_filter` and `services_filter` (R9).
+    #[must_use]
+    pub fn filtered_services(&self) -> Vec<&SystemServiceEntry> {
+        let Some(overview) = self.services.data() else {
+            return Vec::new();
+        };
+        let query = self.services_filter.trim().to_ascii_lowercase();
+        let state_filter = self.service_state_filter;
+        overview
+            .services
+            .iter()
+            .filter(|svc| {
+                if !state_filter.matches(svc.state) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                svc.name.to_ascii_lowercase().contains(&query)
+                    || svc.description.to_ascii_lowercase().contains(&query)
+                    || svc.sub_state.to_ascii_lowercase().contains(&query)
+                    || svc.state.label().contains(&query)
+            })
+            .collect()
+    }
+
     /// Containers matching `container_filter`.
     #[must_use]
     pub fn filtered_containers(&self) -> Vec<&ContainerInfo> {
@@ -856,6 +1224,7 @@ impl SessionMonitorState {
     }
 
     /// CPU trend series (`None` preserves a visual gap on missing samples).
+    #[cfg(test)]
     #[must_use]
     pub fn cpu_trend(&self) -> Vec<Option<f32>> {
         self.sampler
@@ -865,52 +1234,43 @@ impl SessionMonitorState {
             .collect()
     }
 
-    /// Memory trend series (`None` preserves a visual gap on missing samples).
+    /// Timestamped CPU series for the active [`Self::time_window`] (R8).
     #[must_use]
-    pub fn memory_trend(&self) -> Vec<Option<f32>> {
-        self.sampler
-            .history()
-            .iter()
-            .map(|p| p.memory_percent)
-            .collect()
+    pub fn cpu_series(&self) -> TrendSeriesF32 {
+        self.sampler.cpu_series(self.time_window)
     }
 
-    /// Disk trend series for `selected_disk_mount` (`None` preserves a gap).
+    /// Timestamped memory series for the active [`Self::time_window`] (R8).
     #[must_use]
-    pub fn selected_disk_trend(&self) -> Vec<Option<f32>> {
+    pub fn memory_series(&self) -> TrendSeriesF32 {
+        self.sampler.memory_series(self.time_window)
+    }
+
+    /// Timestamped disk capacity usage series for `selected_disk_mount` over [`Self::time_window`] (R8).
+    #[must_use]
+    pub fn selected_disk_series(&self) -> TrendSeriesF32 {
         let Some(mount) = self.selected_disk_mount.as_deref() else {
             return Vec::new();
         };
-        self.sampler
-            .history()
-            .iter()
-            .map(|p| {
-                p.disk_percents
-                    .iter()
-                    .find(|(m, _)| m == mount)
-                    .map(|(_, pct)| *pct)
-            })
-            .collect()
+        self.sampler.disk_usage_series(mount, self.time_window)
     }
 
-    /// Network RX and TX trend series (bytes/sec) for `selected_net_iface`.
+    /// Timestamped block-device disk I/O `(read_B/s, write_B/s)` series for `selected_disk_io_device` (R8, R9).
     #[must_use]
-    pub fn selected_net_trends(&self) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+    pub fn selected_disk_io_series(&self) -> (TrendSeriesF64, TrendSeriesF64) {
+        let Some(device) = self.selected_disk_io_device.as_deref() else {
+            return (Vec::new(), Vec::new());
+        };
+        self.sampler.disk_io_series(device, self.time_window)
+    }
+
+    /// Timestamped network `(rx_B/s, tx_B/s)` series for `selected_net_iface` over [`Self::time_window`] (R8).
+    #[must_use]
+    pub fn selected_net_series(&self) -> (TrendSeriesF64, TrendSeriesF64) {
         let Some(iface) = self.selected_net_iface.as_deref() else {
             return (Vec::new(), Vec::new());
         };
-        let mut rx = Vec::with_capacity(self.sampler.history().len());
-        let mut tx = Vec::with_capacity(self.sampler.history().len());
-        for point in self.sampler.history() {
-            if let Some((_, r, t)) = point.net_rates.iter().find(|(name, _, _)| name == iface) {
-                rx.push(*r);
-                tx.push(*t);
-            } else {
-                rx.push(None);
-                tx.push(None);
-            }
-        }
-        (rx, tx)
+        self.sampler.net_series(iface, self.time_window)
     }
 }
 
@@ -1343,6 +1703,114 @@ pub fn format_process_monitor_summary(target_label: &str, proc: &ProcessEntry) -
         proc.command_line,
     );
     shellune_core::redact::redact_sensitive_text(&text, &[]).text
+}
+
+/// Builds a concise, redacted diagnostic summary of one container for AI chat (R10).
+#[must_use]
+pub fn format_container_monitor_summary(
+    target_label: &str,
+    container: &ContainerInfo,
+    stats: Option<&ContainerLiveStats>,
+    mounts: Option<&[ContainerMountSummary]>,
+) -> String {
+    let mut lines = vec![
+        format!("Target: {target_label}"),
+        format!(
+            "Container: {} ({})",
+            if container.name.is_empty() {
+                &container.id
+            } else {
+                &container.name
+            },
+            container.id
+        ),
+        format!("Image: {}", container.image),
+        format!("State: {} ({})", container.state, container.status),
+    ];
+    if !container.ports.trim().is_empty() {
+        lines.push(format!("Ports: {}", container.ports));
+    }
+    if let Some(st) = stats {
+        let cpu = format_percent(st.cpu_percent, "N/A");
+        let mem = format_percent(st.mem_percent, "N/A");
+        lines.push(format!(
+            "Live stats: CPU {cpu}, MEM {mem} ({}), Net I/O {}, Block I/O {}",
+            st.mem_usage_text, st.net_io_text, st.block_io_text
+        ));
+    }
+    if let Some(mounts) = mounts
+        && !mounts.is_empty()
+    {
+        lines.push("Mounts:".to_owned());
+        for mount in mounts.iter().take(6) {
+            let mode = match mount.read_only {
+                Some(true) => " (ro)",
+                Some(false) => " (rw)",
+                None => "",
+            };
+            lines.push(format!(
+                "  [{}] {} -> {}{mode}",
+                mount.mount_type, mount.source, mount.destination
+            ));
+        }
+    }
+    shellune_core::redact::redact_sensitive_text(&lines.join("\n"), &[]).text
+}
+
+/// Builds a concise, redacted diagnostic summary of one listening port for AI chat (R10).
+#[must_use]
+pub fn format_port_monitor_summary(target_label: &str, entry: &NetworkPortEntry) -> String {
+    let proc_text = match (entry.pid, entry.process_name.as_deref()) {
+        (Some(pid), Some(name)) => format!("{name} (PID {pid})"),
+        (Some(pid), None) => format!("PID {pid}"),
+        (None, Some(name)) => name.to_owned(),
+        (None, None) => "N/A".to_owned(),
+    };
+    let text = format!(
+        "Target: {target_label}\nProtocol: {}\nBind: {}:{}\nState: {}\nProcess: {}",
+        entry.protocol.label(),
+        entry.local_address,
+        entry.local_port,
+        entry.state,
+        proc_text,
+    );
+    shellune_core::redact::redact_sensitive_text(&text, &[]).text
+}
+
+/// Builds a concise, redacted diagnostic summary of one system service for AI chat (R10).
+#[must_use]
+pub fn format_service_monitor_summary(
+    target_label: &str,
+    manager: ServiceManagerKind,
+    service: &SystemServiceEntry,
+) -> String {
+    let mut lines = vec![
+        format!("Target: {target_label}"),
+        format!("Service manager: {}", manager.label()),
+        format!("Service: {}", service.name),
+        format!("State: {} ({})", service.state.label(), service.sub_state),
+    ];
+    if let Some(load) = service.load_state.as_deref() {
+        lines.push(format!("Load: {load}"));
+    }
+    if let Some(pid) = service.pid {
+        lines.push(format!("PID: {pid}"));
+    }
+    if !service.description.trim().is_empty() {
+        lines.push(format!("Description: {}", service.description));
+    }
+    shellune_core::redact::redact_sensitive_text(&lines.join("\n"), &[]).text
+}
+
+/// Formats a Unix-ms timestamp into compact `HH:MM:SS` for interactive chart tooltips (R8).
+#[must_use]
+pub fn format_sample_clock(timestamp_ms: u64) -> String {
+    let total_secs = timestamp_ms / 1_000;
+    let day_secs = total_secs % 86_400;
+    let hours = day_secs / 3_600;
+    let mins = (day_secs % 3_600) / 60;
+    let secs = day_secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
 }
 
 /// Formats an optional percentage with one decimal, or `placeholder` when unreadable.
@@ -1949,5 +2417,110 @@ mod tests {
 
         let summary = format_process_monitor_summary("prod-1", &state.processes[0]);
         assert!(!summary.contains("sk-secret1234567890abcdef"));
+    }
+
+    #[test]
+    fn process_tree_preserves_ancestors_and_supports_branch_collapse() {
+        let mut state = SessionMonitorState::new(MonitorTab::Processes);
+        let mk = |pid: u32, ppid: Option<u32>, cmd: &str, cpu: f32| ProcessEntry {
+            pid,
+            ppid,
+            user: "root".to_owned(),
+            state: "S".to_owned(),
+            cpu_percent: Some(cpu),
+            mem_percent: Some(1.0),
+            rss_kib: Some(1024),
+            elapsed: None,
+            command: cmd.to_owned(),
+            command_line: cmd.to_owned(),
+        };
+        state.apply_processes(vec![
+            mk(1, None, "systemd", 0.1),
+            mk(10, Some(1), "sshd", 1.0),
+            mk(20, Some(10), "worker-api", 15.0),
+            mk(30, Some(1), "cron", 0.2),
+        ]);
+
+        // Unfiltered tree preserves parent -> child hierarchy.
+        let full = state.filtered_process_tree();
+        let pids: Vec<(u32, usize)> = full.iter().map(|(row, _)| (row.pid, row.depth)).collect();
+        assert_eq!(pids, vec![(1, 0), (10, 1), (20, 2), (30, 1)]);
+
+        // Collapsing PID 10 hides its child PID 20.
+        state.toggle_tree_node(10);
+        let collapsed: Vec<u32> = state
+            .filtered_process_tree()
+            .iter()
+            .map(|(row, _)| row.pid)
+            .collect();
+        assert_eq!(collapsed, vec![1, 10, 30]);
+
+        // Filtering for "worker-api" restores ancestors 1 and 10 and marks only 20 as direct match.
+        state.process_filter = "worker-api".to_owned();
+        let filtered = state.filtered_process_tree();
+        let summary: Vec<(u32, bool)> = filtered
+            .iter()
+            .map(|(row, _)| (row.pid, row.is_direct_match))
+            .collect();
+        assert_eq!(summary, vec![(1, false), (10, false), (20, true)]);
+    }
+
+    #[test]
+    fn ports_and_services_filters_and_clock_formatting_work() {
+        let mut state = SessionMonitorState::new(MonitorTab::Ports);
+        state.apply_ports(MonitorModuleStatus::Available(vec![
+            NetworkPortEntry {
+                protocol: shellune_core::monitor::SocketProtocol::Tcp,
+                local_address: "0.0.0.0".to_owned(),
+                local_port: 8080,
+                peer_address: None,
+                peer_port: None,
+                state: "LISTEN".to_owned(),
+                pid: Some(412),
+                process_name: Some("nginx".to_owned()),
+            },
+            NetworkPortEntry {
+                protocol: shellune_core::monitor::SocketProtocol::Udp,
+                local_address: "127.0.0.1".to_owned(),
+                local_port: 53,
+                peer_address: None,
+                peer_port: None,
+                state: "UNCONN".to_owned(),
+                pid: Some(90),
+                process_name: Some("dnsmasq".to_owned()),
+            },
+        ]));
+        state.ports_filter = "8080".to_owned();
+        assert_eq!(state.filtered_ports().len(), 1);
+        assert_eq!(state.filtered_ports()[0].local_port, 8080);
+
+        state.apply_services(MonitorModuleStatus::Available(SystemServiceOverview {
+            manager: ServiceManagerKind::Systemd,
+            services: vec![
+                SystemServiceEntry {
+                    name: "nginx.service".to_owned(),
+                    state: ServiceState::Active,
+                    sub_state: "running".to_owned(),
+                    load_state: Some("loaded".to_owned()),
+                    description: "Nginx web server".to_owned(),
+                    pid: None,
+                },
+                SystemServiceEntry {
+                    name: "redis.service".to_owned(),
+                    state: ServiceState::Failed,
+                    sub_state: "failed".to_owned(),
+                    load_state: Some("loaded".to_owned()),
+                    description: "Redis cache".to_owned(),
+                    pid: None,
+                },
+            ],
+        }));
+        assert_eq!(state.service_state_counts(), (2, 1, 1));
+        state.service_state_filter = ServiceFilterState::Failed;
+        let failed = state.filtered_services();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].name, "redis.service");
+
+        assert_eq!(format_sample_clock(3_661_000), "01:01:01");
     }
 }

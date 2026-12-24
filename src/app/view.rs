@@ -1344,8 +1344,12 @@ pub struct ShelluneView {
     monitor: crate::app::monitor::MonitorCenter,
     /// Search input for the remote monitor Processes tab (R2).
     monitor_process_filter_field: Option<Entity<TextField>>,
+    /// Search input for the remote monitor Ports tab (R9).
+    monitor_ports_filter_field: Option<Entity<TextField>>,
     /// Search input for the remote monitor Containers tab (R2).
     monitor_container_filter_field: Option<Entity<TextField>>,
+    /// Search input for the remote monitor Services tab (R9).
+    monitor_services_filter_field: Option<Entity<TextField>>,
     /// Saved Runbook notes (`notes.json`, R2-R4).
     notes: NoteLibrary,
     /// UI state for the Runbook notes modal and session side panel.
@@ -4475,7 +4479,9 @@ impl ShelluneView {
             monitor_prefs: crate::app::monitor::MonitorPrefs::default(),
             monitor: crate::app::monitor::MonitorCenter::default(),
             monitor_process_filter_field: None,
+            monitor_ports_filter_field: None,
             monitor_container_filter_field: None,
+            monitor_services_filter_field: None,
             ai_send_on_enter: false,
             linkage: LinkagePrefs::default(),
             shell_integration: std::sync::Arc::default(),
@@ -25065,7 +25071,9 @@ impl ShelluneView {
             self.ai_panel.sidebar_search.clone(),
             self.notes_panel.search.clone(),
             self.monitor_process_filter_field.clone(),
+            self.monitor_ports_filter_field.clone(),
             self.monitor_container_filter_field.clone(),
+            self.monitor_services_filter_field.clone(),
         ];
         fields.into_iter().flatten().any(|field| {
             field.update(cx, |field, cx| {
@@ -26008,6 +26016,39 @@ impl ShelluneView {
         }
         self.monitor_follow_surface(cx);
         cx.notify();
+    }
+
+    /// Opens the SFTP file browser for SSH session `id` directly at `remote_path` (R10).
+    ///
+    /// Keeps Monitor open concurrently in the right dock when viewport width allows, and
+    /// delegates path permission or browse failures cleanly to the SFTP panel.
+    pub(super) fn open_files_at_remote_path(
+        &mut self,
+        id: SessionId,
+        remote_path: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = remote_path.trim();
+        if path.is_empty()
+            || !self.allows(id, shellune_core::Capability::Files)
+            || !self.files.can_browse(id)
+        {
+            return false;
+        }
+        let was_open = self.files.is_open(id);
+        let sent = self.files.open_at(id, path);
+        if !was_open {
+            self.ensure_files_filters(id, cx);
+        }
+        if self.active == Some(id) {
+            self.right_dock.open(DockTool::Files);
+            self.sync_session_side_panel_from_dock();
+            self.files_panel_focus_pending = Some(crate::app::files::FileSource::Remote);
+        }
+        self.watch_files(cx);
+        self.monitor_follow_surface(cx);
+        cx.notify();
+        sent
     }
 
     /// The mode the file view is drawn in: docked beside the terminal, focused, or one

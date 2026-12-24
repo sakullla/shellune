@@ -906,6 +906,37 @@ impl FileViews {
         self.is_open(session)
     }
 
+    /// Opens the file view (if closed) and requests the remote listing at `remote_path` (R10).
+    ///
+    /// Disables OSC-7 shell following on the remote browser so the explicit mount jump is
+    /// not immediately replaced by a shell directory report.
+    pub fn open_at(&mut self, session: SessionId, remote_path: &str) -> bool {
+        let path = remote_path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        let is_open = self.sessions.get(&session).is_some_and(|f| f.open);
+        if is_open {
+            return self.list_at(session, FileSource::Remote, path);
+        }
+        let Some(files) = self.sessions.get_mut(&session) else {
+            return false;
+        };
+        files.open = true;
+        files.deferred_follow = false;
+        files.follow = false;
+        files.follow_target = None;
+        files.note = FollowNote::Manual;
+        let remote_req = files.remote_browser.begin_list(path);
+        let remote_sent = deliver(files, FileSource::Remote, remote_req);
+        let local_req = match &files.local_last_good {
+            Some(local_path) => files.local_browser.begin_list(local_path),
+            None => files.local_browser.begin_home(),
+        };
+        let _ = deliver(files, FileSource::Local, local_req);
+        remote_sent
+    }
+
     /// Closes both sources, keeping the connection for a later open.
     pub fn close(&mut self, session: SessionId) {
         if let Some(files) = self.sessions.get_mut(&session) {

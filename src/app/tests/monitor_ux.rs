@@ -1658,3 +1658,742 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
         cut.join("\n")
     );
 }
+
+/// Interactive resource charts (Y-axis, Now/Peak/Avg stats, 1m/5m/15m windows, None gaps,
+/// hover crosshair + tooltip) and bottom-bar live telemetry pill visibility/folding/polling
+/// gates (R8).
+#[gpui::test]
+async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestAppContext) {
+    // Start narrow -> medium -> wide so each telemetry pill breakpoint is verified cleanly
+    // before wider-only selectors have ever been drawn into either GPUI frame buffer.
+    let (view, vcx) = monitor_window(
+        cx,
+        size(px(560.0), px(640.0)),
+        Locale::English,
+        Zoom::Regular,
+    );
+    let local = local_tab(vcx, &view);
+
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(local);
+            let mut s1 = snapshot(100_000);
+            s1.cpu_percent = Some(22.0);
+            let mut s2 = snapshot(200_000);
+            s2.cpu_percent = Some(48.0);
+            let mut s3 = snapshot(450_000);
+            s3.cpu_percent = Some(82.5);
+            st.apply_resource_snapshot(s1);
+            st.sampler.record_gap(150_000);
+            st.apply_resource_snapshot(s2);
+            st.apply_resource_snapshot(s3);
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
+    assert!(
+        vcx.debug_bounds("terminal.bar.telemetry_pill").is_none(),
+        "narrow width hides the telemetry pill to protect core controls"
+    );
+
+    // Medium width shows CPU/MEM pill while folding secondary network rates.
+    vcx.simulate_resize(size(px(760.0), px(720.0)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.debug_bounds("terminal.bar.telemetry_pill").is_some());
+    assert!(
+        vcx.debug_bounds("terminal.bar.telemetry_pill.net")
+            .is_none(),
+        "medium width folds network rate out of the telemetry pill"
+    );
+
+    // Wide width displays full CPU/MEM/NET telemetry pill.
+    vcx.simulate_resize(size(px(1440.0), px(900.0)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("terminal.bar.telemetry_pill").is_some(),
+        "telemetry pill renders in the unified bottom bar when Monitor is closed"
+    );
+    assert!(
+        vcx.debug_bounds("terminal.bar.telemetry_pill.net")
+            .is_some(),
+        "wide terminal includes network rates inside the telemetry pill"
+    );
+
+    // Serial tabs never activate the telemetry pill or background polling.
+    let (link, _dev, _peer) = scripted_serial();
+    let serial = mount_scripted_serial(&view, vcx, "bench", "/dev/ttyFAKE1", false, link);
+    show_remote_terminal(vcx, &view, serial);
+    redraw(vcx);
+    assert!(!vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
+
+    // Return to local tab: clicking the telemetry pill opens Monitor and deactivates the pill.
+    show_remote_terminal(vcx, &view, local);
+    redraw(vcx);
+    assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
+    click(vcx, "terminal.bar.telemetry_pill");
+    redraw(vcx);
+    assert!(monitor_open(vcx, &view));
+    assert!(
+        !vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()),
+        "pill deactivates while Monitor is open"
+    );
+
+    // Interactive chart anatomy: time windows, Y-axis labels, Now/Peak/Avg stats, and None gap.
+    assert!(vcx.debug_bounds("monitor.window.bar").is_some());
+    assert!(vcx.debug_bounds("monitor.chart.cpu.yaxis").is_some());
+    assert!(vcx.debug_bounds("monitor.chart.cpu.stats").is_some());
+    assert!(vcx.debug_bounds("monitor.chart.memory.yaxis").is_some());
+    assert!(vcx.debug_bounds("monitor.chart.network.yaxis").is_some());
+
+    // Switch time window 1m -> 5m -> 15m and verify history slice grows to include older samples.
+    let len_1m = vcx.update(|_w, app| {
+        view.read(app)
+            .monitor_state_for_test(local)
+            .expect("state")
+            .cpu_series()
+            .len()
+    });
+    click(vcx, "monitor.window.5m");
+    redraw(vcx);
+    let len_5m = vcx.update(|_w, app| {
+        view.read(app)
+            .monitor_state_for_test(local)
+            .expect("state")
+            .cpu_series()
+            .len()
+    });
+    click(vcx, "monitor.window.15m");
+    redraw(vcx);
+    let series_15m = vcx.update(|_w, app| {
+        view.read(app)
+            .monitor_state_for_test(local)
+            .expect("state")
+            .cpu_series()
+    });
+    assert!(len_5m >= len_1m);
+    assert!(
+        series_15m.len() > len_5m,
+        "15m window exposes older history samples ({} > {})",
+        series_15m.len(),
+        len_5m
+    );
+    assert!(
+        series_15m.iter().any(|(_, v)| v.is_none()),
+        "None gap marker is preserved in window series"
+    );
+
+    // Hovering over the CPU chart canvas updates chart_hover and renders the tooltip bar.
+    let canvas_bounds = bounds_of(vcx, "monitor.chart.cpu.canvas");
+    vcx.simulate_mouse_move(canvas_bounds.center(), None, gpui::Modifiers::none());
+    redraw(vcx);
+    assert!(
+        vcx.update(|_w, app| view
+            .read(app)
+            .monitor_state_for_test(local)
+            .and_then(|st| st.chart_hover)
+            .is_some()),
+        "hovering chart canvas sets chart_hover"
+    );
+    assert!(
+        vcx.debug_bounds("monitor.chart.cpu.tooltip").is_some(),
+        "hovering chart canvas renders timestamp/value tooltip"
+    );
+    vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, gpui::Modifiers::none());
+    redraw(vcx);
+    assert!(
+        vcx.update(|_w, app| view
+            .read(app)
+            .monitor_state_for_test(local)
+            .and_then(|st| st.chart_hover)
+            .is_none()),
+        "leaving chart canvas clears chart_hover"
+    );
+
+    // Coalesced polling: in-flight guard prevents duplicate dispatches, and disabling the
+    // telemetry pill stops background polling once Monitor is closed.
+    let before_in_flight = probes(vcx, &view);
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(local).in_flight = true;
+            v.monitor_dispatch_probe_for_test(local, cx);
+        });
+    });
+    assert_eq!(
+        probes(vcx, &view),
+        before_in_flight,
+        "in-flight guard serializes probes without duplicates"
+    );
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(local).in_flight = false;
+            v.set_monitor_status_pill_for_test(false, cx);
+        });
+    });
+    click(vcx, "monitor.side.close");
+    redraw(vcx);
+    assert!(!vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
+        None,
+        "closing Monitor with telemetry pill off stops polling cleanly"
+    );
+}
+
+/// Zero-invasive R9 extended views: expandable per-core CPU bars, block-device Disk I/O,
+/// Process Table/Tree toggle preserving ancestors & safe confirmation, Listening Ports tab,
+/// Container live stats/ports/mounts, System Services tab with status filter & log shortcut,
+/// and per-module graceful degradation.
+#[gpui::test]
+async fn extended_monitor_views_per_core_disk_io_tree_ports_containers_services_and_degradation(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::monitor::{
+        ContainerEngine, ContainerInfo, ContainerLiveStats, ContainerMountSummary,
+        ContainerOverview, ContainerPrivilege, ContainerRuntimeDetails, CpuCoreUsage, DiskIoRate,
+        ExtendedResourceSnapshot, MonitorModuleStatus, NetworkPortEntry, ServiceManagerKind,
+        ServiceState, SocketProtocol, SystemServiceEntry, SystemServiceOverview,
+    };
+
+    let (view, vcx) = monitor_window(
+        cx,
+        size(px(1440.0), px(900.0)),
+        Locale::English,
+        Zoom::Regular,
+    );
+    let id = local_tab(vcx, &view);
+    toggle_monitor_from_bar(vcx);
+
+    // Seed extended resources (2 samples so interactive Disk I/O chart renders).
+    let make_ext = |ts: u64, c0: f32, c1: f32, r_bps: f64, w_bps: f64| ExtendedResourceSnapshot {
+        base: snapshot(ts),
+        cpu_cores: MonitorModuleStatus::Available(vec![
+            CpuCoreUsage {
+                core_index: 0,
+                label: "cpu0".to_owned(),
+                usage_percent: Some(c0),
+                user_percent: Some(c0),
+                system_percent: Some(0.0),
+                iowait_percent: Some(0.0),
+            },
+            CpuCoreUsage {
+                core_index: 1,
+                label: "cpu1".to_owned(),
+                usage_percent: Some(c1),
+                user_percent: Some(c1),
+                system_percent: Some(0.0),
+                iowait_percent: Some(0.0),
+            },
+        ]),
+        disk_io: MonitorModuleStatus::Available(vec![DiskIoRate {
+            device: "nvme0n1".to_owned(),
+            read_bytes_total: 4 << 20,
+            write_bytes_total: 2 << 20,
+            read_bytes_per_sec: Some(r_bps),
+            write_bytes_per_sec: Some(w_bps),
+            busy_percent: Some(18.0),
+            active: true,
+        }]),
+    };
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            st.apply_extended_resource_snapshot(make_ext(10_000, 15.0, 25.0, 10240.0, 4096.0));
+            st.apply_extended_resource_snapshot(make_ext(13_000, 40.0, 62.0, 20480.0, 8192.0));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+
+    // Expand per-core CPU bars and verify Disk I/O card renders.
+    click(vcx, "monitor.cpu.cores.toggle");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.cpu.cores.grid").is_some());
+    assert!(vcx.debug_bounds("monitor.cpu.core.0").is_some());
+    assert!(vcx.debug_bounds("monitor.cpu.core.1").is_some());
+    assert!(vcx.debug_bounds("monitor.card.disk_io").is_some());
+    assert!(vcx.debug_bounds("monitor.chart.disk_io.stats").is_some());
+
+    // Isolated per-module degradation for per-core CPU and Disk I/O never breaks CPU/Memory cards.
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            st.latest_cpu_cores = MonitorModuleStatus::unavailable("per-core unavailable");
+            st.latest_disk_io = MonitorModuleStatus::unavailable("diskstats restricted");
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.cpu.cores.unavailable").is_some());
+    assert!(vcx.debug_bounds("monitor.disk_io.unavailable").is_some());
+    assert!(vcx.debug_bounds("monitor.card.memory").is_some());
+
+    // Processes tab: Table <-> Tree toggle preserves search ancestors & safe confirmation.
+    click(vcx, "monitor.tab.processes");
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            let mut p1 = process(100, "systemd", Some(0.5));
+            p1.ppid = None;
+            let mut p2 = process(200, "sshd", Some(1.0));
+            p2.ppid = Some(100);
+            let mut p3 = process(300, "api-worker", Some(22.0));
+            p3.ppid = Some(200);
+            st.apply_processes(vec![p1, p2, p3]);
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    click(vcx, "monitor.processes.view.tree");
+    redraw(vcx);
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_set_filter_texts_for_test("api-worker", "", cx);
+        });
+    });
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("monitor.process.100").is_some()
+            && vcx.debug_bounds("monitor.process.200").is_some()
+            && vcx.debug_bounds("monitor.process.300").is_some(),
+        "Tree search keeps ancestor processes 100 and 200 visible above matched child 300"
+    );
+    click(vcx, "monitor.process.300");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.process.details").is_some());
+
+    // Ports tab: degraded Unavailable state, then populated listening ports.
+    click(vcx, "monitor.tab.ports");
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .apply_ports(MonitorModuleStatus::unavailable("ss/netstat not found"));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.ports.unavailable").is_some());
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .apply_ports(MonitorModuleStatus::Available(vec![NetworkPortEntry {
+                    protocol: SocketProtocol::Tcp,
+                    local_address: "0.0.0.0".to_owned(),
+                    local_port: 8080,
+                    peer_address: None,
+                    peer_port: None,
+                    state: "LISTEN".to_owned(),
+                    pid: Some(300),
+                    process_name: Some("api-worker".to_owned()),
+                }]));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.port.0").is_some());
+
+    // Containers tab: live stats, structured ports, mounts, AND isolated stats failure.
+    click(vcx, "monitor.tab.containers");
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            let mut mounts_map = std::collections::HashMap::new();
+            mounts_map.insert(
+                "ctr123456789".to_owned(),
+                vec![ContainerMountSummary {
+                    mount_type: "bind".to_owned(),
+                    source: "/srv/app".to_owned(),
+                    destination: "/app".to_owned(),
+                    read_only: Some(true),
+                }],
+            );
+            v.monitor_state_mut_for_test(id)
+                .apply_containers_with_runtime((
+                    ContainerOverview {
+                        engine: ContainerEngine::Docker,
+                        privilege: ContainerPrivilege::CurrentUser,
+                        containers: vec![ContainerInfo {
+                            id: "ctr123456789".to_owned(),
+                            name: "web".to_owned(),
+                            image: "nginx:alpine".to_owned(),
+                            state: "running".to_owned(),
+                            status: "Up 1 hour".to_owned(),
+                            ports: "0.0.0.0:9090->80/tcp".to_owned(),
+                            created: "1 hour ago".to_owned(),
+                        }],
+                        images: Vec::new(),
+                        networks: Vec::new(),
+                        volumes: Vec::new(),
+                    },
+                    ContainerRuntimeDetails {
+                        stats: MonitorModuleStatus::Available(vec![ContainerLiveStats {
+                            id: "ctr123456789".to_owned(),
+                            name: "web".to_owned(),
+                            cpu_percent: Some(3.4),
+                            mem_percent: Some(12.0),
+                            mem_used_bytes: Some(128 << 20),
+                            mem_limit_bytes: Some(1 << 30),
+                            mem_usage_text: "128MiB / 1GiB".to_owned(),
+                            net_io_text: "1.2MB / 400kB".to_owned(),
+                            block_io_text: "0B / 8kB".to_owned(),
+                            net_io_bytes: None,
+                            block_io_bytes: None,
+                            pids: Some(4),
+                        }]),
+                        mounts: MonitorModuleStatus::Available(mounts_map),
+                    },
+                ));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.ctr.stats.ctr123456789").is_some());
+    assert!(vcx.debug_bounds("monitor.ctr.ports.ctr123456789").is_some());
+    assert!(
+        vcx.debug_bounds("monitor.ctr.mounts.ctr123456789")
+            .is_some()
+    );
+
+    // Stats failure degrades only stats banner while preserving the container card.
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id).container_runtime.stats =
+                MonitorModuleStatus::unavailable("stats timed out");
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("monitor.containers.stats.unavailable")
+            .is_some()
+    );
+    assert!(vcx.debug_bounds("monitor.ctr.ports.ctr123456789").is_some());
+
+    // Services tab: degraded Unavailable state, then systemd services + Failed filter + logs.
+    click(vcx, "monitor.tab.services");
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .apply_services(MonitorModuleStatus::unavailable("no systemd PID 1"));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.services.unavailable").is_some());
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .apply_services(MonitorModuleStatus::Available(SystemServiceOverview {
+                    manager: ServiceManagerKind::Systemd,
+                    services: vec![
+                        SystemServiceEntry {
+                            name: "nginx.service".to_owned(),
+                            state: ServiceState::Active,
+                            sub_state: "running".to_owned(),
+                            load_state: Some("loaded".to_owned()),
+                            description: "Nginx HTTP server".to_owned(),
+                            pid: None,
+                        },
+                        SystemServiceEntry {
+                            name: "redis.service".to_owned(),
+                            state: ServiceState::Failed,
+                            sub_state: "failed".to_owned(),
+                            load_state: Some("loaded".to_owned()),
+                            description: "Redis cache".to_owned(),
+                            pid: None,
+                        },
+                    ],
+                }));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.service.0").is_some());
+    assert!(vcx.debug_bounds("monitor.service.1").is_some());
+    click(vcx, "monitor.services.filter.failed");
+    redraw(vcx);
+    let filtered_names: Vec<String> = vcx.update(|_w, app| {
+        view.read(app)
+            .monitor_state_for_test(id)
+            .expect("state")
+            .filtered_services()
+            .into_iter()
+            .map(|s| s.name.clone())
+            .collect()
+    });
+    assert_eq!(
+        filtered_names,
+        vec!["redis.service".to_owned()],
+        "Failed filter leaves only failed services"
+    );
+    assert!(vcx.debug_bounds("monitor.service.0").is_some());
+    click(vcx, "monitor.service.logs.0");
+    redraw(vcx);
+    let launches = vcx.update(|_w, app| view.read(app).monitor_local_launches_for_test());
+    assert!(
+        launches
+            .iter()
+            .any(|s| s.args().iter().any(|a| a == "redis.service")),
+        "View logs launches journalctl for the selected systemd unit: {launches:?}"
+    );
+}
+
+/// Cross-module R10 linkage: Monitor -> Ask AI attaches structured @monitor chip without
+/// auto-sending (keeping Monitor visible on wide screens and background-polling on narrow
+/// screens); Disk mount -> Open in SFTP opens SFTP at that remote path; SSH Container &
+/// Listening Port -> Forward Port prefills Forwards drawer (hidden on local sessions).
+#[gpui::test]
+async fn cross_module_linkage_ai_keepalive_sftp_mount_and_ssh_port_forwarding(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::monitor::{
+        ContainerEngine, ContainerInfo, ContainerOverview, ContainerPrivilege, NetworkPortEntry,
+        SocketProtocol,
+    };
+
+    let (view, vcx) = monitor_window(
+        cx,
+        size(px(1440.0), px(900.0)),
+        Locale::English,
+        Zoom::Regular,
+    );
+    let ssh = live_remote(vcx, &view);
+    vcx.update(|_w, app| {
+        view.update(app, |v, _| v.set_monitor_ssh_connected_for_test());
+    });
+    show_remote_terminal(vcx, &view, ssh);
+    redraw(vcx);
+
+    // Attach a scripted SFTP browse channel to `ssh` and close Files before testing jump.
+    let sftp_remote = open_files(vcx, &view, ssh);
+    click(vcx, "files.close");
+    redraw(vcx);
+
+    toggle_monitor_from_bar(vcx);
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(ssh);
+            let mut snap = snapshot(10_000);
+            snap.disks = vec![DiskMountUsage {
+                filesystem: "/dev/vda1".to_owned(),
+                mount_point: "/var".to_owned(),
+                total_bytes: 100 << 30,
+                used_bytes: 60 << 30,
+                available_bytes: 40 << 30,
+                usage_percent: 60.0,
+            }];
+            st.apply_resource_snapshot(snap);
+            st.apply_processes(vec![process(412, "nginx", Some(14.0))]);
+            st.apply_ports(shellune_core::monitor::MonitorModuleStatus::Available(
+                vec![NetworkPortEntry {
+                    protocol: SocketProtocol::Tcp,
+                    local_address: "0.0.0.0".to_owned(),
+                    local_port: 8080,
+                    peer_address: None,
+                    peer_port: None,
+                    state: "LISTEN".to_owned(),
+                    pid: Some(412),
+                    process_name: Some("nginx".to_owned()),
+                }],
+            ));
+            st.apply_containers(ContainerOverview {
+                engine: ContainerEngine::Docker,
+                privilege: ContainerPrivilege::CurrentUser,
+                containers: vec![ContainerInfo {
+                    id: "api112233445".to_owned(),
+                    name: "api".to_owned(),
+                    image: "api:latest".to_owned(),
+                    state: "running".to_owned(),
+                    status: "Up 3 hours".to_owned(),
+                    ports: "0.0.0.0:9090->80/tcp".to_owned(),
+                    created: "3 hours ago".to_owned(),
+                }],
+                images: Vec::new(),
+                networks: Vec::new(),
+                volumes: Vec::new(),
+            });
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+
+    // 1) Monitor -> Ask AI on wide screen attaches @monitor chip without auto-sending and
+    // keeps Monitor visible concurrently alongside AI.
+    click(vcx, "monitor.diagnose_ai");
+    redraw(vcx);
+    assert!(
+        monitor_open(vcx, &view),
+        "wide screen keeps Monitor visible"
+    );
+    assert!(vcx.update(|_w, app| view.read(app).ai_side_panel_open_for_test()));
+    let chips = vcx.update(|_w, app| view.read(app).monitor_ai_context_chips_for_test());
+    assert!(
+        chips.iter().any(|c| matches!(
+            c,
+            shellune_ai::ContextChip::Monitor(m)
+                if m.scope == shellune_ai::MonitorContextKind::Overview
+        )),
+        "Monitor -> Ask AI attaches a structured @monitor chip: {chips:?}"
+    );
+    assert!(
+        vcx.update(|_w, app| view.read(app).ai_prompt_text_for_test(app))
+            .is_some_and(|p| !p.trim().is_empty()),
+        "composer prompt is prefilled without auto-sending"
+    );
+
+    // Close AI so Monitor + SFTP test is clean.
+    click(vcx, "session.sidebar");
+    redraw(vcx);
+
+    // 2) Disk mount -> Open in SFTP opens SFTP directly at `/var`.
+    sftp_remote.0.lock().expect("lock").sent.clear();
+    click(vcx, "monitor.disk.open_sftp");
+    redraw(vcx);
+    assert!(vcx.update(|_w, app| {
+        view.read(app)
+            .right_dock_slots_for_test()
+            .contains(&crate::app::workbench::DockTool::Files)
+    }));
+    let requested_paths: Vec<String> = sftp_remote
+        .0
+        .lock()
+        .expect("lock")
+        .sent
+        .iter()
+        .filter_map(|req| match req {
+            shellune_core::BrowseRequest::List { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        requested_paths.iter().any(|p| p == "/var"),
+        "Open in SFTP requested remote listing at /var: {requested_paths:?}"
+    );
+    click(vcx, "files.close");
+    redraw(vcx);
+
+    // 3) SSH Listening Port -> Forward Port prefills Forwards bottom drawer safely (loopback).
+    click(vcx, "monitor.tab.ports");
+    redraw(vcx);
+    click(vcx, "monitor.port.forward.0");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Forwards)
+    );
+    let fields = vcx
+        .update(|_w, app| view.read(app).forward_editor_fields_for_test(app))
+        .expect("forward editor open and prefilled");
+    assert_eq!(fields.1, "127.0.0.1", "defaults to safe loopback bind");
+    assert_eq!(
+        fields.3, "127.0.0.1",
+        "wildcard 0.0.0.0 normalizes to 127.0.0.1"
+    );
+    assert_eq!(
+        fields.4, "8080",
+        "target port prefilled from listening port"
+    );
+
+    // 4) SSH Container Port -> Forward Port prefills Forwards bottom drawer for port 9090.
+    click(vcx, "monitor.tab.containers");
+    redraw(vcx);
+    click(vcx, "monitor.ctr.port.forward.api112233445.9090");
+    redraw(vcx);
+    let ctr_fields = vcx
+        .update(|_w, app| view.read(app).forward_editor_fields_for_test(app))
+        .expect("container port forward editor open");
+    assert_eq!(ctr_fields.1, "127.0.0.1");
+    assert_eq!(ctr_fields.4, "9090");
+    click(vcx, "drawer.close");
+    redraw(vcx);
+
+    // 5) Narrow screen Monitor -> Ask AI keeps background sampling active even with pill off.
+    vcx.simulate_resize(size(px(780.0), px(720.0)));
+    vcx.run_until_parked();
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| v.set_monitor_status_pill_for_test(false, cx));
+    });
+    redraw(vcx);
+    click(vcx, "monitor.diagnose_ai");
+    redraw(vcx);
+    assert!(
+        vcx.update(|_w, app| view
+            .read(app)
+            .monitor_background_keepalive_active_for_test()),
+        "narrow screen Monitor -> Ask AI keeps background sampling alive"
+    );
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
+        Some(ssh),
+        "poll timer remains active while reading AI on narrow screen"
+    );
+
+    // 6) Local session in a clean window never renders SSH-only Open in SFTP or Forward Port.
+    let (local_view, lvcx) = monitor_window(
+        cx,
+        size(px(1440.0), px(900.0)),
+        Locale::English,
+        Zoom::Regular,
+    );
+    let local = local_tab(lvcx, &local_view);
+    toggle_monitor_from_bar(lvcx);
+    lvcx.update(|_w, app| {
+        local_view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(local);
+            st.apply_resource_snapshot(snapshot(20_000));
+            st.apply_ports(shellune_core::monitor::MonitorModuleStatus::Available(
+                vec![NetworkPortEntry {
+                    protocol: SocketProtocol::Tcp,
+                    local_address: "127.0.0.1".to_owned(),
+                    local_port: 3000,
+                    peer_address: None,
+                    peer_port: None,
+                    state: "LISTEN".to_owned(),
+                    pid: Some(10),
+                    process_name: Some("node".to_owned()),
+                }],
+            ));
+            st.apply_containers(ContainerOverview {
+                engine: ContainerEngine::Docker,
+                privilege: ContainerPrivilege::CurrentUser,
+                containers: vec![ContainerInfo {
+                    id: "loc112233445".to_owned(),
+                    name: "local-web".to_owned(),
+                    image: "nginx:alpine".to_owned(),
+                    state: "running".to_owned(),
+                    status: "Up 10m".to_owned(),
+                    ports: "127.0.0.1:8000->80/tcp".to_owned(),
+                    created: "10m ago".to_owned(),
+                }],
+                images: Vec::new(),
+                networks: Vec::new(),
+                volumes: Vec::new(),
+            });
+            cx.notify();
+        });
+    });
+    redraw(lvcx);
+    assert!(
+        lvcx.debug_bounds("monitor.disk.open_sftp").is_none(),
+        "local session hides Open in SFTP"
+    );
+    click(lvcx, "monitor.tab.ports");
+    redraw(lvcx);
+    assert!(lvcx.debug_bounds("monitor.port.0").is_some());
+    assert!(
+        lvcx.debug_bounds("monitor.port.forward.0").is_none(),
+        "local session hides SSH Forward Port on listening ports"
+    );
+    click(lvcx, "monitor.tab.containers");
+    redraw(lvcx);
+    assert!(
+        lvcx.debug_bounds("monitor.ctr.ports.loc112233445")
+            .is_some()
+    );
+    assert!(
+        lvcx.debug_bounds("monitor.ctr.port.forward.loc112233445.8000")
+            .is_none(),
+        "local session hides SSH Forward Port on container ports"
+    );
+}
