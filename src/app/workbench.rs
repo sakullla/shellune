@@ -135,15 +135,20 @@ impl WorkbenchLeftState {
             };
         }
         if is_fullscreen_tool {
-            return match self.mode {
-                Some(WorkbenchLeftMode::Hidden) => WorkbenchLeftMode::Hidden,
-                _ => WorkbenchLeftMode::Rail,
-            };
+            // Non-terminal fullscreen workspaces (AI, Notes, Monitor) always keep the
+            // 48px navigation rail visible so a persisted terminal `Hidden` mode never
+            // strands the user without workspace navigation (R2).
+            return WorkbenchLeftMode::Rail;
+        }
+        if narrow {
+            // Home and Settings always auto-collapse to the 48px rail below 900px
+            // regardless of a persisted `Expanded` preference; toggling opens the
+            // non-crushing floating overlay drawer instead (R2).
+            return WorkbenchLeftMode::Rail;
         }
         match self.mode {
-            Some(mode) => mode,
-            None if narrow => WorkbenchLeftMode::Rail,
-            None => WorkbenchLeftMode::Expanded,
+            Some(WorkbenchLeftMode::Expanded) | None => WorkbenchLeftMode::Expanded,
+            Some(WorkbenchLeftMode::Rail | WorkbenchLeftMode::Hidden) => WorkbenchLeftMode::Rail,
         }
     }
 
@@ -153,13 +158,13 @@ impl WorkbenchLeftState {
         &self,
         viewport_w: Pixels,
         metrics: Metrics,
-        is_terminal: bool,
+        is_fullscreen_tool: bool,
         focus_mode: bool,
         desktop_fullscreen: bool,
     ) -> bool {
         !focus_mode
             && !desktop_fullscreen
-            && is_terminal
+            && !is_fullscreen_tool
             && Self::is_narrow(viewport_w, metrics)
             && self.overlay_open
     }
@@ -183,11 +188,11 @@ impl WorkbenchLeftState {
         is_fullscreen_tool: bool,
     ) {
         let narrow = Self::is_narrow(viewport_w, metrics);
+        if narrow && !is_fullscreen_tool {
+            self.overlay_open = !self.overlay_open;
+            return;
+        }
         if is_terminal {
-            if narrow {
-                self.overlay_open = !self.overlay_open;
-                return;
-            }
             self.overlay_open = false;
             let current =
                 self.effective_inline_mode(viewport_w, metrics, true, false, false, false);
@@ -288,6 +293,9 @@ pub struct RightDockState {
     pub secondary_width: f32,
     /// Height ratio of the top slot in `Stacked` mode (`0.25..=0.75`).
     pub stacked_ratio: f32,
+    /// Temporarily hides the full-width dock overlay on narrow (`< 760px`) windows so the
+    /// user can return to the terminal without closing or losing the open dock slots (R3).
+    pub narrow_hidden: bool,
 }
 
 impl Default for RightDockState {
@@ -327,6 +335,7 @@ impl RightDockState {
             primary_width: Self::DEFAULT_PRIMARY_WIDTH,
             secondary_width: Self::DEFAULT_SECONDARY_WIDTH,
             stacked_ratio: 0.5,
+            narrow_hidden: false,
         }
     }
 
@@ -361,6 +370,7 @@ impl RightDockState {
     /// If `tool` is already open, makes it the active tool. If 2 different tools are already
     /// open, replaces the non-active slot so the most recently used partner stays visible.
     pub fn open(&mut self, tool: DockTool) {
+        self.narrow_hidden = false;
         if self.slots.contains(&tool) {
             self.active = Some(tool);
             return;
@@ -382,6 +392,7 @@ impl RightDockState {
     /// Replaces `from` with `to` in-place (used when switching between AI and Notes inside
     /// the shared AI/Notes header tab bar).
     pub fn replace_slot(&mut self, from: DockTool, to: DockTool) {
+        self.narrow_hidden = false;
         if from == to {
             self.open(to);
             return;
@@ -402,6 +413,7 @@ impl RightDockState {
     /// Selects `tool` as active if it is currently open.
     pub fn focus(&mut self, tool: DockTool) {
         if self.slots.contains(&tool) {
+            self.narrow_hidden = false;
             self.active = Some(tool);
         }
     }
@@ -445,35 +457,41 @@ impl RightDockState {
         if self.slots.is_empty() {
             return RightDockLayout::Hidden;
         }
-        // When Files is the sole open tool and explicitly focused (full-width mode) or
-        // the window is narrower than the SFTP dock threshold, preserve full-width Files.
-        if self.slots.len() == 1 && self.slots[0] == DockTool::Files {
+        let resolved = if self.slots.len() == 1 && self.slots[0] == DockTool::Files {
+            // When Files is the sole open tool and explicitly focused (full-width mode) or
+            // the window is narrower than the SFTP dock threshold, preserve full-width Files.
             if files_focused || !files_dock_capable {
-                return RightDockLayout::NarrowFull;
+                RightDockLayout::NarrowFull
+            } else {
+                RightDockLayout::SingleTabbed
             }
-            return RightDockLayout::SingleTabbed;
-        }
-        if files_focused && self.active() == Some(DockTool::Files) {
-            return RightDockLayout::NarrowFull;
-        }
-        let wide_min = metrics.scale(Self::WIDE_SIDE_BY_SIDE_MIN);
-        let stacked_min = metrics.scale(Self::STACKED_MIN);
-        let single_min = metrics.scale(Self::SINGLE_DOCK_MIN);
+        } else if files_focused && self.active() == Some(DockTool::Files) {
+            RightDockLayout::NarrowFull
+        } else {
+            let wide_min = metrics.scale(Self::WIDE_SIDE_BY_SIDE_MIN);
+            let stacked_min = metrics.scale(Self::STACKED_MIN);
+            let single_min = metrics.scale(Self::SINGLE_DOCK_MIN);
 
-        if self.slots.len() >= 2 {
-            if available_w >= wide_min {
-                RightDockLayout::SideBySide
-            } else if available_w >= stacked_min {
-                RightDockLayout::Stacked
+            if self.slots.len() >= 2 {
+                if available_w >= wide_min {
+                    RightDockLayout::SideBySide
+                } else if available_w >= stacked_min {
+                    RightDockLayout::Stacked
+                } else if available_w >= single_min {
+                    RightDockLayout::SingleTabbed
+                } else {
+                    RightDockLayout::NarrowFull
+                }
             } else if available_w >= single_min {
                 RightDockLayout::SingleTabbed
             } else {
                 RightDockLayout::NarrowFull
             }
-        } else if available_w >= single_min {
-            RightDockLayout::SingleTabbed
+        };
+        if resolved == RightDockLayout::NarrowFull && self.narrow_hidden {
+            RightDockLayout::Hidden
         } else {
-            RightDockLayout::NarrowFull
+            resolved
         }
     }
 
@@ -610,14 +628,6 @@ impl BottomDrawerState {
         self.open = true;
     }
 
-    /// Toggles the drawer open/closed (preserving the active tab).
-    pub fn toggle(&mut self) {
-        self.open = !self.open;
-        if !self.open {
-            self.maximized = false;
-        }
-    }
-
     /// Collapses the drawer without affecting running transfers or forwards.
     pub fn close(&mut self) -> bool {
         if self.open {
@@ -709,11 +719,37 @@ mod tests {
             left.effective_inline_mode(px(720.0), metrics, true, false, false, false),
             WorkbenchLeftMode::Hidden
         );
-        assert!(!left.overlay_drawn(px(720.0), metrics, true, false, false));
+        assert!(!left.overlay_drawn(px(720.0), metrics, false, false, false));
         left.toggle(px(720.0), metrics, true, false);
-        assert!(left.overlay_drawn(px(720.0), metrics, true, false, false));
+        assert!(left.overlay_drawn(px(720.0), metrics, false, false, false));
         // Focus mode suppresses overlay too.
-        assert!(!left.overlay_drawn(px(720.0), metrics, true, true, false));
+        assert!(!left.overlay_drawn(px(720.0), metrics, false, true, false));
+        left.close_overlay();
+
+        // Persisted `Hidden` from a terminal never strands non-terminal workspaces without nav.
+        left.set_mode(WorkbenchLeftMode::Hidden);
+        assert_eq!(
+            left.effective_inline_mode(px(1440.0), metrics, false, false, false, false),
+            WorkbenchLeftMode::Rail
+        );
+        assert_eq!(
+            left.effective_inline_mode(px(1440.0), metrics, false, true, false, false),
+            WorkbenchLeftMode::Rail
+        );
+
+        // Persisted `Expanded` still auto-collapses to Rail on Home/Settings below 900px,
+        // and toggling opens the non-crushing overlay instead of cramming 240px inline.
+        left.set_mode(WorkbenchLeftMode::Expanded);
+        assert_eq!(
+            left.effective_inline_mode(px(720.0), metrics, false, false, false, false),
+            WorkbenchLeftMode::Rail
+        );
+        left.toggle(px(720.0), metrics, false, false);
+        assert!(left.overlay_drawn(px(720.0), metrics, false, false, false));
+        assert_eq!(
+            left.effective_inline_mode(px(720.0), metrics, false, false, false, false),
+            WorkbenchLeftMode::Rail
+        );
     }
 
     #[test]
@@ -753,6 +789,25 @@ mod tests {
         // Very narrow -> NarrowFull.
         let narrow = dock.layout_for(px(680.0), metrics, false, false);
         assert_eq!(narrow, RightDockLayout::NarrowFull);
+
+        // Back-to-terminal on NarrowFull hides the narrow overlay while preserving both slots.
+        dock.narrow_hidden = true;
+        assert_eq!(
+            dock.layout_for(px(680.0), metrics, false, false),
+            RightDockLayout::Hidden
+        );
+        assert_eq!(dock.slots(), &[DockTool::Files, DockTool::Ai]);
+        // Widening the window still shows the preserved slots normally.
+        assert_eq!(
+            dock.layout_for(px(1920.0), metrics, false, true),
+            RightDockLayout::SideBySide
+        );
+        // Re-focusing or opening a tool clears narrow_hidden.
+        dock.focus(DockTool::Ai);
+        assert_eq!(
+            dock.layout_for(px(680.0), metrics, false, false),
+            RightDockLayout::NarrowFull
+        );
 
         // Opening a 3rd tool replaces the inactive slot while keeping active partner.
         dock.open(DockTool::Monitor);

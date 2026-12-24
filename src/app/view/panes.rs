@@ -2292,7 +2292,7 @@ impl ShelluneView {
             .items_center()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .h(metrics.space(PANE_HEAD_HEIGHT))
+            .h(metrics.hit_target().max(metrics.space(PANE_HEAD_HEIGHT)))
             .px(metrics.scale(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))

@@ -1424,6 +1424,10 @@ pub struct ShelluneView {
     workbench_quick_search: Entity<TextField>,
     /// Scroll handle for the Quick Host Tree list in the left sidebar (R2).
     workbench_quick_scroll: gpui::ScrollHandle,
+    /// Whether the Quick Host Tree search box should take keyboard focus on the next frame (R2).
+    focus_quick_hosts_pending: bool,
+    /// Highlighted row index for keyboard Up/Down/Enter navigation in Quick Host Tree (R2).
+    workbench_quick_selected: usize,
     /// Concurrent multi-panel right dock state lifting SFTP vs AI/Notes/Monitor exclusion (R3).
     right_dock: RightDockState,
     /// Active pointer drag resizing one boundary of the right dock (R3).
@@ -4511,12 +4515,19 @@ impl ShelluneView {
                     let mut field = TextField::new(placeholder, cx);
                     field.set_leading_icon(Icon::Search, cx);
                     field.set_clearable(true, cx);
+                    field.set_bubbles_vertical_arrows(true);
                     field
                 });
-                cx.observe(&field, |_view, _field, cx| cx.notify()).detach();
+                cx.observe(&field, |view, _field, cx| {
+                    view.workbench_quick_selected = 0;
+                    cx.notify();
+                })
+                .detach();
                 field
             },
             workbench_quick_scroll: gpui::ScrollHandle::new(),
+            focus_quick_hosts_pending: false,
+            workbench_quick_selected: 0,
             right_dock: RightDockState::new(),
             right_dock_drag: None,
             bottom_drawer: BottomDrawerState::new(),
@@ -5059,13 +5070,19 @@ impl ShelluneView {
         // R1 independent module toggles & device-local UI preferences (absent = default).
         self.notes_enabled = saved.notes_enabled();
         self.ai_enabled = saved.ai_enabled();
+        if !self.ai_enabled {
+            self.right_dock.close(DockTool::Ai);
+        }
+        if !self.notes_enabled {
+            self.right_dock.close(DockTool::Notes);
+        }
         self.monitor_prefs = crate::app::monitor::MonitorPrefs::from_preferences(&saved);
         self.monitor.reconcile_all(&self.monitor_prefs);
         if !self.monitor_prefs.any_enabled() {
             self.right_dock.close(DockTool::Monitor);
-            self.sync_session_side_panel_from_dock();
             self.monitor.stop_all_polling();
         }
+        self.sync_session_side_panel_from_dock();
         self.ai_send_on_enter = saved.ai_send_on_enter.unwrap_or(false);
         self.notes_panel.sort = saved
             .notes_sort
@@ -7900,6 +7917,11 @@ impl ShelluneView {
             (
                 &self.hosts_search,
                 copy::ux_for(self.workspace.locale()).home_quick_placeholder,
+            ),
+            (
+                &self.workbench_quick_search,
+                copy::workbench_ux::workbench_ux_for(self.workspace.locale())
+                    .sidebar_quick_search_placeholder,
             ),
             (
                 &self.group_search,
@@ -21983,6 +22005,7 @@ impl ShelluneView {
                     Some(shell::Tool::Transfers | shell::Tool::Forwards)
                 ) || self.bottom_drawer_showing(BottomDrawerTab::Transfers)
                     || self.bottom_drawer_showing(BottomDrawerTab::Forwards)
+                    || self.bottom_drawer_showing(BottomDrawerTab::Blocks)
                     || self.batch.view().is_open()
                     || self.import.is_open())
             {
@@ -21992,6 +22015,7 @@ impl ShelluneView {
                     window.focus(&self.transfer_inspection.center_focus);
                 } else if self.bottom_drawer_showing(BottomDrawerTab::Transfers)
                     || self.bottom_drawer_showing(BottomDrawerTab::Forwards)
+                    || self.bottom_drawer_showing(BottomDrawerTab::Blocks)
                 {
                     window.focus(&self.bottom_drawer_focus);
                 } else if self.import.is_open()
@@ -22632,6 +22656,25 @@ impl ShelluneView {
             return true;
         }
         if self.monitor_fullscreen_drawn() && self.monitor_handle_escape_layer(cx) {
+            return true;
+        }
+        if self.workbench_left.close_overlay() {
+            if self.shows_terminal(self.workspace.destination()) {
+                self.pane_focus_pending = self.active;
+            }
+            cx.notify();
+            return true;
+        }
+        if self.shows_terminal(self.workspace.destination())
+            && self.workbench_left_effective_mode()
+                == crate::app::workbench::WorkbenchLeftMode::Expanded
+            && self
+                .workbench_quick_search
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+        {
+            self.toggle_workbench_left(cx);
             return true;
         }
         if self.bottom_drawer_drawn()
@@ -36923,6 +36966,18 @@ impl Render for ShelluneView {
         {
             window.focus(focus);
         }
+        if std::mem::take(&mut self.focus_quick_hosts_pending)
+            && self.palette.is_none()
+            && self.shows_terminal(self.workspace.destination())
+            && (self.workbench_left_effective_mode()
+                == crate::app::workbench::WorkbenchLeftMode::Expanded
+                || self.workbench_left_overlay_drawn())
+        {
+            let handle = self.workbench_quick_search.read(cx).focus_handle().clone();
+            if !handle.is_focused(window) {
+                window.focus(&handle);
+            }
+        }
         // Auto-focus the Note title field when starting a note editor (R1, R2).
         if std::mem::take(&mut self.focus_note_title_pending)
             && self.palette.is_none()
@@ -37724,7 +37779,7 @@ impl Render for ShelluneView {
                     .child(page),
             );
         let inline = !modal_drawn && self.needs_inline_notices(cx);
-        let mut toasts = self.toast_stack(inline, cx);
+        let mut toasts = self.toast_stack(inline, window, cx);
         let inline_toasts = if inline { toasts.take() } else { None };
         let root = root.child(
             div()

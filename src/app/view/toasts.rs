@@ -315,6 +315,7 @@ impl ShelluneView {
     pub(super) fn toast_stack(
         &self,
         inline: bool,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
         if self.toasts.is_empty() || self.log_browser.is_some() {
@@ -322,17 +323,14 @@ impl ShelluneView {
         }
         let metrics = self.metrics();
         let side = self.right_dock_layout() != crate::app::workbench::RightDockLayout::Hidden;
-        // Lift the stack above the bottom session bar (and above the bottom drawer when
-        // open) so a toast never covers controls inside the drawer or bottom bar (R3).
+        // Lift the stack above the bottom session bar (and above the bottom drawer's
+        // actual clamped/maximized rendered height when open) so a toast never covers
+        // controls inside the drawer or bottom bar (R3).
         let base_clearance = metrics
             .hit_target()
             .max(metrics.scale(crate::app::terminal::SHELL_BAR_HEIGHT))
             + metrics.scale(spacing::SNUG);
-        let bottom_clearance = if self.bottom_drawer_drawn() {
-            base_clearance + metrics.scale(self.bottom_drawer.height)
-        } else {
-            base_clearance
-        };
+        let bottom_clearance = base_clearance + self.bottom_drawer_rendered_height(window);
         let mut stack = div()
             .id("toasts")
             .debug_selector(|| "toasts".to_owned())

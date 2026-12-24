@@ -90,9 +90,7 @@ impl ShelluneView {
         if tab == BottomDrawerTab::Forwards {
             self.sync_forward_section();
         }
-        if matches!(tab, BottomDrawerTab::Transfers | BottomDrawerTab::Forwards) {
-            self.remember_tool_focus_pending = true;
-        }
+        self.remember_tool_focus_pending = true;
         self.bottom_drawer.open_tab(tab);
         self.sync_bottom_drawer_prefs();
         self.persist_preferences();
@@ -104,16 +102,18 @@ impl ShelluneView {
         if self.focus_mode || self.desktop_fullscreen.is_some() {
             return;
         }
-        if !self.bottom_drawer.open && self.bottom_drawer.tab == BottomDrawerTab::History {
-            self.ensure_command_history_state(cx);
+        if self.bottom_drawer.open {
+            self.close_bottom_drawer(cx);
+        } else {
+            let tab = if self.bottom_drawer.tab == BottomDrawerTab::History
+                && !self.command_history_enabled()
+            {
+                BottomDrawerTab::Transfers
+            } else {
+                self.bottom_drawer.tab
+            };
+            self.open_bottom_drawer_tab(tab, cx);
         }
-        if !self.bottom_drawer.open && self.bottom_drawer.tab == BottomDrawerTab::Forwards {
-            self.sync_forward_section();
-        }
-        self.bottom_drawer.toggle();
-        self.sync_bottom_drawer_prefs();
-        self.persist_preferences();
-        cx.notify();
     }
 
     /// Opens `tab`, or collapses the drawer if it is already open on `tab`.
@@ -152,14 +152,12 @@ impl ShelluneView {
         self.bottom_drawer_tab_pref = Some(self.bottom_drawer.tab.id().to_owned());
     }
 
-    /// Renders the non-blocking collapsible bottom workbench drawer beneath the terminal (R3).
-    pub(super) fn bottom_drawer_view(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    /// Computes the actual rendered pixel height of the bottom drawer for the current
+    /// viewport (incorporating window clamping, maximized state, and inline editor floor).
+    /// Returns `0px` when the drawer is closed or hidden.
+    pub(super) fn bottom_drawer_rendered_height(&self, window: &Window) -> Pixels {
         if !self.bottom_drawer_drawn() {
-            return None;
+            return px(0.0);
         }
         let metrics = self.metrics();
         let scale = f32::from(metrics.scale(DRAWER_SCALE_UNIT)).max(0.5);
@@ -172,9 +170,22 @@ impl ShelluneView {
             logical_h = logical_h.max(DRAWER_EDITOR_MIN_HEIGHT.min(max_for_editor));
         }
         if logical_h <= 0.0 {
+            px(0.0)
+        } else {
+            px((logical_h * scale).round())
+        }
+    }
+
+    /// Renders the non-blocking collapsible bottom workbench drawer beneath the terminal (R3).
+    pub(super) fn bottom_drawer_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let drawer_height = self.bottom_drawer_rendered_height(window);
+        if drawer_height <= px(0.0) {
             return None;
         }
-        let drawer_height = px((logical_h * scale).round());
         let active_tab = self.bottom_drawer.tab;
 
         let header = self.bottom_drawer_header(active_tab, cx);
@@ -639,7 +650,9 @@ impl ShelluneView {
                 .take(DRAWER_BLOCK_PREVIEW_CHARS)
                 .collect();
             let output_for_copy = block.output.clone();
+            let output_for_ai = block.output.clone();
             let cmd_for_ai = cmd_text.clone();
+            let cwd_for_ai = block.cwd.clone();
             let exit_code_for_ai = match block.status {
                 BlockStatus::Exited(code) => Some(code),
                 _ => None,
@@ -750,13 +763,17 @@ impl ShelluneView {
                                         .size(metrics.hit_target())
                                         .tooltip(components::tooltip(wb.history_ask_ai))
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.history_ask_ai(
-                                                &cmd_for_ai,
-                                                exit_code_for_ai,
-                                                None,
-                                                None,
+                                            this.ai_attach_command_block(
+                                                shellune_ai::CommandBlockContext {
+                                                    command: cmd_for_ai.clone(),
+                                                    output: output_for_ai.clone(),
+                                                    exit_code: exit_code_for_ai,
+                                                    cwd: cwd_for_ai.clone(),
+                                                    unredacted: false,
+                                                },
                                                 cx,
                                             );
+                                            this.open_ai_panel(cx);
                                         })),
                                 )
                             }),

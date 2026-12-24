@@ -566,11 +566,14 @@ async fn host_card_shortcuts_copy_without_credentials_or_history(cx: &mut TestAp
 #[gpui::test]
 async fn host_card_shortcuts_stay_visible_on_tight_cards(cx: &mut TestAppContext) {
     let (view, cx) = chrome_window(cx, narrow_window(), Locale::Chinese, Zoom::Comfortable);
-    // Even a single column can fall below its usual minimum with the
-    // sidebar pinned open. The primary action and More must still fit.
+    // R2: below 900px scaled, toggling the Home sidebar opens a non-crushing overlay drawer
+    // rather than forcing a 240px sidebar inline next to the tight host card.
     click(cx, "home.sidebar.toggle");
+    assert!(cx.update(|_, app| view.read(app).home_sidebar_folded()));
+    assert!(cx.debug_bounds("workbench.sidebar.overlay").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
     hover(cx, "hosts.row.0");
-    assert!(!cx.update(|_, app| view.read(app).home_sidebar_folded()));
     assert_apart(
         cx,
         &[

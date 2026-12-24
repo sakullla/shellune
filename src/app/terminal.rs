@@ -5956,18 +5956,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         let raw = field.read(cx).text().to_owned();
-        let mut sanitized = single_line_query(&raw);
-        if self.search_seed_selected && sanitized != self.search_query {
-            self.search_seed_selected = false;
-            if !self.search_query.is_empty() && sanitized.starts_with(&self.search_query) {
-                let replacement = sanitized[self.search_query.len()..].to_owned();
-                sanitized = replacement;
-            }
-        }
-        if sanitized != raw {
-            let next = sanitized.clone();
-            field.update(cx, |field, cx| field.set_text(next, cx));
-        }
+        let sanitized = single_line_query(&raw);
         if sanitized != self.search_query {
             self.search_query = sanitized;
             self.search_cursor = self.search_query.len();
@@ -6008,16 +5997,29 @@ impl TerminalPane {
         let text = self.search_query.as_str();
         let start = utf16_to_utf8_offset(text, sel.range.start);
         let end = utf16_to_utf8_offset(text, sel.range.end);
-        if self.search_seed_selected && start == end && end == text.len() && !text.is_empty() {
-            self.search_cursor = text.len();
-            self.search_selection = Some(0..text.len());
-            return;
-        }
-        if start != text.len() || end != text.len() {
-            self.search_seed_selected = false;
-        }
         self.search_cursor = if sel.reversed { start } else { end };
         self.search_selection = (start != end).then_some(start..end);
+    }
+
+    fn search_field_delete_word_backward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler as _;
+        self.sync_search_selection_from_field(window, cx);
+        let range_utf8 = if let Some(sel) = self.normalized_search_selection() {
+            sel
+        } else {
+            self.clamp_search_cursor();
+            if self.search_cursor == 0 {
+                return;
+            }
+            let prev = self.prev_search_word_boundary(self.search_cursor);
+            prev..self.search_cursor
+        };
+        let from_utf16 = utf8_to_utf16_offset(&self.search_query, range_utf8.start);
+        let to_utf16 = utf8_to_utf16_offset(&self.search_query, range_utf8.end);
+        self.search_field.update(cx, |field, cx| {
+            field.replace_text_in_range(Some(from_utf16..to_utf16), "", window, cx);
+        });
+        self.sync_search_selection_from_field(window, cx);
     }
 
     fn search_field_kill_to_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6054,9 +6056,11 @@ impl TerminalPane {
     }
 
     fn search_field_move_to_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.search_query.clone();
-        self.search_field
-            .update(cx, |field, cx| field.set_text(text, cx));
+        use gpui::EntityInputHandler as _;
+        let total_utf16 = self.search_query.encode_utf16().count();
+        self.search_field.update(cx, |field, cx| {
+            field.replace_text_in_range(Some(total_utf16..total_utf16), "", window, cx);
+        });
         self.sync_search_selection_from_field(window, cx);
     }
 
@@ -8436,16 +8440,21 @@ impl TerminalPane {
     /// While the find bar holds the keyboard, pasted text edits the query instead:
     /// a copy-pasted command must not reach the shell just because the bar was open
     /// (R1).
-    fn paste(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
         if self.search_captures_keyboard() {
             if let Some(text) = item.text().filter(|text| !text.is_empty()) {
                 // Line breaks have no meaning in a query: a pasted block becomes one
-                // line, exactly as a single-line field would take it.
+                // line, inserted natively through TextField so cursor position and
+                // undo/redo history stay intact (R4).
                 let query = single_line_query(&text);
-                self.append_search_query(&query, cx);
+                self.search_field.update(cx, |field, cx| {
+                    use gpui::EntityInputHandler as _;
+                    field.replace_text_in_range(None, &query, window, cx);
+                });
+                self.sync_search_selection_from_field(window, cx);
             }
             // Image-only or empty clipboards are ignored while the find bar owns the
             // keyboard so neither Ctrl+V (0x16) nor a remote image upload leaks to the
@@ -11239,13 +11248,19 @@ impl TerminalPane {
     }
 
     fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_query.clear();
-        self.search_cursor = 0;
-        self.search_selection = None;
+        use gpui::EntityInputHandler as _;
+        let total_utf16 = self.search_field.read(cx).text().encode_utf16().count();
         self.search_seed_selected = false;
         self.marked = None;
         self.search_evicted = false;
-        self.sync_to_search_field(cx);
+        if total_utf16 > 0 {
+            self.search_field.update(cx, |field, cx| {
+                field.replace_text_in_range(Some(0..total_utf16), "", window, cx);
+            });
+        }
+        self.search_query.clear();
+        self.search_cursor = 0;
+        self.search_selection = None;
         self.refresh_search(false);
         self.focus_search_query(window, cx);
         cx.notify();
@@ -16340,14 +16355,6 @@ impl TerminalPane {
                             .search_field
                             .update(cx, |field, cx| field.marked_text_range(window, cx))
                             .is_some();
-                        if matches!(key, "backspace" | "delete")
-                            && plain
-                            && this.search_seed_selected
-                        {
-                            this.clear_search_query(window, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
                         if key == "escape" && plain {
                             if this.marked.is_none() && !field_composing {
                                 this.close_search(window, cx);
@@ -16381,9 +16388,7 @@ impl TerminalPane {
                             return;
                         }
                         if key == "w" && ctrl_only && !modifiers.shift {
-                            this.sync_search_selection_from_field(window, cx);
-                            this.delete_search_word_backward(cx);
-                            this.sync_to_search_field(cx);
+                            this.search_field_delete_word_backward(window, cx);
                             cx.stop_propagation();
                             return;
                         }
@@ -18816,6 +18821,31 @@ impl Render for TerminalPane {
             window.focus(&self.focus);
         }
         if self.search_open {
+            if self.search_seed_selected
+                && self.search_field.read(cx).focus_handle().is_focused(window)
+            {
+                self.search_seed_selected = false;
+                let weak = cx.entity().downgrade();
+                let mac = crate::app::nav::Platform::current() == crate::app::nav::Platform::MacOs;
+                let chord = if mac { "cmd-a" } else { "ctrl-a" };
+                window.defer(cx, move |window, app| {
+                    let should_select = weak.upgrade().is_some_and(|pane| {
+                        let pane = pane.read(app);
+                        pane.search_open
+                            && pane
+                                .search_field
+                                .read(app)
+                                .focus_handle()
+                                .is_focused(window)
+                    });
+                    if should_select && let Ok(select_all) = gpui::Keystroke::parse(chord) {
+                        let _ = window.dispatch_keystroke(select_all, app);
+                        let _ = weak.update(app, |pane, cx| {
+                            pane.sync_search_selection_from_field(window, cx);
+                        });
+                    }
+                });
+            }
             self.sync_search_selection_from_field(window, cx);
         }
         // The frame around the grid, the bar under it and the overlays all follow the

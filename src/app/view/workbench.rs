@@ -3,8 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, DispatchPhase, Div, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, SharedString, Stateful, Window, div, px,
+    AnyElement, Context, DispatchPhase, Div, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, Window, div, px,
 };
 use shellune_core::{HostId, SessionId, SplitAxis};
 
@@ -44,6 +44,13 @@ const QUICK_TREE_MAX_RECENT: usize = 6;
 const QUICK_TREE_MAX_HOSTS: usize = 40;
 /// Height of the right-dock compact tool switcher header when 2 tools share 1 column.
 const DOCK_TABS_HEADER_HEIGHT: f32 = 28.0;
+
+/// Ordered selectable target inside the Terminal Quick Host Tree (R2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickTreeItem {
+    Shell(usize),
+    Host(HostId),
+}
 
 /// Which boundary of [`RightDockState`] is currently being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,11 +100,10 @@ impl ShelluneView {
 
     /// Whether the unified left sidebar is currently drawn as a narrow-window overlay drawer.
     pub(super) fn workbench_left_overlay_drawn(&self) -> bool {
-        let dest = self.workspace.destination();
         self.workbench_left.overlay_drawn(
             self.viewport_width,
             self.metrics(),
-            self.shows_terminal(dest),
+            self.is_fullscreen_tool_destination(),
             self.focus_mode,
             self.desktop_fullscreen.is_some(),
         )
@@ -123,6 +129,18 @@ impl ShelluneView {
             is_terminal,
             self.is_fullscreen_tool_destination(),
         );
+        if is_terminal {
+            let quick_tree_open = self.workbench_left_effective_mode()
+                == WorkbenchLeftMode::Expanded
+                || self.workbench_left_overlay_drawn();
+            if quick_tree_open {
+                self.focus_quick_hosts_pending = true;
+                self.workbench_quick_selected = 0;
+            } else {
+                self.focus_quick_hosts_pending = false;
+                self.pane_focus_pending = self.active;
+            }
+        }
         self.sync_left_sidebar_prefs();
         self.persist_preferences();
         cx.notify();
@@ -561,9 +579,83 @@ impl ShelluneView {
             .filter(|(_, shell)| query.is_empty() || shell.name().to_lowercase().contains(&query))
             .map(|(idx, shell)| (idx, shell.name().to_owned()))
             .collect();
+
+        // 2. Recent hosts (when query is empty)
+        let recent_hosts: Vec<(HostId, String, String)> = if query.is_empty() {
+            self.book
+                .recent_records()
+                .into_iter()
+                .filter_map(|(record, _, _)| match record {
+                    shellune_core::ConnectionRecord::Ssh(host) => {
+                        Some((host.id(), host.name().to_owned(), host.target()))
+                    }
+                    _ => None,
+                })
+                .take(QUICK_TREE_MAX_RECENT)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // 3. Saved hosts (filtered, grouped by group path, capped with overflow hint)
+        let mut all_matching_hosts: Vec<(HostId, String, String, Option<String>)> = self
+            .book
+            .hosts()
+            .iter()
+            .filter(|host| {
+                if query.is_empty() {
+                    return true;
+                }
+                let q = query.as_str();
+                host.name().to_lowercase().contains(q)
+                    || host.target().to_lowercase().contains(q)
+                    || host
+                        .group()
+                        .is_some_and(|g| g.to_string().to_lowercase().contains(q))
+            })
+            .map(|host| {
+                (
+                    host.id(),
+                    host.name().to_owned(),
+                    host.target(),
+                    host.group().map(|g| g.to_string()),
+                )
+            })
+            .collect();
+        all_matching_hosts.sort_by(|a, b| match (&a.3, &b.3) {
+            (Some(ga), Some(gb)) => ga.cmp(gb).then_with(|| a.1.cmp(&b.1)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.1.cmp(&b.1),
+        });
+        let overflow_hosts = all_matching_hosts
+            .len()
+            .saturating_sub(QUICK_TREE_MAX_HOSTS);
+        all_matching_hosts.truncate(QUICK_TREE_MAX_HOSTS);
+
+        // Build flat ordered keyboard target list matching visual render order.
+        let mut flat_items: Vec<QuickTreeItem> = Vec::new();
+        for (idx, _) in &matching_shells {
+            flat_items.push(QuickTreeItem::Shell(*idx));
+        }
+        for (host_id, _, _) in &recent_hosts {
+            flat_items.push(QuickTreeItem::Host(*host_id));
+        }
+        for (host_id, _, _, _) in &all_matching_hosts {
+            flat_items.push(QuickTreeItem::Host(*host_id));
+        }
+        let selected_flat = if flat_items.is_empty() {
+            0
+        } else {
+            self.workbench_quick_selected.min(flat_items.len() - 1)
+        };
+        let mut flat_cursor: usize = 0;
+
         if !matching_shells.is_empty() {
             list = list.child(self.quick_tree_section_label(wb.sidebar_local_shells_group));
             for (idx, name) in matching_shells {
+                let row_selected = flat_cursor == selected_flat;
+                flat_cursor += 1;
                 let name_label = name.clone();
                 list = list.child(
                     div()
@@ -578,11 +670,19 @@ impl ShelluneView {
                         .min_h(metrics.hit_target())
                         .rounded(metrics.radius_small())
                         .cursor_pointer()
+                        .when(row_selected, |row| {
+                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                        })
                         .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.workbench_left.close_overlay();
-                            this.open_shell_by_index(idx, window, cx);
-                        }))
+                        .on_click(
+                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                                if event.click_count() != 1 {
+                                    return;
+                                }
+                                this.workbench_left.close_overlay();
+                                this.open_shell_by_index(idx, window, cx);
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -611,69 +711,46 @@ impl ShelluneView {
                                 .debug_selector(move || format!("quick.shell.split.{idx}"))
                                 .size(metrics.hit_target())
                                 .tooltip(components::tooltip(wb.sidebar_open_split))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.workbench_left.close_overlay();
-                                    this.open_shell_in_split(idx, SplitAxis::LeftRight, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, event: &gpui::ClickEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if event.click_count() != 1 {
+                                            return;
+                                        }
+                                        this.workbench_left.close_overlay();
+                                        this.open_shell_in_split(
+                                            idx,
+                                            SplitAxis::LeftRight,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
                         ),
                 );
             }
         }
 
-        // 2. Saved hosts (grouped/filtered)
-        let matching_hosts: Vec<(HostId, String, String, Option<String>)> = self
-            .book
-            .hosts()
-            .iter()
-            .filter(|host| {
-                if query.is_empty() {
-                    return true;
-                }
-                let q = query.as_str();
-                host.name().to_lowercase().contains(q)
-                    || host.target().to_lowercase().contains(q)
-                    || host
-                        .group()
-                        .is_some_and(|g| g.to_string().to_lowercase().contains(q))
-            })
-            .take(QUICK_TREE_MAX_HOSTS)
-            .map(|host| {
-                (
-                    host.id(),
-                    host.name().to_owned(),
-                    host.target(),
-                    host.group().map(|g| g.to_string()),
-                )
-            })
-            .collect();
-
-        // 3. Recent hosts (when query is empty)
-        if query.is_empty() {
-            let recent_hosts: Vec<(HostId, String, String)> = self
-                .book
-                .recent_records()
-                .into_iter()
-                .filter_map(|(record, _, _)| match record {
-                    shellune_core::ConnectionRecord::Ssh(host) => {
-                        Some((host.id(), host.name().to_owned(), host.target()))
-                    }
-                    _ => None,
-                })
-                .take(QUICK_TREE_MAX_RECENT)
-                .collect();
-            if !recent_hosts.is_empty() {
-                list = list.child(self.quick_tree_section_label(wb.sidebar_recent_group));
-                for (index, (host_id, name, target)) in recent_hosts.into_iter().enumerate() {
-                    list = list.child(
-                        self.quick_host_row("recent", index, host_id, name, target, None, cx),
-                    );
-                }
+        if !recent_hosts.is_empty() {
+            list = list.child(self.quick_tree_section_label(wb.sidebar_recent_group));
+            for (index, (host_id, name, target)) in recent_hosts.into_iter().enumerate() {
+                let row_selected = flat_cursor == selected_flat;
+                flat_cursor += 1;
+                list = list.child(self.quick_host_row(
+                    "recent",
+                    index,
+                    host_id,
+                    name,
+                    target,
+                    None,
+                    row_selected,
+                    cx,
+                ));
             }
         }
 
         list = list.child(self.quick_tree_section_label(wb.sidebar_all_hosts_group));
-        if matching_hosts.is_empty() {
+        if all_matching_hosts.is_empty() {
             list = list.child(
                 div()
                     .px(metrics.space(spacing::TIGHT))
@@ -684,12 +761,61 @@ impl ShelluneView {
                     .child(wb.sidebar_empty_hosts),
             );
         } else {
-            for (index, (host_id, name, target, group)) in matching_hosts.into_iter().enumerate() {
-                list = list
-                    .child(self.quick_host_row("host", index, host_id, name, target, group, cx));
+            let mut active_group: Option<String> = None;
+            for (index, (host_id, name, target, group)) in
+                all_matching_hosts.into_iter().enumerate()
+            {
+                if group != active_group {
+                    if let Some(group_label) = group.as_deref() {
+                        list = list.child(
+                            div()
+                                .flex_none()
+                                .px(metrics.space(spacing::TIGHT))
+                                .pt(metrics.space(spacing::HAIRLINE))
+                                .text_size(metrics.caption_size())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .debug_selector(move || {
+                                    format!("workbench.quick_hosts.group.{index}")
+                                })
+                                .child(SharedString::from(group_label.to_owned())),
+                        );
+                    }
+                    active_group = group.clone();
+                }
+                let row_selected = flat_cursor == selected_flat;
+                flat_cursor += 1;
+                list = list.child(self.quick_host_row(
+                    "host",
+                    index,
+                    host_id,
+                    name,
+                    target,
+                    group,
+                    row_selected,
+                    cx,
+                ));
+            }
+            if overflow_hosts > 0 {
+                let hint = if locale == copy::Locale::Chinese {
+                    format!("还有 {overflow_hosts} 项 — 输入关键词筛选")
+                } else {
+                    format!("+{overflow_hosts} more — filter to narrow")
+                };
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .px(metrics.space(spacing::TIGHT))
+                        .py(metrics.space(spacing::HAIRLINE))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "workbench.quick_hosts.more_hint".to_owned())
+                        .child(SharedString::from(hint)),
+                );
             }
         }
 
+        let nav_items = flat_items;
         div()
             .flex()
             .flex_col()
@@ -697,6 +823,63 @@ impl ShelluneView {
             .min_w_0()
             .min_h_0()
             .debug_selector(|| "workbench.quick_hosts".to_owned())
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                let modifiers = &event.keystroke.modifiers;
+                let mac = crate::app::nav::Platform::current() == crate::app::nav::Platform::MacOs;
+                let split_mod = if mac {
+                    modifiers.platform
+                } else {
+                    modifiers.control
+                };
+                match key {
+                    "down" if !nav_items.is_empty() => {
+                        this.workbench_quick_selected =
+                            (this.workbench_quick_selected + 1).min(nav_items.len() - 1);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "up" if !nav_items.is_empty() => {
+                        this.workbench_quick_selected =
+                            this.workbench_quick_selected.saturating_sub(1);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "enter" if !nav_items.is_empty() => {
+                        let chosen =
+                            nav_items[this.workbench_quick_selected.min(nav_items.len() - 1)];
+                        this.workbench_left.close_overlay();
+                        match chosen {
+                            QuickTreeItem::Shell(idx) => {
+                                if split_mod {
+                                    this.open_shell_in_split(idx, SplitAxis::LeftRight, window, cx);
+                                } else {
+                                    this.open_shell_by_index(idx, window, cx);
+                                }
+                            }
+                            QuickTreeItem::Host(host_id) => {
+                                this.connect_saved_host_from_quick_tree(
+                                    host_id, split_mod, window, cx,
+                                );
+                            }
+                        }
+                        cx.stop_propagation();
+                    }
+                    "escape" if this.workbench_quick_search.read(cx).text().is_empty() => {
+                        if this.workbench_left.close_overlay() {
+                            this.pane_focus_pending = this.active;
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else if this.shows_terminal(this.workspace.destination())
+                            && this.workbench_left_effective_mode() == WorkbenchLeftMode::Expanded
+                        {
+                            this.toggle_workbench_left(cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
             .child(header)
             .child(search_box)
             .children(vault_hint)
@@ -725,6 +908,7 @@ impl ShelluneView {
         name: String,
         target: String,
         group: Option<String>,
+        selected: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
@@ -746,11 +930,20 @@ impl ShelluneView {
             .min_h(metrics.hit_target())
             .rounded(metrics.radius_small())
             .cursor_pointer()
+            .when(selected, |row| {
+                row.bg(theme::swatch(palette::SURFACE_SELECTED))
+            })
             .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.workbench_left.close_overlay();
-                this.connect_saved_host_from_quick_tree(host_id, false, window, cx);
-            }))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    // Ignore the second click of a double-click so one host never spawns duplicate connections.
+                    if event.click_count() != 1 {
+                        return;
+                    }
+                    this.workbench_left.close_overlay();
+                    this.connect_saved_host_from_quick_tree(host_id, false, window, cx);
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -795,11 +988,16 @@ impl ShelluneView {
                     .debug_selector(move || format!("quick.{prefix}.split.{index}"))
                     .size(metrics.hit_target())
                     .tooltip(components::tooltip(wb.sidebar_open_split))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.workbench_left.close_overlay();
-                        this.connect_saved_host_from_quick_tree(host_id, true, window, cx);
-                    })),
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count() != 1 {
+                                return;
+                            }
+                            this.workbench_left.close_overlay();
+                            this.connect_saved_host_from_quick_tree(host_id, true, window, cx);
+                        }),
+                    ),
             )
     }
 
@@ -1056,7 +1254,11 @@ impl ShelluneView {
                 .debug_selector(move || selector.clone())
                 .h(metrics.hit_target())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.right_dock.focus(tool);
+                    if this.right_dock.contains(tool) {
+                        this.right_dock.focus(tool);
+                    } else {
+                        this.right_dock.open(tool);
+                    }
                     this.sync_session_side_panel_from_dock();
                     this.monitor_follow_surface(cx);
                     cx.notify();
@@ -1093,11 +1295,11 @@ impl ShelluneView {
                             )
                             .id("right_dock.back_to_terminal")
                             .debug_selector(|| "right_dock.back_to_terminal".to_owned())
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.close_right_dock_tool(active, cx);
-                                },
-                            )),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.right_dock.narrow_hidden = true;
+                                this.pane_focus_pending = this.active;
+                                cx.notify();
+                            })),
                         )
                     })
                     .child(
@@ -1223,11 +1425,13 @@ impl ShelluneView {
                     self.right_dock_vertical_divider(
                         RightDockDragTarget::PrimaryWidth,
                         "side_panel.divider",
+                        width,
                         cx,
                     )
                     .into_any_element()
                 };
                 let mut row = div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
@@ -1287,6 +1491,7 @@ impl ShelluneView {
                 );
                 let bottom_grow = (1.0 - top_grow).max(0.1);
                 let mut row = div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
@@ -1298,6 +1503,7 @@ impl ShelluneView {
                     .child(self.right_dock_vertical_divider(
                         RightDockDragTarget::PrimaryWidth,
                         "side_panel.divider",
+                        width,
                         cx,
                     ))
                     .child(
@@ -1353,6 +1559,7 @@ impl ShelluneView {
                 let (primary_w, secondary_w) =
                     self.right_dock.side_by_side_widths(available_w, metrics);
                 let mut row = div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .flex_1()
@@ -1364,6 +1571,7 @@ impl ShelluneView {
                     .child(self.right_dock_vertical_divider(
                         RightDockDragTarget::PrimaryWidth,
                         "side_panel.divider",
+                        primary_w,
                         cx,
                     ))
                     .child(
@@ -1381,6 +1589,7 @@ impl ShelluneView {
                     .child(self.right_dock_vertical_divider(
                         RightDockDragTarget::SecondaryWidth,
                         "right_dock.divider.secondary",
+                        secondary_w,
                         cx,
                     ))
                     .child(
@@ -1407,6 +1616,7 @@ impl ShelluneView {
         &self,
         target: RightDockDragTarget,
         selector: &'static str,
+        rendered_width: Pixels,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
@@ -1437,9 +1647,8 @@ impl ShelluneView {
                         return;
                     }
                     let origin_value = match target {
-                        RightDockDragTarget::PrimaryWidth => f32::from(this.side_panel_width()),
-                        RightDockDragTarget::SecondaryWidth => {
-                            f32::from(this.metrics().scale(this.right_dock.secondary_width))
+                        RightDockDragTarget::PrimaryWidth | RightDockDragTarget::SecondaryWidth => {
+                            f32::from(rendered_width)
                         }
                         RightDockDragTarget::StackedSplit => this.right_dock.stacked_ratio,
                     };
@@ -1509,35 +1718,38 @@ impl ShelluneView {
             )
     }
 
-    fn right_dock_drag_canvas(&self, cx: &mut Context<Self>) -> gpui::Canvas<()> {
+    fn right_dock_drag_canvas(&self, cx: &mut Context<Self>) -> Div {
         let view_move = cx.entity().downgrade();
         let view_up = cx.entity().downgrade();
-        gpui::canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let height = f32::from(bounds.size.height).max(1.0);
-                let view_move = view_move.clone();
-                let view_up = view_up.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, app| {
-                    if phase != DispatchPhase::Bubble {
-                        return;
-                    }
-                    let _ = view_move.update(app, |this, cx| {
-                        this.right_dock_drag_to(event.position.x, event.position.y, height, cx);
-                    });
-                });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, app| {
-                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                        return;
-                    }
-                    let _ = view_up.update(app, |this, cx| {
-                        if this.right_dock_drag.take().is_some() {
-                            this.persist_preferences();
-                            cx.notify();
+        div().absolute().inset_0().child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let height = f32::from(bounds.size.height).max(1.0);
+                    let view_move = view_move.clone();
+                    let view_up = view_up.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, app| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
                         }
+                        let _ = view_move.update(app, |this, cx| {
+                            this.right_dock_drag_to(event.position.x, event.position.y, height, cx);
+                        });
                     });
-                });
-            },
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, app| {
+                        if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                            return;
+                        }
+                        let _ = view_up.update(app, |this, cx| {
+                            if this.right_dock_drag.take().is_some() {
+                                this.persist_preferences();
+                                cx.notify();
+                            }
+                        });
+                    });
+                },
+            )
+            .size_full(),
         )
     }
 

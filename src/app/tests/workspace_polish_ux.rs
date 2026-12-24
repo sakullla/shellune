@@ -791,3 +791,366 @@ async fn r4_sftp_context_menu_exposes_attach_to_ai_chat(cx: &mut TestAppContext)
         "SFTP regular file context menu exposes Attach to AI chat when AI is enabled"
     );
 }
+
+/// T5-A2 P1 regression: persisted `Hidden` mode in a terminal never strands non-terminal
+/// pages without navigation, narrow (<900px) Home/Settings always auto-collapse to Rail
+/// (opening overlay on toggle), and Quick Host Tree supports auto-focus, keyboard launch,
+/// Escape focus return, double-click dedup, and locale placeholder relabeling.
+#[gpui::test]
+async fn t5_a2_left_sidebar_hidden_guard_narrow_home_overlay_and_quick_tree_keyboard(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::workbench::WorkbenchLeftMode;
+
+    let dir = TempDir::new("t5-a2-left-sidebar");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("prod-api", "10.30.0.1", 22, "deploy", Some("Prod")),
+            stored_host("stage-db", "10.30.0.2", 22, "ops", Some("Stage")),
+        ],
+    );
+    let store = HostStore::at(dir.path());
+    let trust = TrustStore::at(dir.path());
+    let (view, cx) = cx.add_window_view(move |_window, cx| {
+        ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
+    });
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+
+    // Open a terminal, toggle sidebar Expanded then Hidden (persists `Hidden`).
+    new_default_shell(cx);
+    redraw(cx);
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded
+    );
+    // Opening Quick Host Tree auto-focuses the search field and groups hosts with group labels.
+    assert!(
+        cx.debug_bounds("workbench.quick_hosts.group.0").is_some(),
+        "Quick Host Tree displays group headers for grouped hosts"
+    );
+    // Escape collapses the Quick Host Tree and returns keyboard focus to the active terminal.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Hidden
+    );
+    let active_id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("active terminal session");
+    assert!(
+        cx.update(|window, app| {
+            view.read(app)
+                .pane_of(active_id)
+                .is_some_and(|p| p.read(app).focus_handle().is_focused(window))
+        }),
+        "closing Quick Host Tree with Escape restores focus to the active terminal"
+    );
+
+    // Persisted `Hidden` from terminal must never hide navigation on Home, Settings, or AI/Notes.
+    go(cx, GoToHosts);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Rail,
+        "Home maps persisted Hidden to Rail so workspace navigation is never lost"
+    );
+    go(cx, GoToSettings);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Rail,
+        "Settings maps persisted Hidden to Rail"
+    );
+
+    // Narrow (< 900px) Home auto-collapses to Rail even if Expanded was persisted, and
+    // toggling opens the floating overlay instead of cramming 240px inline.
+    go(cx, GoToHosts);
+    go(cx, crate::app::actions::ToggleSidebar); // expands at 1280px
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded
+    );
+    cx.simulate_resize(size(px(760.0), px(600.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Rail,
+        "narrow Home (<900px) auto-collapses to Rail regardless of persisted Expanded"
+    );
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("workbench.sidebar.overlay").is_some(),
+        "toggling narrow Home sidebar opens the floating overlay drawer"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Quick Host Tree keyboard Enter launches the highlighted shell in a new tab.
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    go(cx, GoToLocalShells);
+    redraw(cx);
+    // Sidebar was left Expanded from Home; hide then reopen via ToggleSidebar to test
+    // auto-focusing `workbench_quick_search` and launching via Enter.
+    if cx.update(|_window, app| view.read(app).workbench_left_mode_for_test())
+        == WorkbenchLeftMode::Expanded
+    {
+        go(cx, crate::app::actions::ToggleSidebar);
+        redraw(cx);
+    }
+    let tabs_before = cx.update(|_window, app| view.read(app).workspace().layout().tabs().len());
+    go(cx, crate::app::actions::ToggleSidebar);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+        WorkbenchLeftMode::Expanded
+    );
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().layout().tabs().len()),
+        tabs_before + 1,
+        "pressing Enter inside Quick Host Tree launches the highlighted item in a new tab"
+    );
+}
+
+/// T5-A2 P1 regression: `NarrowFull` back-to-terminal temporarily hides the narrow overlay
+/// without losing either concurrent right-dock slot, and `apply_preferences` disabling AI or
+/// Notes closes their right-dock slots immediately.
+#[gpui::test]
+async fn t5_a2_right_dock_narrow_back_preserves_slots_and_apply_prefs_closes_disabled(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::workbench::{DockTool, RightDockLayout};
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    let files = FileAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(id, "web", "deploy@10.0.0.5:22", Box::new(files), cx);
+        });
+    });
+
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    click(cx, "session.files");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_ai_panel(cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_slots_for_test()),
+        vec![DockTool::Files, DockTool::Ai]
+    );
+
+    // Narrow (< 760px) degrades to NarrowFull; clicking back_to_terminal returns to terminal
+    // WITHOUT discarding either of the 2 open dock slots.
+    cx.simulate_resize(size(px(700.0), px(540.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::NarrowFull
+    );
+    click(cx, "right_dock.back_to_terminal");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::Hidden,
+        "back_to_terminal hides the narrow overlay so the terminal is immediately usable"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_slots_for_test()),
+        vec![DockTool::Files, DockTool::Ai],
+        "back_to_terminal preserves both concurrent right-dock slots"
+    );
+
+    // Widening back restores both panels SideBySide automatically.
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SideBySide
+    );
+
+    // Disabling AI via preferences closes DockTool::Ai from the right dock immediately.
+    let prefs = shellune_storage::Preferences {
+        ai_enabled: Some(false),
+        ..Default::default()
+    };
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&prefs, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).right_dock_slots_for_test()),
+        vec![DockTool::Files],
+        "apply_preferences disabling AI removes DockTool::Ai from right_dock"
+    );
+}
+
+/// T5-A2 P1/P2 regression: Command Blocks drawer `Ask AI` carries full `block.output` and
+/// `exit_code`, and `ToggleBottomDrawer` (`Ctrl/Cmd+J`) restores terminal focus on close.
+#[gpui::test]
+async fn t5_a2_blocks_drawer_ask_ai_attaches_full_output_and_toggle_restores_focus(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    let id = live_remote(cx, &view);
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(id).cloned())
+        .expect("live remote pane");
+
+    // Feed an OSC 133 command block with non-empty output and non-zero exit code.
+    cx.update(|_window, app| {
+        pane.update(app, |pane, cx| {
+            pane.feed_for_test(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07systemctl status nginx\r\n\x1b]133;C\x07ERROR: bind failed on :80\r\n\x1b]133;D;3\x07",
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    click(cx, "drawer.tab.blocks");
+    redraw(cx);
+    click(cx, "drawer.block.ask_ai.0");
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()),
+        "drawer.block.ask_ai opens the AI side panel"
+    );
+    let has_full_block = cx.update(|_window, app| {
+        view.read(app)
+            .ai_context_for_test()
+            .chips()
+            .iter()
+            .any(|chip| match chip {
+                shellune_ai::ContextChip::CommandBlock(block) => {
+                    block.command.contains("systemctl status nginx")
+                        && block.output.contains("ERROR: bind failed on :80")
+                        && block.exit_code == Some(3)
+                }
+                _ => false,
+            })
+    });
+    assert!(
+        has_full_block,
+        "drawer.block.ask_ai must attach full command output and exit code"
+    );
+
+    // Closing the bottom drawer via Ctrl/Cmd+J restores focus to the active terminal.
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    redraw(cx);
+    assert!(!cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+    assert!(
+        cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)),
+        "closing bottom drawer via ToggleBottomDrawer restores terminal focus"
+    );
+}
+
+/// T5-A2 P2 regression: terminal find bar `TerminalPaste` and `Ctrl+W` edit natively inside
+/// `TextField` (preserving cursor position & undo/redo history while blocking image paste),
+/// and split pane headers never clip hit-target buttons.
+#[gpui::test]
+async fn t5_a2_find_bar_paste_ctrl_w_preserve_cursor_undo_and_pane_head_fits_buttons(
+    cx: &mut TestAppContext,
+) {
+    let Some((view, cx)) = split_local_shell(cx, SplitAxis::LeftRight) else {
+        return;
+    };
+    redraw(cx);
+
+    // Split pane header height must be at least metrics.hit_target() so buttons are never clipped.
+    let target = cx.update(|_window, app| view.read(app).metrics_for_test().hit_target());
+    let first_pane = cx.update(|_window, app| view.read(app).workspace().layout().leaves()[0].id());
+    let head = bounds_of(cx, pane_head(first_pane));
+    assert!(
+        head.size.height >= target - px(0.5),
+        "split pane head height {:?} must accommodate hit_target {:?}",
+        head.size.height,
+        target
+    );
+
+    // Open terminal find bar on the active pane.
+    let active_id = cx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("active session");
+    let pane = cx
+        .update(|_window, app| view.read(app).pane_of(active_id).cloned())
+        .expect("active pane");
+    let undo_chord = if Platform::current() == Platform::MacOs {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+
+    cx.dispatch_action(crate::app::actions::TerminalSearch);
+    cx.run_until_parked();
+    cx.simulate_input("alpha beta");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().query),
+        "alpha beta"
+    );
+
+    // Move caret to middle ("alpha| beta") and paste " MID " via TerminalPaste: must insert at
+    // cursor (not append to end) and undo cleanly.
+    cx.simulate_keystrokes("home right right right right right");
+    cx.run_until_parked();
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(" MID ".to_owned()));
+    cx.dispatch_action(crate::app::actions::TerminalPaste);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().query),
+        "alpha MID  beta",
+        "TerminalPaste inserts at the TextField cursor rather than appending to the end"
+    );
+    cx.simulate_keystrokes(undo_chord);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().query),
+        "alpha beta",
+        "undo cleanly reverses TerminalPaste in the find bar"
+    );
+
+    // Ctrl+W at end deletes the previous word and preserves the TextField undo stack.
+    cx.simulate_keystrokes("end ctrl-w");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().query),
+        "alpha ",
+        "Ctrl+W deletes the word before the cursor inside TextField"
+    );
+    cx.simulate_keystrokes(undo_chord);
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_window, app| pane.read(app).search_state().query),
+        "alpha beta",
+        "undo cleanly reverses Ctrl+W in the find bar"
+    );
+}

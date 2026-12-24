@@ -665,8 +665,16 @@ impl ShelluneView {
         let rail_lead_spacer = (shows_rail && platform != Platform::MacOs && !compact)
             .then(|| div().flex_none().w(metrics.scale(spacing::TIGHT)));
 
+        let sidebar_hosts_nav = matches!(
+            self.workbench_left_effective_mode(),
+            crate::app::workbench::WorkbenchLeftMode::Expanded
+                | crate::app::workbench::WorkbenchLeftMode::Rail
+        );
+        let sidebar_shows_nav = sidebar_hosts_nav || self.workbench_left_overlay_drawn();
+
         // In terminal views offer a quick toggle for the unified left workbench sidebar
-        // (Quick Host Tree) plus a concise workspace-return button (R2).
+        // (Quick Host Tree) plus a concise workspace-return button when the sidebar is
+        // not already rendering `nav.hosts` (avoiding duplicate `nav.hosts` IDs, R2).
         let is_terminal_view = self.shows_terminal(self.workspace.destination());
         let has_tabs = !self.workspace.layout().tabs().is_empty();
         let workspace_return = is_terminal_view.then(|| {
@@ -683,12 +691,14 @@ impl ShelluneView {
                 .gap(metrics.scale(spacing::HALF))
                 .h(height)
                 .child(self.workbench_sidebar_topbar_button(cx))
-                .child(
-                    self.bar_icon("nav.hosts", Icon::Grid, tooltip, false)
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.select(Destination::Hosts, window, cx);
-                        })),
-                )
+                .when(!sidebar_shows_nav, |row| {
+                    row.child(
+                        self.bar_icon("nav.hosts", Icon::Grid, tooltip, false)
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.select(Destination::Hosts, window, cx);
+                            })),
+                    )
+                })
                 .when(has_tabs && !compact, |row| {
                     row.child(
                         div()
@@ -715,11 +725,6 @@ impl ShelluneView {
         // The page tools keep a margin from the window's edge; the window buttons that
         // follow them on Windows are their own margin, and a compact row gives that
         // room to the current tab instead (R2, R9).
-        let sidebar_hosts_nav = matches!(
-            self.workbench_left_effective_mode(),
-            crate::app::workbench::WorkbenchLeftMode::Expanded
-                | crate::app::workbench::WorkbenchLeftMode::Rail
-        );
         let trailing_margin = !(compact && controls.is_some());
         let trailing = div()
             .flex()
