@@ -1599,3 +1599,241 @@ async fn t5_r6_sftp_local_pane_preview_external_edit_and_attach_to_ai_parity(
         "oversized local file triggers size-limit toast"
     );
 }
+
+#[gpui::test]
+async fn t5_a2_p0_ssh_disconnect_preserves_local_preview_and_fallback_uses_reveal(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("sftp-local-disconnect-safety");
+    let text_path = dir.path().join("important.txt");
+    let bin_path = dir.path().join("raw.bin");
+    let same_name = dir.path().join("shared.conf");
+    std::fs::write(&text_path, "precious local data\n").expect("text");
+    std::fs::write(&bin_path, b"\x00\x01\x02\x03binary").expect("bin");
+    std::fs::write(&same_name, "LOCAL_SECRET_CONTENT\n").expect("same_name");
+    let dir_str = dir.path().to_string_lossy().replace('\\', "/");
+
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let (_remote, _local) = open_both_sources(
+        vcx,
+        &view,
+        id,
+        &dir_str,
+        &[
+            ("important.txt", FileKind::File),
+            ("raw.bin", FileKind::File),
+            ("shared.conf", FileKind::File),
+        ],
+    );
+
+    // 1. Local PreviewBody::Fallback renders Reveal in Folder, never remote Download.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_open_local_preview(id, "raw.bin", cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("files.preview.fallback").is_some(),
+        "binary local file renders PreviewBody::Fallback"
+    );
+    assert!(
+        vcx.debug_bounds("files.preview.fallback.reveal").is_some(),
+        "local fallback card renders Reveal in Folder"
+    );
+    assert!(
+        vcx.debug_bounds("files.preview.fallback.download")
+            .is_none(),
+        "local fallback card must never render remote Download"
+    );
+    assert!(
+        bin_path.exists(),
+        "local binary file remains intact on disk"
+    );
+
+    // 2. Open local preview of a real local file, then simulate SSH disconnect.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_open_local_preview(id, "important.txt", cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.debug_bounds("files.edit.bar").is_some());
+
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.simulate_files_disconnect_for_test(id, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        text_path.exists(),
+        "SSH disconnect while a local preview is open must NEVER delete the user's real local file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&text_path).unwrap(),
+        "precious local data\n"
+    );
+
+    // 3. FileSource::Remote AI attach must ignore local preview cache entries even if paths match.
+    let (view2, vcx2) = remote_view(cx);
+    let id2 = live_remote(vcx2, &view2);
+    let (remote2, _local2) = open_both_sources(
+        vcx2,
+        &view2,
+        id2,
+        &dir_str,
+        &[("shared.conf", FileKind::File)],
+    );
+    // Navigate remote browser to the exact same directory path string as local so paths collide.
+    vcx2.update(|_, app| {
+        view2.update(app, |v, cx| {
+            v.open_files_at_remote_path(id2, &dir_str, cx);
+        });
+    });
+    let req_dir = match remote2.requests().last().unwrap() {
+        shellune_core::BrowseRequest::List { request, .. } => *request,
+        other => panic!("expected list request, got {other:?}"),
+    };
+    remote2.reply(req_dir, &dir_str, &[("shared.conf", FileKind::File)]);
+    pump_files(vcx2, &view2);
+
+    vcx2.update(|_, app| {
+        view2.update(app, |v, cx| {
+            v.files_open_local_preview(id2, "shared.conf", cx);
+            v.files_attach_entry_to_ai(id2, FileSource::Remote, "shared.conf", cx);
+        });
+    });
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx2.update(|_, app| view2.read(app).ai_context_len_for_test()),
+        0,
+        "remote AI attach must NOT reuse an is_local preview cache entry as SFTP bytes"
+    );
+}
+
+#[gpui::test]
+async fn t5_a2_p1_bottom_drawer_sftp_pref_restore_remote_jump_and_escape_layering(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let remote = open_files(vcx, &view, id);
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // 1. Restoring preferences with bottom_drawer_open=true and bottom_drawer_tab="files"
+    //    hands SFTP ownership exclusively to the bottom drawer (no dual Right Dock + Drawer SFTP).
+    let mut prefs = shellune_storage::Preferences::default();
+    prefs.bottom_drawer_open = Some(true);
+    prefs.bottom_drawer_tab = Some("files".to_owned());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.apply_preferences_for_test(prefs, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    assert!(
+        vcx.update(|_, app| view.read(app).files_in_bottom_drawer_for_test()),
+        "restoring bottom_drawer_tab='files' syncs SFTP ownership to bottom drawer"
+    );
+    assert!(
+        !vcx.update(|_, app| {
+            view.read(app)
+                .right_dock_slots_for_test()
+                .contains(&crate::app::workbench::DockTool::Files)
+        }),
+        "Right Dock must not simultaneously host DockTool::Files when Bottom Drawer owns SFTP"
+    );
+    assert!(
+        vcx.debug_bounds("drawer.files.body").is_some(),
+        "Bottom Drawer renders SFTP body after preference restore"
+    );
+
+    // 2. Switching bottom drawer to Transfers then jumping to a remote path brings SFTP back
+    //    visibly in the bottom drawer instead of hiding it behind an inactive tab.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_bottom_drawer_tab_for_test(
+                crate::app::workbench::BottomDrawerTab::Transfers,
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Transfers)
+    );
+
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            assert!(v.open_files_at_remote_path(id, "/var/log", cx));
+        });
+    });
+    let jump_req = match remote.requests().last().unwrap() {
+        shellune_core::BrowseRequest::List { request, path } => {
+            assert_eq!(path, "/var/log");
+            *request
+        }
+        other => panic!("expected list /var/log, got {other:?}"),
+    };
+    remote.reply(jump_req, "/var/log", &[("syslog", FileKind::File)]);
+    pump_files(vcx, &view);
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Files),
+        "open_files_at_remote_path activates BottomDrawerTab::Files when hosted in bottom drawer"
+    );
+    assert!(vcx.debug_bounds("drawer.files.body").is_some());
+
+    // 3. Pressing Escape inside bottom-drawer inline remote search dismisses inline search first
+    //    WITHOUT closing the bottom drawer or SFTP.
+    click(vcx, "files.search");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("files.search.panel").is_some()
+            && vcx.update(|_, app| view.read(app).files_search_open_for_test(id)),
+        "inline search opens inside bottom-drawer SFTP"
+    );
+
+    press_key(vcx, "escape");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_, app| view.read(app).files_search_open_for_test(id)),
+        "first Escape dismisses inline search"
+    );
+    assert!(
+        vcx.update(|_, app| view.read(app).bottom_drawer_open_for_test()),
+        "first Escape inside bottom-drawer inline search must NOT close the bottom drawer"
+    );
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Files),
+        "SFTP stays active in bottom drawer after dismissing inline search"
+    );
+    assert_eq!(
+        files_stop(vcx, &view),
+        Some((FileSource::Remote, FilesStop::Body)),
+        "focus returns to SFTP body after dismissing inline search"
+    );
+
+    // Second Escape closes the bottom drawer cleanly once no inner SFTP layer remains.
+    press_key(vcx, "escape");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_, app| view.read(app).bottom_drawer_open_for_test()),
+        "second Escape closes the bottom drawer cleanly"
+    );
+}

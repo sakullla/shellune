@@ -194,6 +194,7 @@ impl ShelluneView {
                     .iter()
                     .find(|e| {
                         e.session == session
+                            && !e.is_local
                             && e.remote_path == display_path
                             && !e.local_temp_path.as_os_str().is_empty()
                             && e.local_temp_path.exists()

@@ -14,6 +14,7 @@ const BOOKMARKS_POPOVER_LIST_MAX_H: f32 = 160.0;
 pub(super) struct Dialog {
     pub(super) session: SessionId,
     pub(super) source: FileSource,
+    pub(super) focus: FocusHandle,
     location: Option<Location>,
     entries: Vec<Bookmark>,
     current: Option<String>,
@@ -51,12 +52,17 @@ enum Action {
 }
 
 impl Dialog {
-    pub(super) fn focus(&self, root: &FocusHandle, cx: &gpui::App) -> FocusHandle {
+    pub(super) fn focus(&self, cx: &gpui::App) -> FocusHandle {
         if self.editing.is_some() {
             self.field.read(cx).focus_handle().clone()
         } else {
-            root.clone()
+            self.focus.clone()
         }
+    }
+
+    pub(super) fn owns_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focus.contains_focused(window, cx)
+            || self.field.read(cx).focus_handle().is_focused(window)
     }
 
     fn actions(&self) -> Vec<Action> {
@@ -193,9 +199,11 @@ impl ShelluneView {
             .and_then(|browser| browser.current_directory())
             .map(str::to_owned);
         let scroll = gpui::ScrollHandle::new();
+        let focus = cx.focus_handle();
         self.file_bookmarks = Some(Dialog {
             session: id,
             source,
+            focus: focus.clone(),
             location,
             entries,
             current,
@@ -207,7 +215,7 @@ impl ShelluneView {
             anchor: gpui::ScrollAnchor::for_handle(scroll.clone()),
             scroll,
         });
-        self.field_focus_pending = Some(self.root_focus.clone());
+        self.field_focus_pending = Some(focus);
         self.files_panel_focus_pending = None;
         cx.notify();
     }
@@ -261,7 +269,7 @@ impl ShelluneView {
         if let Err(error) = result {
             dialog.problem = Some(problem(error, words));
         }
-        self.field_focus_pending = Some(dialog.focus(&self.root_focus, cx));
+        self.field_focus_pending = Some(dialog.focus(cx));
         cx.notify();
     }
 
@@ -349,7 +357,7 @@ impl ShelluneView {
         if let Err(error) = result {
             dialog.problem = Some(problem(error, words));
         }
-        self.field_focus_pending = Some(dialog.focus(&self.root_focus, cx));
+        self.field_focus_pending = Some(dialog.focus(cx));
         dialog.scroll.set_offset(Default::default());
         cx.notify();
     }
@@ -410,8 +418,7 @@ impl ShelluneView {
                 cx.notify();
             }
             _ => {
-                return dialog.editing.is_none()
-                    || !dialog.field.read(cx).focus_handle().is_focused(window);
+                return false;
             }
         }
         true
@@ -518,6 +525,7 @@ impl ShelluneView {
         );
 
         let mut popover = div()
+            .track_focus(&dialog.focus)
             .flex()
             .flex_col()
             .flex_none()

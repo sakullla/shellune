@@ -37,7 +37,7 @@ impl ShelluneView {
             let text = field.read(cx).text().to_owned();
             view.on_file_search_input_changed(id, text, cx);
         });
-        self.files_search_sub = Some(sub);
+        self.files_search_subs.insert(id, sub);
         self.files_search_inputs.insert(id, field);
         self.files_search_scroll = UniformListScrollHandle::new();
         self.files_search_debounce_token = self.files_search_debounce_token.wrapping_add(1);
@@ -48,7 +48,7 @@ impl ShelluneView {
         cx.notify();
     }
 
-    fn on_file_search_input_changed(
+    pub(super) fn on_file_search_input_changed(
         &mut self,
         id: SessionId,
         text: String,
@@ -144,7 +144,7 @@ impl ShelluneView {
 
     pub(super) fn leave_file_search(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.files_search_debounce_token = self.files_search_debounce_token.wrapping_add(1);
-        self.files_search_sub = None;
+        self.files_search_subs.remove(&id);
         self.files.close_search(id);
         self.files_search_inputs.remove(&id);
         self.restore_files_focus(FileSource::Remote, cx);
@@ -153,7 +153,7 @@ impl ShelluneView {
     fn reveal_file_hit(&mut self, id: SessionId, index: usize, cx: &mut Context<Self>) {
         if self.active == Some(id) && self.files.locate_hit(id, index) {
             self.files_search_debounce_token = self.files_search_debounce_token.wrapping_add(1);
-            self.files_search_sub = None;
+            self.files_search_subs.remove(&id);
             self.files_search_inputs.remove(&id);
             self.restore_files_focus(FileSource::Remote, cx);
         }

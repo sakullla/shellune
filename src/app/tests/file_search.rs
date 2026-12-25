@@ -1012,3 +1012,117 @@ async fn t5_r6_inline_remote_search_streams_above_listing_and_bookmarks_use_path
     vcx.run_until_parked();
     assert!(Bookmark::load(&dir.path(), &location).unwrap().is_empty());
 }
+
+#[gpui::test]
+async fn t5_a2_p1_bookmarks_popover_never_hijacks_terminal_keys(cx: &mut TestAppContext) {
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let _remote = open_files(vcx, &view, id);
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // 1. Opening bookmarks focuses its own popover FocusHandle so Escape closes it immediately.
+    click(vcx, "files.bookmarks");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.debug_bounds("bookmarks.popover").is_some());
+    assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
+    press_key(vcx, "escape");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()),
+        "Escape closes bookmarks popover when popover holds focus"
+    );
+    assert_eq!(
+        files_stop(vcx, &view),
+        Some((FileSource::Remote, FilesStop::Body)),
+        "closing bookmarks returns focus to the SFTP file list"
+    );
+
+    // 2. Re-open bookmarks popover, then focus the terminal pane.
+    //    Normal typing, Ctrl+C, Ctrl+R, and Escape must reach the terminal unobstructed (R6, R10).
+    click(vcx, "files.bookmarks");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
+
+    let pane = vcx
+        .update(|_, app| view.read(app).pane_of(id).cloned())
+        .expect("live terminal pane");
+    vcx.update(|window, app| window.focus(pane.read(app).focus_handle()));
+    vcx.run_until_parked();
+
+    let before_len = vcx.update(|_, app| pane.read(app).sent().len());
+    vcx.simulate_input("ls");
+    press_key(vcx, "ctrl-c");
+    press_key(vcx, "ctrl-r");
+    press_key(vcx, "escape");
+    vcx.run_until_parked();
+
+    let sent = vcx.update(|_, app| pane.read(app).sent()[before_len..].to_vec());
+    assert!(
+        sent.windows(2).any(|w| w == b"ls"),
+        "normal typing must reach terminal while bookmarks popover is open, got {sent:?}"
+    );
+    assert!(
+        sent.contains(&0x03),
+        "Ctrl+C (0x03) must reach terminal while bookmarks popover is open, got {sent:?}"
+    );
+    assert!(
+        sent.contains(&0x12),
+        "Ctrl+R (0x12) must reach terminal while bookmarks popover is open, got {sent:?}"
+    );
+    assert!(
+        sent.contains(&0x1b),
+        "Escape (0x1b) must reach terminal while bookmarks popover is open, got {sent:?}"
+    );
+}
+
+#[gpui::test]
+async fn t5_a2_p3_multi_tab_inline_search_preserves_per_session_subscriptions(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = remote_view(cx);
+    let id1 = live_remote(vcx, &view);
+    let remote1 = open_files(vcx, &view, id1);
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // Open inline search in session 1.
+    click(vcx, "files.search");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.debug_bounds("files.search.panel").is_some());
+
+    // Open session 2 and open inline search there too.
+    let id2 = live_remote_second(vcx, &view, id1);
+    let _remote2 = open_files(vcx, &view, id2);
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "files.search");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.debug_bounds("files.search.panel").is_some());
+
+    // Switch back to session 1 and type into its inline search field:
+    // its observer subscription must still be alive so live debounced search fires!
+    click(vcx, "session.tab.0");
+    vcx.run_until_parked();
+    redraw(vcx);
+    let before_reqs = remote1.requests().len();
+    type_into(vcx, "files.search.input", "nginx");
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    vcx.run_until_parked();
+
+    let started = remote1.requests()[before_reqs..]
+        .iter()
+        .any(|req| matches!(req, BrowseRequest::List { .. }));
+    assert!(
+        started,
+        "session 1 inline remote search must keep live debounced typing active after opening search in session 2"
+    );
+}

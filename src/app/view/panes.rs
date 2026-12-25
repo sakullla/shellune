@@ -1256,7 +1256,8 @@ impl ShelluneView {
             // terminal needs at 720x480 with 200% text (R4).
             column = column.child(div().flex_none().child(notice));
         }
-        let files = session_id.filter(|id| self.files.is_open(*id) && !self.files_in_bottom_drawer);
+        let files = session_id
+            .filter(|id| self.files.is_open(*id) && !self.files_hosted_in_bottom_drawer());
         // Why the session ended is laid over its own terminal while that terminal is on
         // screen (the pane draws it, see `leaf_view`), and over the session's place when
         // it has no terminal at all. Only a page that shows something else in the

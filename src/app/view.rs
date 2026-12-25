@@ -1686,8 +1686,8 @@ pub struct ShelluneView {
     files_search_inputs: std::collections::HashMap<SessionId, Entity<TextField>>,
     /// Debounce token for live-typing inline SFTP remote search (R6).
     files_search_debounce_token: u64,
-    /// Active text-change subscription for the open inline SFTP search input (R6).
-    files_search_sub: Option<gpui::Subscription>,
+    /// Active text-change subscriptions for open inline SFTP search inputs, keyed by session (R6).
+    files_search_subs: std::collections::HashMap<SessionId, gpui::Subscription>,
     /// Whether SFTP is currently docked inside the collapsible bottom drawer (`BottomDrawerTab::Files`, R6).
     files_in_bottom_drawer: bool,
     /// Whether the file view has the whole area to itself (R14).
@@ -4772,7 +4772,7 @@ impl ShelluneView {
             files_filter_fields: std::collections::HashMap::new(),
             files_search_inputs: std::collections::HashMap::new(),
             files_search_debounce_token: 0,
-            files_search_sub: None,
+            files_search_subs: std::collections::HashMap::new(),
             files_in_bottom_drawer: false,
             files_focused: false,
             files_local_focus: cx.focus_handle(),
@@ -5322,6 +5322,13 @@ impl ShelluneView {
             saved.bottom_drawer_height,
             saved.bottom_drawer_tab.as_deref(),
         );
+        self.files_in_bottom_drawer = self.bottom_drawer.open
+            && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files;
+        if self.files_in_bottom_drawer {
+            self.files_focused = false;
+            self.right_dock.close(DockTool::Files);
+            self.sync_session_side_panel_from_dock();
+        }
         self.monitor_status_pill_pref = saved.monitor_status_pill;
         self.files
             .set_default_show_hidden(saved.local_show_hidden(), saved.remote_show_hidden());
@@ -11134,6 +11141,8 @@ impl ShelluneView {
                 .readonly_external_temp_files
                 .remove(&id)
                 .unwrap_or_default();
+            let files_search_input = self.files_search_inputs.remove(&id);
+            self.files_search_subs.remove(&id);
             let reconnect_screen = self.reconnect_screens.remove(&id);
             sessions.push(LiveSessionBox {
                 session,
@@ -11141,7 +11150,7 @@ impl ShelluneView {
                 files,
                 pending_file_ops,
                 files_filter_fields,
-                files_search_input: self.files_search_inputs.remove(&id),
+                files_search_input,
                 transfers,
                 forward_carrier_link,
                 forward_carrier_attempt,
@@ -11233,6 +11242,11 @@ impl ShelluneView {
                 self.files_filter_fields.insert((id, source), field);
             }
             if let Some(field) = item.files_search_input {
+                let sub = cx.observe(&field, move |view, field, cx| {
+                    let text = field.read(cx).text().to_owned();
+                    view.on_file_search_input_changed(id, text, cx);
+                });
+                self.files_search_subs.insert(id, sub);
                 self.files_search_inputs.insert(id, field);
             }
             if let Some(transfers) = item.transfers {
@@ -21738,13 +21752,12 @@ impl ShelluneView {
 
     /// Whether `handle` belongs to a persistent overlay/modal control rather than page content.
     pub(super) fn is_overlay_internal_focus(&self, handle: &FocusHandle, cx: &gpui::App) -> bool {
-        self.file_bookmarks
+        self.file_bookmarks.as_ref().is_some_and(|dialog| {
+            &dialog.focus == handle || dialog.field.read(cx).focus_handle() == handle
+        }) || self
+            .log_browser
             .as_ref()
-            .is_some_and(|dialog| dialog.field.read(cx).focus_handle() == handle)
-            || self
-                .log_browser
-                .as_ref()
-                .is_some_and(|dialog| dialog.search.read(cx).focus_handle() == handle)
+            .is_some_and(|dialog| dialog.search.read(cx).focus_handle() == handle)
             || self
                 .batch
                 .template_browser
@@ -21868,7 +21881,6 @@ impl ShelluneView {
     /// close when one appears.
     fn dialog_over_pickers_open(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
-            || self.file_bookmarks.is_some()
             || self.update_confirm_open()
             || self.sync_dialog_open()
             || self.security_dialog_open()
@@ -21933,9 +21945,6 @@ impl ShelluneView {
         }
         if let Some(field) = self.palette.as_ref() {
             return field.read(cx).focus_handle().clone();
-        }
-        if let Some(dialog) = &self.file_bookmarks {
-            return dialog.focus(&self.root_focus, cx);
         }
         if self.workspace.destination() == Destination::Logs
             && let Some(dialog) = &self.log_browser
@@ -22513,7 +22522,7 @@ impl ShelluneView {
             self.close_palette(window, cx);
             return true;
         }
-        if self.file_bookmarks.is_some() {
+        if self.file_bookmarks.is_some() && !self.active_pane_owns_focus(window, cx) {
             self.close_file_bookmarks(cx);
             return true;
         }
@@ -22795,6 +22804,14 @@ impl ShelluneView {
             return true;
         }
         if self.bottom_drawer_drawn()
+            && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files
+            && !self.active_pane_owns_focus(window, cx)
+            && self.bottom_drawer_holds_focus(window, cx)
+            && self.escape_files_inner_layer(window, cx)
+        {
+            return true;
+        }
+        if self.bottom_drawer_drawn()
             && !self.active_pane_owns_focus(window, cx)
             && self.bottom_drawer_holds_focus(window, cx)
             && self.pending_exposure.is_none()
@@ -22902,47 +22919,23 @@ impl ShelluneView {
         }
         // A file view's question is inline rather than floating, so it is the last
         // thing Escape closes: the column it asked about takes the keys back (R4).
+        // When SFTP is docked beside or below the terminal and the terminal holds focus,
+        // Escape belongs to the terminal program (matching AI/Notes/Monitor right-dock
+        // behavior and R10 terminal-key protection).
         let terminal_shown = self.shows_terminal(self.workspace.destination());
-        if terminal_shown && self.files_dialog.is_some() {
-            self.files_cancel_change(cx);
+        let files_over_terminal = !self.files_docked() && !self.files_hosted_in_bottom_drawer();
+        let files_escape_eligible =
+            terminal_shown && (!self.active_pane_owns_focus(window, cx) || files_over_terminal);
+        if files_escape_eligible && self.escape_files_inner_layer(window, cx) {
             return true;
         }
         // The file view itself is a place the keyboard can leave. It takes the
         // terminal's place while it is open, so without this a person who never
         // touches the pointer would be left in it (R4).
-        // A focused non-empty filter inside the file view clears its own phrase first
-        // before Escape closes the whole file view.
         if let Some(id) = self
             .active
-            .filter(|id| terminal_shown && self.files.is_open(*id))
+            .filter(|id| files_escape_eligible && self.files.is_open(*id))
         {
-            if self.files.search(id).is_some()
-                && self
-                    .files_keyboard_stop(window, cx)
-                    .is_some_and(|(source, stop)| {
-                        source == FileSource::Remote
-                            && matches!(stop, FilesStop::Body | FilesStop::Filter)
-                    })
-            {
-                self.leave_file_search(id, cx);
-                return true;
-            }
-            if self.files_transfer_focus.is_focused(window)
-                && self.close_transfer_detail(Some(id), window, cx)
-            {
-                return true;
-            }
-            for source in [FileSource::Remote, FileSource::Local] {
-                if let Some(field) = self.files_filter_fields.get(&(id, source)).cloned()
-                    && field.read(cx).focus_handle().is_focused(window)
-                    && !field.read(cx).text().is_empty()
-                {
-                    field.update(cx, |f, cx| f.set_text("", cx));
-                    self.files.set_filter(id, source, "");
-                    cx.notify();
-                    return true;
-                }
-            }
             self.toggle_files(id, cx);
             self.reclaim_focus(window, cx);
             return true;
@@ -24702,20 +24695,21 @@ impl ShelluneView {
                     view.toggle_files_dual_pane(cx);
                 }))
         };
-        let integrated_tabs = (!self.files_in_bottom_drawer)
+        let in_bottom_drawer = self.files_hosted_in_bottom_drawer();
+        let integrated_tabs = (!in_bottom_drawer)
             .then(|| self.right_dock_integrated_tabs(cx))
             .flatten();
-        let dock_layout_toggle = (!self.files_in_bottom_drawer)
+        let dock_layout_toggle = (!in_bottom_drawer)
             .then(|| {
                 self.right_dock_layout_toggle_button(crate::app::workbench::DockTool::Files, cx)
             })
             .flatten();
-        let narrow_back = (!self.files_in_bottom_drawer)
+        let narrow_back = (!in_bottom_drawer)
             .then(|| self.right_dock_back_to_terminal_button(cx))
             .flatten();
         let has_integrated_tabs = integrated_tabs.is_some();
         let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let (dock_toggle_icon, dock_toggle_tip) = if self.files_in_bottom_drawer {
+        let (dock_toggle_icon, dock_toggle_tip) = if in_bottom_drawer {
             (Icon::SplitRight, sftp_ux.dock_to_right)
         } else {
             (Icon::SplitDown, sftp_ux.dock_to_bottom)
@@ -26217,6 +26211,60 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Dismisses one inner SFTP layer (inline rename/delete dialog, inline remote search,
+    /// focused transfer detail, or non-empty column filter) without closing SFTP itself.
+    fn escape_files_inner_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.files_dialog.is_some() {
+            self.files_cancel_change(cx);
+            return true;
+        }
+        let Some(id) = self.active.filter(|id| self.files.is_open(*id)) else {
+            return false;
+        };
+        if self.files.search(id).is_some()
+            && (self
+                .files_search_inputs
+                .get(&id)
+                .is_some_and(|f| f.read(cx).focus_handle().is_focused(window))
+                || self
+                    .files_keyboard_stop(window, cx)
+                    .is_some_and(|(source, stop)| {
+                        source == FileSource::Remote
+                            && matches!(stop, FilesStop::Body | FilesStop::Filter)
+                    }))
+        {
+            self.leave_file_search(id, cx);
+            return true;
+        }
+        if self.files_transfer_focus.is_focused(window)
+            && self.close_transfer_detail(Some(id), window, cx)
+        {
+            return true;
+        }
+        for source in [FileSource::Remote, FileSource::Local] {
+            if let Some(field) = self.files_filter_fields.get(&(id, source)).cloned()
+                && field.read(cx).focus_handle().is_focused(window)
+                && !field.read(cx).text().is_empty()
+            {
+                field.update(cx, |f, cx| f.set_text("", cx));
+                self.files.set_filter(id, source, "");
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether SFTP is currently owned by the collapsible bottom drawer (`BottomDrawerTab::Files`).
+    ///
+    /// Always derived/synchronized with `bottom_drawer` so preference restore or session
+    /// switches can never render SFTP simultaneously in both Right Dock and Bottom Drawer.
+    pub(super) fn files_hosted_in_bottom_drawer(&self) -> bool {
+        self.files_in_bottom_drawer
+            || (self.bottom_drawer_drawn()
+                && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files)
+    }
+
     /// Opens or closes the file view of one session (R9).
     ///
     /// Reopens from the last successful directory or the current shell report,
@@ -26230,7 +26278,7 @@ impl ShelluneView {
             self.files_on_close();
             if self.active == Some(id) {
                 self.right_dock.close(DockTool::Files);
-                if self.files_in_bottom_drawer {
+                if self.files_hosted_in_bottom_drawer() {
                     self.files_in_bottom_drawer = false;
                     if self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files {
                         let _ = self.bottom_drawer.close();
@@ -26243,7 +26291,7 @@ impl ShelluneView {
         } else if self.files.open(id) {
             self.ensure_files_filters(id, cx);
             if self.active == Some(id) {
-                if self.files_in_bottom_drawer {
+                if self.files_hosted_in_bottom_drawer() {
                     self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Files, cx);
                 } else {
                     self.open_right_dock_tool(DockTool::Files, cx);
@@ -26281,7 +26329,11 @@ impl ShelluneView {
             self.ensure_files_filters(id, cx);
         }
         if self.active == Some(id) {
-            self.open_right_dock_tool(DockTool::Files, cx);
+            if self.files_hosted_in_bottom_drawer() {
+                self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Files, cx);
+            } else {
+                self.open_right_dock_tool(DockTool::Files, cx);
+            }
             self.sync_session_side_panel_from_dock();
             self.files_panel_focus_pending = Some(crate::app::files::FileSource::Remote);
         }
@@ -26466,7 +26518,7 @@ impl ShelluneView {
         let Some(id) = self.active.filter(|id| self.files.can_browse(*id)) else {
             return;
         };
-        if self.files_in_bottom_drawer {
+        if self.files_hosted_in_bottom_drawer() {
             self.files_in_bottom_drawer = false;
             if self.bottom_drawer.open
                 && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files
@@ -26492,14 +26544,28 @@ impl ShelluneView {
     #[cfg(test)]
     #[must_use]
     pub fn files_in_bottom_drawer_for_test(&self) -> bool {
-        self.files_in_bottom_drawer
+        self.files_hosted_in_bottom_drawer()
+    }
+
+    /// Whether the inline path-bar bookmarks popover is currently open, for tests (R6).
+    #[cfg(test)]
+    #[must_use]
+    pub fn file_bookmarks_open_for_test(&self) -> bool {
+        self.file_bookmarks.is_some()
+    }
+
+    /// Whether inline remote file search is currently open for `id`, for tests (R6).
+    #[cfg(test)]
+    #[must_use]
+    pub fn files_search_open_for_test(&self, id: SessionId) -> bool {
+        self.files.search(id).is_some()
     }
 
     /// Logical width of the docked files workspace rail.
     pub(super) fn files_area_width(&self) -> gpui::Pixels {
         const ULTRA_WIDE_DUAL_MIN: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
         const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 460.0;
-        if self.files_in_bottom_drawer {
+        if self.files_hosted_in_bottom_drawer() {
             return (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
         }
         if self.files_docked() {
@@ -26522,7 +26588,7 @@ impl ShelluneView {
 
     /// Switches between the docked file view and the focused one (R14).
     fn files_toggle_focus(&mut self, cx: &mut Context<Self>) {
-        if self.files_in_bottom_drawer {
+        if self.files_hosted_in_bottom_drawer() {
             self.files_in_bottom_drawer = false;
             if self.bottom_drawer.open
                 && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files
@@ -26597,6 +26663,7 @@ impl ShelluneView {
 
     /// Drops the filter fields of one session.
     fn forget_files_filters(&mut self, id: SessionId) {
+        self.files_search_subs.remove(&id);
         self.files_search_inputs.remove(&id);
         self.files_filter_fields
             .retain(|(session, _), _| *session != id);
@@ -27827,7 +27894,7 @@ impl ShelluneView {
         let existing = self
             .active_remote_edits
             .iter()
-            .find(|e| e.session == id && e.remote_path == remote_path)
+            .find(|e| e.session == id && !e.is_local && e.remote_path == remote_path)
             .map(|e| {
                 let has_local =
                     !e.local_temp_path.as_os_str().is_empty() && e.local_temp_path.exists();
@@ -27846,7 +27913,7 @@ impl ShelluneView {
                 if let Some(item) = self
                     .active_remote_edits
                     .iter_mut()
-                    .find(|e| e.session == id && e.remote_path == remote_path)
+                    .find(|e| e.session == id && !e.is_local && e.remote_path == remote_path)
                 {
                     let old_body = item.preview_body.take();
                     Self::release_preview_body(old_body, cx);
@@ -28067,7 +28134,7 @@ impl ShelluneView {
         let Some(edit) = self
             .active_remote_edits
             .iter_mut()
-            .find(|e| e.session == session && e.remote_path == remote_path)
+            .find(|e| e.session == session && !e.is_local && e.remote_path == remote_path)
         else {
             return;
         };
@@ -28115,7 +28182,7 @@ impl ShelluneView {
         let Some(edit) = self
             .active_remote_edits
             .iter_mut()
-            .find(|e| e.session == session && e.remote_path == remote_path)
+            .find(|e| e.session == session && !e.is_local && e.remote_path == remote_path)
         else {
             return;
         };
@@ -28160,7 +28227,7 @@ impl ShelluneView {
         if let Some(edit) = self
             .active_remote_edits
             .iter_mut()
-            .find(|e| e.session == session && e.remote_path == remote_path)
+            .find(|e| e.session == session && !e.is_local && e.remote_path == remote_path)
         {
             edit.conflict = None;
             edit.sync_mode = files::external_edit::ExternalEditSyncMode::Paused;
@@ -28239,7 +28306,7 @@ impl ShelluneView {
                         cx,
                     );
                 } else {
-                    if !removed.local_temp_path.as_os_str().is_empty() {
+                    if !removed.is_local && !removed.local_temp_path.as_os_str().is_empty() {
                         let _ = std::fs::remove_file(&removed.local_temp_path);
                     }
                     self.toast(
@@ -28273,7 +28340,8 @@ impl ShelluneView {
             if edit.session == session {
                 if edit.mode == RemoteEditMode::Preview {
                     Self::release_preview_body(edit.preview_body.take(), cx);
-                    if !edit.local_temp_path.as_os_str().is_empty()
+                    if !edit.is_local
+                        && !edit.local_temp_path.as_os_str().is_empty()
                         && !readonly_paths.iter().any(|p| p == &edit.local_temp_path)
                     {
                         let _ = std::fs::remove_file(&edit.local_temp_path);
@@ -28900,7 +28968,14 @@ impl ShelluneView {
                 );
             }
         } else if let Some(body) = &edit.preview_body {
-            bar = bar.child(self.render_preview_body(id, &remote_path, body, cx));
+            bar = bar.child(self.render_preview_body(
+                id,
+                &remote_path,
+                edit.is_local,
+                &edit.local_temp_path,
+                body,
+                cx,
+            ));
         }
         Some(bar)
     }
@@ -28910,6 +28985,8 @@ impl ShelluneView {
         &self,
         id: SessionId,
         remote_path: &str,
+        is_local: bool,
+        local_path: &std::path::Path,
         body: &PreviewBody,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -29140,6 +29217,28 @@ impl ShelluneView {
                 };
                 let rp_dl = remote_path.to_owned();
                 let rp_ext = remote_path.to_owned();
+                let lp_rev = local_path.to_path_buf();
+                let primary_action = if is_local {
+                    components::compact_button(
+                        sftp_ux.local_preview_reveal,
+                        Variant::Primary,
+                        metrics,
+                    )
+                    .id("files.preview.fallback.reveal")
+                    .debug_selector(|| "files.preview.fallback.reveal".to_owned())
+                    .on_click(cx.listener(
+                        move |_view, _event, _window, cx| {
+                            cx.reveal_path(&lp_rev);
+                        },
+                    ))
+                } else {
+                    components::compact_button(sftp_ux.preview_download, Variant::Primary, metrics)
+                        .id("files.preview.fallback.download")
+                        .debug_selector(|| "files.preview.fallback.download".to_owned())
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            view.files_ask_download_remote_path(id, rp_dl.clone(), cx);
+                        }))
+                };
                 frame
                     .flex()
                     .flex_col()
@@ -29157,20 +29256,7 @@ impl ShelluneView {
                             .flex_wrap()
                             .items_center()
                             .gap(metrics.space(spacing::TIGHT))
-                            .child(
-                                components::compact_button(
-                                    sftp_ux.preview_download,
-                                    Variant::Primary,
-                                    metrics,
-                                )
-                                .id("files.preview.fallback.download")
-                                .debug_selector(|| "files.preview.fallback.download".to_owned())
-                                .on_click(cx.listener(
-                                    move |view, _event, _window, cx| {
-                                        view.files_ask_download_remote_path(id, rp_dl.clone(), cx);
-                                    },
-                                )),
-                            )
+                            .child(primary_action)
                             .child(
                                 components::compact_button(
                                     sftp_ux.preview_open_external,
@@ -29343,6 +29429,7 @@ impl ShelluneView {
                             let mut kept = Vec::with_capacity(self.active_remote_edits.len());
                             for mut existing in self.active_remote_edits.drain(..) {
                                 if existing.session == session
+                                    && !existing.is_local
                                     && existing.remote_path == remote_path
                                 {
                                     Self::release_preview_body(existing.preview_body.take(), cx);
@@ -29387,11 +29474,9 @@ impl ShelluneView {
                                 .unwrap_or([0; 32]);
                             let stamp =
                                 files::external_edit::FileStamp::from_path(&local_temp_path);
-                            if let Some(edit) = self
-                                .active_remote_edits
-                                .iter_mut()
-                                .find(|e| e.session == session && e.remote_path == target)
-                            {
+                            if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                e.session == session && !e.is_local && e.remote_path == target
+                            }) {
                                 edit.meta = meta;
                                 edit.baseline_sha256 = sha256;
                                 edit.local_sha256 = sha256;
@@ -29421,6 +29506,7 @@ impl ShelluneView {
                             }
                             if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
                                 e.session == session
+                                    && !e.is_local
                                     && e.mode == RemoteEditMode::Preview
                                     && e.remote_path == target
                                     && e.local_temp_path.as_os_str().is_empty()
@@ -29475,11 +29561,9 @@ impl ShelluneView {
                 } => {
                     self.pending_remote_uploads.remove(&(session, request));
                     let mut was_auto = false;
-                    if let Some(edit) = self
-                        .active_remote_edits
-                        .iter_mut()
-                        .find(|e| e.session == session && e.remote_path == remote_path)
-                    {
+                    if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                        e.session == session && !e.is_local && e.remote_path == remote_path
+                    }) {
                         was_auto = edit.last_upload_auto;
                         let synced_sha = edit.uploading_sha256.take().unwrap_or(edit.local_sha256);
                         edit.meta = meta;
@@ -29512,11 +29596,9 @@ impl ShelluneView {
                     ..
                 } => {
                     self.pending_remote_uploads.remove(&(session, request));
-                    if let Some(edit) = self
-                        .active_remote_edits
-                        .iter_mut()
-                        .find(|e| e.session == session && e.remote_path == remote_path)
-                    {
+                    if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                        e.session == session && !e.is_local && e.remote_path == remote_path
+                    }) {
                         edit.uploading = false;
                         edit.uploading_sha256 = None;
                         edit.conflict = Some(actual);
@@ -29545,11 +29627,11 @@ impl ShelluneView {
                                 }
                             }
                             PendingRemoteEditKind::ExternalReload { remote_path } => {
-                                if let Some(edit) = self
-                                    .active_remote_edits
-                                    .iter_mut()
-                                    .find(|e| e.session == session && e.remote_path == remote_path)
-                                {
+                                if let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                                    e.session == session
+                                        && !e.is_local
+                                        && e.remote_path == remote_path
+                                }) {
                                     edit.reloading = false;
                                     edit.last_error = Some(failure_text);
                                 }
@@ -29568,10 +29650,9 @@ impl ShelluneView {
                         }
                     } else if let Some(up_path) =
                         self.pending_remote_uploads.remove(&(session, request))
-                        && let Some(edit) = self
-                            .active_remote_edits
-                            .iter_mut()
-                            .find(|e| e.session == session && e.remote_path == up_path)
+                        && let Some(edit) = self.active_remote_edits.iter_mut().find(|e| {
+                            e.session == session && !e.is_local && e.remote_path == up_path
+                        })
                     {
                         edit.uploading = false;
                         edit.uploading_sha256 = None;
@@ -37900,10 +37981,16 @@ impl Render for ShelluneView {
                     cx.stop_propagation();
                     return;
                 }
-                if !mcp_banner_focused && !this.palette_open() && this.file_bookmarks.is_some() {
-                    if this.file_bookmark_key(event, window, cx) {
-                        cx.stop_propagation();
-                    }
+                if !mcp_banner_focused
+                    && !this.palette_open()
+                    && !this.has_blocking_modal(cx)
+                    && this
+                        .file_bookmarks
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.owns_focus(window, cx))
+                    && this.file_bookmark_key(event, window, cx)
+                {
+                    cx.stop_propagation();
                     return;
                 }
                 if !mcp_banner_focused

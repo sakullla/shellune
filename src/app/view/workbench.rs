@@ -1173,8 +1173,8 @@ impl ShelluneView {
     /// reconciling SFTP (`self.files.is_open(active)`) and feature toggles (`ai_enabled`,
     /// `notes_enabled`, `monitor_available_for_active`).
     pub(super) fn effective_right_dock_tools(&self) -> Vec<DockTool> {
-        let files_open =
-            !self.files_in_bottom_drawer && self.active.is_some_and(|id| self.files.is_open(id));
+        let files_open = !self.files_hosted_in_bottom_drawer()
+            && self.active.is_some_and(|id| self.files.is_open(id));
         let mut tools: Vec<DockTool> = self
             .right_dock
             .slots()

@@ -139,19 +139,19 @@ impl ShelluneView {
             self.sync_forward_section();
         }
         if tab == BottomDrawerTab::Files {
+            self.files_in_bottom_drawer = true;
+            self.files_focused = false;
+            self.right_dock
+                .close(crate::app::workbench::DockTool::Files);
             if let Some(id) = self.active
                 && self.files.can_browse(id)
+                && !self.files.is_open(id)
+                && self.files.open(id)
             {
-                if !self.files.is_open(id) && self.files.open(id) {
-                    self.ensure_files_filters(id, cx);
-                    self.watch_files(cx);
-                }
-                self.files_in_bottom_drawer = true;
-                self.files_focused = false;
-                self.right_dock
-                    .close(crate::app::workbench::DockTool::Files);
-                self.sync_session_side_panel_from_dock();
+                self.ensure_files_filters(id, cx);
+                self.watch_files(cx);
             }
+            self.sync_session_side_panel_from_dock();
         }
         self.remember_tool_focus_pending = true;
         self.bottom_drawer.open_tab(tab);
@@ -186,7 +186,7 @@ impl ShelluneView {
         }
         self.bottom_drawer_drag = None;
         self.command_history_modal = None;
-        if self.files_in_bottom_drawer {
+        if self.files_in_bottom_drawer || self.bottom_drawer.tab == BottomDrawerTab::Files {
             self.files_in_bottom_drawer = false;
             if let Some(id) = self.active
                 && self.files.is_open(id)
@@ -1421,6 +1421,13 @@ impl ShelluneView {
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .child(wb.drawer_files_unavailable);
         };
+        if !self.files_in_bottom_drawer {
+            self.files_in_bottom_drawer = true;
+            self.files_focused = false;
+            self.right_dock
+                .close(crate::app::workbench::DockTool::Files);
+            self.sync_session_side_panel_from_dock();
+        }
         if !self.files.is_open(id) && self.files.open(id) {
             self.ensure_files_filters(id, cx);
             self.watch_files(cx);

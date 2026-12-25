@@ -3211,7 +3211,7 @@ impl DesktopPane {
     }
 
     /// Live protocol/encryption/resolution status pill displayed on the connected floating bar (R7).
-    fn status_badge(&self, metrics: Metrics) -> gpui::Stateful<gpui::Div> {
+    fn status_badge(&self, metrics: Metrics, compact: bool) -> gpui::Stateful<gpui::Div> {
         let strings = self.locale.strings();
         let (proto, enc_label, encrypted) = match self.target.protocol() {
             shellune_core::ProtocolKind::Rdp => ("RDP", strings.desktop_enc_rdp, true),
@@ -3221,16 +3221,24 @@ impl DesktopPane {
             _ => ("VNC", strings.desktop_enc_vnc_plain, false),
         };
         let (w, h) = self.surface.size();
-        let label = if w > 0 && h > 0 {
+        let full_label = if w > 0 && h > 0 {
             format!("{proto} · {enc_label} · {w}×{h}")
         } else {
             format!("{proto} · {enc_label}")
+        };
+        let display_label = if compact {
+            format!("{proto} · {enc_label}")
+        } else {
+            full_label.clone()
         };
         let zoom_desc = match self.zoom.percent() {
             Some(p) => format!("{p}%"),
             None => strings.desktop_zoom_fit.to_owned(),
         };
-        let tip = format!("{label} ({zoom_desc})\n{}", encryption_note(&self.target));
+        let tip = format!(
+            "{full_label} ({zoom_desc})\n{}",
+            encryption_note(&self.target)
+        );
         let (icon, tone_color) = if encrypted {
             (Icon::Lock, theme::swatch(palette::POSITIVE))
         } else {
@@ -3257,13 +3265,14 @@ impl DesktopPane {
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .tooltip(components::tooltip(tip))
             .child(icons::icon(icon, metrics.small_icon_size(), tone_color))
-            .child(SharedString::from(label))
+            .child(SharedString::from(display_label))
     }
 
     /// Compact RDP shared-drive indicator on the connected floating bar (R7).
     fn drive_badge(
         &self,
         metrics: Metrics,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<gpui::Div>> {
         if self.target.protocol() != shellune_core::ProtocolKind::Rdp {
@@ -3283,28 +3292,33 @@ impl DesktopPane {
             format!("{}: {folder}", strings.desktop_drive_badge_tip)
         };
         let folder_for_click = folder.clone();
-        Some(
+        let button = if compact {
+            components::icon_only_button(Icon::Folder, metrics).size(metrics.hit_target())
+        } else {
             components::icon_label_button(
                 Icon::Folder,
                 strings.desktop_drive_badge,
                 Variant::Ghost,
                 metrics,
             )
-            .flex_none()
             .h(metrics.hit_target())
-            .when(has_issue, |btn| {
-                btn.border_1().border_color(theme::swatch(palette::WARNING))
-            })
-            .id(SharedString::from("desktop.drive_badge"))
-            .debug_selector(|| "desktop.drive_badge".to_owned())
-            .tooltip(components::tooltip(tip))
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                cx.stop_propagation();
-                #[cfg(not(test))]
-                cx.reveal_path(std::path::Path::new(&folder_for_click));
-                #[cfg(test)]
-                let _ = &folder_for_click;
-            })),
+        };
+        Some(
+            button
+                .flex_none()
+                .when(has_issue, |btn| {
+                    btn.border_1().border_color(theme::swatch(palette::WARNING))
+                })
+                .id(SharedString::from("desktop.drive_badge"))
+                .debug_selector(|| "desktop.drive_badge".to_owned())
+                .tooltip(components::tooltip(tip))
+                .on_click(cx.listener(move |_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    #[cfg(not(test))]
+                    cx.reveal_path(std::path::Path::new(&folder_for_click));
+                    #[cfg(test)]
+                    let _ = &folder_for_click;
+                })),
         )
     }
 
@@ -3368,8 +3382,14 @@ impl DesktopPane {
     /// top-right close/maximize/minimize buttons and top-left menu bar. Each control
     /// carries a selector of its own so the window-level tests can press the same
     /// button the user does instead of calling the method behind it.
-    fn controls(&self, metrics: Metrics, cx: &mut Context<Self>) -> gpui::Div {
+    fn controls(&self, metrics: Metrics, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        const COMPACT_BADGE_THRESHOLD: f32 = 820.0;
         let strings = self.locale.strings();
+        let pane_width = self
+            .viewport
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or_else(|| f32::from(window.viewport_size().width));
+        let compact_badges = pane_width < f32::from(metrics.scale(COMPACT_BADGE_THRESHOLD));
         let zoom = self.zoom.percent().map(|percent| format!("{percent}%"));
         let fullscreen = if self.fullscreen {
             strings.desktop_fullscreen_exit
@@ -3387,6 +3407,10 @@ impl DesktopPane {
         // Mounted only while `controls_shown()` is true so hidden/collapsed states leave
         // zero hitboxes over the remote desktop (R2).
         let mut bar = components::floating_bar(metrics)
+            .max_w_full()
+            .min_w_0()
+            .flex_wrap()
+            .justify_center()
             .debug_selector(|| "desktop.controls".to_owned())
             .id(SharedString::from("desktop.controls.bar"))
             // The bar is above an occluding layer, so the body stops being hovered
@@ -3401,8 +3425,8 @@ impl DesktopPane {
                 MouseButton::Left,
                 cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
             )
-            .child(self.status_badge(metrics))
-            .children(self.drive_badge(metrics, cx))
+            .child(self.status_badge(metrics, compact_badges))
+            .children(self.drive_badge(metrics, compact_badges, cx))
             .child(components::divider_vertical(metrics).mx(metrics.space(spacing::HAIRLINE)))
             .child(ring(
                 ToolbarControl::ZoomOut,
@@ -3478,7 +3502,7 @@ impl DesktopPane {
                             .active(Self::toolbar_press_style)
                     }),
             ))
-            .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
+            .child(components::divider_vertical(metrics).mx(metrics.space(spacing::HAIRLINE)))
             .child(ring(
                 ToolbarControl::SpecialKeys,
                 components::toggle_icon_button(Icon::Key, self.special_keys_open, metrics)
@@ -3607,7 +3631,7 @@ impl DesktopPane {
                     }))
                     .active(Self::toolbar_press_style),
             ))
-            .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
+            .child(components::divider_vertical(metrics).mx(metrics.space(spacing::HAIRLINE)))
             .child(ring(
                 ToolbarControl::Fullscreen,
                 components::icon_only_button(
@@ -3628,7 +3652,7 @@ impl DesktopPane {
             ))
             // Folding the bar away is the pane's own control, so a remote screen is
             // left alone once the person has said they do not want the bar over it.
-            .child(components::divider_vertical(metrics).mx(metrics.scale(spacing::HAIRLINE)))
+            .child(components::divider_vertical(metrics).mx(metrics.space(spacing::HAIRLINE)))
             .child(ring(
                 ToolbarControl::Collapse,
                 components::icon_only_button(Icon::ChevronUp, metrics)
@@ -3649,8 +3673,13 @@ impl DesktopPane {
             .flex()
             .flex_col()
             .items_center()
+            .max_w_full()
+            .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
             .child(bar);
+        if let Some(pill) = self.type_clipboard_pill(metrics, cx) {
+            stack = stack.child(pill);
+        }
         if self.special_keys_open {
             const SPECIAL_KEYS_MENU_WIDTH: f32 = 212.0;
             let mut menu = components::menu_card("desktop.special_keys.menu", metrics)
@@ -3721,9 +3750,10 @@ impl DesktopPane {
             .top_0()
             .left_0()
             .right_0()
+            .px(metrics.space(spacing::TIGHT))
+            .pt(metrics.space(spacing::TIGHT))
             .flex()
             .justify_center()
-            .pt(metrics.space(spacing::TIGHT))
             .child(stack)
     }
 
@@ -4609,26 +4639,24 @@ impl Render for DesktopPane {
                 {
                     self.controls_frames += 1;
                 }
-                body = body.child(self.controls(metrics, cx));
-            } else if self.controls_collapsed {
-                body = body.child(self.controls_handle(metrics, cx));
-            }
-            if let Some(pill) = self.type_clipboard_pill(metrics, cx) {
-                let top_offset = if self.controls_shown() {
-                    metrics.hit_target() + metrics.space(spacing::BASE)
-                } else {
-                    metrics.space(spacing::TIGHT)
-                };
-                body = body.child(
-                    div()
-                        .absolute()
-                        .top(top_offset)
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(pill),
-                );
+                body = body.child(self.controls(metrics, window, cx));
+            } else {
+                if self.controls_collapsed {
+                    body = body.child(self.controls_handle(metrics, cx));
+                }
+                if let Some(pill) = self.type_clipboard_pill(metrics, cx) {
+                    body = body.child(
+                        div()
+                            .absolute()
+                            .top(metrics.space(spacing::TIGHT))
+                            .left_0()
+                            .right_0()
+                            .px(metrics.space(spacing::TIGHT))
+                            .flex()
+                            .justify_center()
+                            .child(pill),
+                    );
+                }
             }
         }
         if has_picture && let Some(notice) = self.notice_strip(metrics, cx) {
@@ -5845,5 +5873,70 @@ mod tile_tests {
             log.lock().unwrap().audio_muted,
             vec![true, false, true, false]
         );
+    }
+
+    #[gpui::test]
+    async fn t5_a2_p2_narrow_720x480_desktop_controls_fit_without_clipping(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut config =
+            shellune_core::RdpConfig::new("desk-narrow", "rdp.example.com", Some("alice")).unwrap();
+        config.set_audio(true);
+        config.set_drive_folder(Some("/tmp/shared-drive")).unwrap();
+        let rdp = DesktopTarget::of_record(&shellune_core::ConnectionRecord::Rdp(config)).unwrap();
+        let mut events = live_frame_events([30, 40, 50, 255], (1920, 1080));
+        events.push(LinkEvent::AudioState(AudioState::Playing));
+        let (link, _log) = crate::app::desktop::scripted::ScriptedLink::new(events);
+        let (pane, vcx) = cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(rdp, Box::new(link), Locale::Chinese, test_trust_store(), cx)
+        });
+
+        // 720x480 window with 48px left rail leaves ~672px for the desktop pane.
+        for width in [672.0_f32, 540.0_f32] {
+            vcx.simulate_resize(gpui::size(px(width), px(480.0)));
+            vcx.update(|_window, app| {
+                pane.update(app, |pane, cx| {
+                    let _ = pane.pump_once(cx);
+                    pane.reveal_controls(cx);
+                });
+            });
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+            // Second refresh after prepaint updates `self.viewport` to the resized pane bounds.
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+
+            let body = vcx
+                .debug_bounds("desktop.body")
+                .expect("desktop.body should render");
+            let controls = vcx
+                .debug_bounds("desktop.controls")
+                .expect("desktop.controls should render");
+            assert!(
+                controls.left() >= body.left() - px(1.0)
+                    && controls.right() <= body.right() + px(1.0)
+                    && controls.bottom() <= body.bottom() + px(1.0),
+                "at width={width}, desktop.controls ({controls:?}) must stay within desktop.body ({body:?})"
+            );
+            for selector in [
+                "desktop.status_badge",
+                "desktop.drive_badge",
+                "desktop.type_clipboard",
+                "desktop.screenshot.save",
+                "desktop.audio",
+                "desktop.fullscreen",
+                "desktop.controls.collapse",
+            ] {
+                let bounds = vcx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{selector} must render at width={width}"));
+                assert!(
+                    bounds.left() >= body.left() - px(1.0)
+                        && bounds.right() <= body.right() + px(1.0)
+                        && bounds.bottom() <= body.bottom() + px(1.0),
+                    "at width={width}, {selector} ({bounds:?}) clipped outside desktop.body ({body:?})"
+                );
+            }
+        }
     }
 }
