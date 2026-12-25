@@ -25,7 +25,6 @@ use shellune_storage::NoteStore;
 
 use crate::app::copy::{self, Locale};
 use crate::app::markdown::MarkdownHeadingAnchors;
-use crate::app::nav::Destination;
 use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 
@@ -912,8 +911,6 @@ pub enum LeaveEditor {
     ToTerminal,
     /// Close the notes dialog.
     CloseTool,
-    /// Close the session's notes side panel.
-    CloseSidePanel,
     /// Show another note, as a toast's "Open note" asks.
     RevealNote(NoteId),
     /// Open the notes list fresh: the dialog (narrowed to a host when one is given)
@@ -923,11 +920,6 @@ pub enum LeaveEditor {
     NewNote,
     /// Swap the notes for the AI assistant.
     OpenAi,
-    /// Show another session's terminal.
-    ActivateSession(SessionId),
-    /// Go to another page or tool of the main navigation, which would hide the
-    /// editor.
-    Destination(Destination),
     /// Pre-fill the Note Editor with an AI reply for review before saving (R5).
     PrefillAiNote {
         title: String,

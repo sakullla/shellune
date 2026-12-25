@@ -3723,10 +3723,213 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
     });
     click(cx, "ai.history_cutoff.compact");
     redraw(cx);
-    let compacted_len =
-        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id).len());
+    let compacted = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
     assert!(
-        compacted_len < 24 && compacted_len <= 12,
-        "successful compaction replaces older turns with summary + recent tail, got {compacted_len}"
+        compacted.len() < 24 && compacted.len() <= 12,
+        "successful compaction replaces older turns with summary + recent tail, got {}",
+        compacted.len()
+    );
+    assert_eq!(
+        compacted[0].role,
+        shellune_storage::AiMessageRole::User,
+        "compacted history must start with a User turn (Anthropic Messages API compatibility)"
+    );
+    for pair in compacted.windows(2) {
+        assert_ne!(
+            pair[0].role, pair[1].role,
+            "compacted history must strictly alternate User/Assistant roles"
+        );
+    }
+}
+
+/// R8 & R10 (T6-A2 regression):
+/// 1. `Summarize & compact` preserves strict User/Assistant alternation starting with User
+///    on odd-length transcripts too, blocks sending while `ai_compact_busy` is active, and
+///    bails out of `ai_apply_compacted_summary` if streaming started concurrently.
+/// 2. `ai_prepare_external_mcp_tool` enforces both `ai_ext_mcp_session_disabled` and
+///    `ai_ext_mcp_muted_servers`, returning `policy_denied` even for `AlwaysAllow` servers.
+#[gpui::test]
+async fn t6_a2_ai_compact_odd_alternation_send_block_and_ext_mcp_mute_enforcement(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::tool_policy::ExternalMcpGrant;
+    use shellune_mcp::ExternalMcpTool;
+    use shellune_storage::{AiMessageRole, ExternalMcpServerConfig, ExternalMcpTransport};
+
+    let (view, cx) = remote_view(cx);
+    let _session = live_remote(cx, &view);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    let mut srv = ExternalMcpServerConfig::new(
+        "Ops MCP",
+        ExternalMcpTransport::Stdio {
+            command: "ops-mcp".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env_keys: Vec::new(),
+        },
+    );
+    srv.enabled = true;
+    srv.default_grant = ExternalMcpGrant::Always;
+    let srv_id = srv.id;
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let _ = view.ext_mcp_upsert_server_for_test(srv, None, cx);
+            view.ext_mcp_set_status_for_test(
+                srv_id,
+                crate::app::mcp_client::ExternalMcpServerStatus::Connected {
+                    server_info: shellune_mcp::ExternalMcpServerInfo {
+                        protocol_version: "2025-03-26".to_owned(),
+                        server_name: Some("ops-mcp".to_owned()),
+                        server_version: Some("1.0.0".to_owned()),
+                        session_id: None,
+                        supports_tools: true,
+                    },
+                    tools: vec![ExternalMcpTool {
+                        name: "query_metrics".to_owned(),
+                        description: "Query metrics".to_owned(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                        read_only_hint: Some(true),
+                        destructive_hint: Some(false),
+                    }],
+                },
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+
+    let conv_id = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    let ext_tool_name = cx.update(|_window, app| {
+        view.read(app)
+            .ai_tool_specs_for_mode(true)
+            .into_iter()
+            .find(|t| t.name.contains("query_metrics"))
+            .expect("connected external MCP tool")
+            .name
+    });
+
+    // 1. Odd-length (23-message) transcript compaction starts with User and strictly alternates.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for i in 0..11 {
+                view.ai_push_history_for_test(&conv_id, AiMessageRole::User, &format!("Q{i}"), cx);
+                view.ai_push_history_for_test(
+                    &conv_id,
+                    AiMessageRole::Assistant,
+                    &format!("A{i}"),
+                    cx,
+                );
+            }
+            view.ai_push_history_for_test(&conv_id, AiMessageRole::User, "Q11", cx);
+            view.set_ai_compact_mock_result_for_test(Some(Ok("- Earlier context".to_owned())));
+            view.ai_summarize_and_compact(conv_id.clone(), cx);
+        });
+    });
+    redraw(cx);
+    let odd_compacted =
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert!(odd_compacted.len() < 23);
+    assert_eq!(
+        odd_compacted[0].role,
+        AiMessageRole::User,
+        "odd-transcript compaction must start with User"
+    );
+    for pair in odd_compacted.windows(2) {
+        assert_ne!(
+            pair[0].role, pair[1].role,
+            "odd-transcript compaction must strictly alternate User/Assistant"
+        );
+    }
+
+    // 2. Sending is blocked while `ai_compact_busy` is active.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            if let Some(area) = view.ai_prompt_area_for_test() {
+                area.update(cx, |a, cx| a.replace_all("follow-up while compacting", cx));
+            }
+            view.set_ai_compact_busy_for_test(&conv_id, true, cx);
+        });
+    });
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_send_blocked_for_test(app).is_some()),
+        "composer Send must be blocked while summarization/compaction is in flight"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_compact_busy_for_test(&conv_id, false, cx);
+        });
+    });
+
+    // 3. `ai_apply_compacted_summary` bails out untouched if conversation is streaming.
+    let len_before_race = odd_compacted.len();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_seed_active_stream_for_test(&conv_id);
+            view.ai_apply_compacted_summary_for_test(
+                &conv_id,
+                2,
+                len_before_race,
+                "- Should not apply during stream",
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id).len()),
+        len_before_race,
+        "compaction must bail out if a stream started concurrently"
+    );
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| view.ai_cancel_stream(cx));
+    });
+    redraw(cx);
+
+    // 4. Per-session disable blocks external MCP tool execution at dispatch time with `policy_denied`.
+    click(cx, "ai.ext_mcp.pill");
+    redraw(cx);
+    click(cx, "ai.ext_mcp.session_toggle");
+    redraw(cx);
+    let denied_session = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_prepare_external_mcp_tool_for_test(
+                &conv_id,
+                &ext_tool_name,
+                serde_json::json!({}),
+                cx,
+            )
+        })
+    });
+    assert_eq!(
+        denied_session.as_deref(),
+        Some("policy_denied"),
+        "session-disabled External MCP must deny tool execution even on AlwaysAllow servers"
+    );
+
+    // 5. Re-enable session and mute only `srv_id` -> still denied at dispatch time.
+    click(cx, "ai.ext_mcp.session_toggle");
+    redraw(cx);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_set_ext_mcp_server_muted_for_test(&conv_id, srv_id, true, cx);
+        });
+    });
+    let denied_server = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_prepare_external_mcp_tool_for_test(
+                &conv_id,
+                &ext_tool_name,
+                serde_json::json!({}),
+                cx,
+            )
+        })
+    });
+    assert_eq!(
+        denied_server.as_deref(),
+        Some("policy_denied"),
+        "per-server muted External MCP must deny tool execution even on AlwaysAllow servers"
     );
 }

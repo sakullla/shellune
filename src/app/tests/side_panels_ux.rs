@@ -1434,9 +1434,105 @@ async fn t6_runbooks_compact_narrow_header_preserves_host_mismatch_guardrail(
         "bulky tag pills stay tucked inside Details while collapsed"
     );
 
-    // Expanding Details reveals full tags and stepper card.
+    // Expanding Details reveals full tags and stepper card without duplicating the outline
+    // toggle (only the summary strip owns `notes.detail.outline.toggle`).
     click(vcx, "notes.side.summary_strip.toggle");
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).notes_side_header_expanded_for_test()));
     assert!(drawn(vcx, "notes.detail.tag.0"));
+    let summary_bounds = vcx
+        .debug_bounds("notes.side.summary_strip")
+        .expect("summary strip bounds");
+    let header_bounds = vcx
+        .debug_bounds("notes.detail.header")
+        .expect("detail header bounds");
+    let outline_bounds = vcx
+        .debug_bounds("notes.detail.outline.toggle")
+        .expect("single outline toggle bounds");
+    assert!(
+        outline_bounds.top() >= summary_bounds.top() - px(1.0)
+            && outline_bounds.bottom() <= summary_bounds.bottom() + px(1.0),
+        "outline toggle stays uniquely inside summary_strip (not duplicated in expanded detail header): outline={outline_bounds:?}, summary={summary_bounds:?}, header={header_bounds:?}"
+    );
+}
+
+/// R8 (T6-A2 regression): Unpersisted new Runbook drafts report `draft` status (not
+/// `saved`), and tag-chip / scope mutations schedule debounced auto-save on existing notes.
+#[gpui::test]
+async fn t6_a2_runbook_autosave_draft_status_and_metadata_scheduling(cx: &mut TestAppContext) {
+    let dir = TempDir::new("side-notes-autosave-draft");
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let existing_id = vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "Deploy Runbook",
+                vec!["deploy".to_owned(), "prod".to_owned()],
+                shellune_core::NoteScope::Global,
+                "## Check\n```sh\nuptime\n```",
+                cx,
+            )
+            .expect("create runbook")
+        })
+    });
+
+    // 1. Brand-new unsaved Runbook draft reports `draft` (never `saved`) after debounce.
+    open_notes(vcx);
+    click(vcx, "notes.new");
+    redraw(vcx);
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_set_editor_body_for_test("draft body only", cx);
+        });
+    });
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).notes_autosave_status_for_test()),
+        "draft",
+        "unpersisted new Runbook draft must report 'draft', not 'saved'"
+    );
+
+    // 2. Existing Runbook: removing a tag chip immediately schedules auto-save (`saving`)
+    // and persists silently (`saved`) after the debounce window.
+    click(vcx, "notes.editor.cancel");
+    redraw(vcx);
+    if vcx.debug_bounds("notes.discard.confirm").is_some() {
+        click(vcx, "notes.discard.confirm");
+        redraw(vcx);
+    }
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_select_for_test(existing_id, cx);
+        });
+    });
+    redraw(vcx);
+    click(vcx, "notes.detail.edit");
+    redraw(vcx);
+    click(vcx, "notes.editor.tag_chip.0.remove");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).notes_autosave_status_for_test()),
+        "saving",
+        "removing a tag chip must schedule debounced auto-save"
+    );
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).notes_autosave_status_for_test()),
+        "saved",
+        "tag chip removal persists silently to disk after debounce"
+    );
+    let remaining_tags = vcx.update(|_window, app| {
+        view.read(app)
+            .notes_book_for_test()
+            .get(existing_id)
+            .expect("saved note")
+            .tags()
+            .to_vec()
+    });
+    assert_eq!(remaining_tags, vec!["prod".to_owned()]);
 }

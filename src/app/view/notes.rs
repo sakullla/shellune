@@ -54,8 +54,10 @@ pub(super) enum NotesAutoSaveStatus {
     Idle,
     /// Draft changed; debounce timer pending before persisting silently.
     Saving,
-    /// Draft silently auto-saved.
+    /// Draft silently persisted to disk for an existing Runbook.
     Saved,
+    /// Draft kept in memory (new/untitled/conflicted or disk write did not succeed yet).
+    Draft,
 }
 
 /// Debounce interval before silently persisting Runbook draft edits (R8).
@@ -701,15 +703,16 @@ impl ShelluneView {
             && !editor.removed_elsewhere
             && self.note_changed_elsewhere(editor).is_none();
         if !can_persist {
-            // New/untitled or externally conflicted drafts remain safely kept in memory.
-            self.notes_autosave_status = NotesAutoSaveStatus::Saved;
+            // New/untitled or externally conflicted drafts remain safely kept in memory,
+            // clearly distinguished from disk-persisted auto-saves.
+            self.notes_autosave_status = NotesAutoSaveStatus::Draft;
             cx.notify();
             return;
         }
         let existing_id = editor.id.expect("checked is_some");
         let snapshot = editor.snapshot(cx);
         if snapshot.title.trim().is_empty() {
-            self.notes_autosave_status = NotesAutoSaveStatus::Saved;
+            self.notes_autosave_status = NotesAutoSaveStatus::Draft;
             cx.notify();
             return;
         }
@@ -737,6 +740,9 @@ impl ShelluneView {
                 editor.confirm_leave = None;
             }
             self.notes_autosave_status = NotesAutoSaveStatus::Saved;
+            cx.notify();
+        } else {
+            self.notes_autosave_status = NotesAutoSaveStatus::Draft;
             cx.notify();
         }
     }
@@ -1540,6 +1546,7 @@ impl ShelluneView {
                 field.update(cx, |f, cx| f.set_invalid(false, cx));
             }
         });
+        self.notes_schedule_autosave(cx);
         cx.notify();
         true
     }
@@ -1558,6 +1565,7 @@ impl ShelluneView {
                     f.set_text(String::new(), cx);
                     f.set_invalid(false, cx);
                 });
+                self.notes_schedule_autosave(cx);
             }
             Err(problem) => {
                 editor.tags_problem = Some(copy::note_problem_text(&problem, locale));
@@ -1577,6 +1585,7 @@ impl ShelluneView {
             editor.tags_problem = None;
             let tags_entity = editor.tags.clone();
             tags_entity.update(cx, |f, cx| f.set_invalid(false, cx));
+            self.notes_schedule_autosave(cx);
             cx.notify();
         }
     }
@@ -1785,21 +1794,6 @@ impl ShelluneView {
                 self.markdown_selection.clear();
                 self.notes_panel.reset_transient();
             }
-            LeaveEditor::CloseSidePanel => {
-                if self
-                    .right_dock
-                    .close(crate::app::workbench::DockTool::Notes)
-                    || self.session_side_panel == Some(super::SessionSidePanel::Notes)
-                {
-                    self.sync_session_side_panel_from_dock();
-                    if self.right_dock.is_empty() {
-                        // The terminal the panel stood beside takes the keyboard back.
-                        self.pane_focus_pending = self.active;
-                    }
-                }
-                self.markdown_selection.clear();
-                self.notes_panel.reset_transient();
-            }
             LeaveEditor::RevealNote(note) => {
                 self.reveal_note(note, cx);
                 self.notes_panel.list_focus_pending = true;
@@ -1815,24 +1809,6 @@ impl ShelluneView {
             }
             LeaveEditor::NewNote => self.open_new_note_now(cx),
             LeaveEditor::OpenAi => self.open_ai_panel(cx),
-            LeaveEditor::ActivateSession(id) => {
-                // The session asked for is the target; the notes dialog does not
-                // stay over it once the draft is discarded.
-                if self.notes_close_dialog_for_target() {
-                    self.notes_panel.reset_transient();
-                }
-                match window {
-                    Some(window) => self.activate_in(id, window, cx),
-                    None => self.activate(id, cx),
-                }
-            }
-            LeaveEditor::Destination(destination) => {
-                // "Discard" is a click, which always comes with its window; the
-                // destination moves the keyboard with it.
-                if let Some(window) = window {
-                    self.select(destination, window, cx);
-                }
-            }
             LeaveEditor::PrefillAiNote {
                 title,
                 body,
@@ -7565,6 +7541,11 @@ impl ShelluneView {
             None
         };
 
+        // Compact collapsible summary strip in narrow side-panel mode (R8):
+        // when active, `summary_strip` already renders the scope chip and outline toggle,
+        // so `heading` omits them to prevent duplicate chips and duplicate GPUI IDs.
+        let side_compact = fit == NotesFit::SidePanel && !focus_reading;
+
         let heading = div()
             .flex()
             .flex_wrap()
@@ -7572,11 +7553,13 @@ impl ShelluneView {
             .flex_1()
             .min_w(metrics.scale(NOTE_HEADING_MIN_WIDTH))
             .gap(metrics.space(spacing::TIGHT))
-            .child(components::chip_within(
-                scope_label.clone(),
-                scope_tone,
-                metrics,
-            ))
+            .when(!side_compact, |row| {
+                row.child(components::chip_within(
+                    scope_label.clone(),
+                    scope_tone,
+                    metrics,
+                ))
+            })
             .children(target_session_action)
             .when(tasks_total > 0, |row| {
                 let progress = copy::fill(
@@ -7597,7 +7580,7 @@ impl ShelluneView {
                         .debug_selector(|| "notes.detail.tasks".to_owned()),
                 )
             })
-            .when(has_outline, |row| {
+            .when(!side_compact && has_outline, |row| {
                 let open = self.notes_panel.outline_open;
                 row.child(
                     components::compact_button(
@@ -8128,7 +8111,6 @@ impl ShelluneView {
         // collapses tags, outline toggle, and Runbook stepper into one strip above Markdown
         // so prose and executable code blocks appear immediately above the fold, while
         // keeping host-mismatch guardrails unconditionally visible.
-        let side_compact = fit == NotesFit::SidePanel && !focus_reading;
         let has_collapsible_meta =
             !note.tags().is_empty() || code_blocks.len() >= 2 || tasks_total > 0 || has_outline;
         if side_compact {
@@ -9020,6 +9002,7 @@ impl ShelluneView {
                     && let Some(editor) = this.notes_panel.editor.as_mut()
                 {
                     editor.scope = scope;
+                    this.notes_schedule_autosave(cx);
                     cx.notify();
                 }
             },
@@ -10345,6 +10328,7 @@ impl ShelluneView {
         let (status_label, status_tone_token) = match self.notes_autosave_status {
             NotesAutoSaveStatus::Saving => (wb.runbook_saving_draft, palette::TEXT_MUTED),
             NotesAutoSaveStatus::Saved => (wb.runbook_auto_saved, palette::TEXT_MUTED),
+            NotesAutoSaveStatus::Draft => (wb.runbook_draft_local, palette::WARNING),
             NotesAutoSaveStatus::Idle => {
                 if saved {
                     (strings.state_saved, palette::TEXT_MUTED)
@@ -10445,7 +10429,6 @@ impl ShelluneView {
 
         let leave_question = editor.confirm_leave.as_ref().map(|to| {
             let prompt = match to {
-                LeaveEditor::ActivateSession(_) => strings.discard_prompt_session,
                 LeaveEditor::OpenAi => strings.discard_prompt_ai,
                 _ => strings.discard_prompt,
             };
@@ -11008,6 +10991,7 @@ impl ShelluneView {
             NotesAutoSaveStatus::Idle => "idle",
             NotesAutoSaveStatus::Saving => "saving",
             NotesAutoSaveStatus::Saved => "saved",
+            NotesAutoSaveStatus::Draft => "draft",
         }
     }
 

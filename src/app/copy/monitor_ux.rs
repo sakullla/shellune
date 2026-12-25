@@ -158,6 +158,7 @@ locale_table! {
         engine_docker: "Docker", "Docker 引擎";
         engine_podman: "Podman", "Podman 引擎";
         privilege_user: "Current user", "当前用户";
+        privilege_user_short: "User", "用户";
         privilege_sudo: "sudo", "sudo 授权";
         privilege_hint: "Privilege applies only to this session and never escalates silently.", "权限选择仅在当前会话生效，不会静默提权。";
         container_filter_placeholder: "Filter containers, images, networks, volumes…", "搜索容器、镜像、网络或数据卷…";
@@ -210,6 +211,11 @@ locale_table! {
 /// Heading of the process table's CPU column, the same in both languages. It stands in a
 /// narrow fixed column and has to leave room for the sort arrow (R7).
 pub const SORT_CPU: &str = "CPU%";
+
+/// Compact language-neutral labels for narrow Monitor container/service control rows (R8).
+pub const ENGINE_DOCKER_SHORT: &str = "Docker";
+pub const ENGINE_PODMAN_SHORT: &str = "Podman";
+pub const PRIVILEGE_SUDO_SHORT: &str = "sudo";
 
 /// Returns the monitor and desktop audio strings for `locale`.
 #[must_use]

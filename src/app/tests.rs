@@ -13935,7 +13935,8 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
         "Copy ssh -L copies ready-to-use ssh -L command, got: {copied_ssh}"
     );
 
-    // R8: Stop all retains confirmation while single-tunnel Stop acts directly.
+    // R8: Stop all retains confirmation while single-tunnel Stop acts directly, and Escape
+    // dismisses the Stop-all confirmation banner cleanly.
     if cx.debug_bounds("forwards.host.stop_all").is_some() {
         click(cx, "forwards.host.stop_all");
         assert_eq!(
@@ -13943,6 +13944,14 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
             Some(host),
             "Stop all asks for confirmation before stopping all active tunnels"
         );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).forward_stop_all_confirm_for_test()),
+            None,
+            "Escape dismisses the Stop-all confirmation banner"
+        );
+        click(cx, "forwards.host.stop_all");
         click(cx, "forwards.stop_all.no");
         assert_eq!(
             cx.update(|_window, app| view.read(app).forward_stop_all_confirm_for_test()),

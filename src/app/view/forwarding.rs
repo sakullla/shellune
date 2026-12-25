@@ -2137,13 +2137,16 @@ impl ShelluneView {
         question: ForwardConfirm,
         cx: &mut Context<Self>,
     ) {
+        self.forward_stop_all_confirm = None;
         self.forward_confirm = Some((id, question));
         cx.notify();
     }
 
     /// Puts the question away without stopping or deleting anything.
     pub(super) fn cancel_forward_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.forward_confirm.take().is_some() {
+        let cleared_row = self.forward_confirm.take().is_some();
+        let cleared_stop_all = self.forward_stop_all_confirm.take().is_some();
+        if cleared_row || cleared_stop_all {
             cx.notify();
         }
     }
@@ -2154,7 +2157,6 @@ impl ShelluneView {
             return;
         };
         match question {
-            ForwardConfirm::Stop => self.stop_forward(id, cx),
             ForwardConfirm::Delete => self.delete_forward(id, cx),
         }
         cx.notify();
@@ -2195,12 +2197,6 @@ impl ShelluneView {
             ForwardKind::Dynamic => format!("{} {} (SOCKS)", ux.fwd_here, listen.0),
         };
         let (title, body, confirm_label, confirm_variant) = match question {
-            ForwardConfirm::Stop => (
-                ux.fwd_stop_title,
-                copy::fill(ux.fwd_stop_body, &[("endpoint", &endpoint)]),
-                ux.fwd_stop_action,
-                Variant::Primary,
-            ),
             ForwardConfirm::Delete => {
                 let rule_text = format!(
                     "{} · {} · {endpoint}",
@@ -2223,10 +2219,8 @@ impl ShelluneView {
                 )
             }
         };
-        // The question is an inline form above the rows it is about (ADR-7): stopping
-        // asks in the warning tone, deleting in the danger tone.
+        // The question is an inline form above the rows it is about (ADR-7).
         let (tone, icon) = match question {
-            ForwardConfirm::Stop => (Tone::Warning, Icon::Stop),
             ForwardConfirm::Delete => (Tone::Danger, Icon::Trash),
         };
         components::inline_form(tone, metrics)

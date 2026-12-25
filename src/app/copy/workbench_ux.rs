@@ -317,6 +317,7 @@ locale_table! {
         runbooks_title: "Runbooks", "运维手册";
         runbook_auto_saved: "Auto-saved", "已自动保存";
         runbook_saving_draft: "Saving draft…", "正在自动保存…";
+        runbook_draft_local: "Draft (unsaved)", "草稿（未落盘）";
         runbook_draft_reverted: "Reverted to saved version", "已还原为上次保存版本";
         runbook_revert: "Revert", "还原";
         runbook_header_expand: "Details", "展开详情";

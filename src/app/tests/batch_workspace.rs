@@ -856,3 +856,73 @@ async fn t6_batch_multiline_scripts_verbatim_and_queued_runs_in_non_blocking_bat
         "queued run automatically started and completed after first run finished"
     );
 }
+
+/// R8 (T6-A2 regression): `poll_batch` returns `false` when handing off to a queued batch
+/// run (so the previous polling loop exits cleanly without leaking duplicate loops) and
+/// does NOT emit a false `"Started queued batch run"` toast if `start_batch` fails.
+#[gpui::test]
+async fn t6_a2_poll_batch_exits_old_loop_and_skips_false_toast_on_failed_queued_start(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::view::batch::fixture::{Factory, Gate, Plan};
+    use std::sync::Arc;
+
+    let dir = TempDir::new("batch-poll-queue-edge");
+    seed(&dir.store(), batch_hosts());
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_batch(cx, &view, 1);
+
+    // 1. Start run #1 behind a gate, queue run #2, then remove the target host so run #2's
+    // `start_batch` fails validation when run #1 completes.
+    let gate = Gate::new();
+    let factory = Arc::new(Factory::new(Arc::new(Plan::new()), &gate));
+    let target_host_id = cx.update(|_, app| view.read(app).book().hosts()[0].id());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.capture_batch_commands(&["echo first-run"], cx).unwrap();
+            v.batch_test_factory = Some(factory.clone());
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "batch.preview.confirm");
+    cx.run_until_parked();
+
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.capture_batch_preview(cx);
+            v.capture_batch_commands(&["echo doomed-queued-run"], cx)
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "batch.preview.queue");
+    cx.run_until_parked();
+
+    // Remove the host so the queued run cannot start once run #1 finishes.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.delete_host_for_test(target_host_id, cx);
+        });
+    });
+    gate.release();
+    // Wait briefly for the background runner of run #1 to reach Finished, then pump once.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let keep_old_loop = cx.update(|_, app| view.update(app, |v, cx| v.poll_batch_for_test(cx)));
+    assert!(
+        !keep_old_loop,
+        "old polling loop must return false when handing off (or failing) a queued run"
+    );
+    assert!(
+        !cx.update(|_, app| view.read(app).batch_panel().is_watching()),
+        "failed queued start must not be watching"
+    );
+    assert!(
+        !cx.update(|_, app| {
+            view.read(app)
+                .toast_titles()
+                .iter()
+                .any(|t| t.contains("Started queued batch run"))
+        }),
+        "failed queued start must NOT emit a false 'Started queued batch run' toast"
+    );
+}

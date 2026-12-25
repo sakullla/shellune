@@ -44,7 +44,11 @@ use shellune_terminal::{LocalContainerCli, LocalMonitor, probe_local_containers}
 use super::{SessionSidePanel, ShelluneView};
 use crate::app::components::{self, Variant};
 use crate::app::copy::{
-    self, monitor_ux::MonitorUxStrings, monitor_ux::SORT_CPU, monitor_ux::monitor_ux_for,
+    self,
+    monitor_ux::{
+        ENGINE_DOCKER_SHORT, ENGINE_PODMAN_SHORT, MonitorUxStrings, PRIVILEGE_SUDO_SHORT, SORT_CPU,
+        monitor_ux_for,
+    },
     workbench_ux::workbench_ux_for,
 };
 use crate::app::icons::{self, Icon};
@@ -188,6 +192,9 @@ const PORT_PROTO_WIDTH: f32 = 40.0;
 /// Width below which the process table drops its secondary columns, so that the process
 /// name keeps room beside the fixed ones (R3).
 const MONITOR_NARROW_WIDTH: f32 = 460.0;
+
+/// Minimum usable width of inline Monitor filter fields before wrapping onto their own line (R8).
+const MONITOR_FILTER_MIN_WIDTH: f32 = 112.0;
 
 /// Width from which the resource and container cards stand in two columns (R8).
 const MONITOR_TWO_COLUMN_WIDTH: f32 = 760.0;
@@ -6058,20 +6065,34 @@ impl ShelluneView {
             .debug_selector(|| "monitor.services".to_owned());
 
         let service_priv = state.map(|s| s.service_privilege).unwrap_or_default();
+        let narrow = self.monitor_surface_width(metrics) < metrics.scale(MONITOR_NARROW_WIDTH);
         if let Some(field) = self.monitor_services_filter_field.as_ref() {
             let mut top_row = div()
                 .flex()
+                .flex_wrap()
                 .flex_none()
+                .w_full()
+                .min_w_0()
                 .items_center()
                 .gap(metrics.space(spacing::HAIRLINE))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(metrics.scale(MONITOR_FILTER_MIN_WIDTH))
                         .debug_selector(|| "monitor.services.filter".to_owned())
                         .child(field.clone()),
                 );
             if !local {
+                let user_label = if narrow {
+                    ux.privilege_user_short
+                } else {
+                    ux.privilege_user
+                };
+                let sudo_label = if narrow {
+                    PRIVILEGE_SUDO_SHORT
+                } else {
+                    ux.privilege_sudo
+                };
                 top_row = top_row.child(
                     div()
                         .id("monitor.services.priv.group")
@@ -6084,18 +6105,20 @@ impl ShelluneView {
                         .child(self.monitor_service_priv_chip(
                             session_id,
                             ServicePrivilege::CurrentUser,
-                            ux.privilege_user,
+                            user_label,
                             service_priv == ServicePrivilege::CurrentUser,
                             "monitor.services.priv.user",
+                            narrow,
                             metrics,
                             cx,
                         ))
                         .child(self.monitor_service_priv_chip(
                             session_id,
                             ServicePrivilege::Sudo,
-                            ux.privilege_sudo,
+                            sudo_label,
                             service_priv == ServicePrivilege::Sudo,
                             "monitor.services.priv.sudo",
+                            narrow,
                             metrics,
                             cx,
                         )),
@@ -6424,13 +6447,39 @@ impl ShelluneView {
         let sub_tab = state.map(|s| s.container_sub_tab).unwrap_or_default();
         let action_busy = state.is_some_and(|s| s.container_action_busy);
         let local = kind == MonitorSourceKind::Local;
+        let narrow = self.monitor_surface_width(metrics) < metrics.scale(MONITOR_NARROW_WIDTH);
+        let docker_label = if narrow {
+            ENGINE_DOCKER_SHORT
+        } else {
+            ux.engine_docker
+        };
+        let podman_label = if narrow {
+            ENGINE_PODMAN_SHORT
+        } else {
+            ux.engine_podman
+        };
+        let user_label = if narrow {
+            ux.privilege_user_short
+        } else {
+            ux.privilege_user
+        };
+        let sudo_label = if narrow {
+            PRIVILEGE_SUDO_SHORT
+        } else {
+            ux.privilege_sudo
+        };
 
         // Compact 2-row Containers header (R8):
-        // Row 1: Engine selector + optional SSH privilege selector (single non-wrapping row).
-        // Row 2: Sub-tabs (Containers/Images/Networks/Volumes) + inline filter field.
+        // Row 1: Engine selector + optional SSH privilege selector (compact chips + wrap guard
+        // so 300px SSH right docks fit cleanly in EN/ZH across zoom tiers without clipping).
+        // Row 2: Sub-tabs (Containers/Images/Networks/Volumes) + inline filter field with
+        // minimum usable width so the filter never gets crushed in narrow docks.
         let mut engine_bar = div()
             .flex()
+            .flex_wrap()
             .flex_none()
+            .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
             .gap(metrics.space(spacing::HAIRLINE))
@@ -6438,7 +6487,8 @@ impl ShelluneView {
             .child(
                 div()
                     .flex()
-                    .flex_none()
+                    .flex_wrap()
+                    .min_w_0()
                     .items_center()
                     .gap(metrics.space(spacing::HAIRLINE))
                     .child(self.monitor_engine_chip(
@@ -6447,24 +6497,27 @@ impl ShelluneView {
                         ux.engine_auto,
                         engine_pref == ContainerEnginePreference::Auto,
                         "monitor.containers.engine.auto",
+                        narrow,
                         metrics,
                         cx,
                     ))
                     .child(self.monitor_engine_chip(
                         session_id,
                         ContainerEnginePreference::Docker,
-                        ux.engine_docker,
+                        docker_label,
                         engine_pref == ContainerEnginePreference::Docker,
                         "monitor.containers.engine.docker",
+                        narrow,
                         metrics,
                         cx,
                     ))
                     .child(self.monitor_engine_chip(
                         session_id,
                         ContainerEnginePreference::Podman,
-                        ux.engine_podman,
+                        podman_label,
                         engine_pref == ContainerEnginePreference::Podman,
                         "monitor.containers.engine.podman",
+                        narrow,
                         metrics,
                         cx,
                     )),
@@ -6483,18 +6536,20 @@ impl ShelluneView {
                     .child(self.monitor_priv_chip(
                         session_id,
                         ContainerPrivilege::CurrentUser,
-                        ux.privilege_user,
+                        user_label,
                         privilege == ContainerPrivilege::CurrentUser,
                         "monitor.containers.priv.user",
+                        narrow,
                         metrics,
                         cx,
                     ))
                     .child(self.monitor_priv_chip(
                         session_id,
                         ContainerPrivilege::Sudo,
-                        ux.privilege_sudo,
+                        sudo_label,
                         privilege == ContainerPrivilege::Sudo,
                         "monitor.containers.priv.sudo",
+                        narrow,
                         metrics,
                         cx,
                     )),
@@ -6503,7 +6558,8 @@ impl ShelluneView {
 
         let mut sub_tabs = div()
             .flex()
-            .flex_none()
+            .flex_wrap()
+            .min_w_0()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE));
         for tab in ContainerSubTab::ALL {
@@ -6551,7 +6607,10 @@ impl ShelluneView {
 
         let mut sub_row = div()
             .flex()
+            .flex_wrap()
             .flex_none()
+            .w_full()
+            .min_w_0()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "monitor.containers.sub_row".to_owned())
@@ -6560,7 +6619,7 @@ impl ShelluneView {
             sub_row = sub_row.child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(metrics.scale(MONITOR_FILTER_MIN_WIDTH))
                     .debug_selector(|| "monitor.containers.filter".to_owned())
                     .child(field.clone()),
             );
@@ -6570,6 +6629,8 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "monitor.containers.header".to_owned())
             .child(engine_bar)
@@ -7040,10 +7101,16 @@ impl ShelluneView {
         label: &'static str,
         active: bool,
         selector: &'static str,
+        compact: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        self.monitor_stop(monitor_chip(selector, label, active, metrics))
+        let chip = if compact {
+            monitor_compact_chip(selector, label, active, metrics)
+        } else {
+            monitor_chip(selector, label, active, metrics)
+        };
+        self.monitor_stop(chip)
             .on_click(cx.listener(move |view, _, _, cx| {
                 let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                 if st.engine_pref != pref {
@@ -7063,10 +7130,16 @@ impl ShelluneView {
         label: &'static str,
         active: bool,
         selector: &'static str,
+        compact: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        self.monitor_stop(monitor_chip(selector, label, active, metrics))
+        let chip = if compact {
+            monitor_compact_chip(selector, label, active, metrics)
+        } else {
+            monitor_chip(selector, label, active, metrics)
+        };
+        self.monitor_stop(chip)
             .on_click(cx.listener(move |view, _, _, cx| {
                 let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                 if st.privilege != privilege {
@@ -7086,10 +7159,16 @@ impl ShelluneView {
         label: &'static str,
         active: bool,
         selector: &'static str,
+        compact: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        self.monitor_stop(monitor_chip(selector, label, active, metrics))
+        let chip = if compact {
+            monitor_compact_chip(selector, label, active, metrics)
+        } else {
+            monitor_chip(selector, label, active, metrics)
+        };
+        self.monitor_stop(chip)
             .on_click(cx.listener(move |view, _, _, cx| {
                 let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                 if st.service_privilege != privilege {
@@ -7553,13 +7632,44 @@ fn monitor_chip(
     active: bool,
     metrics: Metrics,
 ) -> Stateful<Div> {
+    monitor_chip_with_px(
+        selector,
+        label,
+        active,
+        metrics.space(spacing::TIGHT),
+        metrics,
+    )
+}
+
+fn monitor_compact_chip(
+    selector: &'static str,
+    label: &'static str,
+    active: bool,
+    metrics: Metrics,
+) -> Stateful<Div> {
+    monitor_chip_with_px(
+        selector,
+        label,
+        active,
+        metrics.space(spacing::HAIRLINE),
+        metrics,
+    )
+}
+
+fn monitor_chip_with_px(
+    selector: &'static str,
+    label: &'static str,
+    active: bool,
+    pad_x: Pixels,
+    metrics: Metrics,
+) -> Stateful<Div> {
     div()
         .id(selector)
         .debug_selector(move || selector.to_owned())
         .min_h(metrics.hit_target())
         .flex()
         .items_center()
-        .px(metrics.space(spacing::TIGHT))
+        .px(pad_x)
         .rounded(metrics.radius_small())
         .border_1()
         .border_color(theme::swatch(if active {

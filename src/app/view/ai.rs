@@ -3375,7 +3375,9 @@ impl ShelluneView {
             return;
         }
         let conv_id = self.ai_conversation_id();
-        if self.ai_panel.is_streaming_conversation(&conv_id) {
+        if self.ai_panel.is_streaming_conversation(&conv_id)
+            || self.ai_compact_busy.contains(&conv_id)
+        {
             return;
         }
         self.ai_sync_composer_draft(&conv_id, cx);
@@ -3448,7 +3450,9 @@ impl ShelluneView {
             return;
         }
         let conv_id = self.ai_conversation_id();
-        if self.ai_panel.is_streaming_conversation(&conv_id) {
+        if self.ai_panel.is_streaming_conversation(&conv_id)
+            || self.ai_compact_busy.contains(&conv_id)
+        {
             return;
         }
         if !self.notes_enabled {
@@ -3502,7 +3506,9 @@ impl ShelluneView {
             return;
         }
         let conv_id = self.ai_conversation_id();
-        if self.ai_panel.is_streaming_conversation(&conv_id) {
+        if self.ai_panel.is_streaming_conversation(&conv_id)
+            || self.ai_compact_busy.contains(&conv_id)
+        {
             return;
         }
         let scope = self.ai_scope_for_conversation(&conv_id);
@@ -3534,7 +3540,9 @@ impl ShelluneView {
             return;
         }
         let conv_id = self.ai_conversation_id();
-        if self.ai_panel.is_streaming_conversation(&conv_id) {
+        if self.ai_panel.is_streaming_conversation(&conv_id)
+            || self.ai_compact_busy.contains(&conv_id)
+        {
             return;
         }
         self.ai_sync_composer_draft(&conv_id, cx);
@@ -3589,7 +3597,9 @@ impl ShelluneView {
             return;
         }
         let conversation = self.ai_conversation_id();
-        if self.ai_panel.is_streaming_conversation(&conversation) {
+        if self.ai_panel.is_streaming_conversation(&conversation)
+            || self.ai_compact_busy.contains(&conversation)
+        {
             return;
         }
         if !self.notes_enabled {
@@ -3713,11 +3723,9 @@ impl ShelluneView {
         let Some(conv) = self.ai_history.get(&conv_id) else {
             return;
         };
-        if conv.messages.len() < 2 {
+        let Some(split_idx) = ai_compact_split_index(&conv.messages) else {
             return;
-        }
-        let keep_recent = (MAX_HISTORY_TURNS_SENT / 2).min(conv.messages.len().saturating_sub(1));
-        let split_idx = conv.messages.len().saturating_sub(keep_recent).max(1);
+        };
         let original_len = conv.messages.len();
 
         #[cfg(test)]
@@ -3907,10 +3915,13 @@ impl ShelluneView {
         summary: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.ai_panel.is_streaming_conversation(conv_id) {
+            return;
+        }
         let Some(conv) = self.ai_history.get(conv_id) else {
             return;
         };
-        if conv.messages.len() < expected_len || split_idx == 0 || split_idx >= conv.messages.len()
+        if conv.messages.len() != expected_len || split_idx == 0 || split_idx > conv.messages.len()
         {
             return;
         }
@@ -3919,16 +3930,30 @@ impl ShelluneView {
         let tail: Vec<AiHistoryMessage> = conv.messages[split_idx..].to_vec();
         let now = now_unix();
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let summary_body = format!("{}\n\n{}", wb.ai_summarize_compact_prefix, summary.trim());
+        // Start compacted history with a paired [User(prefix), Assistant(summary)] exchange
+        // and enforce strict User/Assistant alternation across any remaining tail messages
+        // so Anthropic Messages API and strict providers always accept follow-up turns (R8).
+        let mut compacted = vec![
+            AiHistoryMessage::user(wb.ai_summarize_compact_prefix.to_owned(), now),
+            AiHistoryMessage::assistant(summary.trim().to_owned(), now, false),
+        ];
+        for msg in tail {
+            if let Some(prev) = compacted.last_mut()
+                && prev.role == msg.role
+            {
+                if !msg.content.trim().is_empty() {
+                    if !prev.content.trim().is_empty() {
+                        prev.content.push_str("\n\n");
+                    }
+                    prev.content.push_str(&msg.content);
+                }
+            } else {
+                compacted.push(msg);
+            }
+        }
         self.ai_history.clear_conversation_messages(conv_id, now);
         self.ai_panel.turn_contexts.retain(|(c, _), _| c != conv_id);
-        self.ai_history.push_message_in_scope(
-            conv_id.to_owned(),
-            Some(scope.clone()),
-            provider_id,
-            AiHistoryMessage::assistant(summary_body, now, false),
-        );
-        for msg in tail {
+        for msg in compacted {
             self.ai_history.push_message_in_scope(
                 conv_id.to_owned(),
                 Some(scope.clone()),
@@ -4812,6 +4837,48 @@ impl ShelluneView {
             );
             return;
         };
+        let session_disabled = self.ai_ext_mcp_session_disabled.contains(conv_id);
+        let server_muted = self
+            .ai_ext_mcp_muted_servers
+            .get(conv_id)
+            .is_some_and(|set| set.contains(&route.server_id));
+        if session_disabled || server_muted {
+            let high_risk = crate::app::mcp_client::external_tool_is_high_risk(&route.tool, &args);
+            let message = if session_disabled {
+                format!(
+                    "External MCP tools are disabled for this conversation (blocked '{}' on '{}').",
+                    route.raw_tool_name, route.server_name
+                )
+            } else {
+                format!(
+                    "External MCP server '{}' is muted for this conversation (blocked '{}').",
+                    route.server_name, route.raw_tool_name
+                )
+            };
+            self.ai_record_external_mcp_audit(
+                &route.server_name,
+                &call.name,
+                &route.raw_tool_name,
+                McpAuditOutcome::Denied,
+                0,
+                Some(&message),
+                high_risk,
+                cx,
+            );
+            self.ai_finish_tool_call(
+                conv_id,
+                call,
+                Some(route.server_name),
+                AI_TOOL_STATUS_POLICY_DENIED,
+                input_summary,
+                message,
+                false,
+                true,
+                0,
+                cx,
+            );
+            return;
+        }
         let Some(server) = self.ext_mcp.library.get(route.server_id).cloned() else {
             self.ai_finish_tool_call(
                 conv_id,
@@ -13666,6 +13733,11 @@ impl ShelluneView {
         let strings = copy::ai_for(self.workspace.locale());
         if self.ai_panel.is_streaming_conversation(conversation) {
             Some(strings.streaming)
+        } else if self.ai_compact_busy.contains(conversation) {
+            Some(
+                copy::workbench_ux::workbench_ux_for(self.workspace.locale())
+                    .ai_summarize_compact_busy,
+            )
         } else if !has_provider {
             Some(strings.send_needs_provider)
         } else if !has_text && self.ai_panel.context.is_empty() {
@@ -21108,6 +21180,151 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_ai_compact_busy_for_test(
+        &mut self,
+        conv_id: &str,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if busy {
+            self.ai_compact_busy.insert(conv_id.to_owned());
+        } else {
+            self.ai_compact_busy.remove(conv_id);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_apply_compacted_summary_for_test(
+        &mut self,
+        conv_id: &str,
+        split_idx: usize,
+        expected_len: usize,
+        summary: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_apply_compacted_summary(conv_id, split_idx, expected_len, summary, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_seed_active_stream_for_test(&mut self, conv_id: &str) {
+        let provider = self.active_ai_provider().cloned().unwrap_or_else(|| {
+            AiProviderConfig::new(
+                "Test",
+                AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:1/v1",
+                "test-model",
+                false,
+                true,
+            )
+            .expect("test provider")
+        });
+        let model = provider.model().to_owned();
+        let request_id = self.ai_panel.next_request_id;
+        self.ai_panel.next_request_id += 1;
+        let stream = AiStreamState::new(
+            request_id,
+            Arc::new(AtomicBool::new(false)),
+            conv_id.to_owned(),
+            self.ai_scope_for_conversation(conv_id),
+            self.active,
+            provider,
+            model,
+            None,
+            true,
+            String::new(),
+            Vec::new(),
+        );
+        self.ai_panel.streams.insert(conv_id.to_owned(), stream);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_set_ext_mcp_server_muted_for_test(
+        &mut self,
+        conv_id: &str,
+        server_id: ExternalMcpServerId,
+        muted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self
+            .ai_ext_mcp_muted_servers
+            .entry(conv_id.to_owned())
+            .or_default();
+        if muted {
+            entry.insert(server_id);
+        } else {
+            entry.remove(&server_id);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_prepare_external_mcp_tool_for_test(
+        &mut self,
+        conv_id: &str,
+        tool_name: &str,
+        args: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let call = AiToolCall {
+            id: "test-ext-mcp-call".to_owned(),
+            name: tool_name.to_owned(),
+            arguments: args.to_string(),
+        };
+        let provider = self.active_ai_provider().cloned().unwrap_or_else(|| {
+            AiProviderConfig::new(
+                "Test",
+                AiProtocol::OpenAiCompatible,
+                "http://127.0.0.1:1/v1",
+                "test-model",
+                false,
+                true,
+            )
+            .expect("test provider")
+        });
+        let model = provider.model().to_owned();
+        let request_id = self.ai_panel.next_request_id;
+        self.ai_panel.next_request_id += 1;
+        let mut stream = AiStreamState::new(
+            request_id,
+            Arc::new(AtomicBool::new(false)),
+            conv_id.to_owned(),
+            self.ai_scope_for_conversation(conv_id),
+            self.active,
+            provider,
+            model,
+            None,
+            true,
+            String::new(),
+            Vec::new(),
+        );
+        stream.cancel_remaining_requested = true;
+        self.ai_panel.streams.insert(conv_id.to_owned(), stream);
+        let prev_history_len = self
+            .ai_history
+            .get(conv_id)
+            .map(|c| c.messages.len())
+            .unwrap_or(0);
+        self.ai_prepare_external_mcp_tool(conv_id, call, args, cx);
+        let active_status = self
+            .ai_panel
+            .streams
+            .get(conv_id)
+            .and_then(|s| s.tool_records.last())
+            .map(|r| r.status.clone());
+        self.ai_panel.streams.remove(conv_id);
+        if active_status.is_some() {
+            return active_status;
+        }
+        self.ai_history
+            .get(conv_id)
+            .filter(|c| c.messages.len() > prev_history_len)
+            .and_then(|c| c.messages.last())
+            .and_then(|m| m.tool_records.last())
+            .map(|r| r.status.clone())
+    }
+
+    #[cfg(test)]
     pub(crate) fn ai_ext_mcp_session_enabled_for_test(&self) -> bool {
         let conv = self.ai_conversation_id();
         !self.ai_ext_mcp_session_disabled.contains(&conv)
@@ -21120,7 +21337,9 @@ impl ShelluneView {
         status: crate::app::mcp_client::ExternalMcpServerStatus,
         cx: &mut Context<Self>,
     ) {
-        self.ext_mcp.runtime_mut(server_id).status = status;
+        let rt = self.ext_mcp.runtime_mut(server_id);
+        rt.generation = rt.generation.wrapping_add(1);
+        rt.status = status;
         cx.notify();
     }
 
@@ -21196,6 +21415,31 @@ fn short_inline_reason(reason: &str) -> String {
     } else {
         short
     }
+}
+
+/// Chooses the split boundary for `Summarize & compact` so that the compacted
+/// conversation `[User(prefix), Assistant(summary), ...messages[split_idx..]]`
+/// always starts with a `User` turn and preserves strict `User`/`Assistant`
+/// alternation on both even and odd transcripts (R8).
+fn ai_compact_split_index(messages: &[AiHistoryMessage]) -> Option<usize> {
+    if messages.len() < 2 {
+        return None;
+    }
+    let keep_recent = (MAX_HISTORY_TURNS_SENT / 2).min(messages.len().saturating_sub(1));
+    let raw_split = messages.len().saturating_sub(keep_recent).max(1);
+    if let Some(offset) = messages[raw_split..]
+        .iter()
+        .position(|m| m.role == AiMessageRole::User)
+    {
+        return Some(raw_split + offset);
+    }
+    if let Some(pos) = messages[1..raw_split]
+        .iter()
+        .rposition(|m| m.role == AiMessageRole::User)
+    {
+        return Some(1 + pos);
+    }
+    Some(messages.len())
 }
 
 fn build_chat_history(

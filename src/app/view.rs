@@ -14792,6 +14792,12 @@ impl ShelluneView {
         self.ask_delete_host(id, cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn delete_host_for_test(&mut self, id: HostId, cx: &mut Context<Self>) {
+        self.ask_delete_host(id, cx);
+        self.confirm_delete_host(cx);
+    }
+
     /// Drops the deletion question without touching anything.
     fn cancel_delete_host(&mut self, cx: &mut Context<Self>) {
         self.hosts.cancel_delete();
@@ -22191,6 +22197,7 @@ impl ShelluneView {
             self.forwards.close_editor();
             self.pending_exposure = None;
             self.forward_confirm = None;
+            self.forward_stop_all_confirm = None;
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
         }
@@ -22710,9 +22717,8 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
-        if self.forward_confirm.is_some() {
-            self.forward_confirm = None;
-            cx.notify();
+        if self.forward_confirm.is_some() || self.forward_stop_all_confirm.is_some() {
+            self.cancel_forward_confirm(cx);
             return true;
         }
         if self.forwards.editor().is_some()
@@ -22803,6 +22809,7 @@ impl ShelluneView {
             self.forwards.close_editor();
             self.pending_exposure = None;
             self.forward_confirm = None;
+            self.forward_stop_all_confirm = None;
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
             self.restore_focus_pending = true;
@@ -22853,6 +22860,7 @@ impl ShelluneView {
             && self.bottom_drawer_holds_focus(window, cx)
             && self.pending_exposure.is_none()
             && self.forward_confirm.is_none()
+            && self.forward_stop_all_confirm.is_none()
             && self.forwards.editor().is_none()
         {
             self.close_bottom_drawer(cx);

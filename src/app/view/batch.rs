@@ -581,18 +581,28 @@ impl ShelluneView {
                     .map(str::to_owned)
                     .unwrap_or_else(|| copy::ux().batch_title.to_owned());
                 self.start_batch(Some(next_task), cx);
-                let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-                self.toast(
-                    Tone::Accent,
-                    copy::fill(wb.batch_queue_started, &[("name", &label)]),
-                    None,
-                    cx,
-                );
-                return self.batch.is_watching();
+                if self.batch.is_watching() {
+                    let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                    self.toast(
+                        Tone::Accent,
+                        copy::fill(wb.batch_queue_started, &[("name", &label)]),
+                        None,
+                        cx,
+                    );
+                }
+                cx.notify();
+                // `start_batch` already invoked `watch_batch` (spawning a single polling loop
+                // when watching); return `false` so THIS older loop exits without leaking.
+                return false;
             }
         }
         cx.notify();
         watching
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_batch_for_test(&mut self, cx: &mut Context<Self>) -> bool {
+        self.poll_batch(cx)
     }
 
     // -----------------------------------------------------------------------

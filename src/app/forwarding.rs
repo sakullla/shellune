@@ -149,13 +149,11 @@ pub struct ForwardEditor {
 
 /// An action on a saved rule that the user has to confirm first.
 ///
-/// Stopping a listener and deleting a rule both end something the user can see: a port
-/// that was open, or a rule they may still want. What each one does is stated before it
-/// happens, and neither is done by a single click on a row (R6).
+/// Deleting a rule removes something the user may still want (and stops any active
+/// listener first). What it does is stated before it happens, and it is never done
+/// by a single click on a row (R6, R8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardConfirm {
-    /// Close the listener, keeping the rule.
-    Stop,
     /// Remove the rule, stopping its listener first when one is running.
     Delete,
 }

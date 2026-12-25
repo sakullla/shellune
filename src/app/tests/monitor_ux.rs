@@ -2615,8 +2615,8 @@ async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_comp
         "controls row sits cleanly above sub-tabs+filter row"
     );
     assert!(
-        header_bounds.size.height <= px(92.0),
-        "compact 2-row Containers header must stay compact in narrow docks: {header_bounds:?}"
+        header_bounds.size.height <= px(104.0),
+        "compact Containers header must stay compact in narrow docks without crushing the filter: {header_bounds:?}"
     );
 
     // 2. Services lifecycle action requires explicit confirmation, executes on confirm,
@@ -2731,4 +2731,87 @@ async fn t6_terminal_bottom_bar_shows_active_tunnels_pill_and_opens_forwards_dra
         vcx.debug_bounds("drawer.forwards").is_some(),
         "tunnels.pill opens the Forwards tab inside the bottom drawer"
     );
+}
+
+/// R1 & R8 (T6-A2 regression): Monitor Containers header fits cleanly inside a 300px SSH
+/// right-dock across EN/ZH and Regular/Comfortable zoom without clipping the sudo toggle
+/// or crushing the inline filter field below 96px.
+#[gpui::test]
+async fn t6_a2_monitor_containers_header_fits_narrow_300px_ssh_dock_across_locales_and_zoom(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::monitor::{
+        ContainerEngine, ContainerInfo, ContainerOverview, ContainerPrivilege,
+    };
+
+    let cases = [
+        (Locale::English, Zoom::Regular),
+        (Locale::English, Zoom::Comfortable),
+        (Locale::Chinese, Zoom::Regular),
+        (Locale::Chinese, Zoom::Comfortable),
+    ];
+
+    for (locale, zoom) in cases {
+        let (view, vcx) = monitor_window(cx, design_window(), locale, zoom);
+        let id = live_remote(vcx, &view);
+        toggle_monitor_from_bar(vcx);
+
+        vcx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.set_monitor_ssh_connected_for_test();
+                // Clamps to SIDE_PANEL_MIN_WIDTH (300px).
+                v.set_side_panel_width_for_test(1.0, cx);
+                let st = v.monitor_state_mut_for_test(id);
+                st.apply_containers(ContainerOverview {
+                    engine: ContainerEngine::Docker,
+                    privilege: ContainerPrivilege::CurrentUser,
+                    containers: vec![ContainerInfo {
+                        id: "c11223344556".to_owned(),
+                        name: "api".to_owned(),
+                        image: "api:latest".to_owned(),
+                        state: "running".to_owned(),
+                        status: "Up 2h".to_owned(),
+                        ports: String::new(),
+                        created: "2h ago".to_owned(),
+                    }],
+                    images: Vec::new(),
+                    networks: Vec::new(),
+                    volumes: Vec::new(),
+                });
+                cx.notify();
+            });
+        });
+        click(vcx, "monitor.tab.containers");
+        redraw(vcx);
+
+        let header = bounds_of(vcx, "monitor.containers.header");
+        let podman = bounds_of(vcx, "monitor.containers.engine.podman");
+        let sudo = bounds_of(vcx, "monitor.containers.priv.sudo");
+        let filter = bounds_of(vcx, "monitor.containers.filter");
+
+        assert!(
+            podman.right() <= header.right() + px(1.0),
+            "({locale:?}, {zoom:?}): Podman chip must stay inside header right edge: podman={podman:?}, header={header:?}"
+        );
+        assert!(
+            sudo.right() <= header.right() + px(1.0),
+            "({locale:?}, {zoom:?}): SSH sudo toggle must not clip past narrow right dock: sudo={sudo:?}, header={header:?}"
+        );
+        for sel in [
+            "monitor.containers.sub.containers",
+            "monitor.containers.sub.images",
+            "monitor.containers.sub.networks",
+            "monitor.containers.sub.volumes",
+        ] {
+            let tab_bounds = bounds_of(vcx, sel);
+            assert!(
+                tab_bounds.right() <= header.right() + px(1.0),
+                "({locale:?}, {zoom:?}): sub-tab {sel} must not overflow header: tab={tab_bounds:?}, header={header:?}"
+            );
+        }
+        assert!(
+            filter.size.width >= px(96.0) && filter.right() <= header.right() + px(1.0),
+            "({locale:?}, {zoom:?}): Containers filter must stay usable (>=96px) and inside header: filter={filter:?}, header={header:?}"
+        );
+    }
 }
