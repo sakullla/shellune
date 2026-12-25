@@ -141,6 +141,9 @@ pub struct ChatMessage {
     /// Optional cryptographic signature paired with [`Self::thinking`] (Anthropic Messages API).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_signature: Option<String>,
+    /// Optional image attachments sent alongside a [`ChatRole::User`] turn (multimodal vision).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
 }
 
 impl ChatMessage {
@@ -156,6 +159,7 @@ impl ChatMessage {
             is_error: false,
             thinking: None,
             thinking_signature: None,
+            images: Vec::new(),
         }
     }
 
@@ -171,7 +175,15 @@ impl ChatMessage {
             is_error: false,
             thinking: None,
             thinking_signature: None,
+            images: Vec::new(),
         }
+    }
+
+    /// Attaches one or more multimodal images to this message.
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<ImageAttachment>) -> Self {
+        self.images = images;
+        self
     }
 
     /// Builds an assistant message.
@@ -186,6 +198,7 @@ impl ChatMessage {
             is_error: false,
             thinking: None,
             thinking_signature: None,
+            images: Vec::new(),
         }
     }
 
@@ -204,6 +217,7 @@ impl ChatMessage {
             is_error: false,
             thinking: None,
             thinking_signature: None,
+            images: Vec::new(),
         }
     }
 
@@ -236,6 +250,52 @@ impl ChatMessage {
             is_error,
             thinking: None,
             thinking_signature: None,
+            images: Vec::new(),
+        }
+    }
+}
+
+/// Maximum encoded image payload bytes accepted for one AI image attachment (8 MiB).
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum image attachments allowed on a single AI chat turn.
+pub const MAX_IMAGES_PER_TURN: usize = 6;
+
+/// One image explicitly pasted or attached to an AI chat turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    /// MIME type (`image/png`, `image/jpeg`, `image/webp`, or `image/gif`).
+    pub media_type: String,
+    /// Standard base64-encoded image bytes (without `data:...;base64,` prefix).
+    pub base64_data: String,
+    /// Pixel width, when decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Pixel height, when decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Original encoded byte size.
+    #[serde(default)]
+    pub byte_len: usize,
+    /// Optional short label (e.g. filename or `"Screenshot"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl ImageAttachment {
+    /// Returns a `data:<media_type>;base64,<base64_data>` URI for OpenAI APIs.
+    #[must_use]
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.base64_data)
+    }
+
+    /// Rough vision token estimate based on image dimensions.
+    #[must_use]
+    pub fn estimated_tokens(&self) -> u64 {
+        match (self.width, self.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                (u64::from(w).saturating_mul(u64::from(h)) / 750).clamp(256, 2_048)
+            }
+            _ => 1_024,
         }
     }
 }
@@ -664,6 +724,8 @@ pub enum ContextChip {
     Monitor(MonitorContext),
     /// An explicitly attached saved command snippet (`@snippet`, R5).
     Snippet(SnippetContext),
+    /// An image explicitly pasted or attached by the user for multimodal vision models.
+    Image(ImageAttachment),
 }
 
 impl ContextChip {
@@ -737,6 +799,20 @@ impl ContextChip {
                     format!("Snippet: {}", truncate_inline(name, 40))
                 }
             }
+            Self::Image(img) => {
+                let base = img
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Image");
+                match (img.width, img.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => {
+                        format!("{} ({w}×{h})", truncate_inline(base, 28))
+                    }
+                    _ => truncate_inline(base, 40),
+                }
+            }
         }
     }
 
@@ -777,7 +853,7 @@ impl ContextChip {
             Self::CommandBlock(block) => block.unredacted,
             Self::File(file) => file.unredacted,
             Self::Monitor(monitor) => monitor.unredacted,
-            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) => false,
+            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) | Self::Image(_) => false,
         }
     }
 
@@ -803,7 +879,7 @@ impl ContextChip {
                 monitor.unredacted = value;
                 true
             }
-            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) => false,
+            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) | Self::Image(_) => false,
         }
     }
 
@@ -834,7 +910,7 @@ impl ContextChip {
                     .map_or(0, |focus| redact_sensitive_text(focus, &[]).count);
                 redact_sensitive_text(&monitor.summary, &[]).count + focus_hits
             }
-            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) => 0,
+            Self::HostMetadata(_) | Self::Note(_) | Self::Snippet(_) | Self::Image(_) => 0,
         }
     }
 
@@ -1028,6 +1104,18 @@ impl ContextChip {
                 out.push_str("\n```");
                 out
             }
+            Self::Image(img) => {
+                let dims = match (img.width, img.height) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}×{h}"),
+                    _ => "unknown dimensions".to_owned(),
+                };
+                let kb = img.byte_len.div_ceil(1024);
+                format!(
+                    "### Attached Image: {}\n- Format: {} ({dims}, ~{kb} KiB)",
+                    self.summary_label(),
+                    img.media_type
+                )
+            }
         }
     }
 }
@@ -1107,19 +1195,37 @@ impl ExplicitContext {
             .sum()
     }
 
-    /// Renders all attached chips into a single Markdown section, or returns
-    /// `None` when no chips are attached.
+    /// All attached multimodal images in attachment order.
+    #[must_use]
+    pub fn images(&self) -> Vec<ImageAttachment> {
+        self.chips
+            .iter()
+            .filter_map(|chip| match chip {
+                ContextChip::Image(img) => Some(img.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Renders all attached text context chips into a single Markdown section, or returns
+    /// `None` when no text chips are attached.
+    ///
+    /// Image chips are transmitted out-of-band as structured multimodal image parts on
+    /// [`ChatMessage::images`] rather than dumping base64 into the text prompt.
     ///
     /// `redact` is the global pre-send redaction switch (R5); see
     /// [`ContextChip::render_block_with`].
     #[must_use]
     pub fn render_for_prompt(&self, redact: bool) -> Option<String> {
-        if self.chips.is_empty() {
-            return None;
-        }
-        let mut sections = Vec::with_capacity(self.chips.len());
+        let mut sections = Vec::new();
         for chip in &self.chips {
+            if matches!(chip, ContextChip::Image(_)) {
+                continue;
+            }
             sections.push(chip.render_block_with(redact));
+        }
+        if sections.is_empty() {
+            return None;
         }
         Some(format!(
             "Attached context (explicitly selected by the user):\n\n{}",

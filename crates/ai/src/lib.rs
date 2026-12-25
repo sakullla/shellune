@@ -36,8 +36,8 @@ pub use client::{
 pub use context::{
     AiToolCall, AiToolSpec, ChatMessage, ChatRole, CommandBlockContext, ContextChip,
     ExplicitContext, FileContext, FileContextError, FileContextSource, HostMetadataContext,
-    MAX_CONTEXT_CHIP_CHARS, MonitorContext, MonitorContextKind, NoteContext, SnippetContext,
-    assemble_user_prompt,
+    ImageAttachment, MAX_CONTEXT_CHIP_CHARS, MAX_IMAGE_ATTACHMENT_BYTES, MAX_IMAGES_PER_TURN,
+    MonitorContext, MonitorContextKind, NoteContext, SnippetContext, assemble_user_prompt,
 };
 pub use error::AiError;
 pub use http::{

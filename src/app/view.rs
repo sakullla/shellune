@@ -1422,6 +1422,9 @@ pub struct ShelluneView {
         HashMap<String, std::collections::HashSet<shellune_core::ExternalMcpServerId>>,
     /// Conversations currently running `Summarize & compact` history recovery (R8).
     ai_compact_busy: std::collections::HashSet<String>,
+    /// Tracks the message count at which automatic post-turn compaction was last triggered
+    /// per conversation so a failed or non-shrinking summary never loops.
+    ai_auto_compact_attempted: std::collections::HashMap<String, usize>,
     /// Scripted result for `Summarize & compact` in deterministic GPUI tests.
     #[cfg(test)]
     ai_compact_mock_result: Option<Result<String, String>>,
@@ -4728,6 +4731,7 @@ impl ShelluneView {
             ai_ext_mcp_session_disabled: std::collections::HashSet::new(),
             ai_ext_mcp_muted_servers: HashMap::new(),
             ai_compact_busy: std::collections::HashSet::new(),
+            ai_auto_compact_attempted: std::collections::HashMap::new(),
             #[cfg(test)]
             ai_compact_mock_result: None,
             chat_models: None,

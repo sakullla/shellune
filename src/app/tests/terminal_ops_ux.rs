@@ -96,20 +96,51 @@ fn non_osc133_complete_quoted_piped_and_semicolon_commands_do_not_trigger_draft_
     };
 
     // Syntactically complete single-line commands with quotes, pipes, semicolons,
-    // wildcards, and balanced grouping must NOT permanently lock out reviewed execution.
+    // wildcards, balanced grouping, compound statements, here-strings, and complete
+    // multi-line heredocs must NOT permanently lock out reviewed execution.
     for complete in [
         "echo 'hello world' | grep hello; echo $?\r",
         "ps aux | grep 'nginx' | awk '{print $2}'\r",
         "grep -E \"foo|bar\" /var/log/syslog; ls -la /tmp/*.log\r",
         "(cd /tmp && ls) && echo ok\r",
         "echo a & echo b\r",
+        "if [ -f /etc/hosts ]; then echo ok; fi\r",
+        "for f in a b; do echo \"$f\"; done\r",
+        "while false; do echo x; done\r",
+        "case x in x) echo ok;; esac\r",
+        "time uname -a\r",
+        "grep ok <<< \"ok\"\r",
+        "cat <<'EOF' > /tmp/daemon.json\n{\n  \"registry-mirrors\": []\n}\nEOF\r",
     ] {
         type_terminal_input(cx, &view, session, complete);
         assert!(
             submit(cx, "uname -a").is_ok(),
-            "complete single-line command {complete:?} must not lock out submit_reviewed_command"
+            "complete command {complete:?} must not lock out submit_reviewed_command"
         );
     }
+
+    // Under bracketed paste mode, executing a clean single-line command sends plain
+    // text + `\r` without `\x1b[200~` wrappers so PSReadLine/readline never swallow Enter.
+    cx.update(|_window, app| {
+        let pane = view.read(app).pane_for_test(session).unwrap().clone();
+        pane.update(app, |pane, cx| {
+            pane.feed_live_for_test(b"\x1b[?2004h", cx);
+        });
+    });
+    assert!(submit(cx, "systemctl status docker").is_ok());
+    let sent = cx.update(|_window, app| {
+        view.read(app)
+            .pane_for_test(session)
+            .unwrap()
+            .read(app)
+            .sent()
+            .to_vec()
+    });
+    assert!(
+        sent.ends_with(b"systemctl status docker\r"),
+        "clean single-line reviewed command must submit directly without bracketed-paste wrappers: {:?}",
+        String::from_utf8_lossy(&sent)
+    );
 
     // Genuinely incomplete / continuation / edited / heredoc / compound inputs MUST
     // still require an OSC prompt marker or Ctrl+C.

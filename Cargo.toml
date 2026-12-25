@@ -76,6 +76,9 @@ tokio = { workspace = true }
 # draws a framebuffer pixel by pixel. The version is the one GPUI itself uses, so
 # there is one image crate in the graph.
 image = "0.25.1"
+# Pasted clipboard images are encoded as base64 for multimodal AI chat requests; the
+# crate is already in the workspace graph through ssh/storage/sync/terminal/update.
+base64 = "0.22.1"
 # Built-in AI tool payload parsing/formatting and capture results use the workspace serde_json.
 serde_json = { workspace = true }
 # AI message times and conversation date groups are shown in the local time zone. The

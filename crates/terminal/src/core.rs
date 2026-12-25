@@ -3511,11 +3511,17 @@ impl TerminalCore {
 
     /// A shell may also populate its input buffer without a local key event.
     /// If an input marker exists, never append Enter to an ambiguous editor.
+    ///
+    /// Note: checking the live input line must not depend on `display_offset()`,
+    /// otherwise scrolling up in scrollback would falsely claim the prompt has
+    /// unsubmitted input and block reviewed command execution.
     #[must_use]
     pub fn has_unsubmitted_input(&self) -> bool {
         self.blocks.in_input()
             && (matches!(self.completion_echo, CompletionEcho::NextPrompt)
-                || self.completion_prefix().is_none_or(|line| !line.is_empty()))
+                || self
+                    .live_input_line_prefix()
+                    .is_none_or(|line| !line.is_empty()))
     }
 
     /// An explicit empty input marker confirms that a previously submitted
@@ -3912,10 +3918,16 @@ impl TerminalCore {
     /// Visible, echoed text from the shell's explicit input marker to the end
     /// of the edited line. Leave multiline editors and ambiguous grids alone.
     fn completion_prefix(&self) -> Option<String> {
+        if self.display_offset() != 0 {
+            return None;
+        }
+        self.live_input_line_prefix()
+    }
+
+    fn live_input_line_prefix(&self) -> Option<String> {
         if !self.blocks.in_input()
             || self.blocks.failed()
             || self.on_alternate_screen()
-            || self.display_offset() != 0
             || !self.mode().contains(TermMode::SHOW_CURSOR)
         {
             return None;

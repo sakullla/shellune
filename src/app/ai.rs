@@ -1122,6 +1122,11 @@ pub struct AiStreamState {
     pub streaming_tool_bytes: usize,
     /// Summed token usage across all LLM rounds of this turn, when reported by the provider.
     pub accumulated_usage: Option<AiTokenUsage>,
+    /// Most recent single-round provider token usage (actual context window occupancy,
+    /// distinct from cumulative multi-round `accumulated_usage`).
+    pub last_round_usage: Option<AiTokenUsage>,
+    /// Number of automatic in-loop wire compactions performed during this turn.
+    pub wire_compactions: usize,
     /// Most recent provider finish reason observed during this turn.
     pub last_finish_reason: Option<FinishReason>,
     /// Accumulated assistant text received so far across rounds.
@@ -1184,6 +1189,8 @@ impl AiStreamState {
             streaming_tool_name: None,
             streaming_tool_bytes: 0,
             accumulated_usage: None,
+            last_round_usage: None,
+            wire_compactions: 0,
             last_finish_reason: None,
             partial: String::new(),
             round_partial: String::new(),
@@ -1208,8 +1215,10 @@ impl AiStreamState {
         self.thinking_expanded = Some(!current);
     }
 
-    /// Merges one round's provider token usage into `accumulated_usage`.
+    /// Merges one round's provider token usage into `accumulated_usage` and updates
+    /// `last_round_usage` with the latest single-request context occupancy.
     pub fn add_usage(&mut self, usage: AiTokenUsage) {
+        self.last_round_usage = Some(usage);
         let entry = self.accumulated_usage.get_or_insert(AiTokenUsage {
             input_tokens: 0,
             output_tokens: 0,
@@ -2197,8 +2206,212 @@ impl AiContextBudget {
     }
 }
 
-/// Computes live context-window usage from persisted conversation messages,
-/// pending composer text, and attached context chips (R5).
+/// Context-window percentage that triggers automatic compaction (in-loop & post-turn).
+pub const AI_AUTO_COMPACT_TRIGGER_PCT: u64 = 80;
+/// Target context-window percentage aimed for after automatic wire compaction.
+pub const AI_AUTO_COMPACT_TARGET_PCT: u64 = 55;
+/// Maximum recent conversation messages considered for next-turn context estimation
+/// (kept aligned with `MAX_HISTORY_TURNS_SENT` in `view/ai.rs`).
+const CONTEXT_HISTORY_WINDOW_TURNS: usize = 20;
+
+/// Summary of an automatic in-loop wire compaction pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireCompactReport {
+    /// Number of verbose tool result payloads compacted in place.
+    pub compacted_tools: usize,
+    /// Number of earlier pre-turn history messages folded into a digest pair.
+    pub dropped_history: usize,
+    /// Estimated token count before compaction.
+    pub tokens_before: u64,
+    /// Estimated token count after compaction.
+    pub tokens_after: u64,
+}
+
+/// Estimates the token footprint of one wire [`ChatMessage`], including tool calls and images.
+#[must_use]
+pub fn estimate_wire_message_tokens(msg: &ChatMessage) -> u64 {
+    let mut total = estimate_tokens(&msg.content).saturating_add(4);
+    if let Some(thinking) = msg.thinking.as_deref() {
+        total = total.saturating_add(estimate_tokens(thinking));
+    }
+    for call in &msg.tool_calls {
+        total = total
+            .saturating_add(estimate_tokens(&call.name))
+            .saturating_add(estimate_tokens(&call.arguments))
+            .saturating_add(8);
+    }
+    for img in &msg.images {
+        total = total.saturating_add(img.estimated_tokens());
+    }
+    total
+}
+
+/// Estimates the total context tokens of an in-flight streaming LLM request.
+#[must_use]
+pub fn estimate_wire_context_tokens(
+    system_prompt: &str,
+    wire_messages: &[ChatMessage],
+    tool_count: usize,
+) -> u64 {
+    let mut total = estimate_tokens(system_prompt);
+    for msg in wire_messages {
+        total = total.saturating_add(estimate_wire_message_tokens(msg));
+    }
+    total.saturating_add((tool_count as u64).saturating_mul(120))
+}
+
+fn truncate_chars_utf8(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn compact_tool_message_body(msg: &mut ChatMessage, preview_chars: usize) -> bool {
+    let orig_chars = msg.content.chars().count();
+    if orig_chars <= preview_chars.saturating_add(120) {
+        return false;
+    }
+    let head = truncate_chars_utf8(&msg.content, preview_chars).trim_end();
+    let tool_label = msg.tool_name.as_deref().unwrap_or("tool");
+    msg.content = format!(
+        "{head}\n… [compacted earlier {tool_label} output ({orig_chars} chars) to stay within context window]"
+    );
+    true
+}
+
+/// Automatically compacts `wire_messages` in place whenever a streaming LLM request
+/// approaches or exceeds [`AI_AUTO_COMPACT_TRIGGER_PCT`] of `window_tokens`.
+///
+/// Preserves strict protocol invariants across OpenAI, Anthropic, and Gemini:
+/// - Every `Assistant(tool_calls)` message keeps all paired `Tool` results intact.
+/// - Earlier prior-turn history is folded into a `[User(prefix), Assistant(digest)]` pair.
+/// - The current turn's `User` prompt and most recent tool results stay verbatim unless
+///   a single tool output alone would overflow the window.
+pub fn compact_wire_messages_for_window(
+    system_prompt: &str,
+    wire_messages: &mut Vec<ChatMessage>,
+    tool_count: usize,
+    window_tokens: u64,
+    observed_tokens: Option<u64>,
+    summary_prefix: &str,
+) -> Option<WireCompactReport> {
+    let cap = window_tokens.max(1);
+    let est_before = estimate_wire_context_tokens(system_prompt, wire_messages, tool_count);
+    let effective_before = observed_tokens.map_or(est_before, |obs| est_before.max(obs));
+    if effective_before.saturating_mul(100) / cap < AI_AUTO_COMPACT_TRIGGER_PCT {
+        return None;
+    }
+    let target_tokens = cap.saturating_mul(AI_AUTO_COMPACT_TARGET_PCT) / 100;
+    let mut compacted_tools = 0usize;
+    let mut dropped_history = 0usize;
+
+    // Stage 1: Compact older verbose `ChatRole::Tool` bodies while keeping the latest 4 intact.
+    let tool_indices: Vec<usize> = wire_messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == shellune_ai::ChatRole::Tool).then_some(i))
+        .collect();
+    let keep_recent_tools = 4usize;
+    let compactable_tool_count = tool_indices.len().saturating_sub(keep_recent_tools);
+    for &idx in &tool_indices[..compactable_tool_count] {
+        if compact_tool_message_body(&mut wire_messages[idx], 200) {
+            compacted_tools += 1;
+            if estimate_wire_context_tokens(system_prompt, wire_messages, tool_count)
+                <= target_tokens
+                && observed_tokens.is_none_or(|obs| obs <= cap)
+            {
+                break;
+            }
+        }
+    }
+
+    // Stage 2: If still above target, fold prior-turn history before the current turn's User message
+    // into a single `[User(prefix), Assistant(digest)]` pair preserving role alternation.
+    let current_est = estimate_wire_context_tokens(system_prompt, wire_messages, tool_count);
+    if (current_est > target_tokens || (compacted_tools == 0 && effective_before > target_tokens))
+        && let Some(current_user_idx) = wire_messages
+            .iter()
+            .rposition(|m| m.role == shellune_ai::ChatRole::User)
+        && current_user_idx >= 2
+    {
+        let mut digest = String::new();
+        for msg in &wire_messages[..current_user_idx] {
+            let role = match msg.role {
+                shellune_ai::ChatRole::User => "User",
+                shellune_ai::ChatRole::Assistant => "Assistant",
+                shellune_ai::ChatRole::Tool => "Tool",
+                shellune_ai::ChatRole::System => "System",
+            };
+            let snippet = truncate_chars_utf8(msg.content.trim(), 180).replace('\n', " ");
+            if snippet.is_empty() {
+                continue;
+            }
+            if digest.len() + snippet.len() > 2_400 {
+                digest.push_str("- … (earlier turns omitted)\n");
+                break;
+            }
+            digest.push_str("- ");
+            digest.push_str(role);
+            digest.push_str(": ");
+            digest.push_str(&snippet);
+            digest.push('\n');
+        }
+        if digest.trim().is_empty() {
+            digest = "- Earlier conversation turns compacted to fit context window.".to_owned();
+        }
+        let tail = wire_messages.split_off(current_user_idx);
+        dropped_history = wire_messages.len();
+        wire_messages.clear();
+        wire_messages.push(ChatMessage::user(summary_prefix));
+        wire_messages.push(ChatMessage::assistant(digest.trim_end()));
+        wire_messages.extend(tail);
+    }
+
+    // Stage 3: If still >= 80% of window (e.g. huge tool outputs within the active turn),
+    // compact all but the latest 2 tool results aggressively, and cap any single giant tool
+    // payload that alone exceeds 35% of the window.
+    if estimate_wire_context_tokens(system_prompt, wire_messages, tool_count).saturating_mul(100)
+        / cap
+        >= AI_AUTO_COMPACT_TRIGGER_PCT
+    {
+        let tool_indices: Vec<usize> = wire_messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.role == shellune_ai::ChatRole::Tool).then_some(i))
+            .collect();
+        let keep_latest = 2usize;
+        let older_count = tool_indices.len().saturating_sub(keep_latest);
+        for &idx in &tool_indices[..older_count] {
+            if compact_tool_message_body(&mut wire_messages[idx], 100) {
+                compacted_tools += 1;
+            }
+        }
+        let max_single_tool_chars =
+            ((cap.saturating_mul(35) / 100).saturating_mul(3)).max(600) as usize;
+        for &idx in &tool_indices[older_count..] {
+            if wire_messages[idx].content.chars().count() > max_single_tool_chars
+                && compact_tool_message_body(&mut wire_messages[idx], max_single_tool_chars / 2)
+            {
+                compacted_tools += 1;
+            }
+        }
+    }
+
+    if compacted_tools == 0 && dropped_history == 0 {
+        return None;
+    }
+    let tokens_after = estimate_wire_context_tokens(system_prompt, wire_messages, tool_count);
+    Some(WireCompactReport {
+        compacted_tools,
+        dropped_history,
+        tokens_before: effective_before,
+        tokens_after,
+    })
+}
+
+/// Computes live context-window usage from persisted conversation messages that will
+/// be sent on the next turn, pending composer text, and attached context chips (R5).
 #[must_use]
 pub fn ai_context_budget_estimate(
     conv: Option<&AiConversation>,
@@ -2208,25 +2421,23 @@ pub fn ai_context_budget_estimate(
     window_tokens: u64,
 ) -> AiContextBudget {
     let history_tokens: u64 = conv.map_or(0, |c| {
-        let mut total = 0u64;
-        for msg in &c.messages {
-            total = total.saturating_add(estimate_tokens(&msg.content));
-            for rec in &msg.tool_records {
-                if let Some(input) = rec.input_summary.as_deref() {
-                    total = total.saturating_add(estimate_tokens(input));
-                }
-                if let Some(res) = rec.result_summary.as_deref() {
-                    total = total.saturating_add(estimate_tokens(res));
-                }
-            }
-        }
-        // If the most recent assistant message reported provider input+output tokens
-        // larger than our rough text estimate, use it as a more accurate floor.
-        if let Some(reported) = c
+        let start = c
             .messages
+            .len()
+            .saturating_sub(CONTEXT_HISTORY_WINDOW_TURNS);
+        let active_slice = &c.messages[start..];
+        let mut total = 0u64;
+        for msg in active_slice {
+            total = total.saturating_add(estimate_tokens(&msg.content));
+        }
+        // Only treat a provider-reported `total_units` as a single-request context floor
+        // when that turn had no tool calls; multi-round tool turns store the cumulative
+        // sum across all rounds, which would otherwise over-report context occupancy.
+        if let Some(reported) = active_slice
             .iter()
             .rev()
-            .find_map(|m| m.usage.map(|u| u.total_units))
+            .find_map(|m| m.tool_records.is_empty().then_some(m.usage).flatten())
+            .map(|u| u.total_units)
         {
             total = total.max(reported);
         }
@@ -2237,7 +2448,13 @@ pub fn ai_context_budget_estimate(
     let pending_context_tokens = if context.is_empty() {
         0
     } else {
-        estimate_tokens(&assemble_user_prompt("", context, redact))
+        let text_tokens = estimate_tokens(&assemble_user_prompt("", context, redact));
+        let image_tokens: u64 = context
+            .images()
+            .iter()
+            .map(shellune_ai::ImageAttachment::estimated_tokens)
+            .sum();
+        text_tokens.saturating_add(image_tokens)
     };
     let used_tokens = history_tokens
         .saturating_add(pending_prompt_tokens)
@@ -2403,6 +2620,11 @@ fn chips_same_identity(a: &ContextChip, b: &ContextChip) -> bool {
                 && x.summary == y.summary
         }
         (ContextChip::Snippet(x), ContextChip::Snippet(y)) => x.name == y.name && x.body == y.body,
+        (ContextChip::Image(x), ContextChip::Image(y)) => {
+            x.media_type == y.media_type
+                && x.byte_len == y.byte_len
+                && x.base64_data == y.base64_data
+        }
         _ => false,
     }
 }
@@ -2751,5 +2973,138 @@ mod tests {
         assert_eq!(plan.steps[0].status, AiPlanStepStatus::Completed);
         assert_eq!(plan.steps[1].status, AiPlanStepStatus::Skipped);
         assert_eq!(plan.steps[2].status, AiPlanStepStatus::Skipped);
+    }
+
+    #[test]
+    fn auto_wire_compaction_shrinks_overflowing_tool_loops_and_avoids_cumulative_usage_inflation() {
+        // 1. Multi-round tool calls track cumulative billed usage separately from single-round
+        //    context occupancy so a 10-round turn never inflates the next-turn context meter.
+        let provider = AiProviderConfig::new(
+            "Test",
+            AiProtocol::OpenAiCompatible,
+            "https://api.openai.com/v1",
+            "gpt-5",
+            false,
+            false,
+        )
+        .expect("provider");
+        let mut stream = AiStreamState::new(
+            1,
+            Arc::new(AtomicBool::new(false)),
+            "conv-usage".to_owned(),
+            "global".to_owned(),
+            None,
+            provider,
+            "gpt-5".to_owned(),
+            None,
+            true,
+            String::new(),
+            Vec::new(),
+        );
+        for round in 0..10u64 {
+            stream.add_usage(AiTokenUsage {
+                input_tokens: 35_000 + round * 1_000,
+                output_tokens: 500,
+                total_tokens: 35_500 + round * 1_000,
+            });
+        }
+        assert_eq!(
+            stream.accumulated_usage.expect("accumulated").total_tokens,
+            400_000
+        );
+        assert_eq!(
+            stream.last_round_usage.expect("last round").total_tokens,
+            44_500
+        );
+
+        let mut conv = AiConversation {
+            id: "conv-usage".to_owned(),
+            scope: Some("global".to_owned()),
+            title: None,
+            provider_id: None,
+            model: None,
+            assistant_mode: None,
+            next_message_id: 2,
+            updated_unix: 100,
+            messages: Vec::new(),
+        };
+        conv.messages.push(shellune_storage::AiHistoryMessage::user(
+            "Check agents",
+            100,
+        ));
+        conv.messages.push(
+            shellune_storage::AiHistoryMessage::assistant("All checked.", 101, false)
+                .with_tool_records(vec![shellune_storage::AiStoredToolRecord {
+                    tool_name: "read_terminal_output".to_owned(),
+                    target: Some("tencent-cn".to_owned()),
+                    status: "ok".to_owned(),
+                    input_summary: None,
+                    result_summary: Some("ok".to_owned()),
+                    redacted: false,
+                    duration_ms: Some(0),
+                }])
+                .with_usage(shellune_storage::AiStoredUsage {
+                    input_units: 395_000,
+                    output_units: 5_000,
+                    total_units: 400_000,
+                }),
+        );
+        let budget =
+            ai_context_budget_estimate(Some(&conv), "", &ExplicitContext::new(), true, 400_000);
+        assert!(
+            budget.percent < 10,
+            "multi-round cumulative billed usage must not inflate next-turn context budget: {budget:?}"
+        );
+
+        // 2. Automatic wire compaction shrinks verbose older tool outputs and folds prior history
+        //    while keeping every tool_call_id paired and the latest 4 tool outputs intact.
+        let mut wire = vec![
+            ChatMessage::user("Old question 1 ".repeat(60)),
+            ChatMessage::assistant("Old answer 1 ".repeat(60)),
+            ChatMessage::user("Old question 2 ".repeat(60)),
+            ChatMessage::assistant("Old answer 2 ".repeat(60)),
+            ChatMessage::user("Current troubleshooting request"),
+        ];
+        for i in 0..6 {
+            let call_id = format!("call_{i}");
+            wire.push(ChatMessage::assistant_with_tool_calls(
+                String::new(),
+                vec![AiToolCall::new(&call_id, "read_terminal_output", "{}")],
+            ));
+            wire.push(ChatMessage::tool_result(
+                &call_id,
+                Some("read_terminal_output".to_owned()),
+                format!("LINE-{i}: {}", "x".repeat(2_000)),
+                false,
+            ));
+        }
+        let report = compact_wire_messages_for_window(
+            "You are a terminal assistant.",
+            &mut wire,
+            4,
+            4_500,
+            None,
+            "Compacted conversation summary (earlier turns):",
+        )
+        .expect("compaction should trigger above 80% of window");
+        assert!(report.compacted_tools >= 2, "{report:?}");
+        assert!(report.dropped_history >= 4, "{report:?}");
+        assert!(
+            report.tokens_after < report.tokens_before,
+            "compaction must reduce wire token footprint: {report:?}"
+        );
+        // Every tool call remains paired with its tool_result.
+        let tool_ids: Vec<&str> = wire
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(
+            tool_ids,
+            vec!["call_0", "call_1", "call_2", "call_3", "call_4", "call_5"]
+        );
+        // Prior-turn history begins with User followed by Assistant digest.
+        assert_eq!(wire[0].role, shellune_ai::ChatRole::User);
+        assert_eq!(wire[1].role, shellune_ai::ChatRole::Assistant);
+        assert_eq!(wire[2].role, shellune_ai::ChatRole::User);
     }
 }

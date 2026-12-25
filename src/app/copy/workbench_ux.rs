@@ -107,10 +107,17 @@ locale_table! {
         ai_attach_menu: "Attach context", "附加上下文";
         ai_context_usage: "Context ~{used} / {limit} ({pct}%)", "上下文约 {used} / {limit}（{pct}%）";
         ai_context_usage_warn: "Context nearing limit ({pct}%)", "上下文接近上限（{pct}%）";
+        ai_context_click_compact: "Click to summarize & compact", "点击总结并压缩上下文";
+        ai_auto_compacted_wire: "Context nearing limit — compacted earlier tool output automatically.", "上下文接近上限，已自动压缩较早的工具输出与历史。";
+        ai_slash_compact_desc: "Summarize earlier turns and compact context", "总结较早轮次并压缩上下文";
         ai_context_attached_count: "{count} attached", "已附加 {count} 项";
         ai_file_binary_rejected: "Binary files cannot be attached as text context.", "二进制文件不可作为文本上下文附加。";
         ai_file_truncated_notice: "File truncated to stay within context budget.", "文件已截断以控制上下文占用。";
         ai_file_too_large: "File exceeds the maximum attachment size.", "文件超出允许附加的大小上限。";
+        ai_image_pasted_label: "Image", "图片";
+        ai_image_too_large: "Image exceeds the 8 MiB attachment limit.", "图片超出 8 MiB 附件大小上限。";
+        ai_image_limit_reached: "At most {max} images can be attached per message.", "单条消息最多可附加 {max} 张图片。";
+        ai_image_invalid: "Could not decode clipboard image.", "无法解析剪贴板中的图片。";
         ai_monitor_unavailable: "No active monitor data for the current session.", "当前会话暂无可用的监控快照。";
         ai_chip_preview_redacted: "Preview redacted context", "预览脱敏上下文";
         ai_chip_remove: "Remove attachment", "移除附件";

@@ -3042,3 +3042,74 @@ fn file_monitor_and_snippet_chips_flow_through_stream_chat_with_redaction() {
     assert!(body.contains("System Monitor Snapshot"), "{body}");
     assert!(body.contains("Check Nginx"), "{body}");
 }
+
+#[test]
+fn multimodal_image_attachments_serialize_for_openai_responses_and_anthropic() {
+    let img = crate::ImageAttachment {
+        media_type: "image/png".to_owned(),
+        base64_data: "iVBORw0KGgo=".to_owned(),
+        width: Some(64),
+        height: Some(32),
+        byte_len: 8,
+        label: Some("Screenshot".to_owned()),
+    };
+    let req = ChatRequest::new("").with_history(vec![
+        ChatMessage::user("What is wrong in this terminal?").with_images(vec![img]),
+    ]);
+
+    // 1. OpenAI Chat Completions
+    let openai = AiProviderConfig::new(
+        "OpenAI",
+        AiProtocol::OpenAiCompatible,
+        "https://api.openai.com/v1",
+        "gpt-5",
+        false,
+        false,
+    )
+    .expect("provider");
+    let openai_body = AiClient::build_payload(&openai, &req).expect("openai payload");
+    let openai_content = &openai_body["messages"][1]["content"];
+    assert_eq!(openai_content[0]["type"], "text");
+    assert_eq!(openai_content[1]["type"], "image_url");
+    assert_eq!(
+        openai_content[1]["image_url"]["url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+
+    // 2. OpenAI Responses API
+    let responses = AiProviderConfig::new(
+        "Responses",
+        AiProtocol::OpenAiResponses,
+        "https://api.openai.com/v1",
+        "gpt-5",
+        false,
+        false,
+    )
+    .expect("provider");
+    let resp_body = AiClient::build_payload(&responses, &req).expect("responses payload");
+    let resp_content = &resp_body["input"][0]["content"];
+    assert_eq!(resp_content[0]["type"], "input_text");
+    assert_eq!(resp_content[1]["type"], "input_image");
+    assert_eq!(
+        resp_content[1]["image_url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+
+    // 3. Anthropic Messages API
+    let anthropic = AiProviderConfig::new(
+        "Anthropic",
+        AiProtocol::Anthropic,
+        "https://api.anthropic.com",
+        "claude-sonnet-4-5",
+        false,
+        false,
+    )
+    .expect("provider");
+    let anth_body = AiClient::build_payload(&anthropic, &req).expect("anthropic payload");
+    let anth_content = &anth_body["messages"][0]["content"];
+    assert_eq!(anth_content[0]["type"], "image");
+    assert_eq!(anth_content[0]["source"]["type"], "base64");
+    assert_eq!(anth_content[0]["source"]["media_type"], "image/png");
+    assert_eq!(anth_content[0]["source"]["data"], "iVBORw0KGgo=");
+    assert_eq!(anth_content[1]["type"], "text");
+}

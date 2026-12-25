@@ -3932,3 +3932,129 @@ async fn t6_a2_ai_compact_odd_alternation_send_block_and_ext_mcp_mute_enforcemen
         "per-server muted External MCP must deny tool execution even on AlwaysAllow servers"
     );
 }
+
+#[gpui::test]
+async fn ai_context_budget_click_and_slash_compact_work_for_short_heavy_threads(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole;
+
+    let (view, cx) = remote_view(cx);
+    let _session = live_remote(cx, &view);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+    click(cx, "ai.side.expand");
+    redraw(cx);
+
+    let conv_id = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for i in 0..3 {
+                view.ai_push_history_for_test(
+                    &conv_id,
+                    AiMessageRole::User,
+                    &format!("Heavy turn {i}: {}", "log-line ".repeat(40)),
+                    cx,
+                );
+                view.ai_push_history_for_test(
+                    &conv_id,
+                    AiMessageRole::Assistant,
+                    &format!("Analysis {i}: {}", "detail ".repeat(40)),
+                    cx,
+                );
+            }
+            view.set_ai_compact_mock_result_for_test(Some(Ok(
+                "- Compacted earlier heavy turns into a short digest".to_owned(),
+            )));
+            cx.notify();
+        });
+    });
+    redraw(cx);
+
+    assert!(
+        cx.debug_bounds("ai.context.budget").is_some(),
+        "context budget meter must render even with < 20 messages"
+    );
+    click(cx, "ai.context.budget");
+    redraw(cx);
+
+    let compacted = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
+    assert_eq!(
+        compacted.len(),
+        4,
+        "clicking context budget meter must compact 6-message thread down to summary pair + last turn"
+    );
+    assert_eq!(compacted[0].role, AiMessageRole::User);
+    assert_eq!(compacted[1].role, AiMessageRole::Assistant);
+    assert!(
+        compacted[1]
+            .content
+            .contains("Compacted earlier heavy turns"),
+        "{:?}",
+        compacted[1].content
+    );
+}
+
+#[gpui::test]
+async fn ai_composer_pastes_clipboard_image_as_chip_and_renders_preview(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let _session = live_remote(cx, &view);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+
+    // Build a valid 4x4 PNG image and place it on the test clipboard.
+    let rgba = image::RgbaImage::from_pixel(4, 4, image::Rgba([0x33, 0x66, 0x99, 0xff]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    let gpui_img = gpui::Image::from_bytes(gpui::ImageFormat::Png, png);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&gpui_img));
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.ai_attach_pasted_image(gpui_img.clone(), cx);
+        });
+    });
+    redraw(cx);
+
+    let chips = cx.update(|_window, app| view.read(app).ai_context_for_test().chips().to_vec());
+    assert_eq!(
+        chips.len(),
+        1,
+        "pasted image must attach one ContextChip::Image"
+    );
+    match &chips[0] {
+        shellune_ai::ContextChip::Image(att) => {
+            assert_eq!(att.media_type, "image/png");
+            assert_eq!(att.width, Some(4));
+            assert_eq!(att.height, Some(4));
+            assert!(!att.base64_data.is_empty());
+        }
+        other => panic!("expected ContextChip::Image, got {other:?}"),
+    }
+    assert!(
+        cx.debug_bounds("ai.chip.0").is_some(),
+        "pasted image chip must render in composer"
+    );
+    click(cx, "ai.chip.0");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("ai.chip.preview_card").is_some(),
+        "clicking image chip must open image preview card"
+    );
+}

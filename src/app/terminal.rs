@@ -2739,9 +2739,13 @@ struct ShellInputLine {
     in_comment: bool,
     paren_depth: u16,
     brace_depth: u16,
+    if_depth: u16,
+    loop_depth: u16,
+    case_depth: u16,
     trailing_continuation: bool,
     pending_amp: bool,
     pending_lt: bool,
+    just_saw_double_lt: bool,
     has_heredoc: bool,
     saw_token_char: bool,
     requires_prompt: bool,
@@ -2757,9 +2761,13 @@ impl Default for ShellInputLine {
             in_comment: false,
             paren_depth: 0,
             brace_depth: 0,
+            if_depth: 0,
+            loop_depth: 0,
+            case_depth: 0,
             trailing_continuation: false,
             pending_amp: false,
             pending_lt: false,
+            just_saw_double_lt: false,
             has_heredoc: false,
             saw_token_char: false,
             requires_prompt: false,
@@ -2768,18 +2776,75 @@ impl Default for ShellInputLine {
 }
 
 impl ShellInputLine {
-    const OPENERS: &'static [&'static str] = &[
-        "if", "then", "else", "elif", "for", "foreach", "select", "do", "case", "while", "until",
-        "function", "coproc", "repeat", "switch", "begin", "try", "time",
+    const KEYWORDS: &'static [&'static str] = &[
+        "if", "then", "else", "elif", "fi", "for", "foreach", "select", "do", "done", "case",
+        "esac", "while", "until", "function", "coproc", "repeat", "switch", "begin", "try", "time",
     ];
 
     fn flush_command_word(&mut self) {
         if self.at_command_pos {
             if let Some(word) = self.keyword_prefix
                 && !word.is_empty()
-                && Self::OPENERS.contains(&word)
+                && Self::KEYWORDS.contains(&word)
             {
-                self.requires_prompt = true;
+                match word {
+                    "time" => {
+                        // Single-line pipeline timing prefix; next word is still command position.
+                        self.start_command_position();
+                        return;
+                    }
+                    "if" => {
+                        self.if_depth = self.if_depth.saturating_add(1);
+                        self.start_command_position();
+                        return;
+                    }
+                    "then" | "else" | "elif" => {
+                        if self.if_depth == 0 {
+                            self.requires_prompt = true;
+                        } else {
+                            self.start_command_position();
+                            return;
+                        }
+                    }
+                    "fi" => {
+                        if self.if_depth == 0 {
+                            self.requires_prompt = true;
+                        } else {
+                            self.if_depth -= 1;
+                        }
+                    }
+                    "for" | "select" | "while" | "until" => {
+                        self.loop_depth = self.loop_depth.saturating_add(1);
+                    }
+                    "do" => {
+                        if self.loop_depth == 0 {
+                            self.requires_prompt = true;
+                        } else {
+                            self.start_command_position();
+                            return;
+                        }
+                    }
+                    "done" => {
+                        if self.loop_depth == 0 {
+                            self.requires_prompt = true;
+                        } else {
+                            self.loop_depth -= 1;
+                        }
+                    }
+                    "case" => {
+                        self.case_depth = self.case_depth.saturating_add(1);
+                    }
+                    "esac" => {
+                        if self.case_depth == 0 {
+                            self.requires_prompt = true;
+                        } else {
+                            self.case_depth -= 1;
+                        }
+                    }
+                    _ => {
+                        self.requires_prompt = true;
+                    }
+                }
             }
             if self.saw_token_char {
                 self.at_command_pos = false;
@@ -2792,6 +2857,18 @@ impl ShellInputLine {
         self.at_command_pos = true;
         self.keyword_prefix = Some("");
         self.saw_token_char = false;
+    }
+
+    fn has_open_structure(&self) -> bool {
+        self.escape_next
+            || self.quote != ShellQuoteState::None
+            || self.paren_depth > 0
+            || self.brace_depth > 0
+            || self.if_depth > 0
+            || self.loop_depth > 0
+            || self.case_depth > 0
+            || self.trailing_continuation
+            || self.has_heredoc
     }
 
     fn observe(&mut self, bytes: &[u8]) {
@@ -2810,7 +2887,9 @@ impl ShellInputLine {
         } else {
             (bytes, None)
         };
-        for byte in body.iter().copied().chain(submit) {
+        let total_len = body.len() + usize::from(submit.is_some());
+        for (idx, byte) in body.iter().copied().chain(submit).enumerate() {
+            let is_last = idx + 1 == total_len;
             if self.requires_prompt {
                 return;
             }
@@ -2823,13 +2902,24 @@ impl ShellInputLine {
 
             if matches!(byte, b'\r' | b'\n') {
                 self.flush_command_word();
-                let incomplete = self.escape_next
-                    || self.quote != ShellQuoteState::None
-                    || self.paren_depth > 0
-                    || self.brace_depth > 0
-                    || self.trailing_continuation
-                    || self.has_heredoc;
-                if self.requires_prompt || incomplete {
+                self.in_comment = false;
+                if self.escape_next && !is_last {
+                    // Line-continuation backslash followed by another line in the same submission.
+                    self.escape_next = false;
+                    continue;
+                }
+                if !is_last && self.has_open_structure() {
+                    // Inside a multi-line submitted block (e.g. `if ...\nthen\n...\nfi\r`),
+                    // keep parsing subsequent lines of this submission before judging completion.
+                    if self.quote == ShellQuoteState::None {
+                        self.start_command_position();
+                    }
+                    continue;
+                }
+                if is_last && self.has_heredoc && heredocs_closed_in_submission(body) {
+                    self.has_heredoc = false;
+                }
+                if self.requires_prompt || self.has_open_structure() {
                     self.requires_prompt = true;
                 } else {
                     *self = Self::default();
@@ -2878,6 +2968,7 @@ impl ShellInputLine {
                 self.escape_next = false;
                 self.pending_amp = false;
                 self.pending_lt = false;
+                self.just_saw_double_lt = false;
                 self.trailing_continuation = false;
                 self.saw_token_char = true;
                 self.keyword_prefix = None;
@@ -2887,10 +2978,22 @@ impl ShellInputLine {
             // Detect `<<` heredoc vs `<<<` here-string: a second `<` marks a
             // heredoc; a third `<` immediately after turns it into a single-line
             // here-string unless another heredoc already appeared earlier.
+            if self.just_saw_double_lt {
+                self.just_saw_double_lt = false;
+                if byte == b'<' {
+                    self.has_heredoc = false;
+                    self.trailing_continuation = false;
+                    self.saw_token_char = true;
+                    self.keyword_prefix = None;
+                    continue;
+                }
+            }
             if self.pending_lt {
                 self.pending_lt = false;
                 if byte == b'<' {
+                    let had_prior_heredoc = self.has_heredoc;
                     self.has_heredoc = true;
+                    self.just_saw_double_lt = !had_prior_heredoc;
                     self.trailing_continuation = false;
                     self.saw_token_char = true;
                     self.keyword_prefix = None;
@@ -2964,6 +3067,11 @@ impl ShellInputLine {
                 b')' => {
                     self.flush_command_word();
                     if self.paren_depth == 0 {
+                        if self.case_depth > 0 {
+                            self.trailing_continuation = false;
+                            self.start_command_position();
+                            continue;
+                        }
                         self.requires_prompt = true;
                         return;
                     }
@@ -3006,7 +3114,7 @@ impl ShellInputLine {
                         && let Some(prefix) = self.keyword_prefix
                     {
                         if byte.is_ascii_alphabetic() {
-                            self.keyword_prefix = Self::OPENERS.iter().find_map(|word| {
+                            self.keyword_prefix = Self::KEYWORDS.iter().find_map(|word| {
                                 (word.starts_with(prefix)
                                     && word.as_bytes().get(prefix.len())
                                         == Some(&byte.to_ascii_lowercase()))
@@ -3020,6 +3128,78 @@ impl ShellInputLine {
             }
         }
     }
+}
+
+/// Returns `true` when every `<<DELIM` / `<<-DELIM` / `<<'DELIM'` heredoc opened
+/// inside a single submitted multi-line command buffer is closed by a matching
+/// terminator line later in the same buffer.
+fn heredocs_closed_in_submission(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let lines: Vec<&str> = text.split(['\n', '\r']).collect();
+    if lines.len() < 2 {
+        return false;
+    }
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut saw_any = false;
+    let mut line_idx = 0usize;
+    while line_idx < lines.len() {
+        let line = lines[line_idx];
+        line_idx += 1;
+        if let Some((delim, strip_tabs)) = pending.first() {
+            let candidate = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if candidate == delim {
+                pending.remove(0);
+            }
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] == b'<' && bytes[i + 1] == b'<' {
+                if bytes.get(i + 2) == Some(&b'<') {
+                    // `<<<` here-string, not a heredoc.
+                    i += 3;
+                    continue;
+                }
+                i += 2;
+                let strip_tabs = if bytes.get(i) == Some(&b'-') {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                let mut delim = String::new();
+                while i < bytes.len()
+                    && !matches!(bytes[i], b' ' | b'\t' | b';' | b'|' | b'&' | b'>' | b'<')
+                {
+                    let b = bytes[i];
+                    if matches!(b, b'\'' | b'"' | b'\\') {
+                        i += 1;
+                        continue;
+                    }
+                    delim.push(b as char);
+                    i += 1;
+                }
+                if delim.is_empty() {
+                    return false;
+                }
+                saw_any = true;
+                pending.push((delim, strip_tabs));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    saw_any && pending.is_empty()
 }
 
 /// Only metadata is retained, never keystrokes or credentials.
@@ -9769,7 +9949,44 @@ impl TerminalPane {
     ///
     /// `text` must already be free of trailing line breaks; the one break this sends is
     /// the submit that running asks for, and nothing else adds another.
+    ///
+    /// For clean single-line commands being executed immediately (`execute == true`),
+    /// send raw encoded text + `\r` without bracketed-paste wrappers so PSReadLine
+    /// (PowerShell 7), readline, and minimal shells never swallow the trailing Enter
+    /// or leave the command unexecuted at the prompt. Multi-line executions under
+    /// bracketed paste send the bracketed paste payload first and `\r` in a separate
+    /// write while recording one logical submission.
     fn write_snippet(&mut self, text: &str, execute: bool, cx: &mut Context<Self>) -> bool {
+        if execute {
+            let clean_single_line =
+                !text.contains(['\r', '\n']) && !text.bytes().any(|b| b < 0x20 || b == 0x7f);
+            if clean_single_line {
+                let mut bytes = shellune_terminal::encode_text(text);
+                bytes.push(b'\r');
+                return self.write_input(&bytes, cx);
+            }
+            if self.core.mode().contains(TermMode::BRACKETED_PASTE) && self.serial.is_none() {
+                let paste_bytes = encode_paste(text, self.core.mode());
+                if paste_bytes.is_empty() || !self.state.accepts_input() {
+                    return false;
+                }
+                self.skip_remote_bootstrap(cx);
+                self.wake_cursor(cx);
+                self.reveal_input(cx);
+                self.flush_protocol_writes(cx);
+                if self.protocol_input_barrier() {
+                    return false;
+                }
+                let accepted = self.write(&paste_bytes, cx) && self.write(b"\r", cx);
+                if accepted {
+                    let mut combined = paste_bytes;
+                    combined.push(b'\r');
+                    self.record_accepted_input(&combined);
+                    self.core.note_command_input(&combined);
+                }
+                return accepted;
+            }
+        }
         let mut bytes = encode_paste(text, self.core.mode());
         if execute {
             bytes.push(b'\r');

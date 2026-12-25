@@ -326,7 +326,22 @@ fn build_openai_messages(
         match msg.role {
             ChatRole::System => {}
             ChatRole::User => {
-                if !msg.content.trim().is_empty() {
+                if !msg.images.is_empty() {
+                    let mut parts = Vec::with_capacity(msg.images.len() + 1);
+                    if !msg.content.trim().is_empty() {
+                        parts.push(json!({ "type": "text", "text": msg.content }));
+                    }
+                    for img in &msg.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": img.data_url() },
+                        }));
+                    }
+                    messages.push(json!({
+                        "role": "user",
+                        "content": parts,
+                    }));
+                } else if !msg.content.trim().is_empty() {
                     messages.push(wire_message(ChatRole::User, msg.content.clone()));
                 }
             }
@@ -394,7 +409,22 @@ fn build_responses_input(
         match msg.role {
             ChatRole::System => {}
             ChatRole::User => {
-                if !msg.content.trim().is_empty() {
+                if !msg.images.is_empty() {
+                    let mut parts = Vec::with_capacity(msg.images.len() + 1);
+                    if !msg.content.trim().is_empty() {
+                        parts.push(json!({ "type": "input_text", "text": msg.content }));
+                    }
+                    for img in &msg.images {
+                        parts.push(json!({
+                            "type": "input_image",
+                            "image_url": img.data_url(),
+                        }));
+                    }
+                    items.push(json!({
+                        "role": "user",
+                        "content": parts,
+                    }));
+                } else if !msg.content.trim().is_empty() {
                     items.push(wire_message(ChatRole::User, msg.content.clone()));
                 }
             }
@@ -477,6 +507,39 @@ fn push_anthropic_tool_result(messages: &mut Vec<Value>, block: Value) {
     }));
 }
 
+fn push_anthropic_user_blocks(messages: &mut Vec<Value>, new_blocks: Vec<Value>) {
+    if new_blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some("user")
+    {
+        match last.get_mut("content") {
+            Some(Value::Array(blocks)) => {
+                blocks.extend(new_blocks);
+                return;
+            }
+            Some(Value::String(existing)) => {
+                let text = std::mem::take(existing);
+                let mut blocks = Vec::with_capacity(new_blocks.len() + 1);
+                if !text.trim().is_empty() {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+                blocks.extend(new_blocks);
+                if let Some(obj) = last.as_object_mut() {
+                    obj.insert("content".to_owned(), Value::Array(blocks));
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": new_blocks,
+    }));
+}
+
 fn build_anthropic_messages(
     history: &[ChatMessage],
     current_user: &str,
@@ -486,7 +549,23 @@ fn build_anthropic_messages(
         match msg.role {
             ChatRole::System => {}
             ChatRole::User => {
-                if !msg.content.trim().is_empty() {
+                if !msg.images.is_empty() {
+                    let mut blocks = Vec::with_capacity(msg.images.len() + 1);
+                    for img in &msg.images {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.media_type,
+                                "data": img.base64_data,
+                            }
+                        }));
+                    }
+                    if !msg.content.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": msg.content }));
+                    }
+                    push_anthropic_user_blocks(&mut messages, blocks);
+                } else if !msg.content.trim().is_empty() {
                     push_anthropic_user_text(&mut messages, msg.content.clone());
                 }
             }

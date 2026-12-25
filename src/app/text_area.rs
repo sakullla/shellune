@@ -51,6 +51,7 @@ const FIND_MATCH_ALPHA: f32 = 0.26;
 const FIND_ACTIVE_MATCH_ALPHA: f32 = 0.54;
 
 type TabHandler = Box<dyn Fn(bool, &mut Window, &mut App) -> bool>;
+type PasteImageHandler = Box<dyn Fn(gpui::Image, &mut App)>;
 
 /// Lightweight Markdown formatting action applied to the active selection or caret (R5, R6).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -101,6 +102,8 @@ pub struct TextArea {
     focus: FocusHandle,
     /// Callback invoked on Shift+Tab so keyboard users can leave the multi-line editor.
     tab: Option<TabHandler>,
+    /// Optional callback invoked when the clipboard carries an image on Paste.
+    paste_image: Option<PasteImageHandler>,
     /// Whether the last submission rejected this area's value.
     invalid: bool,
     /// Whether the text renders in the monospace terminal font family (R6).
@@ -213,6 +216,7 @@ impl TextArea {
             placeholder: SharedString::default(),
             focus: cx.focus_handle(),
             tab: None,
+            paste_image: None,
             invalid: false,
             monospace: false,
             frameless: false,
@@ -308,6 +312,11 @@ impl TextArea {
     #[allow(dead_code)]
     pub fn on_tab(&mut self, tab: impl Fn(bool, &mut Window, &mut App) -> bool + 'static) {
         self.tab = Some(Box::new(tab));
+    }
+
+    /// Installs an image-paste handler invoked when the clipboard carries an image entry.
+    pub fn on_paste_image(&mut self, handler: impl Fn(gpui::Image, &mut App) + 'static) {
+        self.paste_image = Some(Box::new(handler));
     }
 
     /// The text as it is now.
@@ -532,7 +541,19 @@ impl TextArea {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(handler) = self.paste_image.as_ref()
+            && let Some(image) = item.entries().iter().find_map(|entry| match entry {
+                gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+                _ => None,
+            })
+        {
+            handler(image, cx);
+            return;
+        }
+        if let Some(text) = item.text() {
             self.marked = None;
             self.edit(cx, |model| model.insert_boundary(&text));
         }

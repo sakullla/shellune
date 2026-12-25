@@ -54,13 +54,14 @@ use super::notes::AI_MODAL_WIDTH;
 use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::ai_read_approval_risk;
 use crate::app::ai::{
-    AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState, AiContextBudget, AiFailureKind,
-    AiLastRequest, AiModelsFetchState, AiMultiFileApprovalBatch, AiMultiFileApprovalItem,
-    AiPendingOperation, AiPendingToolApproval, AiProviderEditor, AiProviderOriginal,
-    AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState, AiSurfaceMode,
-    AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
+    AI_AUTO_COMPACT_TRIGGER_PCT, AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState,
+    AiContextBudget, AiFailureKind, AiLastRequest, AiModelsFetchState, AiMultiFileApprovalBatch,
+    AiMultiFileApprovalItem, AiPendingOperation, AiPendingToolApproval, AiProviderEditor,
+    AiProviderOriginal, AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState,
+    AiSurfaceMode, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
     ai_context_budget_estimate, ai_error_looks_like_unsupported_tools, ai_tool_is_read_only,
-    default_base_url_for_protocol, estimate_tokens, filter_model_candidates, format_compact_tokens,
+    compact_wire_messages_for_window, default_base_url_for_protocol, estimate_tokens,
+    estimate_wire_context_tokens, filter_model_candidates, format_compact_tokens,
     format_conversation_markdown, is_protocol_default_base_url, new_draft_thread_id,
     parse_ai_mention_token, parse_optional_output_limit, strip_ai_mention_token,
 };
@@ -177,6 +178,8 @@ enum AiSlashKind {
     Prompt(String),
     /// Immediately attaches the active terminal's recent output lines.
     AttachRecentOutput,
+    /// Summarizes earlier turns and compacts the current conversation context.
+    CompactChat,
     /// Starts a new conversation thread in the current scope.
     NewChat,
     /// Prompts to clear the current conversation.
@@ -311,6 +314,7 @@ struct AiSlashCommand {
 
 fn ai_builtin_slash_commands(locale: copy::Locale) -> Vec<AiSlashCommand> {
     let strings = copy::ai_for(locale);
+    let wb = copy::workbench_ux::workbench_ux_for(locale);
     vec![
         AiSlashCommand {
             name: "explain".to_owned(),
@@ -341,6 +345,11 @@ fn ai_builtin_slash_commands(locale: copy::Locale) -> Vec<AiSlashCommand> {
             name: "attach".to_owned(),
             desc: strings.slash_attach_desc.to_owned(),
             kind: AiSlashKind::AttachRecentOutput,
+        },
+        AiSlashCommand {
+            name: "compact".to_owned(),
+            desc: wb.ai_slash_compact_desc.to_owned(),
+            kind: AiSlashKind::CompactChat,
         },
         AiSlashCommand {
             name: "new".to_owned(),
@@ -2324,6 +2333,7 @@ impl ShelluneView {
             .transcript_focus
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
+        let view_weak = cx.weak_entity();
         area.update(cx, |area, _cx| {
             area.on_tab(move |back, window, _app| {
                 if back {
@@ -2331,8 +2341,125 @@ impl ShelluneView {
                 }
                 back
             });
+            area.on_paste_image(move |image, app| {
+                let _ = view_weak.update(app, |view, cx| {
+                    view.ai_attach_pasted_image(image, cx);
+                });
+            });
         });
         self.ai_panel.prompt = Some(area);
+    }
+
+    /// Decodes a clipboard image and attaches it to the active AI conversation as a
+    /// multimodal [`shellune_ai::ContextChip::Image`] pill.
+    pub(crate) fn ai_attach_pasted_image(&mut self, image: gpui::Image, cx: &mut Context<Self>) {
+        use base64::Engine as _;
+        use image::ImageDecoder as _;
+
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let existing_images = self
+            .ai_panel
+            .context
+            .chips()
+            .iter()
+            .filter(|c| matches!(c, ContextChip::Image(_)))
+            .count();
+        if existing_images >= shellune_ai::MAX_IMAGES_PER_TURN {
+            self.toast(
+                Tone::Warning,
+                copy::fill(
+                    wb.ai_image_limit_reached,
+                    &[("max", &shellune_ai::MAX_IMAGES_PER_TURN.to_string())],
+                ),
+                None,
+                cx,
+            );
+            return;
+        }
+        let Some(raster_fmt) = (match image.format {
+            gpui::ImageFormat::Png => Some(image::ImageFormat::Png),
+            gpui::ImageFormat::Jpeg => Some(image::ImageFormat::Jpeg),
+            gpui::ImageFormat::Webp => Some(image::ImageFormat::WebP),
+            gpui::ImageFormat::Gif => Some(image::ImageFormat::Gif),
+            gpui::ImageFormat::Bmp => Some(image::ImageFormat::Bmp),
+            gpui::ImageFormat::Tiff => Some(image::ImageFormat::Tiff),
+            gpui::ImageFormat::Svg => None,
+        }) else {
+            self.toast(Tone::Warning, wb.ai_image_invalid, None, cx);
+            return;
+        };
+        let Ok(decoder) = image::ImageReader::with_format(
+            std::io::Cursor::new(image.bytes.as_slice()),
+            raster_fmt,
+        )
+        .into_decoder() else {
+            self.toast(Tone::Warning, wb.ai_image_invalid, None, cx);
+            return;
+        };
+        let (orig_w, orig_h) = decoder.dimensions();
+        if orig_w == 0 || orig_h == 0 {
+            self.toast(Tone::Warning, wb.ai_image_invalid, None, cx);
+            return;
+        }
+        // Keep native PNG/JPEG/WebP/GIF bytes directly when within bounds; normalize
+        // BMP/TIFF (or oversized images) to PNG so every vision API accepts them.
+        let (media_type, encoded_bytes, final_w, final_h) = match image.format {
+            gpui::ImageFormat::Png
+                if image.bytes.len() <= shellune_ai::MAX_IMAGE_ATTACHMENT_BYTES =>
+            {
+                ("image/png", image.bytes.clone(), orig_w, orig_h)
+            }
+            gpui::ImageFormat::Jpeg
+                if image.bytes.len() <= shellune_ai::MAX_IMAGE_ATTACHMENT_BYTES =>
+            {
+                ("image/jpeg", image.bytes.clone(), orig_w, orig_h)
+            }
+            gpui::ImageFormat::Webp
+                if image.bytes.len() <= shellune_ai::MAX_IMAGE_ATTACHMENT_BYTES =>
+            {
+                ("image/webp", image.bytes.clone(), orig_w, orig_h)
+            }
+            gpui::ImageFormat::Gif
+                if image.bytes.len() <= shellune_ai::MAX_IMAGE_ATTACHMENT_BYTES =>
+            {
+                ("image/gif", image.bytes.clone(), orig_w, orig_h)
+            }
+            _ => {
+                let Ok(mut dyn_img) = image::DynamicImage::from_decoder(decoder) else {
+                    self.toast(Tone::Warning, wb.ai_image_invalid, None, cx);
+                    return;
+                };
+                if orig_w > 2048 || orig_h > 2048 {
+                    dyn_img = dyn_img.resize(2048, 2048, image::imageops::FilterType::Triangle);
+                }
+                let (w, h) = (dyn_img.width(), dyn_img.height());
+                let mut png = Vec::new();
+                if dyn_img
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .is_err()
+                {
+                    self.toast(Tone::Warning, wb.ai_image_invalid, None, cx);
+                    return;
+                }
+                ("image/png", png, w, h)
+            }
+        };
+        if encoded_bytes.len() > shellune_ai::MAX_IMAGE_ATTACHMENT_BYTES {
+            self.toast(Tone::Warning, wb.ai_image_too_large, None, cx);
+            return;
+        }
+        let base64_data = base64::engine::general_purpose::STANDARD.encode(&encoded_bytes);
+        let attachment = shellune_ai::ImageAttachment {
+            media_type: media_type.to_owned(),
+            base64_data,
+            width: Some(final_w),
+            height: Some(final_h),
+            byte_len: encoded_bytes.len(),
+            label: Some(wb.ai_image_pasted_label.to_owned()),
+        };
+        self.ai_panel
+            .push_context_chip_dedup(ContextChip::Image(attachment));
+        cx.notify();
     }
 
     /// Closes any drop-down the AI panel opened.
@@ -2410,6 +2537,14 @@ impl ShelluneView {
                     window.focus(area.read(cx).focus_handle());
                 }
                 self.ai_attach_recent_terminal_output(cx);
+            }
+            AiSlashKind::CompactChat => {
+                if let Some(area) = self.ai_panel.prompt.clone() {
+                    area.update(cx, |area, cx| area.replace_all("", cx));
+                    window.focus(area.read(cx).focus_handle());
+                }
+                let conv_id = self.ai_conversation_id();
+                self.ai_summarize_and_compact(conv_id, cx);
             }
             AiSlashKind::NewChat => {
                 if let Some(area) = self.ai_panel.prompt.clone() {
@@ -3954,6 +4089,7 @@ impl ShelluneView {
         }
         self.ai_history.clear_conversation_messages(conv_id, now);
         self.ai_panel.turn_contexts.retain(|(c, _), _| c != conv_id);
+        self.ai_auto_compact_attempted.remove(conv_id);
         for msg in compacted {
             self.ai_history.push_message_in_scope(
                 conv_id.to_owned(),
@@ -4171,8 +4307,9 @@ impl ShelluneView {
         self.ai_panel.jump_to_bottom();
 
         let assembled_user = assemble_user_prompt(&prompt_text, &context, redact);
+        let images = context.images();
         let mut wire_messages = history;
-        wire_messages.push(ChatMessage::user(assembled_user));
+        wire_messages.push(ChatMessage::user(assembled_user).with_images(images));
         let system_prompt = self.ai_system_prompt_for(&scope, assistant_mode);
 
         let request_id = self.ai_panel.next_request_id;
@@ -4207,11 +4344,30 @@ impl ShelluneView {
             .get(&conv_id)
             .map(|s| self.ai_tool_specs_for_conversation(&conv_id, s.assistant_mode))
             .unwrap_or_default();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let mut notify_auto_compacted = false;
 
         let (request_id, cancel, provider, api_key, request) = {
             let Some(stream) = self.ai_panel.streams.get_mut(&conv_id) else {
                 return;
             };
+            let window_tokens = stream
+                .provider
+                .effective_context_window_tokens(Some(&stream.model_name));
+            if compact_wire_messages_for_window(
+                &stream.system_prompt,
+                &mut stream.wire_messages,
+                tools.len(),
+                window_tokens,
+                stream.last_round_usage.map(|u| u.total_tokens),
+                wb.ai_summarize_compact_prefix,
+            )
+            .is_some()
+            {
+                stream.last_round_usage = None;
+                stream.wire_compactions = stream.wire_compactions.saturating_add(1);
+                notify_auto_compacted = stream.wire_compactions == 1;
+            }
             stream.round_partial.clear();
             stream.running_tool = None;
             let req_id = self.ai_panel.next_request_id;
@@ -4236,6 +4392,9 @@ impl ShelluneView {
                 req,
             )
         };
+        if notify_auto_compacted {
+            self.toast(Tone::Info, wb.ai_auto_compacted_wire.to_owned(), None, cx);
+        }
 
         let queue = AiStreamQueue::new();
         let worker_queue = Arc::clone(&queue);
@@ -4618,6 +4777,18 @@ impl ShelluneView {
             let conversation = self.ai_conversation_id();
             self.ai_panel.sync_transcript(&conversation, slack);
             let _ = self.ai_panel.new_content();
+        }
+        if !cancelled && !self.ai_compact_busy.contains(conv_id) {
+            let budget = self.ai_context_budget_for(conv_id, cx);
+            if budget.percent >= AI_AUTO_COMPACT_TRIGGER_PCT
+                && let Some(conv) = self.ai_history.get(conv_id)
+                && ai_compact_split_index(&conv.messages).is_some()
+                && self.ai_auto_compact_attempted.get(conv_id).copied() != Some(conv.messages.len())
+            {
+                self.ai_auto_compact_attempted
+                    .insert(conv_id.to_owned(), conv.messages.len());
+                self.ai_summarize_and_compact(conv_id.to_owned(), cx);
+            }
         }
         cx.notify();
     }
@@ -10376,36 +10547,45 @@ impl ShelluneView {
             );
         }
         // Unified usage + live context-window budget meter at the far end beside Send (R5, R10).
-        // Rendering one combined pill (compact in narrow side panels, full `used / limit (pct%)`
-        // in wide/fullscreen views) keeps Send inside the 340px panel bounds.
+        // Always displays live context-window occupancy (never cumulative multi-round sums) and
+        // lets the user click directly to summarize & compact when idle with compactable history.
         let usage_indicator = usage_indicator.filter(|_| !compact);
-        let show_meter = !compact && (usage_indicator.is_some() || budget.used_tokens > 0);
+        let compact_busy = self.ai_compact_busy.contains(conversation);
+        let streaming_conv = self.ai_panel.is_streaming_conversation(conversation);
+        let can_compact_now = !compact_busy
+            && !streaming_conv
+            && self
+                .ai_history
+                .get(conversation)
+                .is_some_and(|c| ai_compact_split_index(&c.messages).is_some());
+        let show_meter =
+            !compact && (compact_busy || usage_indicator.is_some() || budget.used_tokens > 0);
         if show_meter {
-            let (display_text, tooltip_text) = match usage_indicator.as_ref() {
-                Some((count, detail)) => {
-                    let text = if mode.is_fullscreen() {
-                        budget_label
-                    } else if budget.is_warning() {
-                        format!("{count} ({}%)", budget.percent)
-                    } else {
-                        count.clone()
-                    };
-                    (text, format!("{budget_tooltip} · {detail}"))
-                }
-                None => {
-                    let text = if mode.is_fullscreen() {
-                        budget_label
-                    } else {
-                        format!(
-                            "{} ({}%)",
-                            format_compact_tokens(budget.used_tokens, true),
-                            budget.percent
-                        )
-                    };
-                    (text, budget_tooltip)
-                }
+            let context_text = if compact_busy {
+                wb.ai_summarize_compact_busy.to_owned()
+            } else if mode.is_fullscreen() {
+                budget_label
+            } else if budget.used_tokens > 0 {
+                format!(
+                    "{} ({}%)",
+                    format_compact_tokens(budget.used_tokens, !streaming_conv),
+                    budget.percent
+                )
+            } else if let Some((count, _)) = usage_indicator.as_ref() {
+                count.clone()
+            } else {
+                String::new()
             };
+            let mut tooltip_parts = vec![budget_tooltip];
+            if let Some((_, detail)) = usage_indicator.as_ref() {
+                tooltip_parts.push(detail.clone());
+            }
+            if can_compact_now {
+                tooltip_parts.push(wb.ai_context_click_compact.to_owned());
+            }
+            let tooltip_text = tooltip_parts.join(" · ");
             let has_thread_usage = usage_indicator.is_some();
+            let conv_for_compact = conversation.to_owned();
             bar = bar.child(
                 div()
                     .id("ai.context.budget")
@@ -10413,15 +10593,24 @@ impl ShelluneView {
                     .flex_none()
                     .ml_auto()
                     .px(metrics.scale(spacing::HAIRLINE))
+                    .rounded(metrics.radius_small())
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(budget_color))
+                    .when(can_compact_now, |el| {
+                        let hover_bg = theme::swatch(palette::SURFACE_HOVER);
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ai_summarize_and_compact(conv_for_compact.clone(), cx);
+                            }))
+                    })
                     .tooltip(components::tooltip(tooltip_text))
                     .child(
                         div()
                             .when(has_thread_usage, |el| {
                                 el.debug_selector(|| "ai.thread.usage".to_owned())
                             })
-                            .child(SharedString::from(display_text)),
+                            .child(SharedString::from(context_text)),
                     ),
             );
         }
@@ -10435,9 +10624,36 @@ impl ShelluneView {
         )
     }
 
-    /// Computes live context-window budget (history + pending composer prompt +
-    /// attached chips) against the selected provider/model window capacity (R5).
+    /// Computes live context-window budget against the selected provider/model window capacity (R5).
+    ///
+    /// While streaming, reflects the active in-flight wire context (plus the single latest round's
+    /// provider usage, never cumulative multi-round sums). When idle, reflects the messages that
+    /// will be sent on the next turn plus pending composer prompt and attached chips.
     pub(crate) fn ai_context_budget_for(&self, conversation: &str, cx: &App) -> AiContextBudget {
+        if let Some(stream) = self.ai_panel.streams.get(conversation) {
+            let window_tokens = stream
+                .provider
+                .effective_context_window_tokens(Some(&stream.model_name))
+                .max(1);
+            let tool_count = self
+                .ai_tool_specs_for_conversation(conversation, stream.assistant_mode)
+                .len();
+            let est_tokens = estimate_wire_context_tokens(
+                &stream.system_prompt,
+                &stream.wire_messages,
+                tool_count,
+            )
+            .saturating_add(estimate_tokens(&stream.partial));
+            let used_tokens = stream
+                .last_round_usage
+                .map_or(est_tokens, |u| est_tokens.max(u.total_tokens));
+            let percent = used_tokens.saturating_mul(100) / window_tokens;
+            return AiContextBudget {
+                used_tokens,
+                window_tokens,
+                percent: percent.min(999),
+            };
+        }
         let prompt_text = self
             .ai_panel
             .prompt
@@ -12324,6 +12540,22 @@ impl ShelluneView {
             } else {
                 palette::RAISED
             };
+            let image_thumb = match chip {
+                ContextChip::Image(img) => {
+                    use base64::Engine as _;
+                    let fmt = match img.media_type.as_str() {
+                        "image/jpeg" => gpui::ImageFormat::Jpeg,
+                        "image/webp" => gpui::ImageFormat::Webp,
+                        "image/gif" => gpui::ImageFormat::Gif,
+                        _ => gpui::ImageFormat::Png,
+                    };
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&img.base64_data)
+                        .ok()
+                        .map(|bytes| Arc::new(gpui::Image::from_bytes(fmt, bytes)))
+                }
+                _ => None,
+            };
             row = row.child(
                 div()
                     .id(("ai.chip.body", idx))
@@ -12348,6 +12580,13 @@ impl ShelluneView {
                             Some(idx)
                         };
                         cx.notify();
+                    }))
+                    .children(image_thumb.map(|img| {
+                        gpui::img(img)
+                            .w(metrics.small_icon_size())
+                            .h(metrics.small_icon_size())
+                            .rounded(metrics.radius_small())
+                            .object_fit(gpui::ObjectFit::Cover)
                     }))
                     .child(
                         div()
@@ -12397,6 +12636,22 @@ impl ShelluneView {
             let redact = self.ai_redact_context();
             let rendered = chip.render_block_with(redact);
             let redaction = self.ai_chip_redaction_row(preview_idx, chip, redact, cx);
+            let preview_image = match chip {
+                ContextChip::Image(img) => {
+                    use base64::Engine as _;
+                    let fmt = match img.media_type.as_str() {
+                        "image/jpeg" => gpui::ImageFormat::Jpeg,
+                        "image/webp" => gpui::ImageFormat::Webp,
+                        "image/gif" => gpui::ImageFormat::Gif,
+                        _ => gpui::ImageFormat::Png,
+                    };
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&img.base64_data)
+                        .ok()
+                        .map(|bytes| Arc::new(gpui::Image::from_bytes(fmt, bytes)))
+                }
+                _ => None,
+            };
             let char_count = rendered.chars().count();
             let line_count = rendered.lines().count().max(1);
             let excerpt = if char_count > AI_CHIP_PREVIEW_MAX_CHARS {
@@ -12406,13 +12661,19 @@ impl ShelluneView {
             } else {
                 rendered
             };
-            let size_label = copy::fill(
-                strings.chip_preview_size,
-                &[
-                    ("chars", &char_count.to_string()),
-                    ("lines", &line_count.to_string()),
-                ],
-            );
+            let size_label = match chip {
+                ContextChip::Image(img) => {
+                    let kb = img.byte_len.div_ceil(1024);
+                    format!("~{kb} KiB")
+                }
+                _ => copy::fill(
+                    strings.chip_preview_size,
+                    &[
+                        ("chars", &char_count.to_string()),
+                        ("lines", &line_count.to_string()),
+                    ],
+                ),
+            };
             container = container.child(
                 div()
                     .flex()
@@ -12465,7 +12726,23 @@ impl ShelluneView {
                             ),
                     )
                     .children(redaction)
-                    .child(
+                    .child(if let Some(img) = preview_image {
+                        div()
+                            .id("ai.chip.preview.body")
+                            .flex()
+                            .justify_center()
+                            .w_full()
+                            .max_h(metrics.scale(AI_CHIP_PREVIEW_MAX_HEIGHT))
+                            .overflow_hidden()
+                            .child(
+                                gpui::img(img)
+                                    .max_w_full()
+                                    .max_h(metrics.scale(AI_CHIP_PREVIEW_MAX_HEIGHT))
+                                    .object_fit(gpui::ObjectFit::Contain)
+                                    .rounded(px(radius::SMALL)),
+                            )
+                            .into_any_element()
+                    } else {
                         div()
                             .id("ai.chip.preview.body")
                             .w_full()
@@ -12476,8 +12753,9 @@ impl ShelluneView {
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .whitespace_normal()
-                            .child(SharedString::from(excerpt)),
-                    ),
+                            .child(SharedString::from(excerpt))
+                            .into_any_element()
+                    }),
             );
         }
 
@@ -21426,7 +21704,7 @@ fn ai_compact_split_index(messages: &[AiHistoryMessage]) -> Option<usize> {
     if messages.len() < 2 {
         return None;
     }
-    let keep_recent = (MAX_HISTORY_TURNS_SENT / 2).min(messages.len().saturating_sub(1));
+    let keep_recent = (messages.len() / 2).clamp(1, MAX_HISTORY_TURNS_SENT / 2);
     let raw_split = messages.len().saturating_sub(keep_recent).max(1);
     if let Some(offset) = messages[raw_split..]
         .iter()
@@ -21464,12 +21742,14 @@ fn build_chat_history(
             let msg_id = conv.message_id_at(msg_idx).unwrap_or(msg_idx as u64);
             match msg.role {
                 AiMessageRole::User => {
-                    let wire = turn_contexts
+                    let ctx = turn_contexts
                         .get(&(conv.id.clone(), msg_id))
-                        .filter(|ctx| !ctx.is_empty())
+                        .filter(|ctx| !ctx.is_empty());
+                    let wire = ctx
                         .map(|ctx| assemble_user_prompt(&msg.content, ctx, redact))
                         .unwrap_or_else(|| msg.content.clone());
-                    ChatMessage::user(wire)
+                    let images = ctx.map(ExplicitContext::images).unwrap_or_default();
+                    ChatMessage::user(wire).with_images(images)
                 }
                 AiMessageRole::Assistant => ChatMessage::assistant(msg.content.clone()),
             }
