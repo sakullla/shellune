@@ -1594,6 +1594,26 @@ async fn drag_tab_onto_terminal_edge_drop_zone_previews_and_merges_without_disco
         both_live,
         "neither session disconnected during drag-to-split"
     );
+
+    // Regression (T4-A1 P2): after a 2-to-1 drag-to-split leaves a single tab,
+    // tab_drag_suppress_click must not swallow the next click on the sole tab.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.select_for_test(Destination::Hosts, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Hosts
+    );
+    click(cx, "session.tab.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::LocalShells,
+        "first click on the sole remaining merged tab activates it immediately"
+    );
 }
 
 /// Broadcast spans multiple open tabs via a non-blocking inline bar + popover, marks
@@ -1686,6 +1706,260 @@ async fn cross_tab_non_blocking_broadcast_bar_badges_pause_and_auto_prune(cx: &m
         cx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
         0
     );
+}
+
+/// Cross-tab broadcast invariants (T4-A1 P1 regression):
+/// 1. Removing all panes of `anchor_tab` in a 3-tab broadcast clears badges & bar on that
+///    tab and re-anchors the remaining 2-tab group cleanly.
+/// 2. `Select all live` in `All open tabs` scope strips sessions from other active groups
+///    so no session ever belongs to two groups simultaneously.
+#[gpui::test]
+async fn cross_tab_broadcast_reanchors_on_anchor_removal_and_select_all_strips_other_groups(
+    cx: &mut TestAppContext,
+) {
+    let connect_new =
+        |cx: &mut VisualTestContext, view: &Entity<ShelluneView>, known: &[SessionId]| {
+            click(cx, "nav.hosts");
+            click(cx, "hosts.more.0");
+            click(cx, "host.menu.connect");
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.script_remote_attempt(
+                        vec![
+                            shellune_ssh::RemoteEvent::Connected,
+                            shellune_ssh::RemoteEvent::Data(b"ready\r\n$ ".to_vec()),
+                        ],
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| view.pump_remote_once(cx));
+            });
+            cx.run_until_parked();
+            cx.update(|_window, app| {
+                view.read(app)
+                    .workspace()
+                    .sessions()
+                    .items()
+                    .iter()
+                    .find(|session| {
+                        !known.contains(&session.id())
+                            && session.kind().is_remote()
+                            && matches!(session.state(), SessionState::Connected)
+                    })
+                    .map(|session| session.id())
+            })
+            .expect("new remote session connected")
+        };
+
+    // Part 1: 3-tab broadcast; unchecking anchor_tab's sole pane removes tab 0 cleanly.
+    {
+        let (view, vcx) = remote_view(cx);
+        vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+        let s1 = live_remote(vcx, &view);
+        let s2 = connect_new(vcx, &view, &[s1]);
+        let s3 = connect_new(vcx, &view, &[s1, s2]);
+        show_remote_terminal(vcx, &view, s1);
+        redraw(vcx);
+
+        let (t1, t2, t3) = vcx.update(|_window, app| {
+            let ws = view.read(app).workspace();
+            (
+                ws.tab_of_session(s1).unwrap(),
+                ws.tab_of_session(s2).unwrap(),
+                ws.tab_of_session(s3).unwrap(),
+            )
+        });
+
+        let key = Keymap::defaults(Platform::current())
+            .keystroke("broadcast.toggle")
+            .expect("broadcast.toggle default")
+            .to_owned();
+        vcx.simulate_keystrokes(&key);
+        vcx.run_until_parked();
+        redraw(vcx);
+
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).broadcast_members_for_test(t1)),
+            vec![s1, s2, s3]
+        );
+        // Uncheck tab 0's pane (row 0 in AllTabs picker).
+        click(vcx, "broadcast.picker.row.0");
+        redraw(vcx);
+
+        assert!(
+            vcx.update(|_window, app| view.read(app).broadcast_members_for_test(t1).is_empty()),
+            "removed anchor tab must no longer match any broadcast group"
+        );
+        assert!(
+            !vcx.update(|_window, app| view.read(app).tab_in_broadcast_for_test(t1)),
+            "removed anchor tab must not participate in broadcast (no tab badge or broadcast bar)"
+        );
+        assert!(
+            vcx.update(|_window, app| {
+                view.read(app).tab_in_broadcast_for_test(t2)
+                    && view.read(app).tab_in_broadcast_for_test(t3)
+            }),
+            "remaining participating tabs stay marked as broadcasting"
+        );
+        assert!(
+            vcx.debug_bounds("session.tab.broadcast.1").is_some()
+                && vcx.debug_bounds("session.tab.broadcast.2").is_some(),
+            "remaining participating tabs keep their broadcast badges"
+        );
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).broadcast_members_for_test(t2)),
+            vec![s2, s3]
+        );
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).broadcast_members_for_test(t3)),
+            vec![s2, s3]
+        );
+
+        // Input on s1 must NOT reach s2/s3; input on s2 MUST reach s3 only.
+        let p1 = vcx.update(|_window, app| view.read(app).pane_of(s1).unwrap().clone());
+        let p2 = vcx.update(|_window, app| view.read(app).pane_of(s2).unwrap().clone());
+        let p3 = vcx.update(|_window, app| view.read(app).pane_of(s3).unwrap().clone());
+        vcx.update(|window, app| window.focus(p1.read(app).focus_handle()));
+        vcx.run_until_parked();
+        vcx.simulate_input("solo1");
+        vcx.run_until_parked();
+        assert!(
+            !vcx.update(
+                |_window, app| String::from_utf8_lossy(p2.read(app).sent()).contains("solo1")
+            ),
+            "unparticipating anchor tab must not broadcast"
+        );
+        show_remote_terminal(vcx, &view, s2);
+        vcx.update(|window, app| window.focus(p2.read(app).focus_handle()));
+        vcx.run_until_parked();
+        vcx.simulate_input("pair23");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(
+                |_window, app| String::from_utf8_lossy(p3.read(app).sent()).contains("pair23")
+            ) && !vcx.update(|_window, app| {
+                String::from_utf8_lossy(p1.read(app).sent()).contains("pair23")
+            }),
+            "re-anchored group forwards between tab 1 and tab 2 only"
+        );
+    }
+    close_test_windows(cx);
+
+    // Part 2: Two separate split-tab broadcast groups; `Select all live` in AllTabs scope
+    // strips sessions from the other group so input routes symmetrically.
+    {
+        let (view, vcx) = remote_view(cx);
+        vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+        let a1 = live_remote(vcx, &view);
+        let a2 = connect_new(vcx, &view, &[a1]);
+        let b1 = connect_new(vcx, &view, &[a1, a2]);
+        let b2 = connect_new(vcx, &view, &[a1, a2, b1]);
+
+        // Merge a2 into a1's tab and b2 into b1's tab so we have two 2-pane split tabs.
+        show_remote_terminal(vcx, &view, a1);
+        let tab_a2 =
+            vcx.update(|_window, app| view.read(app).workspace().tab_of_session(a2).unwrap());
+        vcx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.merge_tab_into_active_split(
+                    tab_a2,
+                    shellune_core::SplitAxis::LeftRight,
+                    window,
+                    cx,
+                )
+            })
+        });
+        vcx.run_until_parked();
+
+        show_remote_terminal(vcx, &view, b1);
+        let tab_b2 =
+            vcx.update(|_window, app| view.read(app).workspace().tab_of_session(b2).unwrap());
+        vcx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.merge_tab_into_active_split(
+                    tab_b2,
+                    shellune_core::SplitAxis::LeftRight,
+                    window,
+                    cx,
+                )
+            })
+        });
+        vcx.run_until_parked();
+
+        let (tab_a, tab_b) = vcx.update(|_window, app| {
+            let ws = view.read(app).workspace();
+            (
+                ws.tab_of_session(a1).unwrap(),
+                ws.tab_of_session(b1).unwrap(),
+            )
+        });
+        assert_ne!(tab_a, tab_b);
+
+        let key = Keymap::defaults(Platform::current())
+            .keystroke("broadcast.toggle")
+            .expect("broadcast.toggle default")
+            .to_owned();
+
+        // Start group 0 in tab_a ([a1, a2]).
+        click(vcx, "session.tab.0");
+        redraw(vcx);
+        vcx.simulate_keystrokes(&key);
+        vcx.run_until_parked();
+        press_key(vcx, "escape");
+
+        // Start group 1 in tab_b ([b1, b2]).
+        click(vcx, "session.tab.1");
+        redraw(vcx);
+        vcx.simulate_keystrokes(&key);
+        vcx.run_until_parked();
+        redraw(vcx);
+
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
+            2,
+            "two disjoint split-tab broadcast groups exist"
+        );
+
+        // Switch picker to AllTabs and click Select all live -> strips group 0 cleanly.
+        click(vcx, "broadcast.picker.scope.all");
+        redraw(vcx);
+        click(vcx, "broadcast.picker.select_all");
+        redraw(vcx);
+
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
+            1,
+            "Select all live must strip stolen sessions from other groups"
+        );
+        assert_eq!(
+            vcx.update(|_window, app| view.read(app).broadcast_members_for_test(tab_b)),
+            vec![a1, a2, b1, b2]
+        );
+
+        // Typing in stolen pane a1 must now broadcast symmetrically to b1 and b2.
+        press_key(vcx, "escape");
+        click(vcx, "session.tab.0");
+        redraw(vcx);
+        let pa1 = vcx.update(|_window, app| view.read(app).pane_of(a1).unwrap().clone());
+        let pb1 = vcx.update(|_window, app| view.read(app).pane_of(b1).unwrap().clone());
+        let pb2 = vcx.update(|_window, app| view.read(app).pane_of(b2).unwrap().clone());
+        vcx.update(|window, app| window.focus(pa1.read(app).focus_handle()));
+        vcx.run_until_parked();
+        vcx.simulate_input("all4sync");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(
+                |_window, app| String::from_utf8_lossy(pb1.read(app).sent()).contains("all4sync")
+            ) && vcx.update(|_window, app| {
+                String::from_utf8_lossy(pb2.read(app).sent()).contains("all4sync")
+            }),
+            "typing in stolen pane a1 must reach b1 and b2 symmetrically"
+        );
+    }
+    close_test_windows(cx);
 }
 
 /// Workspace-grade Command Blocks drawer filters by status, inspects multi-line output,

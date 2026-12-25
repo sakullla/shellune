@@ -155,6 +155,8 @@ impl LogFileIndex {
                     awaiting_start = false;
                 } else if pos.saturating_sub(current_line_start) >= MAX_INDEXED_LINE_BYTES as u64
                     && (byte & 0xC0) != 0x80
+                    && byte != b'\n'
+                    && byte != b'\r'
                 {
                     // Wrap overly long lines at a UTF-8 lead byte boundary.
                     line_offsets.push(pos);
@@ -335,6 +337,47 @@ mod tests {
         let bad_ext = root.join("not-a-log.txt");
         std::fs::write(&bad_ext, b"hello").unwrap();
         assert!(LogFileIndex::build(&bad_ext).is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn log_file_index_does_not_emit_phantom_line_at_exact_wrap_boundary() {
+        let root = std::env::temp_dir().join(format!(
+            "shellune-log-exact-boundary-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Exact 4096-byte line followed by LF, exact 4096-byte line followed by CRLF,
+        // 4095-byte line followed by CRLF, and exact 2*4096-byte line followed by LF.
+        let path = root.join("boundary.log");
+        let mut content = String::new();
+        let line_4096 = "a".repeat(MAX_INDEXED_LINE_BYTES);
+        let line_4095 = "b".repeat(MAX_INDEXED_LINE_BYTES - 1);
+        let line_8192 = "c".repeat(MAX_INDEXED_LINE_BYTES * 2);
+        content.push_str(&line_4096);
+        content.push('\n');
+        content.push_str(&line_4096);
+        content.push_str("\r\n");
+        content.push_str(&line_4095);
+        content.push_str("\r\n");
+        content.push_str(&line_8192);
+        content.push('\n');
+        content.push_str("tail\n");
+        std::fs::write(&path, &content).unwrap();
+
+        let index = LogFileIndex::build(&path).unwrap();
+        // 1 + 1 + 1 + 2 + 1 = 6 display lines, zero phantom empty lines.
+        assert_eq!(index.line_count(), 6);
+        let lines = index.read_lines(0, 6).unwrap();
+        assert_eq!(lines[0], line_4096);
+        assert_eq!(lines[1], line_4096);
+        assert_eq!(lines[2], line_4095);
+        assert_eq!(lines[3], "c".repeat(MAX_INDEXED_LINE_BYTES));
+        assert_eq!(lines[4], "c".repeat(MAX_INDEXED_LINE_BYTES));
+        assert_eq!(lines[5], "tail");
 
         std::fs::remove_dir_all(root).unwrap();
     }

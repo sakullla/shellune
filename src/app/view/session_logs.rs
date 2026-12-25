@@ -99,12 +99,12 @@ impl LogContent {
         }
     }
 
-    fn read_range(&self, range: Range<usize>) -> Vec<String> {
+    fn read_range(&self, range: Range<usize>) -> Result<Vec<String>, String> {
         let total = self.line_count();
         let start = range.start.min(total);
         let end = range.end.min(total);
         if start >= end {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         match self {
             Self::Indexed { index, cache } => {
@@ -113,20 +113,20 @@ impl LogContent {
                     && cached_range.end >= end
                 {
                     let offset = start - cached_range.start;
-                    return cached_lines[offset..offset + (end - start)].to_vec();
+                    return Ok(cached_lines[offset..offset + (end - start)].to_vec());
                 }
                 let fetch_start = start.saturating_sub(32);
                 let fetch_end = (end + 32).min(total);
                 let fetched = index
                     .read_lines(fetch_start, fetch_end - fetch_start)
-                    .unwrap_or_default();
+                    .map_err(|error| error.to_string())?;
                 let slice_start = start.saturating_sub(fetch_start);
                 let slice_end = (slice_start + (end - start)).min(fetched.len());
                 let result = fetched[slice_start..slice_end].to_vec();
                 *cache.borrow_mut() = Some((fetch_start..fetch_start + fetched.len(), fetched));
-                result
+                Ok(result)
             }
-            Self::Decoded { lines, .. } => lines[start..end].to_vec(),
+            Self::Decoded { lines, .. } => Ok(lines[start..end].to_vec()),
         }
     }
 
@@ -166,7 +166,7 @@ impl LogContent {
     #[cfg(test)]
     fn joined_preview_for_test(&self) -> String {
         let count = self.line_count().min(256);
-        self.read_range(0..count).join("\n")
+        self.read_range(0..count).unwrap_or_default().join("\n")
     }
 }
 
@@ -214,6 +214,7 @@ struct Preview {
     entry: LogEntry,
     stamp: Option<find::Stamp>,
     content: Result<Rc<LogContent>, String>,
+    read_error: Option<String>,
     viewer_scroll: gpui::UniformListScrollHandle,
     #[cfg(test)]
     cached_test_text: Option<String>,
@@ -249,6 +250,7 @@ enum Action {
     EndFind,
     PrevHit,
     NextHit,
+    Refresh,
     Options,
     Back,
     ChooseFolder,
@@ -326,8 +328,10 @@ impl LogBrowser {
                     actions.extend([Action::EndFind, Action::Back]);
                     return actions;
                 }
-                if preview.content.is_ok() {
+                if preview.content.is_ok() && preview.read_error.is_none() {
                     actions.extend([Action::Find, Action::Open, Action::Reveal]);
+                } else {
+                    actions.push(Action::Refresh);
                 }
                 actions.push(Action::Forget);
                 actions.push(Action::Back);
@@ -347,6 +351,7 @@ impl LogBrowser {
             entry,
             stamp,
             content,
+            read_error: None,
             viewer_scroll: gpui::UniformListScrollHandle::new(),
             #[cfg(test)]
             cached_test_text,
@@ -664,6 +669,30 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn log_viewer_scroll_y_for_test(&self) -> Option<f32> {
+        let browser = self.log_browser.as_ref()?;
+        let Page::Preview(preview) = &browser.page else {
+            return None;
+        };
+        let y = preview.viewer_scroll.0.borrow().base_handle.offset().y;
+        Some(f32::from(y))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_read_error_for_test(&self) -> Option<&str> {
+        let browser = self.log_browser.as_ref()?;
+        let Page::Preview(preview) = &browser.page else {
+            return None;
+        };
+        preview
+            .content
+            .as_ref()
+            .err()
+            .or(preview.read_error.as_ref())
+            .map(String::as_str)
+    }
+
+    #[cfg(test)]
     pub(crate) fn log_find_open_for_test(&self) -> bool {
         self.log_browser
             .as_ref()
@@ -829,6 +858,13 @@ impl ShelluneView {
                 browser.back();
             }
             Action::Back => browser.back(),
+            Action::Refresh => {
+                if let Page::Preview(preview) = &browser.page {
+                    let entry = preview.entry.clone();
+                    browser.end_find();
+                    browser.preview(entry);
+                }
+            }
             Action::Options => browser.page = Page::Options,
             Action::ChooseFolder => {
                 let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -974,7 +1010,36 @@ impl ShelluneView {
                 cx.notify();
             }
             "pageup" | "pagedown" | "up" | "down" => {
-                scroll_by_key(&browser.scroll, key);
+                match &browser.page {
+                    Page::Preview(preview) => {
+                        let base = preview.viewer_scroll.0.borrow().base_handle.clone();
+                        scroll_by_key(&base, key);
+                    }
+                    Page::List => {
+                        let base = browser.list_scroll.0.borrow().base_handle.clone();
+                        scroll_by_key(&base, key);
+                    }
+                    Page::Options => {
+                        scroll_by_key(&browser.scroll, key);
+                    }
+                }
+                cx.notify();
+            }
+            "home" | "end"
+                if !list
+                    && (browser.find.is_none()
+                        || !browser.search.read(cx).focus_handle().is_focused(window)) =>
+            {
+                match &browser.page {
+                    Page::Preview(preview) => {
+                        let base = preview.viewer_scroll.0.borrow().base_handle.clone();
+                        scroll_by_key(&base, key);
+                    }
+                    Page::Options => {
+                        scroll_by_key(&browser.scroll, key);
+                    }
+                    Page::List => {}
+                }
                 cx.notify();
             }
             _ => {
@@ -1056,6 +1121,7 @@ impl ShelluneView {
                     browser.filter,
                 ),
                 Action::Back => ("logs.back", strings.back, false),
+                Action::Refresh => ("logs.refresh", strings.refresh, false),
                 Action::Options => ("logs.options", strings.options, false),
                 Action::ChooseFolder => ("logs.choose", strings.folder, false),
                 Action::Format(false) => ("logs.plain", strings.plain, !browser.logs.raw),
@@ -1418,9 +1484,10 @@ impl ShelluneView {
                                 .flex()
                                 .items_center()
                                 .gap(metrics.space(spacing::HALF))
-                                .when(preview.content.is_ok(), |bar| {
-                                    bar.child(button(Action::Find))
-                                })
+                                .when(
+                                    preview.content.is_ok() && preview.read_error.is_none(),
+                                    |bar| bar.child(button(Action::Find)),
+                                )
                                 .when_some(preview.content.as_ref().ok(), |bar, content| {
                                     let lines_chip = copy::fill(
                                         strings.lines_count,
@@ -1467,31 +1534,64 @@ impl ShelluneView {
                 }
 
                 // Continuous line-indexed virtualized viewer (`uniform_list`).
-                let viewer: Div = match &preview.content {
-                    Err(error) => div()
+                let read_error = preview
+                    .content
+                    .as_ref()
+                    .err()
+                    .or(preview.read_error.as_ref());
+                let viewer: Div = if let Some(error) = read_error {
+                    div()
+                        .flex()
+                        .flex_col()
                         .flex_1()
                         .w_full()
                         .min_w_0()
-                        .p(metrics.space(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
+                        .p(metrics.space(spacing::BASE))
                         .bg(theme::swatch(palette::CANVAS))
+                        .border_1()
+                        .border_color(theme::swatch(palette::BORDER))
                         .rounded(metrics.radius_medium())
-                        .text_size(metrics.label_size())
-                        .font_family(terminal::monospace_family())
-                        .whitespace_normal()
                         .debug_selector(|| "logs.preview".into())
-                        .child(format!("{} · {error}", strings.unavailable)),
-                    Ok(content) if content.line_count() == 0 => div()
-                        .flex_1()
-                        .w_full()
-                        .min_w_0()
-                        .p(metrics.space(spacing::TIGHT))
-                        .bg(theme::swatch(palette::CANVAS))
-                        .rounded(metrics.radius_medium())
-                        .text_size(metrics.label_size())
-                        .text_color(muted)
-                        .debug_selector(|| "logs.preview".into())
-                        .child(strings.viewer_empty),
-                    Ok(content) => {
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .p(metrics.space(spacing::TIGHT))
+                                .rounded(metrics.radius_medium())
+                                .bg(Tone::Danger.chip_background())
+                                .border_1()
+                                .border_color(theme::faded(Tone::Danger.text(), 0.25))
+                                .debug_selector(|| "logs.read_error".into())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(metrics.label_size())
+                                        .text_color(Tone::Danger.text())
+                                        .font_family(terminal::monospace_family())
+                                        .whitespace_normal()
+                                        .child(format!("{} · {error}", strings.unavailable)),
+                                )
+                                .child(button(Action::Refresh)),
+                        )
+                } else if let Ok(content) = &preview.content {
+                    if content.line_count() == 0 {
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .p(metrics.space(spacing::TIGHT))
+                            .bg(theme::swatch(palette::CANVAS))
+                            .rounded(metrics.radius_medium())
+                            .text_size(metrics.label_size())
+                            .text_color(muted)
+                            .debug_selector(|| "logs.preview".into())
+                            .child(strings.viewer_empty)
+                    } else {
                         let line_count = content.line_count();
                         let content_rc = content.clone();
                         let active_query = browser
@@ -1502,8 +1602,42 @@ impl ShelluneView {
                         let viewer_list = gpui::uniform_list(
                             "logs.viewer.list",
                             line_count,
-                            cx.processor(move |_view, range: Range<usize>, _window, _cx| {
-                                let lines = content_rc.read_range(range.clone());
+                            cx.processor(move |view, range: Range<usize>, _window, cx| {
+                                let lines = match content_rc.read_range(range.clone()) {
+                                    Ok(lines) => lines,
+                                    Err(error) => {
+                                        let changed =
+                                            view.log_browser.as_mut().is_some_and(|browser| {
+                                                if let Page::Preview(preview) = &mut browser.page
+                                                    && preview.read_error.as_deref()
+                                                        != Some(error.as_str())
+                                                {
+                                                    preview.read_error = Some(error.clone());
+                                                    return true;
+                                                }
+                                                false
+                                            });
+                                        if changed {
+                                            let entity = cx.entity_id();
+                                            cx.defer(move |cx| cx.notify(entity));
+                                        }
+                                        return vec![
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .w_full()
+                                                .min_w_0()
+                                                .px(metrics.space(spacing::TIGHT))
+                                                .text_size(metrics.caption_size())
+                                                .text_color(Tone::Danger.text())
+                                                .debug_selector(|| "logs.read_error".into())
+                                                .child(SharedString::from(format!(
+                                                    "{} · {error}",
+                                                    strings.unavailable
+                                                ))),
+                                        ];
+                                    }
+                                };
                                 let query = active_query.as_str();
                                 lines
                                     .into_iter()
@@ -1569,6 +1703,8 @@ impl ShelluneView {
                             .debug_selector(|| "logs.preview".into())
                             .child(viewer_list)
                     }
+                } else {
+                    div()
                 };
                 container.child(viewer).into_any_element()
             }

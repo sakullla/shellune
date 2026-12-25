@@ -10382,6 +10382,7 @@ locale_table! {
         find_interrupted: "Reading interrupted. Try again.", "读取中断，请重试";
         find_match_line: "{index} / {total} · Line {line}", "{index} / {total} · 第 {line} 行";
         viewer_empty: "No readable output in this log", "此记录没有可读输出";
+        refresh: "Refresh", "刷新";
     }
 }
 

@@ -3556,21 +3556,42 @@ fn the_notice_shortcut_steps_aside_for_a_terminal() {
 /// binding itself, the way the Escape test pins the notice shortcut.
 #[test]
 fn the_language_shortcut_steps_aside_for_a_terminal() {
-    let bindings = key_bindings(Platform::Windows);
-    let language = bindings
-        .iter()
-        .find(|binding| {
-            binding
-                .keystrokes()
-                .iter()
-                .any(|keystroke| keystroke.key() == "l")
+    let is_plain_ctrl_l = |binding: &gpui::KeyBinding| {
+        binding.keystrokes().iter().any(|keystroke| {
+            let m = keystroke.modifiers();
+            keystroke.key() == "l" && m.control && !m.shift && !m.alt && !m.platform
         })
-        .expect("the language shortcut is bound to L");
-    let predicate = format!("{:?}", language.predicate());
-    assert!(
-        predicate.contains("Not") && predicate.contains(crate::app::TERMINAL_KEY_CONTEXT),
-        "Ctrl+L has to be bound outside the terminal context, got {predicate}"
-    );
+    };
+
+    for platform in [Platform::Windows, Platform::Linux] {
+        // Plain Ctrl+L is unbound by default (R5/R10) so terminal clear-screen stays untouched.
+        assert!(
+            Keymap::defaults(platform)
+                .keystrokes("language.toggle")
+                .is_empty(),
+            "language.toggle must be unbound by default on {platform:?}"
+        );
+        assert!(
+            !key_bindings(platform).iter().any(is_plain_ctrl_l),
+            "plain Ctrl+L must not be bound by default on {platform:?}"
+        );
+
+        // Rebinding language.toggle to Ctrl+L must still exclude the terminal context.
+        let mut rebound = Keymap::defaults(platform);
+        rebound
+            .set("language.toggle", "ctrl-l")
+            .expect("language.toggle can be rebound to ctrl-l");
+        let bindings = rebound.bindings();
+        let language = bindings
+            .iter()
+            .find(|binding| is_plain_ctrl_l(binding))
+            .expect("rebound language.toggle must emit a plain Ctrl+L binding");
+        let predicate = format!("{:?}", language.predicate());
+        assert!(
+            predicate.contains("Not") && predicate.contains(crate::app::TERMINAL_KEY_CONTEXT),
+            "Ctrl+L has to be bound outside the terminal context, got {predicate}"
+        );
+    }
 }
 
 #[gpui::test]

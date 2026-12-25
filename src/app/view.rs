@@ -34839,6 +34839,7 @@ impl ShelluneView {
                 // the tab and hands the keys to it, and a press on its close button
                 // leaves the keys where they were.
                 window.prevent_default();
+                this.tab_drag_suppress_click = false;
                 let can_drag = this.workspace.layout().tabs().len() > 1
                     || !AppHub::sibling_windows(this.window_id, this.store.root(), cx).is_empty();
                 if event.click_count == 1
@@ -34856,7 +34857,6 @@ impl ShelluneView {
                         target_window: None,
                         split_drop_zone: None,
                     });
-                    this.tab_drag_suppress_click = false;
                     cx.notify();
                 }
             }),
@@ -35652,7 +35652,6 @@ impl ShelluneView {
                     let _ = view_up.update(app, |this, cx| {
                         if let Some(drag) = this.tab_drag.take() {
                             if drag.active {
-                                this.tab_drag_suppress_click = true;
                                 let source_bounds = this.window_bounds.or(fallback_bounds);
                                 let hit_sibling = pointer_to_screen(source_bounds, position)
                                     .and_then(|(sx, sy)| {
@@ -35666,11 +35665,16 @@ impl ShelluneView {
                                     })
                                     .or(drag.target_window);
                                 if let Some(target_window) = hit_sibling {
+                                    this.tab_drag_suppress_click = false;
                                     this.move_tab_to_window(drag.tab_id, target_window, cx);
                                 } else if let Some(zone) = drag.split_drop_zone {
+                                    this.tab_drag_suppress_click = false;
                                     this.merge_tab_into_drop_zone(drag.tab_id, zone, window, cx);
                                 } else if drag.tear_off_ready {
+                                    this.tab_drag_suppress_click = false;
                                     this.move_tab_to_new_window(drag.tab_id, Some(position), cx);
+                                } else {
+                                    this.tab_drag_suppress_click = true;
                                 }
                             }
                             cx.notify();

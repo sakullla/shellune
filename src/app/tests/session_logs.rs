@@ -835,3 +835,145 @@ async fn multi_mb_virtualized_log_viewer_and_escape_layering_below_left_overlay(
     redraw(vcx);
     assert!(vcx.update(|_, app| view.read(app).session_logs_for_test().is_none()));
 }
+
+/// Keyboard scrolling (`PageDown`, `Down`, `Up`, `PageUp`, `End`, `Home`) scrolls the
+/// virtualized `Page::Preview` viewer, and mid-scroll I/O failures surface an explicit
+/// error banner with a working Refresh recovery action (T4-A1 P1 regression, R4).
+#[gpui::test]
+async fn virtualized_log_viewer_keyboard_scrolling_and_mid_scroll_io_error_recovery(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("logs-keyboard-scroll-and-io-error");
+    let path = dir.path().join("scrollable.log");
+    let mut payload = String::with_capacity(512 * 1024);
+    for i in 0..4_000 {
+        payload.push_str(&format!(
+            "2026-12-25T00:00:00Z [INFO] seq={i:04} payload=0123456789abcdef\n"
+        ));
+    }
+    std::fs::write(&path, &payload).unwrap();
+    SessionLogs::update(&dir.path(), |logs| {
+        logs.entries.push(LogEntry {
+            proxy_host_id: None,
+            source: "scroll-host".into(),
+            target: "ops@scroll-host:22".into(),
+            started_at: 1_700_000_000,
+            path: path.clone(),
+            raw: false,
+            outcome: LogOutcome::Saved,
+        });
+    })
+    .unwrap();
+
+    let (view, vcx) = hosts_view_at(cx, dir.store(), design_window());
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| view.open_session_logs(None, cx));
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    click(vcx, "logs.row.0");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).log_line_count_for_test()),
+        Some(4_000)
+    );
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).log_viewer_scroll_y_for_test()),
+        Some(0.0)
+    );
+
+    // PageDown / Down / Up / PageUp / End / Home drive `preview.viewer_scroll`.
+    press_key(vcx, "pagedown");
+    redraw(vcx);
+    let after_page_down = vcx
+        .update(|_, app| view.read(app).log_viewer_scroll_y_for_test())
+        .unwrap();
+    assert!(
+        after_page_down < 0.0,
+        "PageDown must scroll the virtualized preview viewer, got {after_page_down}"
+    );
+
+    press_key(vcx, "down");
+    redraw(vcx);
+    let after_down = vcx
+        .update(|_, app| view.read(app).log_viewer_scroll_y_for_test())
+        .unwrap();
+    assert!(
+        after_down < after_page_down,
+        "Down must scroll further down: {after_down} vs {after_page_down}"
+    );
+
+    press_key(vcx, "up");
+    redraw(vcx);
+    let after_up = vcx
+        .update(|_, app| view.read(app).log_viewer_scroll_y_for_test())
+        .unwrap();
+    assert!(
+        after_up > after_down,
+        "Up must scroll back toward top: {after_up} vs {after_down}"
+    );
+
+    press_key(vcx, "end");
+    redraw(vcx);
+    let after_end = vcx
+        .update(|_, app| view.read(app).log_viewer_scroll_y_for_test())
+        .unwrap();
+    assert!(
+        after_end < after_down,
+        "End must jump to the tail of the virtualized log: {after_end} vs {after_down}"
+    );
+
+    press_key(vcx, "home");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).log_viewer_scroll_y_for_test()),
+        Some(0.0),
+        "Home must return to the top of the log"
+    );
+
+    // Externally delete the log file while open at the top, then jump to an uncached tail range.
+    std::fs::remove_file(&path).unwrap();
+    press_key(vcx, "end");
+    redraw(vcx);
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    assert!(
+        vcx.update(|_, app| view.read(app).log_read_error_for_test().is_some()),
+        "mid-scroll read I/O failure must be recorded on Preview"
+    );
+    assert!(
+        vcx.debug_bounds("logs.read_error").is_some(),
+        "mid-scroll read failure must render an explicit error banner"
+    );
+    assert!(
+        vcx.debug_bounds("logs.refresh").is_some(),
+        "mid-scroll read failure must offer a Refresh action"
+    );
+
+    // Restore the file and click Refresh -> viewer reloads cleanly.
+    std::fs::write(&path, "recovered line 1\nrecovered line 2\n").unwrap();
+    click(vcx, "logs.refresh");
+    redraw(vcx);
+    assert!(
+        vcx.update(|_, app| view.read(app).log_read_error_for_test().is_none()),
+        "Refresh clears the mid-scroll read error once the file is readable again"
+    );
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).log_line_count_for_test()),
+        Some(2)
+    );
+    assert_eq!(
+        vcx.update(|_, app| {
+            view.read(app)
+                .session_logs_for_test()
+                .and_then(|(_, text)| text.map(str::to_owned))
+        }),
+        Some("recovered line 1\nrecovered line 2".to_owned())
+    );
+    assert!(
+        !vcx.update(|_, app| view.read(app).log_preview_unavailable_for_test()),
+        "Refresh restores full preview actions (Find/Open/Reveal)"
+    );
+}

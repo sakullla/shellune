@@ -195,9 +195,9 @@ impl ShelluneView {
             .tab(tab)
             .map(|t| t.session_ids())
             .unwrap_or_default();
-        self.broadcasts.iter().position(|group| {
-            group.anchor_tab == tab || tab_sessions.iter().any(|id| group.has(*id))
-        })
+        self.broadcasts
+            .iter()
+            .position(|group| tab_sessions.iter().any(|id| group.has(*id)))
     }
 
     /// The broadcast group of one tab (single-tab or cross-tab), when it has one.
@@ -307,7 +307,9 @@ impl ShelluneView {
             });
             self.settle_broadcasts(cx);
         }
-        self.open_broadcast_picker(tab, initial_scope, window, cx);
+        if self.broadcast_group(tab).is_some() {
+            self.open_broadcast_picker(tab, initial_scope, window, cx);
+        }
     }
 
     /// Toggles pause/resume on `tab`'s broadcast group without losing its target selection.
@@ -454,7 +456,11 @@ impl ShelluneView {
                     .members
                     .iter()
                     .any(|id| !all_sessions.contains(id) || !self.broadcast_capable(*id))
-                || self.workspace.layout().tab(group.anchor_tab).is_none()
+                || self
+                    .workspace
+                    .layout()
+                    .tab(group.anchor_tab)
+                    .is_none_or(|tab| !tab.session_ids().iter().any(|id| group.has(*id)))
         });
         let stale_picker = self
             .broadcast_picker
@@ -492,7 +498,10 @@ impl ShelluneView {
                 }
                 return false;
             }
-            if !anchor_exists
+            let anchor_has_member = layout
+                .tab(group.anchor_tab)
+                .is_some_and(|tab| tab.session_ids().iter().any(|id| group.has(*id)));
+            if !anchor_has_member
                 && let Some(new_anchor) = group.members.iter().find_map(|id| {
                     layout
                         .tabs()
@@ -591,7 +600,15 @@ impl ShelluneView {
         let Some(idx) = self.broadcast_group_index(tab) else {
             return;
         };
-        self.broadcasts[idx].members = candidates.into_iter().collect();
+        let next_members: BTreeSet<SessionId> = candidates.into_iter().collect();
+        // Strip chosen sessions from every other active broadcast group so a session can
+        // never belong to two groups at once.
+        for (other_idx, group) in self.broadcasts.iter_mut().enumerate() {
+            if other_idx != idx {
+                group.members.retain(|id| !next_members.contains(id));
+            }
+        }
+        self.broadcasts[idx].members = next_members;
         if let Some(picker) = self.broadcast_picker.as_mut() {
             picker.refused = false;
         }
@@ -1567,6 +1584,13 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn broadcast_group_count_for_test(&self) -> usize {
         self.broadcasts.len()
+    }
+
+    /// Whether `tab` currently participates in an active broadcast group (drives both the
+    /// tab broadcast badge and the inline broadcast bar), for tests.
+    #[cfg(test)]
+    pub fn tab_in_broadcast_for_test(&self, tab: TabId) -> bool {
+        self.tab_in_broadcast(tab)
     }
 
     /// Saves a command into the library, for tests.

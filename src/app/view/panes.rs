@@ -855,7 +855,7 @@ impl ShelluneView {
 
     /// Live-merges another tab's entire pane tree into the active tab beside the
     /// active pane without disconnecting any session (R9).
-    pub(super) fn merge_tab_into_active_split(
+    pub(crate) fn merge_tab_into_active_split(
         &mut self,
         source_tab: TabId,
         axis: SplitAxis,
