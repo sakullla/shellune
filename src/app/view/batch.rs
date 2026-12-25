@@ -191,13 +191,16 @@ pub(crate) fn batch_diagnostics(run: &shellune_core::BatchRun) -> String {
     redact_batch_text(&text)
 }
 
-/// Batch steps use one line. The preview and both insertion paths must agree.
+/// Preserves multi-line shell scripts verbatim (normalizing CRLF to LF without flattening
+/// newlines with `&&`) so `if/for/heredoc` blocks keep their exact shell semantics (R8).
 pub(super) fn command_for_step(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" && ")
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim_matches('\n');
+    if trimmed.trim().is_empty() {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 impl ShelluneView {
@@ -329,6 +332,36 @@ impl ShelluneView {
             }
             Err(e) => {
                 self.batch.set_problem(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Queues the current batch editor definition to run sequentially as soon as the active
+    /// batch run finishes (R8).
+    pub(super) fn queue_batch_from_editor(&mut self, cx: &mut Context<Self>) {
+        let targets = self.batch.targets().to_vec();
+        if let Some(problem) = self.unavailable_in(&targets) {
+            self.batch.set_problem(problem);
+            cx.notify();
+            return;
+        }
+        let task = match self.batch.candidate(cx) {
+            Ok(task) => task,
+            Err(problem) => {
+                self.batch.set_problem(problem.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        match self.batch.enqueue_task(task, true) {
+            Ok(pos) => {
+                let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                let msg = copy::fill(wb.batch_queued_banner, &[("pos", &pos.to_string())]);
+                self.toast(Tone::Positive, msg, None, cx);
+                cx.notify();
+            }
+            Err(_) => {
                 cx.notify();
             }
         }
@@ -540,6 +573,22 @@ impl ShelluneView {
             // list: it is re-read once, when the run joins it.
             if was_watching && self.batch.view() == crate::app::batch::BatchCenterView::History {
                 self.batch.refresh_history();
+            }
+            // Start the next queued batch run automatically once the previous run ends (R8).
+            if was_watching && let Some(next_task) = self.batch.pop_next_queued() {
+                let label = next_task
+                    .name()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| copy::ux().batch_title.to_owned());
+                self.start_batch(Some(next_task), cx);
+                let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                self.toast(
+                    Tone::Accent,
+                    copy::fill(wb.batch_queue_started, &[("name", &label)]),
+                    None,
+                    cx,
+                );
+                return self.batch.is_watching();
             }
         }
         cx.notify();
@@ -1410,13 +1459,96 @@ impl ShelluneView {
                     }),
             );
         }
+        let queued = self.batch.queued_runs().len();
         div()
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.switch".to_owned())
             .child(segments)
+            .when(queued > 0, |row| {
+                let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                row.child(
+                    components::chip(
+                        copy::fill(wb.batch_queued_count, &[("count", &queued.to_string())]),
+                        Tone::Accent,
+                        metrics,
+                    )
+                    .debug_selector(|| "batch.queue.badge".to_owned()),
+                )
+            })
+    }
+
+    fn batch_queue_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let queued = self.batch.queued_runs();
+        if queued.is_empty() {
+            return None;
+        }
+        let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let ux = copy::ux();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .p(metrics.space(spacing::SNUG))
+            .rounded(metrics.radius_medium())
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::SURFACE))
+            .debug_selector(|| "batch.queue".to_owned())
+            .child(components::section_label(wb.batch_queue_heading, metrics));
+        for (idx, task) in queued.iter().enumerate() {
+            let name = task.name().filter(|n| !n.trim().is_empty()).map_or_else(
+                || {
+                    task.steps()
+                        .first()
+                        .and_then(|s| s.command().lines().next())
+                        .unwrap_or(ux.batch_title)
+                        .to_owned()
+                },
+                str::to_owned,
+            );
+            let meta = copy::fill(
+                ux.batch_library_row_meta,
+                &[
+                    ("hosts", &task.targets().len().to_string()),
+                    ("steps", &task.steps().len().to_string()),
+                    ("concurrency", &task.concurrency().to_string()),
+                ],
+            );
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .debug_selector(move || format!("batch.queue.item.{idx}"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(format!(
+                                "#{} · {name} ({meta})",
+                                idx + 1
+                            ))),
+                    )
+                    .child(
+                        components::compact_button(wb.batch_queue_remove, Variant::Ghost, metrics)
+                            .id(SharedString::from(format!("batch.queue.remove.{idx}")))
+                            .debug_selector(move || format!("batch.queue.remove.{idx}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.batch.remove_queued(idx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        Some(section)
     }
 
     /// The saved definitions: what is written down, what can be edited, and what goes.
@@ -2739,7 +2871,10 @@ impl ShelluneView {
             editor = editor.child(self.maintenance_controls(cx));
         }
         let settings = self.batch_limits_section(cx);
-        editor = editor.child(self.batch_steps_section(cx)).child(settings);
+        editor = editor
+            .child(self.batch_steps_section(cx))
+            .child(settings)
+            .children(self.batch_queue_section(cx));
         let missing = self.unavailable_target();
         if let Some(problem) = missing.as_deref().or(self.batch.problem()) {
             editor = editor.child(
@@ -2819,6 +2954,22 @@ impl ShelluneView {
                         EditorAction::Cancel,
                         cx,
                     ),
+                )
+                .when(
+                    self.batch.second_run_refusal().is_some()
+                        && self.batch.target_count() > 0
+                        && missing.is_none(),
+                    |row| {
+                        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                        row.child(
+                            components::button(wb.batch_queue_run, Variant::Primary, metrics)
+                                .id("batch.preview.queue")
+                                .debug_selector(|| "batch.preview.queue".to_owned())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.queue_batch_from_editor(cx);
+                                })),
+                        )
+                    },
                 )
                 .child(
                     if self.batch.second_run_refusal().is_some()
@@ -2920,12 +3071,13 @@ impl ShelluneView {
             fields = fields.child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .items_start()
+                    .gap(metrics.space(spacing::TIGHT))
                     .debug_selector(move || format!("batch.step.{index}"))
                     .child(
                         div()
                             .flex_none()
+                            .pt(metrics.space(spacing::HAIRLINE))
                             .w(metrics.scale(STEP_NUMBER_WIDTH))
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -3011,16 +3163,17 @@ impl ShelluneView {
                     ),
             );
         }
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::section_label(ux.batch_steps_section, metrics))
                     .child(
                         div()
@@ -3040,6 +3193,7 @@ impl ShelluneView {
                             })),
                     ),
             )
+            .child(components::form_hint(wb.batch_multiline_hint, metrics))
             .child(
                 div()
                     .id("batch.steps.scroll")
@@ -3060,15 +3214,15 @@ impl ShelluneView {
         let command = command_for_step(snippet_body);
         if let Some(field) = self.batch.steps().get(step_index).cloned() {
             field.update(cx, |field, cx| {
-                let existing = field.text().trim().to_owned();
-                let next = if existing.is_empty() {
+                let existing = field.text().trim_matches('\n').to_owned();
+                let next = if existing.trim().is_empty() {
                     command
                 } else if command.is_empty() {
                     existing
                 } else {
-                    format!("{existing} && {command}")
+                    format!("{existing}\n{command}")
                 };
-                field.set_text(next, cx);
+                field.replace_all(&next, cx);
             });
         }
         cx.notify();
@@ -3191,11 +3345,12 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .pb(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
+            .px(metrics.space(spacing::LOOSE))
+            .pb(metrics.space(spacing::SNUG))
             .when(!wide, |el| el.child(self.batch_surface_switch(cx)))
-            .child(self.batch_run_status(page, cx));
+            .child(self.batch_run_status(page, cx))
+            .children(self.batch_queue_section(cx));
         if let Some(problem) = page.problem() {
             body = body.child(
                 components::banner(Tone::Danger, metrics)
@@ -4696,7 +4851,7 @@ impl ShelluneView {
             self.batch.add_step(cx).map_err(|error| error.to_string())?;
         }
         for (field, command) in self.batch.steps().iter().zip(commands) {
-            field.update(cx, |field, cx| field.set_text(*command, cx));
+            field.update(cx, |field, cx| field.replace_all(command, cx));
         }
         cx.notify();
         Ok(())

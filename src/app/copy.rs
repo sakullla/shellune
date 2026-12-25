@@ -9082,25 +9082,25 @@ macro_rules! notes_strings {
 
 notes_strings! {
     /// Tool title and toolbar button
-    title: "Runbook notes", "运维笔记";
+    title: "Runbooks", "运维手册";
     /// Subtitle for standalone manager
-    subtitle: "Markdown runbooks scoped globally or to saved hosts and groups",
-        "支持全局或关联主机/分组的 Markdown 运维笔记";
+    subtitle: "Executable Markdown runbooks scoped globally or to saved hosts and groups",
+        "支持全局或关联主机/分组的可执行 Markdown 运维手册";
     /// Plaintext warning in editor (R2)
     plaintext_warning: "Saved as plain text: keep passwords, keys and tokens out.",
-        "笔记以明文保存，请勿存放密码、私钥或令牌。";
+        "运维手册以明文保存，请勿存放密码、私钥或令牌。";
     /// Search placeholder
-    search_placeholder: "Search notes by title, tag, or body", "按标题、标签或正文搜索笔记";
+    search_placeholder: "Search runbooks by title, tag, or body", "按标题、标签或正文搜索运维手册";
     /// Empty list
-    empty: "No runbook notes yet", "暂无运维笔记";
+    empty: "No runbooks yet", "暂无运维手册";
     /// Empty search
-    empty_search: "No notes match the current filter", "没有符合当前筛选条件的笔记";
+    empty_search: "No runbooks match the current filter", "没有符合当前筛选条件的运维手册";
     /// New note action
-    new_note: "New note", "新建笔记";
+    new_note: "New runbook", "新建手册";
     /// Edit note action
     edit: "Edit", "编辑";
     /// Save note action
-    save: "Save note", "保存笔记";
+    save: "Save", "保存";
     /// Cancel edit action
     cancel: "Cancel", "取消";
     /// Delete note action
@@ -9169,23 +9169,23 @@ notes_strings! {
     write_error_hint: "Check the disk space and the file's permissions, then make the change again.",
         "请检查磁盘空间和文件权限，然后重新操作。";
     /// Toast: saved
-    toast_saved: "Runbook note saved", "运维笔记已保存";
+    toast_saved: "Runbook saved", "运维手册已保存";
     /// Toast: deleted
-    toast_deleted: "Runbook note deleted", "运维笔记已删除";
+    toast_deleted: "Runbook deleted", "运维手册已删除";
     /// Toast: rebound
-    toast_rebound: "Note scope updated", "笔记关联已更新";
+    toast_rebound: "Runbook scope updated", "手册关联已更新";
     /// Toast: appended
-    toast_appended: "Appended to note \"{title}\"", "已追加到笔记“{title}”";
+    toast_appended: "Appended to runbook \"{title}\"", "已追加到手册“{title}”";
     /// Toast: attached to AI
-    toast_attached_ai: "Attached note to AI context", "已将笔记附带到 AI 上下文";
+    toast_attached_ai: "Attached runbook to AI context", "已将手册附带到 AI 上下文";
     /// Palette / menu entries
-    palette_open: "Open Runbook notes", "打开运维笔记";
+    palette_open: "Open Runbooks", "打开运维手册";
     /// Palette: new note
-    palette_new: "New Runbook note", "新建运维笔记";
+    palette_new: "New Runbook", "新建运维手册";
     /// Palette: toggle side panel
-    palette_toggle_panel: "Toggle Runbook notes side panel", "切换会话运维笔记侧栏";
+    palette_toggle_panel: "Toggle Runbooks side panel", "切换会话运维手册侧栏";
     /// Host menu entry
-    host_menu_notes: "Runbook notes", "查看运维笔记";
+    host_menu_notes: "Runbooks", "查看运维手册";
     /// All tags chip
     all_tags: "All tags", "全部标签";
     /// Validation errors
@@ -11076,7 +11076,7 @@ shared_strings! {
     /// The side panel's AI tab
     side_tab_ai: "AI", "AI 助手";
     /// The side panel's notes tab
-    side_tab_notes: "Notes", "笔记";
+    side_tab_notes: "Runbooks", "运维手册";
     /// Name of the session bar's sidebar toggle when it opens both AI and notes
     side_panel_ai_and_notes: "AI assistant and notes", "AI 助手与笔记";
     /// Side panel drag divider tooltip
@@ -11093,7 +11093,7 @@ shared_strings! {
     nav_ai_summary: "Full-screen AI chat and troubleshooting workspace",
         "全屏 AI 对话与终端排障工作区";
     /// Top-bar and navigation label for full-screen Runbook notes workspace
-    nav_notes: "Notes", "笔记";
+    nav_notes: "Runbooks", "运维手册";
     /// Navigation summary for full-screen Runbook notes workspace
     nav_notes_summary: "Full-screen Runbook notes and knowledge workspace",
         "全屏运维笔记与知识库工作区";

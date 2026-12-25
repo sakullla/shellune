@@ -14,8 +14,9 @@ use shellune_core::SessionId;
 use shellune_core::monitor::{
     ContainerLiveStats, ContainerMountSummary, ContainerRuntimeDetails, CpuCoreUsage, DiskIoRate,
     ExtendedResourceSample, ExtendedResourceSnapshot, MonitorModuleStatus, MonitorTimeWindow,
-    NetworkPortEntry, ProcessAction, ProcessTreeRow, ServiceManagerKind, ServiceState,
-    SystemServiceEntry, SystemServiceOverview, TrendSeriesF32, TrendSeriesF64, build_process_tree,
+    NetworkPortEntry, ProcessAction, ProcessTreeRow, ServiceAction, ServiceManagerKind,
+    ServicePrivilege, ServiceState, SystemServiceEntry, SystemServiceOverview, TrendSeriesF32,
+    TrendSeriesF64, build_process_tree,
 };
 use shellune_ssh::Cancel;
 #[cfg(test)]
@@ -433,6 +434,13 @@ pub enum MonitorConfirm {
         id: String,
         reference: String,
     },
+    /// Start, stop, restart, or reload a system service (R8).
+    ServiceAction {
+        manager: ServiceManagerKind,
+        privilege: ServicePrivilege,
+        action: ServiceAction,
+        name: String,
+    },
 }
 
 /// Classified probe error kept in [`SessionMonitorState`] for localized UI display.
@@ -587,10 +595,13 @@ pub struct SessionMonitorState {
     /// One per container view, in [`ContainerSubTab::ALL`]'s order.
     pub container_scrolls: [MonitorScroll; 4],
 
-    // --- System Services (R9, R10) ---
+    // --- System Services (R9, R10, R8) ---
     pub services: MonitorModuleStatus<SystemServiceOverview>,
     pub services_filter: String,
     pub service_state_filter: ServiceFilterState,
+    pub service_privilege: ServicePrivilege,
+    pub service_action_busy: bool,
+    pub service_notice: Option<(Tone, String)>,
     pub services_scroll: MonitorScroll,
 
     // --- Cross-module AI keepalive (R10) ---
@@ -1346,6 +1357,12 @@ pub struct MonitorCenter {
     /// Number of process actions (signals, End process) dispatched, for tests.
     #[cfg(test)]
     pub process_action_count: usize,
+    /// Service lifecycle actions dispatched, for tests.
+    #[cfg(test)]
+    pub service_action_log: Vec<(ServiceManagerKind, String, ServiceAction, ServicePrivilege)>,
+    /// Optional scripted result for service lifecycle actions in tests.
+    #[cfg(test)]
+    pub service_action_mock_result: Option<Result<(), MonitorError>>,
     /// Local terminals a container's logs or shell would have opened, for tests.
     #[cfg(test)]
     pub local_launches: Vec<shellune_core::LocalShell>,

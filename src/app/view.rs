@@ -1398,10 +1398,33 @@ pub struct ShelluneView {
     notes: NoteLibrary,
     /// UI state for the Runbook notes modal and session side panel.
     notes_panel: NotesPanelState,
+    /// Debounce sequence counter for silent Runbook draft auto-save (R8).
+    notes_autosave_seq: u64,
+    /// Current silent auto-save indicator shown in the Runbook editor footer (R8).
+    notes_autosave_status: notes::NotesAutoSaveStatus,
+    /// Pre-edit snapshot captured when the Runbook editor opened, enabling Revert (R8).
+    notes_revert_snapshot: Option<(
+        Option<shellune_core::NoteId>,
+        crate::app::notes::EditorSnapshot,
+    )>,
+    /// Whether the narrow side-panel Runbook summary header is expanded (R8).
+    notes_side_header_expanded: bool,
     /// Whether the notes side panel shows its filters under the search (R7).
     notes_filters_open: bool,
     /// Device-local preference: send AI prompt on Enter (Shift+Enter inserts newline) (R4).
     ai_send_on_enter: bool,
+    /// Whether the AI composer External MCP status/reconnect popover is open (R8).
+    ai_ext_mcp_popover_open: bool,
+    /// Conversations with External MCP tools temporarily muted for the session (R8).
+    ai_ext_mcp_session_disabled: std::collections::HashSet<String>,
+    /// Per-conversation muted External MCP server IDs (R8).
+    ai_ext_mcp_muted_servers:
+        HashMap<String, std::collections::HashSet<shellune_core::ExternalMcpServerId>>,
+    /// Conversations currently running `Summarize & compact` history recovery (R8).
+    ai_compact_busy: std::collections::HashSet<String>,
+    /// Scripted result for `Summarize & compact` in deterministic GPUI tests.
+    #[cfg(test)]
+    ai_compact_mock_result: Option<Result<String, String>>,
     /// The AI x terminal linkage preferences, kept exactly as read so a save writes
     /// back what the file said (R1, R2, R4-R7).
     linkage: LinkagePrefs,
@@ -1616,6 +1639,11 @@ pub struct ShelluneView {
     pending_exposure: Option<ForwardId>,
     /// A stop or a delete the user has been asked about and not answered yet.
     forward_confirm: Option<(ForwardId, ForwardConfirm)>,
+    /// Confirmation pending before stopping all active tunnels of one host (R8).
+    forward_stop_all_confirm: Option<HostId>,
+    /// Last safe local browser URL opened from an active local forward, for tests.
+    #[cfg(test)]
+    last_opened_forward_url: Option<String>,
     /// Pure-forward connections, kept alive without a terminal pane.
     forward_carriers: HashMap<SessionId, ForwardCarrier>,
     /// Why the last upload or download could not start at all (R10).
@@ -4686,10 +4714,20 @@ impl ShelluneView {
             opened_paths: Vec::new(),
             notes: NoteLibrary::load(note_store),
             notes_panel: NotesPanelState::new(),
+            notes_autosave_seq: 0,
+            notes_autosave_status: notes::NotesAutoSaveStatus::Idle,
+            notes_revert_snapshot: None,
+            notes_side_header_expanded: false,
             notes_filters_open: false,
             ai_providers: AiProviderLibrary::load(ai_provider_store),
             ai_history: AiHistoryLibrary::load(ai_history_store),
             ai_panel: AiPanelState::new(),
+            ai_ext_mcp_popover_open: false,
+            ai_ext_mcp_session_disabled: std::collections::HashSet::new(),
+            ai_ext_mcp_muted_servers: HashMap::new(),
+            ai_compact_busy: std::collections::HashSet::new(),
+            #[cfg(test)]
+            ai_compact_mock_result: None,
             chat_models: None,
             return_to_models: false,
             ai_provider_editor: None,
@@ -4752,6 +4790,9 @@ impl ShelluneView {
             trust_replace_retry: false,
             pending_exposure: None,
             forward_confirm: None,
+            forward_stop_all_confirm: None,
+            #[cfg(test)]
+            last_opened_forward_url: None,
             forward_carriers: HashMap::new(),
             transfer_problem: None,
             transfer_skipped_folders: None,

@@ -2,7 +2,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, FontWeight, KeyDownEvent, ScrollHandle, SharedString, Window, div, px,
+    App, ClipboardItem, Context, Entity, FontWeight, KeyDownEvent, ScrollHandle, SharedString,
+    Window, div, px,
 };
 use shellune_core::{
     BindExposure, ForwardFault, ForwardId, ForwardKind, ForwardRule, HostConfig, HostId, SessionId,
@@ -1433,7 +1434,11 @@ impl ShelluneView {
                             ux.fwd_stop_all,
                             Variant::Ghost,
                             cx,
-                            move |view, cx| view.stop_host_forwards(host_id, cx),
+                            move |view, cx| {
+                                view.forward_stop_all_confirm = Some(host_id);
+                                view.forward_confirm = None;
+                                cx.notify();
+                            },
                         )
                         .h(metrics.compact_control_height()),
                     );
@@ -1442,6 +1447,80 @@ impl ShelluneView {
             }
         }
         list = list.child(filter_row);
+        if let Some(confirm_host) = self.forward_stop_all_confirm {
+            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            let host_label = self
+                .book
+                .host(confirm_host)
+                .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .p(metrics.space(spacing::SNUG))
+                    .rounded(metrics.radius_medium())
+                    .border_1()
+                    .border_color(theme::swatch(palette::DANGER))
+                    .bg(theme::swatch(palette::DANGER_TINT))
+                    .debug_selector(|| "forwards.stop_all.confirm".to_owned())
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(copy::fill(
+                                wb.fwd_stop_all_confirm_title,
+                                &[("host", &host_label)],
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(wb.fwd_stop_all_confirm_body),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .child(
+                                components::compact_button(
+                                    ux.fwd_cancel,
+                                    Variant::Secondary,
+                                    metrics,
+                                )
+                                .id("forwards.stop_all.no")
+                                .debug_selector(|| "forwards.stop_all.no".to_owned())
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.forward_stop_all_confirm = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                components::compact_button(
+                                    ux.fwd_stop_all,
+                                    Variant::Danger,
+                                    metrics,
+                                )
+                                .id("forwards.stop_all.yes")
+                                .debug_selector(|| "forwards.stop_all.yes".to_owned())
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.forward_stop_all_confirm = None;
+                                        view.stop_host_forwards(confirm_host, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
 
         let query = self.forward_search.read(cx).text().trim().to_lowercase();
         let rows: Vec<_> = self
@@ -1656,6 +1735,107 @@ impl ShelluneView {
                         )
                     })
             };
+            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            let (bound_host, bound_port) = match &row.phase {
+                ForwardPhase::Listening { host, port, .. } => (host.as_str(), *port),
+                _ => (row.rule.listen().host(), row.rule.listen().port().get()),
+            };
+            let local_browser_url = if row.rule.kind() == ForwardKind::Local && active {
+                crate::app::path_open::local_forward_browser_url(bound_host, bound_port)
+            } else {
+                None
+            };
+            let ssh_l_cmd = if row.rule.kind() == ForwardKind::Local && active {
+                ssh_local_forward_command(
+                    &row.rule,
+                    self.book.host(row.rule.host()),
+                    bound_host,
+                    bound_port,
+                )
+            } else {
+                None
+            };
+            let mut row_actions = div()
+                .flex()
+                .flex_none()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.space(spacing::HALF))
+                .child(
+                    self.icon_text_button(
+                        SharedString::from(format!("forwards.start.{index}")),
+                        if active { Icon::Stop } else { Icon::Play },
+                        if active {
+                            strings.forward_stop
+                        } else {
+                            strings.forward_start
+                        },
+                        if active {
+                            Variant::Secondary
+                        } else {
+                            Variant::Primary
+                        },
+                        cx,
+                        move |view, cx| {
+                            if active {
+                                view.stop_forward(id, cx);
+                            } else {
+                                view.start_forward(id, cx);
+                            }
+                        },
+                    )
+                    .mr(metrics.space(spacing::HAIRLINE)),
+                );
+            if let Some(url) = local_browser_url {
+                row_actions = row_actions.child(self.row_icon_button(
+                    SharedString::from(format!("forwards.open_browser.{index}")),
+                    Icon::Globe,
+                    wb.fwd_open_browser,
+                    false,
+                    cx,
+                    move |view, cx| view.open_local_forward_in_browser(&url, cx),
+                ));
+            }
+            if let Some(cmd) = ssh_l_cmd {
+                row_actions = row_actions.child(self.row_icon_button(
+                    SharedString::from(format!("forwards.copy_ssh.{index}")),
+                    Icon::Terminal,
+                    wb.fwd_copy_ssh_l,
+                    false,
+                    cx,
+                    move |view, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                        let wb = copy::workbench_ux::workbench_ux_for(view.workspace.locale());
+                        view.toast(Tone::Positive, wb.fwd_copied_ssh_l.to_owned(), None, cx);
+                    },
+                ));
+            }
+            row_actions = row_actions
+                .child(self.row_icon_button(
+                    SharedString::from(format!("forwards.edit.{index}")),
+                    Icon::Pencil,
+                    strings.forward_edit,
+                    false,
+                    cx,
+                    move |view, cx| view.edit_forward(id, cx),
+                ))
+                .child(self.row_icon_button(
+                    SharedString::from(format!("forwards.copy.{index}")),
+                    Icon::Copy,
+                    ux.fwd_more,
+                    false,
+                    cx,
+                    move |view, cx| view.copy_forward(id, cx),
+                ))
+                .child(self.row_icon_button(
+                    SharedString::from(format!("forwards.delete.{index}")),
+                    Icon::Trash,
+                    strings.forward_delete,
+                    true,
+                    cx,
+                    move |view, cx| view.ask_forward(id, ForwardConfirm::Delete, cx),
+                ));
+
             list = list.child(
                 // A tunnel is one row of the shared list kind, so the list reads like
                 // every other list of saved things (R6, ADR-2).
@@ -1672,7 +1852,7 @@ impl ShelluneView {
                             .flex_col()
                             .flex_1()
                             .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.scale(spacing::HALF))
+                            .gap(metrics.space(spacing::HALF))
                             .child(title_row)
                             .child(
                                 components::copy_on_click(
@@ -1707,62 +1887,7 @@ impl ShelluneView {
                                     .child(SharedString::from(message))
                             })),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(metrics.scale(spacing::HALF))
-                            .child(
-                                self.icon_text_button(
-                                    SharedString::from(format!("forwards.start.{index}")),
-                                    if active { Icon::Stop } else { Icon::Play },
-                                    if active {
-                                        strings.forward_stop
-                                    } else {
-                                        strings.forward_start
-                                    },
-                                    if active {
-                                        Variant::Secondary
-                                    } else {
-                                        Variant::Primary
-                                    },
-                                    cx,
-                                    move |view, cx| {
-                                        if active {
-                                            view.ask_forward(id, ForwardConfirm::Stop, cx);
-                                        } else {
-                                            view.start_forward(id, cx);
-                                        }
-                                    },
-                                )
-                                .mr(metrics.scale(spacing::HAIRLINE)),
-                            )
-                            .child(self.row_icon_button(
-                                SharedString::from(format!("forwards.edit.{index}")),
-                                Icon::Pencil,
-                                strings.forward_edit,
-                                false,
-                                cx,
-                                move |view, cx| view.edit_forward(id, cx),
-                            ))
-                            .child(self.row_icon_button(
-                                SharedString::from(format!("forwards.copy.{index}")),
-                                Icon::Copy,
-                                ux.fwd_more,
-                                false,
-                                cx,
-                                move |view, cx| view.copy_forward(id, cx),
-                            ))
-                            .child(self.row_icon_button(
-                                SharedString::from(format!("forwards.delete.{index}")),
-                                Icon::Trash,
-                                strings.forward_delete,
-                                true,
-                                cx,
-                                move |view, cx| view.ask_forward(id, ForwardConfirm::Delete, cx),
-                            )),
-                    ),
+                    .child(row_actions),
             );
             // Render exposure or stop/delete confirmation directly below the target row
             // so it stays in view regardless of scroll position.
@@ -1781,6 +1906,30 @@ impl ShelluneView {
     /// Puts a saved rule into the listening phase and returns the link's commands.
     ///
     /// The rule is inserted when it is not already in the book. Nothing is bound.
+    fn open_local_forward_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        // Double-check the URL scheme/host so only validated local http:// URLs are opened.
+        if !(url.starts_with("http://127.") || url.starts_with("http://[::1]:")) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.last_opened_forward_url = Some(url.to_owned());
+            cx.notify();
+        }
+        #[cfg(not(test))]
+        cx.open_url(url);
+    }
+
+    #[cfg(test)]
+    pub fn last_opened_forward_url_for_test(&self) -> Option<String> {
+        self.last_opened_forward_url.clone()
+    }
+
+    #[cfg(test)]
+    pub fn forward_stop_all_confirm_for_test(&self) -> Option<HostId> {
+        self.forward_stop_all_confirm
+    }
+
     #[cfg(test)]
     pub fn install_listening_forward_for_test(
         &mut self,
@@ -2531,5 +2680,80 @@ fn failure_text(failure: &ForwardFailure, strings: &Strings) -> String {
             ],
         ),
         other => other.to_string(),
+    }
+}
+
+/// Builds a ready-to-paste `ssh -L ...` command for an active local port forward (R8).
+pub(super) fn ssh_local_forward_command(
+    rule: &ForwardRule,
+    host: Option<&HostConfig>,
+    bound_host: &str,
+    bound_port: u16,
+) -> Option<String> {
+    if rule.kind() != ForwardKind::Local || bound_port == 0 {
+        return None;
+    }
+    let target = rule.target()?;
+    let trimmed_bind = bound_host.trim().trim_matches(|c| c == '[' || c == ']');
+    let listen_spec = if trimmed_bind.is_empty()
+        || trimmed_bind == "127.0.0.1"
+        || trimmed_bind.eq_ignore_ascii_case("localhost")
+    {
+        bound_port.to_string()
+    } else if trimmed_bind.contains(':') {
+        format!("[{trimmed_bind}]:{bound_port}")
+    } else {
+        format!("{trimmed_bind}:{bound_port}")
+    };
+    let target_host = target.host();
+    let target_spec = if target_host.contains(':') {
+        format!("[{target_host}]:{}", target.port())
+    } else {
+        format!("{target_host}:{}", target.port())
+    };
+    let mut parts = vec![
+        "ssh".to_owned(),
+        "-L".to_owned(),
+        format!("{listen_spec}:{target_spec}"),
+    ];
+    if let Some(host) = host {
+        if host.port().get() != 22 {
+            parts.push("-p".to_owned());
+            parts.push(host.port().get().to_string());
+        }
+        let user = host.user().trim();
+        let addr = host.address().trim();
+        if user.is_empty() {
+            parts.push(addr.to_owned());
+        } else {
+            parts.push(format!("{user}@{addr}"));
+        }
+    } else {
+        parts.push("<host>".to_owned());
+    }
+    Some(parts.join(" "))
+}
+
+#[cfg(test)]
+mod forwarding_quick_action_tests {
+    use super::*;
+    use shellune_core::Endpoint;
+
+    #[test]
+    fn ssh_local_forward_command_formats_default_and_custom_binds() {
+        let host = HostConfig::new("prod", "10.0.0.5", 2222, "deploy").expect("host");
+        let rule = ForwardRule::local(
+            host.id(),
+            Endpoint::new("127.0.0.1", 8080).expect("listen"),
+            Endpoint::new("127.0.0.1", 80).expect("target"),
+        );
+        assert_eq!(
+            ssh_local_forward_command(&rule, Some(&host), "127.0.0.1", 8080).as_deref(),
+            Some("ssh -L 8080:127.0.0.1:80 -p 2222 deploy@10.0.0.5")
+        );
+        assert_eq!(
+            ssh_local_forward_command(&rule, Some(&host), "::1", 8080).as_deref(),
+            Some("ssh -L [::1]:8080:127.0.0.1:80 -p 2222 deploy@10.0.0.5")
+        );
     }
 }

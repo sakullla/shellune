@@ -769,3 +769,90 @@ async fn batch_template_keyboard_selects_saves_and_requires_a_separate_review_co
         assert_eq!(factory.opens(), 1);
     }
 }
+
+/// R8: Batch steps preserve multi-line shell scripts verbatim (zero `&&` flattening)
+/// via TextArea editors and support queuing subsequent runs cleanly in non-blocking
+/// `Destination::Batch`.
+#[gpui::test]
+async fn t6_batch_multiline_scripts_verbatim_and_queued_runs_in_non_blocking_batch(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("batch-multiline-queue");
+    seed(&dir.store(), batch_hosts());
+    let (view, cx) = hosts_view(cx, dir.store());
+    preview_batch(cx, &view, 1);
+
+    // 1. Multi-line `if ... then ... fi` shell script stays verbatim without `&&` flattening.
+    let multiline = "if [ -f /etc/os-release ]; then\n  cat /etc/os-release\nfi";
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.open_snippet_text_as_batch(multiline, cx);
+        });
+    });
+    cx.run_until_parked();
+    let candidate_cmd = cx.update(|_, app| {
+        view.read(app)
+            .batch_panel()
+            .candidate(app)
+            .expect("valid multiline task")
+            .steps()[0]
+            .command()
+            .to_owned()
+    });
+    assert_eq!(
+        candidate_cmd, multiline,
+        "multi-line script must be preserved verbatim without && flattening"
+    );
+    assert!(!candidate_cmd.contains("&&"));
+
+    // 2. While run #1 is actively blocked on a gate, user can queue run #2 via
+    // `batch.preview.queue`, and run #2 starts automatically once run #1 finishes.
+    use crate::app::view::batch::fixture::{Factory, Gate, Plan};
+    use std::sync::Arc;
+    let gate = Gate::new();
+    let script_factory = Arc::new(Factory::new(Arc::new(Plan::new()), &gate));
+    cx.update(|_, app| {
+        view.update(app, |v, _| {
+            v.batch_test_factory = Some(script_factory.clone());
+        });
+    });
+    click(cx, "batch.preview.confirm");
+    cx.run_until_parked();
+    let first_run_id = cx.update(|_, app| view.read(app).batch_panel().run().map(|p| p.run().id()));
+    assert!(first_run_id.is_some(), "first batch run started");
+
+    // Open editor in non-blocking Destination::Batch while run #1 is active and queue run #2.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.capture_batch_preview(cx);
+            v.capture_batch_commands(&["echo second-queued-run"], cx)
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("batch.preview.queue").is_some(),
+        "Queue run button is shown while another run is active"
+    );
+    click(cx, "batch.preview.queue");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).batch_panel().queued_runs().len()),
+        1,
+        "second run queued cleanly without interrupting active run"
+    );
+    assert!(cx.debug_bounds("batch.queue").is_some());
+    assert!(cx.debug_bounds("batch.queue.badge").is_some());
+
+    // Release gate so run #1 finishes -> queued run #2 auto-starts and finishes!
+    gate.release();
+    assert!(
+        settle_batch(cx, &view, |v| {
+            v.batch_panel().queued_runs().is_empty()
+                && v.batch_panel()
+                    .run()
+                    .is_some_and(|p| p.run().id() != first_run_id.unwrap() && p.is_finished())
+        }),
+        "queued run automatically started and completed after first run finished"
+    );
+}

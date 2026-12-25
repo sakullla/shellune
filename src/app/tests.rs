@@ -13908,44 +13908,57 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
         "the row says it is listening"
     );
 
-    // Stopping is asked about, and nothing stops while the question is open.
-    click(cx, "forwards.start.0");
+    // R8: Active local forward offers 1-click Open in Browser (safe loopback URL)
+    // and Copy ssh -L command.
     assert!(
-        cx.debug_bounds("forwards.confirm").is_some(),
-        "stopping a listening tunnel is a question, not a click"
+        cx.debug_bounds("forwards.open_browser.0").is_some(),
+        "active local forward exposes Open in Browser"
+    );
+    click(cx, "forwards.open_browser.0");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).last_opened_forward_url_for_test()),
+        Some(format!("http://127.0.0.1:{port}")),
+        "Open in Browser uses safe loopback http URL"
     );
     assert!(
-        cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
-        "nothing is stopped before the answer"
+        cx.debug_bounds("forwards.copy_ssh.0").is_some(),
+        "active local forward exposes Copy ssh -L"
     );
+    click(cx, "forwards.copy_ssh.0");
+    let copied_ssh = cx
+        .update(|_window, app| app.read_from_clipboard())
+        .and_then(|item| item.text())
+        .unwrap_or_default();
     assert!(
-        observed.commands().is_empty(),
-        "no command reached the connection while the question was open: {:?}",
-        observed.commands()
+        copied_ssh.starts_with("ssh -L ")
+            && copied_ssh.contains(&format!("{port}:db.internal:5432")),
+        "Copy ssh -L copies ready-to-use ssh -L command, got: {copied_ssh}"
     );
 
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).forward_confirm_for_test()),
-        Some((id, crate::app::forwarding::ForwardConfirm::Stop)),
-        "the question is about this rule and this action"
-    );
-    click(cx, "forwards.confirm.no");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).forward_confirm_for_test()),
-        None,
-        "cancelling puts the question away"
-    );
-    assert!(
-        cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
-        "cancelling leaves the tunnel listening"
-    );
-    assert!(observed.commands().is_empty());
+    // R8: Stop all retains confirmation while single-tunnel Stop acts directly.
+    if cx.debug_bounds("forwards.host.stop_all").is_some() {
+        click(cx, "forwards.host.stop_all");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).forward_stop_all_confirm_for_test()),
+            Some(host),
+            "Stop all asks for confirmation before stopping all active tunnels"
+        );
+        click(cx, "forwards.stop_all.no");
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).forward_stop_all_confirm_for_test()),
+            None
+        );
+        assert!(
+            cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
+            "cancelling Stop all leaves the tunnel listening"
+        );
+    }
 
+    // R8: Single-tunnel Stop acts directly in 1 click without repetitive confirmation.
     click(cx, "forwards.start.0");
-    click(cx, "forwards.confirm.yes");
     assert!(
         !cx.update(|_window, app| view.read(app).forward_listening_for_test(id)),
-        "the confirmed answer is what stops the listener"
+        "direct single-tunnel Stop stops the listener immediately"
     );
     assert_eq!(
         observed.commands(),
@@ -50249,34 +50262,26 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
         });
         cx.run_until_parked();
         type_here(cx, "half a runbook");
-        // The page shortcut would hide the draft on screen, so it asks first.
+        // R8: Navigating to Hosts never blocks on a dirty-draft modal; the draft stays
+        // preserved in memory when returning to Runbooks.
         go(cx, crate::app::actions::GoToHosts);
         assert_eq!(
             cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
-            Some(crate::app::notes::LeaveEditor::Destination(
-                Destination::Hosts
-            ))
+            None,
+            "navigation must not block behind a dirty-draft lock modal"
         );
-        click(cx, "notes.discard.keep");
-        // R3: Opening SFTP Files alongside Notes keeps the Notes dirty draft visible
-        // concurrently, so leaving the page still protects the draft until confirmed.
-        click(cx, "session.files");
-        cx.run_until_parked();
-        go(cx, crate::app::actions::GoToHosts);
-        assert_eq!(
-            cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
-            Some(crate::app::notes::LeaveEditor::Destination(
-                Destination::Hosts
-            ))
-        );
-        click(cx, "notes.discard.confirm");
         assert_eq!(
             cx.update(|_window, app| view.read(app).workspace().destination()),
             Destination::Hosts
         );
+        assert!(
+            cx.update(|_window, app| view.read(app).notes_editor_open_for_test()),
+            "unsaved Runbook draft stays preserved across destination switches"
+        );
 
         cx.update(|_window, app| view.update(app, |view, cx| view.reveal_note(target, cx)));
         cx.run_until_parked();
+        click(cx, "notes.discard.confirm");
         assert_eq!(destination_of(&view, cx), Destination::Notes);
         assert_eq!(
             cx.update(|_window, app| view.read(app).shown_note_for_test()),
@@ -50305,14 +50310,26 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
         click(cx, "notes.side.close");
         assert_eq!(
             cx.update(|_window, app| view.read(app).notes_leave_question_for_test()),
-            Some(crate::app::notes::LeaveEditor::CloseSidePanel)
+            None,
+            "R8: closing the Runbook side panel does not block behind a dirty-draft modal"
         );
-        assert!(cx.debug_bounds("notes.side_panel").is_some());
-        click(cx, "notes.discard.confirm");
-        assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
         assert!(
             !cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()),
-            "the panel closed once the draft was discarded"
+            "the side panel closed cleanly without locking"
+        );
+        assert!(
+            cx.update(|_window, app| view.read(app).notes_editor_open_for_test()),
+            "the draft stays preserved in memory for when Runbooks is reopened"
+        );
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| view.toggle_notes_side_panel(cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).notes_editor_body_for_test(app))
+                .as_deref(),
+            Some("half a runbook"),
+            "reopening Runbooks restores the draft completely intact"
         );
     }
     close_test_windows(cx);
@@ -50495,9 +50512,6 @@ async fn batch_picker_searches_the_entire_library_and_edits_only_its_source_step
     assert_eq!(commands(cx), ["pwd", "uptime"]);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(
-        commands(cx),
-        ["pwd", "uptime && ./copy_image.sh api:stable"]
-    );
+    assert_eq!(commands(cx), ["pwd", "uptime\n./copy_image.sh api:stable"]);
     assert!(cx.update(|_, app| view.read(app).batch_panel().active_run().is_none()));
 }

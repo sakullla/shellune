@@ -174,11 +174,14 @@ locale_table! {
         action_start: "Start", "启动";
         action_stop: "Stop", "停止";
         action_restart: "Restart", "重启";
+        action_reload: "Reload", "重载";
         action_force_stop: "Kill", "强停";
         action_remove: "Remove", "删除";
         action_done: "{action} succeeded for {target}", "已对 {target} 执行{action}";
         action_failed: "{action} failed for {target}: {reason}", "对 {target} 执行{action}失败：{reason}";
         opened_in_terminal: "Sent command to terminal", "已发送命令到当前终端";
+        confirm_service_action_title: "{action} service {name}?", "确认{action}服务 {name}？";
+        confirm_service_action_body: "Manager: {manager} · Target: {name}. Changing service state may affect running workloads.", "服务管理器：{manager} · 目标：{name}。变更服务状态可能影响正在运行的服务。";
         confirm_force_stop_title: "Force stop container {name}?", "确认强制停止容器 {name}？";
         confirm_force_stop_body: "Target ID: {id}. Unsaved in-memory state in the container may be lost.", "目标 ID：{id}。强制停止可能导致容器内未落盘数据丢失。";
         confirm_remove_container_title: "Remove container {name}?", "确认删除容器 {name}？";

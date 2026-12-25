@@ -817,13 +817,11 @@ async fn the_leave_question_lies_in_one_row_when_it_fits(cx: &mut TestAppContext
     }
 }
 
-/// The question asked by a way out that is not Escape - another tab, another page, a
-/// close button - and discarding from it, all without a pointer: the keyboard ends up
-/// where the person was going (R9).
+/// Switching tabs, pages, or toggling the Runbook side panel never blocks behind a
+/// dirty-draft modal: silent debounced auto-save preserves edits and Revert restores
+/// the pre-edit snapshot (R8).
 #[gpui::test]
 async fn switching_away_from_a_draft_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
-    use crate::app::notes::LeaveEditor;
-
     let dir = TempDir::new("side-notes-switch-keys");
     let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
     let first = vcx
@@ -836,73 +834,43 @@ async fn switching_away_from_a_draft_is_answered_from_the_keyboard(cx: &mut Test
     });
     vcx.run_until_parked();
     show_remote_terminal(vcx, &view, first);
-    edit_first_note(vcx, &view);
+    let note_id = edit_first_note(vcx, &view);
+    let original_body = editor_body(vcx, &view);
     type_body(vcx, &view, "mine");
     focus_body(vcx, &view);
     let active =
         |vcx: &mut VisualTestContext| vcx.update(|_window, app| view.read(app).active_session());
 
-    let switch = |vcx: &mut VisualTestContext| {
-        vcx.dispatch_action(crate::app::actions::NextTab);
-        vcx.run_until_parked();
-        assert_eq!(
-            leaving(vcx, &view),
-            Some(LeaveEditor::ActivateSession(second))
-        );
-        assert_eq!(editing_field(vcx, &view), None, "off the draft");
-    };
-    switch(vcx);
-    stroke(vcx, "enter");
+    // Switching terminal tabs flushes auto-save silently without a blocking discard modal.
+    vcx.dispatch_action(crate::app::actions::NextTab);
+    vcx.run_until_parked();
     assert_eq!(leaving(vcx, &view), None);
-    assert_eq!(active(vcx), Some(first));
-    assert_eq!(editing_field(vcx, &view), Some(2));
-    assert_eq!(editor_body(vcx, &view), "mine");
-    switch(vcx);
-    stroke(vcx, "shift-tab");
-    stroke(vcx, "space");
-    assert_eq!(editor_saved(vcx, &view), None);
     assert_eq!(active(vcx), Some(second));
-    assert!(terminal_has_keys(vcx, &view));
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).notes_autosave_status_for_test()),
+        "saved"
+    );
+    assert_eq!(stored_body(&dir, note_id).as_deref(), Some("mine"));
 
-    // Another page.
+    // Switching back and to Hosts also never blocks, preserving the editor draft.
     show_remote_terminal(vcx, &view, first);
-    if !panel_drawn(vcx, &view) {
-        open_notes(vcx);
-    }
-    click(vcx, "notes.detail.edit");
-    type_body(vcx, &view, "mine");
-    focus_body(vcx, &view);
-    for answer in ["escape", "discard"] {
-        vcx.dispatch_action(crate::app::actions::GoToHosts);
-        vcx.run_until_parked();
-        assert_eq!(
-            leaving(vcx, &view),
-            Some(LeaveEditor::Destination(Destination::Hosts))
-        );
-        if answer == "escape" {
-            stroke(vcx, "escape");
-            assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
-            assert_eq!(editing_field(vcx, &view), Some(2));
-        } else {
-            stroke(vcx, "tab");
-            stroke(vcx, "enter");
-            assert_eq!(destination_of(&view, vcx), Destination::Hosts);
-            assert_eq!(editor_saved(vcx, &view), None);
-        }
-    }
+    assert_eq!(editor_body(vcx, &view), "mine");
+    vcx.dispatch_action(crate::app::actions::GoToHosts);
+    vcx.run_until_parked();
+    assert_eq!(leaving(vcx, &view), None);
+    assert_eq!(destination_of(&view, vcx), Destination::Hosts);
 
-    // The shortcut that closes the panel, back to the terminal.
+    // Returning to the terminal keeps the draft and allows 1-click Revert.
     show_remote_terminal(vcx, &view, first);
-    if !panel_drawn(vcx, &view) {
-        open_notes(vcx);
-    }
-    click(vcx, "notes.detail.edit");
-    type_body(vcx, &view, "mine");
+    assert!(panel_drawn(vcx, &view));
+    assert!(drawn(vcx, "notes.editor.autosave_status"));
+    assert!(drawn(vcx, "notes.editor.revert"));
+    click(vcx, "notes.editor.revert");
+    redraw(vcx);
+    assert_eq!(editor_body(vcx, &view), original_body);
+
+    // Toggling the side panel closed also does not lock behind a modal.
     open_notes(vcx);
-    assert_eq!(leaving(vcx, &view), Some(LeaveEditor::CloseSidePanel));
-    assert_eq!(editing_field(vcx, &view), None);
-    stroke(vcx, "tab");
-    stroke(vcx, "enter");
     assert!(!panel_drawn(vcx, &view));
     assert!(terminal_has_keys(vcx, &view));
 }
@@ -922,11 +890,13 @@ async fn the_notes_questions_follow_each_other_from_the_keyboard(cx: &mut TestAp
         redraw(vcx);
         vcx.update(|_window, app| view.read(app).notes_asks_overwrite_for_test())
     };
-    // Save asks; the keyboard moves on to Keep mine; then leaving asks instead.
+    // Save asks; the keyboard moves on to Keep mine; then opening a blank Runbook asks instead.
     stroke(vcx, "secondary-s");
     stroke(vcx, "tab");
     assert!(overwriting(vcx));
-    vcx.dispatch_action(crate::app::actions::GoToHosts);
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| view.open_new_note_tool(cx));
+    });
     vcx.run_until_parked();
     assert!(leaving(vcx, &view).is_some() && !overwriting(vcx));
     assert_eq!(editing_field(vcx, &view), None);
@@ -1399,4 +1369,74 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
         }
         close_test_windows(cx);
     }
+}
+
+/// R8: Narrow right-dock Runbook reader collapses bulky tags & multi-step Runbook
+/// stepper into one compact summary strip above Markdown so prose and executable code
+/// blocks appear immediately above the fold, while keeping host-mismatch guardrails visible.
+#[gpui::test]
+async fn t6_runbooks_compact_narrow_header_preserves_host_mismatch_guardrail(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("side-notes-compact-narrow");
+    let other_host =
+        shellune_core::HostConfig::new("db-prod", "10.0.0.99", 22, "ops").expect("other host");
+    let other_id = other_host.id();
+    seed(&dir.store(), vec![other_host]);
+    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let _runbook_id = vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(
+                "DB Failover Runbook",
+                vec![
+                    "postgres".to_owned(),
+                    "failover".to_owned(),
+                    "sre".to_owned(),
+                ],
+                shellune_core::NoteScope::Host { host_id: other_id },
+                "## Step 1\n```sh\npg_isready\n```\n## Step 2\n```sh\nsystemctl status postgresql\n```",
+                cx,
+            )
+            .expect("create runbook")
+        })
+    });
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.set_side_panel_width_for_test(1.0, cx);
+        });
+    });
+    open_notes(vcx);
+    click(vcx, "notes.side.filter");
+    redraw(vcx);
+    click(vcx, "notes.filter.all");
+    redraw(vcx);
+    click(vcx, "notes.row.0");
+    redraw(vcx);
+
+    assert!(
+        !vcx.update(|_window, app| view.read(app).notes_side_header_expanded_for_test()),
+        "narrow side-panel Runbook header starts collapsed"
+    );
+    assert!(
+        drawn(vcx, "notes.side.summary_strip"),
+        "compact collapsible summary strip is rendered"
+    );
+    assert!(
+        drawn(vcx, "notes.detail.host_mismatch"),
+        "host-mismatch guardrail remains unconditionally visible even when collapsed"
+    );
+    assert!(
+        drawn(vcx, "notes.detail.body"),
+        "Markdown body & executable code blocks are visible above the fold"
+    );
+    assert!(
+        !drawn(vcx, "notes.detail.tag.0"),
+        "bulky tag pills stay tucked inside Details while collapsed"
+    );
+
+    // Expanding Details reveals full tags and stepper card.
+    click(vcx, "notes.side.summary_strip.toggle");
+    redraw(vcx);
+    assert!(vcx.update(|_window, app| view.read(app).notes_side_header_expanded_for_test()));
+    assert!(drawn(vcx, "notes.detail.tag.0"));
 }

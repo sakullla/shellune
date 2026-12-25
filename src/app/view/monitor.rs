@@ -20,9 +20,10 @@ use gpui::{
 use shellune_core::monitor::{
     ContainerLiveStats, ContainerMountSummary, ContainerRuntimeDetails, CpuBreakdown, CpuCoreUsage,
     DiskIoRate, ExecError, MonitorModuleStatus, MonitorTimeWindow, NetworkPortEntry,
-    POSIX_PROCESS_ACTIONS, ProcessAction, ProcessPlatform, ProcessTreeRow, ServiceManagerKind,
-    ServiceState, SystemServiceEntry, TrendSeriesF32, TrendSeriesF64, compute_trend_stats_f32,
-    compute_trend_stats_f64, is_sensitive_process, service_logs_args, service_logs_command,
+    POSIX_PROCESS_ACTIONS, ProcessAction, ProcessPlatform, ProcessTreeRow, ServiceAction,
+    ServiceManagerKind, ServicePrivilege, ServiceState, SystemServiceEntry, TrendSeriesF32,
+    TrendSeriesF64, compute_trend_stats_f32, compute_trend_stats_f64, is_sensitive_process,
+    service_logs_args, service_logs_command,
 };
 use shellune_core::{SessionId, SessionKind, SessionState};
 use shellune_ssh::Cancel;
@@ -33,9 +34,11 @@ use shellune_ssh::monitor::{
     NetInterfaceRate, ProcessEntry, ProcessSignal, SwapUsage, container_logs_command,
     container_shell_command, probe_container_runtime_details, probe_containers, probe_ports,
     probe_processes, probe_resources_extended, probe_services, remove_container_image,
-    run_container_action, send_process_signal,
+    run_container_action, run_service_action, send_process_signal,
 };
-use shellune_terminal::sysmon::{probe_local_container_runtime_details, probe_local_services};
+use shellune_terminal::sysmon::{
+    probe_local_container_runtime_details, probe_local_services, run_local_service_action,
+};
 use shellune_terminal::{LocalContainerCli, LocalMonitor, probe_local_containers};
 
 use super::{SessionSidePanel, ShelluneView};
@@ -264,6 +267,15 @@ fn process_action_label(action: ProcessAction, ux: &MonitorUxStrings) -> String 
     match action {
         ProcessAction::Signal(signal) => signal.name().to_owned(),
         ProcessAction::Terminate => ux.end_process.to_owned(),
+    }
+}
+
+fn service_action_label(action: ServiceAction, ux: &MonitorUxStrings) -> &'static str {
+    match action {
+        ServiceAction::Start => ux.action_start,
+        ServiceAction::Stop => ux.action_stop,
+        ServiceAction::Restart => ux.action_restart,
+        ServiceAction::Reload => ux.action_reload,
     }
 }
 
@@ -1882,7 +1894,166 @@ impl ShelluneView {
             } => {
                 self.monitor_execute_image_remove(session_id, engine, privilege, id, reference, cx);
             }
+            MonitorConfirm::ServiceAction {
+                manager,
+                privilege,
+                action,
+                name,
+            } => {
+                self.monitor_execute_service_action(
+                    session_id, manager, privilege, action, name, cx,
+                );
+            }
         }
+    }
+
+    fn monitor_request_service_action(
+        &mut self,
+        session_id: SessionId,
+        manager: ServiceManagerKind,
+        action: ServiceAction,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.monitor_session_connected(session_id, cx) || !action.supported_by(manager) {
+            return;
+        }
+        let privilege = match self.monitor_source_kind(session_id) {
+            Some(MonitorSourceKind::Ssh) => self
+                .monitor
+                .get(session_id)
+                .map(|s| s.service_privilege)
+                .unwrap_or_default(),
+            _ => ServicePrivilege::CurrentUser,
+        };
+        let state = self.monitor.ensure(session_id, &self.monitor_prefs);
+        state.pending_confirm = Some(MonitorConfirm::ServiceAction {
+            manager,
+            privilege,
+            action,
+            name,
+        });
+        cx.notify();
+    }
+
+    fn monitor_execute_service_action(
+        &mut self,
+        session_id: SessionId,
+        manager: ServiceManagerKind,
+        privilege: ServicePrivilege,
+        action: ServiceAction,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        {
+            self.monitor
+                .service_action_log
+                .push((manager, name.clone(), action, privilege));
+            if let Some(result) = self.monitor.service_action_mock_result.clone() {
+                let ux = monitor_ux_for(self.workspace.locale());
+                let action_label = service_action_label(action, ux);
+                self.monitor_finish_service_op(session_id, action_label, &name, Ok(result), cx);
+                return;
+            }
+        }
+
+        let rx = match self.monitor_source(session_id, cx) {
+            Some(MonitorSource::Ssh(transport)) => {
+                let unit = name.clone();
+                spawn_monitor_op(async move {
+                    run_service_action(
+                        &transport,
+                        &unit,
+                        action,
+                        privilege,
+                        DEFAULT_MONITOR_TIMEOUT,
+                        None,
+                    )
+                    .await
+                })
+            }
+            Some(MonitorSource::Local(_)) => {
+                let unit = name.clone();
+                spawn_monitor_op(async move {
+                    run_local_service_action(manager, &unit, action, DEFAULT_MONITOR_TIMEOUT).await
+                })
+            }
+            None => return,
+        };
+        let state = self.monitor.ensure(session_id, &self.monitor_prefs);
+        state.service_action_busy = true;
+        state.service_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |view, cx| {
+                let ux = monitor_ux_for(view.workspace.locale());
+                let action_label = service_action_label(action, ux);
+                view.monitor_finish_service_op(session_id, action_label, &name, outcome, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn monitor_finish_service_op(
+        &mut self,
+        session_id: SessionId,
+        action_label: &str,
+        target: &str,
+        outcome: Result<Result<(), MonitorError>, oneshot::Canceled>,
+        cx: &mut Context<Self>,
+    ) {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let Some(state) = self.monitor.get_mut(session_id) else {
+            return;
+        };
+        state.service_action_busy = false;
+        let should_refresh = match outcome {
+            Ok(Ok(())) => {
+                state.service_notice = Some((
+                    Tone::Positive,
+                    copy::fill(
+                        ux.action_done,
+                        &[("action", action_label), ("target", target)],
+                    ),
+                ));
+                state.active_tab == MonitorTab::Services
+            }
+            Ok(Err(error)) => {
+                state.service_notice = Some((
+                    Tone::Danger,
+                    copy::fill(
+                        ux.action_failed,
+                        &[
+                            ("action", action_label),
+                            ("target", target),
+                            ("reason", &error.to_string()),
+                        ],
+                    ),
+                ));
+                false
+            }
+            Err(_) => {
+                state.service_notice = Some((
+                    Tone::Danger,
+                    copy::fill(
+                        ux.action_failed,
+                        &[
+                            ("action", action_label),
+                            ("target", target),
+                            ("reason", "channel closed"),
+                        ],
+                    ),
+                ));
+                false
+            }
+        };
+        if should_refresh {
+            self.monitor_dispatch_probe(session_id, cx);
+        }
+        cx.notify();
     }
 
     // -----------------------------------------------------------------------
@@ -3006,6 +3177,25 @@ impl ShelluneView {
                 copy::fill(ux.confirm_remove_image_body, &[("id", id.as_str())]),
                 ux.confirm_proceed.to_owned(),
             ),
+            MonitorConfirm::ServiceAction {
+                manager,
+                action,
+                name,
+                ..
+            } => {
+                let verb = service_action_label(*action, ux);
+                (
+                    copy::fill(
+                        ux.confirm_service_action_title,
+                        &[("action", verb), ("name", name.as_str())],
+                    ),
+                    copy::fill(
+                        ux.confirm_service_action_body,
+                        &[("manager", manager.label()), ("name", name.as_str())],
+                    ),
+                    verb.to_owned(),
+                )
+            }
         };
 
         div()
@@ -5852,8 +6042,10 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = self.workspace.locale();
+        let ux = monitor_ux_for(locale);
         let wb = workbench_ux_for(locale);
         let state = self.monitor.get(session_id);
+        let local = kind == MonitorSourceKind::Local;
 
         let mut root = div()
             .flex()
@@ -5861,17 +6053,55 @@ impl ShelluneView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .p(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT))
+            .p(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "monitor.services".to_owned());
 
+        let service_priv = state.map(|s| s.service_privilege).unwrap_or_default();
         if let Some(field) = self.monitor_services_filter_field.as_ref() {
-            root = root.child(
-                div()
-                    .flex_none()
-                    .debug_selector(|| "monitor.services.filter".to_owned())
-                    .child(field.clone()),
-            );
+            let mut top_row = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| "monitor.services.filter".to_owned())
+                        .child(field.clone()),
+                );
+            if !local {
+                top_row = top_row.child(
+                    div()
+                        .id("monitor.services.priv.group")
+                        .debug_selector(|| "monitor.services.priv.group".to_owned())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .tooltip(components::tooltip(ux.privilege_hint))
+                        .child(self.monitor_service_priv_chip(
+                            session_id,
+                            ServicePrivilege::CurrentUser,
+                            ux.privilege_user,
+                            service_priv == ServicePrivilege::CurrentUser,
+                            "monitor.services.priv.user",
+                            metrics,
+                            cx,
+                        ))
+                        .child(self.monitor_service_priv_chip(
+                            session_id,
+                            ServicePrivilege::Sudo,
+                            ux.privilege_sudo,
+                            service_priv == ServicePrivilege::Sudo,
+                            "monitor.services.priv.sudo",
+                            metrics,
+                            cx,
+                        )),
+                );
+            }
+            root = root.child(top_row);
         }
 
         if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
@@ -5883,11 +6113,11 @@ impl ShelluneView {
         };
 
         let active_filter = st.service_state_filter;
-        let mut filter_row = div()
+        let mut filter_chips = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "monitor.services.filters".to_owned());
         for filter in ServiceFilterState::ALL {
             let label = match filter {
@@ -5900,9 +6130,11 @@ impl ShelluneView {
             let mut chip = self
                 .monitor_stop(div().id(SharedString::from(sel.clone())))
                 .debug_selector(move || sel.clone())
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::SMALL))
+                .min_h(metrics.hit_target())
+                .flex()
+                .items_center()
+                .px(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
                 .text_size(metrics.caption_size())
                 .cursor_pointer()
                 .child(label);
@@ -5924,18 +6156,19 @@ impl ShelluneView {
                         cx.notify();
                     }));
             }
-            filter_row = filter_row.child(chip);
+            filter_chips = filter_chips.child(chip);
         }
-        root = root.child(filter_row);
 
         let overview = match &st.services {
             MonitorModuleStatus::NotProbed => {
+                root = root.child(filter_chips);
                 if connected && st.last_error.is_none() {
                     return root.child(monitor_placeholders(4, metrics));
                 }
                 return root;
             }
             MonitorModuleStatus::Unavailable { reason } => {
+                root = root.child(filter_chips);
                 return root.child(self.monitor_module_degraded_card(
                     "monitor.services.unavailable",
                     wb.monitor_services_unavailable,
@@ -5946,6 +6179,7 @@ impl ShelluneView {
                 ));
             }
             MonitorModuleStatus::Error { detail } => {
+                root = root.child(filter_chips);
                 return root.child(self.monitor_module_degraded_card(
                     "monitor.services.error",
                     wb.monitor_services_unavailable,
@@ -5962,18 +6196,36 @@ impl ShelluneView {
         let (total, active_count, failed_count) = st.service_state_counts();
         root = root.child(
             div()
+                .flex()
                 .flex_none()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(|| "monitor.services.summary".to_owned())
-                .child(format!(
-                    "{} · {total} · {} {active_count} · {} {failed_count}",
-                    manager.label(),
-                    wb.monitor_services_filter_active,
-                    wb.monitor_services_filter_failed
-                )),
+                .items_center()
+                .justify_between()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .child(filter_chips)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "monitor.services.summary".to_owned())
+                        .child(format!(
+                            "{} · {total} · {} {active_count} · {} {failed_count}",
+                            manager.label(),
+                            wb.monitor_services_filter_active,
+                            wb.monitor_services_filter_failed
+                        )),
+                ),
         );
 
+        if let Some((tone, msg)) = st.service_notice.as_ref() {
+            root = root.child(
+                monitor_notice_strip(*tone, msg, metrics)
+                    .debug_selector(|| "monitor.services.notice".to_owned()),
+            );
+        }
+
+        let can_act = connected && !st.service_action_busy;
         let services = st.filtered_services();
         let mut list = div()
             .id("monitor.services.list")
@@ -5984,7 +6236,7 @@ impl ShelluneView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(st.services_scroll.handle(fullscreen))
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "monitor.services.list".to_owned());
 
         if services.is_empty() {
@@ -5993,9 +6245,57 @@ impl ShelluneView {
             for (idx, svc) in services.into_iter().take(MAX_PROCESS_ROWS).enumerate() {
                 let mut actions = div()
                     .flex()
-                    .flex_none()
+                    .flex_wrap()
                     .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE));
+                    .justify_end()
+                    .gap(metrics.space(spacing::HAIRLINE));
+
+                let mut lifecycle: Vec<ServiceAction> = Vec::with_capacity(4);
+                match svc.state {
+                    ServiceState::Active | ServiceState::Activating => {
+                        lifecycle.push(ServiceAction::Restart);
+                        if ServiceAction::Reload.supported_by(manager) {
+                            lifecycle.push(ServiceAction::Reload);
+                        }
+                        lifecycle.push(ServiceAction::Stop);
+                    }
+                    _ => {
+                        lifecycle.push(ServiceAction::Start);
+                        lifecycle.push(ServiceAction::Restart);
+                    }
+                }
+                for action in lifecycle {
+                    if !action.supported_by(manager) {
+                        continue;
+                    }
+                    let unit = svc.name.clone();
+                    let label = service_action_label(action, ux);
+                    let variant = if action == ServiceAction::Stop {
+                        Variant::Danger
+                    } else {
+                        Variant::Secondary
+                    };
+                    let sel = format!("monitor.service.{}.{idx}", action.id());
+                    actions = actions.child(
+                        components::compact_button(label, variant, metrics)
+                            .id(SharedString::from(sel.clone()))
+                            .debug_selector(move || sel.clone())
+                            .when(!can_act, |b| b.opacity(0.45).cursor_default())
+                            .when(can_act, |b| {
+                                self.monitor_stop(b)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.monitor_request_service_action(
+                                            session_id,
+                                            manager,
+                                            action,
+                                            unit.clone(),
+                                            cx,
+                                        );
+                                    }))
+                            }),
+                    );
+                }
+
                 if manager == ServiceManagerKind::Systemd {
                     let unit = svc.name.clone();
                     actions = actions.child(
@@ -6044,7 +6344,7 @@ impl ShelluneView {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(metrics.scale(spacing::TIGHT))
+                                .gap(metrics.space(spacing::TIGHT))
                                 .child(monitor_title_line(svc.name.clone(), metrics))
                                 .child(state_tag),
                         )
@@ -6125,17 +6425,22 @@ impl ShelluneView {
         let action_busy = state.is_some_and(|s| s.container_action_busy);
         let local = kind == MonitorSourceKind::Local;
 
+        // Compact 2-row Containers header (R8):
+        // Row 1: Engine selector + optional SSH privilege selector (single non-wrapping row).
+        // Row 2: Sub-tabs (Containers/Images/Networks/Volumes) + inline filter field.
         let mut engine_bar = div()
             .flex()
-            .flex_wrap()
+            .flex_none()
             .items_center()
             .justify_between()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
+            .debug_selector(|| "monitor.containers.controls".to_owned())
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .child(self.monitor_engine_chip(
                         session_id,
                         ContainerEnginePreference::Auto,
@@ -6171,8 +6476,9 @@ impl ShelluneView {
                     .id("monitor.containers.priv.group")
                     .debug_selector(|| "monitor.containers.priv.group".to_owned())
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .tooltip(components::tooltip(ux.privilege_hint))
                     .child(self.monitor_priv_chip(
                         session_id,
@@ -6195,11 +6501,11 @@ impl ShelluneView {
             );
         }
 
-        let mut sub_bar = div()
+        let mut sub_tabs = div()
             .flex()
-            .flex_wrap()
+            .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.space(spacing::HAIRLINE));
         for tab in ContainerSubTab::ALL {
             let active = tab == sub_tab;
             let label = match tab {
@@ -6209,12 +6515,14 @@ impl ShelluneView {
                 ContainerSubTab::Volumes => ux.sub_volumes,
             };
             let sel = format!("monitor.containers.sub.{}", tab.id());
-            sub_bar = sub_bar.child(
+            sub_tabs = sub_tabs.child(
                 self.monitor_stop(div().id(SharedString::from(sel.clone())))
                     .debug_selector(move || sel.clone())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
+                    .min_h(metrics.hit_target())
+                    .flex()
+                    .items_center()
+                    .px(metrics.space(spacing::HAIRLINE))
+                    .rounded(metrics.radius_small())
                     .bg(theme::swatch(if active {
                         palette::ACCENT_TINT
                     } else {
@@ -6241,26 +6549,42 @@ impl ShelluneView {
             );
         }
 
+        let mut sub_row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .debug_selector(|| "monitor.containers.sub_row".to_owned())
+            .child(sub_tabs);
+        if let Some(field) = self.monitor_container_filter_field.as_ref() {
+            sub_row = sub_row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "monitor.containers.filter".to_owned())
+                    .child(field.clone()),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .debug_selector(|| "monitor.containers.header".to_owned())
+            .child(engine_bar)
+            .child(sub_row);
+
         let mut root = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .p(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT))
+            .p(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "monitor.containers".to_owned())
-            .child(engine_bar)
-            .child(sub_bar);
-
-        if let Some(field) = self.monitor_container_filter_field.as_ref() {
-            root = root.child(
-                div()
-                    .flex_none()
-                    .debug_selector(|| "monitor.containers.filter".to_owned())
-                    .child(field.clone()),
-            );
-        }
+            .child(header);
 
         if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
             root = root.child(problem);
@@ -6754,6 +7078,27 @@ impl ShelluneView {
             }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn monitor_service_priv_chip(
+        &self,
+        session_id: SessionId,
+        privilege: ServicePrivilege,
+        label: &'static str,
+        active: bool,
+        selector: &'static str,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.monitor_stop(monitor_chip(selector, label, active, metrics))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                if st.service_privilege != privilege {
+                    st.service_privilege = privilege;
+                    cx.notify();
+                }
+            }))
+    }
+
     // -----------------------------------------------------------------------
     // Capture fixtures (ui-capture)
     // -----------------------------------------------------------------------
@@ -6849,6 +7194,21 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn monitor_process_action_count_for_test(&self) -> usize {
         self.monitor.process_action_count
+    }
+
+    #[cfg(test)]
+    pub fn monitor_service_action_log_for_test(
+        &self,
+    ) -> Vec<(ServiceManagerKind, String, ServiceAction, ServicePrivilege)> {
+        self.monitor.service_action_log.clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_monitor_service_action_mock_for_test(
+        &mut self,
+        result: Option<Result<(), MonitorError>>,
+    ) {
+        self.monitor.service_action_mock_result = result;
     }
 
     #[cfg(test)]
@@ -7196,9 +7556,11 @@ fn monitor_chip(
     div()
         .id(selector)
         .debug_selector(move || selector.to_owned())
-        .px(metrics.scale(spacing::TIGHT))
-        .py(metrics.scale(spacing::HAIRLINE))
-        .rounded(px(radius::SMALL))
+        .min_h(metrics.hit_target())
+        .flex()
+        .items_center()
+        .px(metrics.space(spacing::TIGHT))
+        .rounded(metrics.radius_small())
         .border_1()
         .border_color(theme::swatch(if active {
             palette::ACCENT

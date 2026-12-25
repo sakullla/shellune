@@ -3507,3 +3507,226 @@ fn expanding_and_docking_keeps_the_conversation_draft_and_place(cx: &mut TestApp
         "docking continues the conversation on the page"
     );
 }
+
+/// R8 & R10: AI composer displays live External MCP status with quick session toggle
+/// and crashed-server Reconnect popover, explicit `+ Terminal` / `+ Last error`
+/// quick-attach chips (redacted & previewed, zero implicit scrollback), and
+/// `Summarize & compact` recovery at the 20-turn cutoff preserving transcript on failure.
+#[gpui::test]
+async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_summarize_compact(
+    cx: &mut TestAppContext,
+) {
+    use shellune_mcp::ExternalMcpTool;
+    use shellune_storage::{ExternalMcpServerConfig, ExternalMcpTransport};
+
+    let (view, cx) = remote_view(cx);
+    let session_id = live_remote(cx, &view);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+
+    // Seed an active terminal with output & a failed OSC 133 command block (contains a secret).
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            if let Some(pane) = view.pane_of(session_id).cloned() {
+                pane.update(cx, |pane, cx| {
+                    pane.feed_for_test(
+                        b"\x1b]133;A\x07$ \x1b]133;B\x07curl -H 'Authorization: Bearer sk-secret-12345' https://api.local\r\n\x1b]133;C\x07502 Bad Gateway token=supersecret999\r\n\x1b]133;D;22\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+                        cx,
+                    );
+                });
+            }
+        });
+    });
+    cx.run_until_parked();
+
+    // Configure two External MCP servers: one Connected with 1 tool, one Error (crashed).
+    let mut srv_ok = ExternalMcpServerConfig::new(
+        "Ops MCP",
+        ExternalMcpTransport::Stdio {
+            command: "ops-mcp".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env_keys: Vec::new(),
+        },
+    );
+    srv_ok.enabled = true;
+    let srv_ok_id = srv_ok.id;
+    let mut srv_err = ExternalMcpServerConfig::new(
+        "Crashed MCP",
+        ExternalMcpTransport::Stdio {
+            command: "broken-mcp".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env_keys: Vec::new(),
+        },
+    );
+    srv_err.enabled = true;
+    let srv_err_id = srv_err.id;
+
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let _ = view.ext_mcp_upsert_server_for_test(srv_ok, None, cx);
+            let _ = view.ext_mcp_upsert_server_for_test(srv_err, None, cx);
+            view.ext_mcp_set_status_for_test(
+                srv_ok_id,
+                crate::app::mcp_client::ExternalMcpServerStatus::Connected {
+                    server_info: shellune_mcp::ExternalMcpServerInfo {
+                        protocol_version: "2025-03-26".to_owned(),
+                        server_name: Some("ops-mcp".to_owned()),
+                        server_version: Some("1.0.0".to_owned()),
+                        session_id: None,
+                        supports_tools: true,
+                    },
+                    tools: vec![ExternalMcpTool {
+                        name: "query_metrics".to_owned(),
+                        description: "Query metrics".to_owned(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                        read_only_hint: Some(true),
+                        destructive_hint: Some(false),
+                    }],
+                },
+                cx,
+            );
+            view.ext_mcp_set_status_for_test(
+                srv_err_id,
+                crate::app::mcp_client::ExternalMcpServerStatus::Error {
+                    message: "process exited with code 1".to_owned(),
+                    stderr: Some("fatal".to_owned()),
+                },
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+
+    // R10 zero implicit scrollback: opening AI attaches ZERO chips automatically!
+    assert!(
+        cx.update(|_window, app| view.read(app).ai_context_for_test().chips().is_empty()),
+        "R10: AI must never implicitly scrape terminal scrollback"
+    );
+
+    // 1. Live External MCP pill + popover + quick session toggle + crashed-server Reconnect.
+    assert!(cx.debug_bounds("ai.ext_mcp.pill").is_some());
+    assert!(cx.update(|_window, app| {
+        view.read(app)
+            .ai_tool_specs_for_mode(true)
+            .iter()
+            .any(|t| t.name.contains("query_metrics"))
+    }));
+    click(cx, "ai.ext_mcp.pill");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.ext_mcp.popover").is_some());
+    assert!(
+        cx.debug_bounds("ai.ext_mcp.server.reconnect.1").is_some(),
+        "crashed server offers 1-click Reconnect inside popover"
+    );
+    assert!(cx.update(|_window, app| view.read(app).ai_ext_mcp_session_enabled_for_test()));
+    click(cx, "ai.ext_mcp.session_toggle");
+    redraw(cx);
+    assert!(!cx.update(|_window, app| view.read(app).ai_ext_mcp_session_enabled_for_test()));
+    assert!(
+        !cx.update(|_window, app| {
+            view.read(app)
+                .ai_tool_specs_for_mode(true)
+                .iter()
+                .any(|t| t.name.contains("query_metrics"))
+        }),
+        "session toggle disables external MCP tools for this chat"
+    );
+    click(cx, "ai.ext_mcp.pill");
+    redraw(cx);
+
+    // 2. Explicit `+ Terminal` and `+ Last error` quick-attach chips (redacted & previewable).
+    assert!(cx.debug_bounds("ai.quick_attach.terminal").is_some());
+    assert!(cx.debug_bounds("ai.quick_attach.last_error").is_some());
+    click(cx, "ai.quick_attach.terminal");
+    click(cx, "ai.quick_attach.last_error");
+    redraw(cx);
+    let chips = cx.update(|_window, app| view.read(app).ai_context_for_test().chips().to_vec());
+    assert_eq!(chips.len(), 2, "explicit clicks attached both chips");
+    assert!(chips.iter().all(|c| !c.is_unredacted()));
+
+    // 3. Summarize & compact at the 20-turn cutoff:
+    // Expand AI to full screen and seed 24 turns so `ai.history_cutoff` and
+    // `ai.history_cutoff.compact` sit cleanly inside the visible transcript viewport.
+    click(cx, "ai.side.expand");
+    redraw(cx);
+    let conv_id = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            for i in 0..12 {
+                view.ai_push_history_for_test(
+                    &conv_id,
+                    shellune_storage::AiMessageRole::User,
+                    &format!("Q{i}"),
+                    cx,
+                );
+                view.ai_push_history_for_test(
+                    &conv_id,
+                    shellune_storage::AiMessageRole::Assistant,
+                    &format!("A{i}"),
+                    cx,
+                );
+            }
+            view.ai_scroll_transcript_for_test(0.0);
+            cx.notify();
+        });
+    });
+    redraw(cx);
+    // Scroll slightly so `ai.history_cutoff.compact` (at index 4) is centered inside the transcript clip.
+    let compact_bounds = bounds_of(cx, "ai.history_cutoff.compact");
+    let transcript_bounds = bounds_of(cx, "ai.transcript");
+    if compact_bounds.bottom() > transcript_bounds.bottom() {
+        let delta = f32::from(compact_bounds.top() - transcript_bounds.top()) - 40.0;
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.ai_scroll_transcript_for_test(delta.max(0.0));
+                cx.notify();
+            });
+        });
+        redraw(cx);
+    }
+    assert!(cx.debug_bounds("ai.history_cutoff").is_some());
+    assert!(cx.debug_bounds("ai.history_cutoff.compact").is_some());
+
+    // Failure case: original 24-message transcript stays 100% intact and failure toast shows.
+    cx.update(|_window, app| {
+        view.update(app, |view, _| {
+            view.set_ai_compact_mock_result_for_test(Some(Err("provider timeout".to_owned())));
+        });
+    });
+    click(cx, "ai.history_cutoff.compact");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id).len()),
+        24,
+        "failed summarization must preserve original transcript completely intact"
+    );
+    assert!(
+        cx.update(|_window, app| {
+            view.read(app)
+                .toast_titles()
+                .iter()
+                .any(|t| t.contains("provider timeout"))
+        }),
+        "failure toast should report the summarization error"
+    );
+
+    // Success case: older turns compact into a summary + recent tail (<= 20 turns).
+    cx.update(|_window, app| {
+        view.update(app, |view, _| {
+            view.set_ai_compact_mock_result_for_test(Some(Ok(
+                "- Investigated 502 error on api.local\n- Restarted upstream".to_owned(),
+            )));
+        });
+    });
+    click(cx, "ai.history_cutoff.compact");
+    redraw(cx);
+    let compacted_len =
+        cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id).len());
+    assert!(
+        compacted_len < 24 && compacted_len <= 12,
+        "successful compaction replaces older turns with summary + recent tail, got {compacted_len}"
+    );
+}

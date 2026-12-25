@@ -27,6 +27,7 @@ use crate::app::snippets::{
     filled_values, render_template, template_preview, template_variables, value_missing,
 };
 use crate::app::terminal::monospace_family;
+use crate::app::text_area::TextArea;
 use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, Tone, palette, radius, spacing};
 
@@ -92,7 +93,7 @@ pub(crate) struct SnippetFill {
     /// Where the filled-in command goes.
     target: FillTarget,
     session: Option<shellune_core::SessionId>,
-    step: Option<Entity<TextField>>,
+    step: Option<Entity<TextArea>>,
     /// The variables, once each, in the order they first appear.
     variables: Vec<TemplateVariable>,
     /// One field per variable, prefilled with its default.
@@ -202,9 +203,6 @@ impl ShelluneView {
     /// Start with a command without starting a connection, even if there is
     /// no terminal. A template follows exactly the same fill rules as a step.
     pub(super) fn draft_batch_from_command(&mut self, id: SnippetId, cx: &mut Context<Self>) {
-        if self.batch_busy_for_command(cx) {
-            return;
-        }
         let Some(command) = self.snippets.get(id).cloned() else {
             return;
         };
@@ -223,15 +221,6 @@ impl ShelluneView {
                 cx,
             );
         }
-    }
-
-    fn batch_busy_for_command(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.batch.active_run().is_some() {
-            let strings = copy::snippet_vars_for(self.workspace.locale());
-            self.toast(Tone::Warning, strings.batch_busy, None, cx);
-            return true;
-        }
-        false
     }
 
     /// Adds one saved command to step `step_index` of the open batch editor (R2).
@@ -385,12 +374,7 @@ impl ShelluneView {
         let Some(text) = self.filled_snippet_text(cx) else {
             return;
         };
-        if self
-            .snippet_fill
-            .as_ref()
-            .is_some_and(|f| f.target == FillTarget::BatchDraft)
-            && self.batch_busy_for_command(cx)
-        {
+        if self.snippet_fill.is_none() {
             return;
         }
         let Some(fill) = self.snippet_fill.take() else {
@@ -487,26 +471,21 @@ impl ShelluneView {
         let Some(text) = self.filled_snippet_text(cx) else {
             return;
         };
-        if self.batch_busy_for_command(cx) {
-            return;
-        }
         self.snippet_fill = None;
         self.open_snippet_text_as_batch(&text, cx);
     }
 
-    /// Opens the batch editor with `text` as its one step, unless a run is going.
-    pub(super) fn open_snippet_text_as_batch(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.batch_busy_for_command(cx) {
-            return;
-        }
+    /// Opens the batch editor with `text` as its one step, preserving multi-line scripts
+    /// verbatim (and allowing queuing even while another run is active, R8).
+    pub(crate) fn open_snippet_text_as_batch(&mut self, text: &str, cx: &mut Context<Self>) {
         self.open_batch_tool(cx);
         if !self.batch.view().is_editor() {
-            // A finished run was put back on screen; the command needs the editor.
+            // Switch to the editor without interrupting any active run; user can Queue run.
             self.open_batch_preview(cx);
         }
         let command = super::batch::command_for_step(text);
         if let Some(field) = self.batch.steps().first().cloned() {
-            field.update(cx, |field, cx| field.set_text(command, cx));
+            field.update(cx, |field, cx| field.replace_all(&command, cx));
         }
         cx.notify();
     }

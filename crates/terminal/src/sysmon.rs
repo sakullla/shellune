@@ -29,24 +29,23 @@ use shellune_core::monitor::{
     DEFAULT_CONTAINER_STATS_MAX_BYTES, DEFAULT_PORTS_MAX_BYTES, DEFAULT_SERVICES_MAX_BYTES,
     DiskIoRate, DiskMountUsage, ExtendedResourceSnapshot, HostSystemInfo, MemoryUsage,
     MonitorError, MonitorModuleStatus, NetInterfaceCounter, NetworkPortEntry, ProcessAction,
-    ProcessEntry, ProcessPlatform, RawResourceSample, ResourceSnapshot, SwapUsage,
-    SystemServiceOverview, classify_container_error, compute_resource_snapshot,
+    ProcessEntry, ProcessPlatform, RawResourceSample, ResourceSnapshot, ServiceAction,
+    ServiceManagerKind, ServicePrivilege, SwapUsage, SystemServiceOverview,
+    classify_container_error, classify_service_action_error, compute_resource_snapshot,
     container_action_args, container_inspect_mounts_args, container_logs_args,
     container_overview_from_outputs, container_shell_args, container_stats_args, image_remove_args,
     is_sensitive_process, now_unix_ms, parse_container_mounts, parse_container_stats,
-    sanitize_diagnostic,
+    sanitize_diagnostic, service_action_args,
 };
 #[cfg(target_os = "linux")]
 use shellune_core::monitor::{
-    DiskIoCounter, ServiceManagerKind, compute_disk_io_rates, parse_lsof_ports,
-    parse_netstat_ports, parse_proc_diskstats, parse_ss_ports, parse_systemd_units,
+    DiskIoCounter, compute_disk_io_rates, parse_lsof_ports, parse_netstat_ports,
+    parse_proc_diskstats, parse_ss_ports, parse_systemd_units,
 };
 #[cfg(target_os = "macos")]
-use shellune_core::monitor::{ServiceManagerKind, parse_launchctl_list, parse_lsof_ports};
+use shellune_core::monitor::{parse_launchctl_list, parse_lsof_ports};
 #[cfg(windows)]
-use shellune_core::monitor::{
-    ServiceManagerKind, parse_windows_netstat_ports, parse_windows_sc_query,
-};
+use shellune_core::monitor::{parse_windows_netstat_ports, parse_windows_sc_query};
 use sysinfo::{
     Disks, MemoryRefreshKind, Networks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate,
     System, UpdateKind, Users,
@@ -1668,6 +1667,126 @@ pub async fn probe_local_services(timeout: Duration) -> MonitorModuleStatus<Syst
     }
 }
 
+/// Executes a confirmed local system service lifecycle action (`Start`/`Stop`/`Restart`/`Reload`)
+/// using direct-argv OS tools (never a shell, never `sudo`) (R8).
+///
+/// # Errors
+///
+/// Returns [`MonitorError::InvalidArgument`] for invalid service names, [`MonitorError::Unsupported`]
+/// when the manager/tool/action is unavailable on this machine, or [`MonitorError::CommandFailed`]
+/// with permission diagnostics on failure.
+pub async fn run_local_service_action(
+    manager: ServiceManagerKind,
+    unit: &str,
+    action: ServiceAction,
+    timeout: Duration,
+) -> Result<(), MonitorError> {
+    let steps = service_action_args(manager, unit, action)?;
+    let (program, envs): (PathBuf, &[(&str, &str)]) = match manager {
+        #[cfg(target_os = "linux")]
+        ServiceManagerKind::Systemd => {
+            if !Path::new("/run/systemd/system").is_dir() {
+                return Err(MonitorError::Unsupported(
+                    "systemd is not running as PID 1 on this machine".to_owned(),
+                ));
+            }
+            let Some(program) = find_system_tool("systemctl", &["/usr/bin", "/bin"]) else {
+                return Err(MonitorError::Unsupported(
+                    "systemctl was not found on this Linux machine".to_owned(),
+                ));
+            };
+            (program, &[("LC_ALL", "C")])
+        }
+        #[cfg(target_os = "macos")]
+        ServiceManagerKind::Launchd => {
+            let Some(program) = find_system_tool("launchctl", &["/bin", "/usr/bin"]) else {
+                return Err(MonitorError::Unsupported(
+                    "launchctl was not found on this macOS machine".to_owned(),
+                ));
+            };
+            (program, &[("LC_ALL", "C")])
+        }
+        #[cfg(windows)]
+        ServiceManagerKind::WindowsScm => {
+            let Some(program) = windows_system32_tool("sc.exe") else {
+                return Err(MonitorError::Unsupported(
+                    "sc.exe was not found on this Windows machine".to_owned(),
+                ));
+            };
+            (program, &[])
+        }
+        #[allow(unreachable_patterns)]
+        _ => {
+            return Err(MonitorError::Unsupported(format!(
+                "{} is not available on this operating system",
+                manager.label()
+            )));
+        }
+    };
+    run_local_service_action_with_program(&program, manager, unit, action, &steps, envs, timeout)
+        .await
+}
+
+async fn run_local_service_action_with_program(
+    program: &Path,
+    manager: ServiceManagerKind,
+    unit: &str,
+    action: ServiceAction,
+    steps: &[Vec<String>],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(), MonitorError> {
+    for step in steps {
+        let arg_refs: Vec<&str> = step.iter().map(String::as_str).collect();
+        match run_readonly_argv(program, &arg_refs, envs, timeout, DEFAULT_ACTION_MAX_BYTES).await {
+            ArgvOutcome::Success(_) => {}
+            ArgvOutcome::NotFound => {
+                return Err(MonitorError::Unsupported(format!(
+                    "{} is not installed on this machine",
+                    program.display()
+                )));
+            }
+            ArgvOutcome::PermissionDenied(reason) => {
+                return Err(classify_service_action_error(
+                    manager,
+                    action,
+                    unit,
+                    ServicePrivilege::CurrentUser,
+                    &reason,
+                    "",
+                ));
+            }
+            ArgvOutcome::TimedOut => {
+                return Err(MonitorError::Exec(
+                    shellune_core::monitor::ExecError::Timeout(timeout),
+                ));
+            }
+            ArgvOutcome::Exited { detail, output, .. } => {
+                let stdout = decode_os_stdout(&output.stdout);
+                return Err(classify_service_action_error(
+                    manager,
+                    action,
+                    unit,
+                    ServicePrivilege::CurrentUser,
+                    &detail,
+                    &stdout,
+                ));
+            }
+            ArgvOutcome::Failed(detail) => {
+                return Err(classify_service_action_error(
+                    manager,
+                    action,
+                    unit,
+                    ServicePrivilege::CurrentUser,
+                    &detail,
+                    "",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn probe_services_with_argv(
     program: &Path,
     args: &[&str],
@@ -2507,5 +2626,61 @@ esac"#,
             true,
         );
         assert!(matches!(real_err, MonitorModuleStatus::Error { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_service_action_executes_argv_and_classifies_permission_errors() {
+        let ok_prog = fake_engine(
+            "svc-ok",
+            r#"if [ "$1" = "restart" ] && [ "$2" = "nginx.service" ]; then exit 0; fi; exit 1"#,
+        );
+        let steps = service_action_args(
+            ServiceManagerKind::Systemd,
+            "nginx.service",
+            ServiceAction::Restart,
+        )
+        .expect("steps");
+        runtime()
+            .block_on(run_local_service_action_with_program(
+                &ok_prog,
+                ServiceManagerKind::Systemd,
+                "nginx.service",
+                ServiceAction::Restart,
+                &steps,
+                &[("LC_ALL", "C")],
+                Duration::from_secs(5),
+            ))
+            .expect("restart ok");
+        let _ = std::fs::remove_dir_all(ok_prog.parent().expect("dir"));
+
+        let denied_prog = fake_engine(
+            "svc-denied",
+            r#"echo 'Failed to stop nginx.service: Interactive authentication required.' >&2; exit 1"#,
+        );
+        let stop_steps = service_action_args(
+            ServiceManagerKind::Systemd,
+            "nginx.service",
+            ServiceAction::Stop,
+        )
+        .expect("stop steps");
+        let err = runtime()
+            .block_on(run_local_service_action_with_program(
+                &denied_prog,
+                ServiceManagerKind::Systemd,
+                "nginx.service",
+                ServiceAction::Stop,
+                &stop_steps,
+                &[("LC_ALL", "C")],
+                Duration::from_secs(5),
+            ))
+            .expect_err("must surface permission denied");
+        assert!(
+            err.to_string()
+                .to_ascii_lowercase()
+                .contains("permission denied"),
+            "expected permission diagnostic, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(denied_prog.parent().expect("dir"));
     }
 }

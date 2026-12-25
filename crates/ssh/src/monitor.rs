@@ -111,6 +111,45 @@ pub async fn probe_services(
     ))
 }
 
+/// Executes a confirmed systemd lifecycle action (`Start`/`Stop`/`Restart`/`Reload`) on the
+/// remote host via `service_action_command` (validating and single-quoting the unit name) (R8).
+///
+/// Separate from [`SERVICES_PROBE_COMMAND`], which remains strictly read-only.
+///
+/// # Errors
+///
+/// Returns [`MonitorError`] on validation, transport, permission, or command failure.
+pub async fn run_service_action(
+    transport: &SharedSshTransport,
+    unit: &str,
+    action: ServiceAction,
+    privilege: ServicePrivilege,
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<(), MonitorError> {
+    let command = service_action_command(unit, action, privilege)?;
+    let output = run_bounded(
+        transport,
+        &command,
+        timeout,
+        DEFAULT_ACTION_MAX_BYTES,
+        cancel,
+    )
+    .await?;
+    if output.succeeded() {
+        Ok(())
+    } else {
+        Err(classify_service_action_error(
+            ServiceManagerKind::Systemd,
+            action,
+            unit,
+            privilege,
+            &output.stderr_lossy(),
+            &output.stdout_lossy(),
+        ))
+    }
+}
+
 /// Runs [`PROCESS_PROBE_COMMAND`] over `transport` and returns the parsed process list.
 ///
 /// # Errors

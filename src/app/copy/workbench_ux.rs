@@ -280,6 +280,57 @@ locale_table! {
         blocks_copy_both: "Copy both", "复制全部";
         blocks_save_snippet: "Save snippet", "存为片段";
         blocks_save_runbook: "Save runbook", "存为手册";
+
+        // R8 redesign: Port forwards quick actions & terminal bar tunnels pill
+        fwd_open_browser: "Open in browser", "在浏览器打开";
+        fwd_copy_ssh_l: "Copy ssh -L", "复制 ssh -L";
+        fwd_copied_ssh_l: "Copied ssh -L command", "已复制 ssh -L 命令";
+        fwd_stop_all_confirm_title: "Stop all active tunnels for {host}?", "确认停止 {host} 的全部活跃隧道？";
+        fwd_stop_all_confirm_body: "Active connections through these tunnels will be closed.", "通过这些隧道进行的连接将被立即断开。";
+        tunnels_pill_single: "1 tunnel", "1 条隧道";
+        tunnels_pill_plural: "{count} tunnels", "{count} 条隧道";
+        tunnels_pill_tooltip: "Active port forwards — click to open Forwards", "活跃端口转发 — 点击管理端口转发";
+
+        // R8 redesign: AI composer external MCP status, explicit quick-attach, summarize & compact
+        ai_ext_mcp_pill_connected: "MCP {servers} · {tools} tools", "MCP {servers} · {tools} 个工具";
+        ai_ext_mcp_pill_error: "MCP {errors} error", "MCP {errors} 异常";
+        ai_ext_mcp_pill_off: "MCP off", "MCP 已停用";
+        ai_ext_mcp_pill_none: "External MCP", "外部 MCP";
+        ai_ext_mcp_popover_title: "External MCP tools (this session)", "外部 MCP 工具（当前会话）";
+        ai_ext_mcp_session_toggle: "Allow external MCP tools in this chat", "允许本对话使用外部 MCP 工具";
+        ai_ext_mcp_no_servers: "No external MCP servers enabled. Configure servers in Settings → AI & MCP.", "尚未启用外部 MCP 服务。可在设置 → AI 与 MCP 中配置。";
+        ai_ext_mcp_server_toggle_on: "Active", "已启用";
+        ai_ext_mcp_server_toggle_off: "Muted", "已静音";
+        ai_quick_attach_terminal: "+ Terminal", "+ 终端输出";
+        ai_quick_attach_terminal_tip: "Explicitly attach recent output from the active terminal (redacted & previewable)", "显式附加当前活动终端的最近输出（脱敏并可预览）";
+        ai_quick_attach_last_error: "+ Last error", "+ 最近失败命令";
+        ai_quick_attach_last_error_tip: "Explicitly attach the most recent failed command block (redacted & previewable)", "显式附加最近一条失败命令块（脱敏并可预览）";
+        ai_quick_attach_no_terminal: "No active terminal with readable output.", "当前没有可附加输出的终端会话。";
+        ai_quick_attach_no_error: "No failed command block found in the active terminal.", "当前终端未找到失败的命令块。";
+        ai_summarize_compact_btn: "Summarize & compact", "总结并压缩历史";
+        ai_summarize_compact_busy: "Summarizing…", "正在生成摘要…";
+        ai_summarize_compact_done: "Conversation compacted into a summary.", "已将较早对话总结并压缩。";
+        ai_summarize_compact_failed: "Summarization failed — original conversation kept intact: {reason}", "生成摘要失败，已完整保留原始对话：{reason}";
+        ai_summarize_compact_prefix: "Compacted conversation summary (earlier turns):", "已压缩的历史对话摘要（较早轮次）：";
+
+        // R8 redesign: Executable Runbooks branding, silent auto-save & compact narrow header
+        runbooks_title: "Runbooks", "运维手册";
+        runbook_auto_saved: "Auto-saved", "已自动保存";
+        runbook_saving_draft: "Saving draft…", "正在自动保存…";
+        runbook_draft_reverted: "Reverted to saved version", "已还原为上次保存版本";
+        runbook_revert: "Revert", "还原";
+        runbook_header_expand: "Details", "展开详情";
+        runbook_header_collapse: "Hide details", "收起详情";
+        runbook_steps_summary: "{done}/{total} steps", "{done}/{total} 步";
+
+        // R8 redesign: Batch execution queue
+        batch_queue_run: "Queue run", "加入队列";
+        batch_queued_count: "{count} queued", "排队中 {count}";
+        batch_queued_banner: "Another batch run is active. Added to queue (#{pos}).", "当前有批量任务正在运行，已加入队列（第 {pos} 位）。";
+        batch_queue_heading: "Queued runs", "待执行队列";
+        batch_queue_remove: "Remove", "移除";
+        batch_queue_started: "Started queued batch run: {name}", "已开始执行排队任务：{name}";
+        batch_multiline_hint: "Multi-line shell scripts are sent verbatim (newlines preserved).", "支持多行 Shell 脚本，换行与结构语义将原样保留执行。";
     }
 }
 

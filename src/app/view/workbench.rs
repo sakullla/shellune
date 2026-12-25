@@ -2039,6 +2039,7 @@ impl ShelluneView {
             .as_ref()
             .and_then(|pane| pane.read(cx).log_badge(metrics));
         let telemetry_pill = self.monitor_telemetry_pill(id, logical_w, cx);
+        let tunnels_pill = self.active_tunnels_bottom_bar_pill(cx);
         let drawer_toggle = self.workbench_drawer_toggle_button(cx);
 
         let mut right_row = div()
@@ -2048,6 +2049,7 @@ impl ShelluneView {
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "terminal.bar.tools".to_owned())
             .children(telemetry_pill)
+            .children(tunnels_pill)
             .children(log_badge);
         for control in parts.controls.into_iter().take(max_visible_controls) {
             right_row = right_row.child(control);
@@ -2085,6 +2087,64 @@ impl ShelluneView {
                         .debug_selector(|| "terminal.bar.middle".to_owned()),
                 )
                 .child(right_row),
+        )
+    }
+
+    /// Clickable active-tunnels status pill on the terminal bottom bar, shown whenever
+    /// at least one port forward is active (R8).
+    fn active_tunnels_bottom_bar_pill(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let active_count = self.forwards.active_rules().len();
+        if active_count == 0 {
+            return None;
+        }
+        let metrics = self.metrics();
+        let wb = workbench_ux_for(self.workspace.locale());
+        let label = if active_count == 1 {
+            wb.tunnels_pill_single.to_owned()
+        } else {
+            copy::fill(
+                wb.tunnels_pill_plural,
+                &[("count", &active_count.to_string())],
+            )
+        };
+        let active_drawer = self.bottom_drawer_drawn()
+            && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Forwards;
+
+        Some(
+            div()
+                .id("tunnels.pill")
+                .debug_selector(|| "tunnels.pill".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.space(spacing::HALF))
+                .min_h(metrics.hit_target())
+                .px(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_medium())
+                .border_1()
+                .border_color(theme::swatch(if active_drawer {
+                    palette::ACCENT
+                } else {
+                    palette::BORDER
+                }))
+                .bg(theme::swatch(palette::ACCENT_TINT))
+                .text_size(metrics.caption_size())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                .cursor_pointer()
+                .tooltip(components::tooltip(wb.tunnels_pill_tooltip))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_bottom_drawer_tab(
+                        crate::app::workbench::BottomDrawerTab::Forwards,
+                        cx,
+                    );
+                }))
+                .child(icons::icon(
+                    Icon::Forward,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::ACCENT_ON_TINT),
+                ))
+                .child(SharedString::from(label)),
         )
     }
 

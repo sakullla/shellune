@@ -46,6 +46,21 @@ use crate::app::text_area::{MarkdownFormat, TextArea};
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Elevated, Elevation, Tone, palette, radius, spacing};
 
+/// Silent debounced auto-save status shown in the Runbook editor footer (R8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum NotesAutoSaveStatus {
+    /// No auto-save activity since opening.
+    #[default]
+    Idle,
+    /// Draft changed; debounce timer pending before persisting silently.
+    Saving,
+    /// Draft silently auto-saved.
+    Saved,
+}
+
+/// Debounce interval before silently persisting Runbook draft edits (R8).
+const NOTES_AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(450);
+
 /// The least height of the Markdown body editor, before zoom: the body takes what
 /// the editor leaves it and scrolls inside, and the fields above it give way first.
 const NOTE_BODY_MIN_HEIGHT: f32 = 96.0;
@@ -588,6 +603,7 @@ impl ShelluneView {
             self.notes_show_editor(cx);
         }
         if let Some(editor) = self.notes_panel.editor.as_mut() {
+            editor.confirm_overwrite = false;
             editor.confirm_leave.get_or_insert(to);
             editor.focus_question();
         }
@@ -606,8 +622,8 @@ impl ShelluneView {
         }
     }
 
-    /// Before another session is shown: an edited draft asks first, and the session
-    /// changes once it is discarded. Returns whether the switch must wait.
+    /// Switching sessions never locks behind a dirty-draft modal (R8): any pending draft
+    /// auto-save is flushed silently and the editor draft stays intact for return.
     pub(super) fn notes_hold_session_switch(
         &mut self,
         id: shellune_core::SessionId,
@@ -616,39 +632,191 @@ impl ShelluneView {
         if self.active == Some(id) {
             return false;
         }
-        self.notes_ask_before(LeaveEditor::ActivateSession(id), cx)
+        self.notes_flush_autosave(cx);
+        false
     }
 
-    /// Before a page or tool of the main navigation is shown: when the change would
-    /// hide an edited draft that is on screen, the draft asks first, and the
-    /// destination is chosen once it is discarded. Returns whether the change must
-    /// wait.
+    /// Switching destinations never locks behind a dirty-draft modal (R8): any pending
+    /// draft auto-save is flushed silently and the editor draft stays preserved on return.
     pub(super) fn notes_hold_destination(
         &mut self,
         destination: Destination,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.notes_editor_shown() {
-            return false;
+        if destination != Destination::Notes && self.notes_panel.editor.is_some() {
+            self.notes_flush_autosave(cx);
         }
-        let hides = match destination {
-            // Staying on or expanding into full-screen Notes keeps the editor visible.
-            Destination::Notes => false,
-            // Tools take the place of the notes workspace and cover the side panel.
-            Destination::Transfers | Destination::Forwards => true,
-            // Returning to a terminal tab hides a full-screen Notes editor unless it is
-            // docked into the session side panel.
-            Destination::Sessions | Destination::LocalShells => {
-                if self.workspace.destination() == Destination::Notes {
-                    self.session_side_panel != Some(super::SessionSidePanel::Notes)
-                        || !self.shows_terminal(Destination::LocalShells)
-                } else {
-                    self.tool != Some(Tool::Notes) && !self.shows_terminal(Destination::LocalShells)
+        false
+    }
+
+    /// Schedules a silent debounced auto-save after any edit in the Runbook editor (R8).
+    fn notes_schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.notes_panel.editor.is_none() {
+            return;
+        }
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        let seq = self.notes_autosave_seq;
+        self.notes_autosave_status = NotesAutoSaveStatus::Saving;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(NOTES_AUTOSAVE_DEBOUNCE)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.notes_autosave_seq == seq {
+                    view.notes_perform_autosave(cx);
                 }
-            }
-            page => self.tool != Some(Tool::Notes) && !self.shows_terminal(page),
+            });
+        })
+        .detach();
+    }
+
+    /// Immediately flushes any pending silent auto-save before switching sessions/views (R8).
+    pub(super) fn notes_flush_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.notes_panel.editor.is_some()
+            && (self.notes_autosave_status == NotesAutoSaveStatus::Saving
+                || self.notes_draft_dirty(cx))
+        {
+            self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+            self.notes_perform_autosave(cx);
+        }
+    }
+
+    /// Silently persists changes to an existing Runbook note without closing the editor,
+    /// or marks an in-memory draft preserved when the note is new/untitled (R8).
+    fn notes_perform_autosave(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.notes_panel.editor.as_ref() else {
+            self.notes_autosave_status = NotesAutoSaveStatus::Idle;
+            return;
         };
-        hides && self.notes_ask_before(LeaveEditor::Destination(destination), cx)
+        if !editor.is_dirty(cx) {
+            if self.notes_autosave_status == NotesAutoSaveStatus::Saving {
+                self.notes_autosave_status = NotesAutoSaveStatus::Saved;
+                cx.notify();
+            }
+            return;
+        }
+        // Only write to disk automatically for an existing, non-conflicting note with a valid title.
+        let can_persist = self.notes.can_write()
+            && editor.id.is_some()
+            && !editor.removed_elsewhere
+            && self.note_changed_elsewhere(editor).is_none();
+        if !can_persist {
+            // New/untitled or externally conflicted drafts remain safely kept in memory.
+            self.notes_autosave_status = NotesAutoSaveStatus::Saved;
+            cx.notify();
+            return;
+        }
+        let existing_id = editor.id.expect("checked is_some");
+        let snapshot = editor.snapshot(cx);
+        if snapshot.title.trim().is_empty() {
+            self.notes_autosave_status = NotesAutoSaveStatus::Saved;
+            cx.notify();
+            return;
+        }
+        if self
+            .notes
+            .update(
+                existing_id,
+                snapshot.title.clone(),
+                snapshot.tags.clone(),
+                snapshot.scope.clone(),
+                snapshot.body.clone(),
+            )
+            .is_ok()
+        {
+            self.note_data_changed(cx);
+            if let Some(editor) = self.notes_panel.editor.as_mut() {
+                let updated_lib = self
+                    .notes
+                    .get(existing_id)
+                    .map(EditorSnapshot::of_note)
+                    .unwrap_or_else(|| snapshot.clone());
+                editor.original = snapshot;
+                editor.library = Some(updated_lib);
+                editor.prefilled_unsaved = false;
+                editor.confirm_leave = None;
+            }
+            self.notes_autosave_status = NotesAutoSaveStatus::Saved;
+            cx.notify();
+        }
+    }
+
+    /// Reverts the Runbook editor back to the snapshot captured when the editor opened (R8).
+    fn notes_revert_editor(&mut self, cx: &mut Context<Self>) {
+        let Some((snap_id, initial)) = self.notes_revert_snapshot.clone() else {
+            return;
+        };
+        let Some((editor_id, title_field, tags_field, body_area)) =
+            self.notes_panel.editor.as_mut().map(|editor| {
+                editor.tag_chips = initial.tags.clone();
+                editor.scope = initial.scope.clone();
+                editor.problem = None;
+                editor.title_problem = None;
+                editor.tags_problem = None;
+                editor.body_problem = None;
+                editor.confirm_leave = None;
+                (
+                    editor.id,
+                    editor.title.clone(),
+                    editor.tags.clone(),
+                    editor.body.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if editor_id != snap_id {
+            return;
+        }
+        let title_str = initial.title.clone();
+        let body_str = initial.body.clone();
+        title_field.update(cx, |f, cx| {
+            f.set_text(title_str, cx);
+            f.set_invalid(false, cx);
+        });
+        tags_field.update(cx, |f, cx| {
+            f.set_text("", cx);
+            f.set_invalid(false, cx);
+        });
+        body_area.update(cx, |a, cx| {
+            a.replace_all(&body_str, cx);
+            a.set_invalid(false, cx);
+        });
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        if let Some(existing_id) = editor_id
+            && self.notes.can_write()
+            && !initial.title.trim().is_empty()
+            && self
+                .notes
+                .update(
+                    existing_id,
+                    initial.title.clone(),
+                    initial.tags.clone(),
+                    initial.scope.clone(),
+                    initial.body.clone(),
+                )
+                .is_ok()
+        {
+            self.note_data_changed(cx);
+            if let Some(editor) = self.notes_panel.editor.as_mut() {
+                let updated_lib = self
+                    .notes
+                    .get(existing_id)
+                    .map(EditorSnapshot::of_note)
+                    .unwrap_or_else(|| initial.clone());
+                editor.original = initial;
+                editor.library = Some(updated_lib);
+            }
+        }
+        self.notes_autosave_status = NotesAutoSaveStatus::Idle;
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        self.toast(
+            Tone::Neutral,
+            wb.runbook_draft_reverted.to_owned(),
+            None,
+            cx,
+        );
+        cx.notify();
     }
 
     /// Whether the session's notes side panel is on screen now (R3: allows coexistence with SFTP/Monitor).
@@ -1193,11 +1361,9 @@ impl ShelluneView {
             if editor.title_problem.is_some() {
                 editor.title_problem = None;
                 field.update(cx, |field, cx| field.set_invalid(false, cx));
-                cx.notify();
-            } else if editor.mode != NoteEditorMode::Edit {
-                // Refresh live preview so duplicate leading `# H1` suppression updates immediately.
-                cx.notify();
             }
+            this.notes_schedule_autosave(cx);
+            cx.notify();
         })
         .detach();
         let mut last_tags = String::new();
@@ -1251,6 +1417,7 @@ impl ShelluneView {
                     f.set_text(next_text, cx);
                     f.set_invalid(had_error, cx);
                 });
+                this.notes_schedule_autosave(cx);
                 cx.notify();
             } else {
                 last_tags = raw;
@@ -1258,6 +1425,7 @@ impl ShelluneView {
                     editor.tags_problem = None;
                     field.update(cx, |f, cx| f.set_invalid(false, cx));
                 }
+                this.notes_schedule_autosave(cx);
                 // Re-render live autocomplete suggestions as the user types.
                 cx.notify();
             }
@@ -1279,11 +1447,9 @@ impl ShelluneView {
             if editor.body_problem.is_some() {
                 editor.body_problem = None;
                 area.update(cx, |a, cx| a.set_invalid(false, cx));
-                cx.notify();
-            } else if editor.mode != NoteEditorMode::Edit {
-                // Refresh live preview when Split or Preview mode is active.
-                cx.notify();
             }
+            this.notes_schedule_autosave(cx);
+            cx.notify();
         })
         .detach();
         // The baseline is what the fields hold, not the stored text: the body area
@@ -1294,6 +1460,9 @@ impl ShelluneView {
             scope: scope.clone(),
             body: body_area.read(cx).text().to_owned(),
         };
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        self.notes_autosave_status = NotesAutoSaveStatus::Idle;
+        self.notes_revert_snapshot = Some((id, original.clone()));
         let library = id
             .and_then(|id| self.notes.get(id))
             .map(EditorSnapshot::of_note);
@@ -1464,7 +1633,8 @@ impl ShelluneView {
             return;
         };
         if editor.is_dirty(cx) {
-            // The way out asked for first is the one that waits.
+            // The way out asked for first is the one that waits, superseding any overwrite prompt.
+            editor.confirm_overwrite = false;
             editor.confirm_leave.get_or_insert(to);
             editor.focus_question();
             cx.notify();
@@ -1703,10 +1873,15 @@ impl ShelluneView {
         true
     }
 
-    /// Closes the session's notes side panel, asking first when an edited draft
-    /// would be lost.
+    /// Closes the session's notes side panel cleanly, flushing silent auto-save without
+    /// blocking on a dirty-draft modal and preserving any open draft for return (R8).
     pub(super) fn notes_close_side_panel(&mut self, cx: &mut Context<Self>) {
-        self.notes_leave_editor(LeaveEditor::CloseSidePanel, cx);
+        self.notes_flush_autosave(cx);
+        self.right_dock
+            .close(crate::app::workbench::DockTool::Notes);
+        self.sync_session_side_panel_from_dock();
+        self.pane_focus_pending = self.active;
+        cx.notify();
     }
 
     fn open_edit_note(&mut self, id: NoteId, cx: &mut Context<Self>) {
@@ -2077,6 +2252,8 @@ impl ShelluneView {
                     self.notes_panel.side_detail = Some(saved_id);
                 }
                 self.notes_panel.editor = None;
+                self.notes_revert_snapshot = None;
+                self.notes_autosave_status = NotesAutoSaveStatus::Idle;
                 self.notes_panel.selected = Some(saved_id);
                 self.notes_panel.list_focus_pending = true;
                 self.toast(
@@ -7394,8 +7571,12 @@ impl ShelluneView {
             .items_center()
             .flex_1()
             .min_w(metrics.scale(NOTE_HEADING_MIN_WIDTH))
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(components::chip_within(scope_label, scope_tone, metrics))
+            .gap(metrics.space(spacing::TIGHT))
+            .child(components::chip_within(
+                scope_label.clone(),
+                scope_tone,
+                metrics,
+            ))
             .children(target_session_action)
             .when(tasks_total > 0, |row| {
                 let progress = copy::fill(
@@ -7943,12 +8124,139 @@ impl ShelluneView {
             );
         }
 
-        // Clickable #tag pills: clicking toggles the tag in the active filter set (R5, R6).
-        if !focus_reading && !note.tags().is_empty() {
+        // Compact collapsible summary strip in narrow side-panel mode (R8):
+        // collapses tags, outline toggle, and Runbook stepper into one strip above Markdown
+        // so prose and executable code blocks appear immediately above the fold, while
+        // keeping host-mismatch guardrails unconditionally visible.
+        let side_compact = fit == NotesFit::SidePanel && !focus_reading;
+        let has_collapsible_meta =
+            !note.tags().is_empty() || code_blocks.len() >= 2 || tasks_total > 0 || has_outline;
+        if side_compact {
+            let wb = copy::workbench_ux::workbench_ux_for(locale);
+            let expanded = self.notes_side_header_expanded;
+            let mut summary_strip = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .w_full()
+                .min_w_0()
+                .px(metrics.space(spacing::TIGHT))
+                .py(metrics.space(spacing::HAIRLINE))
+                .rounded(metrics.radius_small())
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .bg(theme::swatch(palette::SURFACE))
+                .debug_selector(|| "notes.side.summary_strip".to_owned());
+
+            let mut left_pills = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .overflow_hidden()
+                .child(components::chip_within(scope_label, scope_tone, metrics));
+            if let Some(first_tag) = note.tags().first() {
+                let extra = note.tags().len().saturating_sub(1);
+                let tag_text = if extra > 0 {
+                    format!("#{first_tag} +{extra}")
+                } else {
+                    format!("#{first_tag}")
+                };
+                left_pills = left_pills.child(
+                    div()
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(SharedString::from(tag_text)),
+                );
+            }
+            if code_blocks.len() >= 2 {
+                let step_key = (id, self.active);
+                let done_steps = self
+                    .notes_panel
+                    .runbook_runs
+                    .get(&step_key)
+                    .map(|run| {
+                        run.steps
+                            .values()
+                            .filter(|r| r.status == RunbookStepStatus::Succeeded)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let steps_label = copy::fill(
+                    wb.runbook_steps_summary,
+                    &[
+                        ("done", &done_steps.to_string()),
+                        ("total", &code_blocks.len().to_string()),
+                    ],
+                );
+                left_pills = left_pills.child(
+                    components::chip_within(steps_label, Tone::Accent, metrics)
+                        .flex_none()
+                        .debug_selector(|| "notes.side.summary_strip.steps".to_owned()),
+                );
+            }
+
+            let mut right_actions = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.space(spacing::HAIRLINE));
+            if has_outline {
+                let outline_open = self.notes_panel.outline_open;
+                right_actions = right_actions.child(
+                    components::compact_button(
+                        strings.outline_button,
+                        if outline_open {
+                            Variant::Secondary
+                        } else {
+                            Variant::Ghost
+                        },
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("notes.detail.outline.toggle")
+                    .debug_selector(|| "notes.detail.outline.toggle".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.notes_panel.outline_open = !this.notes_panel.outline_open;
+                        cx.notify();
+                    })),
+                );
+            }
+            if has_collapsible_meta {
+                right_actions = right_actions.child(
+                    components::compact_button(
+                        if expanded {
+                            wb.runbook_header_collapse
+                        } else {
+                            wb.runbook_header_expand
+                        },
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .flex_none()
+                    .id("notes.side.summary_strip.toggle")
+                    .debug_selector(|| "notes.side.summary_strip.toggle".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.notes_side_header_expanded = !this.notes_side_header_expanded;
+                        cx.notify();
+                    })),
+                );
+            }
+            summary_strip = summary_strip.child(left_pills).child(right_actions);
+            content = content.child(summary_strip);
+        }
+
+        // Clickable #tag pills: shown in full workspace or when narrow summary strip is expanded.
+        let show_expanded_meta = !side_compact || self.notes_side_header_expanded;
+        if !focus_reading && show_expanded_meta && !note.tags().is_empty() {
             let mut tag_pills = div()
                 .flex()
                 .flex_wrap()
-                .gap(metrics.scale(spacing::HAIRLINE));
+                .gap(metrics.space(spacing::HAIRLINE));
             for (idx, tag) in note.tags().iter().enumerate() {
                 let active = self.notes_panel.has_tag_filter(tag);
                 let tag_owned = tag.clone();
@@ -7982,7 +8290,9 @@ impl ShelluneView {
         }
 
         // Multi-step Runbook stepper bar when the note holds >= 2 executable code blocks (R6).
-        if code_blocks.len() >= 2 {
+        // In narrow side panel mode, collapsed inside the summary strip by default so Markdown
+        // and code blocks appear immediately above the fold (R8).
+        if show_expanded_meta && code_blocks.len() >= 2 {
             content = content.child(self.notes_runbook_stepper_card(id, &code_blocks, cx));
         }
 
@@ -8601,7 +8911,7 @@ impl ShelluneView {
                     .child(div().flex_1().min_w_0().child(title))
                     .child(buttons),
             )
-            .child(heading)
+            .when(self.notes_side_header_expanded, |col| col.child(heading))
     }
 
     /// The scopes a note can be bound to, in the order the pickers list them: Global,
@@ -10025,6 +10335,24 @@ impl ShelluneView {
             "Ctrl+S"
         };
         let saved = self.notes_editor_saved(editor, cx);
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let can_revert = self
+            .notes_revert_snapshot
+            .as_ref()
+            .is_some_and(|(snap_id, initial)| {
+                *snap_id == editor.id && editor.snapshot(cx) != *initial
+            });
+        let (status_label, status_tone_token) = match self.notes_autosave_status {
+            NotesAutoSaveStatus::Saving => (wb.runbook_saving_draft, palette::TEXT_MUTED),
+            NotesAutoSaveStatus::Saved => (wb.runbook_auto_saved, palette::TEXT_MUTED),
+            NotesAutoSaveStatus::Idle => {
+                if saved {
+                    (strings.state_saved, palette::TEXT_MUTED)
+                } else {
+                    (strings.state_unsaved, palette::WARNING)
+                }
+            }
+        };
         let body_chars = editor.body.read(cx).text().chars().count();
         let near_limit = body_chars >= MAX_NOTE_BODY_CHARS.saturating_mul(85) / 100;
         let over_limit = body_chars > MAX_NOTE_BODY_CHARS;
@@ -10032,7 +10360,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .w_full()
             .min_w_0()
             .child(
@@ -10046,17 +10374,23 @@ impl ShelluneView {
                         }
                     })
                     .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(if saved {
-                        palette::TEXT_MUTED
-                    } else {
-                        palette::WARNING
-                    }))
-                    .child(if saved {
-                        strings.state_saved
-                    } else {
-                        strings.state_unsaved
-                    }),
+                    .text_color(theme::swatch(status_tone_token))
+                    .child(
+                        div()
+                            .debug_selector(|| "notes.editor.autosave_status".to_owned())
+                            .child(status_label),
+                    ),
             )
+            .when(can_revert, |row| {
+                row.child(
+                    components::compact_button(wb.runbook_revert, Variant::Ghost, metrics)
+                        .id("notes.editor.revert")
+                        .debug_selector(|| "notes.editor.revert".to_owned())
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.notes_revert_editor(cx);
+                        })),
+                )
+            })
             .when(body_chars > 0, |row| {
                 let count_text = copy::fill(
                     strings.body_chars_count,
@@ -10082,24 +10416,31 @@ impl ShelluneView {
             })
             .child(div().flex_1())
             .child(
-                components::button(strings.cancel, Variant::Ghost, metrics)
-                    .id("notes.editor.cancel")
-                    .debug_selector(|| "notes.editor.cancel".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_leave_editor(LeaveEditor::ToList, cx);
-                    })),
-            )
-            .child(
-                components::button(strings.save, Variant::Primary, metrics)
-                    .id("notes.editor.save")
-                    .debug_selector(|| "notes.editor.save".to_owned())
-                    .tooltip(components::tooltip(format!(
-                        "{} ({save_keys})",
-                        strings.save
-                    )))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.save_note_editor(cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        components::button(strings.cancel, Variant::Ghost, metrics)
+                            .id("notes.editor.cancel")
+                            .debug_selector(|| "notes.editor.cancel".to_owned())
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.notes_leave_editor(LeaveEditor::ToList, cx);
+                            })),
+                    )
+                    .child(
+                        components::button(strings.save, Variant::Primary, metrics)
+                            .id("notes.editor.save")
+                            .debug_selector(|| "notes.editor.save".to_owned())
+                            .tooltip(components::tooltip(format!(
+                                "{} ({save_keys})",
+                                strings.save
+                            )))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.save_note_editor(cx);
+                            })),
+                    ),
             );
 
         let leave_question = editor.confirm_leave.as_ref().map(|to| {
@@ -10659,6 +11000,20 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn notes_side_detail_for_test(&self) -> Option<NoteId> {
         self.notes_panel.side_detail
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notes_autosave_status_for_test(&self) -> &'static str {
+        match self.notes_autosave_status {
+            NotesAutoSaveStatus::Idle => "idle",
+            NotesAutoSaveStatus::Saving => "saving",
+            NotesAutoSaveStatus::Saved => "saved",
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notes_side_header_expanded_for_test(&self) -> bool {
+        self.notes_side_header_expanded
     }
 
     /// Whether the `{{var}}` parameter-fill dialog is currently open, for a test.

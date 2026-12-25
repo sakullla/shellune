@@ -199,6 +199,41 @@ fn split_words(template: &str) -> Vec<String> {
     words
 }
 
+/// Builds a safe local browser URL (`http://127.0.0.1:<port>`, `http://[::1]:<port>`, or
+/// a validated loopback IPv4 bind) for an active local port forward (R8).
+///
+/// Rejects zero ports and any non-loopback / non-wildcard / malformed host so `Open in Browser`
+/// can never emit non-local URLs or untrusted schemes.
+#[must_use]
+pub fn local_forward_browser_url(listen_host: &str, listen_port: u16) -> Option<String> {
+    if listen_port == 0 {
+        return None;
+    }
+    let trimmed = listen_host.trim().trim_matches(|c| c == '[' || c == ']');
+    let host = if trimmed.is_empty()
+        || trimmed == "0.0.0.0"
+        || trimmed == "*"
+        || trimmed == "127.0.0.1"
+        || trimmed.eq_ignore_ascii_case("localhost")
+    {
+        "127.0.0.1".to_owned()
+    } else if trimmed == "::" || trimmed == "::1" {
+        "[::1]".to_owned()
+    } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) if v4.is_loopback() => v4.to_string(),
+            std::net::IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_owned(),
+            std::net::IpAddr::V6(v6) if v6.is_loopback() || v6.is_unspecified() => {
+                "[::1]".to_owned()
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some(format!("http://{host}:{listen_port}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +336,37 @@ mod tests {
             plan_open(Some("   "), path, None, None),
             OpenPlan::System(path.to_path_buf())
         );
+    }
+
+    #[test]
+    fn local_forward_browser_url_allows_only_safe_local_binds() {
+        assert_eq!(
+            local_forward_browser_url("127.0.0.1", 8080).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            local_forward_browser_url("0.0.0.0", 3000).as_deref(),
+            Some("http://127.0.0.1:3000")
+        );
+        assert_eq!(
+            local_forward_browser_url("localhost", 5173).as_deref(),
+            Some("http://127.0.0.1:5173")
+        );
+        assert_eq!(
+            local_forward_browser_url("::1", 8080).as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(
+            local_forward_browser_url("[::]", 9000).as_deref(),
+            Some("http://[::1]:9000")
+        );
+        assert_eq!(
+            local_forward_browser_url("127.0.1.1", 4000).as_deref(),
+            Some("http://127.0.1.1:4000")
+        );
+        assert_eq!(local_forward_browser_url("127.0.0.1", 0), None);
+        assert_eq!(local_forward_browser_url("example.com", 8080), None);
+        assert_eq!(local_forward_browser_url("10.0.0.5", 8080), None);
+        assert_eq!(local_forward_browser_url("javascript:alert(1)", 8080), None);
     }
 }

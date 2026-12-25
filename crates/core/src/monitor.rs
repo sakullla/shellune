@@ -4571,7 +4571,80 @@ fn parse_windows_sc_state_value(val: &str) -> Option<(ServiceState, String)> {
     Some((state, label.to_ascii_lowercase()))
 }
 
-/// Validates a systemd/service unit name before building a read-only log command.
+/// Confirmed lifecycle operation on a system service (R8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ServiceAction {
+    /// Start an inactive or failed service.
+    Start,
+    /// Stop an active service.
+    Stop,
+    /// Restart a service.
+    Restart,
+    /// Reload a service's configuration without full restart (supported on `systemd`).
+    Reload,
+}
+
+impl ServiceAction {
+    /// All service lifecycle actions in display order.
+    pub const ALL: [Self; 4] = [Self::Start, Self::Stop, Self::Restart, Self::Reload];
+
+    /// Stable lowercase identifier for selectors and command verbs.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Reload => "reload",
+        }
+    }
+
+    /// `systemctl` subcommand verb.
+    #[must_use]
+    pub const fn systemctl_verb(self) -> &'static str {
+        self.id()
+    }
+
+    /// Every service lifecycle change requires explicit user confirmation.
+    #[must_use]
+    pub const fn requires_confirmation(self) -> bool {
+        true
+    }
+
+    /// Whether `manager` supports this lifecycle action natively.
+    #[must_use]
+    pub const fn supported_by(self, manager: ServiceManagerKind) -> bool {
+        match manager {
+            ServiceManagerKind::Systemd => true,
+            ServiceManagerKind::Launchd | ServiceManagerKind::WindowsScm => {
+                !matches!(self, Self::Reload)
+            }
+        }
+    }
+}
+
+/// Explicit privilege mode for remote SSH `systemctl` lifecycle actions (never escalates silently).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ServicePrivilege {
+    /// Run as the SSH login user without `sudo`.
+    #[default]
+    CurrentUser,
+    /// Prefix with non-interactive `sudo -n` only when explicitly selected by the user.
+    Sudo,
+}
+
+impl ServicePrivilege {
+    /// Short human-readable label for diagnostics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CurrentUser => "current user",
+            Self::Sudo => "sudo -n",
+        }
+    }
+}
+
+/// Validates a systemd/service unit name before building a log or lifecycle command.
 ///
 /// # Errors
 ///
@@ -4597,6 +4670,149 @@ pub fn validate_service_name(name: &str) -> Result<(), MonitorError> {
         )));
     }
     Ok(())
+}
+
+/// Builds a shell-safe remote SSH `systemctl` lifecycle command for `unit` (R8).
+///
+/// Always validates `unit` via [`validate_service_name`] and single-quotes it so shell
+/// metacharacters can never be injected. Never persists or enables units.
+///
+/// # Errors
+///
+/// Returns [`MonitorError::InvalidArgument`] if `unit` fails validation.
+pub fn service_action_command(
+    unit: &str,
+    action: ServiceAction,
+    privilege: ServicePrivilege,
+) -> Result<String, MonitorError> {
+    validate_service_name(unit)?;
+    let prefix = match privilege {
+        ServicePrivilege::CurrentUser => "LC_ALL=C systemctl",
+        ServicePrivilege::Sudo => "LC_ALL=C sudo -n systemctl",
+    };
+    Ok(format!(
+        "{prefix} {} {}",
+        action.systemctl_verb(),
+        shell_single_quote(unit)
+    ))
+}
+
+/// Builds direct-argv step(s) (never a shell, never `sudo`) to execute `action` on a local
+/// service managed by `manager` (R8).
+///
+/// Returns one or two argv lists (e.g. `stop` followed by `start` for `Restart` on
+/// `launchd` and Windows SCM).
+///
+/// # Errors
+///
+/// Returns [`MonitorError::InvalidArgument`] if `unit` fails validation, or
+/// [`MonitorError::Unsupported`] if `manager` does not support `action`.
+pub fn service_action_args(
+    manager: ServiceManagerKind,
+    unit: &str,
+    action: ServiceAction,
+) -> Result<Vec<Vec<String>>, MonitorError> {
+    validate_service_name(unit)?;
+    if !action.supported_by(manager) {
+        return Err(MonitorError::Unsupported(format!(
+            "{} does not support {}",
+            manager.label(),
+            action.id()
+        )));
+    }
+    match manager {
+        ServiceManagerKind::Systemd => Ok(vec![vec![
+            action.systemctl_verb().to_owned(),
+            unit.to_owned(),
+        ]]),
+        ServiceManagerKind::Launchd => match action {
+            ServiceAction::Start => Ok(vec![vec!["start".to_owned(), unit.to_owned()]]),
+            ServiceAction::Stop => Ok(vec![vec!["stop".to_owned(), unit.to_owned()]]),
+            ServiceAction::Restart => Ok(vec![
+                vec!["stop".to_owned(), unit.to_owned()],
+                vec!["start".to_owned(), unit.to_owned()],
+            ]),
+            ServiceAction::Reload => Err(MonitorError::Unsupported(
+                "launchd does not support reload".to_owned(),
+            )),
+        },
+        ServiceManagerKind::WindowsScm => match action {
+            ServiceAction::Start => Ok(vec![vec!["start".to_owned(), unit.to_owned()]]),
+            ServiceAction::Stop => Ok(vec![vec!["stop".to_owned(), unit.to_owned()]]),
+            ServiceAction::Restart => Ok(vec![
+                vec!["stop".to_owned(), unit.to_owned()],
+                vec!["start".to_owned(), unit.to_owned()],
+            ]),
+            ServiceAction::Reload => Err(MonitorError::Unsupported(
+                "Windows SCM does not support reload".to_owned(),
+            )),
+        },
+    }
+}
+
+/// Classifies a failed service lifecycle command into an actionable [`MonitorError`],
+/// surfacing permission diagnostics clearly (R8).
+#[must_use]
+pub fn classify_service_action_error(
+    manager: ServiceManagerKind,
+    action: ServiceAction,
+    unit: &str,
+    privilege: ServicePrivilege,
+    stderr: &str,
+    stdout: &str,
+) -> MonitorError {
+    let diag = sanitize_diagnostic(stderr, stdout);
+    let lower = diag.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("access denied")
+        || lower.contains("access is denied")
+        || lower.contains("error 5")
+        || lower.contains("interactive authentication required")
+        || lower.contains("authentication is required")
+        || lower.contains("a password is required")
+        || lower.contains("not in the sudoers")
+        || lower.contains("operation not permitted")
+        || lower.contains("polkit")
+    {
+        let hint = match (manager, privilege) {
+            (ServiceManagerKind::Systemd, ServicePrivilege::CurrentUser) => {
+                "Permission denied — try switching to sudo or running as a privileged account."
+            }
+            (ServiceManagerKind::Systemd, ServicePrivilege::Sudo) => {
+                "Permission denied — passwordless sudo (-n) is not permitted for systemctl on this host."
+            }
+            (ServiceManagerKind::WindowsScm, _) => {
+                "Permission denied — administrator privileges are required to control Windows services."
+            }
+            (ServiceManagerKind::Launchd, _) => {
+                "Permission denied — elevated privileges are required to control this launchd service."
+            }
+        };
+        let detail = if diag.is_empty() {
+            hint.to_owned()
+        } else {
+            format!("{hint} ({diag})")
+        };
+        return MonitorError::CommandFailed { detail };
+    }
+    if lower.contains("not applicable") || lower.contains("reload is not applicable") {
+        return MonitorError::Unsupported(if diag.is_empty() {
+            format!(
+                "{} does not support {} for {unit}",
+                manager.label(),
+                action.id()
+            )
+        } else {
+            diag
+        });
+    }
+    MonitorError::CommandFailed {
+        detail: if diag.is_empty() {
+            format!("{} {} {unit} failed", manager.label(), action.id())
+        } else {
+            diag
+        },
+    }
 }
 
 /// Builds a read-only interactive `journalctl` command to view a systemd unit's logs (R9, R10).
@@ -5997,5 +6213,100 @@ udp   UNCONN 0      0      [fe80::2%enp1s0]:5353 [::]:*
         assert_eq!(ports[2].local_port, 5353);
         assert_eq!(ports[2].protocol, SocketProtocol::Udp6);
         assert_eq!(ports[2].local_address, "fe80::2");
+    }
+
+    #[test]
+    fn service_action_builders_validate_quote_and_classify_permissions() {
+        assert_eq!(
+            service_action_command(
+                "nginx.service",
+                ServiceAction::Restart,
+                ServicePrivilege::CurrentUser,
+            )
+            .unwrap(),
+            "LC_ALL=C systemctl restart 'nginx.service'"
+        );
+        assert_eq!(
+            service_action_command(
+                "postgresql@16-main.service",
+                ServiceAction::Reload,
+                ServicePrivilege::Sudo,
+            )
+            .unwrap(),
+            "LC_ALL=C sudo -n systemctl reload 'postgresql@16-main.service'"
+        );
+        for bad in ["", "-nginx", "nginx; rm -rf /", "foo bar", "a\nb"] {
+            assert!(
+                matches!(
+                    service_action_command(
+                        bad,
+                        ServiceAction::Start,
+                        ServicePrivilege::CurrentUser
+                    ),
+                    Err(MonitorError::InvalidArgument(_))
+                ),
+                "must reject invalid unit: {bad:?}"
+            );
+            assert!(
+                matches!(
+                    service_action_args(ServiceManagerKind::Systemd, bad, ServiceAction::Stop),
+                    Err(MonitorError::InvalidArgument(_))
+                ),
+                "must reject invalid unit in argv builder: {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            service_action_args(
+                ServiceManagerKind::Systemd,
+                "nginx.service",
+                ServiceAction::Reload
+            )
+            .unwrap(),
+            vec![vec!["reload".to_owned(), "nginx.service".to_owned()]]
+        );
+        assert_eq!(
+            service_action_args(
+                ServiceManagerKind::WindowsScm,
+                "Spooler",
+                ServiceAction::Restart
+            )
+            .unwrap(),
+            vec![
+                vec!["stop".to_owned(), "Spooler".to_owned()],
+                vec!["start".to_owned(), "Spooler".to_owned()]
+            ]
+        );
+        assert!(matches!(
+            service_action_args(
+                ServiceManagerKind::WindowsScm,
+                "Spooler",
+                ServiceAction::Reload
+            ),
+            Err(MonitorError::Unsupported(_))
+        ));
+        assert!(matches!(
+            service_action_args(
+                ServiceManagerKind::Launchd,
+                "com.example.agent",
+                ServiceAction::Reload
+            ),
+            Err(MonitorError::Unsupported(_))
+        ));
+
+        let perm = classify_service_action_error(
+            ServiceManagerKind::Systemd,
+            ServiceAction::Restart,
+            "nginx.service",
+            ServicePrivilege::CurrentUser,
+            "Failed to restart nginx.service: Interactive authentication required.",
+            "",
+        );
+        assert!(
+            perm.to_string()
+                .to_ascii_lowercase()
+                .contains("permission denied"),
+            "expected permission diagnostic, got: {perm}"
+        );
     }
 }

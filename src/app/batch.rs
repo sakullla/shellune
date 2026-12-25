@@ -41,7 +41,7 @@
 //! rather than to a surface, so a run keeps polling while the library or the history is
 //! on screen.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -57,8 +57,26 @@ use shellune_storage::{BatchStore, HostBook, HostTrust, SecretStore};
 use crate::app::copy;
 use crate::app::hosts::SelectionScope;
 use crate::app::remote;
+use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 use crate::app::view::ShelluneView;
+
+/// Maximum height of one multi-line batch step editor before it scrolls internally (R8).
+const BATCH_STEP_AREA_MAX_HEIGHT: f32 = 120.0;
+
+fn new_batch_step_area(
+    text: &str,
+    placeholder: &'static str,
+    cx: &mut Context<ShelluneView>,
+) -> Entity<TextArea> {
+    let initial = text.to_owned();
+    cx.new(move |cx| {
+        let mut area = TextArea::new(initial, gpui::px(BATCH_STEP_AREA_MAX_HEIGHT), cx);
+        area.set_placeholder(placeholder, cx);
+        area.set_monospace(true, cx);
+        area
+    })
+}
 
 /// How often the page asks the runner what happened.
 ///
@@ -944,8 +962,8 @@ pub struct BatchCenter {
     selected_only: bool,
     /// The hosts that could not be included, with the reason.
     refused: Vec<(String, String)>,
-    /// The command fields, in the order the steps will run.
-    steps: Vec<Entity<TextField>>,
+    /// The command fields, in the order the steps will run (multi-line `TextArea`, R8).
+    steps: Vec<Entity<TextArea>>,
     // Entity identity keeps operations attached through reordering.
     operations: std::collections::HashMap<gpui::EntityId, MaintenanceStep>,
     pub(crate) review: Option<BatchTask>,
@@ -966,6 +984,8 @@ pub struct BatchCenter {
     // --- the run this window drives, and the stored past -----------------------
     /// The run this window is driving, and the page that shows it.
     active: Option<BatchRunPage>,
+    /// Subsequent confirmed tasks queued to start sequentially once the active run finishes (R8).
+    pending_queue: VecDeque<BatchTask>,
     /// The saved definitions.
     library: BatchLibrary,
     /// The stored runs.
@@ -1005,7 +1025,7 @@ struct PausedDraft {
     template_targets: HashSet<HostId>,
     selected_only: bool,
     refused: Vec<(String, String)>,
-    steps: Vec<Entity<TextField>>,
+    steps: Vec<Entity<TextArea>>,
     operations: std::collections::HashMap<gpui::EntityId, MaintenanceStep>,
     show_builtin_commands: bool,
     templates_open: bool,
@@ -1107,6 +1127,7 @@ impl BatchCenter {
             note: None,
             retry_of: None,
             active: None,
+            pending_queue: VecDeque::new(),
             library: BatchLibrary::default(),
             history: BatchHistory::default(),
             store: None,
@@ -1157,8 +1178,50 @@ impl BatchCenter {
 
     /// The command fields, in the order the steps will run.
     #[must_use]
-    pub fn steps(&self) -> &[Entity<TextField>] {
+    pub fn steps(&self) -> &[Entity<TextArea>] {
         &self.steps
+    }
+
+    /// Pending tasks queued behind the active batch run (R8).
+    #[must_use]
+    pub fn queued_runs(&self) -> &VecDeque<BatchTask> {
+        &self.pending_queue
+    }
+
+    /// Validates and queues a confirmed task to run as soon as the current active run ends (R8).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfirmRefusal::Definition`] if the task definition is invalid.
+    pub fn enqueue_task(
+        &mut self,
+        task: BatchTask,
+        from_editor: bool,
+    ) -> Result<usize, ConfirmRefusal> {
+        let confirmed = match task.confirm(remote::now_unix()) {
+            Ok(confirmed) => confirmed,
+            Err(problem) => {
+                self.problem = Some(problem.to_string());
+                return Err(ConfirmRefusal::Definition(problem));
+            }
+        };
+        if from_editor {
+            self.save_task(&confirmed);
+        }
+        self.pending_queue.push_back(confirmed.task().clone());
+        self.problem = None;
+        self.review = None;
+        Ok(self.pending_queue.len())
+    }
+
+    /// Removes a queued run by 0-based queue index.
+    pub fn remove_queued(&mut self, index: usize) -> Option<BatchTask> {
+        self.pending_queue.remove(index)
+    }
+
+    /// Pops the next queued batch task when the active run finishes.
+    pub fn pop_next_queued(&mut self) -> Option<BatchTask> {
+        self.pending_queue.pop_front()
     }
 
     /// The concurrency field, present while the preview is open.
@@ -1351,13 +1414,7 @@ impl BatchCenter {
     }
 
     fn append_step(&mut self, step: &BatchStep, cx: &mut Context<ShelluneView>) {
-        let field = cx.new(|cx| {
-            TextField::with_text(
-                copy::ux().batch_step_placeholder,
-                step.command().to_owned(),
-                cx,
-            )
-        });
+        let field = new_batch_step_area(step.command(), copy::ux().batch_step_placeholder, cx);
         if let Some(operation) = step.operation() {
             self.operations.insert(field.entity_id(), operation);
         }
@@ -1478,8 +1535,7 @@ impl BatchCenter {
     }
 
     fn add_step_quietly(&mut self, cx: &mut Context<ShelluneView>, placeholder: &'static str) {
-        self.steps
-            .push(cx.new(move |cx| TextField::new(placeholder, cx)));
+        self.steps.push(new_batch_step_area("", placeholder, cx));
     }
 
     /// Adds one more command step.
@@ -1679,11 +1735,6 @@ impl BatchCenter {
         self.operations.clear();
         for step in steps {
             self.append_step(step, cx);
-            if step.operation().is_none()
-                && let Some(field) = self.steps.last()
-            {
-                field.update(cx, |f, cx| f.set_keeps_line_breaks(true, cx));
-            }
         }
         self.concurrency = Some(cx.new(|cx| TextField::with_text("", concurrency.to_string(), cx)));
         self.on_failure = policy;

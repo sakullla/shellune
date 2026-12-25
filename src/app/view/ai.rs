@@ -15,7 +15,7 @@ use futures_channel::oneshot;
 use gpui::prelude::*;
 use gpui::{
     App, ClickEvent, Context, Div, Entity, FontWeight, KeyDownEvent, MouseButton, ScrollWheelEvent,
-    SharedString, Window, div, px, relative,
+    SharedString, Stateful, Window, div, px, relative,
 };
 
 use shellune_ai::{
@@ -1186,6 +1186,11 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
+        if self.ai_ext_mcp_popover_open {
+            self.ai_ext_mcp_popover_open = false;
+            cx.notify();
+            return true;
+        }
         if self.ai_panel.in_chat_find_open {
             self.ai_close_in_chat_find(cx);
             if let Some(area) = self.ai_panel.prompt.as_ref() {
@@ -1485,6 +1490,41 @@ impl ShelluneView {
             );
         }
         cx.notify();
+    }
+
+    /// Explicitly attaches the active terminal's most recent failed command block
+    /// (exit code != 0) as a redacted, previewable chip (zero implicit scraping, R8/R10).
+    pub fn ai_attach_latest_failed_block(&mut self, cx: &mut Context<Self>) {
+        if !self.ai_enabled {
+            return;
+        }
+        let Some((block_id, _code, _preview, cwd)) = self.ai_latest_failed_block(cx) else {
+            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            self.toast(Tone::Info, wb.ai_quick_attach_no_error, None, cx);
+            return;
+        };
+        let Some(block) = self
+            .active_pane()
+            .and_then(|pane| pane.read(cx).command_block(block_id))
+        else {
+            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            self.toast(Tone::Info, wb.ai_quick_attach_no_error, None, cx);
+            return;
+        };
+        let exit_code = match block.status {
+            BlockStatus::Exited(code) => Some(code),
+            BlockStatus::Running | BlockStatus::Unknown => None,
+        };
+        self.ai_attach_command_block(
+            CommandBlockContext {
+                command: block.command,
+                output: block.output,
+                exit_code,
+                cwd: block.cwd.or(cwd),
+                unredacted: false,
+            },
+            cx,
+        );
     }
 
     /// Attaches one OSC 133/633 command block explicitly to the pending AI turn (deduplicated, R5, R6).
@@ -3612,11 +3652,20 @@ impl ShelluneView {
         sections.join("\n\n")
     }
 
-    /// Internal and External MCP tool specifications exposed to the model:
-    /// strictly empty in Pure Chat (zero tools), or the canonical built-in catalog
-    /// plus enabled & connected External MCP Client tools (`mcp__<slug>__<tool>`)
-    /// in Troubleshooting Assistant mode (R3, R5, R7, R11).
+    /// Internal and External MCP tool specifications exposed to the model for the active
+    /// conversation: strictly empty in Pure Chat (zero tools), or the canonical built-in
+    /// catalog plus enabled, connected, and session-active External MCP Client tools
+    /// (`mcp__<slug>__<tool>`) in Troubleshooting Assistant mode (R3, R5, R7, R8, R11).
     pub(crate) fn ai_tool_specs_for_mode(&self, assistant_mode: bool) -> Vec<AiToolSpec> {
+        let conv_id = self.ai_conversation_id();
+        self.ai_tool_specs_for_conversation(&conv_id, assistant_mode)
+    }
+
+    pub(crate) fn ai_tool_specs_for_conversation(
+        &self,
+        conv_id: &str,
+        assistant_mode: bool,
+    ) -> Vec<AiToolSpec> {
         if !assistant_mode {
             return Vec::new();
         }
@@ -3624,7 +3673,14 @@ impl ShelluneView {
             .into_iter()
             .map(|def| AiToolSpec::new(def.name, def.description, def.input_schema))
             .collect();
+        if self.ai_ext_mcp_session_disabled.contains(conv_id) {
+            return specs;
+        }
+        let muted = self.ai_ext_mcp_muted_servers.get(conv_id);
         for route in self.ext_mcp.active_tool_routes() {
+            if muted.is_some_and(|set| set.contains(&route.server_id)) {
+                continue;
+            }
             let desc = if route.tool.description.trim().is_empty() {
                 format!(
                     "[External MCP: {}] Invoke tool '{}'.",
@@ -3643,6 +3699,249 @@ impl ShelluneView {
             ));
         }
         specs
+    }
+
+    /// Summarizes older turns of `conv_id` using the active AI provider and compacts the
+    /// thread so context stays within `MAX_HISTORY_TURNS_SENT`. Preserves the original
+    /// transcript completely untouched if summarization fails or returns empty text (R8).
+    pub(crate) fn ai_summarize_and_compact(&mut self, conv_id: String, cx: &mut Context<Self>) {
+        if self.ai_compact_busy.contains(&conv_id)
+            || self.ai_panel.is_streaming_conversation(&conv_id)
+        {
+            return;
+        }
+        let Some(conv) = self.ai_history.get(&conv_id) else {
+            return;
+        };
+        if conv.messages.len() < 2 {
+            return;
+        }
+        let keep_recent = (MAX_HISTORY_TURNS_SENT / 2).min(conv.messages.len().saturating_sub(1));
+        let split_idx = conv.messages.len().saturating_sub(keep_recent).max(1);
+        let original_len = conv.messages.len();
+
+        #[cfg(test)]
+        if let Some(mock) = self.ai_compact_mock_result.take() {
+            match mock {
+                Ok(summary) if !summary.trim().is_empty() => {
+                    self.ai_apply_compacted_summary(
+                        &conv_id,
+                        split_idx,
+                        original_len,
+                        &summary,
+                        cx,
+                    );
+                }
+                Ok(_) => {
+                    let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                    self.toast(
+                        Tone::Danger,
+                        copy::fill(
+                            wb.ai_summarize_compact_failed,
+                            &[("reason", "empty summary")],
+                        ),
+                        None,
+                        cx,
+                    );
+                }
+                Err(reason) => {
+                    let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                    self.toast(
+                        Tone::Danger,
+                        copy::fill(wb.ai_summarize_compact_failed, &[("reason", &reason)]),
+                        None,
+                        cx,
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(resolved) = self.ai_resolve_model_for(&conv_id) else {
+            let reason = copy::ai_for(self.workspace.locale()).no_providers;
+            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            self.toast(
+                Tone::Danger,
+                copy::fill(wb.ai_summarize_compact_failed, &[("reason", reason)]),
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let provider = resolved.provider.clone();
+        let model_name = resolved.model;
+        let api_key: Option<SecretString> = if provider.has_api_key() {
+            match self.ai_api_key(provider.id()) {
+                Ok(key) => key,
+                Err(AiVaultKeyError::Locked | AiVaultKeyError::Opening) => {
+                    let reason = copy::ai_for(self.workspace.locale()).vault_locked_body;
+                    let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                    self.toast(
+                        Tone::Danger,
+                        copy::fill(wb.ai_summarize_compact_failed, &[("reason", reason)]),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                Err(AiVaultKeyError::Problem(reason)) => {
+                    let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                    self.toast(
+                        Tone::Danger,
+                        copy::fill(wb.ai_summarize_compact_failed, &[("reason", &reason)]),
+                        None,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let redact = self.ai_redact_context();
+        let mut transcript = String::new();
+        for msg in &conv.messages[..split_idx] {
+            let role = match msg.role {
+                AiMessageRole::User => "User",
+                AiMessageRole::Assistant => "Assistant",
+            };
+            let content = if redact {
+                redact_sensitive_text_with_secret(&msg.content, None).text
+            } else {
+                msg.content.clone()
+            };
+            transcript.push_str(role);
+            transcript.push_str(":\n");
+            transcript.push_str(&content);
+            transcript.push_str("\n\n");
+        }
+        let summary_request = ChatRequest::new(format!(
+            "Summarize the following earlier conversation turns concisely for continuing the session. \
+             Preserve goals, hostnames/paths, commands run, key findings, decisions, and open issues. \
+             Do not invent facts or include secrets.\n\n{transcript}"
+        ))
+        .with_system_prompt(
+            "You are a concise technical session summarizer. Return plain Markdown bullet points.",
+        )
+        .with_model_override(model_name);
+
+        self.ai_compact_busy.insert(conv_id.clone());
+        cx.notify();
+
+        let (tx, rx) = oneshot::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            let client = AiClient::new();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut collected = String::new();
+            let result = client.stream_chat(
+                &provider,
+                api_key.as_ref(),
+                &summary_request,
+                cancel,
+                |event| {
+                    if let StreamEvent::TextDelta(delta) = event {
+                        collected.push_str(&delta);
+                    }
+                },
+            );
+            let outcome = match result {
+                Ok(_) if !collected.trim().is_empty() => Ok(collected.trim().to_owned()),
+                Ok(_) => Err("model returned an empty summary".to_owned()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(outcome);
+        });
+
+        let conv_id_task = conv_id;
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |view, cx| {
+                view.ai_compact_busy.remove(&conv_id_task);
+                let wb = copy::workbench_ux::workbench_ux_for(view.workspace.locale());
+                match outcome {
+                    Ok(Ok(summary)) => {
+                        view.ai_apply_compacted_summary(
+                            &conv_id_task,
+                            split_idx,
+                            original_len,
+                            &summary,
+                            cx,
+                        );
+                    }
+                    Ok(Err(reason)) => {
+                        view.toast(
+                            Tone::Danger,
+                            copy::fill(wb.ai_summarize_compact_failed, &[("reason", &reason)]),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        view.toast(
+                            Tone::Danger,
+                            copy::fill(
+                                wb.ai_summarize_compact_failed,
+                                &[("reason", "summarization cancelled")],
+                            ),
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ai_apply_compacted_summary(
+        &mut self,
+        conv_id: &str,
+        split_idx: usize,
+        expected_len: usize,
+        summary: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conv) = self.ai_history.get(conv_id) else {
+            return;
+        };
+        if conv.messages.len() < expected_len || split_idx == 0 || split_idx >= conv.messages.len()
+        {
+            return;
+        }
+        let scope = conv.effective_scope().to_owned();
+        let provider_id = conv.provider_id;
+        let tail: Vec<AiHistoryMessage> = conv.messages[split_idx..].to_vec();
+        let now = now_unix();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let summary_body = format!("{}\n\n{}", wb.ai_summarize_compact_prefix, summary.trim());
+        self.ai_history.clear_conversation_messages(conv_id, now);
+        self.ai_panel.turn_contexts.retain(|(c, _), _| c != conv_id);
+        self.ai_history.push_message_in_scope(
+            conv_id.to_owned(),
+            Some(scope.clone()),
+            provider_id,
+            AiHistoryMessage::assistant(summary_body, now, false),
+        );
+        for msg in tail {
+            self.ai_history.push_message_in_scope(
+                conv_id.to_owned(),
+                Some(scope.clone()),
+                provider_id,
+                msg,
+            );
+        }
+        self.toast(
+            Tone::Positive,
+            wb.ai_summarize_compact_done.to_owned(),
+            None,
+            cx,
+        );
     }
 
     /// Starts one turn of `conv_id` with `prompt_text` and `context`.
@@ -3880,7 +4179,7 @@ impl ShelluneView {
             .ai_panel
             .streams
             .get(&conv_id)
-            .map(|s| self.ai_tool_specs_for_mode(s.assistant_mode))
+            .map(|s| self.ai_tool_specs_for_conversation(&conv_id, s.assistant_mode))
             .unwrap_or_default();
 
         let (request_id, cancel, provider, api_key, request) = {
@@ -8810,19 +9109,25 @@ impl ShelluneView {
                         copy::ai_ux::ai_ux_for(self.workspace.locale()).history_cutoff_hint,
                         &[("limit", &MAX_HISTORY_TURNS_SENT.to_string())],
                     );
+                    let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+                    let compact_busy = self.ai_compact_busy.contains(&conv_id);
+                    let streaming_conv = self.ai_panel.is_streaming_conversation(&conv_id);
+                    let can_compact = !compact_busy && !streaming_conv;
+                    let conv_for_compact = conv_id.clone();
                     item = div()
                         .flex()
                         .flex_col()
                         .flex_none()
                         .w_full()
                         .min_w_0()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .w_full()
-                                .gap(metrics.scale(spacing::TIGHT))
+                                .gap(metrics.space(spacing::TIGHT))
                                 .debug_selector(|| "ai.history_cutoff".to_owned())
                                 .child(
                                     div()
@@ -8836,6 +9141,28 @@ impl ShelluneView {
                                         .text_size(metrics.caption_size())
                                         .text_color(theme::swatch(palette::TEXT_MUTED))
                                         .child(SharedString::from(cutoff_text)),
+                                )
+                                .child(
+                                    components::compact_button(
+                                        if compact_busy {
+                                            wb.ai_summarize_compact_busy
+                                        } else {
+                                            wb.ai_summarize_compact_btn
+                                        },
+                                        Variant::Secondary,
+                                        metrics,
+                                    )
+                                    .id("ai.history_cutoff.compact")
+                                    .debug_selector(|| "ai.history_cutoff.compact".to_owned())
+                                    .when(!can_compact, |btn| btn.opacity(0.5).cursor_default())
+                                    .when(can_compact, |btn| {
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.ai_summarize_and_compact(
+                                                conv_for_compact.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                    }),
                                 )
                                 .child(
                                     div()
@@ -9839,19 +10166,20 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(if mode.is_fullscreen() {
+            .gap(metrics.space(if mode.is_fullscreen() {
                 spacing::TIGHT
             } else {
                 spacing::NARROW
             }))
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::SNUG))
-            .pt(metrics.scale(spacing::HAIRLINE))
-            .pb(metrics.scale(spacing::TIGHT))
+            .px(metrics.space(spacing::SNUG))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .pb(metrics.space(spacing::TIGHT))
             .debug_selector(|| "ai.toolbar".to_owned())
             .child(self.ai_attach_button(cx))
-            .child(mode_button);
+            .child(mode_button)
+            .children(self.ai_ext_mcp_status_pill(conversation, compact, cx));
 
         if self.ai_providers.providers().is_empty() {
             bar = bar.child(
@@ -12734,7 +13062,8 @@ impl ShelluneView {
             .when(!prompt_focused, |card| {
                 card.hover(move |style| style.border_color(hover_border))
             })
-            .children(self.ai_context_chips_section(cx));
+            .children(self.ai_context_chips_section(cx))
+            .children(self.ai_quick_attach_strip(cx));
         if let Some(area) = self.ai_panel.prompt.as_ref() {
             card = card.child(
                 div()
@@ -12914,9 +13243,416 @@ impl ShelluneView {
                     }
                 }
             }))
+            .children(self.ai_ext_mcp_popover(conversation, cx))
             .children(mention_popover)
             .children(slash_popover)
             .child(card)
+    }
+
+    /// Live External MCP server/tool status pill in the AI composer bar (R8).
+    fn ai_ext_mcp_status_pill(
+        &self,
+        conversation: &str,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let servers = self.ext_mcp.library.servers();
+        if servers.is_empty() {
+            return None;
+        }
+        let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let session_off = self.ai_ext_mcp_session_disabled.contains(conversation);
+        let muted = self.ai_ext_mcp_muted_servers.get(conversation);
+        let mut connected_servers = 0usize;
+        let mut active_tools = 0usize;
+        let mut error_servers = 0usize;
+        for srv in servers.iter().filter(|s| s.enabled) {
+            let status = self.ext_mcp.runtime(srv.id).map(|rt| &rt.status);
+            match status {
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected {
+                    tools, ..
+                }) => {
+                    if !session_off && !muted.is_some_and(|m| m.contains(&srv.id)) {
+                        connected_servers += 1;
+                        active_tools += tools.len();
+                    }
+                }
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Error { .. }) => {
+                    error_servers += 1;
+                }
+                _ => {}
+            }
+        }
+        let (label, tone) = if session_off {
+            (wb.ai_ext_mcp_pill_off.to_owned(), Tone::Neutral)
+        } else if error_servers > 0 {
+            (
+                copy::fill(
+                    wb.ai_ext_mcp_pill_error,
+                    &[("errors", &error_servers.to_string())],
+                ),
+                Tone::Danger,
+            )
+        } else if connected_servers > 0 {
+            (
+                copy::fill(
+                    wb.ai_ext_mcp_pill_connected,
+                    &[
+                        ("servers", &connected_servers.to_string()),
+                        ("tools", &active_tools.to_string()),
+                    ],
+                ),
+                Tone::Positive,
+            )
+        } else {
+            (wb.ai_ext_mcp_pill_none.to_owned(), Tone::Neutral)
+        };
+        let short_label = if compact {
+            if error_servers > 0 {
+                format!("MCP !{error_servers}")
+            } else if session_off {
+                "MCP".to_owned()
+            } else {
+                format!("MCP {active_tools}")
+            }
+        } else {
+            label.clone()
+        };
+        let open = self.ai_ext_mcp_popover_open;
+        let icon_color = match tone {
+            Tone::Danger => theme::swatch(palette::DANGER),
+            Tone::Positive => theme::swatch(palette::ACCENT_ON_TINT),
+            _ => theme::swatch(palette::TEXT_MUTED),
+        };
+        Some(
+            div()
+                .id("ai.ext_mcp.pill")
+                .debug_selector(|| "ai.ext_mcp.pill".to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.space(spacing::HALF))
+                .min_h(metrics.hit_target())
+                .px(metrics.space(spacing::TIGHT))
+                .rounded_full()
+                .border_1()
+                .border_color(theme::swatch(if tone == Tone::Danger {
+                    palette::DANGER
+                } else if open || tone == Tone::Positive {
+                    palette::ACCENT
+                } else {
+                    palette::BORDER
+                }))
+                .bg(theme::swatch(if tone == Tone::Danger {
+                    palette::DANGER_TINT
+                } else if tone == Tone::Positive || open {
+                    palette::ACCENT_TINT
+                } else {
+                    palette::SURFACE_SELECTED
+                }))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(if tone == Tone::Danger {
+                    palette::TEXT_PRIMARY
+                } else if tone == Tone::Positive || open {
+                    palette::ACCENT_ON_TINT
+                } else {
+                    palette::TEXT_SECONDARY
+                }))
+                .cursor_pointer()
+                .tooltip(components::tooltip(SharedString::from(label)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ai_ext_mcp_popover_open = !this.ai_ext_mcp_popover_open;
+                    cx.notify();
+                }))
+                .child(icons::icon(
+                    if tone == Tone::Danger {
+                        Icon::AlertTriangle
+                    } else {
+                        Icon::Plug
+                    },
+                    metrics.small_icon_size(),
+                    icon_color,
+                ))
+                .child(SharedString::from(short_label)),
+        )
+    }
+
+    /// Popover anchored above the AI composer showing live External MCP servers, per-session
+    /// quick toggle, and 1-click Reconnect for crashed/disconnected servers (R8).
+    fn ai_ext_mcp_popover(&self, conversation: &str, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.ai_ext_mcp_popover_open {
+            return None;
+        }
+        let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let session_off = self.ai_ext_mcp_session_disabled.contains(conversation);
+        let conv_for_master = conversation.to_owned();
+        let servers = self.ext_mcp.library.servers();
+
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .p(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
+            .rounded(metrics.radius_medium())
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .bg(theme::swatch(palette::OVERLAY))
+            .elevation(Elevation::Overlay)
+            .debug_selector(|| "ai.ext_mcp.popover".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(wb.ai_ext_mcp_popover_title),
+                    )
+                    .child(
+                        components::compact_button(
+                            if session_off {
+                                wb.ext_mcp_enable
+                            } else {
+                                wb.ext_mcp_disable
+                            },
+                            if session_off {
+                                Variant::Primary
+                            } else {
+                                Variant::Secondary
+                            },
+                            metrics,
+                        )
+                        .id("ai.ext_mcp.session_toggle")
+                        .debug_selector(|| "ai.ext_mcp.session_toggle".to_owned())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.ai_ext_mcp_session_disabled.contains(&conv_for_master) {
+                                this.ai_ext_mcp_session_disabled.remove(&conv_for_master);
+                            } else {
+                                this.ai_ext_mcp_session_disabled
+                                    .insert(conv_for_master.clone());
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        if servers.is_empty() {
+            panel = panel.child(
+                div()
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(wb.ai_ext_mcp_no_servers),
+            );
+            return Some(panel);
+        }
+
+        for (idx, srv) in servers.iter().enumerate() {
+            let sid = srv.id;
+            let status = self.ext_mcp.runtime(sid).map(|rt| &rt.status);
+            let (status_text, status_tone, error_detail, can_reconnect) = match status {
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected {
+                    tools, ..
+                }) => (
+                    format!(
+                        "{} · {}",
+                        wb.ext_mcp_status_connected,
+                        copy::fill(
+                            wb.ext_mcp_tools_count,
+                            &[("count", &tools.len().to_string())]
+                        )
+                    ),
+                    Tone::Positive,
+                    None,
+                    false,
+                ),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connecting) => (
+                    wb.ext_mcp_status_connecting.to_owned(),
+                    Tone::Accent,
+                    None,
+                    false,
+                ),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::VaultLocked) => (
+                    wb.ext_mcp_status_vault_locked.to_owned(),
+                    Tone::Warning,
+                    Some(wb.ext_mcp_vault_locked_detail.to_owned()),
+                    true,
+                ),
+                Some(crate::app::mcp_client::ExternalMcpServerStatus::Error {
+                    message, ..
+                }) => (
+                    wb.ext_mcp_status_error.to_owned(),
+                    Tone::Danger,
+                    Some(message.clone()),
+                    true,
+                ),
+                _ => (
+                    wb.ext_mcp_status_disconnected.to_owned(),
+                    Tone::Neutral,
+                    None,
+                    srv.enabled,
+                ),
+            };
+            let is_muted = self
+                .ai_ext_mcp_muted_servers
+                .get(conversation)
+                .is_some_and(|set| set.contains(&sid));
+            let conv_for_srv = conversation.to_owned();
+            let mut row_actions = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(metrics.space(spacing::HAIRLINE));
+            if srv.enabled && !can_reconnect {
+                row_actions = row_actions.child(
+                    components::compact_button(
+                        if is_muted {
+                            wb.ai_ext_mcp_server_toggle_off
+                        } else {
+                            wb.ai_ext_mcp_server_toggle_on
+                        },
+                        if is_muted {
+                            Variant::Ghost
+                        } else {
+                            Variant::Secondary
+                        },
+                        metrics,
+                    )
+                    .id(SharedString::from(format!(
+                        "ai.ext_mcp.server.toggle.{idx}"
+                    )))
+                    .debug_selector(move || format!("ai.ext_mcp.server.toggle.{idx}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let entry = this
+                            .ai_ext_mcp_muted_servers
+                            .entry(conv_for_srv.clone())
+                            .or_default();
+                        if !entry.remove(&sid) {
+                            entry.insert(sid);
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            if can_reconnect {
+                row_actions = row_actions.child(
+                    components::compact_button(wb.ext_mcp_reconnect, Variant::Primary, metrics)
+                        .id(SharedString::from(format!(
+                            "ai.ext_mcp.server.reconnect.{idx}"
+                        )))
+                        .debug_selector(move || format!("ai.ext_mcp.server.reconnect.{idx}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ext_mcp_connect_server(sid, true, cx);
+                        })),
+                );
+            }
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space(spacing::HALF))
+                    .p(metrics.space(spacing::TIGHT))
+                    .rounded(metrics.radius_small())
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .bg(theme::swatch(palette::SURFACE))
+                    .debug_selector(move || format!("ai.ext_mcp.server.{idx}"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(metrics.space(spacing::HAIRLINE))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(metrics.caption_size())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(srv.name.clone())),
+                                    )
+                                    .child(components::chip(status_text, status_tone, metrics)),
+                            )
+                            .child(row_actions),
+                    )
+                    .when_some(error_detail, |card, detail| {
+                        card.child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::DANGER))
+                                .child(SharedString::from(detail)),
+                        )
+                    }),
+            );
+        }
+        Some(panel)
+    }
+
+    /// Explicit user-clicked `+ Terminal` and `+ Last error` quick-attach chips in the AI
+    /// composer (R8, R10: strictly explicit, redacted & previewable — zero implicit scrollback).
+    fn ai_quick_attach_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let has_active_terminal =
+            self.active_pane().is_some() && self.shows_terminal(self.workspace.destination());
+        if !has_active_terminal {
+            return None;
+        }
+        let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let has_failed_block = self.ai_latest_failed_block(cx).is_some();
+
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::SNUG))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .debug_selector(|| "ai.quick_attach.row".to_owned())
+            .child(
+                components::compact_button(wb.ai_quick_attach_terminal, Variant::Ghost, metrics)
+                    .id("ai.quick_attach.terminal")
+                    .debug_selector(|| "ai.quick_attach.terminal".to_owned())
+                    .tooltip(components::tooltip(wb.ai_quick_attach_terminal_tip))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ai_attach_recent_terminal_output(cx);
+                    })),
+            );
+        if has_failed_block {
+            row = row.child(
+                components::compact_button(
+                    wb.ai_quick_attach_last_error,
+                    Variant::Secondary,
+                    metrics,
+                )
+                .id("ai.quick_attach.last_error")
+                .debug_selector(|| "ai.quick_attach.last_error".to_owned())
+                .tooltip(components::tooltip(wb.ai_quick_attach_last_error_tip))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ai_attach_latest_failed_block(cx);
+                })),
+            );
+        }
+        Some(row)
     }
 
     /// Why Send cannot send now, or `None` when it can (concurrent streams in other
@@ -20361,6 +21097,31 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.attach_file_bytes_to_ai(path, source, session_label, bytes, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ai_compact_mock_result_for_test(
+        &mut self,
+        result: Option<Result<String, String>>,
+    ) {
+        self.ai_compact_mock_result = result;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_ext_mcp_session_enabled_for_test(&self) -> bool {
+        let conv = self.ai_conversation_id();
+        !self.ai_ext_mcp_session_disabled.contains(&conv)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ext_mcp_set_status_for_test(
+        &mut self,
+        server_id: ExternalMcpServerId,
+        status: crate::app::mcp_client::ExternalMcpServerStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext_mcp.runtime_mut(server_id).status = status;
+        cx.notify();
     }
 
     #[cfg(test)]

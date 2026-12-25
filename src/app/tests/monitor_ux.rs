@@ -2540,3 +2540,195 @@ async fn cross_module_linkage_ai_keepalive_sftp_mount_and_ssh_port_forwarding(
         "local session hides SSH Forward Port on container ports"
     );
 }
+
+/// R8: Monitor Services tab supports confirmed Start/Stop/Restart/Reload lifecycle
+/// actions with post-action refresh & permission diagnostics, and Containers collapses
+/// its narrow-dock header to <= 2 rows.
+#[gpui::test]
+async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_compact_containers_header(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::monitor::{
+        ContainerEngine, ContainerInfo, ContainerOverview, ContainerPrivilege, MonitorError,
+        MonitorModuleStatus, ServiceAction, ServiceManagerKind, ServicePrivilege, ServiceState,
+        SystemServiceEntry, SystemServiceOverview,
+    };
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let id = local_tab(vcx, &view);
+    toggle_monitor_from_bar(vcx);
+
+    // Seed Services + Containers state and switch to narrow dock width.
+    vcx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.set_side_panel_width_for_test(1.0, cx);
+            let st = v.monitor_state_mut_for_test(id);
+            st.apply_services(MonitorModuleStatus::Available(SystemServiceOverview {
+                manager: ServiceManagerKind::Systemd,
+                services: vec![
+                    SystemServiceEntry {
+                        name: "nginx.service".to_owned(),
+                        state: ServiceState::Active,
+                        sub_state: "running".to_owned(),
+                        load_state: Some("loaded".to_owned()),
+                        description: "A high performance web server".to_owned(),
+                        pid: None,
+                    },
+                    SystemServiceEntry {
+                        name: "redis.service".to_owned(),
+                        state: ServiceState::Failed,
+                        sub_state: "failed".to_owned(),
+                        load_state: Some("loaded".to_owned()),
+                        description: "Redis in-memory store".to_owned(),
+                        pid: None,
+                    },
+                ],
+            }));
+            st.apply_containers(ContainerOverview {
+                engine: ContainerEngine::Docker,
+                privilege: ContainerPrivilege::CurrentUser,
+                containers: vec![ContainerInfo {
+                    id: "c11223344556".to_owned(),
+                    name: "api".to_owned(),
+                    image: "api:latest".to_owned(),
+                    state: "running".to_owned(),
+                    status: "Up 2h".to_owned(),
+                    ports: String::new(),
+                    created: "2h ago".to_owned(),
+                }],
+                images: Vec::new(),
+                networks: Vec::new(),
+                volumes: Vec::new(),
+            });
+            cx.notify();
+        });
+    });
+
+    // 1. Containers narrow-dock header fits cleanly in <= 2 non-wrapping rows.
+    click(vcx, "monitor.tab.containers");
+    redraw(vcx);
+    let header_bounds = bounds_of(vcx, "monitor.containers.header");
+    let controls_row = bounds_of(vcx, "monitor.containers.controls");
+    let sub_row = bounds_of(vcx, "monitor.containers.sub_row");
+    assert!(
+        controls_row.bottom() <= sub_row.top() + px(1.0),
+        "controls row sits cleanly above sub-tabs+filter row"
+    );
+    assert!(
+        header_bounds.size.height <= px(92.0),
+        "compact 2-row Containers header must stay compact in narrow docks: {header_bounds:?}"
+    );
+
+    // 2. Services lifecycle action requires explicit confirmation, executes on confirm,
+    // triggers post-action probe refresh, and surfaces permission diagnostics on failure.
+    click(vcx, "monitor.tab.services");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.service.restart.0").is_some());
+    assert!(vcx.debug_bounds("monitor.service.reload.0").is_some());
+    assert!(vcx.debug_bounds("monitor.service.stop.0").is_some());
+    assert!(vcx.debug_bounds("monitor.service.start.1").is_some());
+
+    // Clicking Restart opens confirmation bar without executing immediately.
+    click(vcx, "monitor.service.restart.0");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    assert!(
+        vcx.update(|_window, app| view
+            .read(app)
+            .monitor_service_action_log_for_test()
+            .is_empty()),
+        "service action must not execute before confirmation"
+    );
+
+    // Confirming with mock Ok(()) logs action and triggers post-action refresh probe.
+    let probes_before = vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test());
+    vcx.update(|_window, app| {
+        view.update(app, |v, _| {
+            v.set_monitor_service_action_mock_for_test(Some(Ok(())));
+        });
+    });
+    click(vcx, "monitor.confirm.proceed");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).monitor_service_action_log_for_test()),
+        vec![(
+            ServiceManagerKind::Systemd,
+            "nginx.service".to_owned(),
+            ServiceAction::Restart,
+            ServicePrivilege::CurrentUser,
+        )]
+    );
+    assert!(
+        vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test()) > probes_before,
+        "successful service action triggers immediate state refresh"
+    );
+    assert!(vcx.debug_bounds("monitor.services.notice").is_some());
+
+    // Permission denied error surfaces clear permission diagnostic banner.
+    vcx.update(|_window, app| {
+        view.update(app, |v, _| {
+            v.set_monitor_service_action_mock_for_test(Some(Err(MonitorError::CommandFailed {
+                detail: "Permission denied — try switching to sudo".to_owned(),
+            })));
+        });
+    });
+    click(vcx, "monitor.service.stop.0");
+    redraw(vcx);
+    click(vcx, "monitor.confirm.proceed");
+    redraw(vcx);
+    let notice = vcx.update(|_window, app| {
+        view.read(app)
+            .monitor_state_for_test(id)
+            .and_then(|st| st.service_notice.clone())
+    });
+    assert!(
+        notice.as_ref().is_some_and(|(tone, msg)| {
+            *tone == crate::app::theme::Tone::Danger
+                && msg.to_ascii_lowercase().contains("permission denied")
+        }),
+        "permission failure must render danger diagnostic: {notice:?}"
+    );
+}
+
+/// R8: Active port forwards surface a clickable `tunnels.pill` on the terminal bottom bar
+/// that opens the non-blocking bottom drawer to Forwards.
+#[gpui::test]
+async fn t6_terminal_bottom_bar_shows_active_tunnels_pill_and_opens_forwards_drawer(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let session = live_remote(vcx, &view);
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("tunnels.pill").is_none(),
+        "no tunnels pill before any forward is active"
+    );
+
+    let host = vcx.update(|_window, app| view.read(app).book().hosts()[0].id());
+    let rule = shellune_core::ForwardRule::local(
+        host,
+        shellune_core::Endpoint::loopback(18080).expect("listen"),
+        shellune_core::Endpoint::new("127.0.0.1", 80).expect("target"),
+    );
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let _ = view.install_listening_forward_for_test(session, rule, "127.0.0.1", 18080);
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("tunnels.pill").is_some(),
+        "active forward displays clickable tunnels pill in terminal bottom bar"
+    );
+    click(vcx, "tunnels.pill");
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("bottom_drawer").is_some(),
+        "clicking tunnels.pill opens the non-blocking bottom drawer"
+    );
+    assert!(
+        vcx.debug_bounds("drawer.forwards").is_some(),
+        "tunnels.pill opens the Forwards tab inside the bottom drawer"
+    );
+}
