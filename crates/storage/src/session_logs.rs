@@ -3,9 +3,14 @@
 
 use crate::{StorageLock, store};
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const FILE: &str = "session_logs.json";
+const SCAN_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum byte span per indexed display line so giant single-line logs stay bounded
+/// per virtualized row and never stall layout or text shaping.
+pub const MAX_INDEXED_LINE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogOutcome {
@@ -99,6 +104,138 @@ impl SessionLogs {
     }
 }
 
+/// Line-offset index for streaming multi-MB session log files into a virtualized viewer (R4).
+///
+/// Indexing streams in fixed 64 KiB chunks and retains only `u64` byte offsets (8 bytes
+/// per line), allowing arbitrary visible ranges to be read on demand via a single seek.
+#[derive(Clone, Debug)]
+pub struct LogFileIndex {
+    path: PathBuf,
+    file_len: u64,
+    has_escape: bool,
+    line_offsets: Vec<u64>,
+}
+
+impl LogFileIndex {
+    /// Validates `path` (regular `.log` file) and builds a line-offset index in streaming chunks.
+    pub fn build(path: &Path) -> std::io::Result<Self> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || path.extension().is_none_or(|ext| ext != "log") {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut file = std::fs::File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len == 0 {
+            return Ok(Self {
+                path: path.to_path_buf(),
+                file_len: 0,
+                has_escape: false,
+                line_offsets: Vec::new(),
+            });
+        }
+        let mut line_offsets = Vec::new();
+        let mut has_escape = false;
+        let mut buf = vec![0u8; SCAN_CHUNK_BYTES];
+        let mut offset: u64 = 0;
+        let mut current_line_start: u64 = 0;
+        let mut awaiting_start = true;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for (i, &byte) in buf[..n].iter().enumerate() {
+                let pos = offset + i as u64;
+                if byte == 0x1b {
+                    has_escape = true;
+                }
+                if awaiting_start {
+                    line_offsets.push(pos);
+                    current_line_start = pos;
+                    awaiting_start = false;
+                } else if pos.saturating_sub(current_line_start) >= MAX_INDEXED_LINE_BYTES as u64
+                    && (byte & 0xC0) != 0x80
+                {
+                    // Wrap overly long lines at a UTF-8 lead byte boundary.
+                    line_offsets.push(pos);
+                    current_line_start = pos;
+                }
+                if byte == b'\n' {
+                    awaiting_start = true;
+                }
+            }
+            offset += n as u64;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            file_len: offset,
+            has_escape,
+            line_offsets,
+        })
+    }
+
+    /// Number of indexed display lines.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.line_offsets.len()
+    }
+
+    /// Total byte length observed when indexing.
+    #[must_use]
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    /// Whether the file contained any ANSI/OSC escape byte (`0x1b`).
+    #[must_use]
+    pub fn has_escape(&self) -> bool {
+        self.has_escape
+    }
+
+    /// Byte offset of display line `index`, if in bounds.
+    #[must_use]
+    pub fn line_offset(&self, index: usize) -> Option<u64> {
+        self.line_offsets.get(index).copied()
+    }
+
+    /// Reads `count` consecutive display lines starting at `start` with a single seek.
+    pub fn read_lines(&self, start: usize, count: usize) -> std::io::Result<Vec<String>> {
+        if count == 0 || start >= self.line_offsets.len() {
+            return Ok(Vec::new());
+        }
+        let end = (start + count).min(self.line_offsets.len());
+        let byte_start = self.line_offsets[start];
+        let byte_end = if end < self.line_offsets.len() {
+            self.line_offsets[end]
+        } else {
+            self.file_len
+        };
+        let span = usize::try_from(byte_end.saturating_sub(byte_start)).unwrap_or(0);
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(SeekFrom::Start(byte_start))?;
+        let mut raw = vec![0u8; span];
+        file.read_exact(&mut raw)?;
+        let mut lines = Vec::with_capacity(end - start);
+        for idx in start..end {
+            let rel_start = (self.line_offsets[idx] - byte_start) as usize;
+            let rel_end = if idx + 1 < end {
+                (self.line_offsets[idx + 1] - byte_start) as usize
+            } else {
+                raw.len()
+            };
+            let mut slice = &raw[rel_start..rel_end];
+            if let Some(stripped) = slice.strip_suffix(b"\n") {
+                slice = stripped;
+            }
+            if let Some(stripped) = slice.strip_suffix(b"\r") {
+                slice = stripped;
+            }
+            lines.push(String::from_utf8_lossy(slice).into_owned());
+        }
+        Ok(lines)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +275,67 @@ mod tests {
         std::fs::write(root.join(FILE), "damaged").unwrap();
         assert!(SessionLogs::update(&root, |logs| logs.raw = false).is_err());
         assert_eq!(std::fs::read_to_string(root.join(FILE)).unwrap(), "damaged");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn log_file_index_streams_multi_mb_logs_and_wraps_long_utf8_lines_safely() {
+        let root =
+            std::env::temp_dir().join(format!("shellune-log-line-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Multi-MB log (~3.2 MiB, 50,000 lines) indexed and random-accessed.
+        let big = root.join("multi-mb.log");
+        let mut payload = String::with_capacity(3_400_000);
+        for i in 0..50_000 {
+            payload.push_str(&format!(
+                "2026-12-24T00:00:00Z [INFO] line={i:05} payload=abcdefghijklmnopqrstuvwxyz012345\r\n"
+            ));
+        }
+        assert!(payload.len() > 3 * 1024 * 1024);
+        std::fs::write(&big, &payload).unwrap();
+
+        let index = LogFileIndex::build(&big).unwrap();
+        assert_eq!(index.line_count(), 50_000);
+        assert!(!index.has_escape());
+        assert_eq!(index.file_len(), payload.len() as u64);
+
+        let head = index.read_lines(0, 2).unwrap();
+        assert!(head[0].contains("line=00000"));
+        assert!(head[1].contains("line=00001"));
+        assert!(!head[0].ends_with('\r'));
+
+        let mid = index.read_lines(25_000, 3).unwrap();
+        assert_eq!(mid.len(), 3);
+        assert!(mid[0].contains("line=25000"));
+        assert!(mid[2].contains("line=25002"));
+
+        let tail = index.read_lines(49_998, 5).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert!(tail[1].contains("line=49999"));
+
+        // 2. Single huge multibyte line wraps cleanly on UTF-8 boundaries.
+        let cjk = root.join("long-cjk.log");
+        let long_line = "中文".repeat(2500); // 15,000 bytes, no newlines
+        std::fs::write(&cjk, &long_line).unwrap();
+        let cjk_index = LogFileIndex::build(&cjk).unwrap();
+        assert!(cjk_index.line_count() >= 3);
+        let rejoined: String = cjk_index
+            .read_lines(0, cjk_index.line_count())
+            .unwrap()
+            .concat();
+        assert_eq!(rejoined, long_line);
+
+        // 3. Escape detection & non-.log rejection.
+        let ansi = root.join("ansi.log");
+        std::fs::write(&ansi, b"\x1b[31mred\x1b[0m\n").unwrap();
+        assert!(LogFileIndex::build(&ansi).unwrap().has_escape());
+
+        let bad_ext = root.join("not-a-log.txt");
+        std::fs::write(&bad_ext, b"hello").unwrap();
+        assert!(LogFileIndex::build(&bad_ext).is_err());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

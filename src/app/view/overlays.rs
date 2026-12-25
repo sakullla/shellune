@@ -1399,6 +1399,7 @@ impl ShelluneView {
     /// host/session catalog on every keystroke or frame, and prepends an inline quick
     /// connect entry whenever the query parses as a valid SSH target.
     fn palette_results(&self) -> Vec<Entry> {
+        let (mode, effective_query) = palette::parse_query(&self.palette_query);
         let mut results = if !self.palette_cache.is_empty() {
             palette::rank_with_frecency(
                 &self.palette_cache,
@@ -1412,7 +1413,11 @@ impl ShelluneView {
                 &self.palette_frecency,
             )
         };
-        if let Some(target) = crate::app::hosts::parse_quick_target(&self.palette_query) {
+        if matches!(
+            mode,
+            palette::QueryMode::All | palette::QueryMode::Connections
+        ) && let Some(target) = crate::app::hosts::parse_quick_target(effective_query)
+        {
             let ux = copy::ux();
             let label = target.label();
             results.insert(
@@ -1503,7 +1508,8 @@ impl ShelluneView {
     }
 
     fn palette_reveal(&mut self, results: &[Entry], cx: &mut Context<Self>) {
-        let searching = !self.palette_query.trim().is_empty();
+        let (_, effective_query) = palette::parse_query(&self.palette_query);
+        let searching = !effective_query.trim().is_empty();
         let drawn = rows(results, searching);
         if let Some(position) = drawn
             .iter()
@@ -1567,8 +1573,9 @@ impl ShelluneView {
         {
             self.retire_focus_handle(&handle);
         }
+        let (_, effective_query) = palette::parse_query(&self.palette_query);
         let quick_target = (command == Command::QuickConnectDirect)
-            .then(|| crate::app::hosts::parse_quick_target(&self.palette_query))
+            .then(|| crate::app::hosts::parse_quick_target(effective_query))
             .flatten();
         // Closing first lets the action decide where the keyboard goes next: a new
         // shell takes it, a page takes it, a form takes it.
@@ -1805,7 +1812,15 @@ impl ShelluneView {
         let strings = self.strings();
         let viewport = window.viewport_size();
         let results = self.palette_results();
-        let searching = !self.palette_query.trim().is_empty();
+        let (mode, effective_query) = palette::parse_query(&self.palette_query);
+        let searching = !effective_query.trim().is_empty();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let mode_chip_label = match mode {
+            palette::QueryMode::All => None,
+            palette::QueryMode::Commands => Some(wb.palette_mode_commands),
+            palette::QueryMode::Connections => Some(wb.palette_mode_connections),
+            palette::QueryMode::Library => Some(wb.palette_mode_library),
+        };
         let width =
             px(components::PALETTE_WIDTH).min(viewport.width - metrics.space(spacing::LOOSE) * 2.0);
         let selected = self.palette_selected.min(results.len().saturating_sub(1));
@@ -1905,6 +1920,12 @@ impl ShelluneView {
                         metrics.icon_size(),
                         theme::swatch(colors::TEXT_MUTED),
                     ))
+                    .when_some(mode_chip_label, |bar, label| {
+                        bar.child(
+                            components::chip(label, Tone::Accent, metrics)
+                                .debug_selector(|| "palette.mode_chip".to_owned()),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1924,6 +1945,7 @@ impl ShelluneView {
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(metrics.space(spacing::SNUG))
                     .h(metrics.compact_control_height())
                     .px(metrics.space(spacing::SNUG))
@@ -1932,9 +1954,23 @@ impl ShelluneView {
                     .bg(theme::swatch(colors::CHROME))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .child(hint("\u{2191}\u{2193}", strings.palette_key_move))
-                    .child(hint("\u{21b5}", strings.palette_key_run))
-                    .child(hint("Esc", strings.palette_key_close)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.space(spacing::SNUG))
+                            .child(hint("\u{2191}\u{2193}", strings.palette_key_move))
+                            .child(hint("\u{21b5}", strings.palette_key_run))
+                            .child(hint("Esc", strings.palette_key_close)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink()
+                            .min_w_0()
+                            .truncate()
+                            .debug_selector(|| "palette.prefix_hint".to_owned())
+                            .child(wb.palette_prefix_hint),
+                    ),
             );
 
         Some(

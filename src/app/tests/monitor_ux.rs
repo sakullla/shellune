@@ -841,14 +841,19 @@ async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppCo
     }
 }
 
-/// The new shortcut is rebindable and ships unbound (R1, R6).
+/// The monitor toggle shortcut ships with a conflict-free terminal-safe default (R5).
 #[test]
-fn the_monitor_shortcut_is_in_the_catalogue_unbound() {
+fn the_monitor_shortcut_is_in_the_catalogue_with_default() {
     let spec = crate::app::keymap::ACTIONS
         .iter()
         .find(|spec| spec.id == "monitor.toggle_panel")
         .expect("monitor.toggle_panel is in the catalogue");
-    assert!(spec.defaults.is_empty());
+    assert!(!spec.defaults.is_empty());
+    for platform in [Platform::Windows, Platform::Linux, Platform::MacOs] {
+        let keymap = crate::app::keymap::Keymap::defaults(platform);
+        assert!(keymap.keystroke("monitor.toggle_panel").is_some());
+        assert_eq!(keymap.first_conflict(), None);
+    }
     assert!(!spec.name_en.is_empty() && !spec.name_zh.is_empty());
 }
 

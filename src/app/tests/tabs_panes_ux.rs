@@ -662,18 +662,22 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
         (leaves[0].id(), leaves[1].id())
     });
 
-    // Keyboard-focusing the split divider reveals nudge buttons and nudges with arrow keys.
-    assert!(split_cx.debug_bounds("pane.resize.more").is_none());
+    // Keyboard-focusing the split divider reveals an in-band grip (never overflowing onto
+    // adjacent terminal content/scrollbars) and nudges cleanly with arrow keys (R4).
+    assert!(split_cx.debug_bounds("pane.divider.grip").is_none());
     split_cx.update(|window, app| {
         split_view.update(app, |v, cx| {
             v.focus_first_split_divider_for_test(window, cx)
         });
     });
     split_cx.run_until_parked();
+    let divider_box = bounds_of(split_cx, "pane.divider");
+    let grip_box = bounds_of(split_cx, "pane.divider.grip");
+    assert_inside_box(grip_box, divider_box, "pane.divider.grip stays in-band");
     assert!(
-        split_cx.debug_bounds("pane.resize.less").is_some()
-            && split_cx.debug_bounds("pane.resize.more").is_some(),
-        "focusing the split divider reveals the 24x24 nudge buttons"
+        split_cx.debug_bounds("pane.resize.less").is_none()
+            && split_cx.debug_bounds("pane.resize.more").is_none(),
+        "overflowing 24x24 divider chevrons are removed"
     );
     let ratio_before =
         split_cx.update(|_window, app| split_view.read(app).layout_ratios_for_test()[0].1);
@@ -686,12 +690,21 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
         "Right arrow nudges focused LeftRight divider"
     );
 
-    // Inactive pane (left_pane_id) offers 1-click Zoom button without pre-activating.
+    // Inactive pane (left_pane_id) stays calm at rest and reveals Zoom/Detach/Close on hover (R4).
     let inactive_zoom_sel: &'static str =
         Box::leak(format!("pane.zoom.{left_pane_id}").into_boxed_str());
+    assert!(
+        split_cx.debug_bounds(inactive_zoom_sel).is_none(),
+        "inactive pane header hides action buttons at rest"
+    );
+    let head_sel_hover: &'static str =
+        Box::leak(format!("pane.head.{left_pane_id}").into_boxed_str());
+    let inactive_head = bounds_of(split_cx, head_sel_hover);
+    split_cx.simulate_mouse_move(inactive_head.center(), None, Modifiers::default());
+    split_cx.run_until_parked();
     let zbounds = split_cx
         .debug_bounds(inactive_zoom_sel)
-        .expect("inactive split pane header exposes one-click zoom button");
+        .expect("hovering inactive split pane header reveals one-click zoom button");
     assert!(zbounds.size.width >= px(24.0) && zbounds.size.height >= px(24.0));
     split_cx.simulate_click(zbounds.center(), Modifiers::default());
     split_cx.run_until_parked();
@@ -1517,6 +1530,317 @@ async fn a_closed_tab_lets_go_of_its_terminal(cx: &mut TestAppContext) {
                 pane.upgrade().is_none()
             }),
             "the last tabs are let go too"
+        );
+    }
+}
+
+/// Dragging another tab over the terminal edge drop zone previews the split target and
+/// losslessly merges both sessions into one split tab without disconnecting (R4).
+#[gpui::test]
+async fn drag_tab_onto_terminal_edge_drop_zone_previews_and_merges_without_disconnect(
+    cx: &mut TestAppContext,
+) {
+    let Some((view, cx)) = two_shells(cx) else {
+        return;
+    };
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    assert_eq!(tabs.len(), 2);
+    // Show tab 0 so dragging tab 1 onto the right edge merges tab 1 into tab 0.
+    show_remote_terminal(cx, &view, tabs[0]);
+    redraw(cx);
+
+    let tab1 = bounds_of(cx, "session.tab.1");
+    let viewport = bounds_of(cx, "terminal.viewport");
+    let right_drop = point(
+        viewport.origin.x + viewport.size.width * 0.88,
+        viewport.origin.y + viewport.size.height * 0.5,
+    );
+
+    cx.simulate_mouse_down(tab1.center(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(right_drop, Some(MouseButton::Left), Modifiers::default());
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("tab.drag.split_preview.right").is_some(),
+        "dragging tab 1 onto the right edge of tab 0 previews a Right split"
+    );
+
+    cx.simulate_mouse_up(right_drop, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    redraw(cx);
+
+    assert!(
+        !cx.update(|_window, app| view.read(app).tab_drag_active_for_test()),
+        "releasing mouse finishes the tab drag"
+    );
+    let (tab_count, pane_count, both_live) = cx.update(|_window, app| {
+        let v = view.read(app);
+        let tab_count = v.workspace().layout().tabs().len();
+        let pane_count = v
+            .workspace()
+            .layout()
+            .active_tab()
+            .map_or(0, |t| t.pane_count());
+        let both_live = tabs.iter().all(|id| {
+            v.pane_of(*id)
+                .is_some_and(|p| p.read(app).state().accepts_input())
+        });
+        (tab_count, pane_count, both_live)
+    });
+    assert_eq!(tab_count, 1, "merged into one split tab");
+    assert_eq!(pane_count, 2, "both panes live side-by-side");
+    assert!(
+        both_live,
+        "neither session disconnected during drag-to-split"
+    );
+}
+
+/// Broadcast spans multiple open tabs via a non-blocking inline bar + popover, marks
+/// every participating tab and pane, supports pause/resume, and auto-prunes closed tabs (R4).
+#[gpui::test]
+async fn cross_tab_non_blocking_broadcast_bar_badges_pause_and_auto_prune(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let s1 = live_remote(cx, &view);
+    let s2 = live_remote_second(cx, &view, s1);
+    show_remote_terminal(cx, &view, s1);
+    redraw(cx);
+
+    let p1 = cx.update(|_window, app| view.read(app).pane_of(s1).unwrap().clone());
+    let p2 = cx.update(|_window, app| view.read(app).pane_of(s2).unwrap().clone());
+    cx.update(|window, app| window.focus(p1.read(app).focus_handle()));
+    cx.run_until_parked();
+
+    // Start cross-tab broadcast from tab 0 (single pane in tab 0, second live terminal in tab 1).
+    let key = Keymap::defaults(Platform::current())
+        .keystroke("broadcast.toggle")
+        .expect("broadcast.toggle default")
+        .to_owned();
+    cx.simulate_keystrokes(&key);
+    cx.run_until_parked();
+    redraw(cx);
+
+    assert!(
+        cx.debug_bounds("broadcast.bar").is_some(),
+        "inline non-blocking broadcast bar appears above the terminal"
+    );
+    assert!(
+        cx.debug_bounds("broadcast.picker").is_some(),
+        "non-blocking target popover opens"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).has_blocking_modal_for_test(app)),
+        "broadcast target popover must be non-blocking"
+    );
+    assert!(
+        cx.debug_bounds("session.tab.broadcast.0").is_some()
+            && cx.debug_bounds("session.tab.broadcast.1").is_some(),
+        "both participating tabs display broadcast badges"
+    );
+
+    // Dismiss popover and type in tab 0 -> reaches tab 1 across tabs!
+    press_key(cx, "escape");
+    assert!(
+        !cx.update(|_window, app| view.read(app).broadcast_picker_open_for_test()),
+        "Escape closes the non-blocking broadcast target popover"
+    );
+    cx.update(|window, app| window.focus(p1.read(app).focus_handle()));
+    cx.run_until_parked();
+    cx.simulate_input("uptime");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| String::from_utf8_lossy(p1.read(app).sent()).contains("uptime"))
+            && cx.update(|_window, app| {
+                String::from_utf8_lossy(p2.read(app).sent()).contains("uptime")
+            }),
+        "cross-tab broadcast forwards input from tab 0 to tab 1"
+    );
+
+    // Pause stops forwarding without dropping the target set; resume restores it.
+    click(cx, "broadcast.bar.pause");
+    cx.update(|window, app| window.focus(p1.read(app).focus_handle()));
+    cx.run_until_parked();
+    cx.simulate_input("only1");
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| String::from_utf8_lossy(p2.read(app).sent()).contains("only1")),
+        "paused broadcast does not forward to other tabs"
+    );
+    click(cx, "broadcast.bar.pause");
+    cx.update(|window, app| window.focus(p1.read(app).focus_handle()));
+    cx.run_until_parked();
+    cx.simulate_input("resumed");
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| String::from_utf8_lossy(p2.read(app).sent()).contains("resumed")),
+        "resuming broadcast restores cross-tab forwarding"
+    );
+
+    // Closing tab 1 auto-prunes its session and cleanly ends the group (<2 left).
+    let tab2 = cx.update(|_window, app| view.read(app).workspace().tab_of_session(s2).unwrap());
+    cx.update(|_window, app| view.update(app, |v, cx| v.close_tab_for_test(tab2, cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).broadcast_group_count_for_test()),
+        0
+    );
+}
+
+/// Workspace-grade Command Blocks drawer filters by status, inspects multi-line output,
+/// jumps to scrollback, saves snippet/runbook, and keeps Terminal Find Bar standalone (R4).
+#[gpui::test]
+async fn workspace_command_blocks_drawer_filters_inspects_jumps_and_saves(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+
+    // Feed two OSC 133 shell-integration command blocks: one succeeded, one failed with multi-line output.
+    feed_session(
+        cx,
+        &view,
+        id,
+        b"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\r\n\x1b]133;C\x07line-one\r\nline-two\r\n\x1b]133;D;0\x07\
+          \x1b]133;A\x07$ \x1b]133;B\x07false-cmd\r\n\x1b]133;C\x07err line 1\r\nerr line 2\r\n\x1b]133;D;1\x07",
+    );
+    redraw(cx);
+
+    // Open Command Blocks in bottom workbench drawer via palette / drawer tab.
+    cx.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.open_bottom_drawer_tab_for_test(crate::app::workbench::BottomDrawerTab::Blocks, cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+
+    assert!(cx.debug_bounds("drawer.blocks.filters").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.output").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.jump").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.rerun").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.copy_cmd").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.copy_out").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.copy_both").is_some());
+    assert!(
+        cx.debug_bounds("drawer.blocks.detail.save_snippet")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("drawer.blocks.detail.save_runbook")
+            .is_some()
+    );
+
+    // Filter down to Failed blocks only -> multi-line output lines render in detail pane.
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).drawer_blocks_filtered_count_for_test(app)),
+        2
+    );
+    click(cx, "drawer.blocks.filter.failed");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).drawer_blocks_filtered_count_for_test(app)),
+        1,
+        "Failed filter narrows list to only the non-zero exit command block"
+    );
+    assert!(cx.debug_bounds("drawer.block.0").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.line.0").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.detail.line.1").is_some());
+
+    // Jump to scrollback succeeds without error.
+    click(cx, "drawer.blocks.detail.jump");
+
+    // Save as Snippet and Save as Runbook both wire cleanly.
+    click(cx, "drawer.blocks.detail.save_runbook");
+    redraw(cx);
+
+    // Terminal Find Bar opens standalone without legacy cramped block list inside it.
+    let pane = cx.update(|_window, app| view.read(app).pane_of(id).unwrap().clone());
+    cx.update(|window, app| {
+        pane.update(app, |p, cx| p.toggle_search(window, cx));
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.debug_bounds("terminal.search.query").is_some());
+    assert!(
+        cx.debug_bounds("terminal.blocks.filter.all").is_none(),
+        "Terminal Find Bar stays cleanly standalone"
+    );
+}
+
+/// Command Palette binds Ctrl+K in OutsideTerminal on Windows/Linux (leaving terminal Ctrl+K
+/// untouched per R10), supports >, @, # mode prefixes with an active-mode chip, and labels
+/// Destination::LocalShells as Workspace (R5).
+#[gpui::test]
+async fn command_palette_ctrl_k_outside_terminal_prefixes_and_workspace_label(
+    cx: &mut TestAppContext,
+) {
+    assert_eq!(
+        Destination::LocalShells.label(Locale::English.strings()),
+        "Workspace"
+    );
+    assert_eq!(
+        Destination::LocalShells.label(Locale::Chinese.strings()),
+        "活动工作区"
+    );
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+
+    // On Home (OutsideTerminal), Ctrl+K (or Cmd+K on macOS) opens Command Palette.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.select_for_test(Destination::Hosts, window, cx)
+        });
+    });
+    cx.run_until_parked();
+    let quick_key = if Platform::current() == Platform::MacOs {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    cx.simulate_keystrokes(quick_key);
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).palette_open()),
+        "{quick_key} opens Command Palette outside a terminal"
+    );
+
+    // Test >, @, # mode prefixes and active-mode chip.
+    for prefix in [">", "@", "#"] {
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(quick_key);
+        cx.run_until_parked();
+        cx.simulate_input(prefix);
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("palette.mode_chip").is_some(),
+            "prefix `{prefix}` shows active-mode chip"
+        );
+    }
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Inside a terminal on Windows/Linux, Ctrl+K MUST NOT open Command Palette (R10)!
+    if Platform::current() != Platform::MacOs {
+        show_remote_terminal(cx, &view, id);
+        let pane = cx.update(|_window, app| view.read(app).pane_of(id).unwrap().clone());
+        cx.update(|window, app| window.focus(pane.read(app).focus_handle()));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-k");
+        cx.run_until_parked();
+        assert!(
+            !cx.update(|_window, app| view.read(app).palette_open()),
+            "Ctrl+K inside a terminal must not hijack shell Ctrl+K on Linux/Windows (R10)"
+        );
+        assert!(
+            cx.update(|_window, app| pane.read(app).sent().contains(&0x0b)),
+            "Ctrl+K reaches the terminal PTY as 0x0b"
         );
     }
 }

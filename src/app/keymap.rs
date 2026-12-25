@@ -197,8 +197,18 @@ pub enum DefaultKey {
     NewShell,
     /// The platform's new-window shortcut (Cmd+N on macOS, Ctrl+Alt+N on Windows/Linux).
     NewWindow,
-    /// The platform's command palette shortcut.
+    /// The platform's command palette shortcut (`Cmd+Shift+P` + `Cmd+K` on macOS,
+    /// `Ctrl+Shift+P` on Windows/Linux).
     Palette,
+    /// Outside-terminal command palette shortcut (`Ctrl+K` on Windows/Linux only,
+    /// preserving terminal `Ctrl+K` kill-to-EOL per R10).
+    PaletteOutside,
+    /// Platform-intuitive split right default (`Cmd+D` + `Alt+Shift+=` on macOS,
+    /// `Alt+Shift+=` + `Ctrl+Alt+D` on Windows/Linux).
+    SplitRight,
+    /// Platform-intuitive split down default (`Alt+Cmd+D` + `Alt+Shift+-` on macOS,
+    /// `Alt+Shift+-` + `Ctrl+Alt+Shift+D` on Windows/Linux).
+    SplitDown,
     /// The platform's close-session shortcut.
     CloseSession,
     /// The platform's in-terminal search shortcut.
@@ -234,7 +244,30 @@ impl DefaultKey {
                 Platform::MacOs => "cmd-n".to_owned(),
                 Platform::Windows | Platform::Linux => "ctrl-alt-n".to_owned(),
             }],
-            Self::Palette => vec![platform.palette_keystroke().to_owned()],
+            Self::Palette => match platform {
+                Platform::MacOs => {
+                    vec![platform.palette_keystroke().to_owned(), "cmd-k".to_owned()]
+                }
+                Platform::Windows | Platform::Linux => {
+                    vec![platform.palette_keystroke().to_owned()]
+                }
+            },
+            Self::PaletteOutside => match platform {
+                Platform::MacOs => Vec::new(),
+                Platform::Windows | Platform::Linux => vec!["ctrl-k".to_owned()],
+            },
+            Self::SplitRight => match platform {
+                Platform::MacOs => vec!["cmd-d".to_owned(), "alt-shift-=".to_owned()],
+                Platform::Windows | Platform::Linux => {
+                    vec!["alt-shift-=".to_owned(), "ctrl-alt-d".to_owned()]
+                }
+            },
+            Self::SplitDown => match platform {
+                Platform::MacOs => vec!["alt-cmd-d".to_owned(), "alt-shift--".to_owned()],
+                Platform::Windows | Platform::Linux => {
+                    vec!["alt-shift--".to_owned(), "ctrl-alt-shift-d".to_owned()]
+                }
+            },
             Self::CloseSession => vec![platform.close_tab_keystroke().to_owned()],
             Self::Search => vec![platform.search_keystroke().to_owned()],
             Self::NextTab => {
@@ -306,8 +339,8 @@ pub const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         id: "nav.local",
         context: Context::Shell,
-        name_en: "Go to local shells",
-        name_zh: "前往本地 Shell",
+        name_en: "Go to workspace",
+        name_zh: "前往活动工作区",
         defaults: &[DefaultKey::Page(Destination::LocalShells)],
     },
     ActionSpec {
@@ -381,7 +414,7 @@ pub const ACTIONS: &[ActionSpec] = &[
         context: Context::OutsideTerminal,
         name_en: "Switch language",
         name_zh: "切换界面语言",
-        defaults: &[DefaultKey::Modifier("l")],
+        defaults: &[],
     },
     ActionSpec {
         id: "notice.dismiss",
@@ -396,6 +429,13 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_en: "Command palette",
         name_zh: "命令面板",
         defaults: &[DefaultKey::Palette],
+    },
+    ActionSpec {
+        id: "palette.open_outside",
+        context: Context::OutsideTerminal,
+        name_en: "Command palette (outside terminal)",
+        name_zh: "命令面板（终端外）",
+        defaults: &[DefaultKey::PaletteOutside],
     },
     ActionSpec {
         id: "tab.close",
@@ -546,14 +586,14 @@ pub const ACTIONS: &[ActionSpec] = &[
         context: Context::Shell,
         name_en: "Split pane to the right",
         name_zh: "向右拆分窗格",
-        defaults: &[DefaultKey::Literal("alt-shift-=")],
+        defaults: &[DefaultKey::SplitRight],
     },
     ActionSpec {
         id: "pane.split-down",
         context: Context::Shell,
         name_en: "Split pane downwards",
         name_zh: "向下拆分窗格",
-        defaults: &[DefaultKey::Literal("alt-shift--")],
+        defaults: &[DefaultKey::SplitDown],
     },
     ActionSpec {
         id: "pane.zoom",
@@ -704,27 +744,27 @@ pub const ACTIONS: &[ActionSpec] = &[
         name_zh: "切换笔记编辑预览",
         defaults: &[DefaultKey::Modifier("shift-e")],
     },
-    // Unbound by default: every free Shift-modifier letter is taken or read by a
-    // program, so the user picks one in the settings (R1).
     ActionSpec {
         id: "monitor.toggle_panel",
         context: Context::Shell,
         name_en: "Toggle monitor panel",
         name_zh: "切换监控面板",
-        defaults: &[],
+        // Uses the Mod+Alt family (matching nav.ai, nav.notes, broadcast.toggle)
+        // because Mod+Shift+M is already bound to terminal.context_menu.
+        defaults: &[DefaultKey::ModifierAlt("m")],
     },
     ActionSpec {
         id: "mcp.approval_focus",
         context: Context::Shell,
-        name_en: "Focus next region / MCP approval",
-        name_zh: "下一工作台区域 / MCP 审批",
+        name_en: "Cycle workbench focus / MCP approval",
+        name_zh: "循环工作台焦点 / 待审审批",
         defaults: &[DefaultKey::Literal("f6")],
     },
     ActionSpec {
         id: "mcp.approval_focus_prev",
         context: Context::Shell,
-        name_en: "Focus previous region / MCP approval",
-        name_zh: "上一工作台区域 / MCP 审批",
+        name_en: "Cycle workbench focus backward / MCP approval",
+        name_zh: "反向循环工作台焦点 / 待审审批",
         defaults: &[DefaultKey::Literal("shift-f6")],
     },
     ActionSpec {
@@ -1511,7 +1551,7 @@ fn binding_for(spec: &'static ActionSpec, keystroke: &str) -> KeyBinding {
         "window.new" => KeyBinding::new(keystroke, NewWindow, context),
         "language.toggle" => KeyBinding::new(keystroke, ToggleLanguage, context),
         "notice.dismiss" => KeyBinding::new(keystroke, DismissNotice, context),
-        "palette.open" => KeyBinding::new(keystroke, OpenPalette, context),
+        "palette.open" | "palette.open_outside" => KeyBinding::new(keystroke, OpenPalette, context),
         "tab.close" => KeyBinding::new(keystroke, CloseActiveTab, context),
         "session.reconnect" => KeyBinding::new(keystroke, ReconnectSession, context),
         "tab.next" => KeyBinding::new(keystroke, NextTab, context),
@@ -1669,20 +1709,119 @@ mod tests {
     const PLATFORMS: [Platform; 3] = [Platform::Windows, Platform::MacOs, Platform::Linux];
 
     #[test]
-    fn the_language_shortcut_uses_each_platforms_command_key() {
-        // macOS has no Ctrl+L shortcut: the language is Cmd+L there, which a test that
-        // pressed Ctrl+L on every platform missed (mac CI).
-        for (platform, expected) in [
-            (Platform::Windows, "ctrl-l"),
-            (Platform::Linux, "ctrl-l"),
-            (Platform::MacOs, "cmd-l"),
-        ] {
+    fn the_language_shortcut_is_unbound_by_default_and_rebindable() {
+        // R5: release Cmd/Ctrl+L from low-frequency language switching by default while
+        // keeping the action rebindable in OutsideTerminal.
+        for platform in PLATFORMS {
+            let mut keymap = Keymap::defaults(platform);
             assert_eq!(
-                Keymap::defaults(platform).keystroke("language.toggle"),
-                Some(expected),
+                keymap.keystroke("language.toggle"),
+                None,
+                "language.toggle is unbound by default on {platform:?}"
+            );
+            assert!(
+                ACTIONS.iter().all(|spec| {
+                    let chord = format!("{}-l", platform.keystroke_modifier());
+                    !keymap.keystrokes(spec.id).iter().any(|k| k == &chord)
+                }),
+                "Cmd/Ctrl+L is released on {platform:?}"
+            );
+            let custom = format!("{}-l", platform.keystroke_modifier());
+            assert_eq!(keymap.set("language.toggle", &custom), Ok(()));
+            assert_eq!(keymap.keystroke("language.toggle"), Some(custom.as_str()));
+        }
+    }
+
+    #[test]
+    fn command_palette_cmd_k_macos_and_ctrl_k_outside_terminal_win_linux() {
+        let mac = Keymap::defaults(Platform::MacOs);
+        assert_eq!(mac.first_conflict(), None);
+        assert_eq!(
+            mac.keystrokes("palette.open"),
+            &["cmd-shift-p".to_owned(), "cmd-k".to_owned()]
+        );
+        assert!(mac.keystrokes("palette.open_outside").is_empty());
+
+        for platform in [Platform::Windows, Platform::Linux] {
+            let keymap = Keymap::defaults(platform);
+            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
+            assert_eq!(
+                keymap.keystrokes("palette.open"),
+                &["ctrl-shift-p".to_owned()]
+            );
+            assert_eq!(
+                keymap.keystrokes("palette.open_outside"),
+                &["ctrl-k".to_owned()]
+            );
+            let spec = action("palette.open_outside").expect("palette.open_outside");
+            assert_eq!(spec.context, Context::OutsideTerminal);
+            // Verify ctrl-k is NEVER bound in Shell or Terminal contexts (R10).
+            assert!(
+                ACTIONS
+                    .iter()
+                    .filter(|s| s.context != Context::OutsideTerminal)
+                    .all(|s| !keymap.keystrokes(s.id).iter().any(|k| k == "ctrl-k")),
+                "ctrl-k must stay free inside terminals on {platform:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_and_platform_split_defaults_respect_user_overrides() {
+        for (platform, monitor_key, split_r, split_d) in [
+            (Platform::MacOs, "alt-cmd-m", "cmd-d", "alt-cmd-d"),
+            (
+                Platform::Windows,
+                "ctrl-alt-m",
+                "alt-shift-=",
+                "alt-shift--",
+            ),
+            (Platform::Linux, "ctrl-alt-m", "alt-shift-=", "alt-shift--"),
+        ] {
+            let keymap = Keymap::defaults(platform);
+            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
+            assert_eq!(
+                keymap.keystroke("monitor.toggle_panel"),
+                Some(monitor_key),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("pane.split-right"),
+                Some(split_r),
+                "{platform:?}"
+            );
+            assert_eq!(
+                keymap.keystroke("pane.split-down"),
+                Some(split_d),
                 "{platform:?}"
             );
         }
+        // User override occupying the new default survives while the new default steps aside.
+        let saved = KeymapPreferences {
+            windows: vec![KeymapEntry::new(
+                "palette.open",
+                "shell",
+                Some("ctrl-alt-m".to_owned()),
+            )],
+            macos: vec![KeymapEntry::new(
+                "palette.open",
+                "shell",
+                Some("cmd-d".to_owned()),
+            )],
+            linux: Vec::new(),
+        };
+        let (win_map, win_prob) = Keymap::resolve(Platform::Windows, Some(&saved));
+        assert_eq!(win_prob, None);
+        assert_eq!(win_map.keystroke("palette.open"), Some("ctrl-alt-m"));
+        assert!(win_map.is_unbound("monitor.toggle_panel"));
+
+        let (mac_map, mac_prob) = Keymap::resolve(Platform::MacOs, Some(&saved));
+        assert_eq!(mac_prob, None);
+        assert_eq!(mac_map.keystroke("palette.open"), Some("cmd-d"));
+        assert_eq!(
+            mac_map.keystrokes("pane.split-right"),
+            &["alt-shift-=".to_owned()]
+        );
     }
 
     #[test]

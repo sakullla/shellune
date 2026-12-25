@@ -422,6 +422,50 @@ pub struct Entry {
 /// The most entries a search lists; the rest are one more letter away.
 pub const MAX_RESULTS: usize = 60;
 
+/// Active filter mode parsed from a leading prefix in the command palette query (R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryMode {
+    /// Global mixed search across all categories.
+    All,
+    /// `>` prefix: commands, actions, and workspace navigation only.
+    Commands,
+    /// `@` prefix: open sessions, recent connections, saved hosts, and local shells only.
+    Connections,
+    /// `#` prefix: snippets and Runbook notes only.
+    Library,
+}
+
+impl QueryMode {
+    /// Whether `group` belongs to this mode.
+    #[must_use]
+    pub fn matches_group(self, group: Group) -> bool {
+        match self {
+            Self::All => true,
+            Self::Commands => matches!(group, Group::Navigate | Group::Actions),
+            Self::Connections => matches!(
+                group,
+                Group::Sessions | Group::Recent | Group::Shells | Group::Hosts
+            ),
+            Self::Library => matches!(group, Group::Snippets | Group::Notes),
+        }
+    }
+}
+
+/// Parses an optional leading mode prefix (`>`, `@`, `#`) from the palette query (R5).
+#[must_use]
+pub fn parse_query(raw: &str) -> (QueryMode, &str) {
+    let trimmed = raw.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        (QueryMode::Commands, rest.trim_start())
+    } else if let Some(rest) = trimmed.strip_prefix('@') {
+        (QueryMode::Connections, rest.trim_start())
+    } else if let Some(rest) = trimmed.strip_prefix('#') {
+        (QueryMode::Library, rest.trim_start())
+    } else {
+        (QueryMode::All, raw)
+    }
+}
+
 /// The entries that match `query`, best first.
 ///
 /// With nothing typed every entry is listed in its group order, so the palette reads
@@ -449,9 +493,17 @@ pub fn rank_with_frecency_at(
     frecency: Option<&FrecencyStore>,
     now_secs: u64,
 ) -> Vec<Entry> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let (mode, effective) = parse_query(query);
+    let words: Vec<String> = effective
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
     if words.is_empty() {
-        let mut all = entries.to_vec();
+        let mut all: Vec<Entry> = entries
+            .iter()
+            .filter(|entry| mode.matches_group(entry.group))
+            .cloned()
+            .collect();
         all.sort_by(|a, b| {
             let group_ord = a.group.cmp(&b.group);
             if group_ord != std::cmp::Ordering::Equal {
@@ -473,6 +525,7 @@ pub fn rank_with_frecency_at(
     }
     let mut scored: Vec<(u32, u32, &Entry)> = entries
         .iter()
+        .filter(|entry| mode.matches_group(entry.group))
         .filter_map(|entry| {
             let base = score(entry, &words)?;
             let bonus = frecency.map_or(0, |store| store.boost_at(entry.command, now_secs));
@@ -640,6 +693,7 @@ fn score(entry: &Entry, words: &[String]) -> Option<u32> {
 /// always fall on character boundaries, whatever script the text is in.
 #[must_use]
 pub fn highlights(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let (_, query) = parse_query(query);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
     let found_at = |start: usize, word: &[char]| {
@@ -922,5 +976,60 @@ mod tests {
             );
             assert_eq!(hits[0].command, Command::ToggleMonitorPanel);
         }
+    }
+
+    #[test]
+    fn mode_prefixes_filter_groups_and_strip_prefix_from_highlights() {
+        let entries = [
+            entry("prod-web", "root@10.0.0.1", Group::Hosts),
+            entry("Bash", "bash", Group::Shells),
+            entry("Session 1", "prod-web", Group::Sessions),
+            entry("Deploy script", "kubectl apply", Group::Snippets),
+            entry("Incident runbook", "restart nginx", Group::Notes),
+            entry("Workspace", "Active terminals", Group::Navigate),
+            entry("Split right", "Split active pane", Group::Actions),
+        ];
+
+        assert_eq!(parse_query("  > split"), (QueryMode::Commands, "split"));
+        assert_eq!(parse_query("@prod"), (QueryMode::Connections, "prod"));
+        assert_eq!(parse_query("#deploy"), (QueryMode::Library, "deploy"));
+        assert_eq!(parse_query("prod"), (QueryMode::All, "prod"));
+
+        let commands_only = rank(&entries, ">");
+        assert!(
+            commands_only
+                .iter()
+                .all(|e| matches!(e.group, Group::Navigate | Group::Actions))
+        );
+        assert_eq!(commands_only.len(), 2);
+
+        let split_cmd = rank(&entries, "> split");
+        assert_eq!(split_cmd.len(), 1);
+        assert_eq!(split_cmd[0].title, "Split right");
+        assert_eq!(highlights("Split right", "> split"), vec![0..5]);
+
+        let connections_only = rank(&entries, "@");
+        assert!(connections_only.iter().all(|e| matches!(
+            e.group,
+            Group::Sessions | Group::Recent | Group::Shells | Group::Hosts
+        )));
+        assert_eq!(connections_only.len(), 3);
+
+        let host_hit = rank(&entries, "@prod");
+        assert_eq!(host_hit.len(), 2);
+        assert_eq!(host_hit[0].title, "prod-web");
+        assert_eq!(highlights("prod-web", "@prod"), vec![0..4]);
+
+        let library_only = rank(&entries, "#");
+        assert!(
+            library_only
+                .iter()
+                .all(|e| matches!(e.group, Group::Snippets | Group::Notes))
+        );
+        assert_eq!(library_only.len(), 2);
+
+        let runbook_hit = rank(&entries, "#runbook");
+        assert_eq!(runbook_hit.len(), 1);
+        assert_eq!(runbook_hit[0].title, "Incident runbook");
     }
 }

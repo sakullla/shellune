@@ -1,12 +1,12 @@
-//! Broadcast input (R1): what the user types, pastes or inserts in one terminal of a
-//! tab, sent to the other terminals of that tab the user chose.
+//! Broadcast input (R1, R4): what the user types, pastes or inserts in one terminal,
+//! sent to the other chosen terminals within the same tab or across multiple open tabs.
 //!
-//! The window keeps the groups and a pane only knows whether it is in one. Input is
-//! passed on before it is encoded ([`BroadcastInput`]), so every member writes it with
-//! the cursor-key and paste modes its own program set. Nothing is saved and nothing is
-//! queued: a member whose session is not live is skipped and is not sent what it
-//! missed once it is back, and a group ends with its tab, when the tab moves to another
-//! window, or when fewer than two of its panes are left.
+//! The window keeps the groups and a pane only knows whether it is actively sending.
+//! Input is passed on before it is encoded ([`BroadcastInput`]), so every member writes
+//! it with the cursor-key and paste modes its own program set. Nothing is saved and
+//! nothing is queued: a member whose session is not live is skipped and is not sent
+//! what it missed once it is back, remote desktops are always excluded, and closed
+//! sessions or moved tabs are auto-pruned.
 
 use std::collections::BTreeSet;
 
@@ -15,19 +15,27 @@ use gpui::{Context, Div, Entity, KeyDownEvent, SharedString, Window, div, px};
 use shellune_core::{SessionId, SessionKind, TabId};
 
 use super::ShelluneView;
-use super::shell::{ModalBehaviour, ModalContent};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
 use crate::app::layout::{Leaf, Node};
 use crate::app::terminal::{BroadcastInput, TerminalPane};
-use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
+use crate::app::theme::{self, Metrics, Tone, palette, spacing};
 
 /// The height of a broadcast mark, in logical pixels before zoom: a chip's height.
 const BADGE_HEIGHT: f32 = 20.0;
 
 /// The edge of the icon inside a broadcast mark.
 const BADGE_ICON: f32 = 12.0;
+
+/// Width of the non-blocking broadcast target popover before clamping to the viewport.
+const POPOVER_WIDTH: f32 = 460.0;
+
+/// Maximum height of the scrollable target list inside the non-blocking popover.
+const POPOVER_LIST_MAX_HEIGHT: f32 = 280.0;
+
+/// Vertical offset of the broadcast target popover below the top edge of the window.
+const POPOVER_TOP_OFFSET: f32 = 84.0;
 
 /// How opaque a focus-mode corner mark is drawn while the pointer rests on it: faint
 /// enough to read the grid text behind it, still there to say the pane broadcasts.
@@ -67,11 +75,23 @@ pub(super) fn yields_to_broadcast<E: Styled>(mut element: E) -> E {
     element
 }
 
-/// One tab's broadcast group.
+/// Which panes the non-blocking broadcast target popover currently lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BroadcastPickerScope {
+    /// Only panes inside the active tab.
+    CurrentTab,
+    /// Every pane across all open tabs in this window.
+    AllTabs,
+}
+
+/// One broadcast group, spanning panes inside a single tab or across multiple open tabs (R4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BroadcastGroup {
-    /// The tab the group belongs to; its members are panes of this tab only.
-    tab: TabId,
+    /// Anchor tab where the group was started (re-anchored if that tab closes while
+    /// at least two members remain in other tabs).
+    anchor_tab: TabId,
+    /// Temporarily pauses forwarding without dropping the chosen target set.
+    paused: bool,
     /// The sessions that send and receive. Never a remote desktop.
     members: BTreeSet<SessionId>,
 }
@@ -86,27 +106,33 @@ impl BroadcastGroup {
     pub(crate) fn len(&self) -> usize {
         self.members.len()
     }
+
+    /// Whether delivery is currently paused.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
 }
 
-/// The open member picker of one tab's group.
+/// The open non-blocking target picker popover of one broadcast group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BroadcastPicker {
-    /// The tab whose panes are listed.
+    /// The tab whose group is being edited.
     tab: TabId,
+    /// Whether the list shows only the active tab or all open tabs.
+    scope: BroadcastPickerScope,
     /// The row the keyboard is on.
     cursor: usize,
     /// Why the last change was refused, shown under the rows until the next change.
     refused: bool,
 }
 
-/// One row of the member picker: one pane of the tab, in the order the tab draws them.
+/// One row of the target picker popover: one pane in either the current tab or across tabs.
 struct PickerRow {
     /// The session in the pane; `None` for a pane that was never started.
     session: Option<SessionId>,
     /// What the pane is called on its own header.
     name: String,
-    /// Where the pane sits in the tab and, when it has one, the address it shows, so
-    /// two panes of the same shell or host are told apart.
+    /// Where the pane sits (tab name when listing all tabs, pane position and target).
     place: String,
     /// Whether the pane can be in the group at all.
     selectable: bool,
@@ -142,9 +168,57 @@ impl ShelluneView {
             .unwrap_or_default()
     }
 
-    /// The broadcast group of one tab, when it has one.
+    /// Every broadcast-capable terminal session across all open tabs, in tab/pane order.
+    fn broadcast_candidates_all_tabs(&self) -> Vec<SessionId> {
+        self.workspace
+            .layout()
+            .tabs()
+            .iter()
+            .flat_map(|tab| tab.session_ids())
+            .filter(|id| self.broadcast_capable(*id))
+            .collect()
+    }
+
+    /// Every live broadcast-capable terminal session across all open tabs, in tab/pane order.
+    fn broadcast_live_candidates_all_tabs(&self, cx: &gpui::App) -> Vec<SessionId> {
+        self.broadcast_candidates_all_tabs()
+            .into_iter()
+            .filter(|id| self.broadcast_live(*id, cx))
+            .collect()
+    }
+
+    /// The index of the broadcast group participating in `tab`, if any.
+    fn broadcast_group_index(&self, tab: TabId) -> Option<usize> {
+        let tab_sessions = self
+            .workspace
+            .layout()
+            .tab(tab)
+            .map(|t| t.session_ids())
+            .unwrap_or_default();
+        self.broadcasts.iter().position(|group| {
+            group.anchor_tab == tab || tab_sessions.iter().any(|id| group.has(*id))
+        })
+    }
+
+    /// The broadcast group of one tab (single-tab or cross-tab), when it has one.
     pub(super) fn broadcast_group(&self, tab: TabId) -> Option<&BroadcastGroup> {
-        self.broadcasts.iter().find(|group| group.tab == tab)
+        let idx = self.broadcast_group_index(tab)?;
+        self.broadcasts.get(idx)
+    }
+
+    /// Whether `tab` currently participates in an active broadcast group (for tab badges).
+    pub(super) fn tab_in_broadcast(&self, tab: TabId) -> bool {
+        self.broadcast_group(tab).is_some()
+    }
+
+    /// How many distinct open tabs currently contain members of `group`.
+    fn broadcast_tab_count(&self, group: &BroadcastGroup) -> usize {
+        self.workspace
+            .layout()
+            .tabs()
+            .iter()
+            .filter(|tab| tab.session_ids().iter().any(|id| group.has(*id)))
+            .count()
     }
 
     /// The broadcast group a session sends and receives in, when it is in one.
@@ -152,16 +226,13 @@ impl ShelluneView {
         self.broadcasts.iter().find(|group| group.has(id))
     }
 
-    /// Whether one tab could start broadcasting: it holds two terminals at least.
+    /// Whether broadcast can be started from `tab`: either `tab` itself has two terminals
+    /// or the window has at least two terminal panes across open tabs (R4).
     pub(super) fn broadcast_possible(&self, tab: TabId) -> bool {
-        self.broadcast_candidates(tab).len() >= 2
+        self.broadcast_candidates(tab).len() >= 2 || self.broadcast_candidates_all_tabs().len() >= 2
     }
 
-    /// Starts broadcast input in the tab on screen, or stops it there (R1).
-    ///
-    /// This is the shortcut and the palette entry: starting selects every terminal of
-    /// the tab and opens the picker, so the members can be changed at once with the
-    /// keyboard; stopping ends the group and writes nothing anywhere.
+    /// Starts broadcast input from the active tab, or stops its group (R1, R4).
     pub(super) fn toggle_active_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.workspace.layout().active_tab_id() else {
             return;
@@ -173,49 +244,96 @@ impl ShelluneView {
         }
     }
 
-    /// Opens the member picker of the broadcast in the tab on screen, starting the
-    /// broadcast first when there is none.
+    /// Opens the non-blocking target picker popover for the active tab, starting a
+    /// broadcast first when none is running.
     pub(super) fn choose_active_broadcast(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.workspace.layout().active_tab_id() {
             self.start_broadcast(tab, window, cx);
         }
     }
 
-    /// Starts broadcast input in `tab` with all of its terminals, and opens the picker.
+    /// Starts broadcast input from `tab` and opens the non-blocking target popover.
     ///
-    /// A tab with a group already only opens the picker. A tab with fewer than two
-    /// terminals says why nothing started.
+    /// When `tab` itself contains at least two terminals, those panes are chosen first
+    /// (opening the picker in `CurrentTab` scope); when `tab` holds a single terminal and
+    /// other open tabs hold live terminals, all live terminals across open tabs are chosen
+    /// (opening the picker in `AllTabs` scope, R4).
     pub(super) fn start_broadcast(
         &mut self,
         tab: TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.broadcast_group(tab).is_none() {
-            let members: BTreeSet<SessionId> = self.broadcast_candidates(tab).into_iter().collect();
-            if members.len() < 2 {
-                let title = copy::broadcast_for(self.workspace.locale()).too_few;
-                self.toast(Tone::Warning, title, None, cx);
-                return;
+        let mut initial_scope = BroadcastPickerScope::CurrentTab;
+        if let Some(group) = self.broadcast_group(tab) {
+            if self.broadcast_tab_count(group) > 1 {
+                initial_scope = BroadcastPickerScope::AllTabs;
             }
-            self.broadcasts.push(BroadcastGroup { tab, members });
+        } else {
+            let in_tab: BTreeSet<SessionId> = self.broadcast_candidates(tab).into_iter().collect();
+            let members = if in_tab.len() >= 2 {
+                initial_scope = BroadcastPickerScope::CurrentTab;
+                in_tab
+            } else {
+                let live_all: BTreeSet<SessionId> = self
+                    .broadcast_live_candidates_all_tabs(cx)
+                    .into_iter()
+                    .collect();
+                if live_all.len() >= 2 {
+                    initial_scope = BroadcastPickerScope::AllTabs;
+                    live_all
+                } else {
+                    let all: BTreeSet<SessionId> =
+                        self.broadcast_candidates_all_tabs().into_iter().collect();
+                    if all.len() >= 2 {
+                        initial_scope = BroadcastPickerScope::AllTabs;
+                        all
+                    } else {
+                        let title = copy::broadcast_for(self.workspace.locale()).too_few;
+                        self.toast(Tone::Warning, title, None, cx);
+                        return;
+                    }
+                }
+            };
+            // Remove any members that belonged to another group so a session never sits
+            // in two groups at once.
+            for existing in &mut self.broadcasts {
+                existing.members.retain(|id| !members.contains(id));
+            }
+            self.broadcasts.push(BroadcastGroup {
+                anchor_tab: tab,
+                paused: false,
+                members,
+            });
             self.settle_broadcasts(cx);
         }
-        self.open_broadcast_picker(tab, window, cx);
+        self.open_broadcast_picker(tab, initial_scope, window, cx);
     }
 
-    /// Ends the broadcast of `tab`. Nothing is sent and nothing is kept.
+    /// Toggles pause/resume on `tab`'s broadcast group without losing its target selection.
+    fn toggle_broadcast_pause(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        if let Some(idx) = self.broadcast_group_index(tab)
+            && let Some(group) = self.broadcasts.get_mut(idx)
+        {
+            group.paused = !group.paused;
+            self.settle_broadcasts(cx);
+        }
+    }
+
+    /// Ends the broadcast group participating in `tab`. Nothing is sent and nothing is kept.
     pub(super) fn stop_broadcast(
         &mut self,
         tab: TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.broadcasts.retain(|group| group.tab != tab);
+        if let Some(idx) = self.broadcast_group_index(tab) {
+            self.broadcasts.remove(idx);
+        }
         if self
             .broadcast_picker
             .as_ref()
-            .is_some_and(|picker| picker.tab == tab)
+            .is_some_and(|picker| picker.tab == tab || self.broadcast_group(picker.tab).is_none())
         {
             self.close_broadcast_picker(window, cx);
         }
@@ -223,24 +341,55 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Drops the group of a tab that leaves this window, and the marks of its panes,
-    /// before the panes go: a moved tab arrives in the other window broadcasting
-    /// nothing (R1).
+    /// Drops the members of a tab that leaves this window, and clears the marks of its
+    /// panes, before the panes go: a moved tab arrives in the other window broadcasting
+    /// nothing (R1, R4).
     pub(super) fn end_broadcast_of_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
-        let Some(index) = self.broadcasts.iter().position(|group| group.tab == tab) else {
+        let leaving: BTreeSet<SessionId> = self
+            .workspace
+            .layout()
+            .tab(tab)
+            .map(|t| t.session_ids().into_iter().collect())
+            .unwrap_or_default();
+        if leaving.is_empty() && !self.broadcasts.iter().any(|g| g.anchor_tab == tab) {
             return;
-        };
-        let group = self.broadcasts.remove(index);
+        }
+        let mut unmarked: BTreeSet<SessionId> = BTreeSet::new();
+        self.broadcasts.retain_mut(|group| {
+            let had_leaving =
+                group.anchor_tab == tab || group.members.iter().any(|id| leaving.contains(id));
+            if !had_leaving {
+                return true;
+            }
+            for id in &leaving {
+                if group.members.remove(id) {
+                    unmarked.insert(*id);
+                }
+            }
+            if group.members.len() < 2 {
+                unmarked.extend(group.members.iter().copied());
+                return false;
+            }
+            if group.anchor_tab == tab
+                && let Some(new_anchor) = group
+                    .members
+                    .iter()
+                    .find_map(|id| self.workspace.tab_of_session(*id))
+                    .filter(|t| *t != tab)
+            {
+                group.anchor_tab = new_anchor;
+            }
+            true
+        });
         if self
             .broadcast_picker
             .as_ref()
-            .is_some_and(|picker| picker.tab == tab)
+            .is_some_and(|picker| picker.tab == tab || self.broadcast_group(picker.tab).is_none())
         {
             self.broadcast_picker = None;
             self.restore_focus_pending = true;
         }
-        let panes: Vec<Entity<TerminalPane>> = group
-            .members
+        let panes: Vec<Entity<TerminalPane>> = unmarked
             .iter()
             .filter_map(|id| self.pane_for(*id).cloned())
             .collect();
@@ -250,7 +399,8 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Hands what the user gave one member to every other member of its group (R1).
+    /// Hands what the user gave one member to every other member of its group (R1, R4),
+    /// whether in the same tab or across other open tabs.
     ///
     /// Each receiver encodes the input itself; one that is not live takes nothing,
     /// which is what "skipped" means: it is not kept for later.
@@ -263,12 +413,16 @@ impl ShelluneView {
         let Some(group) = self.broadcast_group_of(from) else {
             return;
         };
-        let order = self
+        if group.paused {
+            return;
+        }
+        let order: Vec<SessionId> = self
             .workspace
             .layout()
-            .tab(group.tab)
-            .map(|tab| tab.session_ids())
-            .unwrap_or_default();
+            .tabs()
+            .iter()
+            .flat_map(|tab| tab.session_ids())
+            .collect();
         let receivers: Vec<Entity<TerminalPane>> = order
             .into_iter()
             .filter(|id| *id != from && group.has(*id))
@@ -281,19 +435,26 @@ impl ShelluneView {
         }
     }
 
-    /// Whether the groups or the marks of the panes no longer agree with the tabs.
+    /// Whether the groups or the marks of the panes no longer agree with the open tabs.
     ///
     /// The render asks this every frame: a pane closed, a session gone or a tab moved
     /// away is noticed wherever it happened, and the work is then done outside the
     /// frame by [`Self::settle_broadcasts`].
     pub(super) fn broadcasts_out_of_step(&self, cx: &gpui::App) -> bool {
-        let layout = self.workspace.layout();
+        let all_sessions: BTreeSet<SessionId> = self
+            .workspace
+            .layout()
+            .tabs()
+            .iter()
+            .flat_map(|tab| tab.session_ids())
+            .collect();
         let stale_group = self.broadcasts.iter().any(|group| {
-            let Some(tab) = layout.tab(group.tab) else {
-                return true;
-            };
-            let sessions = tab.session_ids();
-            group.members.len() < 2 || group.members.iter().any(|id| !sessions.contains(id))
+            group.members.len() < 2
+                || group
+                    .members
+                    .iter()
+                    .any(|id| !all_sessions.contains(id) || !self.broadcast_capable(*id))
+                || self.workspace.layout().tab(group.anchor_tab).is_none()
         });
         let stale_picker = self
             .broadcast_picker
@@ -301,31 +462,46 @@ impl ShelluneView {
             .is_some_and(|picker| self.broadcast_group(picker.tab).is_none());
         let stale_mark = self.panes.iter().any(|open| {
             open.content.terminal().is_some_and(|pane| {
-                pane.read(cx).is_broadcasting()
-                    != self.broadcast_group_of(open.tag.session).is_some()
+                let active_send = self
+                    .broadcast_group_of(open.tag.session)
+                    .is_some_and(|group| !group.paused);
+                pane.read(cx).is_broadcasting() != active_send
             })
         });
         stale_group || stale_picker || stale_mark
     }
 
-    /// Brings the groups and the marks back in line with the tabs (R1).
+    /// Brings the groups and the marks back in line with the open tabs (R1, R4).
     ///
-    /// A member that left its tab - closed, or gone with the session - leaves the group;
-    /// a group left with fewer than two panes ends and says so; a group whose tab is
-    /// gone ends quietly, because the tab went with it. Every terminal is then told
-    /// whether it is in a group.
+    /// A closed or disconnected-and-removed session leaves its group automatically; a
+    /// group left with fewer than two panes ends and says so; a group whose sole tab
+    /// closed ends quietly, because the tab went with it.
     pub(super) fn settle_broadcasts(&mut self, cx: &mut Context<Self>) {
+        let capable_sessions: BTreeSet<SessionId> =
+            self.broadcast_candidates_all_tabs().into_iter().collect();
         let layout = self.workspace.layout();
         let mut shrank = false;
         self.broadcasts.retain_mut(|group| {
-            let Some(tab) = layout.tab(group.tab) else {
-                return false;
-            };
-            let sessions = tab.session_ids();
-            group.members.retain(|id| sessions.contains(id));
+            let anchor_exists = layout.tab(group.anchor_tab).is_some();
+            group.members.retain(|id| capable_sessions.contains(id));
             if group.members.len() < 2 {
-                shrank = true;
+                // Only show the "ended" toast if at least one member's tab stayed open
+                // (when a whole tab closes with all members, end quietly).
+                if anchor_exists || !group.members.is_empty() {
+                    shrank = true;
+                }
                 return false;
+            }
+            if !anchor_exists
+                && let Some(new_anchor) = group.members.iter().find_map(|id| {
+                    layout
+                        .tabs()
+                        .iter()
+                        .find(|tab| tab.session_ids().contains(id))
+                        .map(|tab| tab.id())
+                })
+            {
+                group.anchor_tab = new_anchor;
             }
             true
         });
@@ -342,7 +518,9 @@ impl ShelluneView {
             .iter()
             .filter_map(|open| {
                 let pane = open.content.terminal()?;
-                let on = self.broadcast_group_of(open.tag.session).is_some();
+                let on = self
+                    .broadcast_group_of(open.tag.session)
+                    .is_some_and(|group| !group.paused);
                 (pane.read(cx).is_broadcasting() != on).then(|| (pane.clone(), on))
             })
             .collect();
@@ -356,27 +534,34 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Adds a pane to its tab's group, or takes it out (R1).
+    /// Adds a pane (from the current tab or another open tab) to `tab`'s group, or takes
+    /// it out (R1, R4).
     ///
     /// A remote desktop and a pane that was never started cannot be chosen. Taking out
-    /// a member that would leave one alone is refused with the way to stop instead: a
-    /// group of one would broadcast to nobody while still marking the pane.
+    /// a member that would leave one alone is refused with the way to stop instead.
     fn toggle_broadcast_member(&mut self, tab: TabId, id: SessionId, cx: &mut Context<Self>) {
-        if !self.broadcast_capable(id) || !self.broadcast_candidates(tab).contains(&id) {
+        if !self.broadcast_capable(id) || !self.broadcast_candidates_all_tabs().contains(&id) {
             return;
         }
-        let Some(group) = self.broadcasts.iter_mut().find(|group| group.tab == tab) else {
+        let Some(idx) = self.broadcast_group_index(tab) else {
             return;
         };
-        let refused = if group.members.contains(&id) {
-            if group.members.len() <= 2 {
+        let already_in = self.broadcasts[idx].members.contains(&id);
+        let refused = if already_in {
+            if self.broadcasts[idx].members.len() <= 2 {
                 true
             } else {
-                group.members.remove(&id);
+                self.broadcasts[idx].members.remove(&id);
                 false
             }
         } else {
-            group.members.insert(id);
+            // Pull out of any other group before joining this one.
+            for (other_idx, group) in self.broadcasts.iter_mut().enumerate() {
+                if other_idx != idx {
+                    group.members.remove(&id);
+                }
+            }
+            self.broadcasts[idx].members.insert(id);
             false
         };
         if let Some(picker) = self.broadcast_picker.as_mut() {
@@ -385,8 +570,42 @@ impl ShelluneView {
         self.settle_broadcasts(cx);
     }
 
-    /// Opens the member picker of `tab`'s group, with the keyboard on its first row.
-    fn open_broadcast_picker(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selects every live terminal pane in the picker's current scope (current tab or all
+    /// open tabs).
+    fn broadcast_select_all_live(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let scope = self
+            .broadcast_picker
+            .as_ref()
+            .map_or(BroadcastPickerScope::CurrentTab, |p| p.scope);
+        let candidates: Vec<SessionId> = match scope {
+            BroadcastPickerScope::CurrentTab => self
+                .broadcast_candidates(tab)
+                .into_iter()
+                .filter(|id| self.broadcast_live(*id, cx))
+                .collect(),
+            BroadcastPickerScope::AllTabs => self.broadcast_live_candidates_all_tabs(cx),
+        };
+        if candidates.len() < 2 {
+            return;
+        }
+        let Some(idx) = self.broadcast_group_index(tab) else {
+            return;
+        };
+        self.broadcasts[idx].members = candidates.into_iter().collect();
+        if let Some(picker) = self.broadcast_picker.as_mut() {
+            picker.refused = false;
+        }
+        self.settle_broadcasts(cx);
+    }
+
+    /// Opens the non-blocking target picker popover of `tab`'s group.
+    fn open_broadcast_picker(
+        &mut self,
+        tab: TabId,
+        scope: BroadcastPickerScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_open_launcher();
         self.tab_menu = None;
         self.session_menu = None;
@@ -396,6 +615,7 @@ impl ShelluneView {
         }
         self.broadcast_picker = Some(BroadcastPicker {
             tab,
+            scope,
             cursor: 0,
             refused: false,
         });
@@ -403,7 +623,7 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Closes the member picker and gives the keyboard back. The group stays as it is.
+    /// Closes the target picker popover and gives the keyboard back. The group stays active.
     pub(super) fn close_broadcast_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.broadcast_picker.take().is_some() {
             self.restore_overlay_focus(window, cx);
@@ -411,36 +631,52 @@ impl ShelluneView {
         }
     }
 
-    /// Whether the member picker is open.
+    /// Whether the non-blocking target picker popover is open.
     pub(super) fn broadcast_picker_open(&self) -> bool {
         self.broadcast_picker.is_some()
     }
 
-    /// The rows of the picker of `tab`: every pane of the tab, in the order it is drawn.
-    fn broadcast_rows(&self, tab: TabId, cx: &gpui::App) -> Vec<PickerRow> {
+    /// The rows of the picker for `tab` under `scope`: panes of the current tab or across
+    /// all open tabs, in layout order.
+    fn broadcast_rows(
+        &self,
+        tab: TabId,
+        scope: BroadcastPickerScope,
+        cx: &gpui::App,
+    ) -> Vec<PickerRow> {
         let strings = copy::broadcast_for(self.workspace.locale());
-        let Some(layout_tab) = self.workspace.layout().tab(tab) else {
-            return Vec::new();
-        };
-        let mut leaves = Vec::new();
-        leaves_of(layout_tab.root(), &mut leaves);
         let group = self.broadcast_group(tab);
-        leaves
-            .into_iter()
-            .enumerate()
-            .map(|(index, leaf)| {
+        let tabs_to_scan: Vec<&crate::app::layout::Tab> = match scope {
+            BroadcastPickerScope::CurrentTab => {
+                self.workspace.layout().tab(tab).into_iter().collect()
+            }
+            BroadcastPickerScope::AllTabs => self.workspace.layout().tabs().iter().collect(),
+        };
+        let multi_tab_view = scope == BroadcastPickerScope::AllTabs;
+        let mut rows = Vec::new();
+        for layout_tab in tabs_to_scan {
+            let tab_title = layout_tab.title().to_owned();
+            let mut leaves = Vec::new();
+            leaves_of(layout_tab.root(), &mut leaves);
+            for (index, leaf) in leaves.into_iter().enumerate() {
                 let (name, detail, _, _) = self.leaf_identity(leaf);
                 let position = copy::fill(
                     strings.picker_position,
                     &[("position", &(index + 1).to_string())],
                 );
-                let place = match detail {
+                let base_place = match detail {
                     Some(detail) => format!("{position} \u{b7} {detail}"),
                     None => position,
+                };
+                let place = if multi_tab_view {
+                    format!("{tab_title} \u{b7} {base_place}")
+                } else {
+                    base_place
                 };
                 let session = leaf.session();
                 let capable = session.is_some_and(|id| self.broadcast_capable(id));
                 let member = session.is_some_and(|id| group.is_some_and(|group| group.has(id)));
+                let live = session.is_some_and(|id| self.broadcast_live(id, cx));
                 let desktop = session.is_some_and(|id| !self.broadcast_capable(id))
                     || matches!(
                         leaf.target(),
@@ -451,21 +687,26 @@ impl ShelluneView {
                     Some(strings.picker_desktop)
                 } else if session.is_none() {
                     Some(strings.picker_pending)
-                } else if member && !session.is_some_and(|id| self.broadcast_live(id, cx)) {
+                } else if !live {
                     Some(strings.picker_skipped)
                 } else {
                     None
                 };
-                PickerRow {
+                // Existing disconnected members can still be toggled off; new targets
+                // require a live capable terminal (or in CurrentTab single-tab mode,
+                // any capable non-desktop terminal so pre-connected flows stay consistent).
+                let selectable = capable && !desktop && (member || live || !multi_tab_view);
+                rows.push(PickerRow {
                     session,
                     name,
                     place,
-                    selectable: capable && !desktop,
+                    selectable,
                     member,
                     note,
-                }
-            })
-            .collect()
+                });
+            }
+        }
+        rows
     }
 
     /// Whether a member would take input now: its terminal is there and live.
@@ -474,9 +715,151 @@ impl ShelluneView {
             .is_some_and(|pane| pane.read(cx).state().accepts_input())
     }
 
-    /// The keys of the member picker: the arrows walk the rows, Space or Enter ticks
-    /// one, Escape closes. Every key is spent here, so nothing reaches a terminal behind
-    /// the picker.
+    /// Compact, non-blocking inline broadcast bar displayed above the active terminal
+    /// workspace whenever the active tab participates in a broadcast group (R4).
+    pub(super) fn broadcast_bar_view(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.focus_mode || self.desktop_fullscreen.is_some() {
+            return None;
+        }
+        let tab = self.workspace.layout().active_tab_id()?;
+        let group = self.broadcast_group(tab)?;
+        let metrics = self.metrics();
+        let strings = copy::broadcast_for(self.workspace.locale());
+        let paused = group.is_paused();
+        let tab_count = self.broadcast_tab_count(group);
+        let reach_num = self.broadcast_reach_number(group, cx);
+        let summary = if paused {
+            copy::fill(strings.bar_paused, &[("count", &reach_num)])
+        } else if tab_count > 1 {
+            copy::fill(
+                strings.bar_broadcasting_tabs,
+                &[("tabs", &tab_count.to_string()), ("count", &reach_num)],
+            )
+        } else {
+            copy::fill(strings.bar_broadcasting, &[("count", &reach_num)])
+        };
+        let tone = if paused { Tone::Neutral } else { Tone::Warning };
+        let picker_open = self.broadcast_picker_open();
+        let pause_label = if paused {
+            strings.bar_resume
+        } else {
+            strings.bar_pause
+        };
+        let pause_icon = if paused { Icon::Play } else { Icon::Stop };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::TIGHT))
+                .px(metrics.space(spacing::SNUG))
+                .py(metrics.space(spacing::HAIRLINE))
+                .bg(tone.chip_background())
+                .border_b_1()
+                .border_color(theme::faded(tone.text(), 0.22))
+                .debug_selector(|| "broadcast.bar".to_owned())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .child(icons::icon(
+                            Icon::Broadcast,
+                            metrics.small_icon_size(),
+                            tone.text(),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(tone.text())
+                                .debug_selector(|| "broadcast.bar.summary".to_owned())
+                                .child(SharedString::from(summary)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .child(
+                            components::icon_label_button_sized(
+                                Icon::Layers,
+                                strings.bar_targets,
+                                if picker_open {
+                                    Variant::Primary
+                                } else {
+                                    Variant::Secondary
+                                },
+                                components::ButtonSize::Compact,
+                                metrics,
+                            )
+                            .id("broadcast.bar.targets")
+                            .debug_selector(|| "broadcast.bar.targets".to_owned())
+                            .h(metrics.hit_target())
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    if this.broadcast_picker_open() {
+                                        this.close_broadcast_picker(window, cx);
+                                    } else {
+                                        let scope = if tab_count > 1 {
+                                            BroadcastPickerScope::AllTabs
+                                        } else {
+                                            BroadcastPickerScope::CurrentTab
+                                        };
+                                        this.open_broadcast_picker(tab, scope, window, cx);
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            components::icon_label_button_sized(
+                                pause_icon,
+                                pause_label,
+                                Variant::Ghost,
+                                components::ButtonSize::Compact,
+                                metrics,
+                            )
+                            .id("broadcast.bar.pause")
+                            .debug_selector(|| "broadcast.bar.pause".to_owned())
+                            .h(metrics.hit_target())
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.toggle_broadcast_pause(tab, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            components::icon_label_button_sized(
+                                Icon::Close,
+                                strings.stop,
+                                Variant::Ghost,
+                                components::ButtonSize::Compact,
+                                metrics,
+                            )
+                            .id("broadcast.bar.stop")
+                            .debug_selector(|| "broadcast.bar.stop".to_owned())
+                            .h(metrics.hit_target())
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    this.stop_broadcast(tab, window, cx);
+                                },
+                            )),
+                        ),
+                ),
+        )
+    }
+
+    /// The keys of the target picker popover: arrows walk rows, Space or Enter ticks
+    /// one, Escape closes.
     fn broadcast_picker_key(
         &mut self,
         event: &KeyDownEvent,
@@ -492,7 +875,7 @@ impl ShelluneView {
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
         }
-        let rows = self.broadcast_rows(picker.tab, cx);
+        let rows = self.broadcast_rows(picker.tab, picker.scope, cx);
         let count = rows.len();
         let cursor = picker.cursor.min(count.saturating_sub(1));
         let next = match event.keystroke.key.as_str() {
@@ -526,12 +909,8 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The member picker of one tab's group, as a dialog (R1).
-    ///
-    /// Every pane of the tab is a row, so the picker says which panes are left out and
-    /// why: a remote desktop is listed and cannot be ticked, and a member that is not
-    /// connected says it will be skipped. The keyboard ticks rows with Space; the two
-    /// buttons stop the broadcast or keep it.
+    /// The target picker of a broadcast group as a lightweight non-blocking popover (R4),
+    /// replacing the former 520px blocking modal.
     pub(super) fn broadcast_picker_overlay(
         &self,
         window: &Window,
@@ -539,31 +918,27 @@ impl ShelluneView {
     ) -> Option<Div> {
         let picker = self.broadcast_picker.as_ref()?;
         let tab = picker.tab;
+        let scope = picker.scope;
         self.broadcast_group(tab)?;
         let metrics = self.metrics();
         let strings = copy::broadcast_for(self.workspace.locale());
-        let rows = self.broadcast_rows(tab, cx);
+        let viewport = window.viewport_size();
+        let rows = self.broadcast_rows(tab, scope, cx);
         let cursor = picker.cursor.min(rows.len().saturating_sub(1));
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Broadcast),
-            strings.picker_title.to_owned(),
-            Some(strings.picker_hint.to_owned()),
-            "broadcast.picker.close",
-            cx,
-            |this, cx| {
-                if this.broadcast_picker.take().is_some() {
-                    this.restore_focus_pending = true;
-                    cx.notify();
-                }
-            },
-        );
+        let width = px(POPOVER_WIDTH).min(viewport.width - metrics.space(spacing::LOOSE) * 2.0);
+        let max_list_h = px(POPOVER_LIST_MAX_HEIGHT).min(viewport.height * 0.45);
+        let has_multiple_tabs = self.workspace.layout().tabs().len() > 1;
+
         let mut list = div()
+            .id("broadcast.picker.rows")
+            .debug_selector(|| "broadcast.picker.rows".to_owned())
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .debug_selector(|| "broadcast.picker.rows".to_owned());
+            .max_h(max_list_h)
+            .overflow_y_scroll()
+            .gap(metrics.space(spacing::HAIRLINE));
         for (index, row) in rows.iter().enumerate() {
             list = list.child(self.broadcast_picker_row(
                 tab,
@@ -574,59 +949,158 @@ impl ShelluneView {
                 cx,
             ));
         }
+
         let hint = |keys: &'static str, label: &'static str| {
             div()
                 .flex()
                 .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE + 1.0))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .child(components::kbd(keys, metrics))
                 .child(label)
         };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::BASE))
+            .pt(metrics.space(spacing::SNUG))
+            .pb(metrics.space(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .min_w_0()
+                    .child(icons::icon(
+                        Icon::Broadcast,
+                        metrics.icon_size(),
+                        Tone::Warning.text(),
+                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(metrics.label_size())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(strings.picker_title),
+                    ),
+            )
+            .child(
+                components::icon_only_button(Icon::Close, metrics)
+                    .id("broadcast.picker.close")
+                    .debug_selector(|| "broadcast.picker.close".to_owned())
+                    .size(metrics.hit_target())
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_broadcast_picker(window, cx);
+                    })),
+            );
+
+        let scope_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .child(
+                        components::compact_button(
+                            strings.scope_current_tab,
+                            if scope == BroadcastPickerScope::CurrentTab {
+                                Variant::Primary
+                            } else {
+                                Variant::Secondary
+                            },
+                            metrics,
+                        )
+                        .id("broadcast.picker.scope.tab")
+                        .debug_selector(|| "broadcast.picker.scope.tab".to_owned())
+                        .h(metrics.hit_target())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                if let Some(picker) = this.broadcast_picker.as_mut() {
+                                    picker.scope = BroadcastPickerScope::CurrentTab;
+                                    picker.cursor = 0;
+                                    picker.refused = false;
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .when(has_multiple_tabs, |row| {
+                        row.child(
+                            components::compact_button(
+                                strings.scope_all_tabs,
+                                if scope == BroadcastPickerScope::AllTabs {
+                                    Variant::Primary
+                                } else {
+                                    Variant::Secondary
+                                },
+                                metrics,
+                            )
+                            .id("broadcast.picker.scope.all")
+                            .debug_selector(|| "broadcast.picker.scope.all".to_owned())
+                            .h(metrics.hit_target())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    if let Some(picker) = this.broadcast_picker.as_mut() {
+                                        picker.scope = BroadcastPickerScope::AllTabs;
+                                        picker.cursor = 0;
+                                        picker.refused = false;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(
+                components::compact_button(strings.select_all_live, Variant::Ghost, metrics)
+                    .id("broadcast.picker.select_all")
+                    .debug_selector(|| "broadcast.picker.select_all".to_owned())
+                    .h(metrics.hit_target())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.broadcast_select_all_live(tab, cx);
+                    })),
+            );
+
         let keys = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_MUTED))
             .child(hint("\u{2191}\u{2193}", strings.picker_key_move))
             .child(hint("Space", strings.picker_key_toggle))
             .child(hint("Esc", strings.picker_key_done));
-        let body = div()
+
+        let footer = div()
             .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .pb(metrics.scale(spacing::LOOSE))
-            .track_focus(&self.broadcast_focus)
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.broadcast_picker_key(event, window, cx);
-            }))
-            .child(list)
-            .when(picker.refused, |body| {
-                body.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(Tone::Warning.text())
-                        .debug_selector(|| "broadcast.picker.refused".to_owned())
-                        .child(strings.picker_keep_two),
-                )
-            })
-            .child(keys)
-            .into_any_element();
-        let footer = components::modal_footer(metrics)
+            .items_center()
+            .justify_between()
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::BASE))
+            .py(metrics.space(spacing::TIGHT))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .bg(theme::swatch(palette::CHROME))
             .child(self.text_button(
                 SharedString::from("broadcast.picker.stop"),
                 strings.stop,
                 Variant::Ghost,
                 cx,
                 move |this, cx| {
-                    this.broadcasts.retain(|group| group.tab != tab);
+                    if let Some(idx) = this.broadcast_group_index(tab) {
+                        this.broadcasts.remove(idx);
+                    }
                     this.broadcast_picker = None;
                     this.restore_focus_pending = true;
                     this.settle_broadcasts(cx);
@@ -644,23 +1118,76 @@ impl ShelluneView {
                     }
                 },
             ));
-        Some(self.modal_with(
-            window,
-            "broadcast.picker",
-            520.0,
-            ModalContent {
-                header,
-                subtitle,
-                body,
-                footer: Some(footer),
-            },
-            ModalBehaviour::default(),
-        ))
+
+        let popover = components::popover_surface()
+            .id("broadcast.picker")
+            .debug_selector(|| "broadcast.picker".to_owned())
+            .occlude()
+            .absolute()
+            .top(
+                metrics
+                    .scale(POPOVER_TOP_OFFSET)
+                    .min(viewport.height * 0.18),
+            )
+            .left((viewport.width - width) / 2.0)
+            .w(width)
+            .max_h(viewport.height * 0.76)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .track_focus(&self.broadcast_focus)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.broadcast_picker_key(event, window, cx);
+            }))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .px(metrics.space(spacing::BASE))
+                    .py(metrics.space(spacing::SNUG))
+                    .child(scope_bar)
+                    .child(list)
+                    .when(picker.refused, |body| {
+                        body.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(metrics.caption_size())
+                                .text_color(Tone::Warning.text())
+                                .debug_selector(|| "broadcast.picker.refused".to_owned())
+                                .child(strings.picker_keep_two),
+                        )
+                    })
+                    .child(keys),
+            )
+            .child(footer);
+
+        Some(
+            super::overlay_layer().child(
+                div()
+                    .relative()
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .child(
+                        div()
+                            .id("broadcast.picker.backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_any_mouse_down(cx.listener(|this, _event, window, cx| {
+                                this.close_broadcast_picker(window, cx);
+                            })),
+                    )
+                    .child(popover),
+            ),
+        )
     }
 
-    /// One row of the member picker: a box, the pane's name, where it sits and what it
-    /// is connected to and, when it has one, why it cannot be chosen or that it would be
-    /// skipped.
+    /// One row of the target picker popover.
     fn broadcast_picker_row(
         &self,
         tab: TabId,
@@ -684,11 +1211,11 @@ impl ShelluneView {
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .min_h(metrics.hit_target())
-            .px(metrics.scale(spacing::TIGHT + 2.0))
-            .py(metrics.scale(spacing::HALF))
-            .rounded(px(radius::SMALL))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HALF))
+            .rounded(metrics.radius_small())
             .when(on_keyboard, |row| {
                 row.bg(theme::swatch(palette::SURFACE_SELECTED))
             })
@@ -711,8 +1238,6 @@ impl ShelluneView {
                     .debug_selector(move || format!("broadcast.picker.box.{index}.{ticked}"))
                     .child(components::checkbox_box(row.member, metrics))
             })
-            // The name keeps one line and the reason wraps under it, so a long reason
-            // in a narrow window grows the row downwards instead of squeezing the name.
             .child(
                 div()
                     .flex()
@@ -809,6 +1334,9 @@ impl ShelluneView {
             return None;
         }
         let group = self.broadcast_group_of(id)?;
+        if group.paused {
+            return None;
+        }
         let strings = copy::broadcast_for(self.workspace.locale());
         Some(self.broadcast_reach_label(
             group,
@@ -818,15 +1346,7 @@ impl ShelluneView {
         ))
     }
 
-    /// The mark a member's pane carries (R1): an icon and words, never a colour alone.
-    /// The pane the keys are in says how many panes its input reaches - only the live
-    /// ones, "2/3" when one of three is skipped; a member that is not connected says
-    /// it is skipped.
-    ///
-    /// The mark is the last thing on a pane head to give way: the pane's name and its
-    /// "Zoomed" chip yield first ([`BROADCAST_YIELD`]). When the mark itself has to
-    /// shorten, its leading words go and the count or the state after them stays: only
-    /// a head too narrow for the icon, that tail and the pane's own buttons cuts it.
+    /// The mark a member's pane carries (R1, R4): an icon and words, never a colour alone.
     pub(super) fn broadcast_badge(
         &self,
         session: SessionId,
@@ -837,42 +1357,50 @@ impl ShelluneView {
         let strings = copy::broadcast_for(self.workspace.locale());
         let metrics = self.metrics();
         let live = self.broadcast_live(session, cx);
-        // The words of the mark, in the order they are drawn, each with how it gives
-        // way in a narrow head.
-        let (segments, tone, tip, state): (Vec<(String, Give)>, Tone, SharedString, &str) = if !live
-        {
-            (
-                vec![
-                    (strings.badge_member.to_owned(), Give::First),
-                    (strings.badge_skipped.to_owned(), Give::Never),
-                ],
-                Tone::Neutral,
-                SharedString::from(strings.badge_skipped_tip),
-                "skipped",
-            )
-        } else if active {
-            let (reached, _) = self.broadcast_reach(group, cx);
-            (
-                vec![
-                    (strings.badge_focus_lead.to_owned(), Give::First),
-                    (self.broadcast_reach_number(group, cx), Give::Never),
-                    (strings.badge_focus_unit.to_owned(), Give::Last),
-                ],
-                Tone::Warning,
-                SharedString::from(copy::fill(
-                    strings.badge_focus_tip,
-                    &[("count", &reached.to_string())],
-                )),
-                "focus",
-            )
-        } else {
-            (
-                vec![(strings.badge_member.to_owned(), Give::First)],
-                Tone::Warning,
-                SharedString::from(strings.badge_tip),
-                "member",
-            )
-        };
+        let (segments, tone, tip, state): (Vec<(String, Give)>, Tone, SharedString, &str) =
+            if group.paused {
+                (
+                    vec![
+                        (strings.badge_member.to_owned(), Give::First),
+                        (strings.badge_paused.to_owned(), Give::Never),
+                    ],
+                    Tone::Neutral,
+                    SharedString::from(strings.bar_pause),
+                    "paused",
+                )
+            } else if !live {
+                (
+                    vec![
+                        (strings.badge_member.to_owned(), Give::First),
+                        (strings.badge_skipped.to_owned(), Give::Never),
+                    ],
+                    Tone::Neutral,
+                    SharedString::from(strings.badge_skipped_tip),
+                    "skipped",
+                )
+            } else if active {
+                let (reached, _) = self.broadcast_reach(group, cx);
+                (
+                    vec![
+                        (strings.badge_focus_lead.to_owned(), Give::First),
+                        (self.broadcast_reach_number(group, cx), Give::Never),
+                        (strings.badge_focus_unit.to_owned(), Give::Last),
+                    ],
+                    Tone::Warning,
+                    SharedString::from(copy::fill(
+                        strings.badge_focus_tip,
+                        &[("count", &reached.to_string())],
+                    )),
+                    "focus",
+                )
+            } else {
+                (
+                    vec![(strings.badge_member.to_owned(), Give::First)],
+                    Tone::Warning,
+                    SharedString::from(strings.badge_tip),
+                    "member",
+                )
+            };
         let parts = segments.len();
         let badge = div()
             .id(SharedString::from(format!("pane.broadcast.{session:?}")))
@@ -883,7 +1411,7 @@ impl ShelluneView {
             .min_w_0()
             .overflow_hidden()
             .h(metrics.scale(BADGE_HEIGHT))
-            .px(metrics.scale(spacing::TIGHT))
+            .px(metrics.space(spacing::TIGHT))
             .rounded_full()
             .bg(tone.chip_background())
             .border_1()
@@ -895,7 +1423,7 @@ impl ShelluneView {
             .child(
                 div()
                     .flex_none()
-                    .mr(metrics.scale(spacing::NARROW))
+                    .mr(metrics.space(spacing::NARROW))
                     .child(icons::icon(
                         Icon::Broadcast,
                         metrics.scale(BADGE_ICON),
@@ -909,9 +1437,6 @@ impl ShelluneView {
                     .map(move |(index, (text, give))| {
                         let last = index + 1 == parts;
                         let part = give.part();
-                        // The space between two parts belongs to the part that gives way, so
-                        // it goes with that part instead of being kept as a gap beside a part
-                        // that has shrunk to nothing.
                         let text = match give {
                             Give::First if !last => format!("{text}\u{a0}"),
                             Give::Last => format!("\u{a0}{text}"),
@@ -932,18 +1457,7 @@ impl ShelluneView {
         Some(badge)
     }
 
-    /// The broadcast mark of a member pane in focus mode, where pane heads are hidden
-    /// (R1).
-    ///
-    /// It floats in the top-right corner of the grid's frame, inside the strip every
-    /// terminal keeps clear of its overlays in focus mode, so it covers no overlay of
-    /// the terminal and the grid keeps its size: turning broadcast on or off never
-    /// resizes a session. A terminal draws it under its banner, so a skipped member's
-    /// Reconnect, Details and close stay in view and in reach.
-    ///
-    /// It takes no clicks from what lies under it: a selection or a click on the
-    /// grid's first rows goes through, and with the pointer on it the mark fades so the
-    /// text behind it can be read. Its tooltip still answers.
+    /// The broadcast mark of a member pane in focus mode, where pane heads are hidden (R1).
     pub(super) fn broadcast_corner_mark(
         &self,
         session: SessionId,
@@ -958,8 +1472,8 @@ impl ShelluneView {
             div()
                 .absolute()
                 .top(top)
-                .left(metrics.scale(spacing::TIGHT))
-                .right(metrics.scale(spacing::TIGHT))
+                .left(metrics.space(spacing::TIGHT))
+                .right(metrics.space(spacing::TIGHT))
                 .flex()
                 .justify_end()
                 .debug_selector(|| "pane.broadcast.corner".to_owned())
@@ -1021,7 +1535,7 @@ impl ShelluneView {
         (members, self.broadcast_picker_open())
     }
 
-    /// The broadcast members of `tab`, in the order its panes are drawn, for tests.
+    /// The broadcast members of `tab`'s group, in layout order across open tabs, for tests.
     #[cfg(test)]
     pub fn broadcast_members_for_test(&self, tab: TabId) -> Vec<SessionId> {
         let Some(group) = self.broadcast_group(tab) else {
@@ -1029,10 +1543,9 @@ impl ShelluneView {
         };
         self.workspace
             .layout()
-            .tab(tab)
-            .map(|tab| tab.session_ids())
-            .unwrap_or_default()
-            .into_iter()
+            .tabs()
+            .iter()
+            .flat_map(|t| t.session_ids())
             .filter(|id| group.has(*id))
             .collect()
     }

@@ -1702,10 +1702,10 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
         bindings.len(),
         Destination::PAGES.len()
             + 1
-            + 7
-            + 9
+            + 6
+            + 10
             + crate::app::TAB_JUMP_COUNT
-            + 2
+            + 4
             + 1
             + 1
             + 1
@@ -1714,18 +1714,19 @@ fn key_bindings_cover_every_destination_plus_the_shell_controls() {
             + 4
             + 2
             + 2
-            + 9
+            + 10
             + 1
             + 11
             + 1
             + 2,
-        "three primary pages (Hosts, LocalShells, Settings) and the settings comma, next and previous, zoom, new shell, new window, \
-         language and dismiss; the palette, close tab, reconnect, next and previous tab (with aliases), \
-         tabs overview, move to the tab strip; one jump per tab digit; split right and split down, zoom pane, broadcast \
+        "three primary pages (Hosts, Workspace, Settings) and the settings comma, next and previous, zoom, new shell, new window, \
+         and dismiss (language.toggle unbound by default); the palette (Cmd/Ctrl+Shift+P + Cmd+K on macOS / OutsideTerminal Ctrl+K on Win/Linux), \
+         close tab, reconnect, next and previous tab (with aliases), \
+         tabs overview, move to the tab strip; one jump per tab digit; split right and split down (with platform aliases), zoom pane, broadcast \
          input, focus mode, focus, resize and move in four directions, move tab left and right; \
          the keyboard's upload \
-         and download; the six AI/Notes/MCP actions (toggle AI, ask AI selection, toggle notes, \
-         new note, focus MCP approval, return from MCP approval); \
+         and download; the seven AI/Notes/Monitor/MCP actions (toggle AI, ask AI selection, toggle notes, \
+         new note, toggle monitor panel, focus MCP approval, return from MCP approval); \
          command history search; \
          the eleven terminal actions (search, copy, paste, jump to bottom, context menu, \
          tools menu, focus blocks, inline command generator, and the font's larger, smaller \
@@ -1742,12 +1743,16 @@ fn the_tab_and_palette_shortcuts_reach_past_a_terminal() {
     for platform in [Platform::Windows, Platform::Linux, Platform::MacOs] {
         let bindings = key_bindings(platform);
         let (next, previous) = platform.tab_cycle_keystrokes();
-        for keystroke in [
+        let mut required = vec![
             platform.palette_keystroke(),
             platform.close_tab_keystroke(),
             next,
             previous,
-        ] {
+        ];
+        if platform == Platform::MacOs {
+            required.push("cmd-k");
+        }
+        for keystroke in required {
             let wanted = gpui::Keystroke::parse(keystroke)
                 .expect("a valid keystroke")
                 .unparse();
@@ -1770,11 +1775,34 @@ fn the_tab_and_palette_shortcuts_reach_past_a_terminal() {
             );
         }
     }
-    // Ctrl+W and Ctrl+P are shell keys (delete word, previous command) on Windows and
-    // Linux; only the shifted forms may be taken there.
+    // Ctrl+W, Ctrl+P, and Ctrl+K are shell keys on Windows and Linux; Ctrl+K may only
+    // bind OutsideTerminal (`Shellune && !Terminal`) so terminals keep Ctrl+K (R10).
     for platform in [Platform::Windows, Platform::Linux] {
         assert_eq!(platform.close_tab_keystroke(), "ctrl-shift-w");
         assert_eq!(platform.palette_keystroke(), "ctrl-shift-p");
+        let bindings = key_bindings(platform);
+        let ctrl_k = gpui::Keystroke::parse("ctrl-k").unwrap().unparse();
+        let ctrl_k_bindings: Vec<_> = bindings
+            .iter()
+            .filter(|b| {
+                b.keystrokes()
+                    .iter()
+                    .map(|k| k.unparse())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    == ctrl_k
+            })
+            .collect();
+        assert_eq!(
+            ctrl_k_bindings.len(),
+            1,
+            "ctrl-k should have exactly one OutsideTerminal binding on {platform:?}"
+        );
+        let predicate = format!("{:?}", ctrl_k_bindings[0].predicate());
+        assert!(
+            predicate.contains("Not") && predicate.contains("Terminal"),
+            "ctrl-k must exclude Terminal context on {platform:?}, got {predicate}"
+        );
     }
 }
 

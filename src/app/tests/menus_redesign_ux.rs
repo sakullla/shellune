@@ -132,8 +132,8 @@ fn walk_to_submenu(view: &Entity<ShelluneView>, cx: &mut VisualTestContext, subm
     panic!("Down reaches the {submenu} row");
 }
 
-/// The submenus of the session's menu, with what each holds for an SSH terminal.
-const SESSION_SUBMENUS: [(&str, &str, &[&str]); 4] = [
+/// The submenus of the session's menu, with what each holds for an SSH terminal (R4).
+const SESSION_SUBMENUS: [(&str, &str, &[&str]); 5] = [
     (
         "session.more.snippets_menu",
         "session.more.snippets_menu.menu",
@@ -147,6 +147,16 @@ const SESSION_SUBMENUS: [(&str, &str, &[&str]); 4] = [
         "session.more.logs",
         "session.more.logs.menu",
         &["session.more.log_start", "session.more.log_history"],
+    ),
+    (
+        "session.more.split",
+        "session.more.split.menu",
+        &[
+            "session.more.split_right",
+            "session.more.split_down",
+            "session.more.split_right_with",
+            "session.more.split_down_with",
+        ],
     ),
     (
         "session.more.transfers_menu",
@@ -428,16 +438,30 @@ async fn every_command_of_the_former_menus_has_one_new_place(cx: &mut TestAppCon
         assert!(!open(cx, place), "{command}: Escape closed its menu");
     }
 
-    // Nothing is in both menus, whichever language names it.
+    // Nothing except the intentional Split actions (R4: offered in both pane context menu
+    // and session.more) is repeated across both menus, whichever language names it.
     for locale in [Locale::English, Locale::Chinese] {
         speak(&view, cx, locale);
         cx.run_until_parked();
+        let strings = locale.strings();
+        let ux = copy::ux_for(locale);
+        let redesign = menus_redesign_ux_for(locale);
+        let shared_split = [
+            redesign.split_submenu,
+            strings.pane_split_right,
+            strings.pane_split_down,
+            ux.host_connect_split_right,
+            ux.host_connect_split_down,
+        ];
         let context = cx.update(|_window, app| {
             pane.update(app, |pane, cx| pane.context_menu_labels_for_test(cx))
         });
         let more =
             cx.update(|_window, app| view.read(app).session_more_labels_for_test(first, app));
         for label in &context {
+            if shared_split.contains(label) {
+                continue;
+            }
             assert!(
                 !more.contains(label),
                 "{label:?} is in the right-click menu and in the session's: {more:?}"
@@ -665,7 +689,10 @@ async fn every_kind_of_session_keeps_the_commands_of_its_former_menus(cx: &mut T
         }
         assert_eq!(more.contains(&redesign.host_forwards), what == "SSH");
         for label in splits.into_iter().chain([redesign.split_submenu]) {
-            assert_eq!(more.contains(&label), pane.is_none(), "{what}: {label:?}");
+            assert!(
+                more.contains(&label),
+                "{what}: session.more provides {label:?} (R4)"
+            );
             assert_eq!(
                 context.contains(&label),
                 pane.is_some(),

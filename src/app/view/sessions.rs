@@ -562,9 +562,7 @@ impl ShelluneView {
                     (MoreAction::LogHistory, true),
                 ]
             }),
-            // A terminal splits from its right-click menu. A remote desktop has none, as
-            // the right button is the remote computer's.
-            MoreSubmenu::Split if self.desktop_for(id).is_some() => vec![
+            MoreSubmenu::Split if pane.is_some() || self.desktop_for(id).is_some() => vec![
                 (MoreAction::Split(SplitAxis::LeftRight), true),
                 (MoreAction::Split(SplitAxis::TopBottom), true),
                 (MoreAction::SplitWith(SplitAxis::LeftRight), true),

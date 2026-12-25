@@ -1405,8 +1405,8 @@ pub struct Strings {
 
 /// English copy.
 pub static ENGLISH: Strings = Strings {
-    nav_local: "Terminals",
-    nav_local_summary: "Open terminals, local and remote",
+    nav_local: "Workspace",
+    nav_local_summary: "Active terminals and remote sessions",
     nav_hosts: "Hosts",
     nav_hosts_summary: "Saved servers and SSH settings",
     nav_sessions: "Sessions",
@@ -1798,7 +1798,7 @@ pub static ENGLISH: Strings = Strings {
     transfer_source: "From",
     transfer_destination: "To",
     transfer_checkpoint: "Confirmed offset",
-    palette_placeholder: "Search sessions, shells, hosts and actions",
+    palette_placeholder: "Search sessions, hosts, actions… (> commands, @ hosts, # library)",
     palette_empty: "Nothing matches",
     palette_group_sessions: "Open sessions",
     palette_group_shells: "New local shell",
@@ -2057,8 +2057,8 @@ pub static ENGLISH: Strings = Strings {
 
 /// Chinese copy.
 pub static CHINESE: Strings = Strings {
-    nav_local: "终端",
-    nav_local_summary: "已打开的本地与远程终端",
+    nav_local: "活动工作区",
+    nav_local_summary: "已打开的本地与远程会话工作区",
     nav_hosts: "主机",
     nav_hosts_summary: "已保存的服务器与 SSH 设置",
     nav_sessions: "会话",
@@ -2447,7 +2447,7 @@ pub static CHINESE: Strings = Strings {
     transfer_source: "来源",
     transfer_destination: "目标",
     transfer_checkpoint: "已确认的断点位置",
-    palette_placeholder: "搜索会话、Shell、主机与操作",
+    palette_placeholder: "搜索会话、主机、操作…（> 命令，@ 主机，# 片段/笔记）",
     palette_empty: "没有匹配的结果",
     palette_group_sessions: "已打开的会话",
     palette_group_shells: "新建本地终端",
@@ -7402,8 +7402,31 @@ broadcast_strings! {
     /// Key hint of the picker: Escape closes it
     picker_key_done: "Done", "完成";
     /// A tab with fewer than two terminals cannot broadcast
-    too_few: "Broadcast input needs at least two terminal panes in this tab.",
-        "广播输入需要本标签页中至少两个终端窗格。";
+    too_few: "Broadcast input needs at least two open terminal panes.",
+        "广播输入需要至少两个已打开的终端窗格。";
+    /// Inline broadcast bar summary for a single tab
+    bar_broadcasting: "Broadcasting to {count} panes", "正在广播至 {count} 个窗格";
+    /// Inline broadcast bar summary across multiple tabs
+    bar_broadcasting_tabs: "Broadcasting across {tabs} tabs ({count} panes)",
+        "跨 {tabs} 个标签页广播（{count} 个窗格）";
+    /// Inline broadcast bar summary while paused
+    bar_paused: "Broadcast paused ({count} panes)", "广播已暂停（{count} 个窗格）";
+    /// Inline broadcast bar button to open the target popover
+    bar_targets: "Targets", "目标窗格";
+    /// Inline broadcast bar pause button
+    bar_pause: "Pause", "暂停";
+    /// Inline broadcast bar resume button
+    bar_resume: "Resume", "继续";
+    /// Target popover scope chip for the active tab
+    scope_current_tab: "This tab", "当前标签";
+    /// Target popover scope chip across all open tabs
+    scope_all_tabs: "All open tabs", "全部标签页";
+    /// Target popover button to select all live terminal panes in the current scope
+    select_all_live: "Select all live", "全选在线";
+    /// Tooltip for the broadcast badge shown on participating tabs
+    tab_badge_tip: "Participating in broadcast input", "此标签页正在参与广播输入";
+    /// Paused chip label on pane headers
+    badge_paused: "Paused", "已暂停";
     /// A group that lost its members ended by itself
     ended: "Broadcast input ended: fewer than two panes are left in the group.",
         "广播输入已结束：组内已不足两个窗格。";
@@ -10347,6 +10370,18 @@ locale_table! {
         no_output: "No readable output on this page", "此页没有可读输出";
         retry: "Check the folder in ⋯ → Session log → View logs → Recording options.", "请在「⋯ → 会话记录 → 查看记录 → 记录选项」检查保存文件夹。";
         after: "Find it under ⋯ → Session log → View logs.", "可在「⋯ → 会话记录 → 查看记录」中查看。";
+        lines_count: "{lines} lines", "共 {lines} 行";
+        find_button: "Find in log", "查找正文";
+        find_cancel: "Cancel search", "取消查找";
+        find_prev: "Previous match", "上一处";
+        find_next: "Next match", "下一处";
+        find_hint: "Search visible text in this log only", "仅查找当前记录的可见正文";
+        find_searching: "Searching…", "正在查找…";
+        find_no_match: "No matching text", "没有匹配的正文";
+        find_unavailable: "File changed or unavailable. Reopen the log.", "文件已更改或不可用，请重新打开";
+        find_interrupted: "Reading interrupted. Try again.", "读取中断，请重试";
+        find_match_line: "{index} / {total} · Line {line}", "{index} / {total} · 第 {line} 行";
+        viewer_empty: "No readable output in this log", "此记录没有可读输出";
     }
 }
 

@@ -32,8 +32,11 @@ const DIVIDER_BAND: f32 = 6.0;
 /// The crisp 1px centre hairline drawn inside the split divider band.
 const DIVIDER_LINE: f32 = 1.0;
 
-/// The gap between the grip dots on a split divider, before zoom.
-const DIVIDER_GRIP_GAP: f32 = 1.0;
+/// The length of the in-band grip pill on a hovered or focused split divider, before scaling.
+const DIVIDER_GRIP_LENGTH: f32 = 24.0;
+
+/// The thickness of the in-band grip pill inside the split divider band.
+const DIVIDER_GRIP_THICKNESS: f32 = 3.0;
 
 /// The height of a split pane's own head, before density scaling (R4).
 const PANE_HEAD_HEIGHT: f32 = 22.0;
@@ -869,6 +872,25 @@ impl ShelluneView {
         true
     }
 
+    /// Merges a dragged tab into the edge drop zone previewed over the active terminal (R4).
+    pub(super) fn merge_tab_into_drop_zone(
+        &mut self,
+        source_tab: TabId,
+        zone: super::TabDropZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.merge_tab_into_active_split(source_tab, zone.axis(), window, cx) {
+            return false;
+        }
+        match zone {
+            super::TabDropZone::Left => self.move_direction(Direction::Left, window, cx),
+            super::TabDropZone::Top => self.move_direction(Direction::Up, window, cx),
+            super::TabDropZone::Right | super::TabDropZone::Bottom => {}
+        }
+        true
+    }
+
     /// The pane the menu of tab `tab` detaches: the one with the keyboard when the tab is
     /// on screen, otherwise the one the tab is known by. `None` for a tab of one pane,
     /// which already is a tab of its own.
@@ -1644,11 +1666,98 @@ impl ShelluneView {
     fn active_tab_tree(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let tab = self.workspace.layout().active_tab()?;
         let zoomed = tab.zoomed();
-        Some(if let Some(zoomed) = zoomed {
-            self.zoomed_leaf(tab.root(), zoomed, cx).into_any_element()
+        let tree = if let Some(zoomed) = zoomed {
+            self.zoomed_leaf(tab.root(), zoomed, cx)
         } else {
-            self.layout_node(tab.root(), true, cx).into_any_element()
-        })
+            self.layout_node(tab.root(), true, cx)
+        };
+        let view = cx.entity().downgrade();
+        let drop_measure = gpui::canvas(
+            move |bounds, _window, app| {
+                let _ = view.update(app, |this, _cx| {
+                    this.terminal_drop_bounds.set(Some(bounds));
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
+        let drop_preview = self
+            .tab_drag
+            .filter(|drag| drag.active)
+            .and_then(|drag| drag.split_drop_zone)
+            .map(|zone| self.tab_split_drop_preview(zone));
+        let pane_host = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(drop_measure)
+            .child(tree)
+            .children(drop_preview);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .children(self.broadcast_bar_view(cx))
+                .child(pane_host)
+                .into_any_element(),
+        )
+    }
+
+    /// Translucent accent preview shown over the target half of the terminal area when
+    /// dragging another tab onto a split edge drop zone (R4).
+    fn tab_split_drop_preview(&self, zone: super::TabDropZone) -> gpui::Div {
+        let metrics = self.metrics();
+        let wb = crate::app::copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let (label, suffix) = match zone {
+            super::TabDropZone::Left => (wb.tab_drop_split_left, "left"),
+            super::TabDropZone::Right => (wb.tab_drop_split_right, "right"),
+            super::TabDropZone::Top => (wb.tab_drop_split_top, "top"),
+            super::TabDropZone::Bottom => (wb.tab_drop_split_bottom, "bottom"),
+        };
+        let accent = theme::swatch(palette::ACCENT);
+        let fill = theme::faded(accent, 0.16);
+        let mut rect = div()
+            .absolute()
+            .flex()
+            .items_center()
+            .justify_center()
+            .m(metrics.space(spacing::HAIRLINE))
+            .rounded(metrics.radius_medium())
+            .bg(fill)
+            .border_2()
+            .border_color(accent)
+            .debug_selector(move || format!("tab.drag.split_preview.{suffix}"));
+        rect = match zone {
+            super::TabDropZone::Left => rect.top_0().bottom_0().left_0().w(gpui::relative(0.5)),
+            super::TabDropZone::Right => rect.top_0().bottom_0().right_0().w(gpui::relative(0.5)),
+            super::TabDropZone::Top => rect.left_0().right_0().top_0().h(gpui::relative(0.5)),
+            super::TabDropZone::Bottom => rect.left_0().right_0().bottom_0().h(gpui::relative(0.5)),
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .debug_selector(|| "tab.drag.split_preview".to_owned())
+            .child(
+                rect.child(
+                    div()
+                        .px(metrics.space(spacing::SNUG))
+                        .py(metrics.space(spacing::HAIRLINE))
+                        .rounded(metrics.radius_small())
+                        .bg(theme::swatch(palette::SURFACE))
+                        .border_1()
+                        .border_color(accent)
+                        .text_size(metrics.label_size())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(SharedString::from(label)),
+                ),
+            )
     }
 
     fn zoomed_leaf(&self, root: &Node, pane: PaneId, cx: &mut Context<Self>) -> gpui::Div {
@@ -1731,28 +1840,17 @@ impl ShelluneView {
         metrics: crate::app::theme::Metrics,
     ) -> gpui::Stateful<gpui::Div> {
         let across = matches!(axis, SplitAxis::LeftRight);
-        let strings = self.strings();
-        let grow = if across {
-            Direction::Right
-        } else {
-            Direction::Down
-        };
-        let shrink = if across {
-            Direction::Left
-        } else {
-            Direction::Up
-        };
-        let show_nudges = self.split_hover_band == Some(id)
-            || self
-                .split_hover_button
-                .is_some_and(|(split, _)| split == id)
+        let active_grip = self.split_hover_band == Some(id)
             || self.split_drag.is_some_and(|drag| drag.split == id)
             || self.split_focused_divider == Some(id);
+        let dragging_or_focused = self.split_drag.is_some_and(|drag| drag.split == id)
+            || self.split_focused_divider == Some(id);
         let divider_focus = self.divider_focus_handle(id, cx);
-        // The band keeps its 12 thickness: it is a continuous drag strip, not a
-        // button, and a wider strip would take the space of the panes on both sides.
-        // At rest only a quiet 1px centre line is drawn so adjacent scrollbars stay
-        // unobstructed; hovering or focusing reveals the two 24×24 nudge buttons (R4).
+        let band = metrics.scale(DIVIDER_BAND);
+        let grip_thickness = px(DIVIDER_GRIP_THICKNESS).min(band);
+        // The band keeps a slim continuous drag strip with a 1px hairline at rest.
+        // Hovering, dragging, or focusing draws a crisp in-band grip strictly within
+        // `DIVIDER_BAND` so adjacent scrollbars and terminal text are never covered (R4).
         div()
             .id(SharedString::from(format!("pane.divider.{id}")))
             // The id is per split; the debug name stays one string so a test can
@@ -1764,26 +1862,20 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(metrics.scale(DIVIDER_GRIP_GAP))
             .when(across, |bar| {
-                bar.w(metrics.scale(DIVIDER_BAND))
-                    .h_full()
-                    .flex_col()
-                    .cursor_col_resize()
+                bar.w(band).h_full().flex_col().cursor_col_resize()
             })
-            .when(!across, |bar| {
-                bar.h(metrics.scale(DIVIDER_BAND))
-                    .w_full()
-                    .cursor_row_resize()
-            })
-            .when(show_nudges, |bar| {
+            .when(!across, |bar| bar.h(band).w_full().cursor_row_resize())
+            .when(active_grip, |bar| {
                 bar.bg(theme::swatch(palette::SURFACE_HOVER))
             })
-            .when(!show_nudges, |bar| bar.bg(theme::clear()))
+            .when(!active_grip, |bar| bar.bg(theme::clear()))
             .child(
                 div()
                     .absolute()
-                    .bg(if show_nudges {
+                    .bg(if dragging_or_focused {
+                        theme::swatch(palette::ACCENT)
+                    } else if active_grip {
                         theme::swatch(palette::BORDER_STRONG)
                     } else {
                         theme::swatch(palette::BORDER)
@@ -1791,20 +1883,34 @@ impl ShelluneView {
                     .when(across, |line| {
                         line.top_0()
                             .bottom_0()
-                            .left((metrics.scale(DIVIDER_BAND) - px(DIVIDER_LINE)) / 2.0)
+                            .left((band - px(DIVIDER_LINE)) / 2.0)
                             .w(px(DIVIDER_LINE))
                     })
                     .when(!across, |line| {
                         line.left_0()
                             .right_0()
-                            .top((metrics.scale(DIVIDER_BAND) - px(DIVIDER_LINE)) / 2.0)
+                            .top((band - px(DIVIDER_LINE)) / 2.0)
                             .h(px(DIVIDER_LINE))
                     })
                     .debug_selector(|| "pane.divider.line".to_owned()),
             )
-            .when(show_nudges, |bar| {
-                bar.child(self.resize_button(id, shrink, strings.pane_resize_less, "less", cx))
-                    .child(self.resize_button(id, grow, strings.pane_resize_more, "more", cx))
+            .when(active_grip, |bar| {
+                bar.child(
+                    div()
+                        .rounded_full()
+                        .bg(if dragging_or_focused {
+                            theme::swatch(palette::ACCENT)
+                        } else {
+                            theme::swatch(palette::TEXT_MUTED)
+                        })
+                        .when(across, |grip| {
+                            grip.w(grip_thickness).h(metrics.scale(DIVIDER_GRIP_LENGTH))
+                        })
+                        .when(!across, |grip| {
+                            grip.h(grip_thickness).w(metrics.scale(DIVIDER_GRIP_LENGTH))
+                        })
+                        .debug_selector(|| "pane.divider.grip".to_owned()),
+                )
             })
             .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                 if *hovered && this.split_hover_band != Some(id) {
@@ -1884,51 +1990,6 @@ impl ShelluneView {
                     }
                 }),
             )
-    }
-
-    fn resize_button(
-        &self,
-        split: u64,
-        direction: Direction,
-        label: &'static str,
-        name: &'static str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let metrics = self.metrics();
-        let selector = format!("pane.resize.{name}");
-        // The chevron points the way the divider moves.
-        let icon = match direction {
-            Direction::Left => Icon::ChevronLeft,
-            Direction::Right => Icon::ChevronRight,
-            Direction::Up => Icon::ChevronUp,
-            Direction::Down => Icon::ChevronDown,
-        };
-        // The whole band stays 12 thick, so this target is wider than the band it sits
-        // in and is drawn over the neighbouring pane's edge instead of being shrunk:
-        // the size comes from `icon_only_button` (`Metrics::hit_target()`), never from a
-        // local override, because 24×24 is what the pointer can hit (R4). The band left
-        // above and below the two buttons stays draggable.
-        crate::app::components::icon_only_button(icon, metrics)
-            .id(SharedString::from(format!("pane.resize.{split}.{name}")))
-            .debug_selector(move || selector.clone())
-            .tooltip(crate::app::components::tooltip(label))
-            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                let key = Some((split, name));
-                if *hovered && this.split_hover_button != key {
-                    this.split_hover_button = key;
-                    cx.notify();
-                } else if !*hovered && this.split_hover_button == key {
-                    this.split_hover_button = None;
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                cx.stop_propagation();
-                this.nudge_split(split, direction, cx);
-            }))
     }
 
     fn nudge_split(&mut self, split: u64, direction: Direction, cx: &mut Context<Self>) {
@@ -2281,6 +2342,7 @@ impl ShelluneView {
             .session()
             .and_then(|session| self.broadcast_badge(session, active, cx));
         let show_detach_in_head = broadcast_badge.is_none();
+        let inactive_hovered = !active && self.hovered_pane_head == Some(pane);
         // A pane narrower than its head - a side-by-side split at 200% text - lets the
         // name and the "Zoomed" chip give way with an ellipsis, so zoom and close stay
         // whole inside the pane instead of being cut at its edge.
@@ -2300,6 +2362,15 @@ impl ShelluneView {
             // the weight of a word: the frame around it is the other half of the mark.
             .when(active, |row| row.bg(theme::swatch(palette::SURFACE)))
             .when(!active, |row| row.bg(theme::swatch(palette::CANVAS)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                if *hovered && this.hovered_pane_head != Some(pane) {
+                    this.hovered_pane_head = Some(pane);
+                    cx.notify();
+                } else if !*hovered && this.hovered_pane_head == Some(pane) {
+                    this.hovered_pane_head = None;
+                    cx.notify();
+                }
+            }))
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     if event.click_count() >= 2 {
@@ -2416,7 +2487,7 @@ impl ShelluneView {
                         move |this, _window, cx| this.close_one_pane(pane, cx),
                     ))
             })
-            .when(!active, |row| {
+            .when(inactive_hovered, |row| {
                 let zoom_tip = match self.keymap.label("pane.zoom") {
                     Some(shortcut) => format!("{} ({shortcut})", strings.pane_zoom),
                     None => strings.pane_zoom.to_owned(),

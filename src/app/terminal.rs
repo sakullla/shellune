@@ -9665,6 +9665,43 @@ impl TerminalPane {
         }
     }
 
+    /// Scrolls the terminal viewport to reveal command block `id` in scrollback history (R4).
+    ///
+    /// Returns `true` if the block's command or output was located in current scrollback,
+    /// `false` if it has been evicted or has no searchable text.
+    pub fn jump_to_block(&mut self, id: CommandBlockId, cx: &mut Context<Self>) -> bool {
+        let Some(block) = self.core.command_block(id) else {
+            return false;
+        };
+        let needle = block
+            .command
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .or_else(|| {
+                block
+                    .output
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+            });
+        let Some(needle) = needle else {
+            return false;
+        };
+        let Ok(hits) = self
+            .core
+            .search_history_positions(needle, SearchOptions::literal())
+        else {
+            return false;
+        };
+        let Some(hit) = hits.last() else {
+            return false;
+        };
+        self.core.reveal_history(hit.line);
+        cx.notify();
+        true
+    }
+
     /// Sends one block's command as a new execution (R2).
     ///
     /// The command goes through the same staging a saved command does: trailing line
@@ -17712,9 +17749,13 @@ impl TerminalPane {
                 if this.overlay_owns_keyboard()
                     || this.alternate_screen()
                     || this.window_search.is_some()
-                    || !this.core.shows_command_blocks()
                 {
                     cx.stop_propagation();
+                    return;
+                }
+                if !this.core.shows_command_blocks() {
+                    // Let the window open the workspace Command Blocks drawer (R4).
+                    cx.propagate();
                     return;
                 }
                 this.enter_blocks(cx);

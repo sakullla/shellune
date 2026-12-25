@@ -59,20 +59,17 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
         Some(1)
     );
     press_key(cx, "enter");
+    // Continuous virtualized viewer shows both the ANSI-stripped start and trailing CJK
+    // without manual 4 KiB paging buttons (R4).
+    assert!(cx.debug_bounds("logs.next").is_none());
     assert!(cx.update(|_, app| {
         view.read(app)
             .session_logs_for_test()
             .unwrap()
             .1
-            .is_some_and(|text| text.starts_with("red\n") && !text.contains('\x1b'))
-    }));
-    click(cx, "logs.next");
-    assert!(cx.update(|_, app| {
-        view.read(app)
-            .session_logs_for_test()
-            .unwrap()
-            .1
-            .is_some_and(|text| text.ends_with("中文"))
+            .is_some_and(|text| {
+                text.starts_with("red\n") && !text.contains('\x1b') && text.ends_with("中文")
+            })
     }));
     // The file can disappear between preview and Open. A fresh error
     // must remain readable without blocking Back or Forget.
@@ -278,7 +275,8 @@ async fn session_logs_isolation_filtering_fail_closed_and_paging(cx: &mut TestAp
     }
     close_test_windows(cx);
 
-    // 2) Long OSC control strings stay hidden across forward/backward pages, and SSH logs keep original endpoint.
+    // 2) Long OSC control strings stay hidden in the continuous virtualized viewer,
+    //    and SSH logs keep original endpoint.
     let dir = TempDir::new("logs-osc-and-ssh-edit");
     let path = dir.path().join("raw.log");
     std::fs::write(
@@ -303,27 +301,21 @@ async fn session_logs_isolation_filtering_fail_closed_and_paging(cx: &mut TestAp
     let (view, vcx) = snippet_view(cx, &dir);
     vcx.update(|_, app| view.update(app, |view, cx| view.open_session_logs(None, cx)));
     vcx.run_until_parked();
-    for (action, expected) in [
-        ("logs.row.0", "before"),
-        ("logs.next", ""),
-        ("logs.next", "visible"),
-        ("logs.previous", ""),
-        ("logs.next", "visible"),
-        ("logs.previous", ""),
-        ("logs.previous", "before"),
-    ] {
-        click(vcx, action);
-        assert_eq!(
-            vcx.update(|_, app| view
-                .read(app)
-                .session_logs_for_test()
-                .unwrap()
-                .1
-                .unwrap()
-                .to_owned()),
-            expected
-        );
-    }
+    click(vcx, "logs.row.0");
+    assert!(
+        vcx.debug_bounds("logs.next").is_none() && vcx.debug_bounds("logs.previous").is_none(),
+        "4 KiB manual paging buttons are replaced by continuous virtualized viewing"
+    );
+    assert_eq!(
+        vcx.update(|_, app| view
+            .read(app)
+            .session_logs_for_test()
+            .unwrap()
+            .1
+            .unwrap()
+            .to_owned()),
+        "beforevisible"
+    );
     press_key(vcx, "escape");
 
     let id = live_remote(vcx, &view);
@@ -735,4 +727,111 @@ async fn log_search_navigates_decoded_matches_preserves_list_and_discards_on_swi
         vcx.update(|_, app| view.read(app).log_match_for_test()),
         Some((0, 1, 1))
     );
+}
+
+/// Multi-MB session logs open in the virtualized continuous `uniform_list` viewer with
+/// live search, and Escape layers cleanly below left-sidebar overlay (T2-A2 + R4).
+#[gpui::test]
+async fn multi_mb_virtualized_log_viewer_and_escape_layering_below_left_overlay(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("logs-multi-mb-virtualized");
+    let big_path = dir.path().join("production-multi-mb.log");
+    let mut payload = String::with_capacity(2_500_000);
+    for i in 0..26_000 {
+        if i == 25_500 {
+            payload.push_str("2026-12-24T12:00:00Z [ERROR] NEEDLE_AT_TAIL_25500\n");
+        } else {
+            payload.push_str(&format!(
+                "2026-12-24T12:00:00Z [INFO] seq={i:05} worker=node-01 payload=0123456789abcdef0123456789abcdef\n"
+            ));
+        }
+    }
+    assert!(payload.len() > 2 * 1024 * 1024);
+    std::fs::write(&big_path, &payload).unwrap();
+    SessionLogs::update(&dir.path(), |logs| {
+        logs.entries.push(LogEntry {
+            proxy_host_id: None,
+            source: "prod-api".into(),
+            target: "ops@prod-api:22".into(),
+            started_at: 1_700_000_000,
+            path: big_path,
+            raw: false,
+            outcome: LogOutcome::Saved,
+        });
+    })
+    .unwrap();
+
+    let (view, vcx) = hosts_view_at(cx, dir.store(), narrow_window());
+    vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| view.open_session_logs(None, cx));
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // Open the multi-MB log in the virtualized continuous viewer.
+    click(vcx, "logs.row.0");
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).log_line_count_for_test()),
+        Some(26_000)
+    );
+    assert!(vcx.debug_bounds("logs.preview").is_some());
+    assert!(vcx.debug_bounds("logs.next").is_none());
+
+    // Live search locates the needle deep in the multi-MB file.
+    click(vcx, "logs.find");
+    type_into(vcx, "logs.find_field", "NEEDLE_AT_TAIL_25500");
+    let matched = vcx.update(|_, app| view.read(app).log_match_for_test());
+    assert!(
+        matches!(matched, Some((0, 1, page)) if page > 100),
+        "live search finds match deep in multi-MB log: {matched:?}"
+    );
+
+    // T2-A2 Escape layering: open the non-blocking bottom drawer above Destination::Logs
+    // and verify Escape dismisses the higher layer before stepping through Logs layers.
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_bottom_drawer_tab_for_test(
+                crate::app::workbench::BottomDrawerTab::Transfers,
+                cx,
+            );
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "drawer.tab.transfers");
+    redraw(vcx);
+    assert!(
+        vcx.update(|_, app| view.read(app).bottom_drawer_open_for_test()),
+        "bottom drawer is open above Destination::Logs"
+    );
+
+    // 1st Escape closes bottom drawer only (leaving Find & Logs intact).
+    press_key(vcx, "escape");
+    redraw(vcx);
+    assert!(!vcx.update(|_, app| view.read(app).bottom_drawer_open_for_test()));
+    assert!(vcx.update(|_, app| view.read(app).log_find_open_for_test()));
+
+    // 2nd Escape ends Find (leaving Preview intact).
+    press_key(vcx, "escape");
+    redraw(vcx);
+    assert!(!vcx.update(|_, app| view.read(app).log_find_open_for_test()));
+    assert!(
+        vcx.update(|_, app| view.read(app).session_logs_for_test().unwrap().1.is_some()),
+        "Preview stays open after ending Find"
+    );
+
+    // 3rd Escape returns to Logs catalog list.
+    press_key(vcx, "escape");
+    redraw(vcx);
+    assert!(
+        vcx.update(|_, app| view.read(app).session_logs_for_test().unwrap().1.is_none()),
+        "3rd Escape returns to the virtualized log catalog"
+    );
+
+    // 4th Escape closes Destination::Logs cleanly.
+    press_key(vcx, "escape");
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).session_logs_for_test().is_none()));
 }

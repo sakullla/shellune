@@ -253,6 +253,31 @@ locale_table! {
         host_test_invalid_serial_target: "Invalid serial port configuration", "无效的串口配置";
         host_test_timed_out: "Timed out waiting for response", "等待响应超时";
         host_test_non_destructive_note: "Non-destructive check: does not save changes, trust keys, or run startup commands/scripts.", "非破坏性检测：不会保存修改、写入信任库或执行启动命令与脚本。";
+
+        // R4/R5 redesign: Palette mode prefixes, drag-to-split drop zones, and Command Blocks browser
+        palette_mode_commands: "> Commands", "> 操作命令";
+        palette_mode_connections: "@ Hosts & Sessions", "@ 主机与会话";
+        palette_mode_library: "# Snippets & Runbooks", "# 片段与手册";
+        palette_prefix_hint: "> commands · @ hosts · # library", "> 命令 · @ 主机 · # 片段";
+        tab_drop_split_left: "Split Left", "向左分屏";
+        tab_drop_split_right: "Split Right", "向右分屏";
+        tab_drop_split_top: "Split Top", "向上分屏";
+        tab_drop_split_bottom: "Split Down", "向下分屏";
+        blocks_filter_all: "All", "全部";
+        blocks_filter_running: "Running", "运行中";
+        blocks_filter_failed: "Failed", "失败";
+        blocks_filter_succeeded: "Succeeded", "成功";
+        blocks_filter_empty: "No command blocks match this filter.", "当前筛选条件下没有命令块。";
+        blocks_select_hint: "Select a command block to inspect its full output.", "选择一个命令块以查看完整多行输出。";
+        blocks_no_output: "(no output)", "（无输出）";
+        blocks_output_omitted: "Earlier output was omitted to keep memory bounded.", "较早输出已截断以控制内存占用。";
+        blocks_jump: "Jump", "定位";
+        blocks_jump_not_found: "Command is no longer in scrollback history.", "该命令已不在当前滚动缓冲中。";
+        blocks_copy_command: "Copy command", "复制命令";
+        blocks_copy_output: "Copy output", "复制输出";
+        blocks_copy_both: "Copy both", "复制全部";
+        blocks_save_snippet: "Save snippet", "存为片段";
+        blocks_save_runbook: "Save runbook", "存为手册";
     }
 }
 

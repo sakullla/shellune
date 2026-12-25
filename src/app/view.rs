@@ -471,8 +471,55 @@ pub(crate) fn auto_reconnect_blocked(
     )
 }
 
-/// Active pointer drag-to-reorder, cross-window drop, and vertical tear-off state for the
-/// session tab strip (R5, R11).
+/// Edge drop zone when dragging a session tab onto the active terminal workspace to split (R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabDropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl TabDropZone {
+    pub(super) fn axis(self) -> SplitAxis {
+        match self {
+            Self::Left | Self::Right => SplitAxis::LeftRight,
+            Self::Top | Self::Bottom => SplitAxis::TopBottom,
+        }
+    }
+}
+
+/// Detects whether `pointer` lies in an edge split drop zone of `bounds` (R4).
+fn detect_tab_drop_zone(
+    bounds: gpui::Bounds<gpui::Pixels>,
+    pointer: gpui::Point<gpui::Pixels>,
+) -> Option<TabDropZone> {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 1.0 || h <= 1.0 {
+        return None;
+    }
+    let rx = (f32::from(pointer.x) - f32::from(bounds.origin.x)) / w;
+    let ry = (f32::from(pointer.y) - f32::from(bounds.origin.y)) / h;
+    if !(0.0..=1.0).contains(&rx) || !(0.0..=1.0).contains(&ry) {
+        return None;
+    }
+    const EDGE_BAND: f32 = 0.35;
+    let candidates = [
+        (rx, TabDropZone::Left),
+        (1.0 - rx, TabDropZone::Right),
+        (ry, TabDropZone::Top),
+        (1.0 - ry, TabDropZone::Bottom),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(dist, _)| *dist <= EDGE_BAND)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, zone)| zone)
+}
+
+/// Active pointer drag-to-reorder, drag-to-split, cross-window drop, and vertical tear-off
+/// state for the session tab strip (R4, R5, R11).
 #[derive(Clone, Copy, Debug)]
 struct TabDrag {
     tab_id: TabId,
@@ -482,6 +529,7 @@ struct TabDrag {
     active: bool,
     tear_off_ready: bool,
     target_window: Option<gpui::WindowId>,
+    split_drop_zone: Option<TabDropZone>,
 }
 
 const TAB_DRAG_THRESHOLD_PX: f32 = 6.0;
@@ -1438,6 +1486,9 @@ pub struct ShelluneView {
     bottom_drawer_drag: Option<drawer::BottomDrawerDrag>,
     /// Scroll handle for the Command Blocks list inside the bottom drawer (R3).
     bottom_drawer_blocks_scroll: gpui::ScrollHandle,
+    drawer_blocks_filter: drawer::DrawerBlockFilter,
+    drawer_blocks_selected: Option<shellune_terminal::CommandBlockId>,
+    drawer_blocks_detail_scroll: gpui::ScrollHandle,
     /// Focus handle for keyboard navigation inside the bottom drawer (R3).
     bottom_drawer_focus: FocusHandle,
     /// Container focus handle for the expanded unified left workbench sidebar (R3).
@@ -1724,6 +1775,10 @@ pub struct ShelluneView {
     tab_drag: Option<TabDrag>,
     /// Suppresses the trailing click immediately after completing a tab drag.
     tab_drag_suppress_click: bool,
+    /// Last measured viewport bounds of the active terminal pane container for drag-tab-to-split (R4).
+    terminal_drop_bounds: std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>,
+    /// Inactive split pane header currently hovered by the pointer (R4).
+    hovered_pane_head: Option<shellune_core::PaneId>,
     /// The keyboard handle of each tab of the strip, so a tab the keyboard is on shows
     /// its close button as one under the pointer does (R2).
     tab_focuses: RefCell<HashMap<TabId, FocusHandle>>,
@@ -1899,8 +1954,6 @@ pub struct ShelluneView {
     split_drag: Option<SplitDrag>,
     /// The split whose divider band is hovered by the pointer.
     split_hover_band: Option<u64>,
-    /// The split nudge button currently hovered by the pointer.
-    split_hover_button: Option<(u64, &'static str)>,
     /// The split divider currently focused by keyboard, if any.
     split_focused_divider: Option<u64>,
     /// Per-split focus handles so nested split dividers at every level can take keyboard focus.
@@ -4612,6 +4665,9 @@ impl ShelluneView {
             bottom_drawer: BottomDrawerState::new(),
             bottom_drawer_drag: None,
             bottom_drawer_blocks_scroll: gpui::ScrollHandle::new(),
+            drawer_blocks_filter: drawer::DrawerBlockFilter::All,
+            drawer_blocks_selected: None,
+            drawer_blocks_detail_scroll: gpui::ScrollHandle::new(),
             bottom_drawer_focus: cx.focus_handle().tab_stop(true),
             workbench_left_focus: cx.focus_handle(),
             terminal_slot_focus: cx.focus_handle(),
@@ -4744,6 +4800,8 @@ impl ShelluneView {
             palette_frecency: crate::app::palette::FrecencyStore::load_from_dir(&data_root),
             tab_drag: None,
             tab_drag_suppress_click: false,
+            terminal_drop_bounds: std::cell::Cell::new(None),
+            hovered_pane_head: None,
             tab_focuses: RefCell::new(HashMap::new()),
             pending_remote_edits: HashMap::new(),
             active_remote_edits: Vec::new(),
@@ -4941,7 +4999,6 @@ impl ShelluneView {
             layout_error: None,
             split_drag: None,
             split_hover_band: None,
-            split_hover_button: None,
             split_focused_divider: None,
             divider_focuses: RefCell::new(HashMap::new()),
             split_spans: RefCell::new(HashMap::new()),
@@ -6390,7 +6447,6 @@ impl ShelluneView {
             || self.custom_shell_open
             || self.tab_rename.is_some()
             || self.tab_list_open
-            || self.broadcast_picker_open()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -21825,7 +21881,6 @@ impl ShelluneView {
             || self.custom_shell_open
             || self.tab_rename.is_some()
             || self.tab_list_open
-            || self.broadcast_picker_open()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -22731,6 +22786,14 @@ impl ShelluneView {
             self.close_bottom_drawer(cx);
             return true;
         }
+        // Left-sidebar overlay sits above full-screen workspace destinations (T2-A2 review).
+        if self.workbench_left.close_overlay() {
+            if self.shows_terminal(self.workspace.destination()) {
+                self.pane_focus_pending = self.active;
+            }
+            cx.notify();
+            return true;
+        }
         // Full-screen AI / Notes / Monitor / Logs / Batch workspace Escape layers.
         if self.tool.is_none()
             && self.workspace.destination() == Destination::Ai
@@ -22749,8 +22812,7 @@ impl ShelluneView {
         if self.monitor_fullscreen_drawn() && self.monitor_handle_escape_layer(cx) {
             return true;
         }
-        if self.workspace.destination() == Destination::Logs && self.log_browser.is_some() {
-            self.close_session_logs(cx);
+        if self.workspace.destination() == Destination::Logs && self.escape_session_logs(cx) {
             return true;
         }
         // A batch preview or a list is a question, so Escape is "not now". A run that
@@ -22765,13 +22827,6 @@ impl ShelluneView {
             } else {
                 self.dismiss_batch(cx);
             }
-            return true;
-        }
-        if self.workbench_left.close_overlay() {
-            if self.shows_terminal(self.workspace.destination()) {
-                self.pane_focus_pending = self.active;
-            }
-            cx.notify();
             return true;
         }
         if self.shows_terminal(self.workspace.destination())
@@ -26207,6 +26262,39 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn workbench_left_overlay_drawn_for_test(&self) -> bool {
         self.workbench_left_overlay_drawn()
+    }
+
+    /// Opens the collapsible bottom drawer on `tab`, for tests (R4).
+    #[cfg(test)]
+    pub fn open_bottom_drawer_tab_for_test(
+        &mut self,
+        tab: crate::app::workbench::BottomDrawerTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_bottom_drawer_tab(tab, cx);
+    }
+
+    /// Whether any blocking modal is open, for tests (R4).
+    #[cfg(test)]
+    pub fn has_blocking_modal_for_test(&self, cx: &gpui::App) -> bool {
+        self.has_blocking_modal(cx)
+    }
+
+    /// Whether a tab drag is currently active, for tests (R4).
+    #[cfg(test)]
+    pub fn tab_drag_active_for_test(&self) -> bool {
+        self.tab_drag.is_some_and(|drag| drag.active)
+    }
+
+    /// Navigates to `destination`, for tests (R5).
+    #[cfg(test)]
+    pub fn select_for_test(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(destination, window, cx);
     }
 
     /// Currently open tools in the concurrent right dock, for tests (R3).
@@ -34766,6 +34854,7 @@ impl ShelluneView {
                         active: false,
                         tear_off_ready: false,
                         target_window: None,
+                        split_drop_zone: None,
                     });
                     this.tab_drag_suppress_click = false;
                     cx.notify();
@@ -34851,6 +34940,32 @@ impl ShelluneView {
             // A split tab is named by the pane the keys are in; how many panes it
             // holds is a count beside the name, never part of it (R2).
             .children(panes)
+            // Participating tabs carry a clear broadcast icon badge (R4).
+            .when(
+                tab_id_for_drag.is_some_and(|tid| self.tab_in_broadcast(tid)),
+                |body| {
+                    let tip = copy::broadcast_for(self.workspace.locale()).tab_badge_tip;
+                    body.child(
+                        div()
+                            .id(SharedString::from(format!("session.tab.broadcast.{index}")))
+                            .debug_selector(move || format!("session.tab.broadcast.{index}"))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .px(metrics.space(spacing::HAIRLINE))
+                            .h(metrics.scale(16.0))
+                            .rounded_full()
+                            .bg(Tone::Warning.chip_background())
+                            .tooltip(components::tooltip(tip))
+                            .child(icons::icon(
+                                Icon::Broadcast,
+                                metrics.scale(10.0),
+                                Tone::Warning.text(),
+                            )),
+                    )
+                },
+            )
             // The background marks sit inside the tab's own target, so choosing the
             // mark is choosing the tab: it shows that tab and its pane, which is also
             // what clears the mark (R7).
@@ -35503,8 +35618,8 @@ impl ShelluneView {
     }
 
     /// Tracks pointer motion while dragging a tab horizontally along the strip, across
-    /// into a sibling window (including side-by-side windows), or vertically off the strip
-    /// to detach into a new window (R5, R11).
+    /// into a sibling window (including side-by-side windows), onto terminal split drop
+    /// zones, or vertically off the strip to detach into a new window (R4, R5, R11).
     fn tab_drag_canvas(&self, cx: &mut Context<Self>) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
         let view = cx.entity().downgrade();
         gpui::canvas(
@@ -35512,7 +35627,7 @@ impl ShelluneView {
             move |_bounds, _prepaint, window, _app| {
                 let view_move = view.clone();
                 window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, app| {
-                    if phase != gpui::DispatchPhase::Bubble {
+                    if phase != gpui::DispatchPhase::Capture {
                         return;
                     }
                     let fallback_bounds = gpui_window_bounds_to_saved(window.window_bounds());
@@ -35527,7 +35642,7 @@ impl ShelluneView {
                 });
                 let view_up = view.clone();
                 window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, app| {
-                    if phase != gpui::DispatchPhase::Bubble
+                    if phase != gpui::DispatchPhase::Capture
                         || event.button != gpui::MouseButton::Left
                     {
                         return;
@@ -35552,6 +35667,8 @@ impl ShelluneView {
                                     .or(drag.target_window);
                                 if let Some(target_window) = hit_sibling {
                                     this.move_tab_to_window(drag.tab_id, target_window, cx);
+                                } else if let Some(zone) = drag.split_drop_zone {
+                                    this.merge_tab_into_drop_zone(drag.tab_id, zone, window, cx);
                                 } else if drag.tear_off_ready {
                                     this.move_tab_to_new_window(drag.tab_id, Some(position), cx);
                                 }
@@ -35597,14 +35714,32 @@ impl ShelluneView {
         let hit_sibling = pointer_to_screen(source_bounds, pointer).and_then(|(sx, sy)| {
             AppHub::hit_test_sibling_window_for_root(self.window_id, self.store.root(), sx, sy, cx)
         });
-        let tear_off = dy >= TAB_TEAR_OFF_THRESHOLD_PX;
-        if drag.tear_off_ready != tear_off || drag.target_window != hit_sibling {
+        let split_drop_zone = if hit_sibling.is_none()
+            && self.shows_terminal(self.workspace.destination())
+            && self
+                .workspace
+                .layout()
+                .active_tab_id()
+                .is_some_and(|active_tab| active_tab != drag.tab_id)
+        {
+            self.terminal_drop_bounds
+                .get()
+                .and_then(|bounds| detect_tab_drop_zone(bounds, pointer))
+        } else {
+            None
+        };
+        let tear_off = split_drop_zone.is_none() && dy >= TAB_TEAR_OFF_THRESHOLD_PX;
+        if drag.tear_off_ready != tear_off
+            || drag.target_window != hit_sibling
+            || drag.split_drop_zone != split_drop_zone
+        {
             drag.tear_off_ready = tear_off;
             drag.target_window = hit_sibling;
+            drag.split_drop_zone = split_drop_zone;
             self.tab_drag = Some(drag);
             cx.notify();
         }
-        if drag.tear_off_ready || drag.target_window.is_some() {
+        if drag.tear_off_ready || drag.target_window.is_some() || drag.split_drop_zone.is_some() {
             return;
         }
         let count = self.workspace.layout().tabs().len();
@@ -37450,6 +37585,11 @@ impl Render for ShelluneView {
             .on_action(cx.listener(|this, _: &ToggleBottomDrawer, _window, cx| {
                 this.toggle_bottom_drawer(cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &keymap::TerminalFocusBlocks, _window, cx| {
+                    this.open_bottom_drawer_tab(BottomDrawerTab::Blocks, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))

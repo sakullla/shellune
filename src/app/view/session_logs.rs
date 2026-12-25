@@ -1,10 +1,18 @@
-//! A session's context menu starts a local output log. History and recording
-//! options share one transient browser, also reachable without a connection.
+//! Non-blocking virtualized Session Logs workspace (`Destination::Logs`, R2, R4).
+//!
+//! Replaces 5-row / 4 KiB manual paging with a `uniform_list` log catalog and a
+//! line-indexed virtualized continuous viewer supporting multi-MB logs and live search.
+
 use super::*;
-use shellune_storage::session_logs::{LogEntry, LogOutcome, SessionLogs};
+use shellune_storage::session_logs::{
+    LogEntry, LogFileIndex, LogOutcome, MAX_INDEXED_LINE_BYTES, SessionLogs,
+};
 use shellune_terminal::{LogFormat, LogReport, PlainText};
-use std::io::{Read, Seek, SeekFrom};
+use std::cell::RefCell;
+use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 mod find;
 
@@ -12,6 +20,15 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+
+/// Chunk size used by `find::scan` when streaming decoded log searches.
+const PAGE_BYTES: u64 = 4096;
+/// Streaming read chunk size when decoding raw ANSI/OSC logs into display lines.
+const DECODE_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum height of the `logs.hit` match card above the continuous viewer.
+const HIT_CARD_MAX_HEIGHT: f32 = 96.0;
+/// Width of the monospace line-number gutter in the continuous log viewer.
+const LINE_GUTTER_WIDTH: f32 = 56.0;
 
 struct BodySearch {
     list_field: Entity<TextField>,
@@ -26,16 +43,180 @@ impl Drop for BodySearch {
     }
 }
 
-const PAGE_BYTES: u64 = 4096;
-const PAGE_ROWS: usize = 5;
+/// Backing line store for a log opened in the continuous virtualized viewer (R4).
+enum LogContent {
+    /// Plain log with zero ANSI/OSC escape bytes: visible lines stream directly from
+    /// disk on demand via `LogFileIndex` (zero text RAM for multi-MB logs).
+    Indexed {
+        index: LogFileIndex,
+        cache: RefCell<Option<(Range<usize>, Vec<String>)>>,
+    },
+    /// Raw log containing ANSI/OSC escape sequences: streamed through `PlainText` so
+    /// arbitrarily long control strings spanning chunks are stripped cleanly.
+    Decoded { lines: Vec<String>, file_len: u64 },
+}
+
+impl LogContent {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let index = LogFileIndex::build(path)?;
+        if !index.has_escape() {
+            return Ok(Self::Indexed {
+                index,
+                cache: RefCell::new(None),
+            });
+        }
+        let file_len = index.file_len();
+        let mut file = std::fs::File::open(path)?;
+        let mut parser = PlainText::default();
+        let mut buf = vec![0u8; DECODE_CHUNK_BYTES];
+        let mut lines: Vec<String> = Vec::new();
+        let mut current = String::new();
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let decoded = parser.feed(&buf[..n]);
+            append_decoded_lines(&decoded, &mut current, &mut lines);
+        }
+        if !current.is_empty() {
+            push_wrapped_line(&current, &mut lines);
+        }
+        Ok(Self::Decoded { lines, file_len })
+    }
+
+    fn line_count(&self) -> usize {
+        match self {
+            Self::Indexed { index, .. } => index.line_count(),
+            Self::Decoded { lines, .. } => lines.len(),
+        }
+    }
+
+    fn file_len(&self) -> u64 {
+        match self {
+            Self::Indexed { index, .. } => index.file_len(),
+            Self::Decoded { file_len, .. } => *file_len,
+        }
+    }
+
+    fn read_range(&self, range: Range<usize>) -> Vec<String> {
+        let total = self.line_count();
+        let start = range.start.min(total);
+        let end = range.end.min(total);
+        if start >= end {
+            return Vec::new();
+        }
+        match self {
+            Self::Indexed { index, cache } => {
+                if let Some((cached_range, cached_lines)) = cache.borrow().as_ref()
+                    && cached_range.start <= start
+                    && cached_range.end >= end
+                {
+                    let offset = start - cached_range.start;
+                    return cached_lines[offset..offset + (end - start)].to_vec();
+                }
+                let fetch_start = start.saturating_sub(32);
+                let fetch_end = (end + 32).min(total);
+                let fetched = index
+                    .read_lines(fetch_start, fetch_end - fetch_start)
+                    .unwrap_or_default();
+                let slice_start = start.saturating_sub(fetch_start);
+                let slice_end = (slice_start + (end - start)).min(fetched.len());
+                let result = fetched[slice_start..slice_end].to_vec();
+                *cache.borrow_mut() = Some((fetch_start..fetch_start + fetched.len(), fetched));
+                result
+            }
+            Self::Decoded { lines, .. } => lines[start..end].to_vec(),
+        }
+    }
+
+    /// Finds the approximate line index corresponding to a 1-based 4 KiB page offset from `find::scan`.
+    fn line_for_page(&self, page: u64) -> usize {
+        let total = self.line_count();
+        if total == 0 {
+            return 0;
+        }
+        let target_byte = page.saturating_sub(1).saturating_mul(PAGE_BYTES);
+        match self {
+            Self::Indexed { index, .. } => {
+                let mut lo = 0;
+                let mut hi = total;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if index.line_offset(mid).unwrap_or(u64::MAX) < target_byte {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.min(total.saturating_sub(1))
+            }
+            Self::Decoded { file_len, .. } => {
+                if *file_len == 0 {
+                    0
+                } else {
+                    let ratio = (target_byte as f64 / *file_len as f64).clamp(0.0, 1.0);
+                    ((ratio * total as f64) as usize).min(total.saturating_sub(1))
+                }
+            }
+        }
+    }
+
+    /// Joined text snapshot for unit/UI tests (capped to keep multi-MB tests fast).
+    #[cfg(test)]
+    fn joined_preview_for_test(&self) -> String {
+        let count = self.line_count().min(256);
+        self.read_range(0..count).join("\n")
+    }
+}
+
+fn append_decoded_lines(chunk: &str, current: &mut String, out: &mut Vec<String>) {
+    let mut rest = chunk;
+    while let Some(nl) = rest.find('\n') {
+        current.push_str(&rest[..nl]);
+        if current.ends_with('\r') {
+            current.pop();
+        }
+        push_wrapped_line(current, out);
+        current.clear();
+        rest = &rest[nl + 1..];
+    }
+    current.push_str(rest);
+}
+
+fn push_wrapped_line(line: &str, out: &mut Vec<String>) {
+    if line.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut start = 0;
+    while start < line.len() {
+        let end = (start + MAX_INDEXED_LINE_BYTES).min(line.len());
+        let split = if end == line.len() {
+            end
+        } else {
+            let mut boundary = end;
+            while boundary > start && !line.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            if boundary == start {
+                line.ceil_char_boundary(start + 1)
+            } else {
+                boundary
+            }
+        };
+        out.push(line[start..split].to_owned());
+        start = split;
+    }
+}
 
 struct Preview {
     entry: LogEntry,
     stamp: Option<find::Stamp>,
-    offset: u64,
-    more: bool,
-    text: Result<String, String>,
-    parser: Box<PlainText>,
+    content: Result<Rc<LogContent>, String>,
+    viewer_scroll: gpui::UniformListScrollHandle,
+    #[cfg(test)]
+    cached_test_text: Option<String>,
 }
 
 fn check_file(path: &Path) -> std::io::Result<()> {
@@ -45,29 +226,14 @@ fn check_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_page(
-    path: &Path,
-    offset: u64,
-    parser: &mut PlainText,
-    resume: bool,
-) -> std::io::Result<(String, bool)> {
-    check_file(path)?;
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    let mut bytes = [0; PAGE_BYTES as usize];
-    // A raw control string can span arbitrarily many pages. Keep the parser
-    // when moving forward and rebuild from the known initial state on rewind.
-    if resume {
-        file.seek(SeekFrom::Start(offset))?;
+fn format_byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
     } else {
-        for _ in 0..offset / PAGE_BYTES {
-            file.read_exact(&mut bytes)?;
-            parser.feed(&bytes);
-        }
+        format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
-    let count = len.saturating_sub(offset).min(PAGE_BYTES) as usize;
-    file.read_exact(&mut bytes[..count])?;
-    Ok((parser.feed(&bytes[..count]), len > offset + PAGE_BYTES))
 }
 
 enum Page {
@@ -90,8 +256,6 @@ enum Action {
     Open,
     Reveal,
     Forget,
-    Previous,
-    Next,
 }
 
 struct LogTarget {
@@ -111,8 +275,8 @@ pub(super) struct LogBrowser {
     logs: SessionLogs,
     cursor: usize,
     page: Page,
+    list_scroll: gpui::UniformListScrollHandle,
     scroll: gpui::ScrollHandle,
-    reveal: std::rc::Rc<std::cell::Cell<bool>>,
     button: Option<Action>,
 }
 
@@ -145,12 +309,6 @@ impl LogBrowser {
                     actions.push(Action::Filter);
                 }
                 actions.push(Action::Options);
-                if self.cursor >= PAGE_ROWS {
-                    actions.push(Action::Previous);
-                }
-                if (self.cursor / PAGE_ROWS + 1) * PAGE_ROWS < self.filtered().count() {
-                    actions.push(Action::Next);
-                }
             }
             Page::Options => {
                 actions.extend([
@@ -168,13 +326,7 @@ impl LogBrowser {
                     actions.extend([Action::EndFind, Action::Back]);
                     return actions;
                 }
-                if preview.offset > 0 {
-                    actions.push(Action::Previous);
-                }
-                if preview.more {
-                    actions.push(Action::Next);
-                }
-                if preview.text.is_ok() {
+                if preview.content.is_ok() {
                     actions.extend([Action::Find, Action::Open, Action::Reveal]);
                 }
                 actions.push(Action::Forget);
@@ -184,29 +336,20 @@ impl LogBrowser {
         actions
     }
 
-    fn preview(&mut self, entry: LogEntry, offset: u64) {
-        let (mut parser, resume) = match &mut self.page {
-            Page::Preview(previous)
-                if previous.entry.path == entry.path
-                    && previous.text.is_ok()
-                    && previous.offset + PAGE_BYTES == offset =>
-            {
-                (std::mem::take(&mut previous.parser), true)
-            }
-            _ => (Box::default(), false),
-        };
+    fn preview(&mut self, entry: LogEntry) {
         let stamp = find::Stamp::at(&entry.path);
-        let (text, more) = match read_page(&entry.path, offset, &mut parser, resume) {
-            Ok((text, more)) => (Ok(text), more),
-            Err(error) => (Err(error.to_string()), false),
-        };
+        let content = LogContent::open(&entry.path)
+            .map(Rc::new)
+            .map_err(|error| error.to_string());
+        #[cfg(test)]
+        let cached_test_text = content.as_ref().ok().map(|c| c.joined_preview_for_test());
         self.page = Page::Preview(Box::new(Preview {
             entry,
             stamp,
-            offset,
-            more,
-            text,
-            parser,
+            content,
+            viewer_scroll: gpui::UniformListScrollHandle::new(),
+            #[cfg(test)]
+            cached_test_text,
         }));
         self.scroll.set_offset(Default::default());
         self.button = None;
@@ -224,7 +367,8 @@ impl LogBrowser {
         self.end_find();
         self.page = Page::List;
         self.button = None;
-        self.reveal.set(true);
+        self.list_scroll
+            .scroll_to_item(self.cursor, gpui::ScrollStrategy::Center);
         self.scroll.set_offset(Default::default());
     }
 }
@@ -420,7 +564,9 @@ impl ShelluneView {
                     browser.query = query;
                     browser.cursor = 0;
                     browser.button = None;
-                    browser.scroll.set_offset(Default::default());
+                    browser
+                        .list_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
                     cx.notify();
                 }
             }
@@ -446,8 +592,8 @@ impl ShelluneView {
             logs,
             cursor: 0,
             page: Page::List,
+            list_scroll: gpui::UniformListScrollHandle::new(),
             scroll: gpui::ScrollHandle::new(),
-            reveal: Default::default(),
             button: None,
         });
         if current != crate::app::nav::Destination::Logs {
@@ -461,7 +607,7 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn log_preview_unavailable_for_test(&self) -> bool {
         self.log_browser.as_ref().is_some_and(|browser| {
-            matches!(&browser.page, Page::Preview(p) if p.text.is_err())
+            matches!(&browser.page, Page::Preview(p) if p.content.is_err())
                 && !browser
                     .actions()
                     .iter()
@@ -509,14 +655,49 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn log_line_count_for_test(&self) -> Option<usize> {
+        let browser = self.log_browser.as_ref()?;
+        let Page::Preview(preview) = &browser.page else {
+            return None;
+        };
+        preview.content.as_ref().ok().map(|c| c.line_count())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn log_find_open_for_test(&self) -> bool {
+        self.log_browser
+            .as_ref()
+            .is_some_and(|browser| browser.find.is_some())
+    }
+
+    #[cfg(test)]
     pub(crate) fn session_logs_for_test(&self) -> Option<(usize, Option<&str>)> {
         let browser = self.log_browser.as_ref()?;
         let text = if let Page::Preview(preview) = &browser.page {
-            Some(preview.text.as_deref().unwrap_or_else(|e| e.as_str()))
+            Some(match &preview.content {
+                Ok(_) => preview.cached_test_text.as_deref().unwrap_or(""),
+                Err(err) => err.as_str(),
+            })
         } else {
             None
         };
         Some((browser.filtered().count(), text))
+    }
+
+    /// Layered Escape handler invoked by `dismiss_window_overlay` below floating menus,
+    /// popovers, bottom drawer, and left-sidebar overlay (T2-A2 review fix, R2, R4).
+    pub(super) fn escape_session_logs(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(browser) = self.log_browser.as_ref() else {
+            return false;
+        };
+        if browser.find.is_some() {
+            self.session_log_action(Action::EndFind, cx);
+        } else if !matches!(browser.page, Page::List) {
+            self.session_log_action(Action::Back, cx);
+        } else {
+            self.close_session_logs(cx);
+        }
+        true
     }
 
     pub(super) fn close_session_logs(&mut self, cx: &mut Context<Self>) {
@@ -570,9 +751,19 @@ impl ShelluneView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |view, cx| {
-                if let Some(find) = view.log_browser.as_mut().and_then(|b| b.find.as_mut())
+                if let Some(browser) = view.log_browser.as_mut()
+                    && let Some(find) = browser.find.as_mut()
                     && Arc::ptr_eq(&token, &find.cancel)
                 {
+                    if let Ok(Some(hit)) = &result
+                        && let Page::Preview(preview) = &browser.page
+                        && let Ok(content) = &preview.content
+                    {
+                        let target_line = content.line_for_page(hit.page);
+                        preview
+                            .viewer_scroll
+                            .scroll_to_item(target_line, gpui::ScrollStrategy::Center);
+                    }
                     find.result = Some(result);
                     cx.notify();
                 }
@@ -590,17 +781,12 @@ impl ShelluneView {
         match action {
             Action::Find => {
                 if browser.find.is_some()
-                    || !matches!(&browser.page, Page::Preview(p) if p.text.is_ok())
+                    || !matches!(&browser.page, Page::Preview(p) if p.content.is_ok())
                 {
                     return;
                 }
-                let prompt = if self.workspace.locale() == copy::Locale::Chinese {
-                    "查找正文"
-                } else {
-                    "Find in log"
-                };
                 let field = cx.new(|cx| {
-                    let mut field = TextField::new(prompt, cx);
+                    let mut field = TextField::new(strings.find_button, cx);
                     field.set_clearable(true, cx);
                     field.set_clear_on_escape(false, cx);
                     field.set_leading_icon(Icon::Search, cx);
@@ -672,25 +858,6 @@ impl ShelluneView {
                 .detach();
             }
             Action::Format(raw) => self.update_session_logs(|logs| logs.raw = raw, cx),
-            Action::Previous | Action::Next => {
-                let next = action == Action::Next;
-                if let Page::Preview(preview) = &browser.page {
-                    let offset = if next {
-                        preview.offset + PAGE_BYTES
-                    } else {
-                        preview.offset.saturating_sub(PAGE_BYTES)
-                    };
-                    browser.preview(preview.entry.clone(), offset);
-                } else {
-                    let offset = browser.cursor / PAGE_ROWS * PAGE_ROWS;
-                    browser.cursor = if next {
-                        offset + PAGE_ROWS
-                    } else {
-                        offset.saturating_sub(PAGE_ROWS)
-                    };
-                    browser.scroll.set_offset(Default::default());
-                }
-            }
             Action::Open | Action::Reveal | Action::Forget => {
                 let Page::Preview(preview) = &browser.page else {
                     return;
@@ -730,7 +897,7 @@ impl ShelluneView {
         let entry = browser.filtered().nth(index).cloned();
         if let Some(entry) = entry {
             browser.cursor = index;
-            browser.preview(entry, 0);
+            browser.preview(entry);
             self.field_focus_pending = Some(self.root_focus.clone());
             cx.notify();
         }
@@ -750,16 +917,19 @@ impl ShelluneView {
         };
         let list = matches!(browser.page, Page::List);
         let key = event.keystroke.key.as_str();
+        // Escape is intentionally NOT consumed here so `dismiss_window_overlay` handles
+        // floating menus, popovers, bottom drawer, and left-sidebar overlay before
+        // stepping through `Destination::Logs` (EndFind -> Back -> close_session_logs).
+        if key == "escape" {
+            return false;
+        }
         match key {
-            "escape" if browser.find.is_some() => self.session_log_action(Action::EndFind, cx),
             "f" if event.keystroke.modifiers.secondary()
                 && event.keystroke.modifiers.number_of_modifiers() == 1
                 && matches!(browser.page, Page::Preview(_)) =>
             {
-                self.session_log_action(Action::Find, cx)
+                self.session_log_action(Action::Find, cx);
             }
-            "escape" if list => self.close_session_logs(cx),
-            "escape" => self.session_log_action(Action::Back, cx),
             "tab" => {
                 let buttons = browser.actions();
                 let index = browser
@@ -798,11 +968,9 @@ impl ShelluneView {
                     (browser.cursor + 1).min(count.saturating_sub(1))
                 };
                 browser.button = None;
-                if browser.cursor.is_multiple_of(PAGE_ROWS) {
-                    browser.scroll.set_offset(Default::default());
-                } else {
-                    browser.reveal.set(true);
-                }
+                browser
+                    .list_scroll
+                    .scroll_to_item(browser.cursor, gpui::ScrollStrategy::Center);
                 cx.notify();
             }
             "pageup" | "pagedown" | "up" | "down" => {
@@ -820,8 +988,8 @@ impl ShelluneView {
         true
     }
 
-    /// Renders the non-blocking Session Logs workspace (`Destination::Logs`) inside the
-    /// workspace inset sheet without blocking other tabs or sidebar navigation (R2).
+    /// Renders the non-blocking Session Logs workspace (`Destination::Logs`) with a
+    /// virtualized `uniform_list` catalog and continuous line-indexed viewer (R2, R4).
     pub(super) fn session_logs_workspace_page(
         &self,
         _window: &Window,
@@ -863,15 +1031,6 @@ impl ShelluneView {
             cx,
             Self::close_session_logs,
         );
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .px(metrics.space(spacing::BASE))
-            .pb(metrics.space(spacing::SNUG))
-            .gap(metrics.space(spacing::TIGHT));
         let muted = theme::swatch(palette::TEXT_SECONDARY);
         let caption = || {
             div()
@@ -881,29 +1040,12 @@ impl ShelluneView {
         };
         let mut footer = components::modal_footer(metrics);
         let actions = browser.actions();
-        let zh = self.workspace.locale() == copy::Locale::Chinese;
         let button = |action: Action| {
             let (id, label, active) = match action {
-                Action::Find => (
-                    "logs.find",
-                    if zh { "查找正文" } else { "Find in log" },
-                    false,
-                ),
-                Action::EndFind => (
-                    "logs.end_find",
-                    if zh { "取消查找" } else { "Cancel search" },
-                    false,
-                ),
-                Action::PrevHit => (
-                    "logs.prev_hit",
-                    if zh { "上一处" } else { "Previous match" },
-                    false,
-                ),
-                Action::NextHit => (
-                    "logs.next_hit",
-                    if zh { "下一处" } else { "Next match" },
-                    false,
-                ),
+                Action::Find => ("logs.find", strings.find_button, false),
+                Action::EndFind => ("logs.end_find", strings.find_cancel, false),
+                Action::PrevHit => ("logs.prev_hit", strings.find_prev, false),
+                Action::NextHit => ("logs.next_hit", strings.find_next, false),
                 Action::Filter => (
                     "logs.scope",
                     if browser.filter {
@@ -918,8 +1060,6 @@ impl ShelluneView {
                 Action::ChooseFolder => ("logs.choose", strings.folder, false),
                 Action::Format(false) => ("logs.plain", strings.plain, !browser.logs.raw),
                 Action::Format(true) => ("logs.raw", strings.raw, browser.logs.raw),
-                Action::Previous => ("logs.previous", strings.previous, false),
-                Action::Next => ("logs.next", strings.next, false),
                 Action::Open => ("logs.open", strings.open, false),
                 Action::Reveal => ("logs.reveal", strings.reveal, false),
                 Action::Forget => ("logs.forget", strings.forget, false),
@@ -932,6 +1072,7 @@ impl ShelluneView {
             components::compact_button(label, variant, metrics)
                 .id(id)
                 .debug_selector(move || id.to_owned())
+                .h(metrics.hit_target())
                 .when(browser.button == Some(action), |button| {
                     button
                         .border_1()
@@ -939,13 +1080,16 @@ impl ShelluneView {
                 })
                 .on_click(cx.listener(move |view, _, _, cx| view.session_log_action(action, cx)))
         };
-        match &browser.page {
+
+        let main_content: gpui::AnyElement = match &browser.page {
             Page::List => {
-                let count = browser.filtered().count();
+                let entries: Vec<LogEntry> = browser.filtered().cloned().collect();
+                let count = entries.len();
                 let mut bar = div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .min_w_0()
                     .child(
                         div()
@@ -957,333 +1101,177 @@ impl ShelluneView {
                 if actions.contains(&Action::Filter) {
                     bar = bar.child(button(Action::Filter));
                 }
-                body = body.child(bar.child(button(Action::Options)));
-                if count == 0 {
-                    body = body.child(
-                        caption()
-                            .py(metrics.scale(spacing::LOOSE))
-                            .whitespace_normal()
-                            .child(if browser.logs.entries.is_empty() {
+                bar = bar.child(button(Action::Options));
+
+                let list_area: gpui::AnyElement = if count == 0 {
+                    div()
+                        .id("logs.browser.body")
+                        .debug_selector(|| "logs.browser.body".to_owned())
+                        .flex_1()
+                        .min_h_0()
+                        .py(metrics.space(spacing::LOOSE))
+                        .child(caption().whitespace_normal().child(
+                            if browser.logs.entries.is_empty() {
                                 strings.empty
                             } else {
                                 strings.no_match
-                            }),
-                    );
-                }
-                let first = browser.cursor / PAGE_ROWS * PAGE_ROWS;
-                for (index, entry) in browser.filtered().enumerate().skip(first).take(PAGE_ROWS) {
-                    let (status, tone) = match entry.outcome {
-                        LogOutcome::Saved => (strings.saved, Tone::Positive),
-                        LogOutcome::Partial(_) => (strings.partial, Tone::Warning),
-                        LogOutcome::Failed => (strings.failed, Tone::Danger),
-                        LogOutcome::Unfinished if self.panes.iter().any(|pane| {
-                            matches!(&pane.content, PaneContent::Terminal(terminal) if terminal.read(cx).logging().is_some_and(|(path, _)| path == entry.path))
-                        }) => (ux.terminal_log_indicator, Tone::Accent),
-                        LogOutcome::Unfinished => (strings.unfinished, Tone::Warning),
-                    };
-                    let format = if entry.raw {
-                        strings.raw
-                    } else {
-                        strings.plain
-                    };
-                    let when = crate::app::hosts::format_unix(entry.started_at);
-                    let row_index = index - first;
-                    let selector = format!("logs.row.{row_index}");
-                    let reveal = browser.reveal.clone();
-                    let scroll = browser.scroll.clone();
-                    body = body.child(
-                        div()
-                            .id(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector.clone())
-                            .relative()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .w_full()
-                            .min_w_0()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .p(metrics.space(spacing::TIGHT))
-                            .rounded(metrics.radius_medium())
-                            .cursor_pointer()
-                            .hover(|row| row.bg(theme::swatch(palette::SURFACE_HOVER)))
-                            .when(index == browser.cursor, |row| {
-                                row.bg(theme::swatch(palette::SURFACE_SELECTED)).child(
-                                    gpui::canvas(
-                                        move |bounds, window, _cx| {
-                                            let area = scroll.bounds();
-                                            if area.size.height <= px(0.0) || !reveal.replace(false)
-                                            {
-                                                return;
-                                            }
-                                            let delta = (area.top() - bounds.top()).max(px(0.0))
-                                                - (bounds.bottom() - area.bottom()).max(px(0.0));
-                                            if delta != px(0.0) {
-                                                let mut offset = scroll.offset();
-                                                offset.y += delta;
-                                                scroll.set_offset(offset);
-                                                window.refresh();
-                                            }
-                                        },
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .inset_0(),
-                                )
+                            },
+                        ))
+                        .into_any_element()
+                } else {
+                    let entries_rc = Rc::new(entries);
+                    let cursor = browser.cursor;
+                    let active_paths: Rc<std::collections::HashSet<PathBuf>> = Rc::new(
+                        self.panes
+                            .iter()
+                            .filter_map(|pane| match &pane.content {
+                                PaneContent::Terminal(terminal) => terminal
+                                    .read(cx)
+                                    .logging()
+                                    .map(|(path, _)| path.to_path_buf()),
+                                _ => None,
                             })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(metrics.medium_weight())
-                                            .child(entry.source.clone()),
-                                    )
-                                    .child(
-                                        caption()
-                                            .font_family(terminal::monospace_family())
-                                            .truncate()
-                                            .child(entry.target.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_none()
-                                    .items_end()
-                                    .child(
-                                        caption()
-                                            .whitespace_nowrap()
-                                            .debug_selector(move || {
-                                                format!("logs.time.{row_index}")
-                                            })
-                                            .child(when),
-                                    )
-                                    .child(caption().whitespace_nowrap().child(format)),
-                            )
-                            .child(components::chip(status, tone, metrics))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.preview_session_log(index, cx)
-                            })),
+                            .collect(),
                     );
-                }
-                footer = footer.child(caption().whitespace_nowrap().mr_auto().child(format!(
-                    "{} · {}/{}",
-                    strings.local,
-                    first / PAGE_ROWS + 1,
-                    count.div_ceil(PAGE_ROWS).max(1)
-                )));
-                for action in [Action::Previous, Action::Next] {
-                    if actions.contains(&action) {
-                        footer = footer.child(button(action));
-                    }
-                }
+                    let list = gpui::uniform_list(
+                        "logs.catalog.list",
+                        count,
+                        cx.processor(move |_view, range: Range<usize>, _window, cx| {
+                            let entries_rc = entries_rc.clone();
+                            let active_paths = active_paths.clone();
+                            range
+                                .map(move |index| {
+                                    let entry = &entries_rc[index];
+                                    let (status, tone) = match entry.outcome {
+                                        LogOutcome::Saved => (strings.saved, Tone::Positive),
+                                        LogOutcome::Partial(_) => (strings.partial, Tone::Warning),
+                                        LogOutcome::Failed => (strings.failed, Tone::Danger),
+                                        LogOutcome::Unfinished
+                                            if active_paths.contains(&entry.path) =>
+                                        {
+                                            (ux.terminal_log_indicator, Tone::Accent)
+                                        }
+                                        LogOutcome::Unfinished => {
+                                            (strings.unfinished, Tone::Warning)
+                                        }
+                                    };
+                                    let format = if entry.raw {
+                                        strings.raw
+                                    } else {
+                                        strings.plain
+                                    };
+                                    let when = crate::app::hosts::format_unix(entry.started_at);
+                                    let selector = format!("logs.row.{index}");
+                                    div()
+                                        .id(SharedString::from(selector.clone()))
+                                        .debug_selector(move || selector.clone())
+                                        .flex()
+                                        .items_center()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(metrics.space(spacing::TIGHT))
+                                        .p(metrics.space(spacing::TIGHT))
+                                        .rounded(metrics.radius_medium())
+                                        .cursor_pointer()
+                                        .hover(|row| row.bg(theme::swatch(palette::SURFACE_HOVER)))
+                                        .when(index == cursor, |row| {
+                                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .font_weight(metrics.medium_weight())
+                                                        .child(entry.source.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(metrics.caption_size())
+                                                        .text_color(muted)
+                                                        .font_family(terminal::monospace_family())
+                                                        .truncate()
+                                                        .child(entry.target.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .flex_none()
+                                                .items_end()
+                                                .child(
+                                                    div()
+                                                        .text_size(metrics.caption_size())
+                                                        .text_color(muted)
+                                                        .whitespace_nowrap()
+                                                        .debug_selector(move || {
+                                                            format!("logs.time.{index}")
+                                                        })
+                                                        .child(when),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(metrics.caption_size())
+                                                        .text_color(muted)
+                                                        .whitespace_nowrap()
+                                                        .child(format),
+                                                ),
+                                        )
+                                        .child(components::chip(status, tone, metrics))
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.preview_session_log(index, cx)
+                                        }))
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(browser.list_scroll.clone())
+                    .flex_1()
+                    .w_full()
+                    .min_h_0();
+                    div()
+                        .id("logs.browser.body")
+                        .debug_selector(|| "logs.browser.body".to_owned())
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(list)
+                        .into_any_element()
+                };
+
+                footer = footer.child(
+                    caption()
+                        .whitespace_nowrap()
+                        .mr_auto()
+                        .child(format!("{} · {count}", strings.local)),
+                );
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .px(metrics.space(spacing::BASE))
+                    .pb(metrics.space(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(bar)
+                    .child(list_area)
+                    .into_any_element()
             }
             Page::Options => {
                 let path = browser.logs.directory(self.store.root());
-                body = body
-                    .child(
-                        div()
-                            .font_weight(metrics.medium_weight())
-                            .child(strings.options),
-                    )
-                    .child(caption().whitespace_normal().child(strings.privacy))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(metrics.scale(spacing::HALF))
-                            .child(button(Action::Format(false)))
-                            .child(button(Action::Format(true))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                caption()
-                                    .flex_1()
-                                    .whitespace_normal()
-                                    .child(path.display().to_string()),
-                            )
-                            .child(button(Action::ChooseFolder)),
-                    );
                 footer = footer.child(button(Action::Back));
-            }
-            Page::Preview(preview) if browser.find.is_some() => {
-                let find = browser.find.as_ref().unwrap();
-                body = body
-                    .child(caption().truncate().child(format!(
-                        "{} · {}",
-                        preview.entry.source, preview.entry.target
-                    )))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .flex_none()
-                            .h(metrics.control_height())
-                            .debug_selector(|| "logs.find_field".into())
-                            .child(browser.search.clone()),
-                    );
-                let label = match &find.result {
-                    None if find.query.is_empty() => {
-                        if zh {
-                            "仅查找当前记录的可见正文"
-                        } else {
-                            "Search visible text in this log only"
-                        }
-                    }
-                    None => {
-                        if zh {
-                            "正在查找…"
-                        } else {
-                            "Searching…"
-                        }
-                    }
-                    Some(Ok(None)) => {
-                        if zh {
-                            "没有匹配的正文"
-                        } else {
-                            "No matching text"
-                        }
-                    }
-                    Some(Err(find::Failure::Unavailable)) => {
-                        if zh {
-                            "文件已更改或不可用，请重新打开"
-                        } else {
-                            "File changed or unavailable. Reopen the log."
-                        }
-                    }
-                    Some(Err(find::Failure::Interrupted)) => {
-                        if zh {
-                            "读取中断，请重试"
-                        } else {
-                            "Reading interrupted. Try again."
-                        }
-                    }
-                    Some(Ok(Some(_))) => "",
-                };
-                if let Some(Ok(Some(hit))) = &find.result {
-                    let mut row = div()
-                        .flex()
-                        .flex_none()
-                        .h(metrics.compact_control_height())
-                        .items_center()
-                        .gap(metrics.scale(spacing::HALF))
-                        .child(caption().mr_auto().child(format!(
-                            "{} / {} · #{}",
-                            hit.index + 1,
-                            hit.total,
-                            hit.page
-                        )));
-                    if hit.total > 1 {
-                        row = row
-                            .child(button(Action::PrevHit))
-                            .child(button(Action::NextHit));
-                    }
-                    body = body.child(row).child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .p(metrics.space(spacing::TIGHT))
-                            .bg(theme::swatch(palette::CANVAS))
-                            .rounded(metrics.radius_medium())
-                            .text_size(metrics.label_size())
-                            .font_family(terminal::monospace_family())
-                            .whitespace_normal()
-                            .debug_selector(|| "logs.hit".into())
-                            .child(components::highlighted_text(
-                                hit.text.clone(),
-                                vec![hit.highlight.clone()],
-                            )),
-                    );
-                } else {
-                    body = body.child(
-                        caption()
-                            .whitespace_normal()
-                            .debug_selector(|| "logs.find_status".into())
-                            .child(label),
-                    );
-                }
-                footer = footer
-                    .child(button(Action::Back))
-                    .child(button(Action::EndFind));
-            }
-            Page::Preview(preview) => {
-                if preview.text.is_ok() {
-                    body = body.child(div().flex().child(button(Action::Find)));
-                }
-                let location = preview.entry.path.display().to_string();
-                body = body
-                    .child(
-                        div()
-                            .w_full()
-                            .whitespace_normal()
-                            .font_weight(metrics.medium_weight())
-                            .debug_selector(|| "logs.source".into())
-                            .child(preview.entry.source.clone()),
-                    )
-                    .child(
-                        caption()
-                            .w_full()
-                            .whitespace_normal()
-                            .font_family(terminal::monospace_family())
-                            .debug_selector(|| "logs.target".into())
-                            .child(preview.entry.target.clone()),
-                    )
-                    .child(caption().w_full().whitespace_normal().child(location));
-                if preview.more || preview.offset != 0 {
-                    let mut pages = div()
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::HALF))
-                        .child(caption().child(format!("#{}", preview.offset / PAGE_BYTES + 1)));
-                    for action in [Action::Previous, Action::Next] {
-                        if actions.contains(&action) {
-                            pages = pages.child(button(action));
-                        }
-                    }
-                    body = body.child(pages);
-                }
-                let text = match &preview.text {
-                    Ok(text) if text.is_empty() => strings.no_output.to_owned(),
-                    Ok(text) => text.clone(),
-                    Err(error) => format!("{} · {error}", strings.unavailable),
-                };
-                body = body.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .p(metrics.space(spacing::TIGHT))
-                        .bg(theme::swatch(palette::CANVAS))
-                        .rounded(metrics.radius_medium())
-                        .text_size(metrics.label_size())
-                        .font_family(terminal::monospace_family())
-                        .whitespace_normal()
-                        .debug_selector(|| "logs.preview".into())
-                        .child(text),
-                );
-                for action in [Action::Back, Action::Forget, Action::Reveal, Action::Open] {
-                    if actions.contains(&action) {
-                        footer = footer.child(button(action));
-                    }
-                }
-            }
-        }
-        let scroll_body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .child(
                 div()
                     .id("logs.browser.body")
                     .debug_selector(|| "logs.browser.body".to_owned())
@@ -1295,9 +1283,297 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .children(subtitle)
-                    .child(body),
-            );
+                    .px(metrics.space(spacing::BASE))
+                    .pb(metrics.space(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        div()
+                            .font_weight(metrics.medium_weight())
+                            .child(strings.options),
+                    )
+                    .child(caption().whitespace_normal().child(strings.privacy))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(metrics.space(spacing::HALF))
+                            .child(button(Action::Format(false)))
+                            .child(button(Action::Format(true))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .child(
+                                caption()
+                                    .flex_1()
+                                    .whitespace_normal()
+                                    .child(path.display().to_string()),
+                            )
+                            .child(button(Action::ChooseFolder)),
+                    )
+                    .into_any_element()
+            }
+            Page::Preview(preview) => {
+                let mut container = div()
+                    .id("logs.browser.body")
+                    .debug_selector(|| "logs.browser.body".to_owned())
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .px(metrics.space(spacing::BASE))
+                    .pb(metrics.space(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT));
+
+                if let Some(find) = &browser.find {
+                    container = container
+                        .child(caption().truncate().child(format!(
+                            "{} · {}",
+                            preview.entry.source, preview.entry.target
+                        )))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .flex_none()
+                                .h(metrics.control_height())
+                                .debug_selector(|| "logs.find_field".into())
+                                .child(browser.search.clone()),
+                        );
+                    let label = match &find.result {
+                        None if find.query.is_empty() => strings.find_hint,
+                        None => strings.find_searching,
+                        Some(Ok(None)) => strings.find_no_match,
+                        Some(Err(find::Failure::Unavailable)) => strings.find_unavailable,
+                        Some(Err(find::Failure::Interrupted)) => strings.find_interrupted,
+                        Some(Ok(Some(_))) => "",
+                    };
+                    if let Some(Ok(Some(hit))) = &find.result {
+                        let mut row = div()
+                            .flex()
+                            .flex_none()
+                            .min_h(metrics.hit_target())
+                            .items_center()
+                            .gap(metrics.space(spacing::HALF))
+                            .child(caption().mr_auto().child(format!(
+                                "{} / {} · #{}",
+                                hit.index + 1,
+                                hit.total,
+                                hit.page
+                            )));
+                        if hit.total > 1 {
+                            row = row
+                                .child(button(Action::PrevHit))
+                                .child(button(Action::NextHit));
+                        }
+                        container = container.child(row).child(
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .min_w_0()
+                                .max_h(metrics.scale(HIT_CARD_MAX_HEIGHT))
+                                .overflow_hidden()
+                                .p(metrics.space(spacing::TIGHT))
+                                .bg(theme::swatch(palette::CANVAS))
+                                .border_1()
+                                .border_color(theme::swatch(palette::ACCENT))
+                                .rounded(metrics.radius_medium())
+                                .text_size(metrics.label_size())
+                                .font_family(terminal::monospace_family())
+                                .whitespace_normal()
+                                .debug_selector(|| "logs.hit".into())
+                                .child(components::highlighted_text(
+                                    hit.text.clone(),
+                                    vec![hit.highlight.clone()],
+                                )),
+                        );
+                    } else {
+                        container = container.child(
+                            caption()
+                                .flex_none()
+                                .whitespace_normal()
+                                .debug_selector(|| "logs.find_status".into())
+                                .child(label),
+                        );
+                    }
+                    footer = footer
+                        .child(button(Action::Back))
+                        .child(button(Action::EndFind));
+                } else {
+                    let location = preview.entry.path.display().to_string();
+                    let meta_bar = div()
+                        .flex()
+                        .flex_none()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.space(spacing::HALF))
+                                .when(preview.content.is_ok(), |bar| {
+                                    bar.child(button(Action::Find))
+                                })
+                                .when_some(preview.content.as_ref().ok(), |bar, content| {
+                                    let lines_chip = copy::fill(
+                                        strings.lines_count,
+                                        &[("lines", &content.line_count().to_string())],
+                                    );
+                                    bar.child(components::chip(
+                                        SharedString::from(lines_chip),
+                                        Tone::Neutral,
+                                        metrics,
+                                    ))
+                                    .child(components::chip(
+                                        SharedString::from(format_byte_size(content.file_len())),
+                                        Tone::Neutral,
+                                        metrics,
+                                    ))
+                                }),
+                        );
+                    container = container
+                        .child(meta_bar)
+                        .child(
+                            div()
+                                .flex_none()
+                                .w_full()
+                                .whitespace_normal()
+                                .font_weight(metrics.medium_weight())
+                                .debug_selector(|| "logs.source".into())
+                                .child(preview.entry.source.clone()),
+                        )
+                        .child(
+                            caption()
+                                .flex_none()
+                                .w_full()
+                                .whitespace_normal()
+                                .font_family(terminal::monospace_family())
+                                .debug_selector(|| "logs.target".into())
+                                .child(preview.entry.target.clone()),
+                        )
+                        .child(caption().flex_none().w_full().truncate().child(location));
+                    for action in [Action::Back, Action::Forget, Action::Reveal, Action::Open] {
+                        if actions.contains(&action) {
+                            footer = footer.child(button(action));
+                        }
+                    }
+                }
+
+                // Continuous line-indexed virtualized viewer (`uniform_list`).
+                let viewer: Div = match &preview.content {
+                    Err(error) => div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .p(metrics.space(spacing::TIGHT))
+                        .bg(theme::swatch(palette::CANVAS))
+                        .rounded(metrics.radius_medium())
+                        .text_size(metrics.label_size())
+                        .font_family(terminal::monospace_family())
+                        .whitespace_normal()
+                        .debug_selector(|| "logs.preview".into())
+                        .child(format!("{} · {error}", strings.unavailable)),
+                    Ok(content) if content.line_count() == 0 => div()
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .p(metrics.space(spacing::TIGHT))
+                        .bg(theme::swatch(palette::CANVAS))
+                        .rounded(metrics.radius_medium())
+                        .text_size(metrics.label_size())
+                        .text_color(muted)
+                        .debug_selector(|| "logs.preview".into())
+                        .child(strings.viewer_empty),
+                    Ok(content) => {
+                        let line_count = content.line_count();
+                        let content_rc = content.clone();
+                        let active_query = browser
+                            .find
+                            .as_ref()
+                            .map(|f| f.query.clone())
+                            .unwrap_or_default();
+                        let viewer_list = gpui::uniform_list(
+                            "logs.viewer.list",
+                            line_count,
+                            cx.processor(move |_view, range: Range<usize>, _window, _cx| {
+                                let lines = content_rc.read_range(range.clone());
+                                let query = active_query.as_str();
+                                lines
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(offset, text)| {
+                                        let line_no = range.start + offset + 1;
+                                        let matches = find_literal_ranges(&text, query);
+                                        let line_body: gpui::AnyElement = if matches.is_empty() {
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(SharedString::from(text))
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(components::highlighted_text(text, matches))
+                                                .into_any_element()
+                                        };
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap(metrics.space(spacing::TIGHT))
+                                            .px(metrics.space(spacing::TIGHT))
+                                            .font_family(terminal::monospace_family())
+                                            .text_size(metrics.caption_size())
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(metrics.scale(LINE_GUTTER_WIDTH))
+                                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                                    .child(SharedString::from(format!(
+                                                        "{line_no}"
+                                                    ))),
+                                            )
+                                            .child(line_body)
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(preview.viewer_scroll.clone())
+                        .flex_1()
+                        .w_full()
+                        .min_h_0();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .py(metrics.space(spacing::HAIRLINE))
+                            .bg(theme::swatch(palette::CANVAS))
+                            .border_1()
+                            .border_color(theme::swatch(palette::BORDER))
+                            .rounded(metrics.radius_medium())
+                            .debug_selector(|| "logs.preview".into())
+                            .child(viewer_list)
+                    }
+                };
+                container.child(viewer).into_any_element()
+            }
+        };
+
         let surface = div()
             .flex()
             .flex_col()
@@ -1316,10 +1592,26 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .child(header)
+                    .children(subtitle)
                     .children(self.log_notices(browser.opened_after_toast)),
             )
-            .child(scroll_body)
+            .child(main_content)
             .child(footer.flex_none().w_full());
         super::workspace_inset_sheet(surface, true, Some("logs.workspace.sheet"), metrics)
     }
+}
+
+fn find_literal_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(query) {
+        let abs = start + pos;
+        let end = abs + query.len();
+        ranges.push(abs..end);
+        start = end;
+    }
+    ranges
 }
