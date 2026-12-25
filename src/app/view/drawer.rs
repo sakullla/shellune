@@ -152,6 +152,8 @@ impl ShelluneView {
                 self.watch_files(cx);
             }
             self.sync_session_side_panel_from_dock();
+        } else if self.files_in_bottom_drawer {
+            self.file_bookmarks = None;
         }
         self.remember_tool_focus_pending = true;
         self.bottom_drawer.open_tab(tab);

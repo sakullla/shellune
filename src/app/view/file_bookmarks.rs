@@ -222,10 +222,12 @@ impl ShelluneView {
 
     pub(super) fn close_file_bookmarks(&mut self, cx: &mut Context<Self>) {
         if let Some(dialog) = self.file_bookmarks.take() {
-            self.field_focus_pending = None;
-            self.restore_focus_pending = true;
-            if self.active == Some(dialog.session) && self.files.is_open(dialog.session) {
-                self.restore_files_focus(dialog.source, cx);
+            if !self.has_blocking_modal(cx) {
+                self.field_focus_pending = None;
+                self.restore_focus_pending = true;
+                if self.active == Some(dialog.session) && self.files.is_open(dialog.session) {
+                    self.restore_files_focus(dialog.source, cx);
+                }
             }
             cx.notify();
         }

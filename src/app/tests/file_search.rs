@@ -1126,3 +1126,115 @@ async fn t5_a2_p3_multi_tab_inline_search_preserves_per_session_subscriptions(
         "session 1 inline remote search must keep live debounced typing active after opening search in session 2"
     );
 }
+
+#[gpui::test]
+async fn t5_a3_p2_bookmarks_popover_respects_blocking_modals_and_sftp_close(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let remote = open_files(vcx, &view, id);
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // 1. Open path-bar bookmarks popover, then open a blocking modal (Quick Connect).
+    //    Escape must dismiss Quick Connect first without letting bookmarks steal Escape
+    //    or focus behind the modal scrim.
+    click(vcx, "files.bookmarks");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
+
+    click(vcx, "header.primary");
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "menu.quick");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.update(|_, app| view.read(app).quick_open_for_test())
+            && vcx.debug_bounds("quick.address").is_some(),
+        "Quick Connect blocking modal must be open"
+    );
+    assert!(vcx.update(|_, app| view.read(app).has_blocking_modal(app)));
+
+    press_key(vcx, "escape");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_, app| view.read(app).quick_open_for_test()),
+        "Escape must close the blocking Quick Connect modal before background bookmarks popover"
+    );
+    assert!(!vcx.update(|_, app| view.read(app).has_blocking_modal(app)));
+    assert!(
+        vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()),
+        "background bookmarks popover stays untouched while the modal consumed Escape"
+    );
+
+    // Next Escape dismisses the bookmarks popover itself while keeping SFTP open.
+    press_key(vcx, "escape");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(!vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
+    assert!(vcx.update(|_, app| view.read(app).files_open_for_test(id)));
+
+    // 2. Re-open bookmarks, move focus onto SFTP filter field (outside popover),
+    //    and press Escape: escape_files_inner_layer dismisses bookmarks without closing SFTP.
+    click(vcx, "files.bookmarks");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
+    click(vcx, "files.filter");
+    vcx.run_until_parked();
+    redraw(vcx);
+    press_key(vcx, "escape");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()),
+        "Escape inside SFTP closes active-session bookmarks via escape_files_inner_layer"
+    );
+    assert!(
+        vcx.update(|_, app| view.read(app).files_open_for_test(id)),
+        "dismissing bookmarks via escape_files_inner_layer must keep SFTP open"
+    );
+
+    // 3. Closing SFTP in Right Dock clears any open file_bookmarks state cleanly.
+    click(vcx, "files.bookmarks");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
+    click(vcx, "files.close");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(!vcx.update(|_, app| view.read(app).files_open_for_test(id)));
+    assert!(
+        !vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()),
+        "closing SFTP in Right Dock must clear file_bookmarks"
+    );
+
+    // 4. Re-open SFTP, dock it into Bottom Drawer, open bookmarks, then close Bottom Drawer:
+    //    closing the Bottom Drawer must also clear file_bookmarks.
+    click(vcx, "session.files");
+    vcx.run_until_parked();
+    remote.reply(requested(&remote, "/home/deploy"), "/home/deploy", &[]);
+    pump_files(vcx, &view);
+    redraw(vcx);
+    click(vcx, "files.dock.toggle");
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "files.bookmarks");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
+    click(vcx, "drawer.close");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(!vcx.update(|_, app| view.read(app).bottom_drawer_open_for_test()));
+    assert!(!vcx.update(|_, app| view.read(app).files_open_for_test(id)));
+    assert!(
+        !vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()),
+        "closing Bottom Drawer hosting SFTP must clear file_bookmarks"
+    );
+}

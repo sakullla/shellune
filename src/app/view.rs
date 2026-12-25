@@ -22522,10 +22522,6 @@ impl ShelluneView {
             self.close_palette(window, cx);
             return true;
         }
-        if self.file_bookmarks.is_some() && !self.active_pane_owns_focus(window, cx) {
-            self.close_file_bookmarks(cx);
-            return true;
-        }
         // The clear-text question before a Telnet connection: whatever the window
         // draws above it - a sync or update question, a vault or backup dialog, a
         // menu or a picker - closes first, top down in the order it is drawn; then
@@ -26211,9 +26207,19 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Dismisses one inner SFTP layer (inline rename/delete dialog, inline remote search,
-    /// focused transfer detail, or non-empty column filter) without closing SFTP itself.
+    /// Dismisses one inner SFTP layer (path-bar bookmarks popover, inline rename/delete dialog,
+    /// inline remote search, focused transfer detail, or non-empty column filter) without
+    /// closing SFTP itself.
     fn escape_files_inner_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(id) = self.active.filter(|id| self.files.is_open(*id))
+            && self
+                .file_bookmarks
+                .as_ref()
+                .is_some_and(|dialog| dialog.session == id)
+        {
+            self.close_file_bookmarks(cx);
+            return true;
+        }
         if self.files_dialog.is_some() {
             self.files_cancel_change(cx);
             return true;
@@ -26554,6 +26560,13 @@ impl ShelluneView {
         self.file_bookmarks.is_some()
     }
 
+    /// Whether the Quick Connect blocking modal is currently open, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn quick_open_for_test(&self) -> bool {
+        self.quick_open
+    }
+
     /// Whether inline remote file search is currently open for `id`, for tests (R6).
     #[cfg(test)]
     #[must_use]
@@ -26609,6 +26622,7 @@ impl ShelluneView {
     /// Drops what the focused layout held for a view that was closed.
     fn files_on_close(&mut self) {
         self.files_focused = false;
+        self.file_bookmarks = None;
     }
 
     /// Whether one column draws its filter row (R14).
@@ -26939,7 +26953,6 @@ impl ShelluneView {
     fn end_files(&mut self, id: SessionId, mode: FilesEndMode, cx: &mut Context<Self>) {
         self.close_files_question(id);
         self.forget_files_filters(id);
-        self.files_on_close();
         if self
             .file_bookmarks
             .as_ref()
@@ -26947,6 +26960,9 @@ impl ShelluneView {
         {
             self.file_bookmarks = None;
             self.restore_focus_pending = true;
+        }
+        if self.active == Some(id) {
+            self.files_on_close();
         }
         self.cancel_pending_previews_for_session(id, cx);
         self.files.detach(id);
@@ -30477,6 +30493,9 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.has_blocking_modal(cx) {
+            return false;
+        }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         // Handle file-specific shortcuts only inside the focused column.
@@ -37838,7 +37857,9 @@ impl Render for ShelluneView {
                 self.files_reveal(source, FilesStop::QuestionLocal, window, cx);
             }
         }
-        if let Some(source) = self.files_panel_focus_pending.take() {
+        if let Some(source) = self.files_panel_focus_pending.take()
+            && !self.has_blocking_modal(cx)
+        {
             let handle = self.files_panel_focus(source).clone();
             if !handle.is_focused(window) {
                 window.focus(&handle);
