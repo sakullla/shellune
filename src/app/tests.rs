@@ -20078,6 +20078,12 @@ async fn switching_protocols_keeps_the_open_dialog_in_place(cx: &mut TestAppCont
     type_into(cx, "hosts.field.name", "kept name");
     type_into(cx, "hosts.field.group", "Prod");
     let settle = |cx: &mut VisualTestContext| {
+        // GPUI's `AnimationElement` tracks elapsed wall-clock time via `Instant::now()`,
+        // not the test executor's virtual clock, so wait past `Enter::Settle` before
+        // redrawing so fast CPUs observe the settled dialog bounds deterministically.
+        std::thread::sleep(
+            crate::app::theme::Enter::Settle.duration() + std::time::Duration::from_millis(20),
+        );
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(1));
         redraw(cx);

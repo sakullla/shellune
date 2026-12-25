@@ -1672,23 +1672,28 @@ mod dial_override_tests {
         assert_eq!(outcome.reached, ProbeStage::Authentication);
         assert_eq!(outcome.failure, Failure::CredentialsRequired);
 
-        // 2. Cancellation interrupts a stalled peer promptly.
-        let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
-        let stall_port = stall_listener.local_addr().expect("addr").port();
-        let _stall_server = std::thread::spawn(move || {
-            if let Ok((_stream, _)) = stall_listener.accept() {
-                std::thread::sleep(Duration::from_secs(5));
-            }
-        });
-        let mut stall_req = ProbeRequest::new(Protocol::Rdp, "127.0.0.1", stall_port);
-        stall_req.timeout = Duration::from_secs(5);
-        let mut stall_handle = probe_rdp(stall_req);
-        std::thread::sleep(Duration::from_millis(50));
-        stall_handle.cancel();
-        let cancelled = stall_handle
-            .recv_timeout(Duration::from_secs(2))
-            .expect("cancelled outcome");
-        assert_eq!(cancelled.failure, Failure::Cancelled);
+        // 2. Cancellation interrupts a stalled peer promptly on both RDP and VNC.
+        for protocol in [Protocol::Rdp, Protocol::Vnc] {
+            let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
+            let stall_port = stall_listener.local_addr().expect("addr").port();
+            let _stall_server = std::thread::spawn(move || {
+                if let Ok((_stream, _)) = stall_listener.accept() {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            let mut stall_req = ProbeRequest::new(protocol, "127.0.0.1", stall_port);
+            stall_req.timeout = Duration::from_secs(5);
+            let mut stall_handle = match protocol {
+                Protocol::Rdp => probe_rdp(stall_req),
+                Protocol::Vnc => probe_vnc(stall_req),
+            };
+            std::thread::sleep(Duration::from_millis(50));
+            stall_handle.cancel();
+            let cancelled = stall_handle
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cancelled outcome");
+            assert_eq!(cancelled.failure, Failure::Cancelled);
+        }
     }
 
     #[test]

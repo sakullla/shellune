@@ -557,19 +557,27 @@ pub(super) fn probe(
         );
     };
     socket.set_nodelay(true).ok();
-    if let Err(error) = socket.set_read_timeout(Some(timeout)) {
-        return crate::ProbeOutcome::failed(
-            crate::ProbeStage::Network,
-            Failure::Connect,
-            error.to_string(),
-            String::new(),
-            None,
-        );
-    }
     let _ = socket.set_write_timeout(Some(timeout));
     control.attach(&socket);
 
-    let mut transport = Transport::Plain(PollingSocket::new(socket));
+    let mut polling = PollingSocket::new(socket);
+    match polling.poll_reads_every(timeout) {
+        Ok(poller) => control.wake_on_cancel(poller),
+        Err(error) => {
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Network,
+                Failure::Connect,
+                error.to_string(),
+                String::new(),
+                None,
+            );
+        }
+    }
+    if control.cancelled() {
+        return crate::ProbeOutcome::cancelled(crate::ProbeStage::Network);
+    }
+
+    let mut transport = Transport::Plain(polling);
     let selected = match wire::negotiate(&mut transport, true) {
         Ok(selected) => selected,
         Err(error) => {

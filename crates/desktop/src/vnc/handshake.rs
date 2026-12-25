@@ -328,6 +328,21 @@ pub(super) fn probe(
         }
     };
     let mut transport = Transport::plain(socket);
+    match transport.poll_reads_every(timeout) {
+        Ok(poller) => control.wake_on_cancel(poller),
+        Err(error) => {
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Network,
+                Failure::Connect,
+                error.to_string(),
+                String::new(),
+                None,
+            );
+        }
+    }
+    if control.cancelled() {
+        return crate::ProbeOutcome::cancelled(crate::ProbeStage::Network);
+    }
     let minor = match version(&mut transport) {
         Ok(minor) => minor,
         Err(ended) => {
