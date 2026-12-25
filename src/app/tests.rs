@@ -16165,6 +16165,7 @@ async fn switching_protocols_does_not_carry_a_password_between_forms(cx: &mut Te
             .map(|draft| draft.text(crate::app::hosts::HostField::Secret).to_owned())
     });
     assert_eq!(ssh_secret, Some(String::new()));
+    click(cx, "hosts.editor.tab.auth");
     type_into(cx, "hosts.field.secret", "ssh-secret");
 
     // And back: the SSH password stays in the form it was typed into.
@@ -23470,6 +23471,7 @@ async fn a_host_password_saved_during_a_sync_is_written_after_it(cx: &mut TestAp
     assert!(sync_finish_held(&view, cx));
 
     fill_new_host(cx);
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "box-password");
     click(cx, "hosts.save");
@@ -23609,6 +23611,7 @@ async fn a_sync_waits_for_the_running_vault_job(cx: &mut TestAppContext) {
         view.update(app, |view, _cx| view.security_hold_finish_for_test(true))
     });
     fill_new_host(cx);
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "box-password");
     click(cx, "hosts.save");
@@ -25937,7 +25940,9 @@ async fn dialog_validation_targets_required_fields_clears_all_borders_and_aborte
         view.update(app, |v, cx| v.edit_saved_connection(target_id, cx));
     });
     cx.run_until_parked();
+    click(cx, "hosts.editor.tab.network");
     type_into(cx, "hosts.field.proxy", "nc %h %p");
+    click(cx, "hosts.editor.tab.auth");
     type_into(cx, "hosts.field.secret", "never-survives-fail-before-dial");
     click(cx, "hosts.save_connect");
     cx.run_until_parked();
@@ -31567,6 +31572,7 @@ async fn host_dialog_agent_forward_defaults_off_shows_warning_and_persists(
     // Turning it off again removes the field from disk for backward compatibility.
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.auth");
     scroll_into_view(
         cx,
         "hosts.editor.body",
@@ -39154,6 +39160,7 @@ async fn t4_pq_key_generation_defaults_to_mldsa44_ed25519_comment_sync_and_two_s
     cx.simulate_input("10.0.50.1");
     click(cx, "hosts.field.user");
     cx.simulate_input("ops");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.managed-key");
     click(cx, "hosts.save");
     cx.run_until_parked();
@@ -46071,6 +46078,7 @@ async fn the_host_dialog_saves_a_login_script_and_triggers_with_the_host(cx: &mu
         view.update(app, |view, cx| view.open_edit_host_for_test(&host, cx));
     });
     cx.run_until_parked();
+    click(cx, "hosts.editor.tab.automation");
     assert!(cx.debug_bounds("hosts.automation.step.1").is_some());
     assert!(cx.debug_bounds("hosts.automation.trigger.0").is_some());
     click(cx, "hosts.automation.trigger.remove.0");

@@ -45,7 +45,7 @@ locale_table! {
         sidebar_favorites_group: "Favorites", "收藏";
         sidebar_ungrouped_group: "Ungrouped", "未分组";
         sidebar_direct_connect: "Connect to {target}", "直连 {target}";
-        sidebar_direct_connect_hint: "Enter to connect · Shift+Enter to split", "回车连接 · Shift+回车分屏";
+        sidebar_direct_connect_hint: "Enter: open · Shift: split right · Alt: split down", "回车打开 · Shift 右分屏 · Alt 下分屏";
         sidebar_recent_group: "Recent", "最近连接";
         sidebar_local_shells_group: "Local shells", "本地 Shell";
         sidebar_all_hosts_group: "Saved hosts", "已保存主机";
@@ -241,6 +241,17 @@ locale_table! {
         host_test_host_key_changed: "Host key changed ({fingerprint}) — possible MITM or host reinstall.", "主机密钥已变更（{fingerprint}）— 可能存在中间人风险或主机重装。";
         host_test_cert_untrusted: "Server certificate is not trusted ({fingerprint}). Not saved to TrustStore.", "服务器证书尚未信任（{fingerprint}），测试不会写入信任库。";
         host_test_cert_changed: "Server certificate changed ({fingerprint}) from the saved pin.", "服务器证书与已保存指纹不符（{fingerprint}）。";
+        host_test_auth_missing_password: "Enter a password or unlock the Vault credential before testing.", "测试前请输入密码，或先解锁保险库凭据。";
+        host_test_auth_missing_key_file: "Select a private key file before testing.", "测试前请先选择私钥文件。";
+        host_test_auth_missing_passphrase: "Enter the private key passphrase before testing.", "测试前请输入私钥口令。";
+        host_test_auth_missing_managed_key: "Select a Vault managed key before testing.", "测试前请先选择保险库托管密钥。";
+        host_test_auth_vault_locked: "Vault is locked. Unlock the Vault to use this stored credential.", "保险库已锁定，请先解锁以使用已保存的凭据。";
+        host_test_auth_vault_missing: "The selected Vault credential is no longer available.", "所选的保险库凭据已不可用。";
+        host_test_auth_jump_hop: "Jump host {name}: {reason}", "跳板机 {name}：{reason}";
+        host_test_proxy_command_skipped: "ProxyCommand not executed during test: {command}", "测试期间不会执行 ProxyCommand：{command}";
+        host_test_fingerprint_unknown: "unknown", "未知";
+        host_test_invalid_serial_target: "Invalid serial port configuration", "无效的串口配置";
+        host_test_timed_out: "Timed out waiting for response", "等待响应超时";
         host_test_non_destructive_note: "Non-destructive check: does not save changes, trust keys, or run startup commands/scripts.", "非破坏性检测：不会保存修改、写入信任库或执行启动命令与脚本。";
     }
 }

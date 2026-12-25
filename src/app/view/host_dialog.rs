@@ -2541,6 +2541,21 @@ impl ShelluneView {
         })
     }
 
+    /// Returns `(status_label, detail)` for one Test Connection stage, for GPUI tests.
+    #[cfg(test)]
+    pub fn host_test_stage_for_test(&self, idx: usize) -> Option<(&'static str, Option<String>)> {
+        let stage = self.host_test_state.as_ref()?.stages.get(idx)?;
+        let status = match stage.status {
+            HostTestStageStatus::Pending => "pending",
+            HostTestStageStatus::Running => "running",
+            HostTestStageStatus::Passed => "passed",
+            HostTestStageStatus::Warning => "warning",
+            HostTestStageStatus::Failed => "failed",
+            HostTestStageStatus::Skipped => "skipped",
+        };
+        Some((status, stage.detail.clone()))
+    }
+
     /// Cancels the in-flight Test Connection and marks the diagnostic panel Cancelled.
     fn cancel_host_connection_test_with_status(&mut self, cx: &mut Context<Self>) {
         let wb = workbench_ux_for(self.workspace.locale());
@@ -2746,18 +2761,45 @@ impl ShelluneView {
             } else {
                 None
             };
-            let auth = remote::stored_auth(&hop_host, secret.as_ref(), self.security.content())
-                .unwrap_or_else(|| {
-                    if let Some(secret) = secret.as_ref() {
-                        shellune_core::AuthMethod::password(secret.expose().to_owned())
-                    } else {
-                        let preferred = hop_host
-                            .identity_file()
-                            .map(|p| vec![p.to_owned()])
-                            .unwrap_or_default();
-                        remote::automatic_auth_with(preferred, Vec::new(), None)
-                    }
-                });
+            let auth =
+                match remote::stored_auth(&hop_host, secret.as_ref(), self.security.content()) {
+                    Some(auth) => auth,
+                    None => match hop_host.auth() {
+                        None => {
+                            let preferred = hop_host
+                                .identity_file()
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .map(|p| vec![p.to_owned()])
+                                .unwrap_or_default();
+                            remote::automatic_auth_with(preferred, Vec::new(), None)
+                        }
+                        Some(kind) => {
+                            let reason = self.missing_ssh_test_auth_diagnostic(
+                                &hop_host,
+                                kind,
+                                secret.as_ref(),
+                            );
+                            let detail = if hop_id == target.id() {
+                                reason
+                            } else {
+                                copy::fill(
+                                    wb.host_test_auth_jump_hop,
+                                    &[("name", hop_host.name()), ("reason", reason.as_str())],
+                                )
+                            };
+                            state.outcome = HostTestOutcome::Failed;
+                            state.stages[0].status = HostTestStageStatus::Skipped;
+                            state.stages[1].status = HostTestStageStatus::Skipped;
+                            state.stages[2].status = HostTestStageStatus::Failed;
+                            state.stages[2].detail = Some(detail);
+                            state.summary = wb.host_test_failed.to_owned();
+                            self.host_test_state = Some(state);
+                            cx.notify();
+                            return;
+                        }
+                    },
+                };
             let known = remote::known_host_key(&trust, &hop_host);
             let known_keys = remote::known_host_keys(&trust, &hop_host);
             let profile = hop_host.effective_security_profile(self.ssh_security_profile());
@@ -2782,6 +2824,8 @@ impl ShelluneView {
                     state.outcome = HostTestOutcome::Failed;
                     state.stages[0].status = HostTestStageStatus::Failed;
                     state.stages[0].detail = Some(msg);
+                    state.stages[1].status = HostTestStageStatus::Skipped;
+                    state.stages[2].status = HostTestStageStatus::Skipped;
                     state.summary = wb.host_test_failed.to_owned();
                     self.host_test_state = Some(state);
                     cx.notify();
@@ -2865,8 +2909,9 @@ impl ShelluneView {
                                 {
                                     let wb = workbench_ux_for(view.workspace.locale());
                                     s.stages[0].status = HostTestStageStatus::Warning;
-                                    s.stages[0].detail = Some(format!(
-                                        "ProxyCommand not executed during test: {command}"
+                                    s.stages[0].detail = Some(copy::fill(
+                                        wb.host_test_proxy_command_skipped,
+                                        &[("command", command.as_str())],
                                     ));
                                     s.stages[1].status = HostTestStageStatus::Skipped;
                                     s.stages[2].status = HostTestStageStatus::Skipped;
@@ -2934,6 +2979,57 @@ impl ShelluneView {
         state.task = Some(task);
         self.host_test_state = Some(state);
         cx.notify();
+    }
+
+    fn missing_ssh_test_auth_diagnostic(
+        &self,
+        host: &HostConfig,
+        kind: shellune_core::AuthMethodKind,
+        secret: Option<&SecretString>,
+    ) -> String {
+        let wb = workbench_ux_for(self.workspace.locale());
+        let vault_unlocked = self.security.content().is_some();
+        let reason = match kind {
+            shellune_core::AuthMethodKind::Password => {
+                if host.credential_id().is_some() {
+                    if vault_unlocked {
+                        wb.host_test_auth_vault_missing
+                    } else {
+                        wb.host_test_auth_vault_locked
+                    }
+                } else {
+                    wb.host_test_auth_missing_password
+                }
+            }
+            shellune_core::AuthMethodKind::KeyFile => wb.host_test_auth_missing_key_file,
+            shellune_core::AuthMethodKind::EncryptedKeyFile => {
+                let has_path = host
+                    .identity_file()
+                    .map(str::trim)
+                    .is_some_and(|p| !p.is_empty());
+                let has_secret = secret.is_some_and(|s| !s.expose().is_empty());
+                if !has_path {
+                    wb.host_test_auth_missing_key_file
+                } else if !has_secret {
+                    wb.host_test_auth_missing_passphrase
+                } else {
+                    wb.host_test_auth_missing_key_file
+                }
+            }
+            shellune_core::AuthMethodKind::ManagedKey => {
+                if host.managed_key_id().is_none() {
+                    wb.host_test_auth_missing_managed_key
+                } else if vault_unlocked {
+                    wb.host_test_auth_vault_missing
+                } else {
+                    wb.host_test_auth_vault_locked
+                }
+            }
+            shellune_core::AuthMethodKind::Auto | shellune_core::AuthMethodKind::Agent => {
+                wb.host_test_failed
+            }
+        };
+        reason.to_owned()
     }
 
     fn finish_ssh_host_test_failure(
@@ -3069,13 +3165,31 @@ impl ShelluneView {
 
         // Optional proxy bridge (dropped automatically when test finishes/cancels).
         let proxy_bridge = if let Some(proxy_cfg) = proxy {
-            let proxy_secret = proxy_cfg.credential_id().and_then(|cid| {
-                self.security
+            let proxy_secret = if let Some(cid) = proxy_cfg.credential_id() {
+                match self
+                    .security
                     .content()
                     .and_then(|v| v.credential(cid))
                     .and_then(|r| r.secret())
                     .cloned()
-            });
+                {
+                    Some(secret) => Some(secret),
+                    None => {
+                        let msg = copy::proxy_for(locale).credential_unavailable.to_owned();
+                        state.outcome = HostTestOutcome::Failed;
+                        state.stages[0].status = HostTestStageStatus::Failed;
+                        state.stages[0].detail = Some(msg);
+                        state.stages[1].status = HostTestStageStatus::Skipped;
+                        state.stages[2].status = HostTestStageStatus::Skipped;
+                        state.summary = wb.host_test_failed.to_owned();
+                        self.host_test_state = Some(state);
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             match crate::app::proxy_bridge::ProxyBridge::open(
                 crate::app::proxy_bridge::BridgeRoute {
                     proxy: proxy_cfg,
@@ -3107,6 +3221,7 @@ impl ShelluneView {
             ProtocolKind::Rdp => shellune_desktop::Protocol::Rdp,
             _ => shellune_desktop::Protocol::Vnc,
         };
+        let had_pin = allowed_pin.is_some();
         let mut req = shellune_desktop::ProbeRequest::new(desktop_proto, address, port);
         req.dial_override = proxy_bridge
             .as_ref()
@@ -3125,7 +3240,6 @@ impl ShelluneView {
 
         let mut handle = shellune_desktop::probe(req);
         let cancel_loop = Arc::clone(&cancel);
-        let had_pin = saved_pin.is_some();
 
         let task = cx.spawn(async move |this, cx| {
             let bridge = proxy_bridge;
@@ -3198,7 +3312,7 @@ impl ShelluneView {
                             .untrusted_certificate
                             .as_ref()
                             .map(|c| c.fingerprint.as_str())
-                            .unwrap_or("unknown");
+                            .unwrap_or(wb.host_test_fingerprint_unknown);
                         state.stages[1].status = if had_pin {
                             HostTestStageStatus::Failed
                         } else {
@@ -3261,7 +3375,7 @@ impl ShelluneView {
                     let _ports = shellune_serial::list_ports();
                     let record = ConnectionRecord::Serial(config);
                     let Some(target) = crate::app::serial::SerialTarget::of_record(&record) else {
-                        return Err("invalid serial target".to_owned());
+                        return Err(wb.host_test_invalid_serial_target.to_owned());
                     };
                     match crate::app::serial::SerialLink::open_for(&target, locale) {
                         Ok(link) => {
@@ -3332,13 +3446,31 @@ impl ShelluneView {
             shellune_telnet::PtySize::new(80, 24),
         );
         if let Some(proxy) = config.proxy() {
-            let secret = proxy.credential_id().and_then(|cid| {
-                self.security
+            let secret = if let Some(cid) = proxy.credential_id() {
+                match self
+                    .security
                     .content()
                     .and_then(|v| v.credential(cid))
                     .and_then(|r| r.secret())
                     .cloned()
-            });
+                {
+                    Some(secret) => Some(secret),
+                    None => {
+                        let msg = copy::proxy_for(locale).credential_unavailable.to_owned();
+                        state.outcome = HostTestOutcome::Failed;
+                        state.stages[0].status = HostTestStageStatus::Failed;
+                        state.stages[0].detail = Some(msg);
+                        state.stages[1].status = HostTestStageStatus::Skipped;
+                        state.stages[2].status = HostTestStageStatus::Skipped;
+                        state.summary = wb.host_test_failed.to_owned();
+                        self.host_test_state = Some(state);
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             request = request.with_proxy(proxy.clone(), secret);
         }
 
@@ -3519,7 +3651,7 @@ impl ShelluneView {
         for stage in &mut state.stages {
             if stage.status == HostTestStageStatus::Running {
                 stage.status = HostTestStageStatus::Failed;
-                stage.detail = Some("Timed out waiting for response".to_owned());
+                stage.detail = Some(wb.host_test_timed_out.to_owned());
             } else if stage.status == HostTestStageStatus::Pending {
                 stage.status = HostTestStageStatus::Skipped;
             }

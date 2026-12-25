@@ -1022,12 +1022,18 @@ impl ShelluneView {
                 let key = event.keystroke.key.as_str();
                 let modifiers = &event.keystroke.modifiers;
                 let mac = crate::app::nav::Platform::current() == crate::app::nav::Platform::MacOs;
-                let split_mod = modifiers.shift
-                    || if mac {
-                        modifiers.platform
-                    } else {
-                        modifiers.control
-                    };
+                let primary = if mac {
+                    modifiers.platform
+                } else {
+                    modifiers.control
+                };
+                let split_axis = if modifiers.alt || (primary && modifiers.shift) {
+                    Some(SplitAxis::TopBottom)
+                } else if modifiers.shift || primary {
+                    Some(SplitAxis::LeftRight)
+                } else {
+                    None
+                };
                 match key {
                     "down" if !nav_items.is_empty() => {
                         this.workbench_quick_selected =
@@ -1074,13 +1080,12 @@ impl ShelluneView {
                             }
                             QuickTreeItem::Direct(target) => {
                                 this.workbench_left.close_overlay();
-                                let axis = split_mod.then_some(SplitAxis::LeftRight);
-                                this.connect_quick_target_in(&target, axis, window, cx);
+                                this.connect_quick_target_in(&target, split_axis, window, cx);
                             }
                             QuickTreeItem::Shell(idx) => {
                                 this.workbench_left.close_overlay();
-                                if split_mod {
-                                    this.open_shell_in_split(idx, SplitAxis::LeftRight, window, cx);
+                                if let Some(axis) = split_axis {
+                                    this.open_shell_in_split(idx, axis, window, cx);
                                 } else {
                                     this.open_shell_by_index(idx, window, cx);
                                 }
@@ -1088,7 +1093,7 @@ impl ShelluneView {
                             QuickTreeItem::Connection(host_id) => {
                                 this.workbench_left.close_overlay();
                                 this.connect_saved_host_from_quick_tree(
-                                    host_id, split_mod, window, cx,
+                                    host_id, split_axis, window, cx,
                                 );
                             }
                         }
@@ -1149,12 +1154,11 @@ impl ShelluneView {
     pub(super) fn connect_saved_host_from_quick_tree(
         &mut self,
         host_id: HostId,
-        in_split: bool,
+        split_axis: Option<SplitAxis>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let split = (in_split && self.workspace.layout().active_tab().is_some())
-            .then_some(SplitAxis::LeftRight);
+        let split = split_axis.filter(|_| self.workspace.layout().active_tab().is_some());
         if split.is_none() {
             self.workbench_left.close_terminal_sidebar();
         }
@@ -2828,7 +2832,7 @@ fn quick_tree_row_element(
                     }
                     let _ = open_view.update(cx, |this, cx| {
                         this.workbench_left.close_overlay();
-                        this.connect_saved_host_from_quick_tree(host_id, false, window, cx);
+                        this.connect_saved_host_from_quick_tree(host_id, None, window, cx);
                     });
                 })
                 .child(
@@ -2920,7 +2924,12 @@ fn quick_tree_row_element(
                             }
                             let _ = split_view.update(cx, |this, cx| {
                                 this.workbench_left.close_overlay();
-                                this.connect_saved_host_from_quick_tree(host_id, true, window, cx);
+                                this.connect_saved_host_from_quick_tree(
+                                    host_id,
+                                    Some(SplitAxis::LeftRight),
+                                    window,
+                                    cx,
+                                );
                             });
                         }),
                 )

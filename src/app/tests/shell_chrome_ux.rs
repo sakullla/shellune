@@ -2271,6 +2271,32 @@ async fn t3_quick_host_tree_virtualized_all_protocols_favorites_groups_and_direc
     // Toggling again re-expands cleanly without panic.
     click(vcx, "workbench.quick_hosts.group.0");
     redraw(vcx);
+
+    // Alt+Enter on a Quick Host Tree item splits down (SplitAxis::TopBottom).
+    type_into(vcx, "workbench.quick_hosts.search", "ops@10.99.0.5:2222");
+    redraw(vcx);
+    vcx.simulate_keystrokes("alt-enter");
+    vcx.run_until_parked();
+    redraw(vcx);
+    let armed_or_split_down = vcx.update(|_, app| {
+        let v = view.read(app);
+        let armed = v.workspace().layout().armed_split().map(|(_, axis)| axis)
+            == Some(shellune_core::SplitAxis::TopBottom);
+        let has_top_bottom_split = v.workspace().layout().active_tab().is_some_and(|tab| {
+            matches!(
+                tab.root(),
+                crate::app::layout::Node::Split {
+                    axis: shellune_core::SplitAxis::TopBottom,
+                    ..
+                }
+            )
+        });
+        armed || has_top_bottom_split
+    });
+    assert!(
+        armed_or_split_down,
+        "Alt+Enter in Quick Host Tree must trigger SplitAxis::TopBottom (Split Down)"
+    );
 }
 
 #[gpui::test]
@@ -2396,5 +2422,239 @@ async fn t3_host_editor_non_destructive_test_connection_and_cancellation(cx: &mu
             v.open_tabs().is_empty(),
             "Test Connection must never open a terminal or desktop tab"
         );
+    });
+}
+
+#[gpui::test]
+async fn t3_ssh_test_connection_never_dials_or_leaks_passphrase_on_missing_auth(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let stop_bg = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            if let Ok((_stream, _)) = listener.accept() {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+
+    let dir = TempDir::new("t3-ssh-test-missing-auth");
+    let (view, vcx) = hosts_view_with_trust(cx, &dir);
+    vcx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.simulate_resize(tall_window());
+    vcx.run_until_parked();
+
+    let wb = crate::app::copy::workbench_ux::workbench_ux_for(Locale::English);
+
+    click(vcx, "hosts.empty.new");
+    type_into(vcx, "hosts.field.address", "127.0.0.1");
+    clear_field(vcx, "hosts.field.port", 4);
+    type_into(vcx, "hosts.field.port", &port.to_string());
+    type_into(vcx, "hosts.field.user", "ops");
+    click(vcx, "hosts.editor.tab.auth");
+    redraw(vcx);
+
+    // 1. EncryptedKeyFile with a typed passphrase and NO key file must fail at Stage 2
+    //    without dialing (never leaking the passphrase as an SSH password!).
+    click(vcx, "hosts.auth.remote.method.key");
+    click(vcx, "hosts.key.passphrase");
+    type_into(
+        vcx,
+        "hosts.field.secret",
+        "local-key-passphrase-must-not-dial",
+    );
+    click(vcx, "hosts.editor.test");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.host_test_outcome_for_test(), Some("failed"));
+        assert_eq!(v.host_test_stage_for_test(0), Some(("skipped", None)));
+        assert_eq!(v.host_test_stage_for_test(1), Some(("skipped", None)));
+        assert_eq!(
+            v.host_test_stage_for_test(2),
+            Some((
+                "failed",
+                Some(wb.host_test_auth_missing_key_file.to_owned())
+            ))
+        );
+    });
+
+    // 2. EncryptedKeyFile with a key path and empty passphrase must also fail at Stage 2 without dialing.
+    type_into(vcx, "hosts.field.identity", "/tmp/nonexistent_id_ed25519");
+    assert_eq!(
+        vcx.update(|_, app| {
+            view.read(app).hosts_state().draft().map(|d| {
+                d.text(crate::app::hosts::HostField::IdentityFile)
+                    .to_owned()
+            })
+        }),
+        Some("/tmp/nonexistent_id_ed25519".to_owned()),
+        "identity field must accept typed key path"
+    );
+    clear_field(
+        vcx,
+        "hosts.field.secret",
+        "local-key-passphrase-must-not-dial".len(),
+    );
+    click(vcx, "hosts.editor.test");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.host_test_outcome_for_test(), Some("failed"));
+        assert_eq!(
+            v.host_test_stage_for_test(2),
+            Some((
+                "failed",
+                Some(wb.host_test_auth_missing_passphrase.to_owned())
+            ))
+        );
+    });
+
+    // 3. KeyFile with blank path fails immediately at Stage 2 without dialing.
+    click(vcx, "hosts.key.passphrase");
+    clear_field(
+        vcx,
+        "hosts.field.identity",
+        "/tmp/nonexistent_id_ed25519".len(),
+    );
+    click(vcx, "hosts.editor.test");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.host_test_outcome_for_test(), Some("failed"));
+        assert_eq!(
+            v.host_test_stage_for_test(2),
+            Some((
+                "failed",
+                Some(wb.host_test_auth_missing_key_file.to_owned())
+            ))
+        );
+    });
+
+    // 4. Password with blank password fails immediately at Stage 2 without dialing.
+    click(vcx, "hosts.auth.remote.method.password");
+    click(vcx, "hosts.editor.test");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.host_test_outcome_for_test(), Some("failed"));
+        assert_eq!(
+            v.host_test_stage_for_test(2),
+            Some((
+                "failed",
+                Some(wb.host_test_auth_missing_password.to_owned())
+            ))
+        );
+    });
+
+    // 5. ManagedKey with no key selected fails immediately at Stage 2 without dialing.
+    click(vcx, "hosts.auth.remote.method.managed-key");
+    click(vcx, "hosts.editor.test");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.host_test_outcome_for_test(), Some("failed"));
+        assert_eq!(
+            v.host_test_stage_for_test(2),
+            Some((
+                "failed",
+                Some(wb.host_test_auth_missing_managed_key.to_owned())
+            ))
+        );
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "Test Connection must NEVER dial when explicit auth credentials are incomplete"
+    );
+}
+
+#[gpui::test]
+async fn t3_desktop_and_telnet_test_connection_guard_locked_proxy_credentials(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t3-proxy-cred-guard");
+    let cred_id = shellune_core::CredentialId::new();
+    let mut proxy =
+        shellune_core::ProxyConfig::new(shellune_core::ProxyKind::HttpConnect, "127.0.0.1", 18080)
+            .expect("proxy");
+    proxy.set_user(Some("alice")).expect("user");
+    proxy.set_credential_id(Some(cred_id));
+
+    let mut rdp =
+        shellune_core::RdpConfig::new("rdp-proxied", "10.0.0.50", Some("admin")).expect("rdp");
+    rdp.set_proxy(Some(proxy.clone()));
+    let rdp_id = rdp.id();
+
+    let mut telnet =
+        shellune_core::TelnetConfig::new("telnet-proxied", "10.0.0.51").expect("telnet");
+    telnet.set_proxy(Some(proxy));
+    let telnet_id = telnet.id();
+
+    let mut book = HostBook::new();
+    book.insert_connection(shellune_core::ConnectionRecord::Rdp(rdp))
+        .expect("insert rdp");
+    book.insert_connection(shellune_core::ConnectionRecord::Telnet(telnet))
+        .expect("insert telnet");
+    dir.store().save(&book).expect("save book");
+
+    let (view, vcx) = hosts_view_with_trust(cx, &dir);
+    vcx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.simulate_resize(tall_window());
+    vcx.run_until_parked();
+
+    let expected_msg = crate::app::copy::proxy_for(Locale::English)
+        .credential_unavailable
+        .to_owned();
+
+    // RDP with unavailable/locked proxy credential fails immediately at Stage 0.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| v.edit_saved_connection(rdp_id, cx));
+    });
+    redraw(vcx);
+    click(vcx, "connection.editor.test");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.host_test_outcome_for_test(), Some("failed"));
+        assert_eq!(
+            v.host_test_stage_for_test(0),
+            Some(("failed", Some(expected_msg.clone())))
+        );
+        assert_eq!(v.host_test_stage_for_test(1), Some(("skipped", None)));
+        assert_eq!(v.host_test_stage_for_test(2), Some(("skipped", None)));
+    });
+    click(vcx, "connection.cancel");
+    redraw(vcx);
+
+    // Telnet with unavailable/locked proxy credential fails immediately at Stage 0.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| v.edit_saved_connection(telnet_id, cx));
+    });
+    redraw(vcx);
+    click(vcx, "connection.editor.test");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.host_test_outcome_for_test(), Some("failed"));
+        assert_eq!(
+            v.host_test_stage_for_test(0),
+            Some(("failed", Some(expected_msg.clone())))
+        );
+        assert_eq!(v.host_test_stage_for_test(1), Some(("skipped", None)));
+        assert_eq!(v.host_test_stage_for_test(2), Some(("skipped", None)));
     });
 }
