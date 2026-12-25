@@ -1384,3 +1384,218 @@ async fn r4_column_resize_handles_keep_header_and_row_columns_pixel_aligned(
         cell_perms_after
     );
 }
+
+#[gpui::test]
+async fn t5_r6_sftp_dual_placement_bottom_drawer_and_osc7_follow_pill(cx: &mut TestAppContext) {
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let _remote = open_files(vcx, &view, id);
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // 1. Starts in Right Dock with interactive OSC 7 follow pill and >=24px hit targets.
+    assert!(
+        !vcx.update(|_, app| view.read(app).files_in_bottom_drawer_for_test()),
+        "SFTP opens in Right Dock by default"
+    );
+    let follow_bounds = bounds_of(vcx, "files.follow");
+    assert!(
+        f32::from(follow_bounds.size.height) >= 24.0,
+        "OSC 7 follow pill meets >=24px hit target floor: {follow_bounds:?}"
+    );
+    let dock_toggle_bounds = bounds_of(vcx, "files.dock.toggle");
+    assert!(
+        f32::from(dock_toggle_bounds.size.height) >= 24.0
+            && f32::from(dock_toggle_bounds.size.width) >= 24.0,
+        "SFTP dock toggle meets >=24px hit target floor: {dock_toggle_bounds:?}"
+    );
+
+    // 2. Clicking OSC 7 follow pill toggles Following <-> Manual cleanly.
+    assert!(vcx.update(|_, app| view.read(app).files_follows(id)));
+    click(vcx, "files.follow");
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, app| view.read(app).files_follows(id)));
+    click(vcx, "files.follow");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, app| view.read(app).files_follows(id)));
+
+    // 3. 1-click dock toggle moves SFTP into Bottom Drawer (BottomDrawerTab::Files).
+    click(vcx, "files.dock.toggle");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.update(|_, app| view.read(app).files_in_bottom_drawer_for_test()),
+        "1-click dock toggle moves SFTP into bottom drawer"
+    );
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(crate::app::workbench::BottomDrawerTab::Files)
+    );
+    assert!(
+        vcx.debug_bounds("drawer.files.body").is_some(),
+        "bottom drawer renders the SFTP workspace body"
+    );
+    assert!(
+        vcx.debug_bounds("drawer.tab.files").is_some(),
+        "bottom drawer header exposes Files tab"
+    );
+
+    // 4. 1-click dock toggle moves SFTP cleanly back to Right Dock.
+    click(vcx, "files.dock.toggle");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        !vcx.update(|_, app| view.read(app).files_in_bottom_drawer_for_test()),
+        "1-click dock toggle returns SFTP to Right Dock"
+    );
+    assert!(
+        vcx.debug_bounds("files.panel").is_some(),
+        "SFTP remote panel stays rendered in Right Dock"
+    );
+}
+
+#[gpui::test]
+async fn t5_r6_sftp_local_pane_preview_external_edit_and_attach_to_ai_parity(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("sftp-local-parity");
+    let text_path = dir.path().join("notes.md");
+    let bin_path = dir.path().join("blob.bin");
+    let big_path = dir.path().join("huge.log");
+    let img_path = dir.path().join("thumb.png");
+    std::fs::write(&text_path, "# Runbook\nAPI_KEY=sk-test-secret-1234567890\n").expect("text");
+    std::fs::write(&bin_path, b"\x00\x01\x02\xff\xfe").expect("bin");
+    std::fs::write(&big_path, vec![b'a'; 256 * 1024 + 32]).expect("big");
+    std::fs::write(&img_path, tiny_png_bytes()).expect("png");
+    let dir_str = dir.path().to_string_lossy().replace('\\', "/");
+
+    let (view, vcx) = remote_view(cx);
+    let id = live_remote(vcx, &view);
+    let (_remote, _local) = open_both_sources(
+        vcx,
+        &view,
+        id,
+        &dir_str,
+        &[
+            ("notes.md", FileKind::File),
+            ("blob.bin", FileKind::File),
+            ("huge.log", FileKind::File),
+            ("thumb.png", FileKind::File),
+        ],
+    );
+
+    // 1. Local preview renders inline preview bar with Reveal (not remote Download) and never deletes file.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_open_local_preview(id, "notes.md", cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("files.edit.bar").is_some(),
+        "local file preview opens the preview bar"
+    );
+    assert!(
+        vcx.debug_bounds("files.preview.reveal").is_some(),
+        "local preview shows Reveal in Folder instead of remote Download"
+    );
+    click(vcx, "files.edit.discard");
+    vcx.run_until_parked();
+    assert!(
+        text_path.exists(),
+        "closing a local file preview must never delete the user's real local file"
+    );
+
+    // 2. Local image preview decodes cleanly in background.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_open_local_preview(id, "thumb.png", cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("files.preview.zoom.100").is_some(),
+        "local PNG preview decodes and shows image zoom controls"
+    );
+    click(vcx, "files.edit.discard");
+    vcx.run_until_parked();
+    assert!(img_path.exists(), "local image stays intact after preview");
+
+    // 3. Local Edit Externally launches configured external editor / system open on real path.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_open_local_external_edit(id, "notes.md", cx);
+        });
+    });
+    vcx.run_until_parked();
+    let opened = vcx.update(|_, app| view.read(app).opened_paths_for_test().to_vec());
+    assert!(
+        opened.iter().any(|plan| matches!(
+            plan,
+            crate::app::path_open::OpenPlan::System(p) if p == &text_path
+        )),
+        "local Edit Externally opens the real local path: {opened:?}"
+    );
+
+    // 4. Local Attach to AI enforces 256 KiB cap, binary rejection, and default secret redaction.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_attach_entry_to_ai(id, FileSource::Local, "notes.md", cx);
+        });
+    });
+    vcx.run_until_parked();
+    let chips = vcx.update(|_, app| view.read(app).ai_context_for_test().chips().to_vec());
+    assert_eq!(
+        chips.len(),
+        1,
+        "local text file attaches as AI context chip"
+    );
+    match &chips[0] {
+        shellune_ai::ContextChip::File(file_ctx) => {
+            assert_eq!(file_ctx.source, shellune_ai::FileContextSource::Local);
+            assert!(
+                !file_ctx.unredacted,
+                "local file attached to AI must keep secret redaction enabled by default"
+            );
+        }
+        other => panic!("expected ContextChip::File, got {other:?}"),
+    }
+
+    // Binary file rejected.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_attach_entry_to_ai(id, FileSource::Local, "blob.bin", cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        1,
+        "binary local file must be rejected from AI attach"
+    );
+    let wb = crate::app::copy::workbench_ux::workbench_ux_for(crate::app::copy::Locale::English);
+    assert!(
+        !toasts_titled(&view, vcx, wb.ai_file_binary_rejected).is_empty(),
+        "binary local file triggers rejection toast"
+    );
+
+    // Oversized (>256 KiB) file rejected.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.files_attach_entry_to_ai(id, FileSource::Local, "huge.log", cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        1,
+        "oversized (>256 KiB) local file must be rejected from AI attach"
+    );
+    assert!(
+        !toasts_titled(&view, vcx, wb.ai_file_too_large).is_empty(),
+        "oversized local file triggers size-limit toast"
+    );
+}

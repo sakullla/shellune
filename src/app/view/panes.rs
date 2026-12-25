@@ -1256,7 +1256,7 @@ impl ShelluneView {
             // terminal needs at 720x480 with 200% text (R4).
             column = column.child(div().flex_none().child(notice));
         }
-        let files = session_id.filter(|id| self.files.is_open(*id));
+        let files = session_id.filter(|id| self.files.is_open(*id) && !self.files_in_bottom_drawer);
         // Why the session ended is laid over its own terminal while that terminal is on
         // screen (the pane draws it, see `leaf_view`), and over the session's place when
         // it has no terminal at all. Only a page that shows something else in the
@@ -1349,7 +1349,15 @@ impl ShelluneView {
         } else {
             self.active
         };
-        let is_desktop = session_id.and_then(|id| self.desktop_for(id)).is_some();
+        let desktop_pane = session_id.and_then(|id| self.desktop_for(id));
+        let live_desktop = desktop_pane.is_some_and(|pane| !pane.read(cx).surface().is_empty());
+        // Live RDP/VNC surfaces must never mount hidden hitboxes over the remote OS
+        // top edge; their exit cue is revealed dynamically with the floating toolbar
+        // (via pointer-coordinate reveal zone in `DesktopPane::on_mouse_move`, R7).
+        if live_desktop {
+            return None;
+        }
+        let is_desktop = desktop_pane.is_some();
         let metrics = self.metrics();
         let ux = crate::app::copy::ux();
         let tooltip = match self.keymap.label("view.focus") {
@@ -1441,11 +1449,58 @@ impl ShelluneView {
         } else {
             self.active
         };
-        let live_desktop = session_id
+        let live_desktop_pane = session_id
             .and_then(|id| self.desktop_for(id))
-            .is_some_and(|pane| !pane.read(cx).surface().is_empty());
-        if live_desktop {
-            return None;
+            .filter(|pane| !pane.read(cx).surface().is_empty())
+            .cloned();
+        if let Some(pane) = live_desktop_pane {
+            if !pane.read(cx).controls_shown() {
+                return None;
+            }
+            let metrics = self.metrics();
+            let ux = crate::app::copy::ux();
+            let label = match self.keymap.label("view.focus") {
+                Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_exit),
+                None => ux.focus_mode_exit.to_owned(),
+            };
+            let hover_pane = pane.clone();
+            return Some(
+                div()
+                    .absolute()
+                    .bottom(metrics.space(spacing::TIGHT))
+                    .right(metrics.space(spacing::TIGHT))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .items_center()
+                    .rounded(metrics.radius_medium())
+                    .bg(theme::faded(theme::swatch(palette::CHROME), 0.92))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER_STRONG))
+                    .child(
+                        crate::app::components::icon_label_button(
+                            Icon::Restore,
+                            SharedString::from(label.clone()),
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .min_h(metrics.hit_target())
+                        .id("focus.mode.exit")
+                        .debug_selector(|| "focus.mode.exit".to_owned())
+                        .tooltip(crate::app::components::tooltip(SharedString::from(label)))
+                        .on_hover(cx.listener(move |_this, hovered: &bool, _window, cx| {
+                            hover_pane.update(cx, |p, cx| p.set_bar_hovered(*hovered, cx));
+                        }))
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_focus_mode(window, cx);
+                            },
+                        )),
+                    ),
+            );
         }
         let metrics = self.metrics();
         let ux = crate::app::copy::ux();

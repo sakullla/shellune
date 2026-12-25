@@ -185,29 +185,223 @@ fn keyboard_flags(down: bool, extended: bool) -> u16 {
     flags
 }
 
+/// Normalizes CRLF and standalone CR line endings to LF so remote desktops never
+/// receive duplicate Enter presses when typing multi-line text.
+fn normalize_line_endings(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(ch);
+        }
+    }
+    normalized
+}
+
+/// Maps a US-ASCII character to its PS/2 set-1 scancode and whether Left Shift
+/// must be held around it. Used as a fallback on RDP servers that do not advertise
+/// `INPUT_FLAG_UNICODE` and for Enter/Tab control keys.
+fn ascii_scancode(ch: char) -> Option<(u8, bool)> {
+    const SHIFT: bool = true;
+    const PLAIN: bool = false;
+    match ch {
+        '\n' => Some((0x1c, PLAIN)),
+        '\t' => Some((0x0f, PLAIN)),
+        ' ' => Some((0x39, PLAIN)),
+        '1' => Some((0x02, PLAIN)),
+        '!' => Some((0x02, SHIFT)),
+        '2' => Some((0x03, PLAIN)),
+        '@' => Some((0x03, SHIFT)),
+        '3' => Some((0x04, PLAIN)),
+        '#' => Some((0x04, SHIFT)),
+        '4' => Some((0x05, PLAIN)),
+        '$' => Some((0x05, SHIFT)),
+        '5' => Some((0x06, PLAIN)),
+        '%' => Some((0x06, SHIFT)),
+        '6' => Some((0x07, PLAIN)),
+        '^' => Some((0x07, SHIFT)),
+        '7' => Some((0x08, PLAIN)),
+        '&' => Some((0x08, SHIFT)),
+        '8' => Some((0x09, PLAIN)),
+        '*' => Some((0x09, SHIFT)),
+        '9' => Some((0x0a, PLAIN)),
+        '(' => Some((0x0a, SHIFT)),
+        '0' => Some((0x0b, PLAIN)),
+        ')' => Some((0x0b, SHIFT)),
+        '-' => Some((0x0c, PLAIN)),
+        '_' => Some((0x0c, SHIFT)),
+        '=' => Some((0x0d, PLAIN)),
+        '+' => Some((0x0d, SHIFT)),
+        'q' => Some((0x10, PLAIN)),
+        'Q' => Some((0x10, SHIFT)),
+        'w' => Some((0x11, PLAIN)),
+        'W' => Some((0x11, SHIFT)),
+        'e' => Some((0x12, PLAIN)),
+        'E' => Some((0x12, SHIFT)),
+        'r' => Some((0x13, PLAIN)),
+        'R' => Some((0x13, SHIFT)),
+        't' => Some((0x14, PLAIN)),
+        'T' => Some((0x14, SHIFT)),
+        'y' => Some((0x15, PLAIN)),
+        'Y' => Some((0x15, SHIFT)),
+        'u' => Some((0x16, PLAIN)),
+        'U' => Some((0x16, SHIFT)),
+        'i' => Some((0x17, PLAIN)),
+        'I' => Some((0x17, SHIFT)),
+        'o' => Some((0x18, PLAIN)),
+        'O' => Some((0x18, SHIFT)),
+        'p' => Some((0x19, PLAIN)),
+        'P' => Some((0x19, SHIFT)),
+        '[' => Some((0x1a, PLAIN)),
+        '{' => Some((0x1a, SHIFT)),
+        ']' => Some((0x1b, PLAIN)),
+        '}' => Some((0x1b, SHIFT)),
+        'a' => Some((0x1e, PLAIN)),
+        'A' => Some((0x1e, SHIFT)),
+        's' => Some((0x1f, PLAIN)),
+        'S' => Some((0x1f, SHIFT)),
+        'd' => Some((0x20, PLAIN)),
+        'D' => Some((0x20, SHIFT)),
+        'f' => Some((0x21, PLAIN)),
+        'F' => Some((0x21, SHIFT)),
+        'g' => Some((0x22, PLAIN)),
+        'G' => Some((0x22, SHIFT)),
+        'h' => Some((0x23, PLAIN)),
+        'H' => Some((0x23, SHIFT)),
+        'j' => Some((0x24, PLAIN)),
+        'J' => Some((0x24, SHIFT)),
+        'k' => Some((0x25, PLAIN)),
+        'K' => Some((0x25, SHIFT)),
+        'l' => Some((0x26, PLAIN)),
+        'L' => Some((0x26, SHIFT)),
+        ';' => Some((0x27, PLAIN)),
+        ':' => Some((0x27, SHIFT)),
+        '\'' => Some((0x28, PLAIN)),
+        '"' => Some((0x28, SHIFT)),
+        '`' => Some((0x29, PLAIN)),
+        '~' => Some((0x29, SHIFT)),
+        '\\' => Some((0x2b, PLAIN)),
+        '|' => Some((0x2b, SHIFT)),
+        'z' => Some((0x2c, PLAIN)),
+        'Z' => Some((0x2c, SHIFT)),
+        'x' => Some((0x2d, PLAIN)),
+        'X' => Some((0x2d, SHIFT)),
+        'c' => Some((0x2e, PLAIN)),
+        'C' => Some((0x2e, SHIFT)),
+        'v' => Some((0x2f, PLAIN)),
+        'V' => Some((0x2f, SHIFT)),
+        'b' => Some((0x30, PLAIN)),
+        'B' => Some((0x30, SHIFT)),
+        'n' => Some((0x31, PLAIN)),
+        'N' => Some((0x31, SHIFT)),
+        'm' => Some((0x32, PLAIN)),
+        'M' => Some((0x32, SHIFT)),
+        ',' => Some((0x33, PLAIN)),
+        '<' => Some((0x33, SHIFT)),
+        '.' => Some((0x34, PLAIN)),
+        '>' => Some((0x34, SHIFT)),
+        '/' => Some((0x35, PLAIN)),
+        '?' => Some((0x35, SHIFT)),
+        _ => None,
+    }
+}
+
+/// Encodes US-ASCII characters in `text` as slow-path `TS_KEYBOARD_EVENT` scancode
+/// press/release pairs (holding Left Shift around shifted characters), skipping
+/// non-ASCII characters when the server did not negotiate `INPUT_FLAG_UNICODE`.
+fn push_ascii_scancode_events(events: &mut Vec<[u16; 4]>, text: &str) {
+    const SCANCODE_LSHIFT: u16 = 0x2a;
+    let normalized = normalize_line_endings(text);
+    for ch in normalized.chars() {
+        let Some((scancode, shift)) = ascii_scancode(ch) else {
+            continue;
+        };
+        if shift {
+            events.push([
+                INPUT_EVENT_SCANCODE,
+                keyboard_flags(true, false),
+                SCANCODE_LSHIFT,
+                0,
+            ]);
+        }
+        events.push([
+            INPUT_EVENT_SCANCODE,
+            keyboard_flags(true, false),
+            u16::from(scancode),
+            0,
+        ]);
+        events.push([
+            INPUT_EVENT_SCANCODE,
+            keyboard_flags(false, false),
+            u16::from(scancode),
+            0,
+        ]);
+        if shift {
+            events.push([
+                INPUT_EVENT_SCANCODE,
+                keyboard_flags(false, false),
+                SCANCODE_LSHIFT,
+                0,
+            ]);
+        }
+    }
+}
+
 /// Encodes `text` as slow-path `TS_UNICODE_KEYBOARD_EVENT` press/release pairs,
-/// one pair per UTF-16 code unit (including surrogate pairs).
+/// one pair per UTF-16 code unit (including surrogate pairs), while normalizing
+/// line endings and sending Enter/Tab as reliable scancode events.
 fn push_unicode_events(events: &mut Vec<[u16; 4]>, text: &str) {
-    for unit in text.encode_utf16() {
-        events.push([INPUT_EVENT_UNICODE, 0, unit, 0]);
-        events.push([INPUT_EVENT_UNICODE, KBD_FLAGS_RELEASE, unit, 0]);
+    let normalized = normalize_line_endings(text);
+    for ch in normalized.chars() {
+        if matches!(ch, '\n' | '\t') {
+            if let Some((scancode, _)) = ascii_scancode(ch) {
+                events.push([
+                    INPUT_EVENT_SCANCODE,
+                    keyboard_flags(true, false),
+                    u16::from(scancode),
+                    0,
+                ]);
+                events.push([
+                    INPUT_EVENT_SCANCODE,
+                    keyboard_flags(false, false),
+                    u16::from(scancode),
+                    0,
+                ]);
+            }
+            continue;
+        }
+        let mut buf = [0u16; 2];
+        for &mut unit in ch.encode_utf16(&mut buf) {
+            events.push([INPUT_EVENT_UNICODE, 0, unit, 0]);
+            events.push([INPUT_EVENT_UNICODE, KBD_FLAGS_RELEASE, unit, 0]);
+        }
     }
 }
 
 /// Test hook: negotiates `INPUT_FLAG_UNICODE` from `server_input_flags` and encodes
-/// `text` onto the wire via the session's slow-path Unicode keyboard encoder.
+/// `text` onto the wire via the session's slow-path keyboard encoder.
 ///
 /// Returns `(client_input_flags, wire_pdu_bytes)`. When the server did not advertise
-/// `INPUT_FLAG_UNICODE`, no Unicode events are emitted (`wire_pdu_bytes` is empty).
+/// `INPUT_FLAG_UNICODE`, US-ASCII characters fall back to scancodes and non-ASCII
+/// characters are skipped (`wire_pdu_bytes` is empty when no scancodes apply).
 pub(crate) fn probe_unicode_input(server_input_flags: u16, text: &str) -> (u16, Vec<u8>) {
     let Ok((share, client_flags)) = share::probe_negotiate_input(server_input_flags) else {
         return (0, Vec::new());
     };
-    if !share.unicode_input {
+    let mut events = Vec::new();
+    if share.unicode_input {
+        push_unicode_events(&mut events, text);
+    } else {
+        push_ascii_scancode_events(&mut events, text);
+    }
+    if events.is_empty() {
         return (client_flags, Vec::new());
     }
-    let mut events = Vec::new();
-    push_unicode_events(&mut events, text);
     let channels = Channels {
         dynamic: None,
         user: 1004,
@@ -944,6 +1138,8 @@ impl Active {
                 Command::UnicodeText(text) => {
                     if self.share.unicode_input {
                         push_unicode_events(&mut events, &text);
+                    } else {
+                        push_ascii_scancode_events(&mut events, &text);
                     }
                 }
                 Command::Pointer { buttons, x, y } => {
@@ -1647,6 +1843,63 @@ mod tests {
         assert!(
             wire_off.is_empty(),
             "must not emit TS_UNICODE_KEYBOARD_EVENT when server lacks INPUT_FLAG_UNICODE"
+        );
+    }
+
+    #[test]
+    fn unicode_fallback_normalizes_crlf_and_emits_ascii_scancodes_without_unicode_flag() {
+        assert_eq!(normalize_line_endings("a\r\nb\rc\n"), "a\nb\nc\n");
+
+        let mut events = Vec::new();
+        push_ascii_scancode_events(&mut events, "Hi!\r\n你好");
+        assert_eq!(
+            events,
+            vec![
+                // 'H' = Shift + 0x23
+                [INPUT_EVENT_SCANCODE, 0, 0x2a, 0],
+                [INPUT_EVENT_SCANCODE, 0, 0x23, 0],
+                [INPUT_EVENT_SCANCODE, KBD_FLAGS_RELEASE, 0x23, 0],
+                [INPUT_EVENT_SCANCODE, KBD_FLAGS_RELEASE, 0x2a, 0],
+                // 'i' = 0x17
+                [INPUT_EVENT_SCANCODE, 0, 0x17, 0],
+                [INPUT_EVENT_SCANCODE, KBD_FLAGS_RELEASE, 0x17, 0],
+                // '!' = Shift + 0x02
+                [INPUT_EVENT_SCANCODE, 0, 0x2a, 0],
+                [INPUT_EVENT_SCANCODE, 0, 0x02, 0],
+                [INPUT_EVENT_SCANCODE, KBD_FLAGS_RELEASE, 0x02, 0],
+                [INPUT_EVENT_SCANCODE, KBD_FLAGS_RELEASE, 0x2a, 0],
+                // "\r\n" normalized to single Return scancode 0x1c
+                [INPUT_EVENT_SCANCODE, 0, 0x1c, 0],
+                [INPUT_EVENT_SCANCODE, KBD_FLAGS_RELEASE, 0x1c, 0],
+            ]
+        );
+
+        let (flags_off, wire_ascii) = probe_unicode_input(1, "Hi!\r\n");
+        assert_eq!(flags_off & share::INPUT_FLAG_UNICODE, 0);
+        assert!(
+            !wire_ascii.is_empty(),
+            "ASCII text falls back to slow-path scancodes when server lacks INPUT_FLAG_UNICODE"
+        );
+
+        let (flags_off_cjk, wire_cjk) = probe_unicode_input(1, "你好");
+        assert_eq!(flags_off_cjk & share::INPUT_FLAG_UNICODE, 0);
+        assert!(
+            wire_cjk.is_empty(),
+            "non-ASCII characters emit nothing when server lacks INPUT_FLAG_UNICODE"
+        );
+
+        let mut unicode_events = Vec::new();
+        push_unicode_events(&mut unicode_events, "a\r\nb");
+        assert_eq!(
+            unicode_events,
+            vec![
+                [INPUT_EVENT_UNICODE, 0, u16::from(b'a'), 0],
+                [INPUT_EVENT_UNICODE, KBD_FLAGS_RELEASE, u16::from(b'a'), 0],
+                [INPUT_EVENT_SCANCODE, 0, 0x1c, 0],
+                [INPUT_EVENT_SCANCODE, KBD_FLAGS_RELEASE, 0x1c, 0],
+                [INPUT_EVENT_UNICODE, 0, u16::from(b'b'), 0],
+                [INPUT_EVENT_UNICODE, KBD_FLAGS_RELEASE, u16::from(b'b'), 0],
+            ]
         );
     }
 }

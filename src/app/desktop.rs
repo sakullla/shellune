@@ -1101,11 +1101,51 @@ pub const PRINT_SCREEN: KeyCodes = KeyCodes {
     shift: false,
 };
 
+/// The Tab key.
+pub const TAB_KEY: KeyCodes = KeyCodes {
+    scancode: 0x0f,
+    keysym: 0xff09,
+    extended: false,
+    shift: false,
+};
+
+/// The F4 key.
+pub const F4_KEY: KeyCodes = KeyCodes {
+    scancode: 0x3e,
+    keysym: 0xffc1,
+    extended: false,
+    shift: false,
+};
+
+/// The Escape key.
+pub const ESCAPE_KEY: KeyCodes = KeyCodes {
+    scancode: 0x01,
+    keysym: 0xff1b,
+    extended: false,
+    shift: false,
+};
+
+/// The L key (used with Super/Win for Lock Screen).
+pub const L_KEY: KeyCodes = KeyCodes {
+    scancode: 0x26,
+    keysym: 0x6c,
+    extended: false,
+    shift: false,
+};
+
 /// Special key combinations offered by the remote desktop toolbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecialKeyCombo {
     /// Ctrl+Alt+Del.
     CtrlAltDel,
+    /// Alt+Tab.
+    AltTab,
+    /// Alt+F4.
+    AltF4,
+    /// Ctrl+Shift+Esc (Windows Task Manager).
+    CtrlShiftEsc,
+    /// Win+L (Lock Screen).
+    LockScreen,
     /// Win / Super key.
     Win,
     /// PrintScreen key.
@@ -1117,14 +1157,81 @@ impl SpecialKeyCombo {
     #[must_use]
     pub fn keys(self) -> &'static [KeyCodes] {
         const CTRL_ALT_DEL: [KeyCodes; 3] = [CONTROL_LEFT, ALT_LEFT, DELETE_KEY];
+        const ALT_TAB: [KeyCodes; 2] = [ALT_LEFT, TAB_KEY];
+        const ALT_F4: [KeyCodes; 2] = [ALT_LEFT, F4_KEY];
+        const CTRL_SHIFT_ESC: [KeyCodes; 3] = [CONTROL_LEFT, SHIFT_LEFT, ESCAPE_KEY];
+        const LOCK_SCREEN: [KeyCodes; 2] = [SUPER_LEFT, L_KEY];
         const WIN: [KeyCodes; 1] = [SUPER_LEFT];
         const PRINT: [KeyCodes; 1] = [PRINT_SCREEN];
         match self {
             Self::CtrlAltDel => &CTRL_ALT_DEL,
+            Self::AltTab => &ALT_TAB,
+            Self::AltF4 => &ALT_F4,
+            Self::CtrlShiftEsc => &CTRL_SHIFT_ESC,
+            Self::LockScreen => &LOCK_SCREEN,
             Self::Win => &WIN,
             Self::PrintScreen => &PRINT,
         }
     }
+}
+
+/// Maximum number of characters typed in a single "Type clipboard as keystrokes" run.
+pub const MAX_TYPE_CLIPBOARD_CHARS: usize = 4096;
+
+/// Validated, normalized text prepared for chunked "Type clipboard as keystrokes" streaming.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardTypePlan {
+    /// Normalized characters ready to stream (CRLF/CR collapsed to LF, unsupported control chars removed).
+    pub chars: Vec<char>,
+    /// Whether the clipboard text exceeded [`MAX_TYPE_CLIPBOARD_CHARS`] and was truncated.
+    pub truncated: bool,
+    /// Number of unsupported control characters skipped during normalization.
+    pub skipped_control: usize,
+}
+
+/// Reason a clipboard payload cannot be typed as keystrokes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardTypeError {
+    /// Clipboard is empty or contains only untypable control characters.
+    Empty,
+}
+
+/// Normalizes raw clipboard text for safe remote desktop keystroke simulation:
+/// collapses `\r\n` and `\r` to `\n`, drops non-`\n`/non-`\t` ASCII control characters,
+/// and caps the payload at [`MAX_TYPE_CLIPBOARD_CHARS`].
+pub fn prepare_clipboard_type_text(raw: &str) -> Result<ClipboardTypePlan, ClipboardTypeError> {
+    let mut chars = Vec::new();
+    let mut skipped_control = 0usize;
+    let mut truncated = false;
+    let mut iter = raw.chars().peekable();
+    while let Some(ch) = iter.next() {
+        let mapped = if ch == '\r' {
+            if iter.peek() == Some(&'\n') {
+                let _ = iter.next();
+            }
+            '\n'
+        } else if ch == '\n' || ch == '\t' {
+            ch
+        } else if (ch as u32) < 0x20 || ch == '\x7f' {
+            skipped_control += 1;
+            continue;
+        } else {
+            ch
+        };
+        if chars.len() >= MAX_TYPE_CLIPBOARD_CHARS {
+            truncated = true;
+            break;
+        }
+        chars.push(mapped);
+    }
+    if chars.is_empty() {
+        return Err(ClipboardTypeError::Empty);
+    }
+    Ok(ClipboardTypePlan {
+        chars,
+        truncated,
+        skipped_control,
+    })
 }
 
 /// The key codes for a key the window reported, or None for a key this build does
@@ -2852,5 +2959,37 @@ mod tests {
                 .proxy()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn expanded_special_key_combos_encode_expected_keys() {
+        assert_eq!(SpecialKeyCombo::AltTab.keys(), &[ALT_LEFT, TAB_KEY]);
+        assert_eq!(SpecialKeyCombo::AltF4.keys(), &[ALT_LEFT, F4_KEY]);
+        assert_eq!(
+            SpecialKeyCombo::CtrlShiftEsc.keys(),
+            &[CONTROL_LEFT, SHIFT_LEFT, ESCAPE_KEY]
+        );
+        assert_eq!(SpecialKeyCombo::LockScreen.keys(), &[SUPER_LEFT, L_KEY]);
+    }
+
+    #[test]
+    fn prepare_clipboard_type_text_normalizes_filters_and_caps() {
+        assert_eq!(
+            prepare_clipboard_type_text(""),
+            Err(ClipboardTypeError::Empty)
+        );
+        assert_eq!(
+            prepare_clipboard_type_text("\x00\x07\x1b"),
+            Err(ClipboardTypeError::Empty)
+        );
+        let plan = prepare_clipboard_type_text("pass\r\nword\r\t\x07ok").expect("valid text");
+        assert_eq!(plan.chars.iter().collect::<String>(), "pass\nword\n\tok");
+        assert!(!plan.truncated);
+        assert_eq!(plan.skipped_control, 1);
+
+        let oversized = "a".repeat(MAX_TYPE_CLIPBOARD_CHARS + 25);
+        let capped = prepare_clipboard_type_text(&oversized).expect("capped text");
+        assert_eq!(capped.chars.len(), MAX_TYPE_CLIPBOARD_CHARS);
+        assert!(capped.truncated);
     }
 }

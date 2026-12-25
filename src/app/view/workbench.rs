@@ -1173,7 +1173,8 @@ impl ShelluneView {
     /// reconciling SFTP (`self.files.is_open(active)`) and feature toggles (`ai_enabled`,
     /// `notes_enabled`, `monitor_available_for_active`).
     pub(super) fn effective_right_dock_tools(&self) -> Vec<DockTool> {
-        let files_open = self.active.is_some_and(|id| self.files.is_open(id));
+        let files_open =
+            !self.files_in_bottom_drawer && self.active.is_some_and(|id| self.files.is_open(id));
         let mut tools: Vec<DockTool> = self
             .right_dock
             .slots()
@@ -2404,6 +2405,14 @@ impl ShelluneView {
                     .command_history_modal
                     .as_ref()
                     .map(|modal| modal.search.read(cx).focus_handle().clone())
+                    .unwrap_or_else(|| self.bottom_drawer_focus.clone()),
+                BottomDrawerTab::Files => self
+                    .active
+                    .filter(|id| self.files.is_open(*id))
+                    .map(|id| {
+                        let source = self.files.shown(id).unwrap_or(super::FileSource::Remote);
+                        self.files_panel_focus(source).clone()
+                    })
                     .unwrap_or_else(|| self.bottom_drawer_focus.clone()),
             },
         }

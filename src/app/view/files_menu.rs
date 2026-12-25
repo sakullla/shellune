@@ -128,7 +128,7 @@ impl ShelluneView {
 
     /// Attaches an SFTP remote or local text file to the AI chat composer with binary/size
     /// protection and default secret redaction (R4, R5). Never auto-sends.
-    pub(super) fn files_attach_entry_to_ai(
+    pub(crate) fn files_attach_entry_to_ai(
         &mut self,
         session: SessionId,
         source: FileSource,
@@ -149,6 +149,7 @@ impl ShelluneView {
             .map(|s| s.title().to_owned());
         match source {
             FileSource::Local => {
+                use std::io::Read as _;
                 let path = std::path::PathBuf::from(&display_path);
                 let meta_size = std::fs::metadata(&path).map(|m| m.len()).ok();
                 if let Some(size) = meta_size
@@ -157,8 +158,17 @@ impl ShelluneView {
                     self.toast(Tone::Warning, wb.ai_file_too_large, Some(display_path), cx);
                     return;
                 }
-                match std::fs::read(&path) {
+                let read_res = std::fs::File::open(&path).and_then(|file| {
+                    let mut bytes = Vec::new();
+                    file.take(AI_ATTACH_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+                    Ok(bytes)
+                });
+                match read_res {
                     Ok(bytes) => {
+                        if bytes.len() as u64 > AI_ATTACH_MAX_BYTES {
+                            self.toast(Tone::Warning, wb.ai_file_too_large, Some(display_path), cx);
+                            return;
+                        }
                         self.attach_file_bytes_to_ai(
                             display_path,
                             shellune_ai::FileContextSource::Local,
@@ -441,6 +451,31 @@ impl ShelluneView {
                             }
                         }
                         FileSource::Local => {
+                            let zh = self.workspace.locale() == crate::app::copy::Locale::Chinese;
+                            let view_name = name.clone();
+                            lines.push(Some((
+                                if zh { "查看预览" } else { "View / Preview" },
+                                Icon::Eye,
+                                false,
+                                "files.menu.view",
+                                Box::new(move |view, cx| {
+                                    view.files_open_local_preview(id, &view_name, cx);
+                                }),
+                            )));
+                            let edit_name = name.clone();
+                            lines.push(Some((
+                                if zh {
+                                    "外部编辑器打开"
+                                } else {
+                                    "Edit Externally"
+                                },
+                                Icon::Pencil,
+                                false,
+                                "files.menu.edit_external",
+                                Box::new(move |view, cx| {
+                                    view.files_open_local_external_edit(id, &edit_name, cx);
+                                }),
+                            )));
                             let reveal_name = name.clone();
                             lines.push(Some((
                                 strings.files_to_remote,

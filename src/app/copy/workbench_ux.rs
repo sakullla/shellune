@@ -71,6 +71,8 @@ locale_table! {
         drawer_tab_forwards: "Forwards", "端口转发";
         drawer_tab_blocks: "Command blocks", "命令块";
         drawer_tab_history: "Command history", "命令历史";
+        drawer_tab_files: "Files", "文件传输";
+        drawer_files_unavailable: "Open an SSH session to browse remote and local files here.", "打开 SSH 会话后可在此浏览远端与本地文件。";
         drawer_maximize: "Expand drawer height", "展开抽屉高度";
         drawer_restore: "Restore drawer height", "恢复抽屉高度";
         drawer_close: "Collapse drawer", "收起抽屉";

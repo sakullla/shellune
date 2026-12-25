@@ -672,6 +672,8 @@ pub enum BottomDrawerTab {
     Blocks,
     /// Device-local cross-session command history with quick AI/Snippet/Note actions.
     History,
+    /// Bottom-docked SFTP file browser paired beneath the active terminal (R6).
+    Files,
 }
 
 impl BottomDrawerTab {
@@ -683,6 +685,7 @@ impl BottomDrawerTab {
             Self::Forwards => "forwards",
             Self::Blocks => "blocks",
             Self::History => "history",
+            Self::Files => "files",
         }
     }
 
@@ -694,6 +697,7 @@ impl BottomDrawerTab {
             "forwards" => Some(Self::Forwards),
             "blocks" => Some(Self::Blocks),
             "history" => Some(Self::History),
+            "files" => Some(Self::Files),
             _ => None,
         }
     }
@@ -1058,6 +1062,15 @@ mod tests {
         assert!(!drawer.open);
         assert!(!drawer.maximized);
         assert_eq!(drawer.tab, BottomDrawerTab::History);
+
+        // Files tab roundtrips through preference IDs cleanly (R6).
+        assert_eq!(
+            BottomDrawerTab::from_id(BottomDrawerTab::Files.id()),
+            Some(BottomDrawerTab::Files)
+        );
+        drawer.open_tab(BottomDrawerTab::Files);
+        assert!(drawer.open);
+        assert_eq!(drawer.tab, BottomDrawerTab::Files);
     }
 
     #[test]

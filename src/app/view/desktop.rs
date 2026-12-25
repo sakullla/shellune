@@ -25,10 +25,11 @@ use crate::app::components::{self, Variant};
 use crate::app::copy::{Locale, Strings};
 use crate::app::desktop::{
     ALT_LEFT, AudioState, Availability, Buttons, CONTROL_LEFT, ClipboardEntry, ClipboardKind,
-    DESKTOP_POLL_INTERVAL, DESKTOP_TILE, DesktopLink, DesktopSurface, DesktopTarget, DesktopZoom,
-    DriveProblem, InputQueue, KeyCodes, LinkEvent, LinkFailure, LinkState, NativeLink, Notice,
-    SHIFT_LEFT, SpecialKeyCombo, availability, clamp_pan, content_rect_in, encryption_note,
-    in_controls_reveal_zone, key_codes, to_remote_in,
+    ClipboardTypeError, DESKTOP_POLL_INTERVAL, DESKTOP_TILE, DesktopLink, DesktopSurface,
+    DesktopTarget, DesktopZoom, DriveProblem, InputQueue, KeyCodes, LinkEvent, LinkFailure,
+    LinkState, NativeLink, Notice, SHIFT_LEFT, SpecialKeyCombo, availability, clamp_pan,
+    content_rect_in, encryption_note, in_controls_reveal_zone, key_codes,
+    prepare_clipboard_type_text, to_remote_in,
 };
 use crate::app::desktop_clipboard;
 use crate::app::icons::{self, Icon};
@@ -78,6 +79,20 @@ const ZOOM_LABEL_WIDTH: f32 = 72.0;
 /// before automatically leaving the element tree (R2).
 const CONTROLS_AUTO_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(2500);
 
+/// Number of characters sent per chunk when typing clipboard text as keystrokes (R7).
+const TYPE_CLIPBOARD_CHUNK_CHARS: usize = 16;
+
+/// Delay between chunks while typing clipboard text as keystrokes so remote input
+/// queues and lock-screen fields process characters reliably without drops (R7).
+const TYPE_CLIPBOARD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Active chunked "Type clipboard as keystrokes" streaming state (R7).
+struct TypeClipboardState {
+    chars: Vec<char>,
+    offset: usize,
+    token: u64,
+}
+
 /// One control of the floating toolbar, in the left-to-right order the keyboard
 /// cursor visits them (R2).
 ///
@@ -95,6 +110,10 @@ pub(crate) enum ToolbarControl {
     SpecialKeys,
     /// Copy a screenshot of the picture.
     Screenshot,
+    /// Save a PNG screenshot of the picture to disk.
+    ScreenshotSave,
+    /// Type clipboard text as remote keystrokes.
+    TypeClipboard,
     /// Mute or unmute remote desktop audio playback (R8).
     AudioMute,
     /// Dial the session again.
@@ -107,12 +126,14 @@ pub(crate) enum ToolbarControl {
 
 impl ToolbarControl {
     /// Every control, in the bar's left-to-right order.
-    const ORDER: [Self; 9] = [
+    const ORDER: [Self; 11] = [
         Self::ZoomOut,
         Self::ZoomToggle,
         Self::ZoomIn,
         Self::SpecialKeys,
         Self::Screenshot,
+        Self::ScreenshotSave,
+        Self::TypeClipboard,
         Self::AudioMute,
         Self::Reconnect,
         Self::Fullscreen,
@@ -128,6 +149,8 @@ impl ToolbarControl {
             Self::ZoomIn => "desktop.zoom.in",
             Self::SpecialKeys => "desktop.special_keys",
             Self::Screenshot => "desktop.screenshot",
+            Self::ScreenshotSave => "desktop.screenshot.save",
+            Self::TypeClipboard => "desktop.type_clipboard",
             Self::AudioMute => "desktop.audio",
             Self::Reconnect => "desktop.reconnect",
             Self::Fullscreen => "desktop.fullscreen",
@@ -583,6 +606,10 @@ pub struct DesktopPane {
     toolbar_cursor: Option<ToolbarControl>,
     /// Monotonic debounce token for the toolbar auto-hide timer (R2).
     controls_idle_token: u64,
+    /// Active chunked "Type clipboard as keystrokes" transfer, if running (R7).
+    type_clipboard: Option<TypeClipboardState>,
+    /// Monotonic cancellation token for chunked clipboard typing (R7).
+    type_clipboard_token: u64,
     /// How many frames drew the bar over the picture, for the test that a folded bar
     /// is not drawn at all. The test window keeps the debug bounds of elements that
     /// are gone, so a frame count is the only honest way to say "not drawn".
@@ -723,6 +750,8 @@ impl DesktopPane {
             special_keys_open: false,
             toolbar_cursor: None,
             controls_idle_token: 0,
+            type_clipboard: None,
+            type_clipboard_token: 0,
             #[cfg(test)]
             controls_frames: 0,
             send_problem: None,
@@ -1149,6 +1178,8 @@ impl DesktopPane {
                 cx.notify();
             }
             ToolbarControl::Screenshot => self.capture_screenshot(cx),
+            ToolbarControl::ScreenshotSave => self.save_screenshot_png(cx),
+            ToolbarControl::TypeClipboard => self.start_type_clipboard(cx),
             ToolbarControl::AudioMute => self.toggle_audio_mute(cx),
             ToolbarControl::Reconnect => {
                 self.special_keys_open = false;
@@ -1442,6 +1473,8 @@ impl DesktopPane {
         // the last picture stays visible until the new session delivers its first
         // frame and atomically replaces it (R5).
         self.input = InputQueue::new();
+        self.type_clipboard_token = self.type_clipboard_token.wrapping_add(1);
+        self.type_clipboard = None;
         self.marked = None;
         self.pending_unicode_ascii = false;
         self.last_sent = None;
@@ -1509,6 +1542,8 @@ impl DesktopPane {
             &target,
             was_live,
         ));
+        self.type_clipboard_token = self.type_clipboard_token.wrapping_add(1);
+        self.type_clipboard = None;
         self.input = InputQueue::new();
         self.marked = None;
         self.pending_unicode_ascii = false;
@@ -1535,6 +1570,8 @@ impl DesktopPane {
 
     /// Stops the session and releases what it owns. Safe to call twice.
     pub fn stop(&mut self, cx: &gpui::App) {
+        self.type_clipboard_token = self.type_clipboard_token.wrapping_add(1);
+        self.type_clipboard = None;
         self.release_input();
         self.flush_input();
         self.close_link(cx);
@@ -1644,30 +1681,29 @@ impl DesktopPane {
         cx.notify();
     }
 
-    /// Captures the current remote framebuffer as a PNG image on the system clipboard.
-    pub fn capture_screenshot(&mut self, cx: &mut Context<Self>) {
-        self.special_keys_open = false;
-        let strings = self.locale.strings();
+    fn encode_screenshot_png(&self) -> Option<Vec<u8>> {
         let (width, height) = self.surface.size();
         if width == 0 || height == 0 {
-            cx.emit(DesktopPaneRequest::Toast {
-                tone: Tone::Danger,
-                title: strings.desktop_screenshot_failed.to_owned(),
-            });
-            return;
+            return None;
         }
         let mut pixels = self.surface.pixels();
         for chunk in pixels.as_chunks_mut::<4>().0 {
             chunk.swap(0, 2);
         }
-        let encoded = image::RgbaImage::from_raw(width, height, pixels).and_then(|rgba| {
+        image::RgbaImage::from_raw(width, height, pixels).and_then(|rgba| {
             let mut png = Vec::new();
             image::DynamicImage::ImageRgba8(rgba)
                 .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
                 .ok()
                 .map(|()| png)
-        });
-        match encoded {
+        })
+    }
+
+    /// Captures the current remote framebuffer as a PNG image on the system clipboard.
+    pub fn capture_screenshot(&mut self, cx: &mut Context<Self>) {
+        self.special_keys_open = false;
+        let strings = self.locale.strings();
+        match self.encode_screenshot_png() {
             Some(png) => {
                 let image = gpui::Image::from_bytes(ImageFormat::Png, png);
                 cx.write_to_clipboard(ClipboardItem::new_image(&image));
@@ -1686,8 +1722,171 @@ impl DesktopPane {
         cx.notify();
     }
 
+    /// Captures the current remote framebuffer and prompts to save it as a PNG file (R7).
+    pub fn save_screenshot_png(&mut self, cx: &mut Context<Self>) {
+        self.special_keys_open = false;
+        let strings = self.locale.strings();
+        let Some(png) = self.encode_screenshot_png() else {
+            cx.emit(DesktopPaneRequest::Toast {
+                tone: Tone::Danger,
+                title: strings.desktop_screenshot_failed.to_owned(),
+            });
+            cx.notify();
+            return;
+        };
+        let slug: String = self
+            .target
+            .name()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(48)
+            .collect();
+        let stem = slug.trim_matches('-');
+        let file_name = format!(
+            "{}-screenshot.png",
+            if stem.is_empty() { "desktop" } else { stem }
+        );
+        let directory = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let answer = cx.prompt_for_new_path(&directory, Some(&file_name));
+        cx.spawn(async move |this, cx| {
+            let chosen = match answer.await {
+                Ok(Ok(Some(path))) => Some(path),
+                _ => None,
+            };
+            if let Some(path) = chosen {
+                let write_result = std::fs::write(&path, &png);
+                let _ = this.update(cx, |pane, cx| {
+                    let strings = pane.locale.strings();
+                    match write_result {
+                        Ok(()) => cx.emit(DesktopPaneRequest::Toast {
+                            tone: Tone::Positive,
+                            title: strings.desktop_screenshot_saved.to_owned(),
+                        }),
+                        Err(_) => cx.emit(DesktopPaneRequest::Toast {
+                            tone: Tone::Danger,
+                            title: strings.desktop_screenshot_failed.to_owned(),
+                        }),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reads the local clipboard and streams its text as remote keystrokes in chunks (R7).
+    ///
+    /// Normalizes CRLF/CR to LF, skips unsupported control characters, caps payloads safely,
+    /// surfaces a live Cancel pill while active, and halts immediately on Cancel or Disconnect.
+    pub fn start_type_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.special_keys_open = false;
+        if !self.can_send_input() {
+            cx.notify();
+            return;
+        }
+        let strings = self.locale.strings();
+        let raw = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        let plan = match prepare_clipboard_type_text(&raw) {
+            Ok(plan) => plan,
+            Err(ClipboardTypeError::Empty) => {
+                cx.emit(DesktopPaneRequest::Toast {
+                    tone: Tone::Info,
+                    title: strings.desktop_type_clipboard_empty.to_owned(),
+                });
+                cx.notify();
+                return;
+            }
+        };
+        if plan.truncated || plan.skipped_control > 0 {
+            cx.emit(DesktopPaneRequest::Toast {
+                tone: Tone::Warning,
+                title: strings.desktop_type_clipboard_truncated.to_owned(),
+            });
+        }
+        self.type_clipboard_token = self.type_clipboard_token.wrapping_add(1);
+        let token = self.type_clipboard_token;
+        self.type_clipboard = Some(TypeClipboardState {
+            chars: plan.chars,
+            offset: 0,
+            token,
+        });
+        self.step_type_clipboard(token, cx);
+    }
+
+    /// Streams the next chunk of an active clipboard-typing run and schedules the next tick.
+    fn step_type_clipboard(&mut self, token: u64, cx: &mut Context<Self>) {
+        if self.type_clipboard_token != token || !self.can_send_input() {
+            self.type_clipboard = None;
+            cx.notify();
+            return;
+        }
+        let Some(state) = self.type_clipboard.as_mut() else {
+            return;
+        };
+        if state.token != token {
+            return;
+        }
+        let end = (state.offset + TYPE_CLIPBOARD_CHUNK_CHARS).min(state.chars.len());
+        let chunk: String = state.chars[state.offset..end].iter().collect();
+        state.offset = end;
+        let done = state.offset >= state.chars.len();
+        if done {
+            self.type_clipboard = None;
+        }
+        if !chunk.is_empty() {
+            self.input.push_unicode_text(chunk);
+            self.flush_input();
+        }
+        cx.notify();
+        if !done {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(TYPE_CLIPBOARD_INTERVAL)
+                    .await;
+                let _ = this.update(cx, |pane, cx| {
+                    pane.step_type_clipboard(token, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Cancels an active "Type clipboard as keystrokes" run immediately (R7).
+    pub fn cancel_type_clipboard(&mut self, notify_toast: bool, cx: &mut Context<Self>) {
+        self.type_clipboard_token = self.type_clipboard_token.wrapping_add(1);
+        let was_active = self.type_clipboard.take().is_some();
+        if was_active && notify_toast {
+            cx.emit(DesktopPaneRequest::Toast {
+                tone: Tone::Info,
+                title: self
+                    .locale
+                    .strings()
+                    .desktop_type_clipboard_cancelled
+                    .to_owned(),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Whether a chunked clipboard-typing run is currently streaming, for tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_typing_clipboard_for_test(&self) -> bool {
+        self.type_clipboard.is_some()
+    }
+
     /// Whether the controls over the picture are currently mounted in the element tree (R2).
-    fn controls_shown(&self) -> bool {
+    pub(crate) fn controls_shown(&self) -> bool {
         !self.controls_collapsed
             && (self.controls_visible || self.bar_hovered || self.special_keys_open)
     }
@@ -1703,7 +1902,7 @@ impl DesktopPane {
     ///
     /// Hovering the bar pauses its auto-hide countdown; leaving it starts a fresh
     /// countdown so the bar gets out of the way once the user resumes remote work.
-    fn set_bar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_bar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.bar_hovered != hovered {
             self.bar_hovered = hovered;
             if hovered {
@@ -2998,16 +3197,169 @@ impl DesktopPane {
     /// the cursor's own control wearing the focus colour (R2).
     fn toolbar_ring(&self, control: ToolbarControl, inner: gpui::Stateful<gpui::Div>) -> gpui::Div {
         let focused = self.toolbar_cursor == Some(control);
+        let metrics = theme::metrics();
         div()
             .flex_none()
             .border_1()
-            .rounded(px(theme::radius::MEDIUM + 1.0))
+            .rounded(metrics.radius_medium())
             .border_color(if focused {
                 theme::swatch(palette::FOCUS_RING)
             } else {
                 theme::clear()
             })
             .child(inner)
+    }
+
+    /// Live protocol/encryption/resolution status pill displayed on the connected floating bar (R7).
+    fn status_badge(&self, metrics: Metrics) -> gpui::Stateful<gpui::Div> {
+        let strings = self.locale.strings();
+        let (proto, enc_label, encrypted) = match self.target.protocol() {
+            shellune_core::ProtocolKind::Rdp => ("RDP", strings.desktop_enc_rdp, true),
+            shellune_core::ProtocolKind::Vnc if self.target.requires_encryption() => {
+                ("VNC", strings.desktop_enc_vnc_tls, true)
+            }
+            _ => ("VNC", strings.desktop_enc_vnc_plain, false),
+        };
+        let (w, h) = self.surface.size();
+        let label = if w > 0 && h > 0 {
+            format!("{proto} · {enc_label} · {w}×{h}")
+        } else {
+            format!("{proto} · {enc_label}")
+        };
+        let zoom_desc = match self.zoom.percent() {
+            Some(p) => format!("{p}%"),
+            None => strings.desktop_zoom_fit.to_owned(),
+        };
+        let tip = format!("{label} ({zoom_desc})\n{}", encryption_note(&self.target));
+        let (icon, tone_color) = if encrypted {
+            (Icon::Lock, theme::swatch(palette::POSITIVE))
+        } else {
+            (Icon::AlertTriangle, theme::swatch(palette::WARNING))
+        };
+        div()
+            .id(SharedString::from("desktop.status_badge"))
+            .debug_selector(|| "desktop.status_badge".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .h(metrics.hit_target())
+            .px(metrics.space(spacing::TIGHT))
+            .rounded(metrics.radius_small())
+            .bg(theme::swatch(palette::SURFACE))
+            .border_1()
+            .border_color(if encrypted {
+                theme::swatch(palette::BORDER)
+            } else {
+                theme::swatch(palette::WARNING)
+            })
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .tooltip(components::tooltip(tip))
+            .child(icons::icon(icon, metrics.small_icon_size(), tone_color))
+            .child(SharedString::from(label))
+    }
+
+    /// Compact RDP shared-drive indicator on the connected floating bar (R7).
+    fn drive_badge(
+        &self,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if self.target.protocol() != shellune_core::ProtocolKind::Rdp {
+            return None;
+        }
+        let folder = self.target.drive_folder()?.to_owned();
+        let strings = self.locale.strings();
+        let has_issue = self.notices.iter().any(|(kind, _)| {
+            matches!(
+                kind,
+                DesktopNotice::DriveUnavailable | DesktopNotice::DriveRefused
+            )
+        });
+        let tip = if has_issue {
+            format!("{}: {folder}", strings.desktop_drive_badge_issue)
+        } else {
+            format!("{}: {folder}", strings.desktop_drive_badge_tip)
+        };
+        let folder_for_click = folder.clone();
+        Some(
+            components::icon_label_button(
+                Icon::Folder,
+                strings.desktop_drive_badge,
+                Variant::Ghost,
+                metrics,
+            )
+            .flex_none()
+            .h(metrics.hit_target())
+            .when(has_issue, |btn| {
+                btn.border_1().border_color(theme::swatch(palette::WARNING))
+            })
+            .id(SharedString::from("desktop.drive_badge"))
+            .debug_selector(|| "desktop.drive_badge".to_owned())
+            .tooltip(components::tooltip(tip))
+            .on_click(cx.listener(move |_this, _event, _window, cx| {
+                cx.stop_propagation();
+                #[cfg(not(test))]
+                cx.reveal_path(std::path::Path::new(&folder_for_click));
+                #[cfg(test)]
+                let _ = &folder_for_click;
+            })),
+        )
+    }
+
+    /// Live cancel pill mounted while streaming clipboard text as remote keystrokes (R7).
+    fn type_clipboard_pill(
+        &self,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let state = self.type_clipboard.as_ref()?;
+        let strings = self.locale.strings();
+        let progress = format!(
+            "{} ({}/{})",
+            strings.desktop_typing_clipboard,
+            state.offset,
+            state.chars.len()
+        );
+        let mut pill = components::floating_bar(metrics)
+            .id(SharedString::from("desktop.type_clipboard.pill"))
+            .debug_selector(|| "desktop.type_clipboard.pill".to_owned())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .px(metrics.space(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(icons::icon(
+                        Icon::Key,
+                        metrics.small_icon_size(),
+                        theme::swatch(palette::ACCENT),
+                    ))
+                    .child(SharedString::from(progress)),
+            )
+            .child(
+                components::compact_button(
+                    strings.desktop_typing_cancel,
+                    Variant::Secondary,
+                    metrics,
+                )
+                .h(metrics.hit_target())
+                .id(SharedString::from("desktop.type_clipboard.cancel"))
+                .debug_selector(|| "desktop.type_clipboard.cancel".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.cancel_type_clipboard(true, cx);
+                })),
+            );
+        pill.style().mouse_cursor = Some(CursorStyle::Arrow);
+        Some(pill)
     }
 
     /// The controls the pane owns: the whole window and the zoom steps (R18).
@@ -3049,6 +3401,9 @@ impl DesktopPane {
                 MouseButton::Left,
                 cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
             )
+            .child(self.status_badge(metrics))
+            .children(self.drive_badge(metrics, cx))
+            .child(components::divider_vertical(metrics).mx(metrics.space(spacing::HAIRLINE)))
             .child(ring(
                 ToolbarControl::ZoomOut,
                 components::icon_only_button(Icon::ZoomOut, metrics)
@@ -3154,6 +3509,31 @@ impl DesktopPane {
                     .tooltip(components::tooltip(strings.desktop_screenshot))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.activate_toolbar_control(ToolbarControl::Screenshot, window, cx)
+                    }))
+                    .active(Self::toolbar_press_style),
+            ))
+            .child(ring(
+                ToolbarControl::ScreenshotSave,
+                components::icon_only_button(Icon::Download, metrics)
+                    .id(SharedString::from("desktop.screenshot.save"))
+                    .debug_selector(|| "desktop.screenshot.save".to_owned())
+                    .tooltip(components::tooltip(strings.desktop_screenshot_save))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.activate_toolbar_control(ToolbarControl::ScreenshotSave, window, cx)
+                    }))
+                    .active(Self::toolbar_press_style),
+            ))
+            .child(ring(
+                ToolbarControl::TypeClipboard,
+                components::toggle_icon_button(Icon::Copy, self.type_clipboard.is_some(), metrics)
+                    .id(SharedString::from("desktop.type_clipboard"))
+                    .debug_selector(|| "desktop.type_clipboard".to_owned())
+                    .tooltip(components::tooltip(format!(
+                        "{} · {}",
+                        strings.desktop_type_clipboard, strings.desktop_type_clipboard_hint
+                    )))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.activate_toolbar_control(ToolbarControl::TypeClipboard, window, cx)
                     }))
                     .active(Self::toolbar_press_style),
             ))
@@ -3269,10 +3649,10 @@ impl DesktopPane {
             .flex()
             .flex_col()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .child(bar);
         if self.special_keys_open {
-            const SPECIAL_KEYS_MENU_WIDTH: f32 = 172.0;
+            const SPECIAL_KEYS_MENU_WIDTH: f32 = 212.0;
             let mut menu = components::menu_card("desktop.special_keys.menu", metrics)
                 .w(metrics.scale(SPECIAL_KEYS_MENU_WIDTH))
                 .id(SharedString::from("desktop.special_keys.menu"))
@@ -3290,6 +3670,26 @@ impl DesktopPane {
                     SpecialKeyCombo::CtrlAltDel,
                 ),
                 (
+                    "desktop.special_keys.alt_tab",
+                    strings.desktop_key_alt_tab,
+                    SpecialKeyCombo::AltTab,
+                ),
+                (
+                    "desktop.special_keys.alt_f4",
+                    strings.desktop_key_alt_f4,
+                    SpecialKeyCombo::AltF4,
+                ),
+                (
+                    "desktop.special_keys.ctrl_shift_esc",
+                    strings.desktop_key_ctrl_shift_esc,
+                    SpecialKeyCombo::CtrlShiftEsc,
+                ),
+                (
+                    "desktop.special_keys.lock_screen",
+                    strings.desktop_key_lock_screen,
+                    SpecialKeyCombo::LockScreen,
+                ),
+                (
                     "desktop.special_keys.win",
                     strings.desktop_key_win,
                     SpecialKeyCombo::Win,
@@ -3303,6 +3703,7 @@ impl DesktopPane {
                 menu = menu.child(
                     components::compact_button(label, Variant::Ghost, metrics)
                         .w_full()
+                        .min_h(metrics.hit_target())
                         .justify_start()
                         .id(SharedString::from(selector))
                         .debug_selector(move || selector.to_owned())
@@ -3322,7 +3723,7 @@ impl DesktopPane {
             .right_0()
             .flex()
             .justify_center()
-            .pt(metrics.scale(spacing::TIGHT))
+            .pt(metrics.space(spacing::TIGHT))
             .child(stack)
     }
 
@@ -3340,7 +3741,7 @@ impl DesktopPane {
             .justify_center()
             .w(metrics.scale(CONTROLS_HANDLE_WIDTH))
             .h(metrics.scale(CONTROLS_HANDLE_HEIGHT))
-            .rounded_b(px(crate::app::theme::radius::SMALL))
+            .rounded_b(metrics.radius_small())
             .bg(theme::faded(theme::swatch(palette::CHROME), 0.78))
             .border_b_1()
             .border_l_1()
@@ -4211,6 +4612,23 @@ impl Render for DesktopPane {
                 body = body.child(self.controls(metrics, cx));
             } else if self.controls_collapsed {
                 body = body.child(self.controls_handle(metrics, cx));
+            }
+            if let Some(pill) = self.type_clipboard_pill(metrics, cx) {
+                let top_offset = if self.controls_shown() {
+                    metrics.hit_target() + metrics.space(spacing::BASE)
+                } else {
+                    metrics.space(spacing::TIGHT)
+                };
+                body = body.child(
+                    div()
+                        .absolute()
+                        .top(top_offset)
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(pill),
+                );
             }
         }
         if has_picture && let Some(notice) = self.notice_strip(metrics, cx) {

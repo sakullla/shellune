@@ -1,13 +1,19 @@
-//! The bookmark editor owns no credentials or connection. Navigation uses
-//! only the file channel whose panel opened this dialog.
+//! Path-bar inline directory bookmarks popover (R6).
+//!
+//! Owns no credentials or connection. Navigation uses only the file channel
+//! whose panel opened this popover, and never blocks the terminal or other
+//! workbench panels behind a modal scrim.
 
 use super::*;
 use copy::file_search::{SearchStrings, for_locale};
 use shellune_storage::templates::bookmarks::{Bookmark, Error, Location};
 
+/// Maximum scrollable list height inside the inline bookmarks popover before scaling.
+const BOOKMARKS_POPOVER_LIST_MAX_H: f32 = 160.0;
+
 pub(super) struct Dialog {
     pub(super) session: SessionId,
-    source: FileSource,
+    pub(super) source: FileSource,
     location: Option<Location>,
     entries: Vec<Bookmark>,
     current: Option<String>,
@@ -67,6 +73,13 @@ impl Dialog {
         actions
     }
 
+    fn current_is_bookmarked(&self) -> bool {
+        let Some(current) = self.current.as_deref() else {
+            return false;
+        };
+        self.entries.iter().any(|entry| entry.path == current)
+    }
+
     fn save(
         &mut self,
         root: &std::path::Path,
@@ -97,6 +110,14 @@ fn next_index(entries: &[Bookmark], original: Option<&Bookmark>, cursor: usize) 
             .position(|entry| entry.path == old.path)
             .unwrap_or_else(|| cursor.min(entries.len().saturating_sub(1)))
     })
+}
+
+fn default_bookmark_name(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or("/")
+        .to_owned()
 }
 
 fn problem(error: Error, words: &SearchStrings) -> String {
@@ -135,6 +156,14 @@ impl ShelluneView {
         source: FileSource,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .file_bookmarks
+            .as_ref()
+            .is_some_and(|dialog| dialog.session == id && dialog.source == source)
+        {
+            self.close_file_bookmarks(cx);
+            return;
+        }
         let words = for_locale(self.workspace.locale());
         let location = match source {
             FileSource::Local => Some(Location::Local),
@@ -194,6 +223,48 @@ impl ShelluneView {
         }
     }
 
+    /// 1-click star or unstar the current directory inside the path-bar bookmarks popover (R6).
+    fn bookmark_toggle_current(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.file_bookmarks.as_ref() else {
+            return;
+        };
+        let words = for_locale(self.workspace.locale());
+        let id = dialog.session;
+        let source = dialog.source;
+        if !self.bookmark_location_valid(id, source, dialog.location.as_ref()) {
+            self.close_file_bookmarks(cx);
+            self.toast(Tone::Warning, words.host_changed, None, cx);
+            return;
+        }
+        let Some(dialog) = self.file_bookmarks.as_mut() else {
+            return;
+        };
+        let Some(current) = dialog.current.clone() else {
+            return;
+        };
+        dialog.action = None;
+        dialog.problem = None;
+        let existing = dialog
+            .entries
+            .iter()
+            .find(|entry| entry.path == current)
+            .cloned();
+        let result = if let Some(existing) = existing {
+            dialog.save(self.store.root(), &mut self.files, Some(&existing), None)
+        } else {
+            let replacement = Bookmark {
+                name: default_bookmark_name(&current),
+                path: current,
+            };
+            dialog.save(self.store.root(), &mut self.files, None, Some(replacement))
+        };
+        if let Err(error) = result {
+            dialog.problem = Some(problem(error, words));
+        }
+        self.field_focus_pending = Some(dialog.focus(&self.root_focus, cx));
+        cx.notify();
+    }
+
     fn bookmark_action(&mut self, action: Action, cx: &mut Context<Self>) {
         let Some(dialog) = self.file_bookmarks.as_ref() else {
             return;
@@ -220,13 +291,7 @@ impl ShelluneView {
                     let Some(path) = dialog.current.clone() else {
                         return;
                     };
-                    let name = path
-                        .rsplit('/')
-                        .next()
-                        .filter(|part| !part.is_empty())
-                        .unwrap_or("/")
-                        .to_owned();
-                    (name, Edit::New(path))
+                    (default_bookmark_name(&path), Edit::New(path))
                 } else {
                     let Some(entry) = entry else { return };
                     (entry.name.clone(), Edit::Rename(entry))
@@ -352,12 +417,18 @@ impl ShelluneView {
         true
     }
 
-    pub(super) fn file_bookmarks_overlay(
+    /// Renders the non-blocking path-bar inline bookmarks popover beneath the matching
+    /// column's breadcrumb bar (R6). Replaces the previous 580px blocking modal.
+    pub(super) fn file_bookmarks_popover(
         &self,
-        window: &Window,
+        id: SessionId,
+        source: FileSource,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let dialog = self.file_bookmarks.as_ref()?;
+        if dialog.session != id || dialog.source != source {
+            return None;
+        }
         let words = for_locale(self.workspace.locale());
         let metrics = self.metrics();
         let scope = match &dialog.location {
@@ -365,23 +436,7 @@ impl ShelluneView {
             Some(_) => words.remote_scope,
             None => words.temporary,
         };
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Star),
-            words.bookmarks.into(),
-            Some(scope.into()),
-            "bookmarks.close",
-            cx,
-            Self::close_file_bookmarks,
-        );
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .px(metrics.scale(spacing::BASE))
-            .pb(metrics.scale(spacing::TIGHT))
-            .gap(metrics.scale(spacing::TIGHT));
+        let current_starred = dialog.current_is_bookmarked();
         let caption = |text: String| {
             div()
                 .min_w_0()
@@ -391,93 +446,224 @@ impl ShelluneView {
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .child(text)
         };
+
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(icons::icon(
+                if current_starred {
+                    Icon::StarFilled
+                } else {
+                    Icon::Star
+                },
+                metrics.small_icon_size(),
+                theme::swatch(if current_starred {
+                    palette::ACCENT
+                } else {
+                    palette::TEXT_SECONDARY
+                }),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.label_size())
+                    .font_weight(metrics.medium_weight())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(words.bookmarks),
+            );
+        if dialog.editing.is_none() && dialog.current.is_some() {
+            header = header.child(
+                components::icon_label_button_sized(
+                    if current_starred {
+                        Icon::StarFilled
+                    } else {
+                        Icon::Star
+                    },
+                    if current_starred {
+                        words.unstar_current
+                    } else {
+                        words.star_current
+                    },
+                    if current_starred {
+                        Variant::Secondary
+                    } else {
+                        Variant::Ghost
+                    },
+                    components::ButtonSize::Compact,
+                    metrics,
+                )
+                .h(metrics.hit_target())
+                .id("bookmarks.star_current")
+                .debug_selector(|| "bookmarks.star_current".to_owned())
+                .on_click(cx.listener(|view, _, _, cx| {
+                    cx.stop_propagation();
+                    view.bookmark_toggle_current(cx);
+                })),
+            );
+        }
+        header = header.child(
+            components::icon_only_button(Icon::Close, metrics)
+                .size(metrics.hit_target())
+                .id("bookmarks.close")
+                .debug_selector(|| "bookmarks.close".to_owned())
+                .tooltip(components::tooltip(words.cancel))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    cx.stop_propagation();
+                    view.close_file_bookmarks(cx);
+                })),
+        );
+
+        let mut popover = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
+            .bg(theme::swatch(palette::SURFACE))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER_STRONG))
+            .debug_selector(|| "bookmarks.popover".to_owned())
+            .child(header)
+            .child(caption(scope.into()));
+
         if let Some(message) = &dialog.problem {
-            body = body.child(
+            popover = popover.child(
                 caption(message.clone())
                     .text_color(theme::swatch(palette::DANGER))
                     .debug_selector(|| "bookmarks.problem".into()),
             );
         }
+
         if let Some(edit) = &dialog.editing {
-            body = body
+            popover = popover
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .debug_selector(|| "bookmarks.name".into())
                         .child(dialog.field.clone()),
                 )
-                .child(caption(display_path(dialog.source, edit.path())));
-        } else {
-            if let Some(browser) = self.files.browser_in(dialog.session, dialog.source) {
-                let target = if dialog.source == FileSource::Remote {
-                    browser.target()
-                } else {
-                    browser.host()
-                };
-                body = body.child(caption(format!(
-                    "{}  ·  {}",
-                    target,
-                    dialog
-                        .current
-                        .as_deref()
-                        .map(|p| display_path(dialog.source, p))
-                        .unwrap_or_default()
-                )));
-            }
-            if dialog.entries.is_empty() {
-                body = body.child(caption(words.empty_bookmarks.into()));
-            }
-            for (i, entry) in dialog.entries.iter().enumerate() {
-                let selected = dialog.cursor == i;
-                let state = if selected {
-                    ControlState::Selected
-                } else {
-                    ControlState::Resting
-                };
-                let id = format!("bookmarks.row.{i}");
-                body = body.child(
-                    components::list_row_frame(state, metrics)
-                        .id(SharedString::from(id.clone()))
-                        .debug_selector(move || id.clone())
-                        .when(selected, |row| {
-                            row.anchor_scroll(Some(dialog.anchor.clone()))
-                        })
-                        .cursor_pointer()
-                        .child(icons::icon(
-                            Icon::Folder,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_SECONDARY),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .whitespace_normal()
-                                        .font_weight(metrics.medium_weight())
-                                        .child(entry.name.clone()),
-                                )
-                                .child(
-                                    caption(display_path(dialog.source, &entry.path))
-                                        .font_family(terminal::monospace_family()),
-                                ),
-                        )
-                        .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                            if let Some(dialog) = &mut view.file_bookmarks {
-                                dialog.cursor = i;
-                                dialog.action = None;
-                                if event.click_count() == 2 {
-                                    view.bookmark_action(Action::Open, cx);
-                                }
-                                cx.notify();
-                            }
-                        })),
+                .child(
+                    caption(display_path(dialog.source, edit.path()))
+                        .font_family(terminal::monospace_family()),
                 );
+        } else {
+            if dialog.entries.is_empty() {
+                popover = popover.child(caption(words.empty_bookmarks.into()));
+            } else {
+                let mut rows = div()
+                    .id("bookmarks.list")
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .max_h(metrics.scale(BOOKMARKS_POPOVER_LIST_MAX_H))
+                    .overflow_y_scroll()
+                    .track_scroll(&dialog.scroll)
+                    .gap(metrics.space(spacing::HAIRLINE));
+                for (i, entry) in dialog.entries.iter().enumerate() {
+                    let selected = dialog.cursor == i;
+                    let state = if selected {
+                        ControlState::Selected
+                    } else {
+                        ControlState::Resting
+                    };
+                    let row_id = format!("bookmarks.row.{i}");
+                    let rename_id = format!("bookmarks.row.{i}.rename");
+                    let remove_id = format!("bookmarks.row.{i}.remove");
+                    rows = rows.child(
+                        components::list_row_frame(state, metrics)
+                            .id(SharedString::from(row_id.clone()))
+                            .debug_selector(move || row_id.clone())
+                            .when(selected, |row| {
+                                row.anchor_scroll(Some(dialog.anchor.clone()))
+                            })
+                            .cursor_pointer()
+                            .child(icons::icon(
+                                Icon::Folder,
+                                metrics.small_icon_size(),
+                                theme::swatch(palette::TEXT_SECONDARY),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(metrics.medium_weight())
+                                            .text_size(metrics.label_size())
+                                            .child(entry.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(terminal::monospace_family())
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                            .child(display_path(dialog.source, &entry.path)),
+                                    ),
+                            )
+                            .child(
+                                components::icon_only_button(Icon::Pencil, metrics)
+                                    .size(metrics.hit_target())
+                                    .id(SharedString::from(rename_id.clone()))
+                                    .debug_selector(move || rename_id.clone())
+                                    .tooltip(components::tooltip(words.rename))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(dialog) = &mut view.file_bookmarks {
+                                            dialog.cursor = i;
+                                        }
+                                        view.bookmark_action(Action::Rename, cx);
+                                    })),
+                            )
+                            .child(
+                                components::icon_only_button(Icon::Trash, metrics)
+                                    .size(metrics.hit_target())
+                                    .id(SharedString::from(remove_id.clone()))
+                                    .debug_selector(move || remove_id.clone())
+                                    .tooltip(components::tooltip(words.remove))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(dialog) = &mut view.file_bookmarks {
+                                            dialog.cursor = i;
+                                        }
+                                        view.bookmark_action(Action::Remove, cx);
+                                    })),
+                            )
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(dialog) = &mut view.file_bookmarks {
+                                    dialog.cursor = i;
+                                    dialog.action = None;
+                                }
+                                view.bookmark_action(Action::Open, cx);
+                            })),
+                    );
+                }
+                popover = popover.child(rows);
             }
         }
-        let mut footer = components::modal_footer(metrics);
+
+        let mut footer = div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .justify_end()
+            .gap(metrics.space(spacing::TIGHT))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER));
         for action in dialog.actions() {
             let (id, label) = match action {
                 Action::Add => ("bookmarks.add", words.add_directory),
@@ -496,6 +682,7 @@ impl ShelluneView {
             };
             footer = footer.child(
                 components::compact_button(label, variant, metrics)
+                    .min_h(metrics.hit_target())
                     .id(id)
                     .debug_selector(move || id.to_owned())
                     .when(dialog.action == Some(action), |button| {
@@ -506,20 +693,6 @@ impl ShelluneView {
                     .on_click(cx.listener(move |view, _, _, cx| view.bookmark_action(action, cx))),
             );
         }
-        Some(self.modal_with(
-            window,
-            "bookmarks.dialog",
-            580.0,
-            components::ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-            components::ModalBehaviour {
-                scroll: Some(dialog.scroll.clone()),
-                ..Default::default()
-            },
-        ))
+        Some(popover.child(footer))
     }
 }

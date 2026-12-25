@@ -105,6 +105,20 @@ impl ShelluneView {
                     .command_history_modal
                     .as_ref()
                     .is_some_and(|modal| modal.search.read(cx).focus_handle().is_focused(window)))
+            || (self.bottom_drawer.tab == BottomDrawerTab::Files
+                && (self.files_remote_focus.is_focused(window)
+                    || self.files_local_focus.is_focused(window)
+                    || self.files_follow_focus.is_focused(window)
+                    || self.files_toolbar_upload_focus.is_focused(window)
+                    || self.files_toolbar_download_focus.is_focused(window)
+                    || self
+                        .active
+                        .and_then(|id| self.files_search_inputs.get(&id))
+                        .is_some_and(|f| f.read(cx).focus_handle().is_focused(window))
+                    || self
+                        .files_filter_fields
+                        .values()
+                        .any(|f| f.read(cx).focus_handle().is_focused(window))))
     }
 
     /// Opens the collapsible bottom drawer on `tab` (non-blocking: never sets `modal_drawn`
@@ -123,6 +137,21 @@ impl ShelluneView {
         }
         if tab == BottomDrawerTab::Forwards {
             self.sync_forward_section();
+        }
+        if tab == BottomDrawerTab::Files {
+            if let Some(id) = self.active
+                && self.files.can_browse(id)
+            {
+                if !self.files.is_open(id) && self.files.open(id) {
+                    self.ensure_files_filters(id, cx);
+                    self.watch_files(cx);
+                }
+                self.files_in_bottom_drawer = true;
+                self.files_focused = false;
+                self.right_dock
+                    .close(crate::app::workbench::DockTool::Files);
+                self.sync_session_side_panel_from_dock();
+            }
         }
         self.remember_tool_focus_pending = true;
         self.bottom_drawer.open_tab(tab);
@@ -157,6 +186,18 @@ impl ShelluneView {
         }
         self.bottom_drawer_drag = None;
         self.command_history_modal = None;
+        if self.files_in_bottom_drawer {
+            self.files_in_bottom_drawer = false;
+            if let Some(id) = self.active
+                && self.files.is_open(id)
+            {
+                self.cancel_pending_previews_for_session(id, cx);
+                self.close_files_question(id);
+                self.files.close(id);
+                self.forget_files_filters(id);
+                self.files_on_close();
+            }
+        }
         if self.shows_terminal(self.workspace.destination()) {
             self.pane_focus_pending = self.active;
         } else {
@@ -198,6 +239,9 @@ impl ShelluneView {
             {
                 logical_h = logical_h.max(DRAWER_FORWARDS_LIST_MIN_HEIGHT.min(max_for_panel));
             }
+        } else if self.bottom_drawer.tab == BottomDrawerTab::Files {
+            let max_for_panel = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
+            logical_h = logical_h.max(DRAWER_FORWARDS_LIST_MIN_HEIGHT.min(max_for_panel));
         }
         if logical_h <= 0.0 {
             px(0.0)
@@ -228,6 +272,7 @@ impl ShelluneView {
             BottomDrawerTab::History => self
                 .bottom_drawer_history_body(window, cx)
                 .into_any_element(),
+            BottomDrawerTab::Files => self.bottom_drawer_files_body(window, cx).into_any_element(),
         };
 
         let mut drawer = div()
@@ -361,7 +406,7 @@ impl ShelluneView {
             .and_then(|id| self.pane_for(id))
             .map_or(0, |pane| pane.read(cx).command_blocks().len());
 
-        let tabs_meta = [
+        let mut tabs_meta = vec![
             (
                 BottomDrawerTab::Transfers,
                 Icon::Transfer,
@@ -387,6 +432,11 @@ impl ShelluneView {
                 0,
             ),
         ];
+        if self.active.is_some_and(|id| self.files.can_browse(id))
+            || active == BottomDrawerTab::Files
+        {
+            tabs_meta.push((BottomDrawerTab::Files, Icon::Folder, wb.drawer_tab_files, 0));
+        }
 
         let mut tab_strip = div()
             .flex()
@@ -1352,6 +1402,38 @@ impl ShelluneView {
     fn bottom_drawer_history_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.ensure_command_history_state(cx);
         self.command_history_drawer_content(window, cx)
+    }
+
+    fn bottom_drawer_files_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let Some(id) = self.active.filter(|id| self.files.can_browse(*id)) else {
+            return div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .p(metrics.space(spacing::BASE))
+                .debug_selector(|| "drawer.files.unavailable".to_owned())
+                .text_size(metrics.label_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(wb.drawer_files_unavailable);
+        };
+        if !self.files.is_open(id) && self.files.open(id) {
+            self.ensure_files_filters(id, cx);
+            self.watch_files(cx);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .debug_selector(|| "drawer.files.body".to_owned())
+            .child(self.files_view(id, window, cx))
     }
 
     #[cfg(test)]

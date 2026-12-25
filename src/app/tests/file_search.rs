@@ -896,3 +896,119 @@ fn cancelling_a_bookmark_for_a_menu_preserves_the_upload_refresh() {
     assert!(files.browser(id).unwrap().entry("uploaded.txt").is_some());
     assert_eq!(requested(&remote, "/home"), resumed);
 }
+
+#[gpui::test]
+async fn t5_r6_inline_remote_search_streams_above_listing_and_bookmarks_use_path_bar_popover(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::templates::bookmarks::{Bookmark, Location};
+    let dir = TempDir::new("t5-inline-search-bookmarks");
+    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    let location = Location::ssh(&host);
+    seed(&dir.store(), vec![host]);
+    let (view, vcx) = hosts_view_at(cx, dir.store(), design_window());
+    let id = live_remote(vcx, &view);
+    let remote = open_files(vcx, &view, id);
+
+    // 1. Inline remote search opens above the listing WITHOUT hiding the path bar or showing a modal gate.
+    click(vcx, "files.search");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("files.search.panel").is_some(),
+        "inline search bar mounts above the listing"
+    );
+    assert!(
+        vcx.debug_bounds("files.path").is_some(),
+        "path breadcrumbs remain visible while inline search is open"
+    );
+
+    // Typing triggers debounced streaming search without clicking a confirmation button.
+    type_into(vcx, "files.search.input", "api");
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    vcx.run_until_parked();
+    remote.reply(
+        requested(&remote, "/home/deploy"),
+        "/home/deploy",
+        &[("api.log", File), ("notes.txt", File)],
+    );
+    pump_files(vcx, &view);
+    assert!(
+        vcx.debug_bounds("files.search.hit.0").is_some(),
+        "streaming hit appears immediately beneath inline search bar"
+    );
+    assert!(
+        vcx.debug_bounds("files.path").is_some(),
+        "path breadcrumbs stay visible while viewing search results"
+    );
+
+    // Clicking a hit jumps directly and closes search.
+    click(vcx, "files.search.hit.0");
+    remote.reply(
+        requested(&remote, "/home/deploy"),
+        "/home/deploy",
+        &[("api.log", File), ("notes.txt", File)],
+    );
+    pump_files(vcx, &view);
+    assert_eq!(
+        vcx.update(|_, app| view
+            .read(app)
+            .files_selected_for_test(id, FileSource::Remote)),
+        Some("api.log".into())
+    );
+
+    // 2. Bookmarks open as a non-blocking path-bar inline popover (no 580px modal or scrim).
+    click(vcx, "files.bookmarks");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("bookmarks.popover").is_some(),
+        "bookmarks open as a path-bar inline popover"
+    );
+    assert!(
+        vcx.debug_bounds("bookmarks.dialog").is_none(),
+        "580px blocking bookmarks modal is removed"
+    );
+    assert!(
+        vcx.debug_bounds("modal.scrim").is_none(),
+        "inline bookmarks popover never blocks the workspace behind a modal scrim"
+    );
+
+    // 1-click star current directory.
+    click(vcx, "bookmarks.star_current");
+    vcx.run_until_parked();
+    let saved = Bookmark::load(&dir.path(), &location).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].path, "/home/deploy");
+
+    // 1-click inline row rename.
+    click(vcx, "bookmarks.row.0.rename");
+    clear_field(vcx, "bookmarks.name", saved[0].name.len());
+    type_here(vcx, "Deploy");
+    click(vcx, "bookmarks.save");
+    vcx.run_until_parked();
+    assert_eq!(
+        Bookmark::load(&dir.path(), &location).unwrap()[0].name,
+        "Deploy"
+    );
+
+    // Navigate up, then 1-click row jump straight back to bookmarked directory.
+    click(vcx, "bookmarks.close");
+    click(vcx, "files.up");
+    remote.reply(requested(&remote, "/home"), "/home", &[]);
+    pump_files(vcx, &view);
+    assert_eq!(remote_path(vcx, &view, id).as_deref(), Some("/home"));
+
+    click(vcx, "files.bookmarks");
+    click(vcx, "bookmarks.row.0");
+    remote.reply(requested(&remote, "/home/deploy"), "/home/deploy", &[]);
+    pump_files(vcx, &view);
+    assert_eq!(remote_path(vcx, &view, id).as_deref(), Some("/home/deploy"));
+
+    // 1-click inline row delete.
+    click(vcx, "files.bookmarks");
+    click(vcx, "bookmarks.row.0.remove");
+    vcx.run_until_parked();
+    assert!(Bookmark::load(&dir.path(), &location).unwrap().is_empty());
+}

@@ -81,6 +81,14 @@ locale_table! {
         drop_overlay_hint: "Files upload via SFTP; folders upload recursively.", "文件通过 SFTP 上传，文件夹将递归上传。";
         drop_unresolvable_source: "Could not resolve dropped items as readable local files or folders. Drag from your system file manager or use Upload.", "无法解析拖入的来源（不是可读的本地文件或文件夹），请从系统文件管理器拖入或使用「上传」按钮。";
         col_resize_tip: "Drag to resize column; double-click to reset", "拖拽调整列宽，双击恢复默认";
+        dock_to_bottom: "Dock SFTP in bottom drawer", "将 SFTP 停靠至底部抽屉";
+        dock_to_right: "Dock SFTP in right panel", "将 SFTP 停靠至右侧面板";
+        follow_pill_following: "Following", "跟随终端";
+        follow_pill_manual: "Manual", "手动目录";
+        follow_pill_unreadable: "Unreadable", "目录不可读";
+        local_preview_reveal: "Reveal in Folder", "在文件夹中显示";
+        local_opened_external: "Opened local file in external editor", "已在外部编辑器中打开本地文件";
+        local_file_missing: "Local file could not be read", "无法读取本地文件";
     }
 }
 

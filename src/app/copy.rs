@@ -516,16 +516,54 @@ pub struct Strings {
     pub desktop_special_keys_hint: &'static str,
     /// Special key entry: Ctrl+Alt+Del.
     pub desktop_key_ctrl_alt_del: &'static str,
+    /// Special key entry: Alt+Tab.
+    pub desktop_key_alt_tab: &'static str,
+    /// Special key entry: Alt+F4.
+    pub desktop_key_alt_f4: &'static str,
+    /// Special key entry: Ctrl+Shift+Esc (Task Manager).
+    pub desktop_key_ctrl_shift_esc: &'static str,
+    /// Special key entry: Win+L (Lock Screen).
+    pub desktop_key_lock_screen: &'static str,
     /// Special key entry: Win / Super.
     pub desktop_key_win: &'static str,
     /// Special key entry: PrintScreen.
     pub desktop_key_print_screen: &'static str,
+    /// Toolbar button that types clipboard text as remote keystrokes.
+    pub desktop_type_clipboard: &'static str,
+    /// Tooltip for typing clipboard text as keystrokes.
+    pub desktop_type_clipboard_hint: &'static str,
+    /// Live progress pill label while streaming clipboard text as keystrokes.
+    pub desktop_typing_clipboard: &'static str,
+    /// Cancel button label on the live clipboard typing pill.
+    pub desktop_typing_cancel: &'static str,
+    /// Toast title when clipboard typing is cancelled by user.
+    pub desktop_type_clipboard_cancelled: &'static str,
+    /// Toast title when clipboard is empty or contains no typable characters.
+    pub desktop_type_clipboard_empty: &'static str,
+    /// Toast title when clipboard text was truncated or control characters were skipped.
+    pub desktop_type_clipboard_truncated: &'static str,
     /// Toolbar button that copies a screenshot of the remote desktop.
     pub desktop_screenshot: &'static str,
+    /// Toolbar button that saves a PNG screenshot of the remote desktop.
+    pub desktop_screenshot_save: &'static str,
     /// Toast title when a remote desktop screenshot is copied to clipboard.
     pub desktop_screenshot_copied: &'static str,
-    /// Toast title when capturing a remote desktop screenshot fails.
+    /// Toast title when a remote desktop screenshot is saved as PNG.
+    pub desktop_screenshot_saved: &'static str,
+    /// Toast title when capturing or saving a remote desktop screenshot fails.
     pub desktop_screenshot_failed: &'static str,
+    /// Compact encryption badge text for RDP TLS/NLA sessions.
+    pub desktop_enc_rdp: &'static str,
+    /// Compact encryption badge text for encrypted VNC sessions.
+    pub desktop_enc_vnc_tls: &'static str,
+    /// Compact encryption badge text for unencrypted VNC sessions.
+    pub desktop_enc_vnc_plain: &'static str,
+    /// Compact badge label for an RDP shared local drive.
+    pub desktop_drive_badge: &'static str,
+    /// Tooltip for an active RDP shared local drive badge.
+    pub desktop_drive_badge_tip: &'static str,
+    /// Tooltip for a shared local drive badge when the drive had a warning/refusal.
+    pub desktop_drive_badge_issue: &'static str,
     /// Button that reconnects a desktop session.
     pub desktop_reconnect: &'static str,
     /// Button that cancels a connecting desktop session.
@@ -1612,11 +1650,30 @@ pub static ENGLISH: Strings = Strings {
     desktop_special_keys: "Keys",
     desktop_special_keys_hint: "Send special key combination",
     desktop_key_ctrl_alt_del: "Ctrl+Alt+Del",
+    desktop_key_alt_tab: "Alt+Tab",
+    desktop_key_alt_f4: "Alt+F4",
+    desktop_key_ctrl_shift_esc: "Ctrl+Shift+Esc",
+    desktop_key_lock_screen: "Lock Screen (Win+L)",
     desktop_key_win: "Win / Super",
     desktop_key_print_screen: "PrintScreen",
-    desktop_screenshot: "Screenshot",
+    desktop_type_clipboard: "Type clipboard",
+    desktop_type_clipboard_hint: "Type clipboard text as keystrokes",
+    desktop_typing_clipboard: "Typing clipboard…",
+    desktop_typing_cancel: "Cancel",
+    desktop_type_clipboard_cancelled: "Stopped typing clipboard",
+    desktop_type_clipboard_empty: "Clipboard has no typable text",
+    desktop_type_clipboard_truncated: "Clipboard text truncated or control characters skipped",
+    desktop_screenshot: "Copy screenshot",
+    desktop_screenshot_save: "Save PNG screenshot",
     desktop_screenshot_copied: "Screenshot copied to clipboard",
+    desktop_screenshot_saved: "Screenshot saved as PNG",
     desktop_screenshot_failed: "Could not capture screenshot",
+    desktop_enc_rdp: "TLS/NLA",
+    desktop_enc_vnc_tls: "TLS",
+    desktop_enc_vnc_plain: "Unencrypted",
+    desktop_drive_badge: "Drive",
+    desktop_drive_badge_tip: "Shared local drive (click to open folder)",
+    desktop_drive_badge_issue: "Shared local drive unavailable",
     desktop_reconnect: "Reconnect",
     desktop_cancel_connect: "Cancel",
     desktop_save_credentials: "Save password in vault",
@@ -2261,11 +2318,30 @@ pub static CHINESE: Strings = Strings {
     desktop_special_keys: "特殊键",
     desktop_special_keys_hint: "发送特殊组合键",
     desktop_key_ctrl_alt_del: "Ctrl+Alt+Del",
+    desktop_key_alt_tab: "Alt+Tab（切换窗口）",
+    desktop_key_alt_f4: "Alt+F4（关闭窗口）",
+    desktop_key_ctrl_shift_esc: "Ctrl+Shift+Esc（任务管理器）",
+    desktop_key_lock_screen: "锁屏 (Win+L)",
     desktop_key_win: "Win / Super",
     desktop_key_print_screen: "PrintScreen",
-    desktop_screenshot: "截图",
+    desktop_type_clipboard: "键入剪贴板",
+    desktop_type_clipboard_hint: "将剪贴板文本作为按键逐字输入",
+    desktop_typing_clipboard: "正在键入剪贴板…",
+    desktop_typing_cancel: "取消",
+    desktop_type_clipboard_cancelled: "已停止键入剪贴板",
+    desktop_type_clipboard_empty: "剪贴板中没有可输入的文本",
+    desktop_type_clipboard_truncated: "剪贴板文本已截断或跳过不支持的控制字符",
+    desktop_screenshot: "复制截图",
+    desktop_screenshot_save: "保存 PNG 截图",
     desktop_screenshot_copied: "截图已复制到剪贴板",
+    desktop_screenshot_saved: "截图已保存为 PNG",
     desktop_screenshot_failed: "无法截取屏幕",
+    desktop_enc_rdp: "已加密 TLS/NLA",
+    desktop_enc_vnc_tls: "已加密 TLS",
+    desktop_enc_vnc_plain: "未加密",
+    desktop_drive_badge: "共享盘",
+    desktop_drive_badge_tip: "已共享本地目录（点击打开文件夹）",
+    desktop_drive_badge_issue: "共享本地目录不可用",
     desktop_reconnect: "重新连接",
     desktop_cancel_connect: "取消",
     desktop_save_credentials: "保存密码到密码库",

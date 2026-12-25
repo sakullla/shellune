@@ -10,6 +10,8 @@ locale_table! {
         temporary: "Temporary connection · Bookmarks last until disconnect", "临时连接 · 收藏仅在本次连接有效";
         empty_bookmarks: "No bookmarks here. Add the current directory to come back to it later.", "这里还没有收藏。添加当前目录，方便下次打开。";
         add_directory: "Add current folder", "收藏当前目录";
+        star_current: "Star current", "收藏当前";
+        unstar_current: "Unstar current", "取消收藏";
         bookmark_name: "Bookmark name", "收藏名称";
         rename: "Rename", "重命名";
         remove: "Remove", "移除收藏";

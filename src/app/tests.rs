@@ -1620,6 +1620,28 @@ fn rendered_strings(strings: &Strings) -> Vec<(&'static str, &'static str)> {
             tab_accent_clay,
             tab_list_title,
             tab_list_hint,
+            desktop_key_alt_tab,
+            desktop_key_alt_f4,
+            desktop_key_ctrl_shift_esc,
+            desktop_key_lock_screen,
+            desktop_type_clipboard,
+            desktop_type_clipboard_hint,
+            desktop_typing_clipboard,
+            desktop_typing_cancel,
+            desktop_type_clipboard_cancelled,
+            desktop_type_clipboard_empty,
+            desktop_type_clipboard_truncated,
+            desktop_screenshot,
+            desktop_screenshot_save,
+            desktop_screenshot_copied,
+            desktop_screenshot_saved,
+            desktop_screenshot_failed,
+            desktop_enc_rdp,
+            desktop_enc_vnc_tls,
+            desktop_enc_vnc_plain,
+            desktop_drive_badge,
+            desktop_drive_badge_tip,
+            desktop_drive_badge_issue,
         ]
     )
 }
@@ -30587,6 +30609,233 @@ async fn desktop_toolbar_keyboard_cursor_reaches_controls_activates_once_and_ret
     assert!(
         cx.update(|_window, app| pane.read(app).controls_collapsed_for_test()),
         "activating the collapse control from the keyboard folds the bar"
+    );
+}
+
+#[gpui::test]
+async fn t5_r7_desktop_pro_toolbar_special_keys_type_clipboard_save_png_status_badge_and_focus_exit(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t5-desktop-pro");
+    let shared_dir = dir.path().join("shared");
+    std::fs::create_dir_all(&shared_dir).expect("create shared dir");
+    let mut rdp =
+        shellune_core::RdpConfig::new("pro-desk", "10.0.0.99", Some("admin")).expect("rdp config");
+    rdp.set_drive_folder(Some(shared_dir.to_string_lossy().into_owned()))
+        .expect("set drive folder");
+    let record = shellune_core::ConnectionRecord::Rdp(rdp);
+
+    let (view, vcx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    vcx.simulate_resize(design_window());
+    vcx.run_until_parked();
+    let (link, log) = ScriptedLink::new(live_desktop_events());
+    let id = mount_scripted_desktop(&view, vcx, &record, link);
+    let pane = vcx
+        .update(|_window, app| view.read(app).desktop_of(id).cloned())
+        .expect("desktop mounted");
+
+    // 1. Live connected toolbar displays protocol/encryption/resolution status badge and RDP shared-drive cue.
+    vcx.update(|_, app| pane.update(app, |p, cx| p.reveal_controls(cx)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("desktop.status_badge").is_some(),
+        "connected floating toolbar shows live protocol/encryption/resolution badge"
+    );
+    assert!(
+        vcx.debug_bounds("desktop.drive_badge").is_some(),
+        "connected RDP toolbar shows shared-drive indicator"
+    );
+
+    // 2. Expanded Special Keys send Alt+Tab, Alt+F4, Ctrl+Shift+Esc, and LockScreen (Win+L).
+    for (selector, expected) in [
+        (
+            "desktop.special_keys.alt_tab",
+            vec![
+                (crate::app::desktop::ALT_LEFT, true),
+                (crate::app::desktop::TAB_KEY, true),
+                (crate::app::desktop::TAB_KEY, false),
+                (crate::app::desktop::ALT_LEFT, false),
+            ],
+        ),
+        (
+            "desktop.special_keys.alt_f4",
+            vec![
+                (crate::app::desktop::ALT_LEFT, true),
+                (crate::app::desktop::F4_KEY, true),
+                (crate::app::desktop::F4_KEY, false),
+                (crate::app::desktop::ALT_LEFT, false),
+            ],
+        ),
+        (
+            "desktop.special_keys.ctrl_shift_esc",
+            vec![
+                (crate::app::desktop::CONTROL_LEFT, true),
+                (crate::app::desktop::SHIFT_LEFT, true),
+                (crate::app::desktop::ESCAPE_KEY, true),
+                (crate::app::desktop::ESCAPE_KEY, false),
+                (crate::app::desktop::SHIFT_LEFT, false),
+                (crate::app::desktop::CONTROL_LEFT, false),
+            ],
+        ),
+        (
+            "desktop.special_keys.lock_screen",
+            vec![
+                (crate::app::desktop::SUPER_LEFT, true),
+                (crate::app::desktop::L_KEY, true),
+                (crate::app::desktop::L_KEY, false),
+                (crate::app::desktop::SUPER_LEFT, false),
+            ],
+        ),
+    ] {
+        let before = log.lock().expect("lock").inputs.len();
+        click(vcx, "desktop.special_keys");
+        vcx.run_until_parked();
+        click(vcx, selector);
+        vcx.run_until_parked();
+        let sent_keys: Vec<_> = log.lock().expect("lock").inputs[before..]
+            .iter()
+            .filter_map(|input| match input {
+                DesktopInput::Key { codes, down } => Some((*codes, *down)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_keys, expected, "{selector} sends exact key sequence");
+    }
+
+    // 3. Type clipboard as keystrokes normalizes CRLF, streams chunks with Cancel pill, and halts on Cancel.
+    let payload = format!("line1\r\n{}", "x".repeat(40));
+    vcx.write_to_clipboard(ClipboardItem::new_string(payload));
+    let before_type = log.lock().expect("lock").inputs.len();
+    click(vcx, "desktop.type_clipboard");
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(
+        vcx.update(|_, app| pane.read(app).is_typing_clipboard_for_test()),
+        "multi-chunk clipboard text keeps streaming active after first chunk"
+    );
+    assert!(
+        vcx.debug_bounds("desktop.type_clipboard.cancel").is_some(),
+        "live Cancel pill is rendered while typing clipboard"
+    );
+    let first_chunk: String = log.lock().expect("lock").inputs[before_type..]
+        .iter()
+        .filter_map(|input| match input {
+            DesktopInput::UnicodeText(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        first_chunk.starts_with("line1\n"),
+        "CRLF normalized to LF in typed chunk: {first_chunk:?}"
+    );
+    assert!(
+        !first_chunk.contains('\r'),
+        "no CR leaked into typed chunk: {first_chunk:?}"
+    );
+    let count_at_cancel = log.lock().expect("lock").inputs.len();
+    click(vcx, "desktop.type_clipboard.cancel");
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, app| pane.read(app).is_typing_clipboard_for_test()),
+        "Cancel stops clipboard typing immediately"
+    );
+    assert_eq!(
+        log.lock().expect("lock").inputs.len(),
+        count_at_cancel,
+        "no further keystrokes are sent after Cancel"
+    );
+
+    // 4. Save PNG screenshot writes a valid PNG file via cx.prompt_for_new_path.
+    let png_path = dir.path().join("capture.png");
+    let png_path_clone = png_path.clone();
+    click(vcx, "desktop.screenshot.save");
+    assert!(
+        vcx.did_prompt_for_new_path(),
+        "Save PNG opens native save path prompt"
+    );
+    vcx.simulate_new_path_selection(move |_| Some(png_path_clone.clone()));
+    vcx.run_until_parked();
+    let written = std::fs::read(&png_path).expect("PNG file written");
+    assert!(
+        written.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+        "saved screenshot has valid PNG signature"
+    );
+    assert!(
+        !toasts_titled(&view, vcx, copy::ENGLISH.desktop_screenshot_saved).is_empty(),
+        "Save PNG emits positive confirmation toast"
+    );
+
+    // 5. Live Focus Mode hides ALL exit hitboxes when toolbar is hidden and reveals focus.mode.exit on hover/reveal.
+    vcx.update(|_, app| {
+        pane.update(app, |p, cx| p.trigger_controls_auto_hide_for_test(cx));
+    });
+    vcx.run_until_parked();
+    vcx.dispatch_action(crate::app::keymap::ToggleFocusMode);
+    vcx.run_until_parked();
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).focus_mode()));
+    assert!(
+        !vcx.update(|_, app| pane.read(app).controls_shown_for_test()),
+        "toolbar auto-hides cleanly"
+    );
+    assert!(
+        vcx.debug_bounds("focus.mode.top.zone").is_none(),
+        "live desktop Focus Mode must never mount a hidden top-edge hitbox"
+    );
+    assert!(
+        vcx.debug_bounds("focus.mode.exit").is_none(),
+        "live desktop Focus Mode leaves zero exit hitboxes while controls are hidden"
+    );
+
+    // Revealing controls exposes focus.mode.exit cleanly; hiding again removes its hitbox completely.
+    vcx.update(|_, app| pane.update(app, |p, cx| p.reveal_controls(cx)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    let exit_bounds = bounds_of(vcx, "focus.mode.exit");
+    vcx.update(|_, app| {
+        pane.update(app, |p, cx| p.trigger_controls_auto_hide_for_test(cx));
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.simulate_click(exit_bounds.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, app| view.read(app).focus_mode()),
+        "clicking where focus.mode.exit used to be after hide must not trigger a phantom hitbox"
+    );
+
+    // Reveal again and click focus.mode.exit to leave Focus Mode.
+    vcx.update(|_, app| pane.update(app, |p, cx| p.reveal_controls(cx)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "focus.mode.exit");
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, app| view.read(app).focus_mode()),
+        "clicking focus.mode.exit leaves Focus Mode"
+    );
+
+    // 6. Disconnecting halts active clipboard typing immediately with zero trailing inputs.
+    vcx.write_to_clipboard(ClipboardItem::new_string("z".repeat(64)));
+    click(vcx, "desktop.type_clipboard");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, app| pane.read(app).is_typing_clipboard_for_test()));
+    vcx.update(|_, app| pane.update(app, |p, cx| p.stop(cx)));
+    let count_at_stop = log.lock().expect("lock").inputs.len();
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, app| pane.read(app).is_typing_clipboard_for_test()),
+        "disconnect halts clipboard typing immediately"
+    );
+    assert_eq!(
+        log.lock().expect("lock").inputs.len(),
+        count_at_stop,
+        "no trailing keystrokes sent after disconnect"
     );
 }
 

@@ -900,25 +900,21 @@ impl DesktopClient {
 
     /// Submits Unicode text (such as an IME commit or a non-US keyboard character).
     ///
-    /// RDP sends slow-path `TS_UNICODE_KEYBOARD_EVENT` press/release pairs per UTF-16
-    /// code unit when the server negotiated `INPUT_FLAG_UNICODE` (degrading safely
-    /// otherwise). VNC translates each scalar to its X11 keysym press/release pair.
+    /// Line endings (`\r\n` and `\r`) are normalized to `\n` so neither RDP nor VNC
+    /// double-sends Return. RDP sends slow-path `TS_UNICODE_KEYBOARD_EVENT` press/release
+    /// pairs per UTF-16 code unit when the server negotiated `INPUT_FLAG_UNICODE`,
+    /// falling back to US-ASCII scancodes otherwise. VNC translates each scalar to its
+    /// X11 keysym press/release pair.
     pub fn unicode_text(&self, text: &str) -> Result<(), Error> {
         if text.is_empty() {
             return Ok(());
         }
+        let normalized = normalize_desktop_text(text);
         if let Some(client) = self.rdp() {
-            return client.unicode_text(text);
+            return client.unicode_text(&normalized);
         }
         if let Some(client) = self.vnc() {
-            for ch in text.chars() {
-                let keysym = match ch {
-                    '\r' | '\n' => 0xff0d,
-                    '\t' => 0xff09,
-                    c if (c as u32) < 0x20 => continue,
-                    c if (c as u32) <= 0xff => c as u32,
-                    c => 0x0100_0000 | (c as u32),
-                };
+            for keysym in vnc_keysyms_for_text(&normalized) {
                 client.key(keysym, true)?;
                 client.key(keysym, false)?;
             }
@@ -1727,4 +1723,61 @@ mod dial_override_tests {
             .expect("must capture untrusted certificate fingerprint");
         assert!(!cert.fingerprint.is_empty());
     }
+
+    #[test]
+    fn vnc_text_normalization_collapses_crlf_to_single_return() {
+        let normalized = normalize_desktop_text("line1\r\nline2\r\t你");
+        assert_eq!(normalized, "line1\nline2\n\t你");
+        let keysyms = vnc_keysyms_for_text(&normalized);
+        assert_eq!(
+            keysyms,
+            vec![
+                u32::from(b'l'),
+                u32::from(b'i'),
+                u32::from(b'n'),
+                u32::from(b'e'),
+                u32::from(b'1'),
+                0xff0d,
+                u32::from(b'l'),
+                u32::from(b'i'),
+                u32::from(b'n'),
+                u32::from(b'e'),
+                u32::from(b'2'),
+                0xff0d,
+                0xff09,
+                0x0100_0000 | ('你' as u32),
+            ]
+        );
+    }
+}
+
+/// Normalizes `\r\n` and standalone `\r` line endings to `\n`.
+fn normalize_desktop_text(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(ch);
+        }
+    }
+    normalized
+}
+
+/// Converts normalized Unicode text into the sequence of X11 keysyms sent over RFB/VNC.
+fn vnc_keysyms_for_text(normalized: &str) -> Vec<u32> {
+    normalized
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' => Some(0xff0d),
+            '\t' => Some(0xff09),
+            c if (c as u32) < 0x20 => None,
+            c if (c as u32) <= 0xff => Some(c as u32),
+            c => Some(0x0100_0000 | (c as u32)),
+        })
+        .collect()
 }

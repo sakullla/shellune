@@ -618,6 +618,8 @@ enum PreviewBody {
 #[derive(Clone, Debug)]
 struct RemoteEditSession {
     session: SessionId,
+    /// True when previewing a local file directly (never delete `local_temp_path`, R6).
+    is_local: bool,
     remote_path: String,
     local_temp_path: std::path::PathBuf,
     meta: shellune_ssh::RemoteFileMeta,
@@ -1682,6 +1684,12 @@ pub struct ShelluneView {
     files_filter_fields: std::collections::HashMap<(SessionId, FileSource), Entity<TextField>>,
     /// A draft search is independent of the filter on the visible directory.
     files_search_inputs: std::collections::HashMap<SessionId, Entity<TextField>>,
+    /// Debounce token for live-typing inline SFTP remote search (R6).
+    files_search_debounce_token: u64,
+    /// Active text-change subscription for the open inline SFTP search input (R6).
+    files_search_sub: Option<gpui::Subscription>,
+    /// Whether SFTP is currently docked inside the collapsible bottom drawer (`BottomDrawerTab::Files`, R6).
+    files_in_bottom_drawer: bool,
     /// Whether the file view has the whole area to itself (R14).
     ///
     /// A wide window shows the terminal and the files side by side; this is the switch
@@ -4763,6 +4771,9 @@ impl ShelluneView {
             files_remote_field: None,
             files_filter_fields: std::collections::HashMap::new(),
             files_search_inputs: std::collections::HashMap::new(),
+            files_search_debounce_token: 0,
+            files_search_sub: None,
+            files_in_bottom_drawer: false,
             files_focused: false,
             files_local_focus: cx.focus_handle(),
             files_remote_focus: cx.focus_handle(),
@@ -8389,11 +8400,19 @@ impl ShelluneView {
             (pane.phase().clone(), pane.stage(), pane.is_fullscreen())
         };
         let mut previous = shell_state(pane.read(cx));
+        let mut previous_controls = pane.read(cx).controls_shown();
         let obs_sub = cx.observe(&pane, move |view, pane, cx| {
             let current = shell_state(pane.read(cx));
+            let controls_shown = pane.read(cx).controls_shown();
             if current != previous {
                 previous = current;
+                previous_controls = controls_shown;
                 view.sync_desktop(pane, cx);
+            } else if controls_shown != previous_controls {
+                previous_controls = controls_shown;
+                if view.focus_mode {
+                    cx.notify();
+                }
             }
         });
         let session_id = tag.session;
@@ -21862,7 +21881,6 @@ impl ShelluneView {
     /// Whether a modal dialog or tool overlay currently isolates keyboard input over the page.
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
-            || self.file_bookmarks.is_some()
             || self.chat_models.is_some()
             || self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
@@ -24684,11 +24702,30 @@ impl ShelluneView {
                     view.toggle_files_dual_pane(cx);
                 }))
         };
-        let integrated_tabs = self.right_dock_integrated_tabs(cx);
-        let dock_layout_toggle =
-            self.right_dock_layout_toggle_button(crate::app::workbench::DockTool::Files, cx);
-        let narrow_back = self.right_dock_back_to_terminal_button(cx);
+        let integrated_tabs = (!self.files_in_bottom_drawer)
+            .then(|| self.right_dock_integrated_tabs(cx))
+            .flatten();
+        let dock_layout_toggle = (!self.files_in_bottom_drawer)
+            .then(|| {
+                self.right_dock_layout_toggle_button(crate::app::workbench::DockTool::Files, cx)
+            })
+            .flatten();
+        let narrow_back = (!self.files_in_bottom_drawer)
+            .then(|| self.right_dock_back_to_terminal_button(cx))
+            .flatten();
         let has_integrated_tabs = integrated_tabs.is_some();
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        let (dock_toggle_icon, dock_toggle_tip) = if self.files_in_bottom_drawer {
+            (Icon::SplitRight, sftp_ux.dock_to_right)
+        } else {
+            (Icon::SplitDown, sftp_ux.dock_to_bottom)
+        };
+        let dock_placement_toggle = components::icon_only_button(dock_toggle_icon, metrics)
+            .size(metrics.hit_target())
+            .id("files.dock.toggle")
+            .debug_selector(|| "files.dock.toggle".to_owned())
+            .tooltip(components::tooltip(dock_toggle_tip))
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_files_dock_placement(cx)));
         let toolbar = Some(
             components::toolbar(metrics)
                 .when(compact, |el| {
@@ -24703,6 +24740,7 @@ impl ShelluneView {
                     toolbar.child(div().flex_1())
                 })
                 .child(layout_toggle)
+                .child(dock_placement_toggle)
                 .children(dock_layout_toggle)
                 .children(narrow_back)
                 .when(self.files_dock_capable(), |toolbar| {
@@ -24713,6 +24751,7 @@ impl ShelluneView {
                     };
                     toolbar.child(
                         components::icon_only_button(icon, metrics)
+                            .size(metrics.hit_target())
                             .id(key)
                             .debug_selector(move || key.to_owned())
                             .tooltip(components::tooltip(label))
@@ -26191,12 +26230,24 @@ impl ShelluneView {
             self.files_on_close();
             if self.active == Some(id) {
                 self.right_dock.close(DockTool::Files);
+                if self.files_in_bottom_drawer {
+                    self.files_in_bottom_drawer = false;
+                    if self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files {
+                        let _ = self.bottom_drawer.close();
+                        self.sync_bottom_drawer_prefs();
+                        self.persist_preferences();
+                    }
+                }
                 self.sync_session_side_panel_from_dock();
             }
         } else if self.files.open(id) {
             self.ensure_files_filters(id, cx);
             if self.active == Some(id) {
-                self.open_right_dock_tool(DockTool::Files, cx);
+                if self.files_in_bottom_drawer {
+                    self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Files, cx);
+                } else {
+                    self.open_right_dock_tool(DockTool::Files, cx);
+                }
                 self.sync_session_side_panel_from_dock();
                 self.files_panel_focus_pending = self.files.shown(id);
             }
@@ -26410,10 +26461,47 @@ impl ShelluneView {
             || self.bottom_drawer_showing(BottomDrawerTab::Forwards)
     }
 
+    /// Toggles SFTP placement between the Right Dock and the Bottom Workbench Drawer (R6).
+    pub(super) fn toggle_files_dock_placement(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.active.filter(|id| self.files.can_browse(*id)) else {
+            return;
+        };
+        if self.files_in_bottom_drawer {
+            self.files_in_bottom_drawer = false;
+            if self.bottom_drawer.open
+                && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files
+            {
+                let _ = self.bottom_drawer.close();
+                self.sync_bottom_drawer_prefs();
+                self.persist_preferences();
+            }
+            if !self.files.is_open(id) && self.files.open(id) {
+                self.ensure_files_filters(id, cx);
+                self.watch_files(cx);
+            }
+            self.open_right_dock_tool(DockTool::Files, cx);
+            self.sync_session_side_panel_from_dock();
+            self.files_panel_focus_pending = self.files.shown(id);
+            cx.notify();
+        } else {
+            self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Files, cx);
+        }
+    }
+
+    /// Whether SFTP is currently docked in the bottom drawer, for tests (R6).
+    #[cfg(test)]
+    #[must_use]
+    pub fn files_in_bottom_drawer_for_test(&self) -> bool {
+        self.files_in_bottom_drawer
+    }
+
     /// Logical width of the docked files workspace rail.
     pub(super) fn files_area_width(&self) -> gpui::Pixels {
         const ULTRA_WIDE_DUAL_MIN: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
         const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 460.0;
+        if self.files_in_bottom_drawer {
+            return (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
+        }
         if self.files_docked() {
             let (min_files, max_files) = self.files_dock_bounds();
             let width = match self.files_dock_width {
@@ -26434,6 +26522,20 @@ impl ShelluneView {
 
     /// Switches between the docked file view and the focused one (R14).
     fn files_toggle_focus(&mut self, cx: &mut Context<Self>) {
+        if self.files_in_bottom_drawer {
+            self.files_in_bottom_drawer = false;
+            if self.bottom_drawer.open
+                && self.bottom_drawer.tab == crate::app::workbench::BottomDrawerTab::Files
+            {
+                let _ = self.bottom_drawer.close();
+                self.sync_bottom_drawer_prefs();
+                self.persist_preferences();
+            }
+            self.open_right_dock_tool(DockTool::Files, cx);
+            self.files_focused = true;
+            cx.notify();
+            return;
+        }
         self.files_focused = !self.files_focused;
         cx.notify();
     }
@@ -27137,7 +27239,8 @@ impl ShelluneView {
         for mut edit in self.active_remote_edits.drain(..) {
             if edit.session == session && edit.mode == RemoteEditMode::Preview {
                 Self::release_preview_body(edit.preview_body.take(), cx);
-                if !edit.local_temp_path.as_os_str().is_empty()
+                if !edit.is_local
+                    && !edit.local_temp_path.as_os_str().is_empty()
                     && !readonly_paths.iter().any(|p| p == &edit.local_temp_path)
                 {
                     let _ = std::fs::remove_file(&edit.local_temp_path);
@@ -27170,6 +27273,7 @@ impl ShelluneView {
         {
             self.active_remote_edits.push(RemoteEditSession {
                 session: id,
+                is_local: false,
                 remote_path,
                 local_temp_path: std::path::PathBuf::new(),
                 meta: shellune_ssh::RemoteFileMeta {
@@ -27224,6 +27328,7 @@ impl ShelluneView {
             );
             self.active_remote_edits.push(RemoteEditSession {
                 session: id,
+                is_local: false,
                 remote_path,
                 local_temp_path,
                 meta: shellune_ssh::RemoteFileMeta {
@@ -27355,6 +27460,332 @@ impl ShelluneView {
         self.start_remote_external_edit(id, name, cx);
     }
 
+    /// Opens a multi-format read-only preview of a local file directly in the SFTP preview bar (R6).
+    ///
+    /// Mirrors the remote preview pipeline (text, Markdown, JSON, CSV/TSV, and background-decoded
+    /// image preview with byte limits and binary/oversized/corrupt fallbacks) without copying or
+    /// ever deleting the underlying local file.
+    pub(super) fn files_open_local_preview(
+        &mut self,
+        id: SessionId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(browser) = self.files.browser_in(id, FileSource::Local) else {
+            return;
+        };
+        let Some(dir) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
+        let joined = join_path(&dir, name);
+        let native_path = files_menu::native_local_path(&joined);
+        let local_path = std::path::PathBuf::from(&native_path);
+        let format = files::preview::PreviewFormat::detect(&native_path);
+        let limit = format.max_bytes();
+
+        self.cancel_pending_previews_for_session(id, cx);
+        let generation = self.next_preview_generation();
+
+        let meta_res = std::fs::metadata(&local_path);
+        let size = match meta_res {
+            Ok(meta) => meta.len(),
+            Err(error) => {
+                self.active_remote_edits.push(RemoteEditSession {
+                    session: id,
+                    is_local: true,
+                    remote_path: native_path,
+                    local_temp_path: local_path,
+                    meta: shellune_ssh::RemoteFileMeta {
+                        size: 0,
+                        modified_unix: None,
+                        permissions: None,
+                    },
+                    mode: RemoteEditMode::Preview,
+                    preview_format: format,
+                    preview_generation: generation,
+                    preview_body: Some(PreviewBody::Fallback {
+                        kind: files::preview::PreviewFallbackKind::Failed,
+                        detail: Some(error.to_string()),
+                        size_bytes: None,
+                        limit_bytes: Some(limit),
+                    }),
+                    sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+                    baseline_sha256: [0; 32],
+                    local_sha256: [0; 32],
+                    last_observed_stamp: None,
+                    dirty: false,
+                    pending_reconnect: false,
+                    reconnected_needs_confirm: false,
+                    reloading: false,
+                    last_upload_auto: false,
+                    last_synced_unix: None,
+                    unchanged_save_skipped: false,
+                    binary_warning: false,
+                    conflict: None,
+                    uploading: false,
+                    uploading_sha256: None,
+                    last_error: None,
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        if size > limit {
+            self.active_remote_edits.push(RemoteEditSession {
+                session: id,
+                is_local: true,
+                remote_path: native_path,
+                local_temp_path: local_path,
+                meta: shellune_ssh::RemoteFileMeta {
+                    size,
+                    modified_unix: None,
+                    permissions: None,
+                },
+                mode: RemoteEditMode::Preview,
+                preview_format: format,
+                preview_generation: generation,
+                preview_body: Some(PreviewBody::Fallback {
+                    kind: files::preview::PreviewFallbackKind::Oversized,
+                    detail: None,
+                    size_bytes: Some(size),
+                    limit_bytes: Some(limit),
+                }),
+                sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+                baseline_sha256: [0; 32],
+                local_sha256: [0; 32],
+                last_observed_stamp: None,
+                dirty: false,
+                pending_reconnect: false,
+                reconnected_needs_confirm: false,
+                reloading: false,
+                last_upload_auto: false,
+                last_synced_unix: None,
+                unchanged_save_skipped: false,
+                binary_warning: false,
+                conflict: None,
+                uploading: false,
+                uploading_sha256: None,
+                last_error: None,
+            });
+            cx.notify();
+            return;
+        }
+
+        let raw = match std::fs::read(&local_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.active_remote_edits.push(RemoteEditSession {
+                    session: id,
+                    is_local: true,
+                    remote_path: native_path,
+                    local_temp_path: local_path,
+                    meta: shellune_ssh::RemoteFileMeta {
+                        size,
+                        modified_unix: None,
+                        permissions: None,
+                    },
+                    mode: RemoteEditMode::Preview,
+                    preview_format: format,
+                    preview_generation: generation,
+                    preview_body: Some(PreviewBody::Fallback {
+                        kind: files::preview::PreviewFallbackKind::Failed,
+                        detail: Some(error.to_string()),
+                        size_bytes: Some(size),
+                        limit_bytes: Some(limit),
+                    }),
+                    sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+                    baseline_sha256: [0; 32],
+                    local_sha256: [0; 32],
+                    last_observed_stamp: None,
+                    dirty: false,
+                    pending_reconnect: false,
+                    reconnected_needs_confirm: false,
+                    reloading: false,
+                    last_upload_auto: false,
+                    last_synced_unix: None,
+                    unchanged_save_skipped: false,
+                    binary_warning: false,
+                    conflict: None,
+                    uploading: false,
+                    uploading_sha256: None,
+                    last_error: None,
+                });
+                cx.notify();
+                return;
+            }
+        };
+
+        if format == files::preview::PreviewFormat::Image {
+            self.active_remote_edits.push(RemoteEditSession {
+                session: id,
+                is_local: true,
+                remote_path: native_path,
+                local_temp_path: local_path,
+                meta: shellune_ssh::RemoteFileMeta {
+                    size,
+                    modified_unix: None,
+                    permissions: None,
+                },
+                mode: RemoteEditMode::Preview,
+                preview_format: format,
+                preview_generation: generation,
+                preview_body: Some(PreviewBody::DecodingImage),
+                sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+                baseline_sha256: [0; 32],
+                local_sha256: [0; 32],
+                last_observed_stamp: None,
+                dirty: false,
+                pending_reconnect: false,
+                reconnected_needs_confirm: false,
+                reloading: false,
+                last_upload_auto: false,
+                last_synced_unix: None,
+                unchanged_save_skipped: false,
+                binary_warning: false,
+                conflict: None,
+                uploading: false,
+                uploading_sha256: None,
+                last_error: None,
+            });
+            cx.spawn(async move |this, cx| {
+                let decoded = cx
+                    .background_executor()
+                    .spawn(async move { files::preview::decode_image_bgra(&raw) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let Some(edit) = view.active_remote_edits.iter_mut().find(|e| {
+                        e.session == id
+                            && e.mode == RemoteEditMode::Preview
+                            && e.preview_generation == generation
+                    }) else {
+                        return;
+                    };
+                    let old = edit.preview_body.take();
+                    Self::release_preview_body(old, cx);
+                    edit.preview_body = Some(match decoded {
+                        Ok(pixels) => {
+                            let (width, height) = (pixels.width, pixels.height);
+                            PreviewBody::Image {
+                                render: pixels.into_render_image(),
+                                width,
+                                height,
+                                zoom: files::preview::ImageZoom::Fit,
+                            }
+                        }
+                        Err(reason) => PreviewBody::Fallback {
+                            kind: files::preview::PreviewFallbackKind::CorruptImage,
+                            detail: Some(reason),
+                            size_bytes: Some(edit.meta.size),
+                            limit_bytes: Some(format.max_bytes()),
+                        },
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        let body = match files::preview::prepare_text_preview(format, &native_path, &raw) {
+            files::preview::PreparedTextPreview::Markdown { source, truncated } => {
+                PreviewBody::Markdown { source, truncated }
+            }
+            files::preview::PreparedTextPreview::NumberedLines {
+                format,
+                lines,
+                truncated,
+            } => PreviewBody::NumberedLines {
+                format,
+                lines,
+                truncated,
+            },
+            files::preview::PreparedTextPreview::Csv(table) => PreviewBody::Csv(table),
+            files::preview::PreparedTextPreview::Binary => PreviewBody::Fallback {
+                kind: files::preview::PreviewFallbackKind::Binary,
+                detail: None,
+                size_bytes: Some(size),
+                limit_bytes: Some(limit),
+            },
+        };
+        self.active_remote_edits.push(RemoteEditSession {
+            session: id,
+            is_local: true,
+            remote_path: native_path,
+            local_temp_path: local_path,
+            meta: shellune_ssh::RemoteFileMeta {
+                size,
+                modified_unix: None,
+                permissions: None,
+            },
+            mode: RemoteEditMode::Preview,
+            preview_format: format,
+            preview_generation: generation,
+            preview_body: Some(body),
+            sync_mode: files::external_edit::ExternalEditSyncMode::Auto,
+            baseline_sha256: [0; 32],
+            local_sha256: [0; 32],
+            last_observed_stamp: None,
+            dirty: false,
+            pending_reconnect: false,
+            reconnected_needs_confirm: false,
+            reloading: false,
+            last_upload_auto: false,
+            last_synced_unix: None,
+            unchanged_save_skipped: false,
+            binary_warning: false,
+            conflict: None,
+            uploading: false,
+            uploading_sha256: None,
+            last_error: None,
+        });
+        cx.notify();
+    }
+
+    /// Opens a local file directly in the configured external editor or OS default app (R6).
+    pub(super) fn files_open_local_external_edit(
+        &mut self,
+        id: SessionId,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(browser) = self.files.browser_in(id, FileSource::Local) else {
+            return;
+        };
+        let Some(dir) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
+        let joined = join_path(&dir, name);
+        let native_path = files_menu::native_local_path(&joined);
+        let local_path = std::path::PathBuf::from(&native_path);
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        if std::fs::metadata(&local_path).is_err() {
+            self.toast(
+                Tone::Warning,
+                sftp_ux.local_file_missing,
+                Some(native_path),
+                cx,
+            );
+            return;
+        }
+        self.open_clicked_local_path(
+            crate::app::path_open::PathOpen {
+                target: crate::app::path_open::PathTarget::Local(local_path),
+                line: None,
+                col: None,
+            },
+            cx,
+        );
+        self.toast(
+            Tone::Positive,
+            sftp_ux.local_opened_external,
+            Some(native_path),
+            cx,
+        );
+        cx.notify();
+    }
+
     /// Unified handler for "Open Externally" from both the preview header and fallback card (R4).
     ///
     /// - Eligible downloaded text previews (within `REMOTE_EDIT_MAX_BYTES`) promote cleanly into
@@ -27370,6 +27801,29 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        let local_preview = self
+            .active_remote_edits
+            .iter()
+            .find(|e| e.session == id && e.remote_path == remote_path && e.is_local)
+            .map(|e| e.local_temp_path.clone());
+        if let Some(local_path) = local_preview {
+            self.open_clicked_local_path(
+                crate::app::path_open::PathOpen {
+                    target: crate::app::path_open::PathTarget::Local(local_path),
+                    line: None,
+                    col: None,
+                },
+                cx,
+            );
+            self.toast(
+                Tone::Positive,
+                sftp_ux.local_opened_external,
+                Some(remote_path.to_owned()),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         let existing = self
             .active_remote_edits
             .iter()
@@ -27769,7 +28223,8 @@ impl ShelluneView {
                     self.files.cancel_remote_op(session, req);
                 }
                 Self::release_preview_body(removed.preview_body.take(), cx);
-                if !removed.local_temp_path.as_os_str().is_empty()
+                if !removed.is_local
+                    && !removed.local_temp_path.as_os_str().is_empty()
                     && !self.is_readonly_external_temp_file(session, &removed.local_temp_path)
                 {
                     let _ = std::fs::remove_file(&removed.local_temp_path);
@@ -27930,7 +28385,7 @@ impl ShelluneView {
             if edit.session == session {
                 Self::release_preview_body(edit.preview_body.take(), cx);
                 let clean = !Self::remote_edit_has_unsynced_changes(&edit);
-                if clean && !edit.local_temp_path.as_os_str().is_empty() {
+                if clean && !edit.is_local && !edit.local_temp_path.as_os_str().is_empty() {
                     let _ = std::fs::remove_file(&edit.local_temp_path);
                 }
             } else {
@@ -28139,15 +28594,37 @@ impl ShelluneView {
                     );
                 }
             }
-            let rp_dl = remote_path.clone();
-            header = header.child(
-                components::compact_button(sftp_ux.preview_download, Variant::Secondary, metrics)
+            if edit.is_local {
+                let lp_rev = temp_path.clone();
+                header = header.child(
+                    components::compact_button(
+                        sftp_ux.local_preview_reveal,
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("files.preview.reveal")
+                    .debug_selector(|| "files.preview.reveal".to_owned())
+                    .on_click(cx.listener(
+                        move |_view, _event, _window, cx| {
+                            cx.reveal_path(&lp_rev);
+                        },
+                    )),
+                );
+            } else {
+                let rp_dl = remote_path.clone();
+                header = header.child(
+                    components::compact_button(
+                        sftp_ux.preview_download,
+                        Variant::Secondary,
+                        metrics,
+                    )
                     .id("files.preview.download")
                     .debug_selector(|| "files.preview.download".to_owned())
                     .on_click(cx.listener(move |view, _event, _window, cx| {
                         view.files_ask_download_remote_path(id, rp_dl.clone(), cx);
                     })),
-            );
+                );
+            }
             let rp_ext = remote_path.clone();
             header = header.child(
                 components::compact_button(
@@ -28876,6 +29353,7 @@ impl ShelluneView {
                             self.active_remote_edits = kept;
                             self.active_remote_edits.push(RemoteEditSession {
                                 session,
+                                is_local: false,
                                 remote_path,
                                 local_temp_path,
                                 meta,
@@ -30961,19 +31439,46 @@ impl ShelluneView {
     /// under the path.
     fn files_follow_button(&self, id: SessionId, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics();
+        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let on = self.files.follows(id);
+        let note = self.files.follow_note(id);
+        let unreadable = matches!(note, Some(FollowNote::Unreadable { .. }));
+        let (label, variant) = if unreadable {
+            (sftp_ux.follow_pill_unreadable, Variant::Secondary)
+        } else if on {
+            (sftp_ux.follow_pill_following, Variant::Secondary)
+        } else {
+            (sftp_ux.follow_pill_manual, Variant::Ghost)
+        };
         let tooltip = self.files_follow_tooltip(id);
-        components::toggle_icon_button(Icon::Follow, on, metrics)
-            .id("files.follow")
-            .debug_selector(|| "files.follow".to_owned())
-            // The switch is a keyboard stop of the file view, so it draws the ring when
-            // it holds the keys (R4, R15).
-            .track_focus(&self.files_follow_focus)
-            .focus(files_focus_ring)
-            .tooltip(components::tooltip(SharedString::from(tooltip)))
-            .on_click(cx.listener(move |view, _event, _window, cx| {
-                view.files_set_follow(id, !on, cx);
-            }))
+        components::icon_label_button_sized(
+            Icon::Follow,
+            label,
+            variant,
+            components::ButtonSize::Compact,
+            metrics,
+        )
+        .h(metrics.hit_target())
+        .when(unreadable, |btn| {
+            btn.border_1()
+                .border_color(theme::swatch(palette::WARNING))
+                .text_color(Tone::Warning.text())
+        })
+        .when(!unreadable && on, |btn| {
+            btn.border_1()
+                .border_color(theme::swatch(palette::ACCENT))
+                .text_color(theme::swatch(palette::ACCENT))
+        })
+        .id("files.follow")
+        .debug_selector(|| "files.follow".to_owned())
+        // The switch is a keyboard stop of the file view, so it draws the ring when
+        // it holds the keys (R4, R15).
+        .track_focus(&self.files_follow_focus)
+        .focus(files_focus_ring)
+        .tooltip(components::tooltip(SharedString::from(tooltip)))
+        .on_click(cx.listener(move |view, _event, _window, cx| {
+            view.files_set_follow(id, !on, cx);
+        }))
     }
 
     /// What the follow switch's tooltip says: its state, then why the column is not
@@ -31018,11 +31523,13 @@ impl ShelluneView {
         let Some(browser) = self.files.browser_in(id, source) else {
             return div().id(files_element_id(source, "panel"));
         };
-        if source == FileSource::Remote
-            && let Some(search) = self.files.search(id)
-        {
-            return self.remote_search_panel(id, search, cx);
-        }
+        let active_search = if source == FileSource::Remote {
+            self.files.search(id)
+        } else {
+            None
+        };
+        let showing_search_results = active_search
+            .is_some_and(|search| search.phase != crate::app::files::search::Phase::Confirm);
         let host = browser.host().to_owned();
         let target = browser.target().to_owned();
         let path = browser.path().map(str::to_owned);
@@ -31343,199 +31850,210 @@ impl ShelluneView {
             ));
         }
 
-        let body: gpui::AnyElement = match &state {
-            BrowseState::Loading => {
-                // The rows that are coming stand in their place, so the column does
-                // not jump when the listing lands (ADR-2); the words say what it is.
-                let loading_id = files_element_id(source, "loading");
-                let mut loading = div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .gap(metrics.space(spacing::HALF))
-                    .debug_selector({
-                        let loading_id = loading_id.clone();
-                        move || loading_id.to_string()
-                    })
-                    .child(
-                        div()
-                            .px(metrics.space(spacing::SNUG))
-                            .py(metrics.space(spacing::HALF))
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(strings.files_loading)),
-                    );
-                for row in 0..FILES_LOADING_ROWS {
-                    loading = loading.child(components::skeleton_row(
-                        SharedString::from(format!("{loading_id}.skeleton.{row}")),
-                        metrics,
-                    ));
-                }
-                loading.into_any_element()
-            }
-            BrowseState::Failed(failure) => self
-                .files_failure(id, source, failure, cx)
-                .into_any_element(),
-            BrowseState::Ready(listing) => {
-                let list_id = files_element_id(source, "list");
-                let list_scroll = self.files_list_scroll(source).clone();
-                let list_base = list_scroll.0.borrow().base_handle.clone();
-                let has_parent = path.as_deref().is_some_and(|path| path != "/");
-                let mut list = div()
-                    .id(list_id.clone())
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    // The listing gives way to the path and the filter, down to two
-                    // rows; a window shorter than that turns the whole column instead
-                    // of squeezing the rows out of sight (R4).
-                    .min_h(metrics.list_row_height() * 2.0)
-                    .overflow_y_scroll()
-                    // Page Up/Down turns the entries themselves while they are taller
-                    // than the box that holds them (R4).
-                    .track_scroll(&list_base)
-                    // The listing lies on the page: its header's hairline and the rows'
-                    // own faces are what set it apart, not a card around it (ADR-1).
-                    .debug_selector({
-                        let list_id = list_id.clone();
-                        move || list_id.to_string()
-                    })
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        self.files_blank_menu_listener(id, source, cx),
-                    );
-                if has_parent {
-                    list = list.child(self.files_parent_row(id, source, cx));
-                }
-                if listing.is_empty() {
-                    // An empty directory is a state, not a missing list: it says what it
-                    // is and what to do next, the way every other empty section does
-                    // (R6, R8). The icon carries the meaning as well as the words do.
-                    let empty_id = files_element_id(source, "empty");
-                    let empty_hint_id = files_element_id(source, "empty.hint");
-                    // The shared empty look in the list's own size: the folder on the
-                    // accent tint, the state, and the next step under it, centred and
-                    // measured at the width they are painted at (ADR-2).
-                    list = list.child(
-                        div()
+        let body: gpui::AnyElement =
+            if let Some(search) = active_search.filter(|_| showing_search_results) {
+                self.remote_search_results_body(id, search, cx)
+            } else {
+                match &state {
+                    BrowseState::Loading => {
+                        // The rows that are coming stand in their place, so the column does
+                        // not jump when the listing lands (ADR-2); the words say what it is.
+                        let loading_id = files_element_id(source, "loading");
+                        let mut loading = div()
                             .flex()
                             .flex_col()
                             .flex_none()
-                            .items_center()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .px(metrics.space(spacing::BASE))
-                            .py(metrics.space(spacing::LOOSE))
-                            .debug_selector(move || empty_id.to_string())
+                            .gap(metrics.space(spacing::HALF))
+                            .debug_selector({
+                                let loading_id = loading_id.clone();
+                                move || loading_id.to_string()
+                            })
                             .child(
-                                components::leading_icon(Icon::FolderOpen, Tone::Accent, metrics)
-                                    .rounded(metrics.radius_large()),
-                            )
-                            .child(components::capped_text(
-                                metrics.scale(CRUMB_ROOM * 2.0),
                                 div()
-                                    .whitespace_normal()
-                                    .text_center()
-                                    .text_size(metrics.body_size())
-                                    .font_weight(metrics.medium_weight())
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(SharedString::from(strings.files_empty)),
-                            ))
-                            .child(components::capped_text(
-                                metrics.scale(CRUMB_ROOM * 2.0),
-                                div()
-                                    .whitespace_normal()
-                                    .text_center()
+                                    .px(metrics.space(spacing::SNUG))
+                                    .py(metrics.space(spacing::HALF))
                                     .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from(strings.files_loading)),
+                            );
+                        for row in 0..FILES_LOADING_ROWS {
+                            loading = loading.child(components::skeleton_row(
+                                SharedString::from(format!("{loading_id}.skeleton.{row}")),
+                                metrics,
+                            ));
+                        }
+                        loading.into_any_element()
+                    }
+                    BrowseState::Failed(failure) => self
+                        .files_failure(id, source, failure, cx)
+                        .into_any_element(),
+                    BrowseState::Ready(listing) => {
+                        let list_id = files_element_id(source, "list");
+                        let list_scroll = self.files_list_scroll(source).clone();
+                        let list_base = list_scroll.0.borrow().base_handle.clone();
+                        let has_parent = path.as_deref().is_some_and(|path| path != "/");
+                        let mut list = div()
+                            .id(list_id.clone())
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            // The listing gives way to the path and the filter, down to two
+                            // rows; a window shorter than that turns the whole column instead
+                            // of squeezing the rows out of sight (R4).
+                            .min_h(metrics.list_row_height() * 2.0)
+                            .overflow_y_scroll()
+                            // Page Up/Down turns the entries themselves while they are taller
+                            // than the box that holds them (R4).
+                            .track_scroll(&list_base)
+                            // The listing lies on the page: its header's hairline and the rows'
+                            // own faces are what set it apart, not a card around it (ADR-1).
+                            .debug_selector({
+                                let list_id = list_id.clone();
+                                move || list_id.to_string()
+                            })
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                self.files_blank_menu_listener(id, source, cx),
+                            );
+                        if has_parent {
+                            list = list.child(self.files_parent_row(id, source, cx));
+                        }
+                        if listing.is_empty() {
+                            // An empty directory is a state, not a missing list: it says what it
+                            // is and what to do next, the way every other empty section does
+                            // (R6, R8). The icon carries the meaning as well as the words do.
+                            let empty_id = files_element_id(source, "empty");
+                            let empty_hint_id = files_element_id(source, "empty.hint");
+                            // The shared empty look in the list's own size: the folder on the
+                            // accent tint, the state, and the next step under it, centred and
+                            // measured at the width they are painted at (ADR-2).
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(metrics.space(spacing::TIGHT))
+                                    .px(metrics.space(spacing::BASE))
+                                    .py(metrics.space(spacing::LOOSE))
+                                    .debug_selector(move || empty_id.to_string())
+                                    .child(
+                                        components::leading_icon(
+                                            Icon::FolderOpen,
+                                            Tone::Accent,
+                                            metrics,
+                                        )
+                                        .rounded(metrics.radius_large()),
+                                    )
+                                    .child(components::capped_text(
+                                        metrics.scale(CRUMB_ROOM * 2.0),
+                                        div()
+                                            .whitespace_normal()
+                                            .text_center()
+                                            .text_size(metrics.body_size())
+                                            .font_weight(metrics.medium_weight())
+                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                            .child(SharedString::from(strings.files_empty)),
+                                    ))
+                                    .child(components::capped_text(
+                                        metrics.scale(CRUMB_ROOM * 2.0),
+                                        div()
+                                            .whitespace_normal()
+                                            .text_center()
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                            .debug_selector(move || empty_hint_id.to_string())
+                                            .child(SharedString::from(strings.files_empty_hint)),
+                                    )),
+                            );
+                        }
+                        // The rows the column shows: the listing ordered by the column's own
+                        // sort and reduced by its own filter (R14). Nothing here is invented;
+                        // an entry the server sent is only left out when the filter says so.
+                        let rows = self.files.rows(id, source);
+                        if rows.is_empty() && !listing.is_empty() {
+                            // A filter that hides everything is not an empty folder, and saying
+                            // so is what tells the reader their text is why the list is blank.
+                            let none_id = files_element_id(source, "filter.none");
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(metrics.space(spacing::TIGHT))
+                                    .px(metrics.space(spacing::SNUG))
+                                    .py(metrics.space(spacing::BASE))
+                                    .text_size(metrics.label_size())
                                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                    .debug_selector(move || empty_hint_id.to_string())
-                                    .child(SharedString::from(strings.files_empty_hint)),
-                            )),
-                    );
-                }
-                // The rows the column shows: the listing ordered by the column's own
-                // sort and reduced by its own filter (R14). Nothing here is invented;
-                // an entry the server sent is only left out when the filter says so.
-                let rows = self.files.rows(id, source);
-                if rows.is_empty() && !listing.is_empty() {
-                    // A filter that hides everything is not an empty folder, and saying
-                    // so is what tells the reader their text is why the list is blank.
-                    let none_id = files_element_id(source, "filter.none");
-                    list = list.child(
+                                    .debug_selector(move || none_id.to_string())
+                                    .child(icons::icon(
+                                        Icon::Search,
+                                        metrics.small_icon_size(),
+                                        theme::swatch(palette::TEXT_MUTED),
+                                    ))
+                                    .child(SharedString::from(strings.files_filter_none)),
+                            );
+                        }
+                        // A folder of hundreds of entries is drawn a screenful at a time: only
+                        // the rows in view are built, so turning the list does not rebuild every
+                        // row of both columns on each step of the wheel. The rows are one
+                        // height (the compact row frame), which is what lets the list place
+                        // them without measuring each one.
+                        let listed: gpui::AnyElement = if rows.is_empty() {
+                            list.into_any_element()
+                        } else {
+                            let count = rows.len() + usize::from(has_parent);
+                            gpui::uniform_list(
+                                list_id.clone(),
+                                count,
+                                cx.processor(
+                                    move |view, range: std::ops::Range<usize>, _window, cx| {
+                                        let rows = view.files.rows(id, source);
+                                        range
+                                            .filter_map(|position| {
+                                                if has_parent && position == 0 {
+                                                    return Some(
+                                                        view.files_parent_row(id, source, cx)
+                                                            .into_any_element(),
+                                                    );
+                                                }
+                                                let index = position - usize::from(has_parent);
+                                                rows.get(index).map(|entry| {
+                                                    view.files_row(id, source, index, entry, cx)
+                                                        .into_any_element()
+                                                })
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                            .track_scroll(list_scroll.clone())
+                            .flex_1()
+                            .min_h(metrics.list_row_height() * 2.0)
+                            .debug_selector({
+                                let list_id = list_id.clone();
+                                move || list_id.to_string()
+                            })
+                            .on_mouse_down(
+                                gpui::MouseButton::Right,
+                                self.files_blank_menu_listener(id, source, cx),
+                            )
+                            .into_any_element()
+                        };
                         div()
                             .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .px(metrics.space(spacing::SNUG))
-                            .py(metrics.space(spacing::BASE))
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(move || none_id.to_string())
-                            .child(icons::icon(
-                                Icon::Search,
-                                metrics.small_icon_size(),
-                                theme::swatch(palette::TEXT_MUTED),
-                            ))
-                            .child(SharedString::from(strings.files_filter_none)),
-                    );
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .gap(metrics.space(spacing::HAIRLINE))
+                            .child(self.files_filter_row(id, source, cx))
+                            // The column header stays above the rows it sorts while they turn.
+                            .child(self.files_list_header(id, source, cx))
+                            .child(listed)
+                            .into_any_element()
+                    }
                 }
-                // A folder of hundreds of entries is drawn a screenful at a time: only
-                // the rows in view are built, so turning the list does not rebuild every
-                // row of both columns on each step of the wheel. The rows are one
-                // height (the compact row frame), which is what lets the list place
-                // them without measuring each one.
-                let listed: gpui::AnyElement = if rows.is_empty() {
-                    list.into_any_element()
-                } else {
-                    let count = rows.len() + usize::from(has_parent);
-                    gpui::uniform_list(
-                        list_id.clone(),
-                        count,
-                        cx.processor(move |view, range: std::ops::Range<usize>, _window, cx| {
-                            let rows = view.files.rows(id, source);
-                            range
-                                .filter_map(|position| {
-                                    if has_parent && position == 0 {
-                                        return Some(
-                                            view.files_parent_row(id, source, cx)
-                                                .into_any_element(),
-                                        );
-                                    }
-                                    let index = position - usize::from(has_parent);
-                                    rows.get(index).map(|entry| {
-                                        view.files_row(id, source, index, entry, cx)
-                                            .into_any_element()
-                                    })
-                                })
-                                .collect()
-                        }),
-                    )
-                    .track_scroll(list_scroll.clone())
-                    .flex_1()
-                    .min_h(metrics.list_row_height() * 2.0)
-                    .debug_selector({
-                        let list_id = list_id.clone();
-                        move || list_id.to_string()
-                    })
-                    .on_mouse_down(
-                        gpui::MouseButton::Right,
-                        self.files_blank_menu_listener(id, source, cx),
-                    )
-                    .into_any_element()
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .child(self.files_filter_row(id, source, cx))
-                    // The column header stays above the rows it sorts while they turn.
-                    .child(self.files_list_header(id, source, cx))
-                    .child(listed)
-                    .into_any_element()
-            }
-        };
+            };
 
         let panel_id = files_element_id(source, "panel");
         let focus = self.files_panel_focus(source).clone();
@@ -31583,6 +32101,11 @@ impl ShelluneView {
                     cx.stop_propagation();
                 }
             }))
+            .when(active_search.is_some(), |el| {
+                el.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    view.remote_search_key(id, event, window, cx);
+                }))
+            })
             .can_drop(move |value, _window, _app| {
                 value
                     .downcast_ref::<FileDrag>()
@@ -31627,7 +32150,9 @@ impl ShelluneView {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .when(listing, |content| content.min_h_0())
+            .when(listing || showing_search_results, |content| {
+                content.min_h_0()
+            })
             .gap(metrics.space(if compact {
                 spacing::HAIRLINE
             } else {
@@ -31644,7 +32169,9 @@ impl ShelluneView {
             } else {
                 spacing::SNUG
             }))
-            .child(crumb_row);
+            .child(crumb_row)
+            .children(self.file_bookmarks_popover(id, source, cx))
+            .children(active_search.map(|search| self.remote_search_inline_bar(id, search, cx)));
         // The batch of one column sits under its path, where the rows it acts on are:
         // what it covers is stated once, above the listing it came from (R14).
         if !self.files.marked(id, source).is_empty() {
@@ -31676,7 +32203,7 @@ impl ShelluneView {
         content = content.child(body);
         // The listing's bar only while a listing is what the box holds: the handle
         // keeps the last listing's numbers while the next one loads.
-        if listing {
+        if listing && !showing_search_results {
             content = content.child(crate::app::scrollbar::for_list(
                 files_element_id(source, "list.scrollbar"),
                 self.files_list_scroll(source),
@@ -36988,7 +37515,6 @@ impl Render for ShelluneView {
             window.focus(&handle);
         }
         let any_form_modal_open = self.host_fields.is_some()
-            || self.file_bookmarks.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
             || self.security_dialog_open()
@@ -37899,7 +38425,6 @@ impl Render for ShelluneView {
         let session_more = self.session_more_overlay(window, cx);
         push_layer(self.session_security_popover_overlay(window, cx));
         push_layer(self.mcp_status_popover_overlay(window, cx));
-        push_layer(self.file_bookmarks_overlay(window, cx));
         push_layer(self.palette_overlay(window, cx));
         push_layer(self.key_capture_overlay(window, cx));
         if self.block_draft.is_some() {
