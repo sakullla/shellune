@@ -2099,10 +2099,44 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 32_768];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let (_, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&chunk[..n]);
+                                if header_end.is_none()
+                                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let head = String::from_utf8_lossy(&raw[..pos]);
+                                    content_len = head
+                                        .lines()
+                                        .find_map(|line| {
+                                            let (k, v) = line.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    header_end = Some(pos + 4);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let body = header_end
+                        .and_then(|end| raw.get(end..))
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .unwrap_or_default();
                     let val: serde_json::Value =
                         serde_json::from_str(body.trim()).unwrap_or_default();
                     let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -2118,8 +2152,10 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
                             }
                         }),
                         "notifications/initialized" => {
-                            let _ = stream
-                                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
                             continue;
                         }
                         "tools/list" => serde_json::json!({
@@ -2154,11 +2190,12 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
                     };
                     let payload = reply_json.to_string();
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         payload.len(),
                         payload
                     );
                     let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2192,7 +2229,8 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
                 .expect("upsert external server")
         })
     });
-    for _ in 0..80 {
+    let mut connected = false;
+    for _ in 0..200 {
         cx.run_until_parked();
         if cx.update(|_, app| {
             matches!(
@@ -2200,10 +2238,16 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
                 Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected { .. })
             )
         }) {
+            connected = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    assert!(
+        connected,
+        "external MCP server failed to connect: {:?}",
+        cx.update(|_, app| view.read(app).ext_mcp_status_for_test(ext_id))
+    );
 
     // Open AI in Assistant mode and trigger the external tool call!
     cx.update(|_, app| {

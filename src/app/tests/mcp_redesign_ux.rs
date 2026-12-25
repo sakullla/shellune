@@ -614,18 +614,58 @@ impl LoopbackExternalMcpServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                        let mut buf = vec![0u8; 32_768];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let (head, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                        let mut raw = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            if let Some(end) = header_end
+                                && raw.len() >= end + content_len
+                            {
+                                break;
+                            }
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&chunk[..n]);
+                                    if header_end.is_none()
+                                        && let Some(pos) =
+                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let head = String::from_utf8_lossy(&raw[..pos]);
+                                        content_len = head
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (k, v) = line.split_once(':')?;
+                                                k.trim()
+                                                    .eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        header_end = Some(pos + 4);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let (head, body) = match header_end {
+                            Some(end) => (
+                                String::from_utf8_lossy(&raw[..end.saturating_sub(4)]).into_owned(),
+                                String::from_utf8_lossy(raw.get(end..).unwrap_or_default())
+                                    .into_owned(),
+                            ),
+                            None => (String::from_utf8_lossy(&raw).into_owned(), String::new()),
+                        };
                         let auth_ok = expected_auth.is_empty()
                             || head.lines().any(|line| {
                                 line.to_ascii_lowercase().starts_with("authorization:")
                                     && line.contains(&expected_auth)
                             });
                         if !auth_ok {
-                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized";
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized";
                             let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
                             continue;
                         }
                         let val: serde_json::Value =
@@ -643,8 +683,9 @@ impl LoopbackExternalMcpServer {
                                 }
                             }),
                             "notifications/initialized" => {
-                                let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+                                let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                                 let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
                                 continue;
                             }
                             "tools/list" => serde_json::json!({
@@ -678,11 +719,12 @@ impl LoopbackExternalMcpServer {
                         };
                         let payload = reply_json.to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: ext-sess-1\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: ext-sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             payload.len(),
                             payload
                         );
                         let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(10));
