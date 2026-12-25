@@ -23,6 +23,25 @@ pub(crate) use drive::{ProbeRequest, probe_drive_reply, probe_replies, probe_req
 pub(crate) use session::probe_unicode_input;
 pub(crate) use share::probe_login_flags;
 
+/// Runs a non-destructive RDP handshake/authentication probe on the calling thread.
+pub(crate) fn probe(request: &crate::ProbeRequest, control: &Arc<Control>) -> crate::ProbeOutcome {
+    let config = Config {
+        certificate_pin: request.certificate_pin.clone(),
+        host: request.host.clone(),
+        port: if request.port == 0 {
+            3389
+        } else {
+            request.port
+        },
+        dial_override: request.dial_override,
+        user: request.user.clone().unwrap_or_default(),
+        password: request.password.clone().unwrap_or_default(),
+        domain: request.domain.clone().unwrap_or_default(),
+        ..Config::default()
+    };
+    session::probe(&config, request.timeout, control)
+}
+
 use crate::audio::{AudioSinkFactory, default_sink_factory};
 use crate::input::{self, Sender};
 use crate::{

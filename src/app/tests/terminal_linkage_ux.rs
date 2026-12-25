@@ -475,7 +475,7 @@ async fn ssh_remote_integration_bootstrap_safety_guards_and_host_form(cx: &mut T
     go(cx, GoToHosts);
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
-    click(cx, "hosts.advanced");
+    click(cx, "hosts.editor.tab.automation");
     scroll_into_view(cx, "hosts.editor.body", "hosts.editor.shell_integration.on");
     assert!(cx.debug_bounds("hosts.editor.shell_integration").is_some());
     click(cx, "hosts.editor.shell_integration.on");

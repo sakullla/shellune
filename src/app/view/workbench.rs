@@ -4,15 +4,17 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, DispatchPhase, Div, EntityInputHandler as _, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Stateful, Window, div, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollStrategy, SharedString, Stateful,
+    Window, div, px, uniform_list,
 };
-use shellune_core::{HostId, SessionId, SplitAxis};
+use shellune_core::{HostId, ProtocolKind, SessionId, SplitAxis};
 
 use super::shell::{NoticeForm, notice_badge};
 use super::{SessionSidePanel, ShelluneView};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::copy::workbench_ux::workbench_ux_for;
+use crate::app::hosts::{QuickTarget, parse_quick_target};
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
 use crate::app::terminal::SHELL_BAR_HEIGHT;
@@ -34,16 +36,59 @@ const DOCK_DIVIDER_LINE: f32 = 1.0;
 const OVERLAY_SIDEBAR_WIDTH: f32 = 264.0;
 /// Height of the compact primary navigation strip at the top of the expanded sidebar, before scaling.
 const COMPACT_NAV_STRIP_HEIGHT: f32 = 34.0;
-/// Maximum recent/local/host rows rendered inside each Quick Host Tree section.
+/// Maximum recent connections rendered inside the Quick Host Tree Recent section.
 const QUICK_TREE_MAX_RECENT: usize = 6;
-/// Maximum saved hosts rendered in Quick Host Tree before asking the user to refine the filter.
-const QUICK_TREE_MAX_HOSTS: usize = 40;
+/// Uniform row height for the virtualized Quick Host Tree `uniform_list`, before scaling (R3).
+const QUICK_TREE_ROW_HEIGHT: f32 = 40.0;
 
-/// Ordered selectable target inside the Terminal Quick Host Tree (R2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordered selectable target inside the Terminal Quick Host Tree (R2, R3).
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum QuickTreeItem {
+    Direct(QuickTarget),
     Shell(usize),
-    Host(HostId),
+    Group(String),
+    Connection(HostId),
+}
+
+/// One flat virtualized row in the Terminal Quick Host Tree (R3).
+#[derive(Clone)]
+enum QuickTreeRow {
+    DirectConnect {
+        target: QuickTarget,
+        display: String,
+        nav_index: usize,
+    },
+    SectionHeader {
+        label: &'static str,
+    },
+    Shell {
+        idx: usize,
+        name: String,
+        nav_index: usize,
+    },
+    GroupHeader {
+        group_index: usize,
+        key: String,
+        label: String,
+        count: usize,
+        collapsed: bool,
+        nav_index: usize,
+    },
+    Connection {
+        prefix: &'static str,
+        index: usize,
+        id: HostId,
+        protocol: ProtocolKind,
+        name: String,
+        target: String,
+        group: Option<String>,
+        connected: bool,
+        favorite: bool,
+        nav_index: usize,
+    },
+    Empty {
+        label: &'static str,
+    },
 }
 
 /// Which boundary of [`RightDockState`] is currently being dragged.
@@ -623,20 +668,22 @@ impl ShelluneView {
             .child(collapse_btn)
     }
 
-    /// Quick Host Tree rendered inside the unified left sidebar while in terminal views (R2).
+    /// Quick Host Tree rendered inside the unified left sidebar while in terminal views (R2, R3).
     ///
-    /// Allows searching and launching local shells, recent sessions, or saved hosts in a new
-    /// tab or split pane without leaving the active terminal session.
+    /// Virtualized with `uniform_list` (no host count cap), covering all 5 protocols
+    /// (SSH, RDP, VNC, Serial, Telnet), Favorites, Local Shells, Recent, collapsible groups,
+    /// inline `user@host[:port]` direct connect, and keyboard new-tab/split-connect.
     fn workbench_quick_host_tree(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let wb = workbench_ux_for(locale);
-        let query = self
+        let raw_query = self
             .workbench_quick_search
             .read(cx)
             .text()
             .trim()
-            .to_lowercase();
+            .to_owned();
+        let query = raw_query.to_lowercase();
 
         let header = div()
             .flex()
@@ -675,20 +722,70 @@ impl ShelluneView {
                 .child(wb.sidebar_vault_locked_hint)
         });
 
-        let mut list = div()
-            .id("workbench.quick_hosts.list")
-            .debug_selector(|| "workbench.quick_hosts.list".to_owned())
-            .track_scroll(&self.workbench_quick_scroll)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(metrics.space(spacing::TIGHT))
-            .pb(metrics.space(spacing::BASE))
-            .gap(metrics.space(spacing::HAIRLINE));
+        let mut rows: Vec<QuickTreeRow> = Vec::new();
+        // Parallel list of (QuickTreeItem, row_index_in_rows) for keyboard navigation & scroll-to-item.
+        let mut nav_items: Vec<(QuickTreeItem, usize)> = Vec::new();
 
-        // 1. Local shells quick launch
+        // 0. Inline direct connect (`user@host[:port]`) when search input parses cleanly.
+        if let Some(target) = parse_quick_target(&raw_query) {
+            let nav_index = nav_items.len();
+            let row_index = rows.len();
+            let display = match target.port {
+                Some(port) => format!("{}@{}:{port}", target.user, target.host),
+                None => format!("{}@{}", target.user, target.host),
+            };
+            nav_items.push((QuickTreeItem::Direct(target.clone()), row_index));
+            rows.push(QuickTreeRow::DirectConnect {
+                target,
+                display,
+                nav_index,
+            });
+        }
+
+        // Helper matching a ConnectionRecord against the active quick-tree query.
+        let record_matches = |record: &shellune_core::ConnectionRecord| -> bool {
+            if query.is_empty() {
+                return true;
+            }
+            record.matches(&query)
+                || record
+                    .group_text()
+                    .is_some_and(|g| g.to_lowercase().contains(&query))
+        };
+
+        // 1. Favorites across all 5 protocols
+        let favorite_records: Vec<shellune_core::ConnectionRecord> = self
+            .book
+            .favorites()
+            .iter()
+            .filter_map(|id| self.book.connection(*id))
+            .filter(&record_matches)
+            .collect();
+        if !favorite_records.is_empty() {
+            rows.push(QuickTreeRow::SectionHeader {
+                label: wb.sidebar_favorites_group,
+            });
+            for (index, record) in favorite_records.into_iter().enumerate() {
+                let nav_index = nav_items.len();
+                let row_index = rows.len();
+                let id = record.id();
+                nav_items.push((QuickTreeItem::Connection(id), row_index));
+                rows.push(QuickTreeRow::Connection {
+                    prefix: "favorite",
+                    index,
+                    id,
+                    protocol: record.protocol(),
+                    name: record.name().to_owned(),
+                    target: record.target(),
+                    group: record.group_text(),
+                    connected: self.record_is_open(id),
+                    favorite: true,
+                    nav_index,
+                });
+            }
+        }
+
+        // 2. Local shells quick launch
         let matching_shells: Vec<(usize, String)> = self
             .workspace
             .shells()
@@ -697,249 +794,216 @@ impl ShelluneView {
             .filter(|(_, shell)| query.is_empty() || shell.name().to_lowercase().contains(&query))
             .map(|(idx, shell)| (idx, shell.name().to_owned()))
             .collect();
+        if !matching_shells.is_empty() {
+            rows.push(QuickTreeRow::SectionHeader {
+                label: wb.sidebar_local_shells_group,
+            });
+            for (idx, name) in matching_shells {
+                let nav_index = nav_items.len();
+                let row_index = rows.len();
+                nav_items.push((QuickTreeItem::Shell(idx), row_index));
+                rows.push(QuickTreeRow::Shell {
+                    idx,
+                    name,
+                    nav_index,
+                });
+            }
+        }
 
-        // 2. Recent hosts (when query is empty)
-        let recent_hosts: Vec<(HostId, String, String)> = if query.is_empty() {
-            self.book
+        // 3. Recent connections across all 5 protocols (when query is empty)
+        if query.is_empty() {
+            let recent_records: Vec<shellune_core::ConnectionRecord> = self
+                .book
                 .recent_records()
                 .into_iter()
-                .filter_map(|(record, _, _)| match record {
-                    shellune_core::ConnectionRecord::Ssh(host) => {
-                        Some((host.id(), host.name().to_owned(), host.target()))
-                    }
-                    _ => None,
-                })
+                .map(|(record, _, _)| record)
                 .take(QUICK_TREE_MAX_RECENT)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // 3. Saved hosts (filtered, grouped by group path, capped with overflow hint)
-        let mut all_matching_hosts: Vec<(HostId, String, String, Option<String>)> = self
-            .book
-            .hosts()
-            .iter()
-            .filter(|host| {
-                if query.is_empty() {
-                    return true;
+                .collect();
+            if !recent_records.is_empty() {
+                rows.push(QuickTreeRow::SectionHeader {
+                    label: wb.sidebar_recent_group,
+                });
+                for (index, record) in recent_records.into_iter().enumerate() {
+                    let nav_index = nav_items.len();
+                    let row_index = rows.len();
+                    let id = record.id();
+                    nav_items.push((QuickTreeItem::Connection(id), row_index));
+                    rows.push(QuickTreeRow::Connection {
+                        prefix: "recent",
+                        index,
+                        id,
+                        protocol: record.protocol(),
+                        name: record.name().to_owned(),
+                        target: record.target(),
+                        group: record.group_text(),
+                        connected: self.record_is_open(id),
+                        favorite: self.book.is_favorite(id),
+                        nav_index,
+                    });
                 }
-                let q = query.as_str();
-                host.name().to_lowercase().contains(q)
-                    || host.target().to_lowercase().contains(q)
-                    || host
-                        .group()
-                        .is_some_and(|g| g.to_string().to_lowercase().contains(q))
-            })
-            .map(|host| {
-                (
-                    host.id(),
-                    host.name().to_owned(),
-                    host.target(),
-                    host.group().map(|g| g.to_string()),
-                )
+            }
+        }
+
+        // 4. All saved connections across all 5 protocols, grouped with collapsible headers,
+        //    with NO 40-host cap (virtualized via uniform_list).
+        let mut all_matching: Vec<(shellune_core::ConnectionRecord, Option<String>)> = self
+            .book
+            .records()
+            .into_iter()
+            .filter(&record_matches)
+            .map(|record| {
+                let group = record.group_text().filter(|g| !g.trim().is_empty());
+                (record, group)
             })
             .collect();
-        all_matching_hosts.sort_by(|a, b| match (&a.3, &b.3) {
-            (Some(ga), Some(gb)) => ga.cmp(gb).then_with(|| a.1.cmp(&b.1)),
+        all_matching.sort_by(|a, b| match (&a.1, &b.1) {
+            (Some(ga), Some(gb)) => ga
+                .to_lowercase()
+                .cmp(&gb.to_lowercase())
+                .then_with(|| a.0.name().to_lowercase().cmp(&b.0.name().to_lowercase())),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.1.cmp(&b.1),
+            (None, None) => a.0.name().to_lowercase().cmp(&b.0.name().to_lowercase()),
         });
-        let overflow_hosts = all_matching_hosts
-            .len()
-            .saturating_sub(QUICK_TREE_MAX_HOSTS);
-        all_matching_hosts.truncate(QUICK_TREE_MAX_HOSTS);
 
-        // Build flat ordered keyboard target list matching visual render order.
-        let mut flat_items: Vec<QuickTreeItem> = Vec::new();
-        for (idx, _) in &matching_shells {
-            flat_items.push(QuickTreeItem::Shell(*idx));
+        rows.push(QuickTreeRow::SectionHeader {
+            label: wb.sidebar_all_hosts_group,
+        });
+        if all_matching.is_empty() {
+            rows.push(QuickTreeRow::Empty {
+                label: wb.sidebar_empty_hosts,
+            });
+        } else {
+            // Group records preserving sorted order so each group gets a collapsible header.
+            let mut grouped: Vec<(Option<String>, Vec<shellune_core::ConnectionRecord>)> =
+                Vec::new();
+            for (record, group) in all_matching {
+                if let Some((last_group, items)) = grouped.last_mut()
+                    && *last_group == group
+                {
+                    items.push(record);
+                    continue;
+                }
+                grouped.push((group, vec![record]));
+            }
+            let has_named_groups = grouped.iter().any(|(group, _)| group.is_some());
+            let mut host_index: usize = 0;
+            let mut group_index: usize = 0;
+            for (group, records) in grouped {
+                let collapsed = if let Some(group_label) = group.as_deref() {
+                    let key = group_label.to_owned();
+                    let is_collapsed =
+                        query.is_empty() && self.workbench_quick_collapsed_groups.contains(&key);
+                    let nav_index = nav_items.len();
+                    let row_index = rows.len();
+                    nav_items.push((QuickTreeItem::Group(key.clone()), row_index));
+                    rows.push(QuickTreeRow::GroupHeader {
+                        group_index,
+                        key,
+                        label: group_label.to_owned(),
+                        count: records.len(),
+                        collapsed: is_collapsed,
+                        nav_index,
+                    });
+                    group_index += 1;
+                    is_collapsed
+                } else if has_named_groups {
+                    let key = String::new();
+                    let is_collapsed =
+                        query.is_empty() && self.workbench_quick_collapsed_groups.contains(&key);
+                    let nav_index = nav_items.len();
+                    let row_index = rows.len();
+                    nav_items.push((QuickTreeItem::Group(key.clone()), row_index));
+                    rows.push(QuickTreeRow::GroupHeader {
+                        group_index,
+                        key,
+                        label: wb.sidebar_ungrouped_group.to_owned(),
+                        count: records.len(),
+                        collapsed: is_collapsed,
+                        nav_index,
+                    });
+                    group_index += 1;
+                    is_collapsed
+                } else {
+                    false
+                };
+
+                if collapsed {
+                    continue;
+                }
+                for record in records {
+                    let nav_index = nav_items.len();
+                    let row_index = rows.len();
+                    let id = record.id();
+                    nav_items.push((QuickTreeItem::Connection(id), row_index));
+                    rows.push(QuickTreeRow::Connection {
+                        prefix: "host",
+                        index: host_index,
+                        id,
+                        protocol: record.protocol(),
+                        name: record.name().to_owned(),
+                        target: record.target(),
+                        group: group.clone(),
+                        connected: self.record_is_open(id),
+                        favorite: self.book.is_favorite(id),
+                        nav_index,
+                    });
+                    host_index += 1;
+                }
+            }
         }
-        for (host_id, _, _) in &recent_hosts {
-            flat_items.push(QuickTreeItem::Host(*host_id));
-        }
-        for (host_id, _, _, _) in &all_matching_hosts {
-            flat_items.push(QuickTreeItem::Host(*host_id));
-        }
-        let selected_flat = if flat_items.is_empty() {
+
+        let selected_nav = if nav_items.is_empty() {
             0
         } else {
-            self.workbench_quick_selected.min(flat_items.len() - 1)
+            self.workbench_quick_selected.min(nav_items.len() - 1)
         };
-        let mut flat_cursor: usize = 0;
+        let row_height = metrics
+            .scale(QUICK_TREE_ROW_HEIGHT)
+            .max(metrics.hit_target());
+        let rows_rc = std::rc::Rc::new(rows);
+        let row_count = rows_rc.len();
+        let weak = cx.entity().downgrade();
+        let direct_split_tip = wb.sidebar_open_split;
 
-        if !matching_shells.is_empty() {
-            list = list.child(self.quick_tree_section_label(wb.sidebar_local_shells_group));
-            for (idx, name) in matching_shells {
-                let row_selected = flat_cursor == selected_flat;
-                flat_cursor += 1;
-                let name_label = name.clone();
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("quick.shell.{idx}")))
-                        .debug_selector(move || format!("quick.shell.{idx}"))
-                        .group("quick-host-row")
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .gap(metrics.space(spacing::HAIRLINE))
-                        .px(metrics.space(spacing::TIGHT))
-                        .min_h(metrics.hit_target())
-                        .rounded(metrics.radius_small())
-                        .cursor_pointer()
-                        .when(row_selected, |row| {
-                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
-                        })
-                        .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-                        .on_click(
-                            cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                                if event.click_count() != 1 {
-                                    return;
-                                }
-                                this.workbench_left.close_overlay();
-                                this.open_shell_by_index(idx, window, cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(metrics.space(spacing::TIGHT))
-                                .child(icons::icon(
-                                    Icon::Terminal,
-                                    metrics.small_icon_size(),
-                                    theme::swatch(palette::TEXT_SECONDARY),
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                        .child(SharedString::from(name_label)),
-                                ),
-                        )
-                        .child(
-                            components::icon_only_button(Icon::SplitRight, metrics)
-                                .id(SharedString::from(format!("quick.shell.split.{idx}")))
-                                .debug_selector(move || format!("quick.shell.split.{idx}"))
-                                .size(metrics.hit_target())
-                                .when(!row_selected, |btn| {
-                                    btn.opacity(0.0)
-                                        .group_hover("quick-host-row", |s| s.opacity(1.0))
-                                })
-                                .tooltip(components::tooltip(wb.sidebar_open_split))
-                                .on_click(cx.listener(
-                                    move |this, event: &gpui::ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        if event.click_count() != 1 {
-                                            return;
-                                        }
-                                        this.workbench_left.close_overlay();
-                                        this.open_shell_in_split(
-                                            idx,
-                                            SplitAxis::LeftRight,
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                        ),
-                );
-            }
-        }
-
-        if !recent_hosts.is_empty() {
-            list = list.child(self.quick_tree_section_label(wb.sidebar_recent_group));
-            for (index, (host_id, name, target)) in recent_hosts.into_iter().enumerate() {
-                let row_selected = flat_cursor == selected_flat;
-                flat_cursor += 1;
-                list = list.child(self.quick_host_row(
-                    "recent",
-                    index,
-                    host_id,
-                    name,
-                    target,
-                    None,
-                    row_selected,
-                    cx,
-                ));
-            }
-        }
-
-        list = list.child(self.quick_tree_section_label(wb.sidebar_all_hosts_group));
-        if all_matching_hosts.is_empty() {
-            list = list.child(
-                div()
-                    .flex_none()
-                    .px(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::SNUG))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(|| "workbench.quick_hosts.empty".to_owned())
-                    .child(wb.sidebar_empty_hosts),
-            );
-        } else {
-            let mut active_group: Option<String> = None;
-            for (index, (host_id, name, target, group)) in
-                all_matching_hosts.into_iter().enumerate()
-            {
-                if group != active_group {
-                    if let Some(group_label) = group.as_deref() {
-                        list = list.child(
-                            div()
-                                .flex_none()
-                                .px(metrics.space(spacing::TIGHT))
-                                .pt(metrics.space(spacing::HAIRLINE))
-                                .text_size(metrics.caption_size())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .debug_selector(move || {
-                                    format!("workbench.quick_hosts.group.{index}")
-                                })
-                                .child(SharedString::from(group_label.to_owned())),
-                        );
-                    }
-                    active_group = group.clone();
+        let list = uniform_list(
+            "workbench.quick_hosts.list",
+            row_count,
+            move |range, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for row_idx in range {
+                    let row = &rows_rc[row_idx];
+                    items.push(quick_tree_row_element(
+                        row,
+                        selected_nav,
+                        row_height,
+                        metrics,
+                        wb,
+                        direct_split_tip,
+                        &weak,
+                    ));
                 }
-                let row_selected = flat_cursor == selected_flat;
-                flat_cursor += 1;
-                list = list.child(self.quick_host_row(
-                    "host",
-                    index,
-                    host_id,
-                    name,
-                    target,
-                    group,
-                    row_selected,
-                    cx,
-                ));
-            }
-            if overflow_hosts > 0 {
-                let hint = if locale == copy::Locale::Chinese {
-                    format!("还有 {overflow_hosts} 项 — 输入关键词筛选")
-                } else {
-                    format!("+{overflow_hosts} more — filter to narrow")
-                };
-                list = list.child(
-                    div()
-                        .flex_none()
-                        .px(metrics.space(spacing::TIGHT))
-                        .py(metrics.space(spacing::HAIRLINE))
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "workbench.quick_hosts.more_hint".to_owned())
-                        .child(SharedString::from(hint)),
-                );
-            }
-        }
+                items
+            },
+        )
+        .track_scroll(self.workbench_quick_list.clone())
+        .flex_1()
+        .h_full()
+        .w_full()
+        .min_h_0()
+        .px(metrics.space(spacing::TIGHT))
+        .pb(metrics.space(spacing::BASE))
+        .debug_selector(|| "workbench.quick_hosts.list".to_owned());
 
-        let nav_items = flat_items;
+        let list_wrap = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(list);
+
         div()
             .flex()
             .flex_col()
@@ -958,37 +1022,71 @@ impl ShelluneView {
                 let key = event.keystroke.key.as_str();
                 let modifiers = &event.keystroke.modifiers;
                 let mac = crate::app::nav::Platform::current() == crate::app::nav::Platform::MacOs;
-                let split_mod = if mac {
-                    modifiers.platform
-                } else {
-                    modifiers.control
-                };
+                let split_mod = modifiers.shift
+                    || if mac {
+                        modifiers.platform
+                    } else {
+                        modifiers.control
+                    };
                 match key {
                     "down" if !nav_items.is_empty() => {
                         this.workbench_quick_selected =
                             (this.workbench_quick_selected + 1).min(nav_items.len() - 1);
+                        let (_, row_idx) = nav_items[this.workbench_quick_selected];
+                        this.workbench_quick_list
+                            .scroll_to_item(row_idx, ScrollStrategy::Center);
                         cx.stop_propagation();
                         cx.notify();
                     }
                     "up" if !nav_items.is_empty() => {
                         this.workbench_quick_selected =
                             this.workbench_quick_selected.saturating_sub(1);
+                        let (_, row_idx) = nav_items[this.workbench_quick_selected];
+                        this.workbench_quick_list
+                            .scroll_to_item(row_idx, ScrollStrategy::Center);
                         cx.stop_propagation();
                         cx.notify();
                     }
+                    "left" | "right"
+                        if !nav_items.is_empty()
+                            && this.workbench_quick_search.read(cx).text().is_empty() =>
+                    {
+                        let (chosen, _) =
+                            &nav_items[this.workbench_quick_selected.min(nav_items.len() - 1)];
+                        if let QuickTreeItem::Group(group_key) = chosen {
+                            if key == "left" {
+                                this.workbench_quick_collapsed_groups
+                                    .insert(group_key.clone());
+                            } else {
+                                this.workbench_quick_collapsed_groups.remove(group_key);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
                     "enter" if !nav_items.is_empty() => {
-                        let chosen =
-                            nav_items[this.workbench_quick_selected.min(nav_items.len() - 1)];
-                        this.workbench_left.close_overlay();
+                        let (chosen, _) = nav_items
+                            [this.workbench_quick_selected.min(nav_items.len() - 1)]
+                        .clone();
                         match chosen {
+                            QuickTreeItem::Group(group_key) => {
+                                this.toggle_quick_tree_group(&group_key, cx);
+                            }
+                            QuickTreeItem::Direct(target) => {
+                                this.workbench_left.close_overlay();
+                                let axis = split_mod.then_some(SplitAxis::LeftRight);
+                                this.connect_quick_target_in(&target, axis, window, cx);
+                            }
                             QuickTreeItem::Shell(idx) => {
+                                this.workbench_left.close_overlay();
                                 if split_mod {
                                     this.open_shell_in_split(idx, SplitAxis::LeftRight, window, cx);
                                 } else {
                                     this.open_shell_by_index(idx, window, cx);
                                 }
                             }
-                            QuickTreeItem::Host(host_id) => {
+                            QuickTreeItem::Connection(host_id) => {
+                                this.workbench_left.close_overlay();
                                 this.connect_saved_host_from_quick_tree(
                                     host_id, split_mod, window, cx,
                                 );
@@ -1014,141 +1112,15 @@ impl ShelluneView {
             .child(header)
             .child(search_box)
             .children(vault_hint)
-            .child(list)
+            .child(list_wrap)
     }
 
-    fn quick_tree_section_label(&self, label: &'static str) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex_none()
-            .px(metrics.space(spacing::TIGHT))
-            .pt(metrics.space(spacing::TIGHT))
-            .pb(metrics.space(spacing::HAIRLINE))
-            .text_size(metrics.caption_size())
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(theme::swatch(palette::TEXT_MUTED))
-            .child(label)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn quick_host_row(
-        &self,
-        prefix: &'static str,
-        index: usize,
-        host_id: HostId,
-        name: String,
-        target: String,
-        group: Option<String>,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let wb = workbench_ux_for(self.workspace.locale());
-        let connected = self.record_is_open(host_id);
-        let subtitle = match group {
-            Some(group) if !group.is_empty() => format!("{group} · {target}"),
-            _ => target,
-        };
-        div()
-            .id(SharedString::from(format!("quick.{prefix}.{index}")))
-            .debug_selector(move || format!("quick.{prefix}.{index}"))
-            .group("quick-host-row")
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
-            .min_h(metrics.hit_target())
-            .rounded(metrics.radius_small())
-            .cursor_pointer()
-            .when(selected, |row| {
-                row.bg(theme::swatch(palette::SURFACE_SELECTED))
-            })
-            .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            .on_click(
-                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    // Ignore the second click of a double-click so one host never spawns duplicate connections.
-                    if event.click_count() != 1 {
-                        return;
-                    }
-                    this.workbench_left.close_overlay();
-                    this.connect_saved_host_from_quick_tree(host_id, false, window, cx);
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(icons::icon(
-                        Icon::Server,
-                        metrics.small_icon_size(),
-                        theme::swatch(if connected {
-                            palette::POSITIVE
-                        } else {
-                            palette::TEXT_MUTED
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(metrics.space(spacing::HAIRLINE))
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(metrics.caption_size())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(name)),
-                                    )
-                                    .when(connected, |row| {
-                                        row.child(components::status_dot(Tone::Positive, metrics))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(SharedString::from(subtitle)),
-                            ),
-                    ),
-            )
-            .child(
-                components::icon_only_button(Icon::SplitRight, metrics)
-                    .id(SharedString::from(format!("quick.{prefix}.split.{index}")))
-                    .debug_selector(move || format!("quick.{prefix}.split.{index}"))
-                    .size(metrics.hit_target())
-                    .when(!selected, |btn| {
-                        btn.opacity(0.0)
-                            .group_hover("quick-host-row", |s| s.opacity(1.0))
-                    })
-                    .tooltip(components::tooltip(wb.sidebar_open_split))
-                    .on_click(
-                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            if event.click_count() != 1 {
-                                return;
-                            }
-                            this.workbench_left.close_overlay();
-                            this.connect_saved_host_from_quick_tree(host_id, true, window, cx);
-                        }),
-                    ),
-            )
+    /// Toggles collapse state of a group inside the Terminal Quick Host Tree (R3).
+    fn toggle_quick_tree_group(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.workbench_quick_collapsed_groups.remove(key) {
+            self.workbench_quick_collapsed_groups.insert(key.to_owned());
+        }
+        cx.notify();
     }
 
     /// Launches a local shell from the Quick Host Tree into a new tab without leaving active context.
@@ -1172,8 +1144,8 @@ impl ShelluneView {
         }
     }
 
-    /// Connects a saved SSH host from the Quick Host Tree (new tab or split pane) without
-    /// interrupting the currently active terminal session (R2).
+    /// Connects a saved connection of ANY protocol (SSH, RDP, VNC, Serial, Telnet) from
+    /// the Quick Host Tree (new tab or split pane) without interrupting the active session (R2, R3).
     pub(super) fn connect_saved_host_from_quick_tree(
         &mut self,
         host_id: HostId,
@@ -1181,15 +1153,12 @@ impl ShelluneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(host) = self.book.host(host_id).cloned() else {
-            return;
-        };
-        if in_split && self.workspace.layout().active_tab().is_some() {
-            let _ = self.workspace.arm_split(SplitAxis::LeftRight);
-        } else {
+        let split = (in_split && self.workspace.layout().active_tab().is_some())
+            .then_some(SplitAxis::LeftRight);
+        if split.is_none() {
             self.workbench_left.close_terminal_sidebar();
         }
-        self.open_remote(&host, cx);
+        self.connect_saved_connection_in(host_id, split, cx);
     }
 
     // -----------------------------------------------------------------------
@@ -2500,5 +2469,462 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn files_container_focus_for_test(&self) -> gpui::FocusHandle {
         self.files_container_focus.clone()
+    }
+}
+
+/// Icon representing a saved connection's protocol in the Quick Host Tree (R3).
+fn quick_tree_protocol_icon(protocol: ProtocolKind) -> Icon {
+    match protocol {
+        ProtocolKind::Ssh => Icon::Server,
+        ProtocolKind::Rdp | ProtocolKind::Vnc => Icon::Monitor,
+        ProtocolKind::Serial | ProtocolKind::Telnet => Icon::Terminal,
+    }
+}
+
+/// Renders one flat virtualized row of the Terminal Quick Host Tree inside `uniform_list` (R3).
+fn quick_tree_row_element(
+    row: &QuickTreeRow,
+    selected_nav: usize,
+    row_height: Pixels,
+    metrics: theme::Metrics,
+    wb: &'static crate::app::copy::workbench_ux::WorkbenchUxStrings,
+    split_tip: &'static str,
+    weak: &gpui::WeakEntity<ShelluneView>,
+) -> AnyElement {
+    match row {
+        QuickTreeRow::DirectConnect {
+            target,
+            display,
+            nav_index,
+        } => {
+            let selected = *nav_index == selected_nav;
+            let connect_target = target.clone();
+            let split_target = target.clone();
+            let connect_view = weak.clone();
+            let split_view = weak.clone();
+            let title = copy::fill(wb.sidebar_direct_connect, &[("target", display.as_str())]);
+            div()
+                .id("quick.direct")
+                .debug_selector(|| "quick.direct".to_owned())
+                .group("quick-host-row")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .h(row_height)
+                .gap(metrics.space(spacing::HAIRLINE))
+                .px(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
+                .bg(if selected {
+                    theme::swatch(palette::ACCENT_TINT)
+                } else {
+                    theme::swatch(palette::SURFACE_HOVER)
+                })
+                .border_1()
+                .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.35))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::swatch(palette::ACCENT_TINT)))
+                .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() != 1 {
+                        return;
+                    }
+                    let target = connect_target.clone();
+                    let _ = connect_view.update(cx, |this, cx| {
+                        this.workbench_left.close_overlay();
+                        this.connect_quick_target_in(&target, None, window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .child(icons::icon(
+                            Icon::Plug,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::ACCENT),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                        .child(SharedString::from(title)),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                                        .child(wb.sidebar_direct_connect_hint),
+                                ),
+                        ),
+                )
+                .child(
+                    components::icon_only_button(Icon::SplitRight, metrics)
+                        .id("quick.direct.split")
+                        .debug_selector(|| "quick.direct.split".to_owned())
+                        .size(metrics.hit_target())
+                        .tooltip(components::tooltip(split_tip))
+                        .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count() != 1 {
+                                return;
+                            }
+                            let target = split_target.clone();
+                            let _ = split_view.update(cx, |this, cx| {
+                                this.workbench_left.close_overlay();
+                                this.connect_quick_target_in(
+                                    &target,
+                                    Some(SplitAxis::LeftRight),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .into_any_element()
+        }
+        QuickTreeRow::SectionHeader { label } => div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .h(row_height)
+            .px(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::HAIRLINE))
+            .text_size(metrics.caption_size())
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .child(*label)
+            .into_any_element(),
+        QuickTreeRow::Empty { label } => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(row_height)
+            .px(metrics.space(spacing::TIGHT))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .debug_selector(|| "workbench.quick_hosts.empty".to_owned())
+            .child(*label)
+            .into_any_element(),
+        QuickTreeRow::GroupHeader {
+            group_index,
+            key,
+            label,
+            count,
+            collapsed,
+            nav_index,
+        } => {
+            let selected = *nav_index == selected_nav;
+            let group_idx = *group_index;
+            let toggle_key = key.clone();
+            let toggle_view = weak.clone();
+            let chevron = if *collapsed {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            };
+            div()
+                .id(SharedString::from(format!(
+                    "workbench.quick_hosts.group.{group_idx}"
+                )))
+                .debug_selector(move || format!("workbench.quick_hosts.group.{group_idx}"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .h(row_height)
+                .gap(metrics.space(spacing::HAIRLINE))
+                .px(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
+                .cursor_pointer()
+                .when(selected, |row| {
+                    row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                })
+                .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+                .on_click(move |event: &gpui::ClickEvent, _window, cx| {
+                    if event.click_count() != 1 {
+                        return;
+                    }
+                    let key = toggle_key.clone();
+                    let _ = toggle_view.update(cx, |this, cx| {
+                        this.toggle_quick_tree_group(&key, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .child(icons::icon(
+                            chevron,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(label.clone())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(SharedString::from(count.to_string())),
+                )
+                .into_any_element()
+        }
+        QuickTreeRow::Shell {
+            idx,
+            name,
+            nav_index,
+        } => {
+            let selected = *nav_index == selected_nav;
+            let shell_idx = *idx;
+            let open_view = weak.clone();
+            let split_view = weak.clone();
+            div()
+                .id(SharedString::from(format!("quick.shell.{shell_idx}")))
+                .debug_selector(move || format!("quick.shell.{shell_idx}"))
+                .group("quick-host-row")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .h(row_height)
+                .gap(metrics.space(spacing::HAIRLINE))
+                .px(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
+                .cursor_pointer()
+                .when(selected, |row| {
+                    row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                })
+                .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+                .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() != 1 {
+                        return;
+                    }
+                    let _ = open_view.update(cx, |this, cx| {
+                        this.workbench_left.close_overlay();
+                        this.open_shell_by_index(shell_idx, window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .child(icons::icon(
+                            Icon::Terminal,
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_SECONDARY),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(SharedString::from(name.clone())),
+                        ),
+                )
+                .child(
+                    components::icon_only_button(Icon::SplitRight, metrics)
+                        .id(SharedString::from(format!("quick.shell.split.{shell_idx}")))
+                        .debug_selector(move || format!("quick.shell.split.{shell_idx}"))
+                        .size(metrics.hit_target())
+                        .when(!selected, |btn| {
+                            btn.opacity(0.0)
+                                .group_hover("quick-host-row", |s| s.opacity(1.0))
+                        })
+                        .tooltip(components::tooltip(split_tip))
+                        .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count() != 1 {
+                                return;
+                            }
+                            let _ = split_view.update(cx, |this, cx| {
+                                this.workbench_left.close_overlay();
+                                this.open_shell_in_split(
+                                    shell_idx,
+                                    SplitAxis::LeftRight,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .into_any_element()
+        }
+        QuickTreeRow::Connection {
+            prefix,
+            index,
+            id,
+            protocol,
+            name,
+            target,
+            group,
+            connected,
+            favorite,
+            nav_index,
+        } => {
+            let selected = *nav_index == selected_nav;
+            let prefix = *prefix;
+            let row_idx = *index;
+            let host_id = *id;
+            let protocol = *protocol;
+            let connected = *connected;
+            let favorite = *favorite;
+            let open_view = weak.clone();
+            let split_view = weak.clone();
+            let subtitle = match group {
+                Some(group) if !group.is_empty() && prefix != "host" => {
+                    format!("{group} · {target}")
+                }
+                _ => target.clone(),
+            };
+            div()
+                .id(SharedString::from(format!("quick.{prefix}.{row_idx}")))
+                .debug_selector(move || format!("quick.{prefix}.{row_idx}"))
+                .group("quick-host-row")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .h(row_height)
+                .gap(metrics.space(spacing::HAIRLINE))
+                .px(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_small())
+                .cursor_pointer()
+                .when(selected, |row| {
+                    row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                })
+                .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+                .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() != 1 {
+                        return;
+                    }
+                    let _ = open_view.update(cx, |this, cx| {
+                        this.workbench_left.close_overlay();
+                        this.connect_saved_host_from_quick_tree(host_id, false, window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .child(icons::icon(
+                            quick_tree_protocol_icon(protocol),
+                            metrics.small_icon_size(),
+                            theme::swatch(if connected {
+                                palette::POSITIVE
+                            } else {
+                                palette::TEXT_MUTED
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(metrics.space(spacing::HAIRLINE))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(metrics.caption_size())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                                .child(SharedString::from(name.clone())),
+                                        )
+                                        .when(protocol != ProtocolKind::Ssh, |row| {
+                                            row.child(
+                                                components::tag(
+                                                    SharedString::from(protocol.label()),
+                                                    metrics,
+                                                )
+                                                .flex_none(),
+                                            )
+                                        })
+                                        .when(favorite && prefix != "favorite", |row| {
+                                            row.child(icons::icon(
+                                                Icon::StarFilled,
+                                                metrics.small_icon_size(),
+                                                theme::swatch(palette::ACCENT),
+                                            ))
+                                        })
+                                        .when(connected, |row| {
+                                            row.child(components::status_dot(
+                                                Tone::Positive,
+                                                metrics,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(metrics.caption_size())
+                                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                                        .child(SharedString::from(subtitle)),
+                                ),
+                        ),
+                )
+                .child(
+                    components::icon_only_button(Icon::SplitRight, metrics)
+                        .id(SharedString::from(format!(
+                            "quick.{prefix}.split.{row_idx}"
+                        )))
+                        .debug_selector(move || format!("quick.{prefix}.split.{row_idx}"))
+                        .size(metrics.hit_target())
+                        .when(!selected, |btn| {
+                            btn.opacity(0.0)
+                                .group_hover("quick-host-row", |s| s.opacity(1.0))
+                        })
+                        .tooltip(components::tooltip(split_tip))
+                        .on_click(move |event: &gpui::ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.click_count() != 1 {
+                                return;
+                            }
+                            let _ = split_view.update(cx, |this, cx| {
+                                this.workbench_left.close_overlay();
+                                this.connect_saved_host_from_quick_tree(host_id, true, window, cx);
+                            });
+                        }),
+                )
+                .into_any_element()
+        }
     }
 }

@@ -41,7 +41,11 @@ locale_table! {
         nav_logs_label: "Session logs", "会话日志";
         nav_logs_summary: "Browse and search recorded terminal session logs", "浏览与搜索已录制的终端会话日志";
         sidebar_hosts_title: "Quick hosts", "快速主机";
-        sidebar_quick_search_placeholder: "Filter hosts, groups, or shells…", "搜索主机、分组或本地 Shell…";
+        sidebar_quick_search_placeholder: "Filter hosts or type user@host[:port]…", "搜索主机或输入 user@host[:port]…";
+        sidebar_favorites_group: "Favorites", "收藏";
+        sidebar_ungrouped_group: "Ungrouped", "未分组";
+        sidebar_direct_connect: "Connect to {target}", "直连 {target}";
+        sidebar_direct_connect_hint: "Enter to connect · Shift+Enter to split", "回车连接 · Shift+回车分屏";
         sidebar_recent_group: "Recent", "最近连接";
         sidebar_local_shells_group: "Local shells", "本地 Shell";
         sidebar_all_hosts_group: "Saved hosts", "已保存主机";
@@ -205,6 +209,39 @@ locale_table! {
         monitor_ask_ai_port: "Ask AI about port", "让 AI 分析此端口";
         monitor_ask_ai_service: "Ask AI about service", "让 AI 分析此服务";
         monitor_background_polling_badge: "Sampling in background", "后台持续采样中";
+
+        // R3 redesign: Host Editor tabs, tag chips, and non-destructive Test Connection
+        host_tab_general: "General", "基础连接";
+        host_tab_auth: "Auth & Security", "认证与安全";
+        host_tab_network: "Network & Jump", "网络与跳板";
+        host_tab_automation: "Automation", "自动化";
+        connection_tab_display_devices: "Display & Devices", "显示与设备";
+        connection_tab_display_security: "Display & Security", "显示与安全";
+        connection_tab_port_settings: "Port Settings", "串口参数";
+        connection_tab_network: "Network", "网络代理";
+        tag_chips_add_placeholder: "Add tag…", "添加标签…";
+        tag_chips_remove_tip: "Remove tag", "移除标签";
+        tag_chips_suggestions: "Existing tags", "已有标签";
+        host_test_button: "Test Connection", "测试连接";
+        host_test_cancel: "Cancel test", "取消测试";
+        host_test_running: "Testing connection…", "正在测试连接…";
+        host_test_passed: "Connection test passed", "连接测试通过";
+        host_test_failed: "Connection test failed", "连接测试失败";
+        host_test_cancelled: "Connection test cancelled", "已取消连接测试";
+        host_test_stage_network: "Network / Proxy", "网络与代理";
+        host_test_stage_handshake: "Handshake / Security", "握手与安全校验";
+        host_test_stage_auth: "Authentication", "身份认证";
+        host_test_status_pending: "Pending", "等待中";
+        host_test_status_running: "Checking…", "检测中…";
+        host_test_status_ok: "OK", "通过";
+        host_test_status_warn: "Attention", "需注意";
+        host_test_status_failed: "Failed", "失败";
+        host_test_status_skipped: "N/A", "无需";
+        host_test_host_key_new: "Host key is not yet trusted ({fingerprint}). Not saved to TrustStore; connect normally to verify and trust.", "主机密钥尚未信任（{fingerprint}）。测试不会写入信任库，请正常连接以核对并信任。";
+        host_test_host_key_changed: "Host key changed ({fingerprint}) — possible MITM or host reinstall.", "主机密钥已变更（{fingerprint}）— 可能存在中间人风险或主机重装。";
+        host_test_cert_untrusted: "Server certificate is not trusted ({fingerprint}). Not saved to TrustStore.", "服务器证书尚未信任（{fingerprint}），测试不会写入信任库。";
+        host_test_cert_changed: "Server certificate changed ({fingerprint}) from the saved pin.", "服务器证书与已保存指纹不符（{fingerprint}）。";
+        host_test_non_destructive_note: "Non-destructive check: does not save changes, trust keys, or run startup commands/scripts.", "非破坏性检测：不会保存修改、写入信任库或执行启动命令与脚本。";
     }
 }
 

@@ -13,6 +13,25 @@ mod zrle;
 
 pub(crate) use clipboard::{latin1_to_utf8, utf8_to_latin1};
 
+/// Runs a non-destructive VNC handshake/authentication probe on the calling thread.
+pub(crate) fn probe(request: &crate::ProbeRequest, control: &Arc<Control>) -> crate::ProbeOutcome {
+    let config = Config {
+        certificate_pin: request.certificate_pin.clone(),
+        host: request.host.clone(),
+        port: if request.port == 0 {
+            5900
+        } else {
+            request.port
+        },
+        dial_override: request.dial_override,
+        user: request.user.clone().unwrap_or_default(),
+        password: request.password.clone().unwrap_or_default(),
+        security: request.vnc_security.0,
+        ..Config::default()
+    };
+    handshake::probe(&config, request.timeout, control)
+}
+
 use crate::audio::{AudioSinkFactory, default_sink_factory};
 use crate::control::{Control, Emit, publish};
 use crate::input::{self, Sender};

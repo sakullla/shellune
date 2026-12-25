@@ -463,11 +463,17 @@ impl HostBook {
                 .any(ConnectionRecord::needs_format_v3)
     }
 
-    /// Every tag used across all saved hosts, sorted case-insensitively without repeats (R6).
+    /// Every tag used across all saved connections (all protocols), sorted
+    /// case-insensitively without repeats (R3, R6).
     #[must_use]
     pub fn tags(&self) -> Vec<String> {
         let mut tags: Vec<String> = Vec::new();
-        for tag in self.hosts.iter().flat_map(|host| host.tags().iter()) {
+        for tag in self
+            .hosts
+            .iter()
+            .flat_map(|host| host.tags().iter())
+            .chain(self.connections.iter().flat_map(|conn| conn.tags().iter()))
+        {
             if !tags
                 .iter()
                 .any(|seen| seen.to_lowercase() == tag.to_lowercase())
@@ -1308,4 +1314,53 @@ fn matches(host: &HostConfig, phrase: &str) -> bool {
             .tags()
             .iter()
             .any(|tag| tag.to_lowercase().contains(phrase))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shellune_core::{RdpConfig, SerialConfig, TelnetConfig, VncConfig};
+
+    #[test]
+    fn host_book_tags_and_search_cover_all_five_protocols() {
+        let mut book = HostBook::new();
+        let mut ssh = HostConfig::new("app-1", "10.0.0.1", 22, "ops").expect("ssh");
+        ssh.set_tags(["prod", "ssh-only"]).expect("tags");
+        book.insert(ssh).expect("insert ssh");
+
+        let mut rdp = RdpConfig::new("win-1", "10.0.0.2", None::<String>).expect("rdp");
+        rdp.set_tags(["PROD", "desktop"]).expect("tags");
+        book.insert_connection(ConnectionRecord::Rdp(rdp))
+            .expect("insert rdp");
+
+        let mut vnc = VncConfig::new("kvm-1", "10.0.0.3").expect("vnc");
+        vnc.set_tags(["lab"]).expect("tags");
+        book.insert_connection(ConnectionRecord::Vnc(vnc))
+            .expect("insert vnc");
+
+        let mut serial = SerialConfig::new("com-1", "/dev/ttyUSB0").expect("serial");
+        serial.set_tags(["console"]).expect("tags");
+        book.insert_connection(ConnectionRecord::Serial(serial))
+            .expect("insert serial");
+
+        let mut telnet = TelnetConfig::new("sw-1", "10.0.0.4").expect("telnet");
+        telnet.set_tags(["core-net"]).expect("tags");
+        book.insert_connection(ConnectionRecord::Telnet(telnet))
+            .expect("insert telnet");
+
+        assert_eq!(
+            book.tags(),
+            vec!["console", "core-net", "desktop", "lab", "prod", "ssh-only"]
+        );
+        assert_eq!(book.effective_version(), MAX_FORMAT_VERSION);
+        assert_eq!(book.search_connections("console").len(), 1);
+        assert_eq!(book.search_connections("core-net").len(), 1);
+        assert_eq!(book.search_connections("desktop").len(), 1);
+        assert_eq!(book.search_connections("lab").len(), 1);
+        assert_eq!(book.search_connections("prod").len(), 2);
+
+        let json = serde_json::to_string(&book).expect("serialize");
+        let back: HostBook = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.tags(), book.tags());
+    }
 }

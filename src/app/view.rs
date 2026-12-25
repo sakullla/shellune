@@ -1418,13 +1418,15 @@ pub struct ShelluneView {
     monitor_status_pill_pref: Option<bool>,
     /// Unified collapsible left workbench sidebar state (R2).
     workbench_left: WorkbenchLeftState,
-    /// Quick Host Tree filter input in the expanded left sidebar (R2).
+    /// Quick Host Tree filter input in the expanded left sidebar (R2, R3).
     workbench_quick_search: Entity<TextField>,
-    /// Scroll handle for the Quick Host Tree list in the left sidebar (R2).
-    workbench_quick_scroll: gpui::ScrollHandle,
+    /// Virtualized scroll handle for the Quick Host Tree `uniform_list` (R3).
+    workbench_quick_list: gpui::UniformListScrollHandle,
+    /// Collapsed group keys in the Terminal Quick Host Tree (R3).
+    workbench_quick_collapsed_groups: std::collections::HashSet<String>,
     /// Whether the Quick Host Tree search box should take keyboard focus on the next frame (R2).
     focus_quick_hosts_pending: bool,
-    /// Highlighted row index for keyboard Up/Down/Enter navigation in Quick Host Tree (R2).
+    /// Highlighted row index for keyboard Up/Down/Enter navigation in Quick Host Tree (R2, R3).
     workbench_quick_selected: usize,
     /// Concurrent multi-panel right dock state lifting SFTP vs AI/Notes/Monitor exclusion (R3).
     right_dock: RightDockState,
@@ -1524,12 +1526,14 @@ pub struct ShelluneView {
     forwards_polling: bool,
     /// Host-scoped forward-only dial metadata before the `Attempt` is created (R10).
     active_forward_dial: Option<(HostId, Vec<ForwardId>)>,
-    /// Whether the host dialog shows its advanced settings.
-    host_advanced: bool,
-    /// The keyboard stop of the host dialog's advanced section head, which Enter or
-    /// Space folds and unfolds, so the settings inside it are reached without a
-    /// pointer (R5).
-    host_advanced_focus: gpui::FocusHandle,
+    /// Active tab of the SSH Host Editor dialog (R3).
+    host_editor_tab: host_dialog::HostEditorTab,
+    /// Active tab of the non-SSH Connection Editor dialog (R3).
+    connection_editor_tab: host_dialog::ConnectionEditorTab,
+    /// Cancellable non-destructive Test Connection state in the Host Editor (R3).
+    host_test_state: Option<host_dialog::HostTestState>,
+    /// Monotonic identifier for Host Editor Test Connection runs (R3).
+    next_host_test_id: u64,
     /// The host dialog's jump host picker, while it is open (R3).
     jump_picker: Option<host_dialog::JumpPicker>,
     /// The one drop-down picker that is open, wherever it is drawn (ADR-2).
@@ -2355,6 +2359,7 @@ struct HostFields {
 struct ProtocolFields {
     name: Entity<TextField>,
     group: Entity<TextField>,
+    tags: Entity<TextField>,
     address: Entity<TextField>,
     port: Entity<TextField>,
     user: Entity<TextField>,
@@ -2372,11 +2377,12 @@ struct ProtocolFields {
 }
 
 impl ProtocolFields {
-    /// The entity of one typed field, or \`None\` for a field that is chosen.
+    /// The entity of one typed field, or `None` for a field that is chosen.
     fn get(&self, field: ConnectionFormField) -> Option<&Entity<TextField>> {
         match field {
             ConnectionFormField::Name => Some(&self.name),
             ConnectionFormField::Group => Some(&self.group),
+            ConnectionFormField::Tags => Some(&self.tags),
             ConnectionFormField::Address => Some(&self.address),
             ConnectionFormField::Port => Some(&self.port),
             ConnectionFormField::User => Some(&self.user),
@@ -2404,6 +2410,7 @@ impl ProtocolFields {
         [
             &self.name,
             &self.group,
+            &self.tags,
             &self.address,
             &self.port,
             &self.user,
@@ -3230,7 +3237,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.open_create_host(cx);
-        self.host_advanced = true;
+        self.host_editor_tab = host_dialog::HostEditorTab::NetworkJump;
         let ids: Vec<HostId> = self
             .book
             .hosts()
@@ -3321,8 +3328,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.open_edit_host(host, cx);
-        // Keepalive is one of the advanced groups (T8): a shot about it opens them.
-        self.host_advanced = true;
+        self.host_editor_tab = host_dialog::HostEditorTab::NetworkJump;
         self.set_host_connection_choice(choice, cx);
     }
 
@@ -4597,7 +4603,8 @@ impl ShelluneView {
                 .detach();
                 field
             },
-            workbench_quick_scroll: gpui::ScrollHandle::new(),
+            workbench_quick_list: gpui::UniformListScrollHandle::new(),
+            workbench_quick_collapsed_groups: std::collections::HashSet::new(),
             focus_quick_hosts_pending: false,
             workbench_quick_selected: 0,
             right_dock: RightDockState::new(),
@@ -4662,8 +4669,10 @@ impl ShelluneView {
             forward_target_port,
             forwards_polling: false,
             active_forward_dial: None,
-            host_advanced: false,
-            host_advanced_focus: cx.focus_handle().tab_stop(true),
+            host_editor_tab: host_dialog::HostEditorTab::General,
+            connection_editor_tab: host_dialog::ConnectionEditorTab::General,
+            host_test_state: None,
+            next_host_test_id: 1,
             jump_picker: None,
             open_picker: None,
             #[cfg(test)]
@@ -13003,7 +13012,19 @@ impl ShelluneView {
 
         let view = cx.entity().downgrade();
         entity.update(cx, |text_field, _cx| {
-            text_field.on_submit(move |_text, _window, app| {
+            text_field.on_submit(move |text, window, app| {
+                if field == HostField::Tags {
+                    if !text.trim().is_empty() {
+                        let view = view.clone();
+                        window.defer(app, move |_window, app| {
+                            let _ = view.update(app, |view, cx| {
+                                view.commit_tag_chip_text(true, &text, cx);
+                            });
+                        });
+                        return true;
+                    }
+                    return false;
+                }
                 view.update(app, |view, cx| {
                     let _ = view.save_host(cx);
                     // The field keeps its text: when the save was refused, the reason
@@ -13016,6 +13037,14 @@ impl ShelluneView {
 
         cx.observe(&entity, move |view, text_field, cx| {
             let text = text_field.read(cx).text().to_owned();
+            if field == HostField::Tags {
+                if text.contains([',', '，', ';', '；']) {
+                    view.commit_tag_chip_input(true, cx);
+                } else {
+                    cx.notify();
+                }
+                return;
+            }
             let mut split = false;
             if field == HostField::Group
                 && view
@@ -13340,10 +13369,8 @@ impl ShelluneView {
         // switch back to this one builds its fields afresh (R7).
         self.protocol_fields = None;
         self.automation_ui.close_dialog_forms();
-        self.host_advanced = self
-            .hosts
-            .draft()
-            .is_some_and(crate::app::hosts::HostDraft::has_advanced);
+        self.host_editor_tab = host_dialog::HostEditorTab::General;
+        self.cancel_host_connection_test();
         // The form is built before anything is typed, so this is where the numbers an
         // override starts from are read from the defaults in force (R20).
         self.hosts
@@ -13373,10 +13400,11 @@ impl ShelluneView {
                 cx,
             )
         });
-        let tags_placeholder = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale())
-            .host_tags_placeholder;
-        let tags =
-            cx.new(|cx| TextField::with_text(tags_placeholder, draft.text(HostField::Tags), cx));
+        let tags_placeholder =
+            copy::workbench_ux::workbench_ux_for(self.workspace.locale()).tag_chips_add_placeholder;
+        // Committed tags render as interactive chips from the draft; the text field
+        // starts empty for adding new tags or filtering autocomplete suggestions (R3).
+        let tags = cx.new(|cx| TextField::new(tags_placeholder, cx));
         let identity = cx.new(|cx| {
             let mut field = TextField::with_text(
                 strings.host_field_identity,
@@ -13512,118 +13540,127 @@ impl ShelluneView {
         );
     }
 
-    /// The Tab stops of the SSH host dialog that are on screen now, in drawn order.
-    ///
-    /// The head of the advanced section is a stop below the sign-in fields, so the
-    /// keyboard can unfold what is inside it (R5).
-    ///
-    /// The proxy type choice sits above the proxy fields and the vault password list
-    /// below them, and both take the keyboard like the fields do (R5); the type cannot
-    /// be chosen while a ProxyCommand holds the way out, so it is no stop then.
+    /// The Tab stops of the SSH host dialog that are on screen in the active tab (R3).
     pub(super) fn host_dialog_tab_stops(&self) -> Vec<TabStop> {
         let (Some(fields), Some(draft)) = (self.host_fields.as_ref(), self.hosts.draft()) else {
             return Vec::new();
         };
-        let mut visible = vec![
-            TabStop::Field(fields.address.clone()),
-            TabStop::Field(fields.port.clone()),
-            TabStop::Field(fields.user.clone()),
-            TabStop::Field(fields.name.clone()),
-            TabStop::Field(fields.group.clone()),
-        ];
-        if draft.auth().needs_key_path() {
-            visible.push(TabStop::Field(fields.identity.clone()));
-        }
-        if draft.needs_secret() {
-            visible.push(TabStop::Field(fields.secret.clone()));
-        }
-        visible.push(TabStop::Control(self.host_advanced_focus.clone()));
-        if self.host_advanced {
-            // The route group opens the section: the chosen hops, one stop while
-            // there are any, then "Add jump host" (R3).
-            if !draft.jumps().is_empty() {
-                visible.push(TabStop::Control(self.jump_list_focus.clone()));
+        let mut visible = Vec::new();
+        match self.host_editor_tab {
+            host_dialog::HostEditorTab::General => {
+                visible.push(TabStop::Field(fields.address.clone()));
+                visible.push(TabStop::Field(fields.port.clone()));
+                visible.push(TabStop::Field(fields.user.clone()));
+                visible.push(TabStop::Field(fields.name.clone()));
+                visible.push(TabStop::Field(fields.group.clone()));
+                visible.push(TabStop::Field(fields.tags.clone()));
             }
-            visible.push(TabStop::Control(self.jump_add_focus.clone()));
-            let proxy_set = draft.proxy().is_set();
-            let command_set = !draft.text(HostField::ProxyCommand).trim().is_empty();
-            if proxy_set || !command_set {
-                visible.push(TabStop::Control(self.proxy_kind_focus.clone()));
-            }
-            if proxy_set {
-                visible.push(TabStop::Field(fields.proxy_host.clone()));
-                visible.push(TabStop::Field(fields.proxy_port.clone()));
-                visible.push(TabStop::Field(fields.proxy_user.clone()));
-                if !self.vault_locked() {
-                    visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
+            host_dialog::HostEditorTab::AuthSecurity => {
+                if draft.auth().needs_key_path() {
+                    visible.push(TabStop::Field(fields.identity.clone()));
+                }
+                if draft.needs_secret() {
+                    visible.push(TabStop::Field(fields.secret.clone()));
                 }
             }
-            // A chosen proxy turns the ProxyCommand field off unless it already holds
-            // a command that must be cleared (R5).
-            if !(proxy_set && !command_set) {
-                visible.push(TabStop::Field(fields.proxy.clone()));
+            host_dialog::HostEditorTab::NetworkJump => {
+                if !draft.jumps().is_empty() {
+                    visible.push(TabStop::Control(self.jump_list_focus.clone()));
+                }
+                visible.push(TabStop::Control(self.jump_add_focus.clone()));
+                let proxy_set = draft.proxy().is_set();
+                let command_set = !draft.text(HostField::ProxyCommand).trim().is_empty();
+                if proxy_set || !command_set {
+                    visible.push(TabStop::Control(self.proxy_kind_focus.clone()));
+                }
+                if proxy_set {
+                    visible.push(TabStop::Field(fields.proxy_host.clone()));
+                    visible.push(TabStop::Field(fields.proxy_port.clone()));
+                    visible.push(TabStop::Field(fields.proxy_user.clone()));
+                    if !self.vault_locked() {
+                        visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
+                    }
+                }
+                if !(proxy_set && !command_set) {
+                    visible.push(TabStop::Field(fields.proxy.clone()));
+                }
+                if draft.connection().choice() == ConnectionChoice::Override
+                    && let Some(conn) = self.host_connection_fields.as_ref()
+                {
+                    visible.push(TabStop::Field(conn.interval.clone()));
+                    visible.push(TabStop::Field(conn.misses.clone()));
+                    visible.push(TabStop::Field(conn.timeout.clone()));
+                }
             }
-            visible.push(TabStop::Field(fields.startup.clone()));
-            if draft.connection().choice() == ConnectionChoice::Override
-                && let Some(conn) = self.host_connection_fields.as_ref()
-            {
-                visible.push(TabStop::Field(conn.interval.clone()));
-                visible.push(TabStop::Field(conn.misses.clone()));
-                visible.push(TabStop::Field(conn.timeout.clone()));
+            host_dialog::HostEditorTab::Automation => {
+                visible.push(TabStop::Field(fields.startup.clone()));
+                visible.extend(self.automation_ui.dialog_stops());
             }
-            // The login script and trigger lists close the advanced section (R3).
-            visible.extend(self.automation_ui.dialog_stops());
         }
         visible
     }
 
-    /// The Tab stops of the open form of a connection that is not SSH, in drawn order:
-    /// the basics, the options, then - for a desktop - the proxy group with its type
-    /// choice, its fields while a type is chosen, and its vault password list (R5).
+    /// The Tab stops of the open form of a non-SSH connection in the active tab (R3).
     pub(super) fn protocol_dialog_tab_stops(&self) -> Vec<TabStop> {
         let (Some(fields), Some(draft)) =
             (self.protocol_fields.as_ref(), self.hosts.protocol_draft())
         else {
             return Vec::new();
         };
-        let mut typed: Vec<ConnectionFormField> = draft
-            .fields()
-            .iter()
-            .copied()
-            .filter(|field| field.is_text())
-            .collect();
-        typed.sort_by_key(|field| !field.is_basic());
-        let mut visible: Vec<TabStop> = typed
-            .iter()
-            .filter(|field| field.proxy_field().is_none())
-            .filter_map(|field| fields.get(*field).cloned().map(TabStop::Field))
-            .collect();
-        if draft.fields().contains(&ConnectionFormField::ProxyHost) {
-            visible.push(TabStop::Control(self.proxy_kind_focus.clone()));
-            if draft.proxy().is_set() {
-                visible.extend(
-                    typed
-                        .iter()
-                        .filter(|field| field.proxy_field().is_some())
-                        .filter_map(|field| fields.get(*field).cloned().map(TabStop::Field)),
-                );
-                if !self.vault_locked() {
-                    visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
+        let mut visible = Vec::new();
+        match self.connection_editor_tab {
+            host_dialog::ConnectionEditorTab::General => {
+                for field in draft.fields() {
+                    if field.is_text()
+                        && field.is_basic()
+                        && (*field != ConnectionFormField::Secret || draft.needs_secret())
+                        && let Some(entity) = fields.get(*field)
+                    {
+                        visible.push(TabStop::Field(entity.clone()));
+                    }
                 }
             }
-            // The Telnet form's jump hosts are drawn under the proxy, as on the SSH
-            // form: the chosen hops, one stop while there are any, then "Add jump
-            // host", whose picker is how hops are chosen (R6).
-            if draft.protocol() == ProtocolKind::Telnet {
-                if !draft.jumps().is_empty() {
-                    visible.push(TabStop::Control(self.jump_list_focus.clone()));
+            host_dialog::ConnectionEditorTab::Options => {
+                for field in draft.fields() {
+                    if field.is_text()
+                        && !field.is_basic()
+                        && field.proxy_field().is_none()
+                        && let Some(entity) = fields.get(*field)
+                    {
+                        visible.push(TabStop::Field(entity.clone()));
+                    }
                 }
-                visible.push(TabStop::Control(self.jump_add_focus.clone()));
             }
-        }
-        // A character session's login script and trigger lists come last (R3).
-        if draft.has_automation() {
-            visible.extend(self.automation_ui.dialog_stops());
+            host_dialog::ConnectionEditorTab::Network => {
+                if draft.fields().contains(&ConnectionFormField::ProxyHost) {
+                    visible.push(TabStop::Control(self.proxy_kind_focus.clone()));
+                    if draft.proxy().is_set() {
+                        for field in [
+                            ConnectionFormField::ProxyHost,
+                            ConnectionFormField::ProxyPort,
+                            ConnectionFormField::ProxyUser,
+                        ] {
+                            if let Some(entity) = fields.get(field) {
+                                visible.push(TabStop::Field(entity.clone()));
+                            }
+                        }
+                        if !self.vault_locked() {
+                            visible.push(TabStop::Control(self.proxy_credential_focus.clone()));
+                        }
+                    }
+                    if draft.protocol() == ProtocolKind::Telnet {
+                        if !draft.jumps().is_empty() {
+                            visible.push(TabStop::Control(self.jump_list_focus.clone()));
+                        }
+                        visible.push(TabStop::Control(self.jump_add_focus.clone()));
+                    }
+                }
+            }
+            host_dialog::ConnectionEditorTab::Automation => {
+                if draft.has_automation() {
+                    visible.extend(self.automation_ui.dialog_stops());
+                }
+            }
         }
         visible
     }
@@ -13640,6 +13677,7 @@ impl ShelluneView {
 
     /// Closes the form without touching the saved records.
     pub(super) fn close_host_editor(&mut self, cx: &mut Context<Self>) {
+        self.cancel_host_connection_test();
         if let Some(fields) = self.host_fields.as_ref() {
             fields
                 .secret
@@ -13724,6 +13762,8 @@ impl ShelluneView {
         self.last_invalid_protocol_field = None;
         self.invalid_protocol_fields.clear();
         self.automation_ui.close_dialog_forms();
+        self.connection_editor_tab = host_dialog::ConnectionEditorTab::General;
+        self.cancel_host_connection_test();
         let Some(draft) = self.hosts.protocol_draft().cloned() else {
             self.protocol_fields = None;
             return;
@@ -13744,6 +13784,9 @@ impl ShelluneView {
                 cx,
             )
         });
+        let tags_placeholder =
+            copy::workbench_ux::workbench_ux_for(self.workspace.locale()).tag_chips_add_placeholder;
+        let tags = cx.new(|cx| TextField::new(tags_placeholder, cx));
         let address = cx.new(|cx| {
             TextField::with_text(
                 strings.host_field_address,
@@ -13841,6 +13884,7 @@ impl ShelluneView {
         self.protocol_fields = Some(ProtocolFields {
             name,
             group,
+            tags,
             address,
             port,
             user,
@@ -13903,7 +13947,19 @@ impl ShelluneView {
         };
         let view = cx.entity().downgrade();
         entity.update(cx, |text_field, _cx| {
-            text_field.on_submit(move |_text, window, app| {
+            text_field.on_submit(move |text, window, app| {
+                if field == ConnectionFormField::Tags {
+                    if !text.trim().is_empty() {
+                        let view = view.clone();
+                        window.defer(app, move |_window, app| {
+                            let _ = view.update(app, |view, cx| {
+                                view.commit_tag_chip_text(false, &text, cx);
+                            });
+                        });
+                        return true;
+                    }
+                    return false;
+                }
                 let view = view.clone();
                 window.defer(app, move |_window, app| {
                     let _ = view.update(app, |view, cx| {
@@ -13915,6 +13971,14 @@ impl ShelluneView {
         });
         cx.observe(&entity, move |view, text_field, cx| {
             let text = text_field.read(cx).text().to_owned();
+            if field == ConnectionFormField::Tags {
+                if text.contains([',', '，', ';', '；']) {
+                    view.commit_tag_chip_input(false, cx);
+                } else {
+                    cx.notify();
+                }
+                return;
+            }
             if field == ConnectionFormField::Group
                 && view
                     .hosts
@@ -14186,6 +14250,7 @@ impl ShelluneView {
 
     /// Closes the protocol form without touching the saved records.
     pub(super) fn close_connection_editor(&mut self, cx: &mut Context<Self>) {
+        self.cancel_host_connection_test();
         if let Some(fields) = self.protocol_fields.as_ref() {
             fields
                 .secret
@@ -14223,6 +14288,8 @@ impl ShelluneView {
         if self.refuse_save_while_unreadable(cx) {
             return None;
         }
+        // Merge any typed tag text into the draft before building (R3).
+        self.commit_tag_chip_input(false, cx);
         if self
             .hosts
             .protocol_draft_mut()
@@ -14241,9 +14308,10 @@ impl ShelluneView {
         let edit = match draft.build() {
             Ok(edit) => edit,
             Err(problem) => {
-                // The reason names the field it came from, so the form can show it there
-                // and the banner says which field to change.
+                // The reason names the field it came from, so the form switches to its
+                // tab, highlights it, and says which field to change.
                 let bad_field = problem.field();
+                self.connection_editor_tab = host_dialog::ConnectionEditorTab::for_field(bad_field);
                 self.clear_all_protocol_field_invalids(cx);
                 self.last_invalid_protocol_field = Some(bad_field);
                 self.set_protocol_field_invalid(bad_field, true, cx);
@@ -14256,10 +14324,8 @@ impl ShelluneView {
                 }
                 let label = bad_field.label(self.strings());
                 self.hosts.set_message(format!("{label}: {problem}"), true);
-                if bad_field.is_basic() {
-                    self.host_body_scroll
-                        .set_offset(gpui::point(px(0.0), px(0.0)));
-                }
+                self.host_body_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
                 cx.notify();
                 return None;
             }
@@ -14332,6 +14398,8 @@ impl ShelluneView {
         if self.refuse_save_while_unreadable(cx) {
             return None;
         }
+        // Merge any typed tag text into the draft before building (R3).
+        self.commit_tag_chip_input(true, cx);
         if self.hosts.draft_mut().is_some_and(HostDraft::split_address) {
             self.refill_host_fields(&[HostField::Address, HostField::User, HostField::Port], cx);
         }
@@ -14340,27 +14408,15 @@ impl ShelluneView {
         let edit = match draft.build(saved.as_ref()) {
             Ok(edit) => edit,
             Err(reason) => {
-                // The form stays open with what the user typed, and the reason names
-                // the field the domain refused.
+                // The form stays open with what the user typed, switches to the tab
+                // containing the invalid field, and names the refusal.
                 let problem = draft.first_problem(saved.as_ref());
                 let located = problem.as_ref().map(|(which, _)| *which);
                 let banner_reason = problem.map(|(_, text)| text).unwrap_or(reason);
                 self.clear_all_host_field_invalids(cx);
                 self.last_invalid_host_field = located;
                 if let Some(which) = located {
-                    // The route and the keepalive numbers fold away; a refusal there
-                    // opens the section, so the field it names is on screen.
-                    if which.is_err()
-                        || matches!(
-                            which,
-                            Ok(HostField::ProxyCommand
-                                | HostField::ProxyHost
-                                | HostField::ProxyPort
-                                | HostField::ProxyUser)
-                        )
-                    {
-                        self.host_advanced = true;
-                    }
+                    self.host_editor_tab = host_dialog::HostEditorTab::for_problem(which);
                     self.set_host_field_invalid(which, true, cx);
                     let focus = match which {
                         Ok(field) => self
@@ -14376,17 +14432,8 @@ impl ShelluneView {
                         self.field_focus_pending = Some(handle);
                     }
                 }
-                if matches!(
-                    located,
-                    Some(Ok(HostField::Name
-                        | HostField::Address
-                        | HostField::Port
-                        | HostField::User
-                        | HostField::Group))
-                ) {
-                    self.host_body_scroll
-                        .set_offset(gpui::point(px(0.0), px(0.0)));
-                }
+                self.host_body_scroll
+                    .set_offset(gpui::point(px(0.0), px(0.0)));
                 self.hosts.set_message(banner_reason, true);
                 cx.notify();
                 return None;

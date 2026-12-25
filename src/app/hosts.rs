@@ -2160,6 +2160,11 @@ impl HostsPanel {
             (None, Some(draft)) => draft.text(ConnectionFormField::Group).to_owned(),
             (None, None) => String::new(),
         };
+        let tags = match (&self.draft, &self.protocol_draft) {
+            (Some(draft), _) => draft.text(HostField::Tags).to_owned(),
+            (None, Some(draft)) => draft.text(ConnectionFormField::Tags).to_owned(),
+            (None, None) => String::new(),
+        };
         let address = match (&self.draft, &self.protocol_draft) {
             (Some(draft), _) => draft.text(HostField::Address).to_owned(),
             (None, Some(draft)) => draft.text(ConnectionFormField::Address).to_owned(),
@@ -2181,6 +2186,7 @@ impl HostsPanel {
                 let mut draft = HostDraft::create();
                 draft.set_text(HostField::Name, name);
                 draft.set_text(HostField::Group, group);
+                draft.set_text(HostField::Tags, tags);
                 draft.set_text(HostField::Address, address);
                 draft.set_text(HostField::User, user);
                 *draft.proxy_mut() = proxy;
@@ -2191,6 +2197,7 @@ impl HostsPanel {
                 let mut draft = ProtocolDraft::create(other);
                 draft.set_text(ConnectionFormField::Name, name);
                 draft.set_text(ConnectionFormField::Group, group);
+                draft.set_text(ConnectionFormField::Tags, tags);
                 draft.set_text(ConnectionFormField::Address, address);
                 draft.set_text(ConnectionFormField::User, user);
                 *draft.proxy_mut() = proxy;
@@ -2991,13 +2998,22 @@ impl HostsPanel {
         open: &dyn Fn(HostId) -> bool,
     ) -> bool {
         // The phrase is matched by the book, which is the one matcher over names,
-        // protocols and targets; this list only applies it to the records it draws.
+        // protocols, tags and targets; this list only applies it to the records it draws.
         if !searched.contains(&record.id())
             || !self.matches_favorite(book, record.id())
             || !self.matches_protocol(record.protocol())
-            || self.filter.tag.is_some()
         {
             return false;
+        }
+        if let Some(wanted) = self.filter.tag.as_deref() {
+            let wanted_lower = wanted.to_lowercase();
+            if !record
+                .tags()
+                .iter()
+                .any(|tag| tag.to_lowercase() == wanted_lower)
+            {
+                return false;
+            }
         }
         match self.filter.status {
             HostStatusFilter::Any => true,
@@ -4107,12 +4123,19 @@ pub fn parse_host_tags_input(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Collects every unique tag across saved SSH hosts, sorted alphabetically (R6).
+/// Collects every unique tag across all saved connections (all 5 protocols),
+/// sorted alphabetically (R3, R6).
 #[must_use]
 pub fn all_host_tags(book: &HostBook) -> Vec<String> {
     let mut tags = std::collections::BTreeMap::<String, String>::new();
     for host in book.hosts() {
         for tag in host.tags() {
+            tags.entry(tag.to_lowercase())
+                .or_insert_with(|| tag.clone());
+        }
+    }
+    for conn in book.connections() {
+        for tag in conn.tags() {
             tags.entry(tag.to_lowercase())
                 .or_insert_with(|| tag.clone());
         }
@@ -4995,6 +5018,8 @@ pub enum ConnectionFormField {
     Name,
     /// The optional group path.
     Group,
+    /// Optional tags for filtering and organization (R3).
+    Tags,
     /// The address a desktop connection dials.
     Address,
     /// The TCP port of a desktop connection.
@@ -5042,9 +5067,10 @@ pub enum ConnectionFormField {
 
 impl ConnectionFormField {
     /// Every field, once.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Name,
         Self::Group,
+        Self::Tags,
         Self::Address,
         Self::Port,
         Self::User,
@@ -5091,6 +5117,7 @@ impl ConnectionFormField {
                 Self::ProxyUser,
                 Self::Name,
                 Self::Group,
+                Self::Tags,
             ],
             ProtocolKind::Vnc => &[
                 Self::Address,
@@ -5105,6 +5132,7 @@ impl ConnectionFormField {
                 Self::ProxyUser,
                 Self::Name,
                 Self::Group,
+                Self::Tags,
             ],
             ProtocolKind::Serial => &[
                 Self::Device,
@@ -5116,6 +5144,7 @@ impl ConnectionFormField {
                 Self::LocalEcho,
                 Self::Name,
                 Self::Group,
+                Self::Tags,
             ],
             // Where, who and what to call it, then where the connection leaves this
             // computer through (R5, R6). The jump hosts are drawn with the proxy.
@@ -5128,6 +5157,7 @@ impl ConnectionFormField {
                 Self::ProxyUser,
                 Self::Name,
                 Self::Group,
+                Self::Tags,
             ],
         }
     }
@@ -5138,6 +5168,12 @@ impl ConnectionFormField {
         match self {
             Self::Name => strings.host_field_name,
             Self::Group => strings.host_field_group,
+            Self::Tags => {
+                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(
+                    crate::app::copy::Locale::current(),
+                )
+                .host_tags_label
+            }
             Self::Address => strings.host_field_address,
             Self::Port => strings.host_field_port,
             Self::User => strings.host_field_user,
@@ -5181,6 +5217,7 @@ impl ConnectionFormField {
         match self {
             Self::Name => "connection.field.name",
             Self::Group => "connection.field.group",
+            Self::Tags => "connection.field.tags",
             Self::Address => "connection.field.address",
             Self::Port => "connection.field.port",
             Self::User => "connection.field.user",
@@ -5211,6 +5248,7 @@ impl ConnectionFormField {
             self,
             Self::Name
                 | Self::Group
+                | Self::Tags
                 | Self::Address
                 | Self::Port
                 | Self::User
@@ -5236,6 +5274,7 @@ impl ConnectionFormField {
         match self {
             Self::Name
             | Self::Group
+            | Self::Tags
             | Self::Address
             | Self::Port
             | Self::User
@@ -5270,6 +5309,7 @@ pub struct ProtocolDraft {
     editing: Option<HostId>,
     name: String,
     group: String,
+    tags: String,
     address: String,
     port: String,
     user: String,
@@ -5326,6 +5366,7 @@ impl ProtocolDraft {
             editing: None,
             name: String::new(),
             group: String::new(),
+            tags: String::new(),
             address: String::new(),
             port,
             user: String::new(),
@@ -5407,6 +5448,7 @@ impl ProtocolDraft {
                     .map(|path| path.to_string())
                     .or_else(|| config.group().map(str::to_owned))
                     .unwrap_or_default();
+                draft.tags = config.tags().join(", ");
                 draft.address = config.address().to_owned();
                 draft.port = config.port().to_string();
                 draft.user = config.user().unwrap_or_default().to_owned();
@@ -5430,6 +5472,7 @@ impl ProtocolDraft {
                     .map(|path| path.to_string())
                     .or_else(|| config.group().map(str::to_owned))
                     .unwrap_or_default();
+                draft.tags = config.tags().join(", ");
                 draft.address = config.address().to_owned();
                 draft.port = config.port().to_string();
                 draft.user = config.user().unwrap_or_default().to_owned();
@@ -5451,6 +5494,7 @@ impl ProtocolDraft {
                     .map(|path| path.to_string())
                     .or_else(|| config.group().map(str::to_owned))
                     .unwrap_or_default();
+                draft.tags = config.tags().join(", ");
                 draft.device = config.device().to_owned();
                 draft.baud = config.baud().to_string();
                 draft.data_bits = config.data_bits().to_string();
@@ -5471,6 +5515,7 @@ impl ProtocolDraft {
                     .map(|path| path.to_string())
                     .or_else(|| config.group().map(str::to_owned))
                     .unwrap_or_default();
+                draft.tags = config.tags().join(", ");
                 draft.address = config.address().to_owned();
                 draft.port = config.port().to_string();
                 draft.user = config.user().unwrap_or_default().to_owned();
@@ -5514,6 +5559,7 @@ impl ProtocolDraft {
         match field {
             ConnectionFormField::Name => &self.name,
             ConnectionFormField::Group => &self.group,
+            ConnectionFormField::Tags => &self.tags,
             ConnectionFormField::Address => &self.address,
             ConnectionFormField::Port => &self.port,
             ConnectionFormField::User => &self.user,
@@ -5557,6 +5603,7 @@ impl ProtocolDraft {
         let slot = match field {
             ConnectionFormField::Name => &mut self.name,
             ConnectionFormField::Group => &mut self.group,
+            ConnectionFormField::Tags => &mut self.tags,
             ConnectionFormField::Address => &mut self.address,
             ConnectionFormField::Port => &mut self.port,
             ConnectionFormField::User => &mut self.user,
@@ -5962,6 +6009,9 @@ impl ProtocolDraft {
                 config.set_credential_id(self.credential_id());
                 config.set_remember_secret(self.keeps_secret());
                 config.set_proxy(proxy()?);
+                config
+                    .set_tags(parse_host_tags_input(&self.tags))
+                    .map_err(problem_of)?;
                 (ConnectionRecord::Rdp(config), group)
             }
             ProtocolKind::Vnc => {
@@ -5986,6 +6036,9 @@ impl ProtocolDraft {
                 config.set_credential_id(self.credential_id());
                 config.set_remember_secret(self.keeps_secret());
                 config.set_proxy(proxy()?);
+                config
+                    .set_tags(parse_host_tags_input(&self.tags))
+                    .map_err(problem_of)?;
                 (ConnectionRecord::Vnc(config), group)
             }
             ProtocolKind::Serial => {
@@ -6014,6 +6067,9 @@ impl ProtocolDraft {
                 config
                     .set_triggers(self.triggers.clone())
                     .map_err(|problem| automation_problem(&problem))?;
+                config
+                    .set_tags(parse_host_tags_input(&self.tags))
+                    .map_err(problem_of)?;
                 (ConnectionRecord::Serial(config), group)
             }
             ProtocolKind::Ssh => {
@@ -6061,6 +6117,9 @@ impl ProtocolDraft {
                 config
                     .set_triggers(self.triggers.clone())
                     .map_err(|problem| automation_problem(&problem))?;
+                config
+                    .set_tags(parse_host_tags_input(&self.tags))
+                    .map_err(problem_of)?;
                 (ConnectionRecord::Telnet(config), group)
             }
         };
@@ -6222,7 +6281,7 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
             ),
         ),
         Refusal::TagTooLong { max } => (
-            ConnectionFormField::Name,
+            ConnectionFormField::Tags,
             match crate::app::copy::Locale::current() {
                 crate::app::copy::Locale::English => {
                     format!("A tag is limited to {max} characters.")
@@ -6231,7 +6290,7 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
             },
         ),
         Refusal::InvalidTag => (
-            ConnectionFormField::Name,
+            ConnectionFormField::Tags,
             match crate::app::copy::Locale::current() {
                 crate::app::copy::Locale::English => {
                     "A tag cannot contain control characters.".to_owned()
@@ -6240,7 +6299,7 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
             },
         ),
         Refusal::TooManyTags { max } => (
-            ConnectionFormField::Name,
+            ConnectionFormField::Tags,
             match crate::app::copy::Locale::current() {
                 crate::app::copy::Locale::English => {
                     format!("A host can carry at most {max} tags.")

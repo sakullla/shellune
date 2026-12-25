@@ -301,7 +301,178 @@ pub(super) fn open(config: &Config, emit: &Emit, control: &Arc<Control>) -> Resu
     })
 }
 
+/// Non-destructive VNC probe: verifies TCP connectivity, RFB version & security
+/// negotiation, optional VeNCrypt TLS + certificate pin/CA check, and VNC auth +
+/// `SecurityResult`, disconnecting cleanly before `ClientInit` / `ServerInit`.
+pub(super) fn probe(
+    config: &Config,
+    timeout: Duration,
+    control: &Arc<Control>,
+) -> crate::ProbeOutcome {
+    if control.cancelled() {
+        return crate::ProbeOutcome::cancelled(crate::ProbeStage::Network);
+    }
+    let socket = match dial_with_timeout(config, timeout, control) {
+        Ok(socket) => socket,
+        Err(ended) => {
+            if control.cancelled() {
+                return crate::ProbeOutcome::cancelled(crate::ProbeStage::Network);
+            }
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Network,
+                ended.failure,
+                ended.reason,
+                String::new(),
+                None,
+            );
+        }
+    };
+    let mut transport = Transport::plain(socket);
+    let minor = match version(&mut transport) {
+        Ok(minor) => minor,
+        Err(ended) => {
+            if control.cancelled() {
+                return crate::ProbeOutcome::cancelled(crate::ProbeStage::Handshake);
+            }
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Handshake,
+                ended.failure,
+                ended.reason,
+                String::new(),
+                None,
+            );
+        }
+    };
+    let chosen = match security_type(&mut transport, config, minor) {
+        Ok(chosen) => chosen,
+        Err(ended) => {
+            if control.cancelled() {
+                return crate::ProbeOutcome::cancelled(crate::ProbeStage::Handshake);
+            }
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Handshake,
+                ended.failure,
+                ended.reason,
+                format!("RFB 3.{minor}"),
+                None,
+            );
+        }
+    };
+    if config.certificate_pin.is_some() && chosen != VENCRYPT {
+        return crate::ProbeOutcome::failed(
+            crate::ProbeStage::Handshake,
+            Failure::CertificateRejected,
+            "the remembered VNC server must present its certificate".to_owned(),
+            format!("RFB 3.{minor}"),
+            None,
+        );
+    }
+    let (summary, result_version) = match chosen {
+        NONE => (
+            format!("RFB 3.{minor} (None)"),
+            (minor >= 8).then_some(minor),
+        ),
+        VNC_AUTH => {
+            let summary = format!("RFB 3.{minor} (VNC Auth)");
+            if let Err(ended) = authenticate(&mut transport, &config.password) {
+                if control.cancelled() {
+                    return crate::ProbeOutcome::cancelled(crate::ProbeStage::Authentication);
+                }
+                return crate::ProbeOutcome::failed(
+                    crate::ProbeStage::Authentication,
+                    ended.failure,
+                    ended.reason,
+                    summary,
+                    None,
+                );
+            }
+            (summary, Some(minor))
+        }
+        VENCRYPT => {
+            let summary = format!("RFB 3.{minor} (VeNCrypt)");
+            let captured = Arc::new(std::sync::Mutex::new(None::<crate::ProbeCertificate>));
+            let verify = {
+                let captured = Arc::clone(&captured);
+                Arc::new(
+                    move |subject: String, issuer: String, fingerprint: String| {
+                        if let Ok(mut slot) = captured.lock() {
+                            *slot = Some(crate::ProbeCertificate {
+                                subject,
+                                issuer,
+                                fingerprint,
+                            });
+                        }
+                        false
+                    },
+                ) as Arc<tls::Ask>
+            };
+            match vencrypt_with_verify(transport, config, verify) {
+                Ok(inner) => {
+                    transport = inner;
+                    (summary, Some(8))
+                }
+                Err(ended) => {
+                    if control.cancelled() {
+                        return crate::ProbeOutcome::cancelled(crate::ProbeStage::Handshake);
+                    }
+                    let cert = captured.lock().ok().and_then(|mut slot| slot.take());
+                    let stage = match ended.failure {
+                        Failure::Authentication | Failure::CredentialsRequired => {
+                            crate::ProbeStage::Authentication
+                        }
+                        _ => crate::ProbeStage::Handshake,
+                    };
+                    return crate::ProbeOutcome::failed(
+                        stage,
+                        ended.failure,
+                        ended.reason,
+                        summary,
+                        cert,
+                    );
+                }
+            }
+        }
+        other => {
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Handshake,
+                Failure::UnsupportedSecurity,
+                format!(
+                    "the server offered security type {other}, which this client cannot negotiate"
+                ),
+                format!("RFB 3.{minor}"),
+                None,
+            );
+        }
+    };
+    if control.cancelled() {
+        return crate::ProbeOutcome::cancelled(crate::ProbeStage::Authentication);
+    }
+    if let Some(version) = result_version
+        && let Err(ended) = result(&mut transport, version)
+    {
+        if control.cancelled() {
+            return crate::ProbeOutcome::cancelled(crate::ProbeStage::Authentication);
+        }
+        return crate::ProbeOutcome::failed(
+            crate::ProbeStage::Authentication,
+            ended.failure,
+            ended.reason,
+            summary,
+            None,
+        );
+    }
+    crate::ProbeOutcome::ok(summary)
+}
+
 fn dial(config: &Config, control: &Arc<Control>) -> Result<TcpStream, Ended> {
+    dial_with_timeout(config, HANDSHAKE, control)
+}
+
+fn dial_with_timeout(
+    config: &Config,
+    timeout: Duration,
+    control: &Arc<Control>,
+) -> Result<TcpStream, Ended> {
     let address = format!("{}:{}", config.host, config.port);
     // Only the dial moves with an override; TLS and the certificate question
     // keep config.host.
@@ -316,7 +487,7 @@ fn dial(config: &Config, control: &Arc<Control>) -> Result<TcpStream, Ended> {
         if control.cancelled() {
             return Err(Ended::new(Failure::Cancelled, "cancelled"));
         }
-        match TcpStream::connect_timeout(&endpoint, HANDSHAKE) {
+        match TcpStream::connect_timeout(&endpoint, timeout) {
             Ok(stream) => {
                 socket = Some(stream);
                 break;
@@ -332,8 +503,9 @@ fn dial(config: &Config, control: &Arc<Control>) -> Result<TcpStream, Ended> {
     let socket = socket.ok_or(last)?;
     socket.set_nodelay(true).ok();
     socket
-        .set_read_timeout(Some(HANDSHAKE))
+        .set_read_timeout(Some(timeout))
         .map_err(|error| Ended::io(error, Failure::Connect))?;
+    let _ = socket.set_write_timeout(Some(timeout));
     control.attach(&socket);
     Ok(socket)
 }
@@ -530,22 +702,11 @@ fn result(transport: &mut Transport, minor: u8) -> Result<(), Ended> {
     ))
 }
 
-fn secure(
+fn secure_with_verify(
     transport: Transport,
     config: &Config,
-    emit: &Emit,
-    control: &Arc<Control>,
+    verify: Arc<tls::Ask>,
 ) -> Result<Transport, Ended> {
-    let verify = {
-        let control = Arc::clone(control);
-        let emit = Arc::clone(emit);
-        let host = config.host.clone();
-        Arc::new(
-            move |subject: String, issuer: String, fingerprint: String| {
-                control.ask(&emit, &host, subject, issuer, fingerprint)
-            },
-        ) as Arc<tls::Ask>
-    };
     tls::tls(
         transport,
         &config.host,
@@ -574,6 +735,24 @@ fn vencrypt(
     config: &Config,
     emit: &Emit,
     control: &Arc<Control>,
+) -> Result<Transport, Ended> {
+    let verify = {
+        let control = Arc::clone(control);
+        let emit = Arc::clone(emit);
+        let host = config.host.clone();
+        Arc::new(
+            move |subject: String, issuer: String, fingerprint: String| {
+                control.ask(&emit, &host, subject, issuer, fingerprint)
+            },
+        ) as Arc<tls::Ask>
+    };
+    vencrypt_with_verify(transport, config, verify)
+}
+
+fn vencrypt_with_verify(
+    transport: Transport,
+    config: &Config,
+    verify: Arc<tls::Ask>,
 ) -> Result<Transport, Ended> {
     let mut transport = transport;
     let mut version = [0u8; 2];
@@ -661,7 +840,7 @@ fn vencrypt(
         if marker != 1 {
             transport.push_back(marker);
         }
-        let mut inner = secure(transport, config, emit, control)?;
+        let mut inner = secure_with_verify(transport, config, verify)?;
         if kind.needs_user() {
             authenticate_plain(&mut inner, &config.user, &config.password)?;
         } else if kind.needs_password() {

@@ -1186,6 +1186,212 @@ pub mod probe {
     }
 }
 
+/// Request parameters for a lightweight, non-destructive RDP or VNC connection
+/// probe.
+///
+/// The probe verifies network reachability, protocol negotiation, TLS/certificate
+/// verification (read-only against an optional pin), and authentication without
+/// opening a desktop session, allocating a framebuffer, or mapping devices.
+#[derive(Clone, Debug)]
+pub struct ProbeRequest {
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub dial_override: Option<SocketAddr>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub domain: Option<String>,
+    pub certificate_pin: Option<String>,
+    pub vnc_security: VncSecurity,
+    pub timeout: Duration,
+}
+
+impl ProbeRequest {
+    /// Creates a probe request for `protocol` targeting `host:port` with a 10s timeout.
+    pub fn new(protocol: Protocol, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            protocol,
+            host: host.into(),
+            port,
+            dial_override: None,
+            user: None,
+            password: None,
+            domain: None,
+            certificate_pin: None,
+            vnc_security: VncSecurity::DEFAULT,
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Certificate presented by a remote desktop server when it was not already
+/// trusted by the platform verifier or the saved pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeCertificate {
+    pub subject: String,
+    pub issuer: String,
+    pub fingerprint: String,
+}
+
+/// The furthest connection stage reached during a probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeStage {
+    Network,
+    Handshake,
+    Authentication,
+    Complete,
+}
+
+/// Diagnostic outcome of a non-destructive RDP or VNC probe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    pub reached: ProbeStage,
+    pub failure: Failure,
+    pub reason: String,
+    pub security_summary: String,
+    pub untrusted_certificate: Option<ProbeCertificate>,
+}
+
+impl ProbeOutcome {
+    pub(crate) fn ok(security_summary: String) -> Self {
+        Self {
+            reached: ProbeStage::Complete,
+            failure: Failure::None,
+            reason: String::new(),
+            security_summary,
+            untrusted_certificate: None,
+        }
+    }
+
+    pub(crate) fn cancelled(reached: ProbeStage) -> Self {
+        Self {
+            reached,
+            failure: Failure::Cancelled,
+            reason: "cancelled".to_owned(),
+            security_summary: String::new(),
+            untrusted_certificate: None,
+        }
+    }
+
+    pub(crate) fn failed(
+        reached: ProbeStage,
+        failure: Failure,
+        reason: String,
+        security_summary: String,
+        untrusted_certificate: Option<ProbeCertificate>,
+    ) -> Self {
+        Self {
+            reached,
+            failure,
+            reason,
+            security_summary,
+            untrusted_certificate,
+        }
+    }
+
+    /// Whether every probe stage succeeded without error.
+    pub fn succeeded(&self) -> bool {
+        self.reached == ProbeStage::Complete && self.failure == Failure::None
+    }
+}
+
+/// Handle to an in-flight non-destructive RDP or VNC connection probe.
+pub struct ProbeHandle {
+    control: Arc<control::Control>,
+    receiver: std::sync::mpsc::Receiver<ProbeOutcome>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProbeHandle {
+    /// Returns the probe outcome if finished, reaping the worker thread.
+    pub fn try_recv(&mut self) -> Option<ProbeOutcome> {
+        match self.receiver.try_recv() {
+            Ok(outcome) => {
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+                Some(outcome)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+                Some(ProbeOutcome::cancelled(ProbeStage::Network))
+            }
+        }
+    }
+
+    /// Blocks up to `timeout` waiting for the probe outcome.
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Option<ProbeOutcome> {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(outcome) => {
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+                Some(outcome)
+            }
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(worker) = self.worker.take() {
+                    let _ = worker.join();
+                }
+                Some(ProbeOutcome::cancelled(ProbeStage::Network))
+            }
+        }
+    }
+
+    /// Cancels the in-flight probe immediately by shutting down its socket.
+    pub fn cancel(&mut self) {
+        self.control.stop();
+    }
+}
+
+impl Drop for ProbeHandle {
+    fn drop(&mut self) {
+        self.control.stop();
+        if let Some(worker) = self.worker.take()
+            && worker.is_finished()
+        {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Starts a cancellable, non-destructive RDP connection probe on a worker thread.
+pub fn probe_rdp(mut request: ProbeRequest) -> ProbeHandle {
+    request.protocol = Protocol::Rdp;
+    probe(request)
+}
+
+/// Starts a cancellable, non-destructive VNC connection probe on a worker thread.
+pub fn probe_vnc(mut request: ProbeRequest) -> ProbeHandle {
+    request.protocol = Protocol::Vnc;
+    probe(request)
+}
+
+/// Starts a cancellable, non-destructive RDP or VNC connection probe.
+pub fn probe(request: ProbeRequest) -> ProbeHandle {
+    let control = Arc::new(control::Control::default());
+    let worker_control = Arc::clone(&control);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let outcome = match request.protocol {
+            Protocol::Rdp => rdp::probe(&request, &worker_control),
+            Protocol::Vnc => vnc::probe(&request, &worker_control),
+        };
+        // Shut down any attached socket clone immediately so the remote peer sees a
+        // clean EOF as soon as the probe finishes, even before ProbeHandle is dropped.
+        worker_control.stop();
+        let _ = tx.send(outcome);
+    });
+    ProbeHandle {
+        control,
+        receiver: rx,
+        worker: Some(worker),
+    }
+}
+
 /// The name a session reports for its state.
 pub fn state_name(state: State) -> String {
     match state {
@@ -1400,5 +1606,125 @@ mod dial_override_tests {
         );
         assert_eq!(host, SERVER, "the certificate question names the server");
         assert_eq!(sni.as_deref(), Some(SERVER), "TLS is for the server name");
+    }
+
+    #[test]
+    fn vnc_probe_succeeds_without_sending_client_init() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let saw_client_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&saw_client_init);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .ok();
+            stream.write_all(b"RFB 003.008\n").expect("banner");
+            let mut answer = [0u8; 12];
+            stream.read_exact(&mut answer).expect("version");
+            assert_eq!(&answer, b"RFB 003.008\n");
+            // Security types: 1 = None.
+            stream.write_all(&[1, 1]).expect("sec types");
+            let mut chosen = [0u8; 1];
+            stream.read_exact(&mut chosen).expect("chosen");
+            assert_eq!(chosen, [1]);
+            // SecurityResult = OK (0).
+            stream.write_all(&0u32.to_be_bytes()).expect("sec result");
+            // Probe must disconnect cleanly without sending ClientInit.
+            let mut extra = [0u8; 1];
+            if matches!(stream.read(&mut extra), Ok(1..)) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let mut req = ProbeRequest::new(Protocol::Vnc, "127.0.0.1", port);
+        req.timeout = Duration::from_secs(3);
+        let mut handle = probe_vnc(req);
+        let outcome = handle
+            .recv_timeout(Duration::from_secs(3))
+            .expect("probe outcome");
+        let _ = server.join();
+        assert!(outcome.succeeded(), "unexpected outcome: {outcome:?}");
+        assert_eq!(outcome.security_summary, "RFB 3.8 (None)");
+        assert!(
+            !saw_client_init.load(std::sync::atomic::Ordering::Relaxed),
+            "probe must not send ClientInit or start a VNC desktop session"
+        );
+    }
+
+    #[test]
+    fn vnc_probe_reports_authentication_failure_and_cancellation() {
+        // 1. Auth failure on VNC Auth when password is empty -> CredentialsRequired.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"RFB 003.008\n");
+                let mut answer = [0u8; 12];
+                let _ = stream.read_exact(&mut answer);
+                let _ = stream.write_all(&[1, 2]);
+                let mut chosen = [0u8; 1];
+                let _ = stream.read_exact(&mut chosen);
+            }
+        });
+        let mut req = ProbeRequest::new(Protocol::Vnc, "127.0.0.1", port);
+        req.timeout = Duration::from_secs(3);
+        let mut handle = probe_vnc(req);
+        let outcome = handle
+            .recv_timeout(Duration::from_secs(3))
+            .expect("outcome");
+        let _ = server.join();
+        assert_eq!(outcome.reached, ProbeStage::Authentication);
+        assert_eq!(outcome.failure, Failure::CredentialsRequired);
+
+        // 2. Cancellation interrupts a stalled peer promptly.
+        let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
+        let stall_port = stall_listener.local_addr().expect("addr").port();
+        let _stall_server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = stall_listener.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let mut stall_req = ProbeRequest::new(Protocol::Rdp, "127.0.0.1", stall_port);
+        stall_req.timeout = Duration::from_secs(5);
+        let mut stall_handle = probe_rdp(stall_req);
+        std::thread::sleep(Duration::from_millis(50));
+        stall_handle.cancel();
+        let cancelled = stall_handle
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled outcome");
+        assert_eq!(cancelled.failure, Failure::Cancelled);
+    }
+
+    #[test]
+    fn rdp_probe_captures_untrusted_certificate_without_opening_session() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // X.224 Connection Request, then confirm selecting TLS (0x01).
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).expect("TPKT header");
+            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+            let mut request = vec![0u8; length - 4];
+            stream.read_exact(&mut request).expect("X.224 request");
+            stream
+                .write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 1, 0, 0, 0])
+                .expect("confirm");
+            let _ = crate::tls::fixture::serve(stream);
+        });
+        let mut req = ProbeRequest::new(Protocol::Rdp, "desktop.example.test", port);
+        req.dial_override = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        req.timeout = Duration::from_secs(3);
+        let mut handle = probe_rdp(req);
+        let outcome = handle
+            .recv_timeout(Duration::from_secs(3))
+            .expect("rdp probe outcome");
+        let _ = server.join();
+        assert_eq!(outcome.reached, ProbeStage::Handshake);
+        assert_eq!(outcome.failure, Failure::CertificateRejected);
+        let cert = outcome
+            .untrusted_certificate
+            .expect("must capture untrusted certificate fingerprint");
+        assert!(!cert.fingerprint.is_empty());
     }
 }

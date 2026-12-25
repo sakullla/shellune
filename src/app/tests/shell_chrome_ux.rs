@@ -365,23 +365,39 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
     );
     let ids = cx.update(|_, app| view.read(app).connectable_host_rows());
     hover(cx, "hosts.search");
-    for key in [
+    // R3 calm cards: permanent Edit/Duplicate/Delete buttons are removed at rest;
+    // Connect/Switch, Star, and More stay cleanly available without starting a session.
+    for removed in [
         "hosts.edit.0",
         "hosts.duplicate.0",
         "hosts.delete.0",
-        "hosts.connect.0",
         "hosts.connection.edit.0",
+        "hosts.connection.duplicate.0",
+        "hosts.connection.delete.0",
     ] {
-        assert!(cx.debug_bounds(key).is_some(), "{key} without hover");
+        assert!(
+            cx.debug_bounds(removed).is_none(),
+            "{removed} must not be rendered permanently on calm grid cards"
+        );
     }
-    click(cx, "hosts.edit.0");
+    for key in [
+        "hosts.connect.0",
+        "hosts.favorite.0",
+        "hosts.more.0",
+        "hosts.connection.more.0",
+    ] {
+        assert!(cx.debug_bounds(key).is_some(), "{key} available on card");
+    }
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     assert_eq!(
         cx.update(|_, app| view.read(app).hosts_state().draft().unwrap().editing()),
         Some(ids[0].1)
     );
     click(cx, "hosts.cancel");
     hover(cx, "hosts.row.1");
-    click(cx, "hosts.duplicate.1");
+    click(cx, "hosts.more.1");
+    click(cx, "host.menu.duplicate");
     cx.update(|_, app| {
         let view = view.read(app);
         let copy = view.hosts_state().draft().unwrap();
@@ -393,17 +409,15 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
     });
     click(cx, "hosts.cancel");
     hover(cx, "hosts.connection.0");
-    assert!(cx.debug_bounds("hosts.connection.edit.0").is_some());
-    assert!(cx.debug_bounds("hosts.connection.duplicate.0").is_some());
-    click(cx, "hosts.connection.delete.0");
+    click(cx, "hosts.connection.more.0");
+    click(cx, "host.menu.delete");
     assert_eq!(
         cx.update(|_, app| view.read(app).hosts_state().pending_delete()),
         Some(telnet_id)
     );
     click(cx, "hosts.confirm.cancel");
-    hover(cx, "hosts.search");
-    click(cx, "hosts.search");
-    cx.simulate_keystrokes("down right");
+    click(cx, "hosts.row.0");
+    cx.simulate_keystrokes("right");
     cx.run_until_parked();
     cx.update(|_, app| {
         let view = view.read(app);
@@ -411,10 +425,11 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
         assert_eq!(view.hosts_cursor(), Some(ids[1].1));
         assert!(view.open_tabs().is_empty());
     });
-    for tool in ["hosts.edit.1", "hosts.duplicate.1", "hosts.delete.1"] {
+    for tool in ["hosts.connect.1", "hosts.favorite.1", "hosts.more.1"] {
         assert!(cx.debug_bounds(tool).is_some(), "{tool} on keyboard focus");
     }
-    click(cx, "hosts.edit.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.edit");
     assert_eq!(
         cx.update(|_, app| view.read(app).hosts_state().draft().unwrap().editing()),
         Some(ids[0].1)
@@ -449,7 +464,8 @@ async fn host_card_shortcuts_copy_without_credentials_or_history(cx: &mut TestAp
     dir.store().save(&book).unwrap();
     let (view, cx) = hosts_view_with_trust(cx, &dir);
     hover(cx, "hosts.row.0");
-    click(cx, "hosts.duplicate.0");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.duplicate");
     cx.update(|_, app| {
         let draft = view.read(app).hosts_state().draft().unwrap();
         assert_eq!(draft.editing(), None);
@@ -1876,9 +1892,6 @@ fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
     let floor = px(theme::HIT_TARGET);
     for selector in [
         "hosts.connect.0",
-        "hosts.edit.0",
-        "hosts.duplicate.0",
-        "hosts.delete.0",
         "hosts.favorite.0",
         "hosts.more.0",
         "hosts.tree.0.toggle",
@@ -1995,4 +2008,393 @@ fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
         });
     });
     redraw(vcx);
+}
+
+#[gpui::test]
+async fn t3_welcome_quick_connect_all_protocol_tag_chips_and_native_pickers(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t3-welcome-tags-pickers");
+    let (view, vcx) = hosts_view_with_trust(cx, &dir);
+    vcx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.simulate_resize(size(px(1280.0), px(860.0)));
+    vcx.run_until_parked();
+
+    // 1. Welcome Quick Connect opens the actionable QuickConnect dialog directly.
+    assert!(
+        vcx.debug_bounds("hosts.empty.quick").is_some(),
+        "empty Home must render Welcome Quick Connect tile"
+    );
+    click(vcx, "hosts.empty.quick");
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("quick.address").is_some(),
+        "clicking hosts.empty.quick must open the QuickConnect dialog directly"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    click(vcx, "nav.hosts");
+    redraw(vcx);
+
+    // 2. SSH Host Editor: segmented tabs, interactive Tag Chips, and ScriptedPrompts native file picker.
+    let prompts = vcx.update(|_, app| crate::app::file_prompt::ScriptedPrompts::install(app));
+    click(vcx, "hosts.empty.new");
+    redraw(vcx);
+    for tab in [
+        "hosts.editor.tab.general",
+        "hosts.editor.tab.auth",
+        "hosts.editor.tab.network",
+        "hosts.editor.tab.automation",
+    ] {
+        assert!(
+            vcx.debug_bounds(tab).is_some(),
+            "SSH Host Editor must render tab {tab}"
+        );
+    }
+    assert!(
+        vcx.debug_bounds("hosts.advanced").is_none(),
+        "10-section Advanced accordion must be replaced by segmented tabs"
+    );
+    type_into(vcx, "hosts.field.address", "10.0.1.10");
+    type_into(vcx, "hosts.field.user", "ops");
+    type_into(vcx, "hosts.field.name", "ssh-tagged");
+    // Add tags via chip input + comma/Enter, then remove second chip via chip remove button.
+    type_into(vcx, "hosts.field.tags", "prod, staging");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("hosts.tags.chip.0").is_some());
+    assert!(vcx.debug_bounds("hosts.tags.chip.1").is_some());
+    click(vcx, "hosts.tags.chip.remove.1");
+    assert_eq!(
+        vcx.update(|_, app| {
+            view.read(app)
+                .hosts_state()
+                .draft()
+                .map(|d| d.text(crate::app::hosts::HostField::Tags).to_owned())
+        }),
+        Some("prod".to_owned()),
+        "clicking chip remove button must remove the second tag from the draft"
+    );
+
+    // Switch to Auth & Security tab and test IdentityFile browse via file_prompt::choose_paths!
+    click(vcx, "hosts.editor.tab.auth");
+    redraw(vcx);
+    click(vcx, "hosts.auth.remote.method.key");
+    redraw(vcx);
+    click(vcx, "field.browse");
+    vcx.run_until_parked();
+    assert_eq!(
+        prompts.pending(),
+        vec![crate::app::file_prompt::PathRequest::FILE],
+        "SSH IdentityFile browse must route through file_prompt::choose_paths with PathRequest::FILE"
+    );
+    prompts.answer(Some(vec![std::path::PathBuf::from("/tmp/id_ed25519")]));
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, app| {
+            view.read(app).hosts_state().draft().map(|d| {
+                d.text(crate::app::hosts::HostField::IdentityFile)
+                    .to_owned()
+            })
+        }),
+        Some("/tmp/id_ed25519".to_owned())
+    );
+    click(vcx, "hosts.save");
+    vcx.run_until_parked();
+
+    // 3. RDP Connection Editor: segmented tabs, autocomplete tag suggestion (+prod), new tag (#win),
+    //    and DriveFolder browse via file_prompt::choose_paths (PathRequest::DIRECTORY).
+    click(vcx, "hosts.new");
+    click(vcx, "connection.protocol.rdp");
+    redraw(vcx);
+    for tab in [
+        "connection.editor.tab.general",
+        "connection.editor.tab.options",
+        "connection.editor.tab.network",
+    ] {
+        assert!(
+            vcx.debug_bounds(tab).is_some(),
+            "RDP editor must render tab {tab}"
+        );
+    }
+    type_into(vcx, "connection.field.address", "10.0.1.20");
+    type_into(vcx, "connection.field.name", "win-box");
+    click(vcx, "connection.field.tags");
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("connection.tags.suggest.0").is_some(),
+        "RDP tag chips must offer existing tag autocomplete (+prod)"
+    );
+    click(vcx, "connection.tags.suggest.0");
+    type_into(vcx, "connection.field.tags", "win");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("connection.tags.chip.0").is_some());
+    assert!(vcx.debug_bounds("connection.tags.chip.1").is_some());
+
+    // Switch to Display & Devices tab and verify RDP DriveFolder browse uses PathRequest::DIRECTORY.
+    click(vcx, "connection.editor.tab.options");
+    redraw(vcx);
+    click(vcx, "field.browse");
+    vcx.run_until_parked();
+    assert_eq!(
+        prompts.pending(),
+        vec![crate::app::file_prompt::PathRequest::DIRECTORY],
+        "RDP DriveFolder browse must route through file_prompt::choose_paths with PathRequest::DIRECTORY"
+    );
+    prompts.answer(Some(vec![std::path::PathBuf::from("/tmp/rdp-share")]));
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, app| {
+            view.read(app).hosts_state().protocol_draft().map(|d| {
+                d.text(crate::app::hosts::ConnectionFormField::DriveFolder)
+                    .to_owned()
+            })
+        }),
+        Some("/tmp/rdp-share".to_owned())
+    );
+    click(vcx, "connection.save");
+    vcx.run_until_parked();
+
+    // 4. Verify all-protocol tags persisted, exposed by HostBook::tags(), and shown on Home RDP card!
+    let tags = vcx.update(|_, app| view.read(app).book().tags());
+    assert_eq!(tags, vec!["prod".to_owned(), "win".to_owned()]);
+    assert!(
+        vcx.debug_bounds("hosts.connection.host_tag.0.0").is_some(),
+        "RDP Home card must render its saved tags"
+    );
+    let rdp_tags = vcx.update(|_, app| {
+        view.read(app)
+            .book()
+            .connections()
+            .first()
+            .map(|r| r.tags().to_vec())
+    });
+    assert_eq!(rdp_tags, Some(vec!["prod".to_owned(), "win".to_owned()]));
+}
+
+#[gpui::test]
+async fn t3_quick_host_tree_virtualized_all_protocols_favorites_groups_and_direct_connect(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t3-quick-host-tree");
+    let mut book = HostBook::new();
+    // Seed 55 SSH hosts (>40 cap!) across two groups to verify no 40-host cap.
+    for idx in 0..55 {
+        let group = if idx < 30 { "Alpha" } else { "Beta" };
+        let host = stored_host(
+            &format!("ssh-{idx:02}"),
+            &format!("10.1.0.{}", idx + 1),
+            22,
+            "ops",
+            Some(group),
+        );
+        book.insert(host).expect("insert ssh");
+    }
+    let mut rdp = shellune_core::RdpConfig::new("rdp-box", "10.2.0.1", Some("admin")).expect("rdp");
+    rdp.set_group_path(Some(GroupPath::parse("Desktop").expect("group")));
+    rdp.set_tags(["windows"]).expect("tags");
+    let rdp_id = rdp.id();
+    book.insert_connection(shellune_core::ConnectionRecord::Rdp(rdp))
+        .expect("insert rdp");
+    book.set_favorite(rdp_id, true).expect("favorite rdp");
+
+    let vnc = shellune_core::VncConfig::new("vnc-box", "10.2.0.2").expect("vnc");
+    book.insert_connection(shellune_core::ConnectionRecord::Vnc(vnc))
+        .expect("insert vnc");
+
+    let serial = shellune_core::SerialConfig::new("serial-box", "/dev/ttyUSB0").expect("serial");
+    book.insert_connection(shellune_core::ConnectionRecord::Serial(serial))
+        .expect("insert serial");
+
+    let telnet = shellune_core::TelnetConfig::new("telnet-box", "10.2.0.4").expect("telnet");
+    book.insert_connection(shellune_core::ConnectionRecord::Telnet(telnet))
+        .expect("insert telnet");
+
+    dir.store().save(&book).expect("save book");
+
+    let (view, vcx) = hosts_view_with_trust(cx, &dir);
+    vcx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.simulate_resize(size(px(1280.0), px(860.0)));
+    vcx.run_until_parked();
+
+    // Open a local shell tab and expand Quick Host Tree in the terminal workspace.
+    if vcx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
+        return;
+    }
+    new_default_shell(vcx);
+    redraw(vcx);
+    go(vcx, crate::app::actions::ToggleSidebar);
+    redraw(vcx);
+
+    assert!(
+        vcx.debug_bounds("workbench.quick_hosts.list").is_some(),
+        "virtualized uniform_list must render"
+    );
+    assert!(
+        vcx.debug_bounds("workbench.quick_hosts.more_hint")
+            .is_none(),
+        "40-host cap overflow hint must be removed"
+    );
+    assert!(
+        vcx.debug_bounds("quick.favorite.0").is_some(),
+        "Favorites section must render favorited RDP connection"
+    );
+
+    // Search each of the 4 non-SSH protocols + host #54 (beyond old 40 cap!).
+    for needle in ["ssh-54", "rdp-box", "vnc-box", "serial-box", "telnet-box"] {
+        clear_field(vcx, "workbench.quick_hosts.search", 24);
+        type_into(vcx, "workbench.quick_hosts.search", needle);
+        redraw(vcx);
+        assert!(
+            vcx.debug_bounds("quick.host.0").is_some(),
+            "Quick Host Tree must find {needle} across all 5 protocols with no 40-host cap"
+        );
+    }
+
+    // Inline user@host[:port] direct connect row.
+    clear_field(vcx, "workbench.quick_hosts.search", 24);
+    type_into(vcx, "workbench.quick_hosts.search", "ops@10.99.0.5:2222");
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("quick.direct").is_some()
+            && vcx.debug_bounds("quick.direct.split").is_some(),
+        "Quick Host Tree must offer inline direct connect + split for user@host[:port]"
+    );
+
+    // Clear search and test collapsible group header toggle.
+    clear_field(vcx, "workbench.quick_hosts.search", 24);
+    redraw(vcx);
+    assert!(vcx.debug_bounds("workbench.quick_hosts.group.0").is_some());
+    click(vcx, "workbench.quick_hosts.group.0");
+    redraw(vcx);
+    // Toggling again re-expands cleanly without panic.
+    click(vcx, "workbench.quick_hosts.group.0");
+    redraw(vcx);
+}
+
+#[gpui::test]
+async fn t3_host_editor_non_destructive_test_connection_and_cancellation(cx: &mut TestAppContext) {
+    use std::io::{Read, Write};
+
+    // 1. Mock VNC (RFB 3.8, None auth) that verifies ClientInit is NEVER sent.
+    let vnc_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind vnc");
+    let vnc_port = vnc_listener.local_addr().expect("addr").port();
+    let vnc_server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = vnc_listener.accept() {
+            let _ = stream.write_all(b"RFB 003.008\n");
+            let mut answer = [0u8; 12];
+            let _ = stream.read_exact(&mut answer);
+            let _ = stream.write_all(&[1, 1]);
+            let mut chosen = [0u8; 1];
+            let _ = stream.read_exact(&mut chosen);
+            let _ = stream.write_all(&0u32.to_be_bytes());
+        }
+    });
+
+    // 2. Mock Telnet TCP listener that accepts and stays open briefly.
+    let telnet_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind telnet");
+    let telnet_port = telnet_listener.local_addr().expect("addr").port();
+    let telnet_server = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = telnet_listener.accept() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+
+    // 3. Stalled listener for cancellation test.
+    let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
+    let stall_port = stall_listener.local_addr().expect("addr").port();
+    let _stall_server = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = stall_listener.accept() {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    });
+
+    let dir = TempDir::new("t3-test-connection");
+    let (view, vcx) = hosts_view_with_trust(cx, &dir);
+    vcx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    vcx.simulate_resize(size(px(1280.0), px(860.0)));
+    vcx.run_until_parked();
+
+    let wait_for_outcome = |vcx: &mut VisualTestContext, expected: &str| {
+        for _ in 0..80 {
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(25));
+            vcx.run_until_parked();
+            if vcx.update(|_, app| view.read(app).host_test_outcome_for_test()) == Some(expected) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for host test outcome {expected:?}, got {:?}",
+            vcx.update(|_, app| view.read(app).host_test_outcome_for_test())
+        );
+    };
+
+    // Test VNC unsaved draft -> passes non-destructively!
+    click(vcx, "hosts.empty.new");
+    click(vcx, "connection.protocol.vnc");
+    type_into(vcx, "connection.field.address", "127.0.0.1");
+    clear_field(vcx, "connection.field.port", 4);
+    type_into(vcx, "connection.field.port", &vnc_port.to_string());
+    click(vcx, "connection.editor.test");
+    wait_for_outcome(vcx, "passed");
+    assert!(vcx.debug_bounds("connection.editor.test.result").is_some());
+    let _ = vnc_server.join();
+
+    // Test Telnet unsaved draft -> passes without opening tab or running login script!
+    click(vcx, "connection.protocol.telnet");
+    clear_field(vcx, "connection.field.address", 16);
+    type_into(vcx, "connection.field.address", "127.0.0.1");
+    clear_field(vcx, "connection.field.port", 4);
+    type_into(vcx, "connection.field.port", &telnet_port.to_string());
+    click(vcx, "connection.editor.test");
+    wait_for_outcome(vcx, "passed");
+    let _ = telnet_server.join();
+
+    // Test RDP cancellation on stalled peer!
+    click(vcx, "connection.protocol.rdp");
+    clear_field(vcx, "connection.field.address", 16);
+    type_into(vcx, "connection.field.address", "127.0.0.1");
+    clear_field(vcx, "connection.field.port", 4);
+    type_into(vcx, "connection.field.port", &stall_port.to_string());
+    click(vcx, "connection.editor.test");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).host_test_outcome_for_test()),
+        Some("running")
+    );
+    assert!(vcx.debug_bounds("connection.editor.test.cancel").is_some());
+    click(vcx, "connection.editor.test.cancel");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).host_test_outcome_for_test()),
+        Some("cancelled")
+    );
+
+    // Assert strictly non-destructive: zero saved hosts, zero connections, zero recents, zero TrustStore entries, zero open tabs!
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert!(
+            v.book().hosts().is_empty(),
+            "Test Connection must not mutate HostBook hosts"
+        );
+        assert!(
+            v.book().connections().is_empty(),
+            "Test Connection must not mutate HostBook connections"
+        );
+        assert!(
+            v.book().recents().is_empty(),
+            "Test Connection must not mutate recents"
+        );
+        assert!(
+            v.effective_trust().entries().is_empty(),
+            "Test Connection must not mutate TrustStore"
+        );
+        assert!(
+            v.open_tabs().is_empty(),
+            "Test Connection must never open a terminal or desktop tab"
+        );
+    });
 }

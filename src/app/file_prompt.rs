@@ -24,6 +24,13 @@ pub struct PathRequest {
 }
 
 impl PathRequest {
+    /// One file.
+    pub const FILE: Self = Self {
+        files: true,
+        directories: false,
+        multiple: false,
+    };
+
     /// One or more files.
     pub const FILES: Self = Self {
         files: true,

@@ -8,6 +8,9 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -15,8 +18,9 @@ use gpui::{
     Stateful, Window, canvas, div, px,
 };
 use shellune_core::{
-    AuthMethodKind, GroupPath, HostId, ProtocolKind, RdpCertificatePolicy, SerialFlow,
-    SerialParity, SerialStopBits, TransferProtocol, VncSecurity, X11Forwarding,
+    AuthMethodKind, ConnectionRecord, GroupPath, HostConfig, HostId, ProtocolKind,
+    RdpCertificatePolicy, SecretString, SerialFlow, SerialParity, SerialStopBits, TransferProtocol,
+    VncSecurity, X11Forwarding,
 };
 
 use super::proxy_form::{ProxyForm, StopKey};
@@ -24,12 +28,13 @@ use super::shell::{ModalBehaviour, ModalContent};
 use super::{HostFields, ShelluneView};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
+use crate::app::copy::workbench_ux::workbench_ux_for;
 use crate::app::hosts::{
-    ConnectionChoice, ConnectionField, ConnectionFormField, HostDraft, HostField,
-    connection_problem_text,
+    ConnectionChoice, ConnectionField, ConnectionFormField, HostDraft, HostField, all_host_tags,
+    connection_problem_text, parse_host_tags_input,
 };
 use crate::app::icons::{self, Icon};
-use crate::app::remote::MethodChoice;
+use crate::app::remote::{self, ChainDraft, MethodChoice};
 use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
 
@@ -59,6 +64,227 @@ const CONNECTION_FIELD_MIN_WIDTH: f32 = 120.0;
 
 /// Minimum width of each field when Name, Group, and Tags share one three-column row.
 const TRIPLE_FIELD_MIN_WIDTH: f32 = 140.0;
+
+/// Maximum tag autocomplete suggestions shown below the tag chip input (R3).
+const TAG_SUGGESTION_LIMIT: usize = 8;
+
+/// Timeout for non-destructive Test Connection probes when no override is configured (R3).
+const HOST_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Polling interval while driving a background Test Connection probe (R3).
+const HOST_TEST_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Segmented tabs of the SSH Host Editor replacing the 10-section Advanced accordion (R3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HostEditorTab {
+    #[default]
+    General,
+    AuthSecurity,
+    NetworkJump,
+    Automation,
+}
+
+impl HostEditorTab {
+    pub(super) const ALL: [Self; 4] = [
+        Self::General,
+        Self::AuthSecurity,
+        Self::NetworkJump,
+        Self::Automation,
+    ];
+
+    pub(super) fn selector(self) -> &'static str {
+        match self {
+            Self::General => "hosts.editor.tab.general",
+            Self::AuthSecurity => "hosts.editor.tab.auth",
+            Self::NetworkJump => "hosts.editor.tab.network",
+            Self::Automation => "hosts.editor.tab.automation",
+        }
+    }
+
+    fn label(
+        self,
+        wb: &'static crate::app::copy::workbench_ux::WorkbenchUxStrings,
+    ) -> &'static str {
+        match self {
+            Self::General => wb.host_tab_general,
+            Self::AuthSecurity => wb.host_tab_auth,
+            Self::NetworkJump => wb.host_tab_network,
+            Self::Automation => wb.host_tab_automation,
+        }
+    }
+
+    pub(super) fn for_problem(which: Result<HostField, ConnectionField>) -> Self {
+        match which {
+            Err(_) => Self::NetworkJump,
+            Ok(
+                HostField::Name
+                | HostField::Address
+                | HostField::Port
+                | HostField::User
+                | HostField::Group
+                | HostField::Tags,
+            ) => Self::General,
+            Ok(HostField::IdentityFile | HostField::Secret) => Self::AuthSecurity,
+            Ok(
+                HostField::ProxyCommand
+                | HostField::ProxyHost
+                | HostField::ProxyPort
+                | HostField::ProxyUser,
+            ) => Self::NetworkJump,
+            Ok(HostField::StartupCommand) => Self::Automation,
+        }
+    }
+}
+
+/// Segmented tabs of the non-SSH Connection Editor (RDP, VNC, Serial, Telnet) (R3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ConnectionEditorTab {
+    #[default]
+    General,
+    Options,
+    Network,
+    Automation,
+}
+
+impl ConnectionEditorTab {
+    pub(super) fn for_protocol(protocol: ProtocolKind) -> &'static [Self] {
+        match protocol {
+            ProtocolKind::Rdp | ProtocolKind::Vnc => &[Self::General, Self::Options, Self::Network],
+            ProtocolKind::Serial => &[Self::General, Self::Options, Self::Automation],
+            ProtocolKind::Telnet => &[Self::General, Self::Network, Self::Automation],
+            ProtocolKind::Ssh => &[Self::General],
+        }
+    }
+
+    pub(super) fn selector(self) -> &'static str {
+        match self {
+            Self::General => "connection.editor.tab.general",
+            Self::Options => "connection.editor.tab.options",
+            Self::Network => "connection.editor.tab.network",
+            Self::Automation => "connection.editor.tab.automation",
+        }
+    }
+
+    fn label(
+        self,
+        protocol: ProtocolKind,
+        wb: &'static crate::app::copy::workbench_ux::WorkbenchUxStrings,
+    ) -> &'static str {
+        match self {
+            Self::General => wb.host_tab_general,
+            Self::Options => match protocol {
+                ProtocolKind::Rdp => wb.connection_tab_display_devices,
+                ProtocolKind::Vnc => wb.connection_tab_display_security,
+                ProtocolKind::Serial => wb.connection_tab_port_settings,
+                _ => wb.connection_tab_display_devices,
+            },
+            Self::Network => match protocol {
+                ProtocolKind::Telnet => wb.host_tab_network,
+                _ => wb.connection_tab_network,
+            },
+            Self::Automation => wb.host_tab_automation,
+        }
+    }
+
+    pub(super) fn for_field(field: ConnectionFormField) -> Self {
+        match field {
+            ConnectionFormField::Name
+            | ConnectionFormField::Group
+            | ConnectionFormField::Tags
+            | ConnectionFormField::Address
+            | ConnectionFormField::Port
+            | ConnectionFormField::User
+            | ConnectionFormField::Domain
+            | ConnectionFormField::Secret
+            | ConnectionFormField::Device
+            | ConnectionFormField::Baud => Self::General,
+            ConnectionFormField::Certificate
+            | ConnectionFormField::Security
+            | ConnectionFormField::Clipboard
+            | ConnectionFormField::Audio
+            | ConnectionFormField::DriveFolder
+            | ConnectionFormField::DataBits
+            | ConnectionFormField::Parity
+            | ConnectionFormField::StopBits
+            | ConnectionFormField::Flow
+            | ConnectionFormField::LocalEcho => Self::Options,
+            ConnectionFormField::ProxyHost
+            | ConnectionFormField::ProxyPort
+            | ConnectionFormField::ProxyUser => Self::Network,
+        }
+    }
+}
+
+/// Status of one diagnostic stage inside a non-destructive Test Connection run (R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostTestStageStatus {
+    Pending,
+    Running,
+    Passed,
+    Warning,
+    Failed,
+    Skipped,
+}
+
+/// One diagnostic stage inside a Test Connection run (R3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HostTestStage {
+    pub label: &'static str,
+    pub status: HostTestStageStatus,
+    pub detail: Option<String>,
+}
+
+/// Overall state of a non-destructive Test Connection run (R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostTestOutcome {
+    Running,
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+/// Active or completed non-destructive Test Connection state in the Host Editor (R3).
+pub(super) struct HostTestState {
+    pub id: u64,
+    pub outcome: HostTestOutcome,
+    pub stages: [HostTestStage; 3],
+    pub summary: String,
+    pub task: Option<gpui::Task<()>>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl HostTestState {
+    fn new(
+        id: u64,
+        wb: &'static crate::app::copy::workbench_ux::WorkbenchUxStrings,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            id,
+            outcome: HostTestOutcome::Running,
+            stages: [
+                HostTestStage {
+                    label: wb.host_test_stage_network,
+                    status: HostTestStageStatus::Running,
+                    detail: None,
+                },
+                HostTestStage {
+                    label: wb.host_test_stage_handshake,
+                    status: HostTestStageStatus::Pending,
+                    detail: None,
+                },
+                HostTestStage {
+                    label: wb.host_test_stage_auth,
+                    status: HostTestStageStatus::Pending,
+                    detail: None,
+                },
+            ],
+            summary: wb.host_test_running.to_owned(),
+            task: None,
+            cancel,
+        }
+    }
+}
 
 /// One row of the group dropdown.
 enum GroupChoice {
@@ -1896,82 +2122,1562 @@ impl ShelluneView {
         column
     }
 
-    /// Folds or unfolds the host dialog's advanced section.
-    fn toggle_host_advanced(&mut self, cx: &mut Context<Self>) {
-        self.host_advanced = !self.host_advanced;
-        // The jump picker is inside the section; folding it away closes it.
-        if !self.host_advanced {
-            self.jump_picker = None;
+    // -----------------------------------------------------------------------
+    // Interactive Tag Chips + Autocomplete (shared across all 5 protocols, R3)
+    // -----------------------------------------------------------------------
+
+    /// Current parsed tags on the open SSH or non-SSH draft.
+    fn current_draft_tags(&self, for_ssh: bool) -> Vec<String> {
+        let raw = if for_ssh {
+            self.hosts
+                .draft()
+                .map(|draft| draft.text(HostField::Tags))
+                .unwrap_or("")
+        } else {
+            self.hosts
+                .protocol_draft()
+                .map(|draft| draft.text(ConnectionFormField::Tags))
+                .unwrap_or("")
+        };
+        parse_host_tags_input(raw)
+    }
+
+    /// Writes normalized tag list back to the active draft without touching the
+    /// tag input field.
+    fn set_draft_tags(&mut self, for_ssh: bool, tags: &[String], cx: &mut Context<Self>) {
+        let joined = tags.join(", ");
+        let changed = if for_ssh {
+            self.hosts
+                .draft_mut()
+                .is_some_and(|draft| draft.set_text(HostField::Tags, joined))
+        } else {
+            self.hosts
+                .protocol_draft_mut()
+                .is_some_and(|draft| draft.set_text(ConnectionFormField::Tags, joined))
+        };
+        if changed {
+            self.host_draft_dirty = true;
+            self.host_confirm_discard = false;
+            if for_ssh {
+                self.set_host_field_invalid(Ok(HostField::Tags), false, cx);
+                self.clear_stale_host_validation(Ok(HostField::Tags), false, cx);
+            } else {
+                self.set_protocol_field_invalid(ConnectionFormField::Tags, false, cx);
+                self.clear_resolved_protocol_validation(cx);
+            }
+        }
+    }
+
+    /// Commits tags parsed from `typed` into the active draft without reading or
+    /// updating the `TextField` entity (safe to call from inside `TextField::on_submit`).
+    pub(super) fn commit_tag_chip_text(
+        &mut self,
+        for_ssh: bool,
+        typed: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let incoming = parse_host_tags_input(typed);
+        if incoming.is_empty() {
+            return;
+        }
+        let mut tags = self.current_draft_tags(for_ssh);
+        for candidate in incoming {
+            if !tags
+                .iter()
+                .any(|existing| existing.to_lowercase() == candidate.to_lowercase())
+            {
+                tags.push(candidate);
+            }
+        }
+        self.set_draft_tags(for_ssh, &tags, cx);
+        cx.notify();
+    }
+
+    /// Commits any typed tags in the tag input field into the active draft as chips,
+    /// de-duplicating case-insensitively and clearing the input box.
+    pub(super) fn commit_tag_chip_input(&mut self, for_ssh: bool, cx: &mut Context<Self>) {
+        let entity = if for_ssh {
+            self.host_fields.as_ref().map(|fields| fields.tags.clone())
+        } else {
+            self.protocol_fields
+                .as_ref()
+                .map(|fields| fields.tags.clone())
+        };
+        let Some(entity) = entity else {
+            return;
+        };
+        let typed = entity.read(cx).text().to_owned();
+        if typed.is_empty() {
+            return;
+        }
+        self.commit_tag_chip_text(for_ssh, &typed, cx);
+        entity.update(cx, |field, cx| field.set_text(String::new(), cx));
+        cx.notify();
+    }
+
+    /// Adds one autocomplete tag chip directly into the active draft and clears the input.
+    fn add_tag_chip(&mut self, for_ssh: bool, tag: String, cx: &mut Context<Self>) {
+        let mut tags = self.current_draft_tags(for_ssh);
+        if !tags
+            .iter()
+            .any(|existing| existing.to_lowercase() == tag.to_lowercase())
+        {
+            tags.push(tag);
+            self.set_draft_tags(for_ssh, &tags, cx);
+        }
+        let entity = if for_ssh {
+            self.host_fields.as_ref().map(|fields| fields.tags.clone())
+        } else {
+            self.protocol_fields
+                .as_ref()
+                .map(|fields| fields.tags.clone())
+        };
+        if let Some(entity) = entity {
+            entity.update(cx, |field, cx| field.set_text(String::new(), cx));
         }
         cx.notify();
     }
 
-    /// A key on the advanced section's head: Enter or Space folds or unfolds it, Tab
-    /// and Shift+Tab go on to the dialog's next or previous stop (R5).
-    fn host_advanced_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let modifiers = &event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "enter" | "space" => {
-                cx.stop_propagation();
-                self.toggle_host_advanced(cx);
-            }
-            "tab" => {
-                cx.stop_propagation();
-                let stops = self.host_dialog_tab_stops();
-                if let Some(index) = stops
-                    .iter()
-                    .position(|stop| stop.is_control(&self.host_advanced_focus))
-                {
-                    TabStop::step(&stops, index, modifiers.shift, window, cx);
-                }
-                cx.notify();
-            }
-            _ => {}
+    /// Removes the tag chip at `index` from the active draft.
+    fn remove_tag_chip(&mut self, for_ssh: bool, index: usize, cx: &mut Context<Self>) {
+        let mut tags = self.current_draft_tags(for_ssh);
+        if index < tags.len() {
+            tags.remove(index);
+            self.set_draft_tags(for_ssh, &tags, cx);
+            cx.notify();
         }
     }
 
-    /// The folded section's head: what is inside it, and whether anything there is in use.
-    ///
-    /// It is a keyboard stop of the dialog, ringed while it holds the keyboard (R5).
-    fn advanced_toggle(
-        &self,
-        draft: &HostDraft,
+    /// Backspace on an empty, focused tag input pops the last tag chip.
+    fn handle_tag_chip_backspace(
+        &mut self,
+        for_ssh: bool,
+        event: &KeyDownEvent,
         window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.keystroke.key != "backspace"
+            || event.keystroke.modifiers.number_of_modifiers() != 0
+        {
+            return false;
+        }
+        let entity = if for_ssh {
+            self.host_fields.as_ref().map(|fields| fields.tags.clone())
+        } else {
+            self.protocol_fields
+                .as_ref()
+                .map(|fields| fields.tags.clone())
+        };
+        let Some(entity) = entity else {
+            return false;
+        };
+        let focused = entity.read(cx).focus_handle().is_focused(window);
+        let empty = entity.read(cx).text().is_empty();
+        if !focused || !empty {
+            return false;
+        }
+        let tags = self.current_draft_tags(for_ssh);
+        if let Some(last) = tags.len().checked_sub(1) {
+            self.remove_tag_chip(for_ssh, last, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Shared interactive Tag Chips + Autocomplete field for SSH and all non-SSH protocols (R3).
+    fn tag_chips_editor(
+        &self,
+        prefix: &'static str,
+        for_ssh: bool,
+        entity: Entity<TextField>,
+        invalid: bool,
+        problem: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
+        let current_tags = self.current_draft_tags(for_ssh);
+        let typed = entity.read(cx).text().trim().to_lowercase();
+        let focused = entity.read(cx).focus_handle().is_focused(window);
+
+        let suggestions: Vec<String> = all_host_tags(&self.book)
+            .into_iter()
+            .filter(|candidate| {
+                !current_tags
+                    .iter()
+                    .any(|existing| existing.to_lowercase() == candidate.to_lowercase())
+            })
+            .filter(|candidate| typed.is_empty() || candidate.to_lowercase().contains(&typed))
+            .take(TAG_SUGGESTION_LIMIT)
+            .collect();
+
+        let show_suggestions = !suggestions.is_empty() && (focused || !typed.is_empty());
+
+        let mut chips_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .w_full();
+        for (idx, tag) in current_tags.iter().enumerate() {
+            let tag_label = SharedString::from(format!("#{tag}"));
+            let remove_selector = format!("{prefix}.tags.chip.remove.{idx}");
+            let chip_selector = format!("{prefix}.tags.chip.{idx}");
+            chips_row = chips_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .min_h(metrics.hit_target())
+                    .pl(metrics.space(spacing::TIGHT))
+                    .pr(metrics.space(spacing::HALF))
+                    .rounded(metrics.radius_small())
+                    .bg(theme::swatch(palette::ACCENT_TINT))
+                    .border_1()
+                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.3))
+                    .debug_selector(move || chip_selector.clone())
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::ACCENT))
+                            .child(tag_label),
+                    )
+                    .child(
+                        components::icon_only_button(Icon::Close, metrics)
+                            .id(SharedString::from(remove_selector.clone()))
+                            .debug_selector(move || remove_selector.clone())
+                            .size(metrics.hit_target())
+                            .tooltip(components::tooltip(wb.tag_chips_remove_tip))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.remove_tag_chip(for_ssh, idx, cx);
+                            })),
+                    ),
+            );
+        }
+
+        let input_selector = if for_ssh {
+            HostField::Tags.debug_selector()
+        } else {
+            ConnectionFormField::Tags.debug_selector()
+        };
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .w_full()
+            .debug_selector(move || format!("{prefix}.tags.editor"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(ops.host_tags_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(ops.host_tags_hint),
+                    ),
+            )
+            .when(!current_tags.is_empty(), |col| col.child(chips_row))
+            .child(
+                div()
+                    .w_full()
+                    .debug_selector(move || input_selector.to_owned())
+                    .when(invalid, |wrap| {
+                        wrap.rounded(metrics.radius_small())
+                            .border_1()
+                            .border_color(theme::swatch(palette::DANGER))
+                    })
+                    .child(entity),
+            );
+
+        if show_suggestions {
+            let mut suggest_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .w_full()
+                .pt(metrics.space(spacing::HALF))
+                .debug_selector(move || format!("{prefix}.tags.suggestions"))
+                .child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(wb.tag_chips_suggestions),
+                );
+            for (idx, suggestion) in suggestions.into_iter().enumerate() {
+                let chip_text = SharedString::from(format!("+{suggestion}"));
+                let sel = format!("{prefix}.tags.suggest.{idx}");
+                let value = suggestion;
+                suggest_row = suggest_row.child(
+                    components::compact_button(chip_text, Variant::Ghost, metrics)
+                        .id(SharedString::from(sel.clone()))
+                        .debug_selector(move || sel.clone())
+                        .min_h(metrics.hit_target())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.add_tag_chip(for_ssh, value.clone(), cx);
+                        })),
+                );
+            }
+            container = container.child(suggest_row);
+        }
+
+        if let Some(reason) = problem {
+            let problem_sel = format!("{input_selector}.problem");
+            container = container.child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::DANGER))
+                    .debug_selector(move || problem_sel.clone())
+                    .child(SharedString::from(reason)),
+            );
+        }
+        container
+    }
+
+    /// Segmented tab bar shared by SSH and non-SSH Host Editors (R3).
+    fn editor_tab_bar<T: Copy + Eq + 'static>(
+        &self,
+        bar_selector: &'static str,
+        tabs: Vec<(T, &'static str, &'static str, usize)>,
+        active: T,
+        on_select: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .w_full()
+            .p(metrics.space(spacing::HALF))
+            .rounded(metrics.radius_medium())
+            .bg(theme::swatch(palette::CANVAS))
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .debug_selector(move || bar_selector.to_owned());
+
+        for (tab, selector, label, badge_count) in tabs {
+            let selected = tab == active;
+            let text = if badge_count > 0 {
+                SharedString::from(format!("{label} ({badge_count})"))
+            } else {
+                SharedString::from(label)
+            };
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(selector))
+                    .debug_selector(move || selector.to_owned())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .min_h(metrics.hit_target())
+                    .px(metrics.space(spacing::SNUG))
+                    .rounded(metrics.radius_small())
+                    .cursor_pointer()
+                    .text_size(metrics.label_size())
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .when(selected, |pill| {
+                        pill.bg(theme::swatch(palette::CARD))
+                            .border_1()
+                            .border_color(theme::swatch(palette::BORDER))
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    })
+                    .when(!selected, |pill| {
+                        pill.text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .hover(|s| {
+                                s.bg(theme::swatch(palette::SURFACE_HOVER))
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            })
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        on_select(this, tab, cx);
+                    }))
+                    .child(text),
+            );
+        }
+        bar
+    }
+
+    // -----------------------------------------------------------------------
+    // Non-Destructive Cancellable Test Connection (all 5 protocols, R3, R10)
+    // -----------------------------------------------------------------------
+
+    /// Cancels any active Test Connection probe and clears its background task.
+    pub(super) fn cancel_host_connection_test(&mut self) {
+        if let Some(mut state) = self.host_test_state.take() {
+            state.cancel.store(true, Ordering::Relaxed);
+            state.task = None;
+        }
+    }
+
+    /// Current Test Connection outcome label (`"running"|"passed"|"failed"|"cancelled"`), for tests.
+    #[cfg(test)]
+    pub fn host_test_outcome_for_test(&self) -> Option<&'static str> {
+        self.host_test_state.as_ref().map(|s| match s.outcome {
+            HostTestOutcome::Running => "running",
+            HostTestOutcome::Passed => "passed",
+            HostTestOutcome::Failed => "failed",
+            HostTestOutcome::Cancelled => "cancelled",
+        })
+    }
+
+    /// Cancels the in-flight Test Connection and marks the diagnostic panel Cancelled.
+    fn cancel_host_connection_test_with_status(&mut self, cx: &mut Context<Self>) {
+        let wb = workbench_ux_for(self.workspace.locale());
+        if let Some(state) = self.host_test_state.as_mut() {
+            state.cancel.store(true, Ordering::Relaxed);
+            state.task = None;
+            state.outcome = HostTestOutcome::Cancelled;
+            state.summary = wb.host_test_cancelled.to_owned();
+            for stage in &mut state.stages {
+                if stage.status == HostTestStageStatus::Running {
+                    stage.status = HostTestStageStatus::Skipped;
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// Starts a cancellable, non-destructive Test Connection against the unsaved draft.
+    ///
+    /// Never mutates `HostBook`, `recents`, or `TrustStore`; never opens a tab/PTY or
+    /// executes startup commands, auto-forwards, or login scripts (R3, R10).
+    pub(super) fn start_host_connection_test(&mut self, for_ssh: bool, cx: &mut Context<Self>) {
+        self.cancel_host_connection_test();
+        self.commit_tag_chip_input(for_ssh, cx);
+
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+
+        if for_ssh {
+            if self.hosts.draft_mut().is_some_and(HostDraft::split_address) {
+                self.refill_host_fields(
+                    &[HostField::Address, HostField::User, HostField::Port],
+                    cx,
+                );
+            }
+            let Some(draft) = self.hosts.draft().cloned() else {
+                return;
+            };
+            let saved = draft.editing().and_then(|id| self.book.host(id)).cloned();
+            let edit = match draft.build(saved.as_ref()) {
+                Ok(edit) => edit,
+                Err(reason) => {
+                    let problem = draft.first_problem(saved.as_ref());
+                    let located = problem.as_ref().map(|(which, _)| *which);
+                    let banner_reason = problem.map(|(_, text)| text).unwrap_or(reason);
+                    self.clear_all_host_field_invalids(cx);
+                    self.last_invalid_host_field = located;
+                    if let Some(which) = located {
+                        self.host_editor_tab = HostEditorTab::for_problem(which);
+                        self.set_host_field_invalid(which, true, cx);
+                    }
+                    self.hosts.set_message(banner_reason, true);
+                    cx.notify();
+                    return;
+                }
+            };
+            self.hosts.clear_message();
+            let host = edit.host().clone();
+            let typed_secret = draft.typed_secret().map(SecretString::new);
+            self.start_ssh_connection_test(host, typed_secret, cx);
+            return;
+        }
+
+        if self
+            .hosts
+            .protocol_draft_mut()
+            .is_some_and(crate::app::hosts::ProtocolDraft::split_address)
+        {
+            self.refill_protocol_fields(
+                &[
+                    ConnectionFormField::Address,
+                    ConnectionFormField::User,
+                    ConnectionFormField::Port,
+                ],
+                cx,
+            );
+        }
+        let Some(draft) = self.hosts.protocol_draft().cloned() else {
+            return;
+        };
+        let edit = match draft.build() {
+            Ok(edit) => edit,
+            Err(problem) => {
+                let bad_field = problem.field();
+                self.connection_editor_tab = ConnectionEditorTab::for_field(bad_field);
+                self.clear_all_protocol_field_invalids(cx);
+                self.last_invalid_protocol_field = Some(bad_field);
+                self.set_protocol_field_invalid(bad_field, true, cx);
+                let label = bad_field.label(self.strings());
+                self.hosts.set_message(format!("{label}: {problem}"), true);
+                cx.notify();
+                return;
+            }
+        };
+        self.hosts.clear_message();
+        let typed_secret = draft.typed_secret().map(SecretString::new);
+        match edit.record().clone() {
+            ConnectionRecord::Rdp(config) => {
+                self.start_desktop_connection_test(
+                    ProtocolKind::Rdp,
+                    config.id(),
+                    config.address().to_owned(),
+                    config.port().get(),
+                    config.user().map(str::to_owned),
+                    config.domain().map(str::to_owned),
+                    typed_secret,
+                    config.credential_id(),
+                    config.remembers_secret(),
+                    config.certificate() == RdpCertificatePolicy::Reject,
+                    VncSecurity::Automatic,
+                    config.proxy().cloned(),
+                    cx,
+                );
+            }
+            ConnectionRecord::Vnc(config) => {
+                self.start_desktop_connection_test(
+                    ProtocolKind::Vnc,
+                    config.id(),
+                    config.address().to_owned(),
+                    config.port().get(),
+                    config.user().map(str::to_owned),
+                    None,
+                    typed_secret,
+                    config.credential_id(),
+                    config.remembers_secret(),
+                    false,
+                    config.security(),
+                    config.proxy().cloned(),
+                    cx,
+                );
+            }
+            ConnectionRecord::Serial(config) => {
+                self.start_serial_connection_test(config, cx);
+            }
+            ConnectionRecord::Telnet(config) => {
+                self.start_telnet_connection_test(config, cx);
+            }
+            ConnectionRecord::Ssh(host) => {
+                let _ = wb;
+                self.start_ssh_connection_test(host, typed_secret, cx);
+            }
+        }
+    }
+
+    /// Runs a non-destructive SSH probe (`without_shell()`, read-only TrustStore check).
+    fn start_ssh_connection_test(
+        &mut self,
+        target: HostConfig,
+        typed_secret: Option<SecretString>,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let test_id = self.next_host_test_id;
+        self.next_host_test_id = self.next_host_test_id.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = HostTestState::new(test_id, wb, Arc::clone(&cancel));
+
+        // Assemble a non-mutating ChainDraft including the unsaved target host.
+        let mut saved: Vec<HostConfig> = self
+            .book
+            .hosts()
+            .iter()
+            .filter(|h| h.id() != target.id())
+            .cloned()
+            .collect();
+        saved.push(target.clone());
+        let mut chain = ChainDraft::prepare(&saved, &target)
+            .with_connection_defaults(self.connection_defaults())
+            .with_security_profile(self.ssh_security_profile());
+
+        if let Some(fault) = chain.fault() {
+            state.outcome = HostTestOutcome::Failed;
+            state.stages[0].status = HostTestStageStatus::Failed;
+            state.stages[0].detail = Some(fault.to_owned());
+            state.summary = wb.host_test_failed.to_owned();
+            self.host_test_state = Some(state);
+            cx.notify();
+            return;
+        }
+
+        let trust = self.effective_trust();
+        for hop_id in chain.order().to_vec() {
+            let Some(hop_host) = chain.host(hop_id).cloned() else {
+                state.outcome = HostTestOutcome::Failed;
+                state.stages[0].status = HostTestStageStatus::Failed;
+                state.stages[0].detail = Some(wb.host_test_failed.to_owned());
+                state.summary = wb.host_test_failed.to_owned();
+                self.host_test_state = Some(state);
+                cx.notify();
+                return;
+            };
+            let secret = if hop_id == target.id() {
+                if let Some(typed) = typed_secret.clone() {
+                    Some(typed)
+                } else if hop_host.remembers_secret() {
+                    self.saved_secret(&hop_host, cx).ok().flatten()
+                } else {
+                    None
+                }
+            } else if hop_host.remembers_secret() {
+                self.saved_secret(&hop_host, cx).ok().flatten()
+            } else {
+                None
+            };
+            let auth = remote::stored_auth(&hop_host, secret.as_ref(), self.security.content())
+                .unwrap_or_else(|| {
+                    if let Some(secret) = secret.as_ref() {
+                        shellune_core::AuthMethod::password(secret.expose().to_owned())
+                    } else {
+                        let preferred = hop_host
+                            .identity_file()
+                            .map(|p| vec![p.to_owned()])
+                            .unwrap_or_default();
+                        remote::automatic_auth_with(preferred, Vec::new(), None)
+                    }
+                });
+            let known = remote::known_host_key(&trust, &hop_host);
+            let known_keys = remote::known_host_keys(&trust, &hop_host);
+            let profile = hop_host.effective_security_profile(self.ssh_security_profile());
+            chain.push_auth(
+                shellune_ssh::HopAuth::new(hop_id, auth, known)
+                    .with_known_keys(known_keys)
+                    .with_security_profile(profile),
+            );
+        }
+
+        if let Some(cred_id) = chain.proxy_credential() {
+            match self
+                .security
+                .content()
+                .and_then(|v| v.credential(cred_id))
+                .and_then(|r| r.secret())
+                .cloned()
+            {
+                Some(secret) => chain.set_proxy_secret(secret),
+                None => {
+                    let msg = copy::proxy_for(locale).credential_unavailable.to_owned();
+                    state.outcome = HostTestOutcome::Failed;
+                    state.stages[0].status = HostTestStageStatus::Failed;
+                    state.stages[0].detail = Some(msg);
+                    state.summary = wb.host_test_failed.to_owned();
+                    self.host_test_state = Some(state);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let Some(request) = chain.into_request(shellune_ssh::PtySize::new(80, 24)) else {
+            state.outcome = HostTestOutcome::Failed;
+            state.stages[0].status = HostTestStageStatus::Failed;
+            state.stages[0].detail = Some(wb.host_test_failed.to_owned());
+            state.summary = wb.host_test_failed.to_owned();
+            self.host_test_state = Some(state);
+            cx.notify();
+            return;
+        };
+
+        // Strictly non-destructive: no shell/PTY, no startup command, no forwards, no platform probe.
+        let request = request.without_shell();
+        let mut session = shellune_ssh::ChainSession::connect(request);
+        let cancel_loop = Arc::clone(&cancel);
+        let deadline = Instant::now() + HOST_TEST_TIMEOUT;
+
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                if cancel_loop.load(Ordering::Relaxed) {
+                    drop(session);
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    drop(session);
+                    let _ = this.update(cx, |view, cx| {
+                        view.finish_host_test_timeout(test_id, cx);
+                    });
+                    return;
+                }
+                let mut done = false;
+                while let Some(event) = session.try_event() {
+                    match event {
+                        shellune_ssh::ChainEvent::HopStarted(_) => {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(s) = view.host_test_state.as_mut()
+                                    && s.id == test_id
+                                {
+                                    s.stages[0].status = HostTestStageStatus::Running;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        shellune_ssh::ChainEvent::HostKeyPrompt { hop, prompt } => {
+                            // Strictly non-destructive: never trust an unverified key or mutate TrustStore.
+                            let _ = session.answer_host_key(hop.host_id, false);
+                            let fp = prompt.fingerprint().to_owned();
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(s) = view.host_test_state.as_mut()
+                                    && s.id == test_id
+                                {
+                                    let wb = workbench_ux_for(view.workspace.locale());
+                                    s.stages[0].status = HostTestStageStatus::Passed;
+                                    s.stages[1].status = HostTestStageStatus::Warning;
+                                    s.stages[1].detail = Some(copy::fill(
+                                        wb.host_test_host_key_new,
+                                        &[("fingerprint", fp.as_str())],
+                                    ));
+                                    s.stages[2].status = HostTestStageStatus::Skipped;
+                                    s.outcome = HostTestOutcome::Failed;
+                                    s.summary = wb.host_test_failed.to_owned();
+                                    s.task = None;
+                                    cx.notify();
+                                }
+                            });
+                            done = true;
+                            break;
+                        }
+                        shellune_ssh::ChainEvent::ProxyConfirmation { hop, command } => {
+                            let _ = session.confirm_proxy(hop.host_id, false);
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(s) = view.host_test_state.as_mut()
+                                    && s.id == test_id
+                                {
+                                    let wb = workbench_ux_for(view.workspace.locale());
+                                    s.stages[0].status = HostTestStageStatus::Warning;
+                                    s.stages[0].detail = Some(format!(
+                                        "ProxyCommand not executed during test: {command}"
+                                    ));
+                                    s.stages[1].status = HostTestStageStatus::Skipped;
+                                    s.stages[2].status = HostTestStageStatus::Skipped;
+                                    s.outcome = HostTestOutcome::Failed;
+                                    s.summary = wb.host_test_failed.to_owned();
+                                    s.task = None;
+                                    cx.notify();
+                                }
+                            });
+                            done = true;
+                            break;
+                        }
+                        shellune_ssh::ChainEvent::AuthChallenge { hop, .. } => {
+                            let _ = session.answer_auth_challenge(hop.host_id, None);
+                        }
+                        shellune_ssh::ChainEvent::HopReady(_) => {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(s) = view.host_test_state.as_mut()
+                                    && s.id == test_id
+                                {
+                                    s.stages[0].status = HostTestStageStatus::Passed;
+                                    s.stages[1].status = HostTestStageStatus::Passed;
+                                    s.stages[2].status = HostTestStageStatus::Running;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        shellune_ssh::ChainEvent::Connected { .. } => {
+                            let _ = this.update(cx, |view, cx| {
+                                if let Some(s) = view.host_test_state.as_mut()
+                                    && s.id == test_id
+                                {
+                                    let wb = workbench_ux_for(view.workspace.locale());
+                                    s.stages[0].status = HostTestStageStatus::Passed;
+                                    s.stages[1].status = HostTestStageStatus::Passed;
+                                    s.stages[2].status = HostTestStageStatus::Passed;
+                                    s.outcome = HostTestOutcome::Passed;
+                                    s.summary = wb.host_test_passed.to_owned();
+                                    s.task = None;
+                                    cx.notify();
+                                }
+                            });
+                            done = true;
+                            break;
+                        }
+                        shellune_ssh::ChainEvent::Failed(failure) => {
+                            let _ = this.update(cx, |view, cx| {
+                                view.finish_ssh_host_test_failure(test_id, &failure, cx);
+                            });
+                            done = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if done {
+                    drop(session);
+                    return;
+                }
+                cx.background_executor()
+                    .timer(HOST_TEST_POLL_INTERVAL)
+                    .await;
+            }
+        });
+        state.task = Some(task);
+        self.host_test_state = Some(state);
+        cx.notify();
+    }
+
+    fn finish_ssh_host_test_failure(
+        &mut self,
+        test_id: u64,
+        failure: &shellune_ssh::ChainFailure,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.host_test_state.as_mut() else {
+            return;
+        };
+        if state.id != test_id {
+            return;
+        }
+        let wb = workbench_ux_for(self.workspace.locale());
+        use shellune_ssh::ConnectError;
+        match failure.connect_error() {
+            Some(ConnectError::HostKeyChanged { presented, .. }) => {
+                state.stages[0].status = HostTestStageStatus::Passed;
+                state.stages[1].status = HostTestStageStatus::Failed;
+                state.stages[1].detail = Some(copy::fill(
+                    wb.host_test_host_key_changed,
+                    &[("fingerprint", presented.fingerprint.as_str())],
+                ));
+                state.stages[2].status = HostTestStageStatus::Skipped;
+            }
+            Some(
+                ConnectError::HostKeyRejected { presented }
+                | ConnectError::HostKeyUndecided { presented },
+            ) => {
+                state.stages[0].status = HostTestStageStatus::Passed;
+                state.stages[1].status = HostTestStageStatus::Warning;
+                state.stages[1].detail = Some(copy::fill(
+                    wb.host_test_host_key_new,
+                    &[("fingerprint", presented.fingerprint.as_str())],
+                ));
+                state.stages[2].status = HostTestStageStatus::Skipped;
+            }
+            Some(
+                ConnectError::HostKeyUnsupported { .. }
+                | ConnectError::StrictPostQuantumRequired { .. },
+            ) => {
+                state.stages[0].status = HostTestStageStatus::Passed;
+                state.stages[1].status = HostTestStageStatus::Failed;
+                state.stages[1].detail = Some(failure.to_string());
+                state.stages[2].status = HostTestStageStatus::Skipped;
+            }
+            Some(
+                ConnectError::AuthRejected
+                | ConnectError::PostQuantumKeyRejected { .. }
+                | ConnectError::AuthChallengeCancelled
+                | ConnectError::AuthChallengeTimedOut
+                | ConnectError::KeyUnreadable { .. }
+                | ConnectError::KeyEncrypted { .. }
+                | ConnectError::KeyDecryptFailed { .. }
+                | ConnectError::KeyInvalid { .. }
+                | ConnectError::AgentUnavailable { .. }
+                | ConnectError::AgentHasNoIdentity { .. }
+                | ConnectError::AgentSignFailed { .. },
+            ) => {
+                state.stages[0].status = HostTestStageStatus::Passed;
+                state.stages[1].status = HostTestStageStatus::Passed;
+                state.stages[2].status = HostTestStageStatus::Failed;
+                state.stages[2].detail = Some(failure.to_string());
+            }
+            _ => {
+                state.stages[0].status = HostTestStageStatus::Failed;
+                state.stages[0].detail = Some(failure.to_string());
+                state.stages[1].status = HostTestStageStatus::Skipped;
+                state.stages[2].status = HostTestStageStatus::Skipped;
+            }
+        }
+        state.outcome = HostTestOutcome::Failed;
+        state.summary = wb.host_test_failed.to_owned();
+        state.task = None;
+        cx.notify();
+    }
+
+    /// Runs a non-destructive RDP or VNC probe via `shellune_desktop::probe`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_desktop_connection_test(
+        &mut self,
+        protocol: ProtocolKind,
+        id: HostId,
+        address: String,
+        port: u16,
+        user: Option<String>,
+        domain: Option<String>,
+        typed_secret: Option<SecretString>,
+        credential_id: Option<shellune_core::CredentialId>,
+        remembers_secret: bool,
+        reject_untrusted: bool,
+        vnc_security: VncSecurity,
+        proxy: Option<shellune_core::ProxyConfig>,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let test_id = self.next_host_test_id;
+        self.next_host_test_id = self.next_host_test_id.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = HostTestState::new(test_id, wb, Arc::clone(&cancel));
+
+        // Resolve password read-only (typed draft > vault credential > saved secret).
+        let password: Option<String> = if let Some(secret) = typed_secret {
+            Some(secret.expose().to_owned())
+        } else if let Some(cred_id) = credential_id {
+            self.security
+                .content()
+                .and_then(|v| v.credential(cred_id))
+                .and_then(|r| r.secret())
+                .map(|s| s.expose().to_owned())
+        } else if remembers_secret {
+            self.remembered_secret(id, true, cx)
+                .ok()
+                .flatten()
+                .map(|s| s.expose().to_owned())
+        } else {
+            None
+        };
+
+        // Read-only pin check from TrustStore.
+        let saved_pin = self
+            .trust
+            .desktop_certificate(protocol.label(), &address, port)
+            .ok()
+            .flatten();
+        let allowed_pin = if reject_untrusted {
+            None
+        } else {
+            saved_pin.clone()
+        };
+
+        // Optional proxy bridge (dropped automatically when test finishes/cancels).
+        let proxy_bridge = if let Some(proxy_cfg) = proxy {
+            let proxy_secret = proxy_cfg.credential_id().and_then(|cid| {
+                self.security
+                    .content()
+                    .and_then(|v| v.credential(cid))
+                    .and_then(|r| r.secret())
+                    .cloned()
+            });
+            match crate::app::proxy_bridge::ProxyBridge::open(
+                crate::app::proxy_bridge::BridgeRoute {
+                    proxy: proxy_cfg,
+                    secret: proxy_secret,
+                    target_host: address.clone(),
+                    target_port: port,
+                    timeout: HOST_TEST_TIMEOUT,
+                    dials: 1,
+                },
+            ) {
+                Ok(bridge) => Some(bridge),
+                Err(error) => {
+                    state.outcome = HostTestOutcome::Failed;
+                    state.stages[0].status = HostTestStageStatus::Failed;
+                    state.stages[0].detail = Some(error.to_string());
+                    state.stages[1].status = HostTestStageStatus::Skipped;
+                    state.stages[2].status = HostTestStageStatus::Skipped;
+                    state.summary = wb.host_test_failed.to_owned();
+                    self.host_test_state = Some(state);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let desktop_proto = match protocol {
+            ProtocolKind::Rdp => shellune_desktop::Protocol::Rdp,
+            _ => shellune_desktop::Protocol::Vnc,
+        };
+        let mut req = shellune_desktop::ProbeRequest::new(desktop_proto, address, port);
+        req.dial_override = proxy_bridge
+            .as_ref()
+            .map(crate::app::proxy_bridge::ProxyBridge::address);
+        req.user = user;
+        req.password = password;
+        req.domain = domain;
+        req.certificate_pin = allowed_pin;
+        req.vnc_security = match vnc_security {
+            VncSecurity::Automatic => shellune_desktop::VncSecurity::DEFAULT,
+            VncSecurity::EncryptedOnly => {
+                shellune_desktop::VncSecurity::TLS.with(shellune_desktop::VncSecurity::VENCRYPT)
+            }
+        };
+        req.timeout = HOST_TEST_TIMEOUT;
+
+        let mut handle = shellune_desktop::probe(req);
+        let cancel_loop = Arc::clone(&cancel);
+        let had_pin = saved_pin.is_some();
+
+        let task = cx.spawn(async move |this, cx| {
+            let bridge = proxy_bridge;
+            loop {
+                if cancel_loop.load(Ordering::Relaxed) {
+                    handle.cancel();
+                    drop(bridge);
+                    return;
+                }
+                if let Some(outcome) = handle.try_recv() {
+                    let proxy_err = bridge
+                        .as_ref()
+                        .and_then(crate::app::proxy_bridge::ProxyBridge::failure)
+                        .map(|err| err.to_string());
+                    drop(bridge);
+                    let _ = this.update(cx, |view, cx| {
+                        view.finish_desktop_host_test(test_id, outcome, proxy_err, had_pin, cx);
+                    });
+                    return;
+                }
+                cx.background_executor()
+                    .timer(HOST_TEST_POLL_INTERVAL)
+                    .await;
+            }
+        });
+        state.task = Some(task);
+        self.host_test_state = Some(state);
+        cx.notify();
+    }
+
+    fn finish_desktop_host_test(
+        &mut self,
+        test_id: u64,
+        outcome: shellune_desktop::ProbeOutcome,
+        proxy_err: Option<String>,
+        had_pin: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.host_test_state.as_mut() else {
+            return;
+        };
+        if state.id != test_id {
+            return;
+        }
+        let wb = workbench_ux_for(self.workspace.locale());
+        if outcome.succeeded() {
+            state.stages[0].status = HostTestStageStatus::Passed;
+            state.stages[1].status = HostTestStageStatus::Passed;
+            if !outcome.security_summary.is_empty() {
+                state.stages[1].detail = Some(outcome.security_summary);
+            }
+            state.stages[2].status = HostTestStageStatus::Passed;
+            state.outcome = HostTestOutcome::Passed;
+            state.summary = wb.host_test_passed.to_owned();
+        } else if outcome.failure == shellune_desktop::Failure::Cancelled {
+            state.outcome = HostTestOutcome::Cancelled;
+            state.summary = wb.host_test_cancelled.to_owned();
+        } else {
+            match outcome.reached {
+                shellune_desktop::ProbeStage::Network => {
+                    state.stages[0].status = HostTestStageStatus::Failed;
+                    state.stages[0].detail = Some(proxy_err.unwrap_or(outcome.reason));
+                    state.stages[1].status = HostTestStageStatus::Skipped;
+                    state.stages[2].status = HostTestStageStatus::Skipped;
+                }
+                shellune_desktop::ProbeStage::Handshake => {
+                    state.stages[0].status = HostTestStageStatus::Passed;
+                    if outcome.failure == shellune_desktop::Failure::CertificateRejected {
+                        let fp = outcome
+                            .untrusted_certificate
+                            .as_ref()
+                            .map(|c| c.fingerprint.as_str())
+                            .unwrap_or("unknown");
+                        state.stages[1].status = if had_pin {
+                            HostTestStageStatus::Failed
+                        } else {
+                            HostTestStageStatus::Warning
+                        };
+                        state.stages[1].detail = Some(copy::fill(
+                            if had_pin {
+                                wb.host_test_cert_changed
+                            } else {
+                                wb.host_test_cert_untrusted
+                            },
+                            &[("fingerprint", fp)],
+                        ));
+                    } else {
+                        state.stages[1].status = HostTestStageStatus::Failed;
+                        state.stages[1].detail = Some(outcome.reason);
+                    }
+                    state.stages[2].status = HostTestStageStatus::Skipped;
+                }
+                shellune_desktop::ProbeStage::Authentication
+                | shellune_desktop::ProbeStage::Complete => {
+                    state.stages[0].status = HostTestStageStatus::Passed;
+                    state.stages[1].status = HostTestStageStatus::Passed;
+                    if !outcome.security_summary.is_empty() {
+                        state.stages[1].detail = Some(outcome.security_summary);
+                    }
+                    state.stages[2].status = HostTestStageStatus::Failed;
+                    state.stages[2].detail = Some(outcome.reason);
+                }
+            }
+            state.outcome = HostTestOutcome::Failed;
+            state.summary = wb.host_test_failed.to_owned();
+        }
+        state.task = None;
+        cx.notify();
+    }
+
+    /// Runs a non-destructive Serial probe: lists ports and briefly opens/closes the device.
+    fn start_serial_connection_test(
+        &mut self,
+        config: shellune_core::SerialConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let test_id = self.next_host_test_id;
+        self.next_host_test_id = self.next_host_test_id.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = HostTestState::new(test_id, wb, Arc::clone(&cancel));
+        state.stages[2].status = HostTestStageStatus::Skipped;
+
+        let cancel_loop = Arc::clone(&cancel);
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if cancel_loop.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    let _ports = shellune_serial::list_ports();
+                    let record = ConnectionRecord::Serial(config);
+                    let Some(target) = crate::app::serial::SerialTarget::of_record(&record) else {
+                        return Err("invalid serial target".to_owned());
+                    };
+                    match crate::app::serial::SerialLink::open_for(&target, locale) {
+                        Ok(link) => {
+                            // Close immediately; never open a terminal or run login scripts.
+                            drop(link);
+                            Ok(true)
+                        }
+                        Err(err) => Err(err),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(state) = view.host_test_state.as_mut() else {
+                    return;
+                };
+                if state.id != test_id {
+                    return;
+                }
+                let wb = workbench_ux_for(view.workspace.locale());
+                match result {
+                    Ok(false) => {
+                        state.outcome = HostTestOutcome::Cancelled;
+                        state.summary = wb.host_test_cancelled.to_owned();
+                    }
+                    Ok(true) => {
+                        state.stages[0].status = HostTestStageStatus::Passed;
+                        state.stages[1].status = HostTestStageStatus::Passed;
+                        state.stages[2].status = HostTestStageStatus::Skipped;
+                        state.outcome = HostTestOutcome::Passed;
+                        state.summary = wb.host_test_passed.to_owned();
+                    }
+                    Err(err) => {
+                        state.stages[0].status = HostTestStageStatus::Failed;
+                        state.stages[0].detail = Some(err);
+                        state.stages[1].status = HostTestStageStatus::Skipped;
+                        state.stages[2].status = HostTestStageStatus::Skipped;
+                        state.outcome = HostTestOutcome::Failed;
+                        state.summary = wb.host_test_failed.to_owned();
+                    }
+                }
+                state.task = None;
+                cx.notify();
+            });
+        });
+        state.task = Some(task);
+        self.host_test_state = Some(state);
+        cx.notify();
+    }
+
+    /// Runs a non-destructive Telnet probe (direct or through jump chain), closing
+    /// immediately on connect without running any login script or triggers.
+    fn start_telnet_connection_test(
+        &mut self,
+        config: shellune_core::TelnetConfig,
+        cx: &mut Context<Self>,
+    ) {
+        let locale = self.workspace.locale();
+        let wb = workbench_ux_for(locale);
+        let test_id = self.next_host_test_id;
+        self.next_host_test_id = self.next_host_test_id.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut state = HostTestState::new(test_id, wb, Arc::clone(&cancel));
+        state.stages[2].status = HostTestStageStatus::Skipped;
+
+        let mut request = shellune_telnet::ConnectRequest::new(
+            config.address().to_owned(),
+            config.port().get(),
+            shellune_telnet::PtySize::new(80, 24),
+        );
+        if let Some(proxy) = config.proxy() {
+            let secret = proxy.credential_id().and_then(|cid| {
+                self.security
+                    .content()
+                    .and_then(|v| v.credential(cid))
+                    .and_then(|r| r.secret())
+                    .cloned()
+            });
+            request = request.with_proxy(proxy.clone(), secret);
+        }
+
+        let mut attempt = if config.jumps().is_empty() {
+            crate::app::telnet::TelnetAttempt::direct(&config, request, locale)
+        } else {
+            let Some((hops, target_id)) =
+                crate::app::telnet::jump_chain(&config, self.book.hosts())
+            else {
+                state.outcome = HostTestOutcome::Failed;
+                state.stages[0].status = HostTestStageStatus::Failed;
+                state.stages[0].detail = Some(copy::telnet_for(locale).jump_missing.to_owned());
+                state.stages[1].status = HostTestStageStatus::Skipped;
+                state.summary = wb.host_test_failed.to_owned();
+                self.host_test_state = Some(state);
+                cx.notify();
+                return;
+            };
+            let Some(target_host) = hops.iter().find(|h| h.id() == target_id).cloned() else {
+                state.outcome = HostTestOutcome::Failed;
+                state.stages[0].status = HostTestStageStatus::Failed;
+                state.stages[0].detail = Some(copy::telnet_for(locale).jump_missing.to_owned());
+                state.stages[1].status = HostTestStageStatus::Skipped;
+                state.summary = wb.host_test_failed.to_owned();
+                self.host_test_state = Some(state);
+                cx.notify();
+                return;
+            };
+            let chain_draft = ChainDraft::prepare(&hops, &target_host)
+                .with_connection_defaults(self.connection_defaults())
+                .with_security_profile(self.ssh_security_profile());
+            match self.start_telnet_jump_chain_for_test(chain_draft, cx) {
+                Ok(chain) => crate::app::telnet::TelnetAttempt::through_chain(
+                    &config,
+                    chain,
+                    &hops,
+                    shellune_telnet::PtySize::new(80, 24),
+                    locale,
+                ),
+                Err(reason) => {
+                    state.outcome = HostTestOutcome::Failed;
+                    state.stages[0].status = HostTestStageStatus::Failed;
+                    state.stages[0].detail = Some(reason);
+                    state.stages[1].status = HostTestStageStatus::Skipped;
+                    state.summary = wb.host_test_failed.to_owned();
+                    self.host_test_state = Some(state);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let cancel_loop = Arc::clone(&cancel);
+        let deadline = Instant::now() + HOST_TEST_TIMEOUT;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                if cancel_loop.load(Ordering::Relaxed) {
+                    drop(attempt);
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    drop(attempt);
+                    let _ = this.update(cx, |view, cx| {
+                        view.finish_host_test_timeout(test_id, cx);
+                    });
+                    return;
+                }
+                match attempt.poll() {
+                    crate::app::telnet::AttemptOutcome::Pending => {}
+                    crate::app::telnet::AttemptOutcome::Connected(link, _) => {
+                        // Drop immediately; never open a tab or run login scripts.
+                        drop(link);
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(s) = view.host_test_state.as_mut()
+                                && s.id == test_id
+                            {
+                                let wb = workbench_ux_for(view.workspace.locale());
+                                s.stages[0].status = HostTestStageStatus::Passed;
+                                s.stages[1].status = HostTestStageStatus::Passed;
+                                s.stages[2].status = HostTestStageStatus::Skipped;
+                                s.outcome = HostTestOutcome::Passed;
+                                s.summary = wb.host_test_passed.to_owned();
+                                s.task = None;
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                    crate::app::telnet::AttemptOutcome::Failed(reason) => {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(s) = view.host_test_state.as_mut()
+                                && s.id == test_id
+                            {
+                                let wb = workbench_ux_for(view.workspace.locale());
+                                s.stages[0].status = HostTestStageStatus::Failed;
+                                s.stages[0].detail = Some(reason);
+                                s.stages[1].status = HostTestStageStatus::Skipped;
+                                s.stages[2].status = HostTestStageStatus::Skipped;
+                                s.outcome = HostTestOutcome::Failed;
+                                s.summary = wb.host_test_failed.to_owned();
+                                s.task = None;
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                }
+                cx.background_executor()
+                    .timer(HOST_TEST_POLL_INTERVAL)
+                    .await;
+            }
+        });
+        state.task = Some(task);
+        self.host_test_state = Some(state);
+        cx.notify();
+    }
+
+    fn start_telnet_jump_chain_for_test(
+        &mut self,
+        mut draft: ChainDraft,
+        cx: &mut Context<Self>,
+    ) -> Result<shellune_ssh::ChainSession, String> {
+        let strings = copy::telnet_for(self.workspace.locale());
+        if let Some(fault) = draft.fault() {
+            return Err(fault.to_owned());
+        }
+        let trust = self.effective_trust();
+        for id in draft.order().to_vec() {
+            let Some(host) = draft.host(id).cloned() else {
+                return Err(strings.jump_missing.to_owned());
+            };
+            let secret = self.saved_secret(&host, cx)?;
+            let Some(auth) = remote::stored_auth(&host, secret.as_ref(), self.security.content())
+            else {
+                return Err(strings.jump_needs_sign_in.replace("{name}", host.name()));
+            };
+            let known = remote::known_host_key(&trust, &host);
+            if matches!(known, shellune_ssh::KnownHostKey::Unknown) {
+                return Err(strings.jump_untrusted.replace("{name}", host.name()));
+            }
+            let profile = host.effective_security_profile(self.ssh_security_profile());
+            draft.push_auth(
+                shellune_ssh::HopAuth::new(id, auth, known)
+                    .with_known_keys(remote::known_host_keys(&trust, &host))
+                    .with_security_profile(profile),
+            );
+        }
+        if let Some(credential) = draft.proxy_credential() {
+            let secret = self
+                .security
+                .content()
+                .and_then(|vault| vault.credential(credential))
+                .and_then(|record| record.secret())
+                .cloned();
+            match secret {
+                Some(secret) => draft.set_proxy_secret(secret),
+                None => {
+                    return Err(copy::proxy_for(self.workspace.locale())
+                        .credential_unavailable
+                        .to_owned());
+                }
+            }
+        }
+        let Some(request) = draft.into_request(shellune_ssh::PtySize::new(80, 24)) else {
+            return Err(strings.jump_missing.to_owned());
+        };
+        Ok(shellune_ssh::ChainSession::connect(request.without_shell()))
+    }
+
+    fn finish_host_test_timeout(&mut self, test_id: u64, cx: &mut Context<Self>) {
+        let Some(state) = self.host_test_state.as_mut() else {
+            return;
+        };
+        if state.id != test_id {
+            return;
+        }
+        let wb = workbench_ux_for(self.workspace.locale());
+        for stage in &mut state.stages {
+            if stage.status == HostTestStageStatus::Running {
+                stage.status = HostTestStageStatus::Failed;
+                stage.detail = Some("Timed out waiting for response".to_owned());
+            } else if stage.status == HostTestStageStatus::Pending {
+                stage.status = HostTestStageStatus::Skipped;
+            }
+        }
+        state.outcome = HostTestOutcome::Failed;
+        state.summary = wb.host_test_failed.to_owned();
+        state.task = None;
+        cx.notify();
+    }
+
+    /// Renders the staged Test Connection diagnostics card above the modal footer (R3).
+    fn host_test_result_card(&self, prefix: &'static str, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.host_test_state.as_ref()?;
+        let metrics = self.metrics();
+        let wb = workbench_ux_for(self.workspace.locale());
+        let tone = match state.outcome {
+            HostTestOutcome::Running => Tone::Accent,
+            HostTestOutcome::Passed => Tone::Positive,
+            HostTestOutcome::Failed => Tone::Danger,
+            HostTestOutcome::Cancelled => Tone::Neutral,
+        };
+        let mut card = components::banner(tone, metrics)
+            .w_full()
+            .flex_col()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .debug_selector(move || format!("{prefix}.editor.test.result"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(state.summary.clone())),
+                    )
+                    .when(state.outcome == HostTestOutcome::Running, |row| {
+                        row.child(
+                            components::compact_button(
+                                wb.host_test_cancel,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!("{prefix}.editor.test.cancel")))
+                            .debug_selector(move || format!("{prefix}.editor.test.cancel"))
+                            .min_h(metrics.hit_target())
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    this.cancel_host_connection_test_with_status(cx);
+                                },
+                            )),
+                        )
+                    }),
+            );
+
+        for (idx, stage) in state.stages.iter().enumerate() {
+            let (status_label, status_tone) = match stage.status {
+                HostTestStageStatus::Pending => (wb.host_test_status_pending, Tone::Neutral),
+                HostTestStageStatus::Running => (wb.host_test_status_running, Tone::Accent),
+                HostTestStageStatus::Passed => (wb.host_test_status_ok, Tone::Positive),
+                HostTestStageStatus::Warning => (wb.host_test_status_warn, Tone::Warning),
+                HostTestStageStatus::Failed => (wb.host_test_status_failed, Tone::Danger),
+                HostTestStageStatus::Skipped => (wb.host_test_status_skipped, Tone::Neutral),
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space(spacing::HALF))
+                    .debug_selector(move || format!("{prefix}.editor.test.stage.{idx}"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.space(spacing::HAIRLINE))
+                                    .child(components::status_dot(status_tone, metrics))
+                                    .child(
+                                        div()
+                                            .text_size(metrics.caption_size())
+                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                            .child(stage.label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(status_tone.text())
+                                    .child(status_label),
+                            ),
+                    )
+                    .when_some(stage.detail.clone(), |col, detail| {
+                        col.child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .child(SharedString::from(detail)),
+                        )
+                    }),
+            );
+        }
+
+        card = card.child(
+            div()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(wb.host_test_non_destructive_note),
+        );
+        Some(card)
+    }
+
+    /// Footer Test Connection / Cancel Test button shared across SSH and non-SSH editors (R3).
+    fn host_test_footer_button(
+        &self,
+        prefix: &'static str,
+        for_ssh: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
-        let ux = copy::ux();
-        let open = self.host_advanced;
-        let keyed = self.host_advanced_focus.is_focused(window);
-        components::disclosure(open, ux.host_advanced_title, ux.host_advanced_hint, metrics)
-            .when(keyed, |row| {
-                row.border_color(theme::swatch(palette::ACCENT))
-            })
-            .track_focus(&self.host_advanced_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.host_advanced_key(event, window, cx);
-            }))
-            .id("hosts.advanced")
-            .debug_selector(|| "hosts.advanced".to_owned())
-            .when(draft.has_advanced(), |row| {
-                row.child(components::chip(
-                    ux.host_advanced_in_use,
-                    Tone::Accent,
-                    metrics,
-                ))
-            })
-            .on_click(cx.listener(|this, _event, window, cx| {
-                window.focus(&this.host_advanced_focus);
-                this.toggle_host_advanced(cx);
-            }))
+        let wb = workbench_ux_for(self.workspace.locale());
+        let running = self
+            .host_test_state
+            .as_ref()
+            .is_some_and(|s| s.outcome == HostTestOutcome::Running);
+        let selector = format!("{prefix}.editor.test");
+        components::icon_label_button(
+            if running { Icon::Close } else { Icon::Plug },
+            if running {
+                wb.host_test_cancel
+            } else {
+                wb.host_test_button
+            },
+            Variant::Ghost,
+            metrics,
+        )
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .h(metrics.control_height())
+        .min_h(metrics.hit_target())
+        .tooltip(components::tooltip(wb.host_test_non_destructive_note))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            if running {
+                this.cancel_host_connection_test_with_status(cx);
+            } else {
+                this.start_host_connection_test(for_ssh, cx);
+            }
+        }))
     }
 
     /// The choice of the protocol this host's transfers start with (R10).
@@ -2939,20 +4645,59 @@ impl ShelluneView {
         let editing = draft.editing().is_some();
 
         let ux = copy::ux();
+        let wb = workbench_ux_for(self.workspace.locale());
         let group = |icon: Icon, title: &'static str| components::form_group(icon, title, metrics);
 
-        // What a person needs to reach a server comes first - where, who, how - and
-        // only that is required. Each part is a titled group of its own (ADR-7):
-        // where and who, then how to sign in; everything a first host never needs
-        // folds away under one line that says what is inside, and opens as a group
-        // per subject - the route, the startup command, transfers, X11, keepalive.
-        // The dialog's own body scrolls; this column only lays the form out.
+        // Count configured non-default options per tab to show subtle badge counts.
+        let auth_count = usize::from(draft.auth() != AuthMethodKind::Auto)
+            + usize::from(draft.security_profile().is_some())
+            + usize::from(draft.forward_agent())
+            + usize::from(draft.x11() != X11Forwarding::Off);
+        let network_count = draft.jumps().len()
+            + usize::from(draft.proxy().is_set())
+            + usize::from(!draft.text(HostField::ProxyCommand).trim().is_empty())
+            + usize::from(draft.connection().choice() != ConnectionChoice::Inherit)
+            + usize::from(draft.auto_reconnect().is_some())
+            + usize::from(draft.protocol() != TransferProtocol::Sftp);
+        let automation_count =
+            usize::from(!draft.text(HostField::StartupCommand).trim().is_empty())
+                + usize::from(!draft.shell_integration())
+                + draft.login_script().len()
+                + draft.triggers().len();
+
+        let tabs_bar = self.editor_tab_bar(
+            "hosts.editor.tabs",
+            HostEditorTab::ALL
+                .into_iter()
+                .map(|tab| {
+                    let count = match tab {
+                        HostEditorTab::General => 0,
+                        HostEditorTab::AuthSecurity => auth_count,
+                        HostEditorTab::NetworkJump => network_count,
+                        HostEditorTab::Automation => automation_count,
+                    };
+                    (tab, tab.selector(), tab.label(wb), count)
+                })
+                .collect(),
+            self.host_editor_tab,
+            |this, tab, cx| {
+                if this.host_editor_tab != tab {
+                    this.host_editor_tab = tab;
+                    this.jump_picker = None;
+                    this.host_body_scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .py(metrics.scale(spacing::BASE))
+            .gap(metrics.space(spacing::SNUG))
+            .px(metrics.space(spacing::LOOSE))
+            .py(metrics.space(spacing::BASE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter"
                     && event.keystroke.modifiers.number_of_modifiers() == 1
@@ -2962,74 +4707,111 @@ impl ShelluneView {
                     this.save_and_connect(cx);
                     return;
                 }
+                if this.handle_tag_chip_backspace(true, event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.handle_group_picker_key(true, event, window, cx) {
                     cx.stop_propagation();
                 }
             }));
-        // A new record may be of another protocol. The chooser is here so the form the
-        // user sees is always the one the chosen protocol really has (R2, R18); a saved
-        // host keeps the protocol it was saved with, so editing never shows it.
         if !editing {
             body = body.child(self.protocol_chooser(ProtocolKind::Ssh, cx));
         }
-        body = body
-            .child(
-                group(Icon::Server, ux.host_group_basic)
-                    .debug_selector(|| "hosts.group.basic".to_owned())
-                    // Where and who on one line, the way it is written - user, host,
-                    // port - and stacked when the dialog is too narrow for the three.
+        body = body.child(tabs_bar);
+
+        let tags_invalid = self.invalid_host_fields.contains(&Ok(HostField::Tags));
+        let tags_problem = (self.last_invalid_host_field == Some(Ok(HostField::Tags)))
+            .then(|| {
+                self.hosts
+                    .message()
+                    .filter(|m| m.failed())
+                    .map(|m| m.text().to_owned())
+            })
+            .flatten();
+
+        match self.host_editor_tab {
+            HostEditorTab::General => {
+                body = body.child(
+                    group(Icon::Server, ux.host_group_basic)
+                        .debug_selector(|| "hosts.group.basic".to_owned())
+                        .child(
+                            components::form_row(metrics)
+                                .child(self.dialog_field(fields, HostField::Address, None, 0.5))
+                                .child(self.dialog_field(fields, HostField::Port, None, 0.18))
+                                .child(self.dialog_field(fields, HostField::User, None, 0.32)),
+                        )
+                        .child(
+                            components::form_row(metrics)
+                                .child(self.dialog_field(
+                                    fields,
+                                    HostField::Name,
+                                    Some(ux.host_name_optional),
+                                    0.5,
+                                ))
+                                .child(self.dialog_field_with(
+                                    fields,
+                                    HostField::Group,
+                                    Some(ux.host_group_optional),
+                                    0.5,
+                                    self.group_dropdown("hosts", true, window, cx),
+                                )),
+                        )
+                        .child(self.tag_chips_editor(
+                            "hosts",
+                            true,
+                            fields.tags.clone(),
+                            tags_invalid,
+                            tags_problem,
+                            window,
+                            cx,
+                        )),
+                );
+            }
+            HostEditorTab::AuthSecurity => {
+                body = body
                     .child(
-                        components::form_row(metrics)
-                            .child(self.dialog_field(fields, HostField::Address, None, 0.5))
-                            .child(self.dialog_field(fields, HostField::Port, None, 0.18))
-                            .child(self.dialog_field(fields, HostField::User, None, 0.32)),
+                        group(Icon::Key, strings.host_auth_title)
+                            .debug_selector(|| "hosts.group.auth".to_owned())
+                            .child(self.sign_in_fields(fields, &draft, cx)),
                     )
                     .child(
-                        components::form_row(metrics)
-                            .child(self.dialog_field(
-                                fields,
-                                HostField::Name,
-                                Some(ux.host_name_optional),
-                                0.34,
-                            ))
-                            .child(self.dialog_field_with(
-                                fields,
-                                HostField::Group,
-                                Some(ux.host_group_optional),
-                                0.33,
-                                self.group_dropdown("hosts", true, window, cx),
-                            ))
-                            .child(
-                                self.dialog_field(fields, HostField::Tags, None, 0.33)
-                                    .id("hosts.field.tags.cell")
-                                    .tooltip(components::tooltip(
-                                        copy::terminal_ops_ux::terminal_ops_ux_for(
-                                            self.workspace.locale(),
-                                        )
-                                        .host_tags_hint,
-                                    )),
-                            ),
-                    ),
-            )
-            .child(
-                group(Icon::Key, strings.host_auth_title)
-                    .debug_selector(|| "hosts.group.auth".to_owned())
-                    .child(self.sign_in_fields(fields, &draft, cx)),
-            )
-            .child(self.advanced_toggle(&draft, window, cx));
-
-        if self.host_advanced {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.scale(spacing::SNUG))
-                    .debug_selector(|| "hosts.advanced.body".to_owned())
+                        group(Icon::Lock, self.security_strings().ssh_profile_title)
+                            .debug_selector(|| "hosts.group.security_profile".to_owned())
+                            .child(self.ssh_security_profile_section(&draft, metrics, cx)),
+                    )
+                    .child(
+                        group(Icon::Key, strings.agent_forward_label)
+                            .debug_selector(|| "hosts.group.agent_forward".to_owned())
+                            .child(self.agent_forward_section(&draft, metrics, strings, cx)),
+                    )
+                    .child(
+                        group(Icon::Monitor, strings.x11_label)
+                            .debug_selector(|| "hosts.group.x11".to_owned())
+                            .child(self.x11_section(&draft, metrics, strings, cx)),
+                    );
+            }
+            HostEditorTab::NetworkJump => {
+                body = body
                     .child(
                         group(Icon::Forward, ux.host_group_route)
                             .debug_selector(|| "hosts.group.route".to_owned())
                             .child(self.jump_section(fields, &draft, window, cx)),
                     )
+                    .child(
+                        group(Icon::Clock, ux.host_connection_title)
+                            .debug_selector(|| "hosts.group.keepalive".to_owned())
+                            .child(self.connection_section(&draft, metrics, cx))
+                            .child(self.ssh_auto_reconnect_section(&draft, metrics, cx)),
+                    )
+                    .child(
+                        group(Icon::Transfer, ux.host_group_transfer)
+                            .debug_selector(|| "hosts.group.transfer".to_owned())
+                            .child(self.copy_protocol_section(&draft, metrics, strings, cx)),
+                    );
+            }
+            HostEditorTab::Automation => {
+                body = body
                     .child(
                         group(Icon::Terminal, strings.host_startup_label)
                             .debug_selector(|| "hosts.group.startup".to_owned())
@@ -3055,37 +4837,9 @@ impl ShelluneView {
                         .debug_selector(|| "hosts.group.shell_integration".to_owned())
                         .child(self.shell_integration_section(&draft, metrics, cx)),
                     )
-                    .child(
-                        group(Icon::Transfer, ux.host_group_transfer)
-                            .debug_selector(|| "hosts.group.transfer".to_owned())
-                            .child(self.copy_protocol_section(&draft, metrics, strings, cx)),
-                    )
-                    .child(
-                        group(Icon::Monitor, strings.x11_label)
-                            .debug_selector(|| "hosts.group.x11".to_owned())
-                            .child(self.x11_section(&draft, metrics, strings, cx)),
-                    )
-                    .child(
-                        group(Icon::Key, strings.agent_forward_label)
-                            .debug_selector(|| "hosts.group.agent_forward".to_owned())
-                            .child(self.agent_forward_section(&draft, metrics, strings, cx)),
-                    )
-                    .child(
-                        group(Icon::Lock, self.security_strings().ssh_profile_title)
-                            .debug_selector(|| "hosts.group.security_profile".to_owned())
-                            .child(self.ssh_security_profile_section(&draft, metrics, cx))
-                            .child(self.ssh_auto_reconnect_section(&draft, metrics, cx)),
-                    )
-                    .child(
-                        group(Icon::Clock, ux.host_connection_title)
-                            .debug_selector(|| "hosts.group.keepalive".to_owned())
-                            .child(self.connection_section(&draft, metrics, cx)),
-                    )
-                    // What the session does once it is up: answer its sign-in, and
-                    // watch its output (R3).
                     .child(self.login_script_section(super::automation::Scope::Host, cx))
-                    .child(self.triggers_section(super::automation::Scope::Host, cx)),
-            );
+                    .child(self.triggers_section(super::automation::Scope::Host, cx));
+            }
         }
 
         let refusal = self
@@ -3176,10 +4930,14 @@ impl ShelluneView {
         // A file that could not be read holds saving back: the form says so above
         // its buttons and offers to read it again (R7).
         let guard = self.data_guard_banner("hosts.guard.form", cx);
+        let test_card = self.host_test_result_card("hosts", cx);
         let footer = components::modal_footer(metrics)
             .children(discard_banner)
             .children(guard)
+            .children(test_card)
             .children(refusal.map(|refusal| refusal.w_full()))
+            .child(self.host_test_footer_button("hosts", true, cx))
+            .child(div().flex_1())
             .child(
                 self.text_button(
                     SharedString::from("hosts.cancel"),
@@ -3413,15 +5171,79 @@ impl ShelluneView {
         let strings = self.strings();
         let editing = draft.editing().is_some();
 
+        let wb = workbench_ux_for(self.workspace.locale());
+        let protocol = draft.protocol();
+        let available_tabs = ConnectionEditorTab::for_protocol(protocol);
+        let active_tab = if available_tabs.contains(&self.connection_editor_tab) {
+            self.connection_editor_tab
+        } else {
+            ConnectionEditorTab::General
+        };
+        let options_count = match protocol {
+            ProtocolKind::Rdp => {
+                usize::from(draft.certificate() != RdpCertificatePolicy::default())
+                    + usize::from(!draft.clipboard())
+                    + usize::from(draft.audio())
+                    + usize::from(
+                        !draft
+                            .text(ConnectionFormField::DriveFolder)
+                            .trim()
+                            .is_empty(),
+                    )
+            }
+            ProtocolKind::Vnc => {
+                usize::from(draft.security() != VncSecurity::default())
+                    + usize::from(!draft.clipboard())
+                    + usize::from(draft.audio())
+            }
+            ProtocolKind::Serial => {
+                usize::from(draft.parity() != SerialParity::default())
+                    + usize::from(draft.stop_bits() != SerialStopBits::default())
+                    + usize::from(draft.flow() != SerialFlow::default())
+                    + usize::from(draft.local_echo())
+            }
+            _ => 0,
+        };
+        let network_count = usize::from(draft.proxy().is_set()) + draft.jumps().len();
+        let automation_count = draft.login_script().len() + draft.triggers().len();
+
+        let tabs_bar = self.editor_tab_bar(
+            "connection.editor.tabs",
+            available_tabs
+                .iter()
+                .copied()
+                .map(|tab| {
+                    let count = match tab {
+                        ConnectionEditorTab::General => 0,
+                        ConnectionEditorTab::Options => options_count,
+                        ConnectionEditorTab::Network => network_count,
+                        ConnectionEditorTab::Automation => automation_count,
+                    };
+                    (tab, tab.selector(), tab.label(protocol, wb), count)
+                })
+                .collect(),
+            active_tab,
+            |this, tab, cx| {
+                if this.connection_editor_tab != tab {
+                    this.connection_editor_tab = tab;
+                    this.jump_picker = None;
+                    this.host_body_scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+            },
+            cx,
+        );
+
         // Two fields side by side that stack when the dialog is too narrow (ADR-7).
         let line = |left: Div, right: Div| components::form_row(metrics).child(left).child(right);
         // The dialog's own body scrolls; this column only lays the form out.
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .py(metrics.scale(spacing::BASE))
+            .gap(metrics.space(spacing::SNUG))
+            .px(metrics.space(spacing::LOOSE))
+            .py(metrics.space(spacing::BASE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter"
                     && event.keystroke.modifiers.number_of_modifiers() == 1
@@ -3429,6 +5251,10 @@ impl ShelluneView {
                 {
                     cx.stop_propagation();
                     this.save_and_connect_connection(cx);
+                    return;
+                }
+                if this.handle_tag_chip_backspace(false, event, window, cx) {
+                    cx.stop_propagation();
                     return;
                 }
                 if this.handle_group_picker_key(false, event, window, cx) {
@@ -3439,9 +5265,10 @@ impl ShelluneView {
         if !editing {
             body = body.child(self.protocol_chooser(draft.protocol(), cx));
         }
+        body = body.child(tabs_bar);
         // Telnet says what it is before anything is typed into it: everything a
         // session sends crosses the network as plain text (R6).
-        if draft.protocol() == ProtocolKind::Telnet {
+        if draft.protocol() == ProtocolKind::Telnet && active_tab == ConnectionEditorTab::General {
             body = body.child(
                 components::banner(Tone::Warning, metrics)
                     .debug_selector(|| "connection.telnet.warning".to_owned())
@@ -4151,6 +5978,35 @@ impl ShelluneView {
                     ));
                 }
                 ConnectionFormField::Group => {}
+                ConnectionFormField::Tags => {
+                    if let Some(tags_entity) = self
+                        .protocol_fields
+                        .as_ref()
+                        .map(|fields| fields.tags.clone())
+                    {
+                        let invalid = self
+                            .invalid_protocol_fields
+                            .contains(&ConnectionFormField::Tags);
+                        let problem = (self.last_invalid_protocol_field
+                            == Some(ConnectionFormField::Tags))
+                        .then(|| {
+                            self.hosts
+                                .message()
+                                .filter(|m| m.failed())
+                                .map(|m| m.text().to_owned())
+                        })
+                        .flatten();
+                        basic = basic.child(self.tag_chips_editor(
+                            "connection",
+                            false,
+                            tags_entity,
+                            invalid,
+                            problem,
+                            window,
+                            cx,
+                        ));
+                    }
+                }
                 // Where a desktop connection leaves this computer is a group of its
                 // own, after the protocol's options (R5).
                 ConnectionFormField::ProxyHost => {
@@ -4189,21 +6045,31 @@ impl ShelluneView {
                 ConnectionFormField::ProxyPort | ConnectionFormField::ProxyUser => {}
             }
         }
-        body = body.child(basic);
-        if has_options {
-            body = body.child(options);
-        }
-        if let Some(mut proxy_group) = proxy_group {
-            if draft.protocol() == ProtocolKind::Telnet {
-                proxy_group = proxy_group.child(self.telnet_jump_section(&draft, window, cx));
+        match active_tab {
+            ConnectionEditorTab::General => {
+                body = body.child(basic);
             }
-            body = body.child(proxy_group);
-        }
-        // A character session can answer its sign-in and watch its output (R3).
-        if draft.has_automation() {
-            body = body
-                .child(self.login_script_section(super::automation::Scope::Connection, cx))
-                .child(self.triggers_section(super::automation::Scope::Connection, cx));
+            ConnectionEditorTab::Options => {
+                if has_options {
+                    body = body.child(options);
+                }
+            }
+            ConnectionEditorTab::Network => {
+                if let Some(mut proxy_group) = proxy_group {
+                    if draft.protocol() == ProtocolKind::Telnet {
+                        proxy_group =
+                            proxy_group.child(self.telnet_jump_section(&draft, window, cx));
+                    }
+                    body = body.child(proxy_group);
+                }
+            }
+            ConnectionEditorTab::Automation => {
+                if draft.has_automation() {
+                    body = body
+                        .child(self.login_script_section(super::automation::Scope::Connection, cx))
+                        .child(self.triggers_section(super::automation::Scope::Connection, cx));
+                }
+            }
         }
 
         body = body.child(
@@ -4301,10 +6167,14 @@ impl ShelluneView {
         // A file that could not be read holds saving back: the form says so above
         // its buttons and offers to read it again (R7).
         let guard = self.data_guard_banner("connection.guard.form", cx);
+        let test_card = self.host_test_result_card("connection", cx);
         let footer = components::modal_footer(metrics)
             .children(discard_banner)
             .children(guard)
+            .children(test_card)
             .children(refusal.map(|refusal| refusal.w_full()))
+            .child(self.host_test_footer_button("connection", false, cx))
+            .child(div().flex_1())
             .child(
                 self.text_button(
                     SharedString::from("connection.cancel"),

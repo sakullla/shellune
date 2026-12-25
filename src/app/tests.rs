@@ -4060,8 +4060,8 @@ async fn a_host_inherits_switches_off_or_overrides_the_keepalive(cx: &mut TestAp
 
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
-    // These settings live under the folded "advanced" section.
-    click(cx, "hosts.advanced");
+    // Keepalive lives in the Network & Jump tab.
+    click(cx, "hosts.editor.tab.network");
     assert!(
         cx.debug_bounds("hosts.editor.connection").is_some(),
         "the host form offers the keepalive choice"
@@ -4110,6 +4110,7 @@ async fn a_host_inherits_switches_off_or_overrides_the_keepalive(cx: &mut TestAp
     // Override states the three numbers, and they reach the file.
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.network");
     click(cx, "hosts.editor.connection.override");
     assert!(
         cx.debug_bounds("hosts.connection.keepalive-interval")
@@ -4142,6 +4143,7 @@ async fn a_host_inherits_switches_off_or_overrides_the_keepalive(cx: &mut TestAp
     // A count of zero is refused in its field and the form stays open.
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.network");
     clear_field(cx, "hosts.connection.keepalive-misses", 1);
     type_into(cx, "hosts.connection.keepalive-misses", "0");
     assert!(
@@ -9966,6 +9968,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
         let (view, cx, dir) = dialog_view(cx, Vec::new());
         fill_new_host(cx);
         // These are about the password method, which is no longer the default.
+        click(cx, "hosts.editor.tab.auth");
         click(cx, "hosts.auth.remote.method.password");
         // Remembering is ticked by default.
         type_into(cx, "hosts.field.secret", "s3cret-pass");
@@ -9997,6 +10000,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
         let (view, cx, _dir) = dialog_view(cx, Vec::new());
         fill_new_host(cx);
         // These are about the password method, which is no longer the default.
+        click(cx, "hosts.editor.tab.auth");
         click(cx, "hosts.auth.remote.method.password");
         type_into(cx, "hosts.field.secret", "s3cret-pass");
         click(cx, "hosts.save");
@@ -10024,6 +10028,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
         let (view, cx, _dir) = dialog_view(cx, Vec::new());
         fill_new_host(cx);
         // These are about the password method, which is no longer the default.
+        click(cx, "hosts.editor.tab.auth");
         click(cx, "hosts.auth.remote.method.password");
         click(cx, "hosts.save");
         let host = cx
@@ -10048,6 +10053,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
         let (view, cx, _dir) = dialog_view(cx, Vec::new());
         fill_new_host(cx);
         // These are about the password method, which is no longer the default.
+        click(cx, "hosts.editor.tab.auth");
         click(cx, "hosts.auth.remote.method.password");
         type_into(cx, "hosts.field.secret", "first");
         click(cx, "hosts.save");
@@ -10057,6 +10063,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
 
         click(cx, "hosts.more.0");
         click(cx, "host.menu.edit");
+        click(cx, "hosts.editor.tab.auth");
         click(cx, "hosts.remember");
         click(cx, "hosts.save");
         assert_eq!(
@@ -10067,6 +10074,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
 
         click(cx, "hosts.more.0");
         click(cx, "host.menu.edit");
+        click(cx, "hosts.editor.tab.auth");
         click(cx, "hosts.remember");
         type_into(cx, "hosts.field.secret", "second");
         click(cx, "hosts.save");
@@ -10236,6 +10244,7 @@ async fn saving_a_remembered_password_fills_the_vault_and_no_host_entry(cx: &mut
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = remembered_window(cx, &dir, secrets.clone());
     fill_new_host(cx);
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "s3cret-pass");
     click(cx, "hosts.save");
@@ -10281,6 +10290,7 @@ async fn a_vault_that_cannot_be_saved_keeps_the_form_and_the_host_file(cx: &mut 
     faulty.deny_app = true;
     let (view, cx) = remembered_window(cx, &dir, Arc::new(faulty));
     fill_new_host(cx);
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "s3cret-pass");
     click(cx, "hosts.save");
@@ -10505,6 +10515,7 @@ async fn a_vault_save_that_fails_keeps_the_old_entry_and_still_connects(cx: &mut
 fn resave_first_host(cx: &mut VisualTestContext, password: &str) {
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.auth");
     type_into(cx, "hosts.field.secret", password);
     click(cx, "hosts.save");
     cx.run_until_parked();
@@ -10584,6 +10595,7 @@ async fn deleting_or_unticking_a_host_the_vault_holds_deletes_its_old_entry(
     // Untick the first host's "remember".
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.remember");
     click(cx, "hosts.save");
     cx.run_until_parked();
@@ -11094,7 +11106,7 @@ async fn the_jump_picker_narrows_by_name_or_address_and_adds_from_the_keyboard(
     let edge = id(&view, cx, "edge");
     click(cx, "hosts.more.3");
     click(cx, "host.menu.edit");
-    click(cx, "hosts.advanced");
+    click(cx, "hosts.editor.tab.network");
     // Nothing chosen yet: one line and the button, and no list until it is asked for.
     assert!(cx.debug_bounds("hosts.jump.add").is_some());
     assert!(cx.debug_bounds("hosts.jump.picker").is_none());
@@ -18596,6 +18608,7 @@ async fn closing_while_saves_are_held_writes_them_before_the_window_goes(cx: &mu
     // The password waits for the sync: a vault job never runs beside one (R4).
     toggle_favorite(&view, cx, alpha);
     fill_new_host(cx);
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "s3cret-pass");
     click(cx, "hosts.save");
@@ -21537,6 +21550,7 @@ async fn a_shared_password_is_edited_in_one_place_and_a_copy_changes_alone(
         clear_field(cx, "hosts.field.port", 2);
         type_into(cx, "hosts.field.port", "1");
         type_into(cx, "hosts.field.user", "deploy");
+        click(cx, "hosts.editor.tab.auth");
         click(cx, "hosts.auth.remote.method.password");
         click(cx, "hosts.auth.credential.0");
         click(cx, "hosts.save");
@@ -21646,6 +21660,7 @@ async fn rotating_a_key_moves_its_connections_and_keeps_the_old_key(cx: &mut Tes
     clear_field(cx, "hosts.field.port", 2);
     type_into(cx, "hosts.field.port", "1");
     type_into(cx, "hosts.field.user", "ada");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.managed-key");
     assert!(
         cx.debug_bounds("hosts.auth.managed.key.0").is_some(),
@@ -21748,6 +21763,7 @@ async fn deleting_a_referenced_key_shows_the_connections_and_needs_the_confirmat
     clear_field(cx, "hosts.field.port", 2);
     type_into(cx, "hosts.field.port", "1");
     type_into(cx, "hosts.field.user", "ada");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.managed-key");
     click(cx, "hosts.auth.managed.key.0");
     click(cx, "hosts.save");
@@ -21809,6 +21825,7 @@ async fn connecting_with_an_application_key_builds_the_attempt_from_the_vault(
     clear_field(cx, "hosts.field.port", 2);
     type_into(cx, "hosts.field.port", "1");
     type_into(cx, "hosts.field.user", "ada");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.managed-key");
     click(cx, "hosts.auth.managed.key.0");
     click(cx, "hosts.save");
@@ -21910,6 +21927,7 @@ async fn the_host_dialog_picks_an_application_key_and_a_shared_password(cx: &mut
     clear_field(cx, "hosts.field.port", 2);
     type_into(cx, "hosts.field.port", "1");
     type_into(cx, "hosts.field.user", "ada");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.managed-key");
     click(cx, "hosts.save");
     cx.run_until_parked();
@@ -21926,6 +21944,7 @@ async fn the_host_dialog_picks_an_application_key_and_a_shared_password(cx: &mut
     // The same host, moved onto the shared password of the vault.
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     assert!(
         cx.debug_bounds("hosts.auth.credential.0").is_some(),
@@ -22441,6 +22460,7 @@ async fn an_edit_made_while_a_vault_job_runs_is_kept_when_it_lands(cx: &mut Test
     clear_field(cx, "hosts.field.port", 2);
     type_into(cx, "hosts.field.port", "1");
     type_into(cx, "hosts.field.user", "ada");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.managed-key");
     click(cx, "hosts.auth.managed.key.0");
     click(cx, "hosts.save");
@@ -24475,15 +24495,15 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
     cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("hosts.auth.managed.missing").is_some(),
-        "Edit Host dialog warns when the bound vault key is missing"
-    );
-
     // 2. Inline key generation from SSH Host dialog: Escape closes ONLY the stacked vault dialog,
     //    and submitting auto-binds the new KeyId while preserving typed host fields!
     clear_field(cx, "hosts.field.name", "orphan-ssh".len());
     type_into(cx, "hosts.field.name", "healed-ssh");
+    click(cx, "hosts.editor.tab.auth");
+    assert!(
+        cx.debug_bounds("hosts.auth.managed.missing").is_some(),
+        "Edit Host dialog warns when the bound vault key is missing"
+    );
     click(cx, "hosts.auth.managed.generate");
     cx.run_until_parked();
     assert!(
@@ -24561,6 +24581,7 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
 
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.auth");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("hosts.auth.vault.locked").is_some()
@@ -24663,6 +24684,7 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
     cx.run_until_parked();
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
+    click(cx, "hosts.editor.tab.auth");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("hosts.auth.vault.locked").is_some()
@@ -25519,6 +25541,7 @@ async fn ssh_ephemeral_save_and_connect_dials_once_without_persisting_and_dialog
 
     // 2. SSH untick Remember password + Save & Connect dials immediately without secondary prompt or disk persistence.
     type_into(cx, "hosts.field.user", "deploy");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "burn-after-dial");
     click(cx, "hosts.remember");
@@ -25816,7 +25839,7 @@ async fn dialog_validation_targets_required_fields_clears_all_borders_and_aborte
             && view.read(app).hosts_state().message().is_none()
     }));
 
-    click(cx, "hosts.advanced");
+    click(cx, "hosts.editor.tab.network");
     click(cx, "hosts.editor.connection.override");
     clear_field(cx, "hosts.connection.keepalive-misses", 1);
     type_into(cx, "hosts.connection.keepalive-misses", "0");
@@ -25838,6 +25861,7 @@ async fn dialog_validation_targets_required_fields_clears_all_borders_and_aborte
     );
 
     // 5. Failed `commit_hosts` write during Save & Connect never stores an ephemeral SSH secret.
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "never-stored-on-disk-fail");
     click(cx, "hosts.remember");
@@ -25857,10 +25881,12 @@ async fn dialog_validation_targets_required_fields_clears_all_borders_and_aborte
 
     // 6. Aborting/cancelling a multi-hop Save & Connect on the jump hop clears the one-shot target secret
     //    so a subsequent connect asks for the target password instead of reusing the cancelled secret.
+    click(cx, "hosts.editor.tab.network");
     click(cx, "hosts.jump.add");
     click(cx, "hosts.jump.option.0");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
+    click(cx, "hosts.editor.tab.auth");
     type_into(cx, "hosts.field.secret", "one-shot-behind-jump");
     click(cx, "hosts.save_connect");
     cx.run_until_parked();
@@ -27827,6 +27853,7 @@ async fn vault_and_connection_modals_preserve_outer_focus_return_across_typing_v
     click(cx, "hosts.save");
     cx.run_until_parked();
     // Open stacked inline shared-credential dialog (`PendingVaultBind::SshSharedCredential`).
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     cx.run_until_parked();
     click(cx, "hosts.auth.credential.new");
@@ -28084,6 +28111,7 @@ async fn cold_start_local_shells_home_keyboard_loop_group_launcher_focus_and_inl
     clear_field(cx, "hosts.field.port", 2);
     type_into(cx, "hosts.field.port", "1");
     type_into(cx, "hosts.field.user", "ubuntu");
+    click(cx, "hosts.editor.tab.auth");
     click(cx, "hosts.auth.remote.method.password");
     type_into(cx, "hosts.field.secret", "leftover-password-not-used");
     click(cx, "hosts.remember");
@@ -31500,7 +31528,7 @@ async fn host_dialog_agent_forward_defaults_off_shows_warning_and_persists(
     click(cx, "hosts.new");
     type_into(cx, "hosts.field.address", "10.0.0.42");
     type_into(cx, "hosts.field.user", "deploy");
-    click(cx, "hosts.advanced");
+    click(cx, "hosts.editor.tab.auth");
     scroll_into_view(cx, "hosts.editor.body", "hosts.editor.agent_forward.on");
     assert!(
         cx.debug_bounds("hosts.editor.agent_forward").is_some(),
@@ -39204,7 +39232,7 @@ async fn t4_ssh_security_profile_settings_host_override_and_negotiated_security_
     cx.simulate_input("10.0.10.1");
     click(cx, "hosts.field.user");
     cx.simulate_input("admin");
-    click(cx, "hosts.advanced");
+    click(cx, "hosts.editor.tab.auth");
     assert!(
         cx.debug_bounds("hosts.editor.security_profile.inherit")
             .is_some()
@@ -42599,7 +42627,6 @@ async fn a_telnet_connection_is_made_in_its_form_with_the_warning_and_its_jump_h
         cx.debug_bounds("connection.telnet.warning").is_some(),
         "the Telnet form warns about clear text at its top"
     );
-    assert!(cx.debug_bounds("connection.telnet.jumps.empty").is_some());
     let fields = cx
         .update(|_window, app| {
             view.read(app)
@@ -42617,12 +42644,14 @@ async fn a_telnet_connection_is_made_in_its_form_with_the_warning_and_its_jump_h
     type_into(cx, "connection.field.address", "10.0.0.7");
     clear_field(cx, "connection.field.port", 2);
     type_into(cx, "connection.field.port", "2323");
-    // A hop is chosen through the picker the SSH form uses, not a wall of buttons.
+    // A hop is chosen through the picker in the Network & Jump tab.
+    click(cx, "connection.editor.tab.network");
+    assert!(cx.debug_bounds("connection.telnet.jumps.empty").is_some());
     click(cx, "connection.telnet.jump.add");
     click(cx, "connection.telnet.jump.option.0");
     assert!(cx.debug_bounds("connection.telnet.jump.0").is_some());
     // A press outside closes the picker; the form then saves.
-    click(cx, "connection.field.address");
+    click(cx, "connection.editor.tab.general");
     assert_eq!(jump_picker_state(&view, cx), None);
     click(cx, "connection.save");
     let saved = cx.update(|_window, app| {
@@ -42656,6 +42685,7 @@ async fn a_telnet_connection_is_made_in_its_form_with_the_warning_and_its_jump_h
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("connection.telnet.warning").is_some());
+    click(cx, "connection.editor.tab.network");
     assert!(cx.debug_bounds("connection.telnet.jump.0").is_some());
     click(cx, "connection.telnet.jump.remove.0");
     click(cx, "connection.save");
@@ -43964,7 +43994,7 @@ async fn per_host_proxy_form_exclusivity_vault_guard_and_rdp_persistence(cx: &mu
         cx.simulate_resize(size(px(1400.0), px(2400.0)));
         cx.run_until_parked();
         fill_new_host(cx);
-        click(cx, "hosts.advanced");
+        click(cx, "hosts.editor.tab.network");
         assert!(cx.debug_bounds("hosts.proxy.kind.none").is_some());
         assert!(
             cx.debug_bounds("hosts.field.proxy_host").is_none(),
@@ -44022,6 +44052,7 @@ async fn per_host_proxy_form_exclusivity_vault_guard_and_rdp_persistence(cx: &mu
             view.update(app, |view, cx| view.open_edit_host_for_test(&host, cx))
         });
         cx.run_until_parked();
+        click(cx, "hosts.editor.tab.network");
         assert!(
             cx.debug_bounds("hosts.proxy.kind.socks5").is_some(),
             "the route is open"
@@ -44101,6 +44132,7 @@ async fn per_host_proxy_form_exclusivity_vault_guard_and_rdp_persistence(cx: &mu
         click(cx, "hosts.new");
         click(cx, "connection.protocol.rdp");
         type_into(cx, "connection.field.address", "10.0.0.9");
+        click(cx, "connection.editor.tab.network");
         assert!(cx.debug_bounds("connection.field.proxy_host").is_none());
         click(cx, "connection.proxy.kind.http_connect");
         assert!(cx.debug_bounds("connection.group.proxy").is_some());
@@ -45988,7 +46020,7 @@ async fn the_host_dialog_saves_a_login_script_and_triggers_with_the_host(cx: &mu
     click(cx, "hosts.new");
     type_into(cx, "hosts.field.address", "10.0.0.9");
     type_into(cx, "hosts.field.user", "ops");
-    click(cx, "hosts.advanced");
+    click(cx, "hosts.editor.tab.automation");
     assert!(cx.debug_bounds("hosts.automation.script.empty").is_some());
     click(cx, "hosts.automation.script.add");
     type_into(cx, "hosts.automation.step.field.expect", "login:");
@@ -49160,7 +49192,7 @@ async fn r12_forwards_failed_start_scope_unwritable_idle_delete_proxy_exclusivit
         cx.simulate_resize(size(px(1400.0), px(2400.0)));
         cx.run_until_parked();
         fill_new_host(cx);
-        click(cx, "hosts.advanced");
+        click(cx, "hosts.editor.tab.network");
         type_into(cx, "hosts.field.proxy", "nc %h %p");
         assert!(
             cx.debug_bounds("hosts.proxy.off_for_command").is_some(),

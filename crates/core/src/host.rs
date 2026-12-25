@@ -315,6 +315,19 @@ pub fn normalize_host_tags(
     })
 }
 
+/// Validates and normalizes connection tags for non-SSH protocols using the same
+/// rules as [`normalize_host_tags`].
+fn normalize_connection_tags(
+    tags: impl IntoIterator<Item = impl Into<String>>,
+) -> Result<Vec<String>, ConnectionValidationError> {
+    normalize_host_tags(tags).map_err(|problem| match problem {
+        HostValidationError::TagTooLong { max } => ConnectionValidationError::TagTooLong { max },
+        HostValidationError::InvalidTag => ConnectionValidationError::InvalidTag,
+        HostValidationError::TooManyTags { max } => ConnectionValidationError::TooManyTags { max },
+        _ => ConnectionValidationError::InvalidTag,
+    })
+}
+
 /// A saved SSH host.
 ///
 /// Fields are private so every mutation goes through a validating constructor or
@@ -1783,6 +1796,9 @@ pub struct RdpConfig {
     /// enabling it makes the host book a format 3 document.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     audio: bool,
+    /// Optional tags for filtering and organization (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 /// The stored shape of an RDP connection.
@@ -1818,6 +1834,9 @@ struct RdpConfigWire {
     /// Absent in format 1 and format 2 files.
     #[serde(default)]
     audio: bool,
+    /// Absent in format 1 and format 2 files.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 impl TryFrom<RdpConfigWire> for RdpConfig {
@@ -1843,6 +1862,7 @@ impl TryFrom<RdpConfigWire> for RdpConfig {
             drive_folder: connection_drive_folder(wire.drive_folder)?,
             proxy: wire.proxy,
             audio: wire.audio,
+            tags: normalize_connection_tags(wire.tags)?,
         })
     }
 }
@@ -1875,6 +1895,7 @@ impl RdpConfig {
             drive_folder: None,
             proxy: None,
             audio: false,
+            tags: Vec::new(),
         })
     }
 
@@ -2098,10 +2119,31 @@ impl RdpConfig {
         self.audio = audio;
     }
 
-    /// Whether this record uses a field only a format 3 host book can hold (R8).
+    /// Tags attached to this RDP connection, in saved order (R3).
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// Replaces this RDP connection's tags after trimming, de-duplicating, and
+    /// validating against [`MAX_HOST_TAGS`] and [`MAX_HOST_TAG_CHARS`] (R3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionValidationError`] without modifying the record when any
+    /// tag is invalid or the tag count exceeds the limit.
+    pub fn set_tags(
+        &mut self,
+        tags: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<(), ConnectionValidationError> {
+        self.tags = normalize_connection_tags(tags)?;
+        Ok(())
+    }
+
+    /// Whether this record uses a field only a format 3 host book can hold (R3, R8).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        self.audio
+        self.audio || !self.tags.is_empty()
     }
 }
 
@@ -2152,6 +2194,9 @@ pub struct VncConfig {
     /// enabling it makes the host book a format 3 document.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     audio: bool,
+    /// Optional tags for filtering and organization (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 /// The stored shape of a VNC connection.
@@ -2183,6 +2228,9 @@ struct VncConfigWire {
     /// Absent in format 1 and format 2 files.
     #[serde(default)]
     audio: bool,
+    /// Absent in format 1 and format 2 files.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 impl TryFrom<VncConfigWire> for VncConfig {
@@ -2204,6 +2252,7 @@ impl TryFrom<VncConfigWire> for VncConfig {
             clipboard: wire.clipboard,
             proxy: wire.proxy,
             audio: wire.audio,
+            tags: normalize_connection_tags(wire.tags)?,
         })
     }
 }
@@ -2233,6 +2282,7 @@ impl VncConfig {
             clipboard: true,
             proxy: None,
             audio: false,
+            tags: Vec::new(),
         })
     }
 
@@ -2422,10 +2472,31 @@ impl VncConfig {
         self.audio = audio;
     }
 
-    /// Whether this record uses a field only a format 3 host book can hold (R8).
+    /// Tags attached to this VNC connection, in saved order (R3).
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// Replaces this VNC connection's tags after trimming, de-duplicating, and
+    /// validating against [`MAX_HOST_TAGS`] and [`MAX_HOST_TAG_CHARS`] (R3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionValidationError`] without modifying the record when any
+    /// tag is invalid or the tag count exceeds the limit.
+    pub fn set_tags(
+        &mut self,
+        tags: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<(), ConnectionValidationError> {
+        self.tags = normalize_connection_tags(tags)?;
+        Ok(())
+    }
+
+    /// Whether this record uses a field only a format 3 host book can hold (R3, R8).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
-        self.audio
+        self.audio || !self.tags.is_empty()
     }
 }
 
@@ -2469,6 +2540,9 @@ pub struct SerialConfig {
     /// Output patterns watched in sessions on this port only (R3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     triggers: Vec<Trigger>,
+    /// Optional tags for filtering and organization (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 /// The stored shape of a serial connection.
@@ -2506,6 +2580,9 @@ struct SerialConfigWire {
     /// Absent in format 1 files.
     #[serde(default)]
     triggers: Vec<Trigger>,
+    /// Absent in format 1 and format 2 files.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 fn default_baud() -> u32 {
@@ -2540,6 +2617,7 @@ impl TryFrom<SerialConfigWire> for SerialConfig {
             newline: wire.newline.filter(|mode| *mode != SerialNewline::AsTyped),
             login_script: wire.login_script,
             triggers: wire.triggers,
+            tags: normalize_connection_tags(wire.tags)?,
         })
     }
 }
@@ -2570,6 +2648,7 @@ impl SerialConfig {
             newline: None,
             login_script: Vec::new(),
             triggers: Vec::new(),
+            tags: Vec::new(),
         })
     }
 
@@ -2806,6 +2885,33 @@ impl SerialConfig {
         self.triggers = triggers;
         Ok(())
     }
+
+    /// Tags attached to this serial connection, in saved order (R3).
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// Replaces this serial connection's tags after trimming, de-duplicating, and
+    /// validating against [`MAX_HOST_TAGS`] and [`MAX_HOST_TAG_CHARS`] (R3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionValidationError`] without modifying the record when any
+    /// tag is invalid or the tag count exceeds the limit.
+    pub fn set_tags(
+        &mut self,
+        tags: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<(), ConnectionValidationError> {
+        self.tags = normalize_connection_tags(tags)?;
+        Ok(())
+    }
+
+    /// Whether this record uses a field only a format 3 host book can hold (R3).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        !self.tags.is_empty()
+    }
 }
 
 /// A saved Telnet connection (R6).
@@ -2855,6 +2961,9 @@ pub struct TelnetConfig {
     /// Whether the user acknowledged the clear-text warning for this endpoint.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     plaintext_confirmed: bool,
+    /// Optional tags for filtering and organization (R3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 /// The stored shape of a Telnet connection.
@@ -2884,6 +2993,9 @@ struct TelnetConfigWire {
     auto_reconnect: Option<AutoReconnectConfig>,
     #[serde(default)]
     plaintext_confirmed: bool,
+    /// Absent in format 1 and format 2 files.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 fn default_telnet_port() -> Port {
@@ -2911,6 +3023,7 @@ impl TryFrom<TelnetConfigWire> for TelnetConfig {
             triggers: wire.triggers,
             auto_reconnect: wire.auto_reconnect.map(AutoReconnectConfig::normalized),
             plaintext_confirmed: wire.plaintext_confirmed,
+            tags: normalize_connection_tags(wire.tags)?,
         })
     }
 }
@@ -2940,6 +3053,7 @@ impl TelnetConfig {
             triggers: Vec::new(),
             auto_reconnect: None,
             plaintext_confirmed: false,
+            tags: Vec::new(),
         })
     }
 
@@ -3143,6 +3257,33 @@ impl TelnetConfig {
     /// Records whether the clear-text warning was acknowledged.
     pub fn set_plaintext_confirmed(&mut self, confirmed: bool) {
         self.plaintext_confirmed = confirmed;
+    }
+
+    /// Tags attached to this Telnet connection, in saved order (R3).
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// Replaces this Telnet connection's tags after trimming, de-duplicating, and
+    /// validating against [`MAX_HOST_TAGS`] and [`MAX_HOST_TAG_CHARS`] (R3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConnectionValidationError`] without modifying the record when any
+    /// tag is invalid or the tag count exceeds the limit.
+    pub fn set_tags(
+        &mut self,
+        tags: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<(), ConnectionValidationError> {
+        self.tags = normalize_connection_tags(tags)?;
+        Ok(())
+    }
+
+    /// Whether this record uses a field only a format 3 host book can hold (R3).
+    #[must_use]
+    pub fn needs_format_v3(&self) -> bool {
+        !self.tags.is_empty()
     }
 }
 
@@ -3355,12 +3496,15 @@ impl ConnectionRecord {
             || !self.triggers().is_empty()
     }
 
-    /// Tags attached to this connection (SSH hosts, R6).
+    /// Tags attached to this connection across all protocols (R3, R6).
     #[must_use]
     pub fn tags(&self) -> &[String] {
         match self {
             Self::Ssh(host) => host.tags(),
-            Self::Rdp(_) | Self::Vnc(_) | Self::Serial(_) | Self::Telnet(_) => &[],
+            Self::Rdp(config) => config.tags(),
+            Self::Vnc(config) => config.tags(),
+            Self::Serial(config) => config.tags(),
+            Self::Telnet(config) => config.tags(),
         }
     }
 
@@ -3374,14 +3518,15 @@ impl ConnectionRecord {
         }
     }
 
-    /// Whether the record uses anything only a format 3 host book can hold (R6, R8).
+    /// Whether the record uses anything only a format 3 host book can hold (R3, R6, R8).
     #[must_use]
     pub fn needs_format_v3(&self) -> bool {
         match self {
             Self::Ssh(host) => host.needs_format_v3(),
             Self::Rdp(config) => config.needs_format_v3(),
             Self::Vnc(config) => config.needs_format_v3(),
-            Self::Serial(_) | Self::Telnet(_) => false,
+            Self::Serial(config) => config.needs_format_v3(),
+            Self::Telnet(config) => config.needs_format_v3(),
         }
     }
 
@@ -5703,5 +5848,101 @@ mod v2_record_tests {
         assert_eq!(vnc_back, vnc);
         vnc.set_audio(false);
         assert_eq!(serde_json::to_string(&vnc).expect("encodes"), vnc_plain);
+    }
+
+    #[test]
+    fn non_ssh_protocol_tags_validate_roundtrip_and_mark_format_v3() {
+        let mut rdp = RdpConfig::new("win", "10.0.0.20", None::<String>).expect("rdp");
+        let rdp_plain = serde_json::to_string(&rdp).expect("encodes");
+        assert!(!rdp_plain.contains("tags"));
+        rdp.set_tags([" prod ", "PROD", "", "desktop"])
+            .expect("valid rdp tags");
+        assert_eq!(rdp.tags(), &["prod", "desktop"]);
+        assert!(rdp.needs_format_v3());
+        assert_eq!(
+            ConnectionRecord::Rdp(rdp.clone()).tags(),
+            &["prod", "desktop"]
+        );
+        assert!(ConnectionRecord::Rdp(rdp.clone()).matches("desktop"));
+        assert!(ConnectionRecord::Rdp(rdp.clone()).needs_format_v3());
+        let rdp_back: RdpConfig =
+            serde_json::from_str(&serde_json::to_string(&rdp).expect("encodes")).expect("decodes");
+        assert_eq!(rdp_back, rdp);
+        // Legacy payload without `tags` loads cleanly.
+        let rdp_legacy: RdpConfig = serde_json::from_str(&rdp_plain).expect("legacy decodes");
+        assert!(rdp_legacy.tags().is_empty());
+        assert_eq!(
+            rdp.set_tags(["a".repeat(MAX_HOST_TAG_CHARS + 1)]),
+            Err(ConnectionValidationError::TagTooLong {
+                max: MAX_HOST_TAG_CHARS
+            })
+        );
+        assert_eq!(
+            rdp.set_tags(["bad\u{0007}tag"]),
+            Err(ConnectionValidationError::InvalidTag)
+        );
+        let too_many: Vec<String> = (0..=MAX_HOST_TAGS).map(|i| format!("t{i}")).collect();
+        assert_eq!(
+            rdp.set_tags(too_many),
+            Err(ConnectionValidationError::TooManyTags { max: MAX_HOST_TAGS })
+        );
+        rdp.set_tags(Vec::<String>::new()).expect("clear");
+        assert!(!rdp.needs_format_v3());
+        assert_eq!(serde_json::to_string(&rdp).expect("encodes"), rdp_plain);
+
+        let mut vnc = VncConfig::new("kvm", "10.0.0.21").expect("vnc");
+        let vnc_plain = serde_json::to_string(&vnc).expect("encodes");
+        assert!(!vnc_plain.contains("tags"));
+        vnc.set_tags(["lab", "LAB", "gpu"]).expect("valid vnc tags");
+        assert_eq!(vnc.tags(), &["lab", "gpu"]);
+        assert!(vnc.needs_format_v3());
+        assert_eq!(ConnectionRecord::Vnc(vnc.clone()).tags(), &["lab", "gpu"]);
+        let vnc_back: VncConfig =
+            serde_json::from_str(&serde_json::to_string(&vnc).expect("encodes")).expect("decodes");
+        assert_eq!(vnc_back, vnc);
+
+        let mut serial = SerialConfig::new("router-con", "/dev/ttyUSB0").expect("serial");
+        let serial_plain = serde_json::to_string(&serial).expect("encodes");
+        assert!(!serial_plain.contains("tags"));
+        assert!(!serial.needs_format_v3());
+        serial
+            .set_tags(["rack-a", "console"])
+            .expect("valid serial tags");
+        assert_eq!(serial.tags(), &["rack-a", "console"]);
+        assert!(serial.needs_format_v3());
+        assert!(ConnectionRecord::Serial(serial.clone()).needs_format_v3());
+        assert!(ConnectionRecord::Serial(serial.clone()).matches("rack-a"));
+        let serial_back: SerialConfig =
+            serde_json::from_str(&serde_json::to_string(&serial).expect("encodes"))
+                .expect("decodes");
+        assert_eq!(serial_back, serial);
+        serial.set_tags(Vec::<String>::new()).expect("clear");
+        assert!(!serial.needs_format_v3());
+        assert_eq!(
+            serde_json::to_string(&serial).expect("encodes"),
+            serial_plain
+        );
+
+        let mut telnet = TelnetConfig::new("switch", "10.0.0.30").expect("telnet");
+        let telnet_plain = serde_json::to_string(&telnet).expect("encodes");
+        assert!(!telnet_plain.contains("tags"));
+        assert!(!telnet.needs_format_v3());
+        telnet
+            .set_tags(["core-net", "legacy"])
+            .expect("valid telnet tags");
+        assert_eq!(telnet.tags(), &["core-net", "legacy"]);
+        assert!(telnet.needs_format_v3());
+        assert!(ConnectionRecord::Telnet(telnet.clone()).needs_format_v3());
+        assert!(ConnectionRecord::Telnet(telnet.clone()).matches("core-net"));
+        let telnet_back: TelnetConfig =
+            serde_json::from_str(&serde_json::to_string(&telnet).expect("encodes"))
+                .expect("decodes");
+        assert_eq!(telnet_back, telnet);
+        telnet.set_tags(Vec::<String>::new()).expect("clear");
+        assert!(!telnet.needs_format_v3());
+        assert_eq!(
+            serde_json::to_string(&telnet).expect("encodes"),
+            telnet_plain
+        );
     }
 }

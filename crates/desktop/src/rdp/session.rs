@@ -311,6 +311,183 @@ pub(super) fn run(
     }
 }
 
+/// Non-destructive RDP probe: verifies TCP connectivity, X.224 security
+/// negotiation, TLS + certificate pin/CA verification, and (when NLA is selected
+/// and credentials are present) CredSSP authentication, disconnecting cleanly
+/// before MCS / logon activation so no desktop session is created or hijacked.
+pub(super) fn probe(
+    config: &Config,
+    timeout: Duration,
+    control: &Arc<Control>,
+) -> crate::ProbeOutcome {
+    if control.cancelled() {
+        return crate::ProbeOutcome::cancelled(crate::ProbeStage::Network);
+    }
+    let endpoints = match crate::socket::endpoints(&config.host, config.port, config.dial_override)
+    {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Network,
+                Failure::Connect,
+                error.to_string(),
+                String::new(),
+                None,
+            );
+        }
+    };
+    let mut last = Ended::new(Failure::Connect, "no address resolved for the RDP server");
+    let mut socket = None;
+    for endpoint in endpoints {
+        if control.cancelled() {
+            return crate::ProbeOutcome::cancelled(crate::ProbeStage::Network);
+        }
+        match TcpStream::connect_timeout(&endpoint, timeout) {
+            Ok(stream) => {
+                socket = Some(stream);
+                break;
+            }
+            Err(error) => last = Ended::io(error, Failure::Connect),
+        }
+    }
+    let Some(socket) = socket else {
+        if control.cancelled() {
+            return crate::ProbeOutcome::cancelled(crate::ProbeStage::Network);
+        }
+        return crate::ProbeOutcome::failed(
+            crate::ProbeStage::Network,
+            last.failure,
+            last.reason,
+            String::new(),
+            None,
+        );
+    };
+    socket.set_nodelay(true).ok();
+    if let Err(error) = socket.set_read_timeout(Some(timeout)) {
+        return crate::ProbeOutcome::failed(
+            crate::ProbeStage::Network,
+            Failure::Connect,
+            error.to_string(),
+            String::new(),
+            None,
+        );
+    }
+    let _ = socket.set_write_timeout(Some(timeout));
+    control.attach(&socket);
+
+    let mut transport = Transport::Plain(PollingSocket::new(socket));
+    let selected = match wire::negotiate(&mut transport, true) {
+        Ok(selected) => selected,
+        Err(error) => {
+            if control.cancelled() {
+                return crate::ProbeOutcome::cancelled(crate::ProbeStage::Handshake);
+            }
+            let ended = Ended::io(error, Failure::Connect);
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Handshake,
+                ended.failure,
+                ended.reason,
+                String::new(),
+                None,
+            );
+        }
+    };
+    let summary = match selected {
+        wire::Security::Tls => "RDP TLS",
+        wire::Security::CredSsp => "RDP NLA / CredSSP",
+        wire::Security::CredSspWithAuthorization => "RDP NLA / Early User Auth",
+    }
+    .to_owned();
+
+    let captured = Arc::new(std::sync::Mutex::new(None::<crate::ProbeCertificate>));
+    let verify = {
+        let captured = Arc::clone(&captured);
+        Arc::new(
+            move |subject: String, issuer: String, fingerprint: String| {
+                if let Ok(mut slot) = captured.lock() {
+                    *slot = Some(crate::ProbeCertificate {
+                        subject,
+                        issuer,
+                        fingerprint,
+                    });
+                }
+                // Never auto-trust an unverified certificate during a probe.
+                false
+            },
+        ) as Arc<security::Ask>
+    };
+    let mut secure = match security::tls(
+        transport,
+        &config.host,
+        config.certificate_pin.clone(),
+        verify,
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            if control.cancelled() {
+                return crate::ProbeOutcome::cancelled(crate::ProbeStage::Handshake);
+            }
+            let cert = captured.lock().ok().and_then(|mut slot| slot.take());
+            if error.to_string().contains(security::CERTIFICATE_REJECTED) {
+                return crate::ProbeOutcome::failed(
+                    crate::ProbeStage::Handshake,
+                    Failure::CertificateRejected,
+                    "the RDP server presented an untrusted or changed certificate".to_owned(),
+                    summary,
+                    cert,
+                );
+            }
+            let ended = Ended::io(error, Failure::Tls);
+            return crate::ProbeOutcome::failed(
+                crate::ProbeStage::Handshake,
+                ended.failure,
+                ended.reason,
+                summary,
+                cert,
+            );
+        }
+    };
+
+    if control.cancelled() {
+        return crate::ProbeOutcome::cancelled(crate::ProbeStage::Authentication);
+    }
+    if selected == wire::Security::Tls {
+        return crate::ProbeOutcome::ok(summary);
+    }
+    if config.user.is_empty() || config.password.is_empty() {
+        return crate::ProbeOutcome::failed(
+            crate::ProbeStage::Authentication,
+            Failure::CredentialsRequired,
+            "Windows requires an account and password".to_owned(),
+            summary,
+            None,
+        );
+    }
+    match security::authenticate(
+        &mut secure,
+        selected,
+        &config.host,
+        &config.user,
+        &config.domain,
+        &config.password,
+    ) {
+        Ok(()) => crate::ProbeOutcome::ok(summary),
+        Err(error) => {
+            if control.cancelled() {
+                return crate::ProbeOutcome::cancelled(crate::ProbeStage::Authentication);
+            }
+            let ended = Ended::io(error, Failure::Authentication);
+            crate::ProbeOutcome::failed(
+                crate::ProbeStage::Authentication,
+                ended.failure,
+                ended.reason,
+                summary,
+                None,
+            )
+        }
+    }
+}
+
 /// Some Windows sessions clear the surface during activation, before the
 /// signed-in desktop is available. Keep showing every bitmap, including black.
 #[derive(Default, PartialEq, Eq)]

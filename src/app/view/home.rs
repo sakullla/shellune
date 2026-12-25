@@ -251,6 +251,8 @@ struct ConnectionRowView {
     protocol: SharedString,
     target: SharedString,
     group: Option<SharedString>,
+    /// Tags attached to this connection (R3).
+    tags: Vec<SharedString>,
     /// Whether this window already holds a running session for the record.
     open: bool,
     /// Relative time of the most recent connection, when reached and shown.
@@ -3573,7 +3575,7 @@ impl ShelluneView {
                     ux.home_more_quick_hint,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
-                    this.focus_hosts_search(window, cx);
+                    this.open_quick_connect(window, cx);
                 })),
             )
             .child(
@@ -3903,7 +3905,7 @@ impl ShelluneView {
                     metrics,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
-                    this.focus_hosts_search(window, cx);
+                    this.open_quick_connect(window, cx);
                 })),
             )
             .child(
@@ -4272,6 +4274,11 @@ impl ShelluneView {
                         group: show_meta
                             .then(|| saved.group_text().map(SharedString::from))
                             .flatten(),
+                        tags: saved
+                            .tags()
+                            .iter()
+                            .map(|t| SharedString::from(t.clone()))
+                            .collect(),
                         open: self.record_is_open(row.id),
                         last: recent.as_ref().filter(|_| show_meta).map(|recent| {
                             SharedString::from(copy::relative_time(
@@ -5287,6 +5294,10 @@ fn record_action(
         .when(card, |btn| {
             btn.h(metrics.hit_target())
                 .px(metrics.space(spacing::TIGHT))
+                .when(!emphasized && !open, |btn| {
+                    btn.opacity(0.0)
+                        .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
+                })
         })
         .tooltip(components::tooltip(tip))
         .on_click(move |_, window, cx| {
@@ -5295,17 +5306,24 @@ fn record_action(
         })
 }
 
-/// The always-visible entry to every command a saved record offers.
+/// The entry to every command a saved record offers (Edit, Duplicate, Delete, etc.).
+/// On grid cards, stays hidden at rest and reveals cleanly on hover or keyboard focus (R3).
 fn record_more_button(
     selector: String,
     id: HostId,
+    reveal_on_hover: bool,
     weak: &WeakEntity<ShelluneView>,
     metrics: Metrics,
 ) -> Stateful<Div> {
     let open = weak.clone();
     components::icon_only_button(Icon::More, metrics)
+        .size(metrics.hit_target())
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
+        .when(reveal_on_hover, |btn| {
+            btn.opacity(0.0)
+                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
+        })
         .tooltip(components::tooltip(copy::ux().home_card_more))
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -5547,17 +5565,14 @@ fn host_row_element(
         weak,
         metrics,
     );
-    let more = record_more_button(format!("hosts.more.{number}"), id, weak, metrics);
+    let more = record_more_button(
+        format!("hosts.more.{number}"),
+        id,
+        card && !cursor && !host.enter,
+        weak,
+        metrics,
+    );
     if card {
-        let tools = card_tools(
-            id,
-            number,
-            "hosts",
-            weak,
-            metrics,
-            strings,
-            strings.host_delete,
-        );
         return frame
             .child(card_head(
                 leading,
@@ -5580,7 +5595,6 @@ fn host_row_element(
                     metrics,
                 ),
                 hint,
-                tools,
                 connect_button,
                 metrics,
             ));
@@ -5826,17 +5840,14 @@ fn connection_row_element(
         weak,
         metrics,
     );
-    let more = record_more_button(format!("hosts.connection.more.{number}"), id, weak, metrics);
+    let more = record_more_button(
+        format!("hosts.connection.more.{number}"),
+        id,
+        card && !cursor && !connection.enter,
+        weak,
+        metrics,
+    );
     if card {
-        let tools = card_tools(
-            id,
-            number,
-            "hosts.connection",
-            weak,
-            metrics,
-            strings,
-            strings.connection_delete,
-        );
         return frame
             .child(card_head(
                 leading,
@@ -5852,14 +5863,13 @@ fn connection_row_element(
                     number,
                     "hosts.connection",
                     connection.group.clone(),
-                    &[],
+                    &connection.tags,
                     last,
                     warnings,
                     query,
                     metrics,
                 ),
                 hint,
-                tools,
                 connect_button,
                 metrics,
             ));
@@ -5996,68 +6006,12 @@ fn card_head(
         )
 }
 
-/// Cards keep their actions visible even when the pointer is elsewhere.
-fn card_tools(
-    id: HostId,
-    number: usize,
-    prefix: &'static str,
-    weak: &WeakEntity<ShelluneView>,
-    metrics: Metrics,
-    strings: &'static Strings,
-    delete_label: &'static str,
-) -> Div {
-    let edit = weak.clone();
-    let duplicate = weak.clone();
-    let delete = weak.clone();
-    let size = metrics.hit_target();
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::HAIRLINE))
-        .child(
-            components::icon_only_button(Icon::Pencil, metrics)
-                .size(size)
-                .id(SharedString::from(format!("{prefix}.edit.{number}")))
-                .debug_selector(move || format!("{prefix}.edit.{number}"))
-                .tooltip(components::tooltip(strings.host_edit))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ = edit.update(cx, |view, cx| view.edit_saved_connection(id, cx));
-                }),
-        )
-        .child(
-            components::icon_only_button(Icon::Copy, metrics)
-                .size(size)
-                .id(SharedString::from(format!("{prefix}.duplicate.{number}")))
-                .debug_selector(move || format!("{prefix}.duplicate.{number}"))
-                .tooltip(components::tooltip(strings.connection_duplicate))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ =
-                        duplicate.update(cx, |view, cx| view.duplicate_saved_connection(id, cx));
-                }),
-        )
-        .child(
-            components::danger_icon_button(Icon::Trash, metrics)
-                .size(size)
-                .id(SharedString::from(format!("{prefix}.delete.{number}")))
-                .debug_selector(move || format!("{prefix}.delete.{number}"))
-                .tooltip(components::tooltip(delete_label))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ = delete.update(cx, |view, cx| view.ask_delete_host(id, cx));
-                }),
-        )
-}
-
-/// The foot of a card: its facts on the left and its tools and Connect on the right in
-/// a non-overlapping layout separated from the head by a quiet hairline. Metadata stays
-/// visible on hover and keyboard focus instead of being wiped out by an overlay.
+/// The foot of a card: its facts on the left and its Connect/Switch action on the right
+/// in a non-overlapping layout separated from the head by a quiet hairline. Edit/Duplicate/Delete
+/// stay in the More menu and keyboard shortcuts so resting cards remain calm (R3).
 fn card_foot(
     facts: Div,
     hint: Option<Stateful<Div>>,
-    tools: Div,
     connect: Stateful<Div>,
     metrics: Metrics,
 ) -> Div {
@@ -6068,7 +6022,6 @@ fn card_foot(
         .justify_end()
         .gap(metrics.space(spacing::HAIRLINE))
         .children(hint)
-        .child(tools)
         .child(connect);
     div()
         .flex()

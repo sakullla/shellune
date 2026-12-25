@@ -1008,21 +1008,21 @@ impl TextField {
         }
     }
 
-    /// Opens the system chooser; the path picked, if any, becomes the text.
+    /// Opens the system chooser through [`crate::app::file_prompt::choose_paths`];
+    /// the path picked, if any, becomes the text.
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.browse else {
             return;
         };
-        let answer = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: kind == Browse::File,
-            directories: kind == Browse::Directory,
-            multiple: false,
-            prompt: None,
-        });
+        let request = match kind {
+            Browse::File => crate::app::file_prompt::PathRequest::FILE,
+            Browse::Directory => crate::app::file_prompt::PathRequest::DIRECTORY,
+        };
+        let answer = crate::app::file_prompt::choose_paths(cx, request);
         let focus = self.focus.clone();
         cx.spawn_in(window, async move |this, cx| {
             // A cancelled chooser, or one the system could not open, changes nothing.
-            let Ok(Ok(Some(paths))) = answer.await else {
+            let Ok(Some(paths)) = answer.await else {
                 return;
             };
             let Some(path) = paths.into_iter().next() else {
@@ -1723,7 +1723,7 @@ impl Render for TextField {
                         .items_center()
                         .justify_center()
                         .size(metrics.hit_target())
-                        .rounded(px(radius::SMALL))
+                        .rounded(metrics.radius_small())
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
                         .tooltip(crate::app::components::tooltip(
@@ -1763,7 +1763,7 @@ impl Render for TextField {
                         .items_center()
                         .justify_center()
                         .size(metrics.hit_target())
-                        .rounded(px(radius::SMALL))
+                        .rounded(metrics.radius_small())
                         .when(reveal_focused, |btn| btn.border_1().border_color(accent))
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
@@ -1836,7 +1836,7 @@ impl Render for TextField {
                         .items_center()
                         .justify_center()
                         .size(metrics.hit_target())
-                        .rounded(px(radius::SMALL))
+                        .rounded(metrics.radius_small())
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
                         .tooltip(crate::app::components::tooltip(strings.field_browse))
