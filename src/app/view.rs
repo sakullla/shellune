@@ -2214,6 +2214,8 @@ pub struct ShelluneView {
     /// On-demand terminal output browser. Closed by default on every page.
     block_draft: Option<block_draft::BlockDraft>,
     log_browser: Option<session_logs::LogBrowser>,
+    /// Cached `(directory, raw)` from `session_logs.json` for Settings -> Terminal -> Session Logs (R9).
+    session_logs_prefs: RefCell<Option<(Option<std::path::PathBuf>, bool)>>,
     /// Destination to return to when closing the non-blocking Batch workspace (R2).
     batch_return_destination: Option<Destination>,
     /// Destination to return to when closing the non-blocking Session Logs workspace (R2).
@@ -5044,6 +5046,7 @@ impl ShelluneView {
             skip_workspace_restore: false,
             block_draft: None,
             log_browser: None,
+            session_logs_prefs: RefCell::new(None),
             batch_return_destination: None,
             logs_return_destination: None,
             system_reduces_motion: false,
@@ -5504,7 +5507,9 @@ impl ShelluneView {
             monitor_enabled,
             monitor_resources_enabled,
             monitor_processes_enabled,
+            monitor_ports_enabled,
             monitor_containers_enabled,
+            monitor_services_enabled,
             monitor_interval_secs,
             command_history_enabled,
             inline_history_suggestions_enabled,
@@ -5609,7 +5614,9 @@ impl ShelluneView {
             && *monitor_enabled == self.monitor_prefs.enabled
             && *monitor_resources_enabled == self.monitor_prefs.resources_enabled
             && *monitor_processes_enabled == self.monitor_prefs.processes_enabled
+            && *monitor_ports_enabled == self.monitor_prefs.ports_enabled
             && *monitor_containers_enabled == self.monitor_prefs.containers_enabled
+            && *monitor_services_enabled == self.monitor_prefs.services_enabled
             && *monitor_interval_secs == self.monitor_prefs.interval_secs
             && *command_history_enabled == self.command_history_enabled
             && *inline_history_suggestions_enabled == self.inline_history_suggestions_enabled
@@ -5753,7 +5760,9 @@ impl ShelluneView {
             monitor_enabled: self.monitor_prefs.enabled,
             monitor_resources_enabled: self.monitor_prefs.resources_enabled,
             monitor_processes_enabled: self.monitor_prefs.processes_enabled,
+            monitor_ports_enabled: self.monitor_prefs.ports_enabled,
             monitor_containers_enabled: self.monitor_prefs.containers_enabled,
+            monitor_services_enabled: self.monitor_prefs.services_enabled,
             monitor_interval_secs: self.monitor_prefs.interval_secs,
             command_history_enabled: self.command_history_enabled,
             inline_history_suggestions_enabled: self.inline_history_suggestions_enabled,
@@ -31705,8 +31714,10 @@ impl ShelluneView {
 
         let mut tools = div()
             .flex()
-            .flex_none()
+            .flex_wrap()
             .items_center()
+            .min_w_0()
+            .max_w_full()
             .gap(metrics.space(spacing::HALF))
             .child(self.row_icon_button(
                 files_element_id(source, "up"),

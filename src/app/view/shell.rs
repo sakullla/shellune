@@ -3174,6 +3174,7 @@ impl ShelluneView {
                     self.snippet_panel.keep();
                     self.snippet_panel.end_edit();
                     self.tool = None;
+                    self.monitor_sync_polling(true, cx);
                 }
                 if self.showing_connection_form
                     && self.remote.is_some()

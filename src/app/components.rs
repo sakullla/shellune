@@ -1561,7 +1561,7 @@ pub fn state_card_with_icon(
 /// Full motion fades it in once. Reduced motion draws it at full strength immediately,
 /// and the card's words stay either way. The fade is not a loop: a load that takes
 /// time is still told by the warning copy, not by something that keeps moving.
-fn attention_dot(tone: Tone, metrics: Metrics) -> AnyElement {
+pub(crate) fn attention_dot(tone: Tone, metrics: Metrics) -> AnyElement {
     let dot = status_mark(tone, metrics.scale(ATTENTION_MARK_SIZE));
     if tone == Tone::Warning && theme::motion_allowed() {
         dot.debug_selector(|| "state.motion.pulse".to_owned())

@@ -3666,6 +3666,7 @@ impl ShelluneView {
     /// conversation: strictly empty in Pure Chat (zero tools), or the canonical built-in
     /// catalog plus enabled, connected, and session-active External MCP Client tools
     /// (`mcp__<slug>__<tool>`) in Troubleshooting Assistant mode (R3, R5, R7, R8, R11).
+    #[cfg(test)]
     pub(crate) fn ai_tool_specs_for_mode(&self, assistant_mode: bool) -> Vec<AiToolSpec> {
         let conv_id = self.ai_conversation_id();
         self.ai_tool_specs_for_conversation(&conv_id, assistant_mode)

@@ -5,13 +5,16 @@
 use super::*;
 
 /// Every settings category, by the id its sidebar entry is named after.
-const CATEGORIES: [&str; 10] = [
+const CATEGORIES: [&str; 13] = [
     "appearance",
     "terminal",
-    "connection",
-    "workspace",
     "keys",
     "notices",
+    "connection",
+    "monitor",
+    "workspace",
+    "mcp-server",
+    "external-mcp",
     "security",
     "data",
     "sync",
@@ -19,9 +22,10 @@ const CATEGORIES: [&str; 10] = [
 ];
 
 /// The items that draw a page of their own, each under a one-line intro.
-const OWN_PAGES: [&str; 11] = [
+const OWN_PAGES: [&str; 13] = [
     "keys",
     "policy",
+    "monitor",
     "triggers",
     "keys-and-passwords",
     "host-trust",
@@ -30,11 +34,12 @@ const OWN_PAGES: [&str; 11] = [
     "modules",
     "ai-providers",
     "mcp-server",
+    "external-mcp",
     "update",
 ];
 
 /// Settings rows, by the id their `settings.row.<id>` selector carries.
-const ROWS: [&str; 37] = [
+const ROWS: [&str; 43] = [
     "theme",
     "language",
     "text-size",
@@ -50,14 +55,21 @@ const ROWS: [&str; 37] = [
     "clipboard",
     "highlight",
     "default-shell",
+    "command-history",
+    "inline-history-suggestions",
+    "path-completion",
+    "session-logs",
     "ssh_profile",
     "auto_reconnect",
     "auto_reconnect_attempts",
     "auto_reconnect_delay",
     "keepalive",
+    "module-monitor",
+    "module-monitor-ports",
+    "module-monitor-services",
+    "module-monitor-status-pill",
     "module-notes",
     "module-ai",
-    "module-mcp",
     "bell-notice",
     "finished-notice",
     "desktop-notify",
@@ -71,7 +83,6 @@ const ROWS: [&str; 37] = [
     "lock-master",
     "lock-biometric",
     "sync-url",
-    "sync-username",
 ];
 
 /// A group card and one of its rows: the row is the card's own, drawn from the card's
@@ -254,11 +265,7 @@ async fn every_settings_page_keeps_one_line_subtitles_and_flat_groups_inside_the
             if window != narrow_window() && locale == Locale::English && zoom == Zoom::Regular {
                 show_category(&view, vcx, "workspace");
                 let card = bounds_of(vcx, "settings.card.modules");
-                for row in [
-                    "settings.row.module-notes",
-                    "settings.row.module-ai",
-                    "settings.row.module-mcp",
-                ] {
+                for row in ["settings.row.module-notes", "settings.row.module-ai"] {
                     let bounds = bounds_of(vcx, row);
                     assert!(
                         bounds.left() >= card.left() - px(0.5)
@@ -314,30 +321,33 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
         "monitor side panel opens on demand"
     );
 
-    // Go to Settings → Workspace → Modules, adjust interval, and turn off Remote Monitor.
+    // Go to Settings → Connections → System monitor, adjust interval, and turn off Remote Monitor.
     vcx.update(|window, app| {
         window.dispatch_action(Box::new(GoToSettings), app);
     });
     vcx.run_until_parked();
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
-            v.settings_select_category_for_test("workspace", cx);
+            v.settings_select_category_for_test("monitor", cx);
         });
     });
     vcx.run_until_parked();
     redraw(vcx);
-    let card = bounds_of(vcx, "settings.card.modules");
+    let card = bounds_of(vcx, "settings.card.monitor");
     for row in [
         "settings.row.module-monitor",
         "settings.row.module-monitor-resources",
         "settings.row.module-monitor-processes",
+        "settings.row.module-monitor-ports",
         "settings.row.module-monitor-containers",
+        "settings.row.module-monitor-services",
         "settings.row.module-monitor-interval",
+        "settings.row.module-monitor-status-pill",
     ] {
         let bounds = bounds_of(vcx, row);
         assert!(
             bounds.left() >= card.left() - px(0.5) && bounds.right() <= card.right() + px(0.5),
-            "{row} stays inside modules card: {bounds:?} in {card:?}"
+            "{row} stays inside monitor card: {bounds:?} in {card:?}"
         );
     }
 
@@ -424,7 +434,7 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
     rcx.run_until_parked();
     rcx.update(|_window, app| {
         restarted.update(app, |v, cx| {
-            v.settings_select_category_for_test("workspace", cx);
+            v.settings_select_category_for_test("monitor", cx);
         });
     });
     rcx.run_until_parked();
@@ -438,20 +448,24 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
         assert!(prefs.is_enabled());
         assert!(!prefs.resources_enabled());
         assert!(prefs.processes_enabled());
+        assert!(prefs.ports_enabled());
         assert!(prefs.containers_enabled());
+        assert!(prefs.services_enabled());
         assert_eq!(
             prefs.first_enabled_tab(),
             Some(crate::app::monitor::MonitorTab::Processes)
         );
     });
 
-    // Disabling the remaining sub-toggles hides monitor even while master switch is on.
+    // Disabling all 5 sub-toggles hides monitor even while master switch is on.
     click(rcx, "settings.module.monitor.processes");
+    click(rcx, "settings.module.monitor.ports");
     click(rcx, "settings.module.monitor.containers");
+    click(rcx, "settings.module.monitor.services");
     redraw(rcx);
     assert!(
         !rcx.update(|_window, app| restarted.read(app).monitor_prefs_for_test().any_enabled()),
-        "turning off all three sub-toggles disables monitoring"
+        "turning off all five sub-toggles disables monitoring"
     );
 }
 
@@ -628,4 +642,201 @@ fn t8_multi_density_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
         }
         close_test_windows(cx);
     }
+}
+
+/// T7 (R9): Verifies the reorganized 4-group Settings IA, split Local MCP Server vs
+/// External MCP Clients sections, Terminal History/Completion/Highlights/Session Logs
+/// relocation, 5-tab Monitor + telemetry pill toggles, Appearance UiThemePreset picker,
+/// cross-category search jump+focus in EN/ZH, narrow `<780px` category bar, sticky
+/// terminal preview, and backward compatibility with legacy preferences/session_logs JSON.
+#[gpui::test]
+async fn t7_settings_ia_four_groups_mcp_split_terminal_logs_monitor_and_search(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("t7-settings-ia");
+    // Seed legacy preferences.json omitting monitor_ports_enabled and monitor_services_enabled,
+    // and legacy session_logs.json with plain format and custom entry to prove backward compatibility.
+    std::fs::write(
+        dir.path().join("preferences.json"),
+        r#"{"theme":"dark","monitor_enabled":true,"monitor_resources_enabled":true}"#,
+    )
+    .expect("seed legacy preferences.json");
+    let custom_log_dir = dir.path().join("custom-logs");
+    std::fs::create_dir_all(&custom_log_dir).expect("create custom log dir");
+
+    let legacy_prefs = shellune_storage::PreferencesStore::at(dir.path()).load();
+    assert!(legacy_prefs.monitor_ports_enabled());
+    assert!(legacy_prefs.monitor_services_enabled());
+    assert!(legacy_prefs.monitor_status_pill());
+
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, vcx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    vcx.simulate_resize(size(px(1280.0), px(760.0)));
+    vcx.update(|_w, app| {
+        view.update(app, |v, cx| {
+            v.workspace_mut_for_test().set_locale(Locale::English);
+            v.use_saved_preferences_for_test(&legacy_prefs, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+
+    // 1. Sidebar organizes categories into 4 clear groups.
+    for group in [
+        "settings.nav.group.general",
+        "settings.nav.group.connections",
+        "settings.nav.group.ai-mcp",
+        "settings.nav.group.system",
+    ] {
+        assert!(
+            vcx.debug_bounds(group).is_some(),
+            "missing Settings sidebar group {group}"
+        );
+    }
+
+    // 2. Appearance exposes UiThemePreset picker.
+    assert!(
+        vcx.debug_bounds("settings.theme.presets").is_some(),
+        "Appearance must expose UiThemePreset picker"
+    );
+
+    // 3. Local MCP Server and External MCP Clients are separate dedicated sections with no mixed tab bar.
+    click(vcx, "settings.category.mcp-server");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("settings.mcp.enabled").is_some());
+    assert!(
+        vcx.debug_bounds("settings.mcp.tabs").is_none(),
+        "Local MCP Server must not render a mixed External Clients tab bar"
+    );
+    click(vcx, "settings.category.external-mcp");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_w, app| view.read(app).settings_category_in_view_id()),
+        "external-mcp"
+    );
+    assert!(vcx.debug_bounds("settings.ext_mcp.add").is_some());
+
+    // 4. Monitor exposes all 5 module toggles (Resources, Processes, Ports, Containers, Services) + interval + telemetry pill.
+    click(vcx, "settings.category.monitor");
+    redraw(vcx);
+    for control in [
+        "settings.module.monitor",
+        "settings.module.monitor.resources",
+        "settings.module.monitor.processes",
+        "settings.module.monitor.ports",
+        "settings.module.monitor.containers",
+        "settings.module.monitor.services",
+        "settings.module.monitor.interval.more",
+        "settings.module.monitor.status_pill",
+    ] {
+        assert!(
+            vcx.debug_bounds(control).is_some(),
+            "Monitor settings missing {control}"
+        );
+    }
+    click(vcx, "settings.module.monitor.ports");
+    click(vcx, "settings.module.monitor.services");
+    click(vcx, "settings.module.monitor.status_pill");
+    redraw(vcx);
+    vcx.update(|_w, app| {
+        let v = view.read(app);
+        let prefs = v.monitor_prefs_for_test();
+        assert!(!prefs.ports_enabled());
+        assert!(!prefs.services_enabled());
+        assert!(!prefs.status_pill_enabled());
+        let saved = v.current_preferences_for_test();
+        assert_eq!(saved.monitor_ports_enabled, Some(false));
+        assert_eq!(saved.monitor_services_enabled, Some(false));
+        assert_eq!(saved.monitor_status_pill, Some(false));
+    });
+
+    // 5. Terminal exposes sticky preview, Custom Highlights, Command History, Inline Suggestions,
+    //    Path Completion, and Session Logs (directory & raw format persisted to session_logs.json).
+    let prompts = vcx.update(|_w, app| crate::app::file_prompt::ScriptedPrompts::install(app));
+    click(vcx, "settings.category.terminal");
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("settings.terminal.preview").is_some(),
+        "sticky live terminal preview must remain intact"
+    );
+    scroll_fully_into_view(vcx, "settings.scroll", "settings.session_logs.choose");
+    for control in [
+        "settings.command_history",
+        "settings.inline_history_suggestions",
+        "settings.path_completion",
+        "settings.session_logs.format.0",
+        "settings.session_logs.format.1",
+        "settings.session_logs.dir",
+        "settings.session_logs.choose",
+        "settings.session_logs.open",
+    ] {
+        assert!(
+            vcx.debug_bounds(control).is_some(),
+            "Terminal settings missing {control}"
+        );
+    }
+    click(vcx, "settings.session_logs.format.1");
+    click(vcx, "settings.session_logs.choose");
+    assert_eq!(
+        prompts.answer(Some(vec![custom_log_dir.clone()])),
+        Some(crate::app::file_prompt::PathRequest::DIRECTORY)
+    );
+    vcx.run_until_parked();
+    let stored_logs = shellune_storage::session_logs::SessionLogs::load(&dir.path())
+        .expect("session_logs.json readable");
+    assert!(stored_logs.raw, "Raw format persisted to session_logs.json");
+    assert_eq!(
+        stored_logs.directory.as_deref(),
+        Some(custom_log_dir.as_path()),
+        "Custom log folder persisted to session_logs.json"
+    );
+
+    // 6. Cross-category Settings search (EN & ZH) locates, jumps, highlights, and focuses reorganized items.
+    for (locale, query, result_id, expected_cat) in [
+        (Locale::English, "session log", "session-logs", "terminal"),
+        (Locale::English, "services", "monitor", "monitor"),
+        (
+            Locale::English,
+            "external mcp",
+            "external-mcp",
+            "external-mcp",
+        ),
+        (Locale::Chinese, "日志", "session-logs", "terminal"),
+        (Locale::Chinese, "本地 mcp", "mcp-server", "mcp-server"),
+        (Locale::Chinese, "服务", "monitor", "monitor"),
+    ] {
+        vcx.update(|_w, app| {
+            view.update(app, |v, cx| {
+                v.workspace_mut_for_test().set_locale(locale);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        click(vcx, "settings.search.open");
+        vcx.simulate_input(query);
+        vcx.run_until_parked();
+        let selector = leaked(format!("settings.search.result.{result_id}"));
+        assert!(
+            vcx.debug_bounds(selector).is_some(),
+            "search {query:?} ({locale:?}) must list {selector}"
+        );
+        click(vcx, selector);
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_w, app| view.read(app).settings_category_in_view_id()),
+            expected_cat,
+            "selecting {selector} must jump to category {expected_cat}"
+        );
+    }
+
+    // 7. Narrow (<780px) single-row category bar remains intact with zero overflow.
+    vcx.simulate_resize(size(px(720.0), px(480.0)));
+    vcx.run_until_parked();
+    redraw(vcx);
+    let viewport = vcx.update(|window, _app| window.viewport_size());
+    assert_within_width(
+        bounds_of(vcx, "settings.picker.category"),
+        viewport,
+        "narrow bar",
+    );
 }

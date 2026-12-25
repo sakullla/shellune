@@ -2285,6 +2285,7 @@ impl ShelluneView {
     }
 
     /// Shared interactive Tag Chips + Autocomplete field for SSH and all non-SSH protocols (R3).
+    #[allow(clippy::too_many_arguments)]
     fn tag_chips_editor(
         &self,
         prefix: &'static str,

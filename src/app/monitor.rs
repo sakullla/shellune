@@ -63,8 +63,12 @@ pub struct MonitorPrefs {
     pub resources_enabled: Option<bool>,
     /// Processes tab toggle (`None` = `true`).
     pub processes_enabled: Option<bool>,
+    /// Ports tab toggle (`None` = `true`, R9).
+    pub ports_enabled: Option<bool>,
     /// Containers tab toggle (`None` = `true`).
     pub containers_enabled: Option<bool>,
+    /// Services tab toggle (`None` = `true`, R9).
+    pub services_enabled: Option<bool>,
     /// Polling interval in seconds (`None` = `3`, clamped to `1..=60`).
     pub interval_secs: Option<u16>,
     /// Bottom-bar live telemetry pill toggle (`None` = `true`, R8).
@@ -79,7 +83,9 @@ impl MonitorPrefs {
             enabled: saved.monitor_enabled,
             resources_enabled: saved.monitor_resources_enabled,
             processes_enabled: saved.monitor_processes_enabled,
+            ports_enabled: saved.monitor_ports_enabled,
             containers_enabled: saved.monitor_containers_enabled,
+            services_enabled: saved.monitor_services_enabled,
             interval_secs: saved.monitor_interval_secs,
             status_pill: saved.monitor_status_pill,
         }
@@ -109,17 +115,33 @@ impl MonitorPrefs {
         self.processes_enabled.unwrap_or(true)
     }
 
+    /// Whether the Ports sub-tab is enabled (R9).
+    #[must_use]
+    pub fn ports_enabled(&self) -> bool {
+        self.ports_enabled.unwrap_or(true)
+    }
+
     /// Whether the Containers sub-tab is enabled.
     #[must_use]
     pub fn containers_enabled(&self) -> bool {
         self.containers_enabled.unwrap_or(true)
     }
 
+    /// Whether the Services sub-tab is enabled (R9).
+    #[must_use]
+    pub fn services_enabled(&self) -> bool {
+        self.services_enabled.unwrap_or(true)
+    }
+
     /// Whether remote monitoring has at least one active sub-module.
     #[must_use]
     pub fn any_enabled(&self) -> bool {
         self.is_enabled()
-            && (self.resources_enabled() || self.processes_enabled() || self.containers_enabled())
+            && (self.resources_enabled()
+                || self.processes_enabled()
+                || self.ports_enabled()
+                || self.containers_enabled()
+                || self.services_enabled())
     }
 
     /// Whether `tab` is currently enabled (master switch AND tab switch both on).
@@ -131,9 +153,9 @@ impl MonitorPrefs {
         match tab {
             MonitorTab::Resources => self.resources_enabled(),
             MonitorTab::Processes => self.processes_enabled(),
-            MonitorTab::Ports => self.any_enabled(),
+            MonitorTab::Ports => self.ports_enabled(),
             MonitorTab::Containers => self.containers_enabled(),
-            MonitorTab::Services => self.any_enabled(),
+            MonitorTab::Services => self.services_enabled(),
         }
     }
 
@@ -2129,7 +2151,9 @@ mod tests {
         assert_eq!(prefs.first_enabled_tab(), Some(MonitorTab::Processes));
 
         prefs.processes_enabled = Some(false);
+        prefs.ports_enabled = Some(false);
         prefs.containers_enabled = Some(false);
+        prefs.services_enabled = Some(false);
         assert!(!prefs.any_enabled());
         assert_eq!(prefs.first_enabled_tab(), None);
 

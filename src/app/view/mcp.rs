@@ -2066,8 +2066,8 @@ impl ShelluneView {
         }
     }
 
-    /// Navigates directly to Settings -> Workspace -> Local MCP Server while honoring
-    /// unsaved Runbook Note and AI Provider editor draft guards (R2, R7).
+    /// Navigates directly to Settings -> AI & MCP -> Local MCP Server while honoring
+    /// unsaved Runbook Note and AI Provider editor draft guards (R2, R7, R9).
     pub fn open_mcp_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mcp.status_popover_open = false;
         self.mcp_hydrate_token();
@@ -2084,16 +2084,16 @@ impl ShelluneView {
         if self.notes_hold_destination(crate::app::nav::Destination::Settings, cx) {
             return;
         }
-        let mcp_index = super::settings::Category::Workspace
+        let mcp_index = super::settings::Category::McpServer
             .items()
             .iter()
             .position(|item| *item == super::settings::Item::McpServer)
-            .unwrap_or(2);
+            .unwrap_or(0);
         if self.workspace.destination() == crate::app::nav::Destination::Settings
             && self.settings_nav.current() != super::settings::Item::McpServer
         {
             self.remember_ai_provider_editor_focus(window, cx);
-            self.settings_select_item(super::settings::Category::Workspace, mcp_index, cx);
+            self.settings_select_item(super::settings::Category::McpServer, mcp_index, cx);
             if self.settings_nav.current() == super::settings::Item::McpServer {
                 self.tool = None;
                 self.markdown_selection.clear();
@@ -2112,7 +2112,7 @@ impl ShelluneView {
         }
         self.select(crate::app::nav::Destination::Settings, window, cx);
         if self.workspace.destination() == crate::app::nav::Destination::Settings {
-            self.settings_select_item(super::settings::Category::Workspace, mcp_index, cx);
+            self.settings_select_item(super::settings::Category::McpServer, mcp_index, cx);
         }
         cx.notify();
     }
@@ -7701,67 +7701,7 @@ impl ShelluneView {
     pub(super) fn settings_mcp_server_page(&self, cx: &mut Context<Self>) -> Div {
         let locale = self.workspace.locale();
         let strings = copy::mcp_for(locale);
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
         let metrics = self.metrics();
-        let active_tab = self.ext_mcp.settings_tab;
-        let is_server_tab = active_tab == crate::app::mcp_client::McpSettingsTab::Server;
-        let tab_bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::HALF))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .debug_selector(|| "settings.mcp.tabs".to_owned())
-            .child(
-                components::compact_button(
-                    strings.settings_item,
-                    if is_server_tab {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("settings.mcp.tab.server")
-                .debug_selector(|| "settings.mcp.tab.server".to_owned())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ext_mcp.settings_tab = crate::app::mcp_client::McpSettingsTab::Server;
-                    cx.notify();
-                })),
-            )
-            .child(
-                components::compact_button(
-                    wb.ext_mcp_title,
-                    if !is_server_tab {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("settings.mcp.tab.clients")
-                .debug_selector(|| "settings.mcp.tab.clients".to_owned())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ext_mcp.settings_tab =
-                        crate::app::mcp_client::McpSettingsTab::ExternalClients;
-                    cx.notify();
-                })),
-            );
-
-        if !is_server_tab {
-            let mut card = self
-                .settings_surface_card("mcp-server")
-                .p(px(0.0))
-                .gap(px(0.0))
-                .overflow_hidden();
-            card = card.child(tab_bar);
-            return card.child(self.settings_ext_mcp_clients_page(cx));
-        }
 
         self.mcp_wire_settings_inputs(cx);
 
@@ -7774,7 +7714,6 @@ impl ShelluneView {
             .gap(px(0.0))
             .overflow_hidden();
 
-        card = card.child(tab_bar);
         card = card.child(self.mcp_status_section(running, has_error, cx));
 
         // Start and settings failures sit right under the state they explain.
@@ -9970,7 +9909,7 @@ impl ShelluneView {
     pub fn capture_mcp_settings(&mut self, error: bool, cx: &mut Context<Self>) {
         self.capture_settings_page(crate::app::view::settings::Item::McpServer, cx);
         self.settings_reveal_item(
-            crate::app::view::settings::Category::Workspace,
+            crate::app::view::settings::Category::McpServer,
             crate::app::view::settings::Item::McpServer,
         );
         self.mcp
@@ -10027,7 +9966,7 @@ impl ShelluneView {
             }
             return Ok(());
         }
-        if self.settings_page_id() != ("workspace", "mcp-server") {
+        if self.settings_page_id() != ("mcp-server", "mcp-server") {
             return Err("the MCP settings page is not open".to_owned());
         }
         self.capture_settings_item_visible(crate::app::view::settings::Item::McpServer)?;

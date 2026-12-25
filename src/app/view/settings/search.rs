@@ -34,6 +34,12 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
         .copied()
         .filter(|item| {
             let aliases = match (item, locale) {
+                (Item::Theme, Locale::Chinese) => {
+                    "主题 外观 深色 浅色 联动 预设 曜石黑 暖纸白 东京夜 摩卡 拿铁"
+                }
+                (Item::Theme, Locale::English) => {
+                    "theme appearance dark light preset obsidian warm paper tokyo night catppuccin mocha latte"
+                }
                 (Item::UiDensity, Locale::Chinese) => {
                     "密度 界面密度 紧凑 标准 宽松 自动 缩放 dpi 适配 布局"
                 }
@@ -79,10 +85,34 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                     "integration command blocks hooks osc 133 zsh bash fish powershell"
                 }
                 (Item::ExternalEditor, Locale::Chinese) => {
-                    "编辑器 打开 路径 文件 vscode code 跨会话 命令历史 浮层 历史补全 行内 幽灵 建议 异步 路径补全 提示 长度 范围 关闭 开关"
+                    "编辑器 外部编辑器 打开 路径 文件 链接 vscode code"
                 }
                 (Item::ExternalEditor, Locale::English) => {
-                    "editor open path file link vscode code cross-session command history modal overlay inline ghost suggestion async path completion popup hint length min max toggle disable"
+                    "editor external editor open path file link vscode code"
+                }
+                (Item::CommandHistory, Locale::Chinese) => {
+                    "跨会话 命令历史 历史记录 浮层 面板 开关"
+                }
+                (Item::CommandHistory, Locale::English) => {
+                    "cross-session command history modal overlay browser toggle"
+                }
+                (Item::InlineHistorySuggestions, Locale::Chinese) => {
+                    "行内 幽灵 历史建议 历史补全 提示 长度 范围 最小 最大"
+                }
+                (Item::InlineHistorySuggestions, Locale::English) => {
+                    "inline ghost history suggestion suggestions completion hint length min max bounds"
+                }
+                (Item::PathCompletion, Locale::Chinese) => {
+                    "异步 路径补全 自动补全 弹窗 提示 目录 文件 sftp"
+                }
+                (Item::PathCompletion, Locale::English) => {
+                    "async path completion popup ghost folder file sftp"
+                }
+                (Item::SessionLogs, Locale::Chinese) => {
+                    "会话日志 日志 录制 目录 存储 路径 格式 纯文本 原始 ansi"
+                }
+                (Item::SessionLogs, Locale::English) => {
+                    "session log logs recording directory folder path format plain raw ansi"
                 }
                 (Item::Scheme, Locale::Chinese) => {
                     "主题 配色 catppuccin tokyo night dracula nord solarized gruvbox"
@@ -94,12 +124,14 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                 (Item::Policy, Locale::English) => {
                     "keepalive timeout reconnect ssh security profile"
                 }
-                (Item::Modules, Locale::Chinese) => {
-                    "模块 笔记 ai mcp 监控 远程监控 资源 进程 容器 docker podman 刷新间隔"
+                (Item::Monitor, Locale::Chinese) => {
+                    "监控 系统监控 远程监控 本地监控 资源 进程 端口 监听 容器 docker podman 服务 systemd 刷新间隔 采样 底栏 遥测 胶囊"
                 }
-                (Item::Modules, Locale::English) => {
-                    "modules notes ai mcp monitor remote monitoring resources processes containers docker podman refresh interval"
+                (Item::Monitor, Locale::English) => {
+                    "monitor system remote local monitoring resources cpu memory disk network processes ports listening containers docker podman services systemd refresh interval telemetry status bar pill"
                 }
+                (Item::Modules, Locale::Chinese) => "模块 运维手册 笔记 runbook ai 助手",
+                (Item::Modules, Locale::English) => "modules runbook runbooks notes ai assistant",
                 (Item::AiProviders, Locale::Chinese) => "ai 模型 提供方 api key",
                 (Item::AiRules, Locale::Chinese) => "ai 规则 提示词 快捷指令 斜杠",
                 (Item::AiProviders, Locale::English) => "ai model provider api key",
@@ -117,10 +149,16 @@ fn matches(locale: Locale, query: &str) -> Vec<Item> {
                     "terminal linkage failed command explain fix redact secrets privacy ai"
                 }
                 (Item::McpServer, Locale::Chinese) => {
-                    "mcp 本地服务 外部 mcp 客户端 令牌 端口 stdio http 审计"
+                    "本地 mcp 服务器 回环 令牌 端口 stdio http 审计 claude cursor zed codex"
                 }
                 (Item::McpServer, Locale::English) => {
-                    "mcp server external mcp client stdio streamable http token port audit"
+                    "local mcp server loopback token port stdio http audit claude cursor zed codex"
+                }
+                (Item::ExternalMcp, Locale::Chinese) => {
+                    "外部 mcp 客户端 第三方 工具 服务 stdio streamable http 保险库"
+                }
+                (Item::ExternalMcp, Locale::English) => {
+                    "external mcp client clients servers third-party tools stdio streamable http vault"
                 }
                 (Item::Sync, Locale::Chinese) => "同步 webdav 云同步",
                 (Item::Sync, Locale::English) => "sync webdav cloud",
@@ -346,8 +384,13 @@ impl ShelluneView {
             Item::Highlight => control(self, "settings.highlight"),
             Item::ShellIntegration => control(self, "settings.shell_integration"),
             Item::ExternalEditor => self.external_editor_field.read(cx).focus_handle().clone(),
+            Item::CommandHistory => control(self, "settings.command_history"),
+            Item::InlineHistorySuggestions => control(self, "settings.inline_history_suggestions"),
+            Item::PathCompletion => control(self, "settings.path_completion"),
+            Item::SessionLogs => control(self, "settings.session_logs.format"),
             Item::Triggers => self.automation_ui.global_focus(),
             Item::Policy => control(self, "settings.keepalive"),
+            Item::Monitor => control(self, "settings.module.monitor"),
             Item::KeysAndPassword => control(self, "security.locked.unlock"),
             Item::Lock => control(self, "security.lock.biometric"),
             Item::BellNotice => control(self, "settings.notice.bell"),
@@ -370,6 +413,7 @@ impl ShelluneView {
             }
             Item::TerminalLinkage => control(self, "settings.ai.failure_hint"),
             Item::McpServer => control(self, "settings.mcp.enabled"),
+            Item::ExternalMcp => control(self, "settings.ext_mcp.add"),
             Item::Version => control(self, "status.version"),
             Item::Update => control(self, "settings.update.auto"),
         };
@@ -495,9 +539,9 @@ impl ShelluneView {
                 .gap(metrics.scale(spacing::SNUG))
                 .w_full()
                 .min_w_0()
-                .px(metrics.scale(spacing::SNUG))
-                .py(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::MEDIUM))
+                .px(metrics.space(spacing::SNUG))
+                .py(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_medium())
                 .border_1()
                 .border_color(if selected {
                     theme::swatch(palette::ACCENT)
@@ -688,10 +732,22 @@ mod tests {
         assert!(matches(Locale::English, "cursor").contains(&Item::Cursor));
         assert!(matches(Locale::Chinese, "回滚").contains(&Item::Scrollback));
         assert!(matches(Locale::Chinese, "划词").contains(&Item::Clipboard));
-        assert!(matches(Locale::English, "monitor").contains(&Item::Modules));
-        assert!(matches(Locale::English, "docker").contains(&Item::Modules));
-        assert!(matches(Locale::Chinese, "监控").contains(&Item::Modules));
-        assert!(matches(Locale::Chinese, "容器").contains(&Item::Modules));
+        assert!(matches(Locale::English, "monitor").contains(&Item::Monitor));
+        assert!(matches(Locale::English, "docker").contains(&Item::Monitor));
+        assert!(matches(Locale::English, "services").contains(&Item::Monitor));
+        assert!(matches(Locale::English, "ports").contains(&Item::Monitor));
+        assert!(matches(Locale::English, "telemetry").contains(&Item::Monitor));
+        assert!(matches(Locale::Chinese, "监控").contains(&Item::Monitor));
+        assert!(matches(Locale::Chinese, "容器").contains(&Item::Monitor));
+        assert!(matches(Locale::Chinese, "服务").contains(&Item::Monitor));
+        assert!(matches(Locale::Chinese, "日志").contains(&Item::SessionLogs));
+        assert!(matches(Locale::English, "session log").contains(&Item::SessionLogs));
+        assert!(matches(Locale::English, "command history").contains(&Item::CommandHistory));
+        assert!(matches(Locale::Chinese, "路径补全").contains(&Item::PathCompletion));
+        assert!(matches(Locale::English, "local mcp").contains(&Item::McpServer));
+        assert!(matches(Locale::English, "external mcp").contains(&Item::ExternalMcp));
+        assert!(matches(Locale::Chinese, "本地 mcp").contains(&Item::McpServer));
+        assert!(matches(Locale::Chinese, "外部 mcp").contains(&Item::ExternalMcp));
         assert!(matches(Locale::English, "density").contains(&Item::UiDensity));
         assert!(matches(Locale::Chinese, "密度").contains(&Item::UiDensity));
         assert!(matches(Locale::English, "padding").contains(&Item::TerminalPadding));

@@ -39,8 +39,7 @@ fn running_mcp_settings<'a>(
     let (view, cx) = sync_window(cx, dir, &secrets, Destination::Settings);
     cx.simulate_resize(design_window());
     cx.run_until_parked();
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
     cx.update(|_window, app| view.update(app, |view, cx| view.mcp_use_auto_port(cx)));
     scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.enabled");
     click(cx, "settings.mcp.enabled");
@@ -472,8 +471,7 @@ fn while_off_the_page_is_the_status_card_with_folded_advanced_and_activity(
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     cx.simulate_resize(design_window());
     cx.run_until_parked();
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
     assert!(!cx.update(|_window, app| view.read(app).mcp_enabled()));
 
     // Off: the status card and its note, then Advanced and Recent activity, folded.
@@ -874,9 +872,7 @@ fn t7_monitor_read_only_mcp_tools_and_external_mcp_client_settings_and_isolation
     // 2. Switch to the External MCP Servers settings tab and connect a real loopback
     //    Streamable HTTP server with Vault v5 auth secret!
     click(cx, "nav.settings");
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
-    click(cx, "settings.mcp.tab.clients");
+    click(cx, "settings.category.external-mcp");
     redraw(cx);
     assert!(cx.debug_bounds("settings.ext_mcp.add").is_some());
     assert!(cx.debug_bounds("settings.ext_mcp.empty").is_some());
@@ -1139,9 +1135,7 @@ fn t7_enabled_external_mcp_server_auto_reconnects_on_startup_and_vault_locked_sh
 
     // Navigate to External MCP Servers settings tab and verify VaultLocked renders a
     // dedicated warning callout (not generic Error)!
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
-    click(cx, "settings.mcp.tab.clients");
+    click(cx, "settings.category.external-mcp");
     redraw(cx);
     assert!(
         cx.debug_bounds("settings.ext_mcp.server.vault_locked")

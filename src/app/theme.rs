@@ -166,6 +166,7 @@ impl Token {
     }
 
     /// The opacity in one palette, from 0 to 1.
+    #[cfg(test)]
     #[must_use]
     pub fn alpha(self, appearance: Appearance) -> f32 {
         f32::from(match appearance {
@@ -183,6 +184,7 @@ impl Token {
     /// The opaque colour this token gives laid over `under`, in each palette: what a
     /// veil looks like on a given layer. An opaque token is itself; a veil under it is
     /// first laid on the window's floor.
+    #[cfg(test)]
     #[must_use]
     pub fn over(self, under: Token) -> Token {
         if self.is_opaque() {
@@ -1311,7 +1313,7 @@ const CATPPUCCIN_LATTE_PALETTE: PresetPalette = PresetPalette {
     accent_on_tint: 0x14_3b_a2,
     positive: 0x14_65_37,
     warning: 0x76_4b_00,
-    danger: 0xad_20_32,
+    danger: 0xad2032,
     info: 0x17_56_9e,
     planned: 0x52_56_6e,
     positive_tint: 0xe7_f0_eb,

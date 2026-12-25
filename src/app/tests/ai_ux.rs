@@ -1109,8 +1109,7 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
     cx.run_until_parked();
 
     // MCP settings: the page scrolls down, so only its sides are measured.
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
     check_every_theme_and_text_size(
         &view,
         cx,

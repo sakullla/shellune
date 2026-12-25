@@ -1362,6 +1362,7 @@ impl HostDraft {
     ///
     /// A host that uses one of them opens with the section unfolded, so nothing it
     /// relies on is hidden from the person editing it.
+    #[cfg(test)]
     #[must_use]
     pub fn has_advanced(&self) -> bool {
         !self.jumps.is_empty()

@@ -25,17 +25,6 @@ use shellune_storage::{
 
 use crate::app::text_field::TextField;
 
-/// Active tab inside the MCP Settings page, keeping Shellune's own MCP Server
-/// clearly distinct from External MCP Client servers (R7).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum McpSettingsTab {
-    /// Local loopback MCP Server exposing Shellune to external IDEs/agents.
-    #[default]
-    Server,
-    /// External MCP Client servers consumed by Shellune's built-in AI Assistant.
-    ExternalClients,
-}
-
 /// Device-local non-secret external MCP server library (`mcp_clients.json`, R7).
 #[derive(Clone, Debug)]
 pub struct ExternalMcpLibrary {
@@ -287,8 +276,6 @@ pub struct ExternalMcpManager {
     pub editor: Option<ExternalMcpEditor>,
     /// Server id awaiting inline removal confirmation, if any.
     pub pending_remove: Option<ExternalMcpServerId>,
-    /// Active tab inside the MCP Settings page (`Server` vs `ExternalClients`).
-    pub settings_tab: McpSettingsTab,
 }
 
 impl ExternalMcpManager {
@@ -316,7 +303,6 @@ impl ExternalMcpManager {
             runtimes,
             editor: None,
             pending_remove: None,
-            settings_tab: McpSettingsTab::Server,
         }
     }
 

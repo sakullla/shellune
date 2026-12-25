@@ -526,9 +526,52 @@ impl ShelluneView {
         );
     }
 
+    /// Returns the effective `(directory, raw)` session log settings, caching the last read
+    /// from `session_logs.json` so Settings rendering does not hit disk on every frame (R9).
+    pub(super) fn session_logs_prefs_cached(&self) -> (PathBuf, bool) {
+        if let Some((dir, raw)) = self.session_logs_prefs.borrow().as_ref() {
+            let resolved = dir
+                .clone()
+                .unwrap_or_else(|| SessionLogs::default().directory(self.store.root()));
+            return (resolved, *raw);
+        }
+        let logs = SessionLogs::load(self.store.root()).unwrap_or_default();
+        let resolved = logs.directory(self.store.root());
+        let raw = logs.raw;
+        *self.session_logs_prefs.borrow_mut() = Some((logs.directory, raw));
+        (resolved, raw)
+    }
+
+    /// Updates the default session log recording format (`false` = plain text, `true` = raw ANSI)
+    /// directly in `session_logs.json` (R9).
+    pub(super) fn set_session_logs_raw(&mut self, raw: bool, cx: &mut Context<Self>) {
+        self.update_session_logs(|logs| logs.raw = raw, cx);
+    }
+
+    /// Prompts for a local folder to store future recorded session logs (R9).
+    pub(super) fn choose_session_logs_folder(&mut self, cx: &mut Context<Self>) {
+        let answer = crate::app::file_prompt::choose_paths(
+            cx,
+            crate::app::file_prompt::PathRequest::DIRECTORY,
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(paths)) = answer.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.update_session_logs(|logs| logs.directory = Some(path), cx);
+            });
+        })
+        .detach();
+    }
+
     fn update_session_logs(&mut self, edit: impl FnOnce(&mut SessionLogs), cx: &mut Context<Self>) {
         match SessionLogs::update(self.store.root(), edit) {
             Ok(logs) => {
+                *self.session_logs_prefs.borrow_mut() = Some((logs.directory.clone(), logs.raw));
                 if let Some(browser) = self.log_browser.as_mut() {
                     browser.logs = logs;
                 }
@@ -554,6 +597,7 @@ impl ShelluneView {
                 return;
             }
         };
+        *self.session_logs_prefs.borrow_mut() = Some((logs.directory.clone(), logs.raw));
         let search = cx.new(|cx| {
             let mut field = TextField::new(strings.search, cx);
             field.set_clearable(true, cx);

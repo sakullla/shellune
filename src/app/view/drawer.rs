@@ -576,7 +576,64 @@ impl ShelluneView {
                                 .child(SharedString::from(self.strings().empty_transfers_body)),
                         ),
                 ),
-            _ => self.section_card(Destination::Transfers, state),
+            SectionState::Loading | SectionState::Failed => {
+                let (leading, title, body) = match state {
+                    SectionState::Loading => (
+                        components::attention_dot(Tone::Warning, metrics),
+                        self.strings().loading_title.to_owned(),
+                        self.strings().loading_body.to_owned(),
+                    ),
+                    _ => {
+                        let detail = self.workspace.failure(Destination::Transfers).map_or_else(
+                            || self.strings().loading_body.to_owned(),
+                            |f| f.reason().to_owned(),
+                        );
+                        (
+                            crate::app::icons::icon(
+                                Icon::AlertCircle,
+                                metrics.icon_size(),
+                                Tone::Danger.text(),
+                            )
+                            .into_any_element(),
+                            self.strings().failed_title.to_owned(),
+                            detail,
+                        )
+                    }
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::SNUG))
+                    .px(metrics.space(spacing::SNUG))
+                    .py(metrics.space(spacing::TIGHT))
+                    .rounded(metrics.radius_small())
+                    .bg(theme::swatch(palette::SURFACE))
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .debug_selector(|| "state.card".to_owned())
+                    .child(leading)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(metrics.space(spacing::HAIRLINE))
+                            .child(
+                                div()
+                                    .text_size(metrics.body_size())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(SharedString::from(title)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(SharedString::from(body)),
+                            ),
+                    )
+            }
         };
         let clear_bar = self.transfers.has_finished().then(|| {
             div()

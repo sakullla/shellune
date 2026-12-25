@@ -23,7 +23,7 @@ use crate::app::terminal::{self, FontPickerOption, TerminalFontKind};
 use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{
     self, EffectiveDensity, Elevated, Elevation, Metrics, Motion, Tone, UiDensity, Zoom, palette,
-    radius, spacing,
+    spacing,
 };
 use crate::app::workspace::{AttentionKind, NotifyKind};
 
@@ -187,22 +187,33 @@ const FONT_COLUMN_MIN_WIDTH: f32 = 240.0;
 /// Maximum height of the independently scrolling installed-font candidate list (R12).
 const FONT_PICKER_LIST_MAX_HEIGHT: f32 = 240.0;
 
-/// Logical sidebar group in the redesigned single-level Settings rail (R13).
+/// Logical sidebar group in the reorganized 4-group Settings rail (R9, R13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavGroup {
     General,
-    Workspace,
+    Connections,
+    AiMcp,
     System,
 }
 
 impl NavGroup {
-    const ALL: [Self; 3] = [Self::General, Self::Workspace, Self::System];
+    const ALL: [Self; 4] = [Self::General, Self::Connections, Self::AiMcp, Self::System];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Connections => "connections",
+            Self::AiMcp => "ai-mcp",
+            Self::System => "system",
+        }
+    }
 
     fn label(self, locale: Locale) -> &'static str {
         let ux = copy::ux_for(locale);
         match self {
             Self::General => ux.settings_group_general,
-            Self::Workspace => ux.settings_group_workspace,
+            Self::Connections => ux.settings_group_connections,
+            Self::AiMcp => ux.settings_group_ai_mcp,
             Self::System => ux.settings_group_system,
         }
     }
@@ -212,9 +223,15 @@ impl NavGroup {
             Self::General => &[
                 Category::Appearance,
                 Category::Terminal,
-                Category::Connection,
+                Category::Keys,
+                Category::Notices,
             ],
-            Self::Workspace => &[Category::Workspace, Category::Keys, Category::Notices],
+            Self::Connections => &[Category::Connection, Category::Monitor],
+            Self::AiMcp => &[
+                Category::Workspace,
+                Category::McpServer,
+                Category::ExternalMcp,
+            ],
             Self::System => &[
                 Category::Security,
                 Category::Data,
@@ -362,21 +379,27 @@ impl TerminalFontPickerState {
     }
 }
 
-/// One first-level category of the Settings sidebar (R13).
+/// One first-level category of the Settings sidebar (R9, R13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Category {
-    /// Theme, language, text size, motion, and OS icons.
+    /// Theme presets, light/dark mode, language, density, text size, motion, and OS icons.
     Appearance,
-    /// Palette, installed fonts, typography, cursor, scrollback, and default shell.
+    /// Palette, fonts, typography, cursor, scrollback, highlights, history, completion, and session logs.
     Terminal,
-    /// SSH security profile, reconnect, keepalive defaults, and global triggers.
-    Connection,
-    /// Workspace modules, built-in AI model providers, and local MCP server.
-    Workspace,
     /// The action catalogue and active keyboard shortcuts.
     Keys,
     /// Background reminders and desktop notifications.
     Notices,
+    /// SSH security profile, reconnect, keepalive defaults, and global triggers.
+    Connection,
+    /// System Monitor module toggles (all 5 tabs), polling interval, and telemetry pill.
+    Monitor,
+    /// Built-in AI Assistant providers, tool permissions, rules, terminal linkage, and Runbook toggles.
+    Workspace,
+    /// Local loopback MCP Server exposing Shellune to external IDEs/agents.
+    McpServer,
+    /// External stdio / Streamable HTTP MCP Client servers consumed by built-in AI.
+    ExternalMcp,
     /// Vault keys and passwords, SSH host trust, and lock policy.
     Security,
     /// Hosts file path, SSH config import, and backup export/import.
@@ -411,9 +434,19 @@ pub(crate) enum Item {
     ShellIntegration,
     /// The editor command for clicked file paths (R6).
     ExternalEditor,
+    /// Cross-session command history recording and browser (R9).
+    CommandHistory,
+    /// Inline ghost history suggestions and length bounds (R9).
+    InlineHistorySuggestions,
+    /// Async local/SFTP path completion popups and ghost suffixes (R9).
+    PathCompletion,
+    /// Session log recording format and local storage folder (R9).
+    SessionLogs,
     /// The global triggers (R3).
     Triggers,
     Policy,
+    /// System Monitor master switch, all 5 module toggles, interval, and telemetry pill (R9).
+    Monitor,
     KeysAndPassword,
     HostTrust,
     Lock,
@@ -434,6 +467,8 @@ pub(crate) enum Item {
     /// What the built-in assistant and MCP clients may do without asking (R4).
     ToolPermissions,
     McpServer,
+    /// External MCP Client servers consumed by built-in AI (R9).
+    ExternalMcp,
     Version,
     Update,
 }
@@ -447,7 +482,7 @@ const APPEARANCE: [Item; 6] = [
     Item::Motion,
     Item::OsIcons,
 ];
-const TERMINAL: [Item; 13] = [
+const TERMINAL: [Item; 17] = [
     Item::Scheme,
     Item::TerminalPadding,
     Item::FontSize,
@@ -461,32 +496,36 @@ const TERMINAL: [Item; 13] = [
     Item::DefaultShell,
     Item::ShellIntegration,
     Item::ExternalEditor,
+    Item::CommandHistory,
+    Item::InlineHistorySuggestions,
+    Item::PathCompletion,
+    Item::SessionLogs,
 ];
 const CONNECTION: [Item; 2] = [Item::Policy, Item::Triggers];
-const AI_PAGES: [Item; 5] = [
+const MONITOR: [Item; 1] = [Item::Monitor];
+const AI_PAGES: [Item; 4] = [
     Item::AiProviders,
     Item::ToolPermissions,
     Item::AiRules,
-    Item::McpServer,
     Item::TerminalLinkage,
 ];
-const WORKSPACE: [Item; 6] = [
+const WORKSPACE: [Item; 5] = [
     Item::Modules,
     Item::AiProviders,
     Item::ToolPermissions,
     Item::AiRules,
-    Item::McpServer,
     Item::TerminalLinkage,
 ];
+const MCP_SERVER: [Item; 1] = [Item::McpServer];
+const EXTERNAL_MCP: [Item; 1] = [Item::ExternalMcp];
 
 impl Item {
-    /// The icon drawn in the tab of an AI & Workspace sub-page.
+    /// The icon drawn in the tab of an AI Assistant sub-page.
     fn ai_icon(self) -> Icon {
         match self {
             Self::AiProviders => Icon::Plug,
             Self::ToolPermissions => Icon::Lock,
             Self::AiRules => Icon::Pencil,
-            Self::McpServer => Icon::Server,
             Self::TerminalLinkage => Icon::Terminal,
             _ => Icon::Layers,
         }
@@ -506,13 +545,16 @@ const ABOUT: [Item; 2] = [Item::Version, Item::Update];
 
 impl Category {
     /// Every category, in sidebar order matching [`NavGroup::ALL`].
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 13] = [
         Self::Appearance,
         Self::Terminal,
-        Self::Connection,
-        Self::Workspace,
         Self::Keys,
         Self::Notices,
+        Self::Connection,
+        Self::Monitor,
+        Self::Workspace,
+        Self::McpServer,
+        Self::ExternalMcp,
         Self::Security,
         Self::Data,
         Self::Sync,
@@ -524,10 +566,13 @@ impl Category {
         match self {
             Self::Appearance => "appearance",
             Self::Terminal => "terminal",
-            Self::Connection => "connection",
-            Self::Workspace => "workspace",
             Self::Keys => "keys",
             Self::Notices => "notices",
+            Self::Connection => "connection",
+            Self::Monitor => "monitor",
+            Self::Workspace => "workspace",
+            Self::McpServer => "mcp-server",
+            Self::ExternalMcp => "external-mcp",
             Self::Security => "security",
             Self::Data => "data",
             Self::Sync => "sync",
@@ -540,10 +585,13 @@ impl Category {
         match self {
             Self::Appearance => Icon::Sun,
             Self::Terminal => Icon::Terminal,
-            Self::Connection => Icon::Plug,
-            Self::Workspace => Icon::Layers,
             Self::Keys => Icon::Key,
             Self::Notices => Icon::Clock,
+            Self::Connection => Icon::Plug,
+            Self::Monitor => Icon::Monitor,
+            Self::Workspace => Icon::Sparkle,
+            Self::McpServer => Icon::Server,
+            Self::ExternalMcp => Icon::Globe,
             Self::Security => Icon::Lock,
             Self::Data => Icon::Folder,
             Self::Sync => Icon::Refresh,
@@ -564,10 +612,13 @@ impl Category {
         match self {
             Self::Appearance => &APPEARANCE,
             Self::Terminal => &TERMINAL,
-            Self::Connection => &CONNECTION,
-            Self::Workspace => &WORKSPACE,
             Self::Keys => &KEYS,
             Self::Notices => &NOTICES,
+            Self::Connection => &CONNECTION,
+            Self::Monitor => &MONITOR,
+            Self::Workspace => &WORKSPACE,
+            Self::McpServer => &MCP_SERVER,
+            Self::ExternalMcp => &EXTERNAL_MCP,
             Self::Security => &SECURITY,
             Self::Data => &DATA,
             Self::Sync => &SYNC,
@@ -581,10 +632,13 @@ impl Category {
         match self {
             Self::Appearance => ux.settings_appearance,
             Self::Terminal => ux.settings_terminal,
-            Self::Connection => ux.settings_connection,
-            Self::Workspace => copy::ai_for(locale).settings_category,
             Self::Keys => ux.settings_keys,
             Self::Notices => ux.settings_notices,
+            Self::Connection => ux.settings_connection,
+            Self::Monitor => ux.settings_monitor,
+            Self::Workspace => ux.settings_ai_assistant,
+            Self::McpServer => ux.settings_mcp_server,
+            Self::ExternalMcp => ux.settings_ext_mcp,
             Self::Security => copy::security_for(locale).settings_category,
             Self::Data => ux.settings_data,
             Self::Sync => copy::sync_for(locale).settings_title,
@@ -598,10 +652,13 @@ impl Category {
         match self {
             Self::Appearance => ux.settings_sub_appearance,
             Self::Terminal => ux.settings_sub_terminal,
-            Self::Connection => ux.settings_sub_connection,
-            Self::Workspace => ux.settings_sub_workspace,
             Self::Keys => ux.settings_sub_keys,
             Self::Notices => ux.settings_sub_notices,
+            Self::Connection => ux.settings_sub_connection,
+            Self::Monitor => ux.settings_sub_monitor,
+            Self::Workspace => ux.settings_sub_workspace,
+            Self::McpServer => ux.settings_sub_mcp_server,
+            Self::ExternalMcp => ux.settings_sub_ext_mcp,
             Self::Security => ux.settings_sub_security,
             Self::Data => ux.settings_sub_data,
             Self::Sync => ux.settings_sub_sync,
@@ -632,14 +689,20 @@ impl Item {
             | Self::DefaultShell
             | Self::Highlight
             | Self::ShellIntegration
-            | Self::ExternalEditor => Category::Terminal,
+            | Self::ExternalEditor
+            | Self::CommandHistory
+            | Self::InlineHistorySuggestions
+            | Self::PathCompletion
+            | Self::SessionLogs => Category::Terminal,
             Self::Policy | Self::Triggers => Category::Connection,
+            Self::Monitor => Category::Monitor,
             Self::Modules
             | Self::AiProviders
             | Self::AiRules
             | Self::ToolPermissions
-            | Self::TerminalLinkage
-            | Self::McpServer => Category::Workspace,
+            | Self::TerminalLinkage => Category::Workspace,
+            Self::McpServer => Category::McpServer,
+            Self::ExternalMcp => Category::ExternalMcp,
             Self::Shortcuts => Category::Keys,
             Self::BellNotice | Self::FinishedNotice | Self::DesktopNotify => Category::Notices,
             Self::KeysAndPassword | Self::HostTrust | Self::Lock => Category::Security,
@@ -657,6 +720,7 @@ impl Item {
             self,
             Self::Shortcuts
                 | Self::Policy
+                | Self::Monitor
                 | Self::Sync
                 | Self::Modules
                 | Self::AiProviders
@@ -664,6 +728,7 @@ impl Item {
                 | Self::ToolPermissions
                 | Self::TerminalLinkage
                 | Self::McpServer
+                | Self::ExternalMcp
                 | Self::Update
                 | Self::KeysAndPassword
                 | Self::HostTrust
@@ -694,8 +759,13 @@ impl Item {
             Self::Highlight => "highlight",
             Self::ShellIntegration => "shell-integration",
             Self::ExternalEditor => "external-editor",
+            Self::CommandHistory => "command-history",
+            Self::InlineHistorySuggestions => "inline-history-suggestions",
+            Self::PathCompletion => "path-completion",
+            Self::SessionLogs => "session-logs",
             Self::Triggers => "triggers",
             Self::Policy => "policy",
+            Self::Monitor => "monitor",
             Self::KeysAndPassword => "keys-and-passwords",
             Self::HostTrust => "host-trust",
             Self::Lock => "lock",
@@ -714,6 +784,7 @@ impl Item {
             Self::ToolPermissions => "tool-permissions",
             Self::TerminalLinkage => "terminal-linkage",
             Self::McpServer => "mcp-server",
+            Self::ExternalMcp => "external-mcp",
             Self::Version => "version",
             Self::Update => "update",
         }
@@ -722,6 +793,7 @@ impl Item {
     /// The item's name in one language.
     pub(super) fn label(self, locale: Locale) -> &'static str {
         let ux = copy::ux_for(locale);
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
         match self {
             Self::Theme => ux.settings_theme,
             Self::Language => ux.settings_language,
@@ -748,8 +820,13 @@ impl Item {
             Self::ExternalEditor => {
                 copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_external_editor
             }
+            Self::CommandHistory => ops.settings_command_history_title,
+            Self::InlineHistorySuggestions => ops.settings_inline_history_suggestions_title,
+            Self::PathCompletion => ops.settings_path_completion_title,
+            Self::SessionLogs => ux.settings_session_logs,
             Self::Triggers => copy::automation_for(locale).triggers_title,
             Self::Policy => ux.settings_connection_policy,
+            Self::Monitor => ux.settings_monitor,
             Self::KeysAndPassword => copy::security_for(locale).settings_item,
             Self::HostTrust => copy::security_for(locale).trust_settings_item,
             Self::Lock => copy::security_for(locale).lock_settings_item,
@@ -781,13 +858,8 @@ impl Item {
             Self::TerminalLinkage => {
                 copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_linkage_item
             }
-            Self::McpServer => {
-                if locale == Locale::Chinese {
-                    "外部接入 MCP"
-                } else {
-                    "External MCP"
-                }
-            }
+            Self::McpServer => ux.settings_mcp_server,
+            Self::ExternalMcp => ux.settings_ext_mcp,
             Self::Version => ux.settings_version,
             Self::Update => copy::update_for(locale).page_title,
         }
@@ -796,6 +868,7 @@ impl Item {
     /// The descriptive sentence under the item's name, when it has one.
     pub(super) fn hint(self, locale: Locale) -> &'static str {
         let ux = copy::ux_for(locale);
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
         match self {
             Self::Theme => ux.settings_theme_hint,
             Self::Language => ux.settings_language_hint,
@@ -824,8 +897,13 @@ impl Item {
                 copy::terminal_linkage_ux::terminal_linkage_for(locale)
                     .settings_external_editor_hint
             }
+            Self::CommandHistory => ops.settings_command_history_desc,
+            Self::InlineHistorySuggestions => ops.settings_inline_history_suggestions_desc,
+            Self::PathCompletion => ops.settings_path_completion_desc,
+            Self::SessionLogs => ux.settings_session_logs_hint,
             Self::Triggers => copy::automation_for(locale).triggers_hint_global,
             Self::Policy => ux.settings_connection_hint,
+            Self::Monitor => copy::monitor_ux::monitor_ux_for(locale).settings_module_hint,
             Self::KeysAndPassword => copy::security_for(locale).settings_hint,
             Self::HostTrust => copy::security_for(locale).trust_settings_hint,
             Self::Lock => copy::security_for(locale).lock_settings_hint,
@@ -852,6 +930,7 @@ impl Item {
                 copy::terminal_linkage_ux::terminal_linkage_for(locale).settings_linkage_hint
             }
             Self::McpServer => copy::mcp_for(locale).settings_item_hint,
+            Self::ExternalMcp => copy::workbench_ux::workbench_ux_for(locale).ext_mcp_subtitle,
             Self::Version => "",
             Self::Update => copy::update_for(locale).page_hint,
         }
@@ -970,13 +1049,14 @@ struct TerminalVirtualKey {
     custom_shells_len: usize,
     shell_profile_open: bool,
     font_picker_open: bool,
+    inline_history_suggestions_enabled: bool,
 }
 
-/// Measured content-space bounds `(top_y, height)` for the five vertical blocks of
-/// `Category::Terminal`: `[Preview (when unpinned), Appearance, Typography, Cursor/Buffer, Behavior]`.
+/// Measured content-space bounds `(top_y, height)` for the six vertical blocks of
+/// `Category::Terminal`: `[Preview (when unpinned), Appearance, Typography, Cursor/Buffer, Behavior, History & Logs]`.
 pub(super) struct TerminalVirtualState {
     key: Option<TerminalVirtualKey>,
-    blocks: [Option<(gpui::Pixels, gpui::Pixels)>; 5],
+    blocks: [Option<(gpui::Pixels, gpui::Pixels)>; 6],
     #[cfg(test)]
     last_hydrated_blocks: usize,
 }
@@ -985,7 +1065,7 @@ impl TerminalVirtualState {
     pub(super) fn new() -> Self {
         Self {
             key: None,
-            blocks: [None; 5],
+            blocks: [None; 6],
             #[cfg(test)]
             last_hydrated_blocks: 0,
         }
@@ -994,7 +1074,7 @@ impl TerminalVirtualState {
     fn sync_key(&mut self, key: TerminalVirtualKey) {
         if self.key.as_ref() != Some(&key) {
             self.key = Some(key);
-            self.blocks = [None; 5];
+            self.blocks = [None; 6];
         }
     }
 }
@@ -1069,7 +1149,7 @@ impl KeysVirtualState {
     }
 }
 
-/// Maps a Terminal settings item to its sub-block index (`1..=4`; `0` is the preview).
+/// Maps a Terminal settings item to its sub-block index (`1..=5`; `0` is the preview).
 fn terminal_block_for_item(item: Item) -> Option<usize> {
     match item {
         Item::Scheme | Item::TerminalPadding => Some(1),
@@ -1080,6 +1160,10 @@ fn terminal_block_for_item(item: Item) -> Option<usize> {
         | Item::DefaultShell
         | Item::ShellIntegration
         | Item::ExternalEditor => Some(4),
+        Item::CommandHistory
+        | Item::InlineHistorySuggestions
+        | Item::PathCompletion
+        | Item::SessionLogs => Some(5),
         _ => None,
     }
 }
@@ -1103,6 +1187,13 @@ fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
         || id.starts_with("settings.external_editor")
     {
         Some(4)
+    } else if id.starts_with("settings.command_history")
+        || id.starts_with("settings.inline_history_suggestions")
+        || id.starts_with("settings.path_completion")
+        || id.starts_with("settings.history_bounds")
+        || id.starts_with("settings.session_logs")
+    {
+        Some(5)
     } else {
         None
     }
@@ -1725,6 +1816,7 @@ impl ShelluneView {
                 custom_shells_len: self.workspace.custom_shells().len(),
                 shell_profile_open: self.shell_profile.is_some(),
                 font_picker_open: self.terminal_font_picker.is_open(),
+                inline_history_suggestions_enabled: self.inline_history_suggestions_enabled(),
             };
             self.settings_terminal_virtual
                 .borrow_mut()
@@ -1910,12 +2002,14 @@ impl ShelluneView {
             .gap(metrics.space(spacing::BASE));
 
         for group in NavGroup::ALL {
+            let group_selector = format!("settings.nav.group.{}", group.id());
             let mut section = div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .min_w_0()
                 .gap(metrics.space(spacing::HALF))
+                .debug_selector(move || group_selector.clone())
                 .child(
                     div()
                         .px(metrics.space(spacing::SNUG))
@@ -2146,6 +2240,7 @@ impl ShelluneView {
         match item {
             Item::Shortcuts => self.settings_keys_page(cx),
             Item::Policy => self.settings_connection_page(cx),
+            Item::Monitor => self.settings_monitor_page(cx),
             // The global triggers: a list of their own (R3).
             Item::Triggers => self.triggers_section(super::automation::Scope::Global, cx),
             Item::KeysAndPassword => self.security_page(cx),
@@ -2161,7 +2256,8 @@ impl ShelluneView {
             Item::TerminalLinkage => {
                 self.ai_page_with_head(item, self.settings_terminal_linkage_page(cx))
             }
-            Item::McpServer => self.ai_page_with_head(item, self.settings_mcp_server_page(cx)),
+            Item::McpServer => self.settings_mcp_server_page(cx),
+            Item::ExternalMcp => self.settings_ext_mcp_clients_page(cx),
             Item::Update => self.update_settings_page(cx),
             _ => self.settings_item_row(item, cx),
         }
@@ -2390,7 +2486,32 @@ impl ShelluneView {
                     |view, on, cx| view.set_shell_integration(on, cx),
                 )),
             ),
-            Item::ExternalEditor => {
+            Item::ExternalEditor => self.settings_stacked_row(
+                "external-editor",
+                label,
+                copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale())
+                    .settings_external_editor_hint,
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "settings.external_editor.input".to_owned())
+                    .child(self.external_editor_field.clone()),
+            ),
+            Item::CommandHistory => {
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                self.settings_row(
+                    "command-history",
+                    ops.settings_command_history_title,
+                    ops.settings_command_history_desc,
+                    div().child(self.switch_control(
+                        "settings.command_history",
+                        self.command_history_enabled(),
+                        cx,
+                        |view, on, cx| view.set_command_history_enabled(on, cx),
+                    )),
+                )
+            }
+            Item::InlineHistorySuggestions => {
                 let metrics = self.metrics();
                 let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
                 div()
@@ -2398,33 +2519,6 @@ impl ShelluneView {
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(
-                        self.settings_stacked_row(
-                            "external-editor",
-                            label,
-                            copy::terminal_linkage_ux::terminal_linkage_for(
-                                self.workspace.locale(),
-                            )
-                            .settings_external_editor_hint,
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .debug_selector(|| "settings.external_editor.input".to_owned())
-                                .child(self.external_editor_field.clone()),
-                        ),
-                    )
-                    .child(self.settings_row(
-                        "command-history",
-                        ops.settings_command_history_title,
-                        ops.settings_command_history_desc,
-                        div().child(self.switch_control(
-                            "settings.command_history",
-                            self.command_history_enabled(),
-                            cx,
-                            |view, on, cx| view.set_command_history_enabled(on, cx),
-                        )),
-                    ))
                     .child(self.settings_row(
                         "inline-history-suggestions",
                         ops.settings_inline_history_suggestions_title,
@@ -2434,17 +2528,6 @@ impl ShelluneView {
                             self.inline_history_suggestions_enabled(),
                             cx,
                             |view, on, cx| view.set_inline_history_suggestions_enabled(on, cx),
-                        )),
-                    ))
-                    .child(self.settings_row(
-                        "path-completion",
-                        ops.settings_path_completion_title,
-                        ops.settings_path_completion_desc,
-                        div().child(self.switch_control(
-                            "settings.path_completion",
-                            self.path_completion_enabled(),
-                            cx,
-                            |view, on, cx| view.set_path_completion_enabled(on, cx),
                         )),
                     ))
                     .children(self.inline_history_suggestions_enabled().then(|| {
@@ -2533,6 +2616,135 @@ impl ShelluneView {
                         )
                     }))
             }
+            Item::PathCompletion => {
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                self.settings_row(
+                    "path-completion",
+                    ops.settings_path_completion_title,
+                    ops.settings_path_completion_desc,
+                    div().child(self.switch_control(
+                        "settings.path_completion",
+                        self.path_completion_enabled(),
+                        cx,
+                        |view, on, cx| view.set_path_completion_enabled(on, cx),
+                    )),
+                )
+            }
+            Item::SessionLogs => {
+                let metrics = self.metrics();
+                let locale = self.workspace.locale();
+                let log_strings = copy::session_logs_for(locale);
+                let (log_dir, raw_format) = self.session_logs_prefs_cached();
+                let dir_display = super::home_relative(&log_dir.display().to_string());
+                self.settings_stacked_row(
+                    "session-logs",
+                    label,
+                    ux.settings_session_logs_hint,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::SNUG))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .w_full()
+                                .min_w_0()
+                                .child(components::form_label(
+                                    ux.settings_session_logs_format,
+                                    metrics,
+                                ))
+                                .child(self.segments(
+                                    "settings.session_logs.format",
+                                    vec![
+                                        (log_strings.plain.to_owned(), !raw_format),
+                                        (log_strings.raw.to_owned(), raw_format),
+                                    ],
+                                    cx,
+                                    |view, index, cx| view.set_session_logs_raw(index == 1, cx),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(metrics.scale(ROW_LABEL_MIN_WIDTH))
+                                        .gap(metrics.space(spacing::HAIRLINE))
+                                        .child(components::form_label(
+                                            ux.settings_session_logs_folder,
+                                            metrics,
+                                        ))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(terminal::monospace_family())
+                                                .text_size(metrics.caption_size())
+                                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                                .debug_selector(|| {
+                                                    "settings.session_logs.dir".to_owned()
+                                                })
+                                                .child(SharedString::from(dir_display)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(metrics.space(spacing::TIGHT))
+                                        .child(
+                                            components::compact_button(
+                                                log_strings.folder,
+                                                components::Variant::Secondary,
+                                                metrics,
+                                            )
+                                            .id("settings.session_logs.choose")
+                                            .debug_selector(|| {
+                                                "settings.session_logs.choose".to_owned()
+                                            })
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.choose_session_logs_folder(cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            components::compact_button(
+                                                ux.settings_session_logs_open,
+                                                components::Variant::Ghost,
+                                                metrics,
+                                            )
+                                            .id("settings.session_logs.open")
+                                            .debug_selector(|| {
+                                                "settings.session_logs.open".to_owned()
+                                            })
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.open_session_logs(None, cx);
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                )
+            }
             Item::BellNotice => self.settings_row(
                 "bell-notice",
                 label,
@@ -2617,6 +2829,7 @@ impl ShelluneView {
             // These have a page of their own, and a page is never built as one row.
             Item::Shortcuts
             | Item::Policy
+            | Item::Monitor
             | Item::Triggers
             | Item::KeysAndPassword
             | Item::HostTrust
@@ -2628,6 +2841,7 @@ impl ShelluneView {
             | Item::ToolPermissions
             | Item::TerminalLinkage
             | Item::McpServer
+            | Item::ExternalMcp
             | Item::Update
             | Item::HostsFile
             | Item::Version => div().flex().flex_col(),
@@ -2682,13 +2896,10 @@ impl ShelluneView {
         self.settings_card("terminal-linkage", rows)
     }
 
-    /// R1 independent module switches (Runbook Notes, Built-in AI Assistant, Local MCP Server,
-    /// and SSH Remote Monitor with sub-module toggles & refresh interval).
+    /// Independent feature switches on AI Assistant settings (Runbooks & Built-in AI Assistant).
     fn settings_modules_page(&self, cx: &mut Context<Self>) -> Div {
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
-        let mcp_strings = copy::mcp_for(locale);
-        let monitor_strings = copy::monitor_ux::monitor_ux_for(locale);
         let metrics = self.metrics();
         // One quiet strip of switches instead of a card of tall rows: the modules
         // are read at a glance on every tab, and each sentence is read in its tooltip.
@@ -2718,15 +2929,14 @@ impl ShelluneView {
                     )
                     .child(control.flex_none())
             };
-        let mut rows = div()
+        let rows = div()
             .flex()
             .flex_wrap()
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::TIGHT));
-        let chips = vec![
-            module_row(
+            .gap(metrics.space(spacing::TIGHT))
+            .child(module_row(
                 "module-notes",
                 strings.module_notes_label,
                 strings.module_notes_hint,
@@ -2736,8 +2946,8 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_notes_enabled(on, cx),
                 )),
-            ),
-            module_row(
+            ))
+            .child(module_row(
                 "module-ai",
                 strings.module_ai_label,
                 strings.module_ai_hint,
@@ -2747,35 +2957,126 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_ai_enabled(on, cx),
                 )),
-            ),
-            module_row(
-                "module-mcp",
-                mcp_strings.module_label,
-                mcp_strings.module_hint,
-                div().child(self.switch_control(
-                    "settings.module.mcp",
-                    self.mcp_enabled(),
-                    cx,
-                    |view, on, cx| view.set_mcp_enabled(on, cx),
-                )),
-            ),
-            module_row(
-                "module-monitor",
-                monitor_strings.settings_module_label,
-                monitor_strings.settings_module_hint,
-                div().child(self.switch_control(
-                    "settings.module.monitor",
-                    self.monitor_prefs.is_enabled(),
-                    cx,
-                    |view, on, cx| view.set_monitor_enabled(on, cx),
-                )),
-            ),
-        ];
-        for chip in chips {
-            rows = rows.child(chip);
-        }
-        let mut card = self.settings_surface_card("modules").child(rows);
+            ));
+        self.settings_surface_card("modules").child(rows)
+    }
+
+    /// Dedicated System Monitor settings page (Connections -> System monitor, R9):
+    /// master switch, all 5 sub-module toggles (Resources, Processes, Ports, Containers,
+    /// Services), polling refresh interval, and bottom-bar live telemetry status pill.
+    fn settings_monitor_page(&self, cx: &mut Context<Self>) -> Div {
+        let locale = self.workspace.locale();
+        let monitor_strings = copy::monitor_ux::monitor_ux_for(locale);
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        let metrics = self.metrics();
+
+        let module_chip =
+            |id: &'static str, label: &'static str, hint: &'static str, control: Div| {
+                div()
+                    .id(SharedString::from(format!("settings.module.row.{id}")))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .px(metrics.space(spacing::SNUG))
+                    .py(metrics.space(spacing::HALF))
+                    .rounded(metrics.radius_medium())
+                    .border_1()
+                    .border_color(theme::swatch(palette::BORDER))
+                    .bg(theme::swatch(palette::SURFACE))
+                    .debug_selector(move || format!("settings.row.{id}"))
+                    .tooltip(components::tooltip(hint))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(label),
+                    )
+                    .child(control.flex_none())
+            };
+
+        let mut rows = vec![self.settings_row(
+            "module-monitor",
+            monitor_strings.settings_module_label,
+            monitor_strings.settings_module_hint,
+            div().child(self.switch_control(
+                "settings.module.monitor",
+                self.monitor_prefs.is_enabled(),
+                cx,
+                |view, on, cx| view.set_monitor_enabled(on, cx),
+            )),
+        )];
+
         if self.monitor_prefs.is_enabled() {
+            let sub_tabs_strip = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::TIGHT))
+                .px(metrics.space(spacing::BASE))
+                .py(metrics.space(spacing::SNUG))
+                .debug_selector(|| "settings.module.monitor.sub".to_owned())
+                .child(module_chip(
+                    "module-monitor-resources",
+                    monitor_strings.settings_resources_label,
+                    monitor_strings.settings_resources_hint,
+                    div().child(self.switch_control(
+                        "settings.module.monitor.resources",
+                        self.monitor_prefs.resources_enabled(),
+                        cx,
+                        |view, on, cx| view.set_monitor_resources_enabled(on, cx),
+                    )),
+                ))
+                .child(module_chip(
+                    "module-monitor-processes",
+                    monitor_strings.settings_processes_label,
+                    monitor_strings.settings_processes_hint,
+                    div().child(self.switch_control(
+                        "settings.module.monitor.processes",
+                        self.monitor_prefs.processes_enabled(),
+                        cx,
+                        |view, on, cx| view.set_monitor_processes_enabled(on, cx),
+                    )),
+                ))
+                .child(module_chip(
+                    "module-monitor-ports",
+                    monitor_strings.settings_ports_label,
+                    monitor_strings.settings_ports_hint,
+                    div().child(self.switch_control(
+                        "settings.module.monitor.ports",
+                        self.monitor_prefs.ports_enabled(),
+                        cx,
+                        |view, on, cx| view.set_monitor_ports_enabled(on, cx),
+                    )),
+                ))
+                .child(module_chip(
+                    "module-monitor-containers",
+                    monitor_strings.settings_containers_label,
+                    monitor_strings.settings_containers_hint,
+                    div().child(self.switch_control(
+                        "settings.module.monitor.containers",
+                        self.monitor_prefs.containers_enabled(),
+                        cx,
+                        |view, on, cx| view.set_monitor_containers_enabled(on, cx),
+                    )),
+                ))
+                .child(module_chip(
+                    "module-monitor-services",
+                    monitor_strings.settings_services_label,
+                    monitor_strings.settings_services_hint,
+                    div().child(self.switch_control(
+                        "settings.module.monitor.services",
+                        self.monitor_prefs.services_enabled(),
+                        cx,
+                        |view, on, cx| view.set_monitor_services_enabled(on, cx),
+                    )),
+                ));
+            rows.push(sub_tabs_strip);
+
             let interval_secs = self.monitor_prefs.interval_secs();
             let can_dec = interval_secs > shellune_storage::MIN_MONITOR_INTERVAL_SECS;
             let can_inc = interval_secs < shellune_storage::MAX_MONITOR_INTERVAL_SECS;
@@ -2823,68 +3124,27 @@ impl ShelluneView {
                         }),
                 );
 
-            let sub_rows = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .pt(metrics.space(spacing::TIGHT))
-                .mt(metrics.space(spacing::TIGHT))
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .gap(metrics.space(spacing::TIGHT))
-                .debug_selector(|| "settings.module.monitor.sub".to_owned())
-                .child(module_row(
-                    "module-monitor-resources",
-                    monitor_strings.settings_resources_label,
-                    monitor_strings.settings_resources_hint,
-                    div().child(self.switch_control(
-                        "settings.module.monitor.resources",
-                        self.monitor_prefs.resources_enabled(),
-                        cx,
-                        |view, on, cx| view.set_monitor_resources_enabled(on, cx),
-                    )),
-                ))
-                .child(module_row(
-                    "module-monitor-processes",
-                    monitor_strings.settings_processes_label,
-                    monitor_strings.settings_processes_hint,
-                    div().child(self.switch_control(
-                        "settings.module.monitor.processes",
-                        self.monitor_prefs.processes_enabled(),
-                        cx,
-                        |view, on, cx| view.set_monitor_processes_enabled(on, cx),
-                    )),
-                ))
-                .child(module_row(
-                    "module-monitor-containers",
-                    monitor_strings.settings_containers_label,
-                    monitor_strings.settings_containers_hint,
-                    div().child(self.switch_control(
-                        "settings.module.monitor.containers",
-                        self.monitor_prefs.containers_enabled(),
-                        cx,
-                        |view, on, cx| view.set_monitor_containers_enabled(on, cx),
-                    )),
-                ))
-                .child(module_row(
-                    "module-monitor-interval",
-                    monitor_strings.settings_interval_label,
-                    monitor_strings.settings_interval_hint,
-                    interval_control,
-                ));
-            card = card.child(sub_rows);
-        }
-        if let Some(error) = self.mcp_visible_error() {
-            card = card.child(self.settings_tone_row(
-                Tone::Danger,
-                "settings.module.mcp.error",
-                error,
-                None,
+            rows.push(self.settings_row(
+                "module-monitor-interval",
+                monitor_strings.settings_interval_label,
+                monitor_strings.settings_interval_hint,
+                interval_control,
+            ));
+
+            rows.push(self.settings_row(
+                "module-monitor-status-pill",
+                wb.monitor_pill_toggle_label,
+                wb.monitor_pill_toggle_hint,
+                div().child(self.switch_control(
+                    "settings.module.monitor.status_pill",
+                    self.monitor_prefs.status_pill_enabled(),
+                    cx,
+                    |view, on, cx| view.set_monitor_status_pill_enabled(on, cx),
+                )),
             ));
         }
-        card
+
+        self.settings_card("monitor", rows)
     }
 
     /// Combined appearance mode + linked shell+terminal theme preset picker (R1).
@@ -3677,8 +3937,9 @@ impl ShelluneView {
         }))
     }
 
-    /// Renders the Terminal category as four clearly titled, hairline-divided setting cards
-    /// with decoupled sibling Font Ligatures row (R12, R13).
+    /// Renders the Terminal category as five clearly titled, hairline-divided setting cards
+    /// with decoupled sibling Font Ligatures row and dedicated History, Completion & Session Logs
+    /// section (R9, R12, R13).
     fn settings_terminal_groups(
         &self,
         highlighted: Option<Item>,
@@ -3687,7 +3948,7 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
-        let groups: [(&'static str, &[Item]); 4] = [
+        let groups: [(&'static str, &[Item]); 5] = [
             (
                 ux.settings_terminal_group_appearance,
                 &[Item::Scheme, Item::TerminalPadding],
@@ -3713,6 +3974,15 @@ impl ShelluneView {
                     Item::DefaultShell,
                     Item::ShellIntegration,
                     Item::ExternalEditor,
+                ],
+            ),
+            (
+                ux.settings_terminal_group_history_logs,
+                &[
+                    Item::CommandHistory,
+                    Item::InlineHistorySuggestions,
+                    Item::PathCompletion,
+                    Item::SessionLogs,
                 ],
             ),
         ];
@@ -3781,7 +4051,7 @@ impl ShelluneView {
             }
             let offset_y = scroll.offset().y;
             let mut state = virtual_state.borrow_mut();
-            for (group_index, child_bounds) in children_bounds.iter().take(4).enumerate() {
+            for (group_index, child_bounds) in children_bounds.iter().take(5).enumerate() {
                 if child_bounds.size.height > px(0.0) {
                     let top_y = child_bounds.origin.y - scroll_bounds.origin.y - offset_y;
                     state.blocks[group_index + 1] = Some((top_y, child_bounds.size.height));
@@ -6983,7 +7253,7 @@ impl ShelluneView {
         if changed {
             self.settings_item_offsets.borrow_mut().clear();
         }
-        if category == Category::Workspace {
+        if category == Category::McpServer {
             self.mcp_hydrate_token();
         }
         self.settings_reveal(category);
@@ -7026,7 +7296,7 @@ impl ShelluneView {
         if changed {
             self.settings_item_offsets.borrow_mut().clear();
         }
-        if category == Category::Workspace || target_item == Item::McpServer {
+        if category == Category::McpServer || target_item == Item::McpServer {
             self.mcp_hydrate_token();
         }
         self.settings_nav.nav_focus = false;
@@ -7064,7 +7334,7 @@ impl ShelluneView {
         self.settings_nav.category = all[crate::app::palette::step(at, delta, all.len())];
         self.settings_nav.highlighted_item = None;
         self.settings_item_offsets.borrow_mut().clear();
-        if self.settings_nav.category == Category::Workspace {
+        if self.settings_nav.category == Category::McpServer {
             self.mcp_hydrate_token();
         }
         self.settings_reveal(self.settings_nav.category);
@@ -7100,6 +7370,20 @@ impl ShelluneView {
             || self.terminal_font_picker.any_focused(window, cx)
             || focused(&self.terminal_scrollback_field)
             || focused(&self.external_editor_field)
+            || focused(&self.history_bounds_min_field)
+            || focused(&self.history_bounds_max_field)
+            || self.ext_mcp.editor.as_ref().is_some_and(|editor| {
+                focused(&editor.name)
+                    || focused(&editor.command)
+                    || focused(&editor.args)
+                    || focused(&editor.cwd)
+                    || focused(&editor.url)
+                    || focused(&editor.timeout_secs)
+                    || editor
+                        .secret_rows
+                        .iter()
+                        .any(|row| focused(&row.key) || focused(&row.value))
+            })
             || self.tool_policy_field_focused(window, cx)
             || focused(&self.connection_fields.interval)
             || focused(&self.connection_fields.misses)
@@ -7623,7 +7907,7 @@ mod tests {
             assert!(v.settings_nav.shows_item(Item::AiProviders));
             assert!(!v.settings_nav.shows_item(Item::McpServer));
         });
-        click(cx, "settings.ai.nav.mcp-server");
+        click(cx, "settings.category.mcp-server");
         cx.update(|_, app| {
             let v = view.read(app);
             assert!(v.settings_nav.shows_item(Item::McpServer));

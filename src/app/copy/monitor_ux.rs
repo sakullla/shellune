@@ -14,15 +14,19 @@ locale_table! {
         palette_fullscreen: "Monitor in full screen", "全屏监控";
         palette_open_monitor_keywords: "monitor resources cpu memory disk network process kill docker podman container", "监控 资源 进程 容器 负载 内存 磁盘 网卡";
 
-        // Settings → Workspace → Modules
+        // Settings → Connections → System monitor
         settings_module_label: "Monitor", "监控";
-        settings_module_hint: "On-demand resources, processes, and containers panel for SSH and local terminal tabs.", "SSH 与本地终端标签按需展开的资源、进程与容器面板。";
+        settings_module_hint: "On-demand resources, processes, ports, containers, and services panel for SSH and local terminal tabs.", "SSH 与本地终端标签按需展开的资源、进程、端口、容器与服务监控面板。";
         settings_resources_label: "Resources", "资源监控";
         settings_resources_hint: "CPU, memory, swap, disk, and network with their trends.", "CPU、内存、Swap、磁盘与网络及其趋势。";
         settings_processes_label: "Processes", "进程管理";
         settings_processes_hint: "Process list, filtering, sorting, and signals.", "进程列表、筛选、排序与信号发送。";
+        settings_ports_label: "Ports", "端口监听";
+        settings_ports_hint: "Listening TCP/UDP ports, sockets, and quick forwarding.", "监听中的 TCP/UDP 端口、套接字与快速转发。";
         settings_containers_label: "Containers", "容器管理";
         settings_containers_hint: "Docker and Podman containers, images, networks, and volumes.", "Docker / Podman 容器、镜像、网络与数据卷。";
+        settings_services_label: "Services", "系统服务";
+        settings_services_hint: "System services status, logs, and confirmed lifecycle actions.", "系统服务状态、日志查看与确认后的启停重启控制。";
         settings_interval_label: "Refresh interval", "刷新间隔";
         settings_interval_hint: "Polling interval while the monitor panel is open (1–60 s).", "监控面板展开时的采样间隔（1–60 秒）。";
         settings_interval_unit: "{secs}s", "{secs} 秒";

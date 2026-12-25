@@ -1129,6 +1129,10 @@ impl ShelluneView {
                 .flex_none()
                 .id("settings.ext_mcp.add")
                 .debug_selector(|| "settings.ext_mcp.add".to_owned())
+                .when_some(
+                    self.settings_target_focus("settings.ext_mcp.add"),
+                    |button, focus| button.track_focus(&focus).focus(super::files_focus_ring),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.ext_mcp_open_add_editor(cx);
                 })),

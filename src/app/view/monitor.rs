@@ -1190,9 +1190,21 @@ impl ShelluneView {
         self.reconcile_monitor_after_pref_change(cx);
     }
 
+    /// Enables or disables the Ports sub-module (R9).
+    pub(super) fn set_monitor_ports_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.monitor_prefs.ports_enabled = Some(enabled);
+        self.reconcile_monitor_after_pref_change(cx);
+    }
+
     /// Enables or disables the Containers sub-module (R2).
     pub(super) fn set_monitor_containers_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.monitor_prefs.containers_enabled = Some(enabled);
+        self.reconcile_monitor_after_pref_change(cx);
+    }
+
+    /// Enables or disables the Services sub-module (R9).
+    pub(super) fn set_monitor_services_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.monitor_prefs.services_enabled = Some(enabled);
         self.reconcile_monitor_after_pref_change(cx);
     }
 

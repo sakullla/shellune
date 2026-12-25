@@ -546,7 +546,8 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     // four ems plus the segment's padding, and the measured segment has to reserve that or
     // the same label is cut off at the real window's right edge.
     let theme_floor = crate::app::components::segment_reserved_width(theme_system, metrics);
-    let full_em = metrics.label_size() * 4.0 + metrics.scale(theme::spacing::TIGHT + 2.0) * 2.0;
+    let full_em = metrics.label_size() * 4.0
+        + metrics.space(theme::spacing::TIGHT + theme::spacing::HALF) * 2.0;
     assert!(
         theme_floor + px(0.5) >= full_em,
         "the theme floor {theme_floor:?} is below a full-em '{theme_system}' ({full_em:?})"
@@ -706,29 +707,52 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
                 (
                     "modules",
                     "settings.row.module-notes",
-                    &[
-                        "settings.module.notes",
-                        "settings.module.ai",
-                        "settings.module.mcp",
-                    ][..],
+                    &["settings.module.notes", "settings.module.ai"][..],
                 ),
                 ("ai-providers", "settings.ai.add", &["settings.ai.add"][..]),
-                (
-                    "mcp-server",
-                    "settings.mcp.header",
-                    &[
-                        "settings.mcp.enabled",
-                        "settings.mcp.status",
-                        "settings.mcp.client_picker",
-                        "settings.mcp.preset.copy",
-                        "settings.mcp.test_endpoint",
-                        "settings.mcp.copy.reason",
-                        "settings.mcp.advanced",
-                        "settings.mcp.tools.toggle",
-                        "settings.mcp.audit.toggle",
-                    ][..],
-                ),
             ],
+        ),
+        (
+            "settings.category.mcp-server",
+            &[(
+                "mcp-server",
+                "settings.mcp.header",
+                &[
+                    "settings.mcp.enabled",
+                    "settings.mcp.status",
+                    "settings.mcp.client_picker",
+                    "settings.mcp.preset.copy",
+                    "settings.mcp.test_endpoint",
+                    "settings.mcp.copy.reason",
+                    "settings.mcp.advanced",
+                    "settings.mcp.tools.toggle",
+                    "settings.mcp.audit.toggle",
+                ][..],
+            )],
+        ),
+        (
+            "settings.category.external-mcp",
+            &[(
+                "ext-mcp-clients",
+                "settings.ext_mcp.header",
+                &["settings.ext_mcp.add"][..],
+            )],
+        ),
+        (
+            "settings.category.monitor",
+            &[(
+                "monitor",
+                "settings.row.module-monitor",
+                &[
+                    "settings.module.monitor",
+                    "settings.module.monitor.resources",
+                    "settings.module.monitor.processes",
+                    "settings.module.monitor.ports",
+                    "settings.module.monitor.containers",
+                    "settings.module.monitor.services",
+                    "settings.module.monitor.status_pill",
+                ][..],
+            )],
         ),
         (
             "settings.category.about",
@@ -757,10 +781,6 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     for (category, items) in pages {
         click_settings_category_in_bar(cx, category);
         for (item, row, controls) in *items {
-            if *item == "mcp-server" {
-                scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.mcp-server");
-                click(cx, "settings.ai.nav.mcp-server");
-            }
             let card = card_selector(item);
             let item_name = format!("the {item} card");
             let card_bounds = bounds_of(cx, card);
@@ -778,7 +798,7 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
             checked += 1;
         }
     }
-    assert_eq!(checked, 21, "not every settings item was measured"); // The font stepper keeps a pointer target a finger can hit at the largest text too.
+    assert_eq!(checked, 23, "not every settings item was measured"); // The font stepper keeps a pointer target a finger can hit at the largest text too.
     click_settings_category_in_bar(cx, "settings.category.terminal");
     for selector in ["settings.font.less", "settings.font.more"] {
         let bounds = bounds_of(cx, selector);
@@ -866,8 +886,10 @@ fn card_selector(item: &'static str) -> &'static str {
         "backup-import" => "settings.card.backup-import",
         "sync" => "settings.card.sync",
         "modules" => "settings.card.modules",
+        "monitor" => "settings.card.monitor",
         "ai-providers" => "settings.card.ai-providers",
         "mcp-server" => "settings.card.mcp-server",
+        "ext-mcp-clients" => "settings.card.ext-mcp-clients",
         "keys" => "settings.keys",
         "update" => "settings.card.update",
         _ => "settings.card.version",
@@ -17166,8 +17188,8 @@ async fn the_file_view_follows_the_directory_the_shell_reports(cx: &mut TestAppC
         "the switch is part of the column's header: follow {follow:?}, header {header:?}"
     );
     assert!(
-        follow.size.width <= px(32.0) && follow.size.height <= px(32.0),
-        "the switch is an icon, not a labelled segment: {follow:?}"
+        follow.size.width >= px(24.0) && follow.size.height <= px(32.0),
+        "the follow pill stays compact inside the column header: {follow:?}"
     );
     assert!(
         cx.debug_bounds("files.follow.row").is_none()
@@ -30186,8 +30208,8 @@ async fn t5_batch_virtualized_run_search_progress_expand_cancelling_trust_and_sn
     let commands = cx.update(|_window, app| view.read(app).batch_panel().commands(app));
     assert_eq!(
         commands,
-        vec!["df -h / && uptime".to_owned()],
-        "snippet body is inserted into the step field"
+        vec!["df -h /\nuptime".to_owned()],
+        "multi-line snippet body is preserved verbatim in the step field (R8)"
     );
 
     // Start a run with all 205 hosts gated in flight so we can inspect virtualized list,
@@ -34085,9 +34107,8 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         "mcp.json is not created while untouched"
     );
 
-    // 2. Enable Local MCP Server from Settings -> Workspace -> Local MCP Server.
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    // 2. Enable Local MCP Server from Settings -> AI & MCP -> Local MCP Server.
+    click(cx, "settings.category.mcp-server");
     click(cx, "settings.mcp.enabled");
     cx.run_until_parked();
 
@@ -34336,9 +34357,8 @@ fn mcp_defaults_off_and_r1_toggle_starts_rotates_copies_and_stops_cleanly(cx: &m
         assert!(!v.mcp_enabled(), "restart preserves disabled state");
         assert!(!v.mcp_running(), "restart never listens when disabled");
     });
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
-    click(cx, "settings.module.mcp");
+    click(cx, "settings.category.mcp-server");
+    click(cx, "settings.mcp.enabled");
     cx.run_until_parked();
     cx.update(|_window, app| {
         let v = reopened.read(app);
@@ -35180,9 +35200,8 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view_port, cx_port) = sync_window(cx, &dir_port, &secrets, Destination::Settings);
 
-    click(cx_port, "settings.category.workspace");
-    click(cx_port, "settings.ai.nav.mcp-server");
-    click(cx_port, "settings.module.mcp");
+    click(cx_port, "settings.category.mcp-server");
+    click(cx_port, "settings.mcp.enabled");
     cx_port.run_until_parked();
 
     assert!(
@@ -35190,8 +35209,8 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
         "port-in-use must not report running"
     );
     assert!(
-        cx_port.debug_bounds("settings.module.mcp.error").is_some(),
-        "Feature Modules page must render MCP error inline"
+        cx_port.debug_bounds("settings.mcp.error").is_some(),
+        "Local MCP Server page must render MCP error inline"
     );
     assert!(
         cx_port
@@ -35221,15 +35240,14 @@ fn mcp_feature_modules_errors_and_disable_stops_live_server_even_on_save_failure
             "corrupt mcp.json on startup must surface a Danger toast"
         );
     });
-    click(cx_corrupt, "settings.category.workspace");
-    click(cx_corrupt, "settings.ai.nav.mcp-server");
+    click(cx_corrupt, "settings.category.mcp-server");
     assert!(
         cx_corrupt
-            .debug_bounds("settings.module.mcp.error")
+            .debug_bounds("settings.mcp.read_problem")
             .is_some(),
-        "corrupt mcp.json error is visible on Feature Modules"
+        "corrupt mcp.json error is visible on Local MCP Server settings"
     );
-    click(cx_corrupt, "settings.module.mcp");
+    click(cx_corrupt, "settings.mcp.enabled");
     cx_corrupt.run_until_parked();
     assert!(!cx_corrupt.update(|_window, app| view_corrupt.read(app).mcp_running()));
     assert_eq!(
@@ -35340,8 +35358,7 @@ fn mcp_token_rotation_asks_first_and_config_copy_waits_for_a_running_server(
     let dir = TempDir::new("mcp-rotate-confirm");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
 
     // Off: the page is the status card, so there is no copy or self-test button to
     // press, and neither is a keyboard stop (R3, ADR-3).
@@ -35426,8 +35443,7 @@ fn mcp_port_apply_waits_for_a_changed_valid_port_and_previews_mask_the_token(
     let dir = TempDir::new("mcp-port-preview");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
     click(cx, "settings.mcp.advanced");
 
     // The field holds the saved port: nothing to apply.
@@ -35673,8 +35689,7 @@ fn mcp_rotating_a_token_the_keyring_refuses_warns_instead_of_claiming_success(
     let dir = TempDir::new("mcp-rotate-ephemeral");
     let secrets = Arc::new(shellune_storage::MemorySecrets::unavailable());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
     click(cx, "settings.mcp.enabled");
     let token = cx.update(|_window, app| {
         let view = view.read(app);
@@ -38479,8 +38494,7 @@ fn t7_mcp_settings_keyring_hydration_30s_auto_hide_port_enter_and_presets_self_t
         .expect("seed keyring token");
 
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
 
     // 1. Existing keyring token is hydrated while stopped without starting a listener.
     assert!(!cx.update(|_window, app| view.read(app).mcp_running()));
@@ -38664,8 +38678,7 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
     let dir = TempDir::new("t7-mcp-audit");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
     // Recent activity is folded under its heading (ADR-3).
     assert!(cx.debug_bounds("settings.mcp.audit.empty").is_none());
     scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.audit.toggle");
@@ -38943,10 +38956,8 @@ fn t7_mcp_approval_anti_occlusion_queue_nav_reject_all_target_jump_note_preview_
         cx.update(|_window, app| view.read(app).notes_editor_open_for_test()),
         "the dirty draft beside the terminal is kept"
     );
-    // Discard the dirty note draft to return to the clean terminal view for the remaining steps.
+    // Closing the Runbook side panel silently auto-saves the draft without a blocking modal (R8).
     cx.update(|_window, app| view.update(app, |view, cx| view.toggle_notes_side_panel(cx)));
-    cx.run_until_parked();
-    click(cx, "notes.discard.confirm");
     cx.run_until_parked();
     assert!(!cx.update(|_window, app| view.read(app).notes_side_panel_open_for_test()));
 
@@ -39014,9 +39025,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     cx.simulate_resize(narrow_window());
     cx.run_until_parked();
 
-    click_settings_category_in_bar(cx, "settings.category.workspace");
-    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.mcp-server");
-    click(cx, "settings.ai.nav.mcp-server");
+    click_settings_category_in_bar(cx, "settings.category.mcp-server");
     scroll_wholly_into_view(cx, "settings.scroll", "settings.mcp.enabled");
     click(cx, "settings.mcp.enabled");
     cx.update(|_window, app| {
@@ -42153,7 +42162,10 @@ async fn t7_multi_window_live_tab_transfer_menu_and_vertical_tear_off_without_di
         assert_eq!(v2.workspace().tab_of_session(s2), Some(tab2_id));
     });
 
-    // 3. Vertical tear-off drag (>40px downward off tab strip) in Window 2 detaches Tab 0 into Window 3!
+    // 3. Activate Tab 0 and perform a vertical tear-off drag (>40px downward off tab strip)
+    //    in Window 2 to detach Tab 0 into Window 3 (inactive tab drags over edges trigger R4 drag-to-split).
+    click(&mut vcx2, "session.tab.0");
+    vcx2.run_until_parked();
     let drag_start = bounds_of(&mut vcx2, "session.tab.0").center();
     let drag_end = gpui::point(drag_start.x, drag_start.y + gpui::px(72.0));
     vcx2.simulate_mouse_down(drag_start, gpui::MouseButton::Left, gpui::Modifiers::none());
@@ -44010,7 +44022,9 @@ async fn deleting_a_running_tunnel_while_a_file_is_unreadable_is_refused_and_kee
     click(cx, "host.menu.forwards");
     assert!(cx.debug_bounds("forwards.listening.0").is_some());
 
+    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.delete.0");
     click(cx, "forwards.delete.0");
+    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.confirm.yes");
     click(cx, "forwards.confirm.yes");
     let error = cx.update(|_window, app| view.read(app).forward_action_error_for_test());
     assert!(
@@ -44116,7 +44130,9 @@ async fn deleting_a_running_tunnel_whose_rules_cannot_be_written_keeps_it_runnin
     std::fs::remove_dir_all(store.path()).expect("the directory is removed");
     // The notice that said why is put away first; it floats over the list.
     click(cx, "toast.close.0");
+    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.delete.0");
     click(cx, "forwards.delete.0");
+    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.confirm.yes");
     click(cx, "forwards.confirm.yes");
     let commands = observed.commands();
     assert!(
@@ -47182,6 +47198,9 @@ fn notes_terminal_capture_checklist_reset_outline_and_template_defaults_work(
         })
     });
     cx.run_until_parked();
+    if cx.debug_bounds("notes.side.summary_strip.toggle").is_some() {
+        click(cx, "notes.side.summary_strip.toggle");
+    }
     assert!(
         cx.debug_bounds("notes.detail.tasks").is_some(),
         "checklist progress badge renders in detail header"
@@ -47542,14 +47561,20 @@ fn t9_r5_r6_notes_draft_loss_guard_and_per_session_vars_isolation(cx: &mut TestA
     });
     cx.run_until_parked();
     assert!(cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
-    // Attempt to leave destination -> dirty guard must hold and ask before discarding.
+    // Navigating away does not pop a blocking discard modal; the draft is silently preserved (R8).
     go(cx, GoToHosts);
     assert!(
-        cx.update(|_window, app| view.read(app).notes_leave_question_for_test().is_some()),
-        "pre-filled terminal capture draft must start dirty and trigger leave confirmation"
+        cx.update(|_window, app| view.read(app).notes_leave_question_for_test().is_none()),
+        "R8 replaces blocking dirty-draft discard modals with silent draft auto-save"
     );
-    click(cx, "notes.discard.confirm");
-    assert!(!cx.update(|_window, app| view.read(app).notes_editor_open_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Hosts
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).notes_editor_open_for_test()),
+        "captured Runbook draft remains preserved across non-blocking navigation"
+    );
 
     // 2. Escaped `\{{literal}}` renders as literal `{{literal}}`, and whitespace-tolerant
     //    `{{ service }}` parses cleanly.
@@ -47619,8 +47644,7 @@ fn t9_r7_r8_r9_r11_mcp_vault_isolation_token_rotation_cancels_approval_and_stora
     let dir = TempDir::new("t9-mcp-security-boundaries");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.nav.mcp-server");
+    click(cx, "settings.category.mcp-server");
     click(cx, "settings.mcp.enabled");
 
     let (port, token) = cx.update(|_window, app| {

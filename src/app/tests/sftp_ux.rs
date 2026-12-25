@@ -1728,9 +1728,11 @@ async fn t5_a2_p1_bottom_drawer_sftp_pref_restore_remote_jump_and_escape_layerin
 
     // 1. Restoring preferences with bottom_drawer_open=true and bottom_drawer_tab="files"
     //    hands SFTP ownership exclusively to the bottom drawer (no dual Right Dock + Drawer SFTP).
-    let mut prefs = shellune_storage::Preferences::default();
-    prefs.bottom_drawer_open = Some(true);
-    prefs.bottom_drawer_tab = Some("files".to_owned());
+    let prefs = shellune_storage::Preferences {
+        bottom_drawer_open: Some(true),
+        bottom_drawer_tab: Some("files".to_owned()),
+        ..Default::default()
+    };
     vcx.update(|_, app| {
         view.update(app, |v, cx| {
             v.apply_preferences_for_test(prefs, cx);

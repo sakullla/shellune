@@ -381,10 +381,18 @@ pub struct Preferences {
     /// Absent means on (`true`). Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_processes_enabled: Option<bool>,
+    /// Whether the "Ports" tab of SSH remote monitoring is enabled (R9).
+    /// Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_ports_enabled: Option<bool>,
     /// Whether the "Containers" tab of SSH remote monitoring is enabled (R2).
     /// Absent means on (`true`). Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_containers_enabled: Option<bool>,
+    /// Whether the "Services" tab of SSH remote monitoring is enabled (R9).
+    /// Absent means on (`true`). Local to this computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_services_enabled: Option<bool>,
     /// Polling interval in seconds for SSH remote monitoring (`1..=60`, default `3`, R1).
     /// Local to this computer.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -598,19 +606,33 @@ impl Preferences {
         self.monitor_processes_enabled.unwrap_or(true)
     }
 
+    /// Whether the SSH remote monitor "Ports" sub-toggle is enabled (defaults to `true`, R9).
+    #[must_use]
+    pub fn monitor_ports_enabled(&self) -> bool {
+        self.monitor_ports_enabled.unwrap_or(true)
+    }
+
     /// Whether the SSH remote monitor "Containers" sub-toggle is enabled (defaults to `true`, R2).
     #[must_use]
     pub fn monitor_containers_enabled(&self) -> bool {
         self.monitor_containers_enabled.unwrap_or(true)
     }
 
-    /// Whether SSH remote monitoring has at least one active sub-module (R1, R2).
+    /// Whether the SSH remote monitor "Services" sub-toggle is enabled (defaults to `true`, R9).
+    #[must_use]
+    pub fn monitor_services_enabled(&self) -> bool {
+        self.monitor_services_enabled.unwrap_or(true)
+    }
+
+    /// Whether SSH remote monitoring has at least one active sub-module (R1, R2, R9).
     #[must_use]
     pub fn monitor_any_enabled(&self) -> bool {
         self.monitor_enabled()
             && (self.monitor_resources_enabled()
                 || self.monitor_processes_enabled()
-                || self.monitor_containers_enabled())
+                || self.monitor_ports_enabled()
+                || self.monitor_containers_enabled()
+                || self.monitor_services_enabled())
     }
 
     /// Effective SSH remote monitor polling interval, clamped to `1..=60` seconds (default `3`, R1).
@@ -907,7 +929,9 @@ mod tests {
             monitor_enabled: Some(false),
             monitor_resources_enabled: Some(true),
             monitor_processes_enabled: Some(false),
+            monitor_ports_enabled: Some(false),
             monitor_containers_enabled: Some(false),
+            monitor_services_enabled: Some(false),
             monitor_interval_secs: Some(5),
             command_history_enabled: Some(false),
             inline_history_suggestions_enabled: Some(false),
@@ -1360,7 +1384,9 @@ mod tests {
         assert!(defaults.monitor_enabled());
         assert!(defaults.monitor_resources_enabled());
         assert!(defaults.monitor_processes_enabled());
+        assert!(defaults.monitor_ports_enabled());
         assert!(defaults.monitor_containers_enabled());
+        assert!(defaults.monitor_services_enabled());
         assert!(defaults.monitor_any_enabled());
         assert_eq!(
             defaults.monitor_interval_secs(),
@@ -1408,7 +1434,9 @@ mod tests {
             monitor_enabled: Some(true),
             monitor_resources_enabled: Some(false),
             monitor_processes_enabled: Some(false),
+            monitor_ports_enabled: Some(false),
             monitor_containers_enabled: Some(false),
+            monitor_services_enabled: Some(false),
             monitor_interval_secs: Some(999),
             ..Preferences::default()
         };
@@ -1432,7 +1460,9 @@ mod tests {
             monitor_enabled: Some(false),
             monitor_resources_enabled: Some(false),
             monitor_processes_enabled: Some(true),
+            monitor_ports_enabled: Some(false),
             monitor_containers_enabled: Some(false),
+            monitor_services_enabled: Some(true),
             monitor_interval_secs: Some(10),
             command_history_enabled: Some(false),
             inline_history_suggestions_enabled: Some(false),
@@ -1447,7 +1477,9 @@ mod tests {
             monitor_enabled: Some(true),
             monitor_resources_enabled: Some(true),
             monitor_processes_enabled: Some(false),
+            monitor_ports_enabled: Some(true),
             monitor_containers_enabled: Some(true),
+            monitor_services_enabled: Some(false),
             monitor_interval_secs: Some(2),
             command_history_enabled: Some(true),
             inline_history_suggestions_enabled: Some(true),
@@ -1464,7 +1496,9 @@ mod tests {
             "monitor_enabled",
             "monitor_resources_enabled",
             "monitor_processes_enabled",
+            "monitor_ports_enabled",
             "monitor_containers_enabled",
+            "monitor_services_enabled",
             "monitor_interval_secs",
             "command_history_enabled",
             "inline_history_suggestions_enabled",
@@ -1486,7 +1520,9 @@ mod tests {
             assert_eq!(applied.monitor_enabled, Some(false));
             assert_eq!(applied.monitor_resources_enabled, Some(false));
             assert_eq!(applied.monitor_processes_enabled, Some(true));
+            assert_eq!(applied.monitor_ports_enabled, Some(false));
             assert_eq!(applied.monitor_containers_enabled, Some(false));
+            assert_eq!(applied.monitor_services_enabled, Some(true));
             assert_eq!(applied.monitor_interval_secs, Some(10));
             assert_eq!(applied.command_history_enabled, Some(false));
             assert_eq!(applied.inline_history_suggestions_enabled, Some(false));
