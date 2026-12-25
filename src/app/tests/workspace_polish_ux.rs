@@ -2322,6 +2322,10 @@ async fn t2_r2_navigation_stability_nonblocking_workbench_right_dock_and_topbar(
             .any(|title| title.contains("replaced") || title.contains("替换")),
         "opening a 3rd right-dock tool emits an informative replacement toast: {toasts:?}"
     );
+    assert!(
+        cx.debug_bounds("toasts").is_some(),
+        "toasts must remain visible after visiting Destination::Logs and navigating away"
+    );
 
     // Opening a 2nd tab makes tabs.list.open appear.
     cx.simulate_resize(size(px(1280.0), px(720.0)));
@@ -2331,5 +2335,269 @@ async fn t2_r2_navigation_stability_nonblocking_workbench_right_dock_and_topbar(
     assert!(
         cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()),
         "tabs.list.open appears once more than 1 tab is open"
+    );
+}
+
+/// R2 regression: verifies non-blocking workbench collaboration invariants:
+/// 1. Visiting `Destination::Logs` and switching away never suppresses app toasts.
+/// 2. While on `Destination::Logs`, typing into a focused bottom drawer works and
+///    Escape closes the bottom drawer first without closing Logs.
+/// 3. Escape respects single-layer ordering over expanded Transfer Details and
+///    floating menus above a focused bottom drawer.
+/// 4. `OpenCommandHistory` toggles cleanly on non-terminal pages (Home, Settings).
+#[gpui::test]
+async fn r2_logs_toasts_drawer_escape_layering_and_history_toggle(cx: &mut TestAppContext) {
+    use crate::app::keymap::OpenCommandHistory;
+    use crate::app::workbench::BottomDrawerTab;
+
+    let dir = TempDir::new("r2-logs-drawer-escape");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    {
+        let mut history_book = shellune_storage::CommandHistoryBook::new();
+        history_book.record(shellune_storage::CommandHistoryEntry::new(
+            "deploy-prod",
+            None,
+            Some("web".to_owned()),
+            shellune_storage::CommandHistorySource::Manual,
+            10,
+        ));
+        history_book.record(shellune_storage::CommandHistoryEntry::new(
+            "uptime",
+            None,
+            Some("web".to_owned()),
+            shellune_storage::CommandHistorySource::Manual,
+            20,
+        ));
+        shellune_storage::CommandHistoryStore::at(dir.path())
+            .save(&history_book)
+            .expect("save command history");
+    }
+    let (view, cx) = hosts_view(cx, dir.store());
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(size(px(1280.0), px(720.0)));
+    cx.run_until_parked();
+    redraw(cx);
+
+    // 1. Open Destination::Logs, then open History bottom drawer over Logs: typing goes
+    //    to the drawer search input (not swallowed by session_logs_key), and Escape
+    //    closes the drawer while keeping Destination::Logs open.
+    click(cx, "nav.logs");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Logs
+    );
+    assert!(cx.debug_bounds("logs.browser").is_some());
+
+    go(cx, OpenCommandHistory);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::History)
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).command_history_visible_count_for_test(app)),
+        2
+    );
+    type_here(cx, "deploy");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).command_history_visible_count_for_test(app)),
+        1,
+        "typing inside the focused bottom drawer over Logs must reach the drawer input"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Logs,
+        "typing inside the bottom drawer must keep Destination::Logs open"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()),
+        "typing inside the bottom drawer keeps it open"
+    );
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()),
+        "Escape while bottom drawer holds focus over Logs closes the bottom drawer first"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Logs,
+        "Destination::Logs stays open underneath when Escape closes the focused bottom drawer"
+    );
+
+    // 2. Navigate away from Logs to Home, then verify toasts render visibly.
+    click(cx, "nav.hosts");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).workspace().destination()),
+        Destination::Hosts
+    );
+
+    // 3. OpenCommandHistory toggles open AND closed cleanly on non-terminal pages (Home & Settings).
+    for dest_selector in ["nav.hosts", "nav.settings"] {
+        click(cx, dest_selector);
+        redraw(cx);
+        go(cx, OpenCommandHistory);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+            Some(BottomDrawerTab::History),
+            "OpenCommandHistory opens History drawer on {dest_selector}"
+        );
+        go(cx, OpenCommandHistory);
+        redraw(cx);
+        assert!(
+            !cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()),
+            "second OpenCommandHistory press closes History drawer on {dest_selector}"
+        );
+    }
+
+    // 4. Open a remote session with a transfer, verify toasts render after Logs visit,
+    //    and verify Escape closes Transfer Details and floating menus BEFORE the drawer.
+    click(cx, "nav.hosts");
+    redraw(cx);
+    let first = live_remote(cx, &view);
+    let files = FileAnswers::accepting();
+    let transfers = TransferAnswers::accepting();
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(first, "web", "deploy@10.0.0.5:22", Box::new(files), cx);
+            view.attach_transfers_for_test(first, Box::new(transfers.clone()), cx);
+        });
+    });
+    show_remote_terminal(cx, &view, first);
+    redraw(cx);
+
+    let tid = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let tid = view
+                .transfers_mut_for_test()
+                .upload_over(
+                    first,
+                    "/tmp/r2-escape-test.bin",
+                    Some("/srv/out"),
+                    shellune_core::TransferProtocol::Sftp,
+                    false,
+                )
+                .expect("transfer started");
+            view.sync_transfer_section_for_test(cx);
+            tid
+        })
+    });
+    transfers.push(shellune_core::TransferEvent {
+        transfer: tid,
+        update: shellune_core::TransferUpdate::Failed {
+            failure: shellune_core::TransferFailure::ConnectionLost,
+            residue: Some("/srv/out/.shellune-part-r2-escape-test.bin".to_owned()),
+            resume: Some(shellune_core::ResumeHint {
+                partial: "/srv/out/.shellune-part-r2-escape-test.bin".to_owned(),
+                record: "/tmp/r2-escape-test.json".to_owned(),
+                offset: 128_000,
+                generation: 1,
+            }),
+        },
+    });
+    pump_files(cx, &view);
+    redraw(cx);
+
+    // Open Transfers bottom drawer and expand Transfer Details.
+    go(cx, GoToTransfers);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Transfers)
+    );
+    click(cx, "transfers.center.details.0");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("transfers.center.paths.0").is_some(),
+        "expanded Transfer Details renders paths inside Transfers drawer"
+    );
+
+    // Escape #1 closes expanded Transfer Details alone, keeping Transfers bottom drawer open.
+    assert_eq!(
+        cx.update(|_w, app| view.read(app).inspected_transfer(None)),
+        Some(tid),
+        "Transfer Details is expanded before Escape"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_w, app| view.read(app).inspected_transfer(None)),
+        None,
+        "first Escape closes expanded Transfer Details"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Transfers),
+        "Transfers bottom drawer stays open after closing Transfer Details"
+    );
+
+    // Escape #2 while focus remains inside Transfers bottom drawer closes the drawer itself.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()),
+        "second Escape closes the focused Transfers bottom drawer"
+    );
+
+    // Re-open Transfers bottom drawer (holding focus), then open floating session.more menu ->
+    // Escape closes the floating menu alone while keeping the bottom drawer open underneath.
+    go(cx, GoToTransfers);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Transfers)
+    );
+    click(cx, "session.more");
+    redraw(cx);
+    assert!(
+        cx.update(|_window, app| view.read(app).session_more_open()),
+        "session.more floating menu is open above bottom drawer"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        !cx.update(|_window, app| view.read(app).session_more_open()),
+        "Escape closes floating session.more menu before bottom drawer"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).bottom_drawer_tab_for_test()),
+        Some(BottomDrawerTab::Transfers),
+        "bottom drawer stays open underneath after floating menu closes"
+    );
+    click(cx, "drawer.close");
+    redraw(cx);
+    assert!(!cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
+
+    // Trigger a 3rd right-dock replacement toast after having visited Logs -> toast stack renders.
+    assert!(
+        cx.debug_bounds("toasts").is_none(),
+        "no toast has rendered yet before triggering the 3rd-tool replacement toast"
+    );
+    cx.simulate_resize(size(px(1920.0), px(1080.0)));
+    cx.run_until_parked();
+    click(cx, "session.files");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+        });
+    });
+    redraw(cx);
+    click(cx, "session.monitor");
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("toasts").is_some(),
+        "toasts render visibly on Terminal after previously visiting Destination::Logs"
     );
 }

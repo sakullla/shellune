@@ -2688,7 +2688,7 @@ impl ShelluneView {
         self.notes_panel.pending_mismatch_run = None;
         if let Some(session_id) = self.find_matching_open_session(scope) {
             if self.workspace.destination() == Destination::Notes {
-                self.right_dock.open(crate::app::workbench::DockTool::Notes);
+                self.open_right_dock_tool(crate::app::workbench::DockTool::Notes, cx);
                 self.sync_session_side_panel_from_dock();
                 if self.notes_panel.editor.is_none() {
                     self.notes_panel.side_detail = self.notes_panel.selected;

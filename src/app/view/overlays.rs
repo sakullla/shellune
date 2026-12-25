@@ -5349,6 +5349,10 @@ impl ShelluneView {
 
     /// Closes the command history dialog and returns focus to the active terminal (R5).
     pub(super) fn close_command_history_modal(&mut self, cx: &mut Context<Self>) {
+        if self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
+            self.close_bottom_drawer(cx);
+            return;
+        }
         if self.command_history_modal.take().is_some() {
             if self.shows_terminal(self.workspace.destination()) {
                 self.pane_focus_pending = self.active;
@@ -5860,7 +5864,7 @@ impl ShelluneView {
         );
         let has_host = self.active.is_some();
         const HISTORY_DRAWER_SEARCH_MIN: f32 = 180.0;
-        let controls = div()
+        let mut controls = div()
             .flex()
             .flex_none()
             .flex_wrap()
@@ -5912,43 +5916,7 @@ impl ShelluneView {
                     }
                     this.history_pointer_done(event, cx);
                 })),
-            )
-            .when(!self.command_history.is_empty() && !confirm_clear, |row| {
-                row.child(
-                    components::compact_button(ops.history_clear_ask, Variant::Ghost, metrics)
-                        .id("history.clear")
-                        .debug_selector(|| "history.clear".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.ask_clear_command_history(true, cx);
-                        })),
-                )
-            })
-            .child(
-                components::compact_button(
-                    copy::ux_for(self.workspace.locale()).tool_close,
-                    Variant::Ghost,
-                    metrics,
-                )
-                .id("history.close")
-                .debug_selector(|| "history.close".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.close_bottom_drawer(cx);
-                })),
             );
-
-        let confirm_bar = confirm_clear.then(|| {
-            ring.begin();
-            self.dialog_question(
-                "history.clear.confirm_bar",
-                ops.history_clear_prompt.to_owned(),
-                ("history.clear.confirm", ops.history_clear),
-                "history.clear.cancel",
-                &ring,
-                cx,
-                |this, cx| this.clear_command_history(cx),
-                |this, cx| this.ask_clear_command_history(false, cx),
-            )
-        });
 
         let mut list = div()
             .id("history.list")
@@ -6021,6 +5989,52 @@ impl ShelluneView {
                         this.retry_command_history_read(cx);
                     })),
                 )
+        });
+
+        controls = controls
+            .when(!self.command_history.is_empty() && !confirm_clear, |row| {
+                row.child(
+                    ring.control(
+                        "history.clear",
+                        components::compact_button(ops.history_clear_ask, Variant::Ghost, metrics)
+                            .id("history.clear"),
+                        cx,
+                    )
+                    .debug_selector(|| "history.clear".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.ask_clear_command_history(true, cx);
+                    })),
+                )
+            })
+            .child(
+                ring.control(
+                    "history.close",
+                    components::compact_button(
+                        copy::ux_for(self.workspace.locale()).tool_close,
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .id("history.close"),
+                    cx,
+                )
+                .debug_selector(|| "history.close".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_bottom_drawer(cx);
+                })),
+            );
+
+        let confirm_bar = confirm_clear.then(|| {
+            ring.begin();
+            self.dialog_question(
+                "history.clear.confirm_bar",
+                ops.history_clear_prompt.to_owned(),
+                ("history.clear.confirm", ops.history_clear),
+                "history.clear.cancel",
+                &ring,
+                cx,
+                |this, cx| this.clear_command_history(cx),
+                |this, cx| this.ask_clear_command_history(false, cx),
+            )
         });
         let no_terminal = (!can_use).then(|| {
             components::callout_frame(Tone::Info, "history.no_terminal", metrics).child(

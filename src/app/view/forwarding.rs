@@ -1353,13 +1353,56 @@ impl ShelluneView {
             ForwardScope::All => None,
         };
 
+        let mut filters_left = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(metrics.scale(spacing::TIGHT))
+            .child(status_bar);
+
+        // Host scope chips when rules span multiple hosts (or when scoped to one host).
+        if rule_hosts.len() > 1 || matches!(self.forwards.scope(), ForwardScope::Host(_)) {
+            let mut host_bar = components::segmented(metrics)
+                .flex_wrap()
+                .debug_selector(|| "forwards.filters.host".to_owned());
+            let all_selected = self.forwards.scope() == ForwardScope::All;
+            host_bar = host_bar.child(
+                components::segment(ux.fwd_filter_all_hosts, all_selected, metrics)
+                    .id("forwards.host_filter.all")
+                    .debug_selector(|| "forwards.host_filter.all".to_owned())
+                    .on_click(cx.listener(|view, _event, _window, cx| {
+                        view.forwards.set_scope(ForwardScope::All);
+                        cx.notify();
+                    })),
+            );
+            for (h_index, host_id) in rule_hosts.iter().copied().enumerate() {
+                let name = self
+                    .book
+                    .host(host_id)
+                    .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
+                let selected = self.forwards.scope() == ForwardScope::Host(host_id);
+                host_bar = host_bar.child(
+                    components::segment(name, selected, metrics)
+                        .id(SharedString::from(format!(
+                            "forwards.host_filter.{h_index}"
+                        )))
+                        .debug_selector(move || format!("forwards.host_filter.{h_index}"))
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            view.forwards.set_scope(ForwardScope::Host(host_id));
+                            cx.notify();
+                        })),
+                );
+            }
+            filters_left = filters_left.child(host_bar);
+        }
+
         let mut filter_row = div()
             .flex()
             .items_center()
             .justify_between()
             .flex_wrap()
             .gap(metrics.scale(spacing::TIGHT))
-            .child(status_bar);
+            .child(filters_left);
 
         if let Some(host_id) = target_batch_host {
             let has_startable = !self.forwards.startable_ids_for_host(host_id).is_empty();
@@ -1399,42 +1442,6 @@ impl ShelluneView {
             }
         }
         list = list.child(filter_row);
-
-        // Host scope chips when rules span multiple hosts (or when scoped to one host).
-        if rule_hosts.len() > 1 || matches!(self.forwards.scope(), ForwardScope::Host(_)) {
-            let mut host_bar = components::segmented(metrics)
-                .flex_wrap()
-                .debug_selector(|| "forwards.filters.host".to_owned());
-            let all_selected = self.forwards.scope() == ForwardScope::All;
-            host_bar = host_bar.child(
-                components::segment(ux.fwd_filter_all_hosts, all_selected, metrics)
-                    .id("forwards.host_filter.all")
-                    .debug_selector(|| "forwards.host_filter.all".to_owned())
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.forwards.set_scope(ForwardScope::All);
-                        cx.notify();
-                    })),
-            );
-            for (h_index, host_id) in rule_hosts.iter().copied().enumerate() {
-                let name = self
-                    .book
-                    .host(host_id)
-                    .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
-                let selected = self.forwards.scope() == ForwardScope::Host(host_id);
-                host_bar = host_bar.child(
-                    components::segment(name, selected, metrics)
-                        .id(SharedString::from(format!(
-                            "forwards.host_filter.{h_index}"
-                        )))
-                        .debug_selector(move || format!("forwards.host_filter.{h_index}"))
-                        .on_click(cx.listener(move |view, _event, _window, cx| {
-                            view.forwards.set_scope(ForwardScope::Host(host_id));
-                            cx.notify();
-                        })),
-                );
-            }
-            list = list.child(host_bar);
-        }
 
         let query = self.forward_search.read(cx).text().trim().to_lowercase();
         let rows: Vec<_> = self
@@ -2250,12 +2257,12 @@ impl ShelluneView {
             ],
         );
 
-        // The tunnel form is the dialog's inline form (ADR-7): a heading with the tunnel
-        // icon, one labelled field per line, the sentence it will do and the answers at
-        // its foot.
+        // The tunnel form is the drawer's inline form (ADR-7): paired fields sit side
+        // by side on desktop drawers so the preview and footer stay visible without
+        // clipping, and wrap cleanly to single columns in narrow windows.
         let mut form = components::inline_form(Tone::Accent, metrics)
-            .gap(metrics.scale(spacing::BASE))
-            .p(metrics.scale(spacing::BASE))
+            .gap(metrics.scale(spacing::SNUG))
+            .p(metrics.scale(spacing::SNUG))
             .debug_selector(|| "forwards.form".to_owned())
             .child(components::form_heading(
                 Tone::Accent,
@@ -2311,35 +2318,53 @@ impl ShelluneView {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .child(field_label(ux.fwd_through))
-                    .child(host_control),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .debug_selector(|| "forwards.label".to_owned())
-                    .child(field_label(ux.fwd_label))
-                    .child(self.forward_label.clone()),
-            )
-            .child(pair(
-                listen_label,
-                self.forward_listen_host.clone(),
-                self.forward_listen_port.clone(),
-                "forwards.listen",
-            ));
+                components::form_row(metrics)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
+                            .gap(metrics.scale(spacing::NARROW))
+                            .child(field_label(ux.fwd_through))
+                            .child(host_control),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
+                            .gap(metrics.scale(spacing::NARROW))
+                            .debug_selector(|| "forwards.label".to_owned())
+                            .child(field_label(ux.fwd_label))
+                            .child(self.forward_label.clone()),
+                    ),
+            );
+        let listen_field = pair(
+            listen_label,
+            self.forward_listen_host.clone(),
+            self.forward_listen_port.clone(),
+            "forwards.listen",
+        )
+        .flex_1()
+        .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN));
         if editor.kind != ForwardKind::Dynamic {
-            form = form.child(pair(
+            let target_field = pair(
                 target_label,
                 self.forward_target_host.clone(),
                 self.forward_target_port.clone(),
                 "forwards.target",
-            ));
+            )
+            .flex_1()
+            .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN));
+            form = form.child(
+                components::form_row(metrics)
+                    .child(listen_field)
+                    .child(target_field),
+            );
+        } else {
+            form = form.child(listen_field);
         }
         form = form.child(
             components::banner(Tone::Accent, metrics)

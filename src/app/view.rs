@@ -22363,9 +22363,6 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
-        if self.escape_history_drawer(window, cx) {
-            return true;
-        }
         if self.command_history_modal_blocking() {
             self.step_back_command_history(cx);
             return true;
@@ -22398,20 +22395,6 @@ impl ShelluneView {
         }
         if self.file_bookmarks.is_some() {
             self.close_file_bookmarks(cx);
-            return true;
-        }
-        if self.bottom_drawer_drawn()
-            && !self.active_pane_owns_focus(window, cx)
-            && self.bottom_drawer_holds_focus(window, cx)
-            && self.pending_exposure.is_none()
-            && self.forward_confirm.is_none()
-            && self.forwards.editor().is_none()
-        {
-            self.close_bottom_drawer(cx);
-            return true;
-        }
-        if self.workspace.destination() == Destination::Logs && self.log_browser.is_some() {
-            self.close_session_logs(cx);
             return true;
         }
         // The clear-text question before a Telnet connection: whatever the window
@@ -22476,20 +22459,8 @@ impl ShelluneView {
             self.close_snippet_picker(cx);
             return true;
         }
-        // A batch preview or a list is a question, so Escape is "not now". A run that
-        // has not ended keeps its page even so: closing it would leave a run nobody can
-        // see, while the commands it started go on, and the page's own background
-        // action is what leaves it (R19, R13).
-        if self.batch.template_browser.is_some()
-            || (self.workspace.destination() == Destination::Batch && self.batch.view().is_open())
-        {
-            if self.batch.view() == crate::app::batch::BatchCenterView::History
-                && self.batch.stored_open().is_some()
-            {
-                self.back_to_history_list(cx);
-            } else {
-                self.dismiss_batch(cx);
-            }
+        if self.batch.template_browser.is_some() {
+            self.dismiss_batch(cx);
             return true;
         }
         if self.custom_shell_open {
@@ -22697,7 +22668,23 @@ impl ShelluneView {
             self.close_shell_menu(cx);
             return true;
         }
-        // Full-screen AI / Notes workspace Escape layers (confirm bars, rename, note editor).
+        // Non-blocking bottom workbench drawer answers Escape below modals, expanded
+        // transfer details, forward confirmations/editor, and floating menus/popovers,
+        // and above full-screen workspace destinations underneath (R2).
+        if self.escape_history_drawer(window, cx) {
+            return true;
+        }
+        if self.bottom_drawer_drawn()
+            && !self.active_pane_owns_focus(window, cx)
+            && self.bottom_drawer_holds_focus(window, cx)
+            && self.pending_exposure.is_none()
+            && self.forward_confirm.is_none()
+            && self.forwards.editor().is_none()
+        {
+            self.close_bottom_drawer(cx);
+            return true;
+        }
+        // Full-screen AI / Notes / Monitor / Logs / Batch workspace Escape layers.
         if self.tool.is_none()
             && self.workspace.destination() == Destination::Ai
             && self.ai_enabled
@@ -22713,6 +22700,24 @@ impl ShelluneView {
             return true;
         }
         if self.monitor_fullscreen_drawn() && self.monitor_handle_escape_layer(cx) {
+            return true;
+        }
+        if self.workspace.destination() == Destination::Logs && self.log_browser.is_some() {
+            self.close_session_logs(cx);
+            return true;
+        }
+        // A batch preview or a list is a question, so Escape is "not now". A run that
+        // has not ended keeps its page even so: closing it would leave a run nobody can
+        // see, while the commands it started go on, and the page's own background
+        // action is what leaves it (R19, R13).
+        if self.workspace.destination() == Destination::Batch && self.batch.view().is_open() {
+            if self.batch.view() == crate::app::batch::BatchCenterView::History
+                && self.batch.stored_open().is_some()
+            {
+                self.back_to_history_list(cx);
+            } else {
+                self.dismiss_batch(cx);
+            }
             return true;
         }
         if self.workbench_left.close_overlay() {
@@ -37191,6 +37196,8 @@ impl Render for ShelluneView {
                 }
                 if !mcp_banner_focused
                     && !this.palette_open()
+                    && !this.has_blocking_modal(cx)
+                    && !this.bottom_drawer_holds_focus(window, cx)
                     && this.workspace.destination() == Destination::Logs
                     && this.log_browser.is_some()
                     && this.session_logs_key(event, window, cx)
@@ -37202,7 +37209,12 @@ impl Render for ShelluneView {
                 // move the mark and Enter opens the row, so a saved task or a stored run
                 // is reached without a mouse (R4). Every other key, and every key while
                 // the editor is open, keeps its way to the field or the program.
-                if !this.palette_open() && this.batch_key(event, window, cx) {
+                if !this.palette_open()
+                    && (this.batch.template_browser.is_some()
+                        || (!this.has_blocking_modal(cx)
+                            && !this.bottom_drawer_holds_focus(window, cx)))
+                    && this.batch_key(event, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -37396,14 +37408,8 @@ impl Render for ShelluneView {
             }))
             .on_action(
                 cx.listener(|this, _: &keymap::OpenCommandHistory, _window, cx| {
-                    if this.shows_terminal(this.workspace.destination()) {
-                        if this.bottom_drawer_showing(BottomDrawerTab::History) {
-                            this.close_bottom_drawer(cx);
-                        } else if this.command_history_enabled() {
-                            this.open_bottom_drawer_tab(BottomDrawerTab::History, cx);
-                        }
-                    } else if this.command_history_modal.is_some() {
-                        this.close_command_history_modal(cx);
+                    if this.bottom_drawer_showing(BottomDrawerTab::History) {
+                        this.close_bottom_drawer(cx);
                     } else if this.command_history_enabled() {
                         this.open_command_history_modal(cx);
                     }

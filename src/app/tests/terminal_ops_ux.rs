@@ -2450,9 +2450,13 @@ fn deleting_and_clearing_the_history_survive_a_restart(app_cx: &mut TestAppConte
     assert!(cx.debug_bounds("history.no_terminal").is_some());
     type_here(cx, "uptime");
     press_key(cx, "enter");
-    let open =
-        |cx: &mut VisualTestContext| cx.update(|_w, app| view.read(app).has_blocking_modal(app));
-    assert!(open(cx), "the dialog and its search stay");
+    let open = |cx: &mut VisualTestContext| {
+        cx.update(|_w, app| {
+            view.read(app).bottom_drawer_tab_for_test()
+                == Some(crate::app::workbench::BottomDrawerTab::History)
+        })
+    };
+    assert!(open(cx), "the drawer and its search stay");
     assert_eq!(
         cx.update(|_w, app| view.read(app).command_history_visible_count_for_test(app)),
         2

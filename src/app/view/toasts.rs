@@ -318,7 +318,10 @@ impl ShelluneView {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
-        if self.toasts.is_empty() || self.log_browser.is_some() {
+        if self.toasts.is_empty()
+            || (self.workspace.destination() == crate::app::nav::Destination::Logs
+                && self.log_browser.is_some())
+        {
             return None;
         }
         let metrics = self.metrics();

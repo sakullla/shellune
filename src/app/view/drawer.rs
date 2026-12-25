@@ -33,6 +33,9 @@ const DRAWER_MAX_BLOCKS: usize = 60;
 /// Preferred logical height while editing a port-forward rule inside the bottom drawer,
 /// still clamped so the terminal keeps at least [`BottomDrawerState::TERMINAL_MIN_HEIGHT`].
 const DRAWER_EDITOR_MIN_HEIGHT: f32 = 640.0;
+/// Minimum logical height for a populated port-forwards list inside the bottom drawer
+/// so filter controls, inline banners, and tunnel rows stay unobstructed without clipping.
+const DRAWER_FORWARDS_LIST_MIN_HEIGHT: f32 = 400.0;
 
 /// Active pointer drag state for resizing the bottom drawer vertically.
 #[derive(Clone, Copy, Debug)]
@@ -157,8 +160,11 @@ impl ShelluneView {
             let max_for_panel = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
             if self.forwards.editor().is_some() {
                 logical_h = logical_h.max(DRAWER_EDITOR_MIN_HEIGHT.min(max_for_panel));
-            } else if self.forward_confirm.is_some() || self.pending_exposure.is_some() {
-                logical_h = logical_h.max(400.0_f32.min(max_for_panel));
+            } else if self.forward_confirm.is_some()
+                || self.pending_exposure.is_some()
+                || !self.forwards.book().rules().is_empty()
+            {
+                logical_h = logical_h.max(DRAWER_FORWARDS_LIST_MIN_HEIGHT.min(max_for_panel));
             }
         }
         if logical_h <= 0.0 {

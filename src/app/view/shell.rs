@@ -3164,17 +3164,31 @@ impl ShelluneView {
     /// and Terminal without interrupting active tasks, tunnels, or monitoring (R2, R3).
     pub(super) fn open_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
         match tool {
-            Tool::Transfers => {
-                if !self.transfers.transfers().is_empty() {
+            Tool::Transfers | Tool::Forwards => {
+                if tool == Tool::Transfers && !self.transfers.transfers().is_empty() {
                     self.sync_transfer_section();
                 }
+                self.close_import_for_replacement(cx);
+                self.close_editors_for_replacement(cx);
+                if self.tool.is_some() {
+                    self.snippet_panel.keep();
+                    self.snippet_panel.end_edit();
+                    self.tool = None;
+                }
+                if self.showing_connection_form
+                    && self.remote.is_some()
+                    && !self.connection_inline()
+                    && !self.connection_behind_screen()
+                {
+                    self.hide_connection(cx);
+                }
                 self.dismiss_open_launcher();
-                self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Transfers, cx);
-                return;
-            }
-            Tool::Forwards => {
-                self.dismiss_open_launcher();
-                self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::Forwards, cx);
+                let tab = if tool == Tool::Transfers {
+                    crate::app::workbench::BottomDrawerTab::Transfers
+                } else {
+                    crate::app::workbench::BottomDrawerTab::Forwards
+                };
+                self.open_bottom_drawer_tab(tab, cx);
                 return;
             }
             _ => {}
