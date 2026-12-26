@@ -23,11 +23,9 @@
 //! first and the list [`PAGE_STAGGER`] after it. With reduced motion only the
 //! fades are left: no zoom, no rise, and the bar steps instead of easing.
 //!
-//! A stage that fails stops the start where it is: the page says which stage and why,
-//! with "Continue" - the page opens with what could be read, the way a failed read
-//! always opened it - and "Open data folder". After a Continue the remaining stages
-//! run to the end without stopping again; what they could not read is shown where it
-//! belongs, as before.
+//! If a read fails, the user can repair the file and retry just that stage. Continue
+//! opens with the available data. The remaining stages then run to the end and any
+//! further problems appear on the corresponding pages.
 //!
 //! The caption is live the whole time: the top row drags the window, and on Windows
 //! the minimise, maximise and close buttons answer, so a slow disk never leaves a
@@ -85,16 +83,14 @@ pub const BRAND_ZOOM_FROM: f32 = 0.96;
 /// The logo's edge on the start, in logical pixels before zoom.
 pub const BRAND_MARK: f32 = 64.0;
 
-/// The logo's edge while a failed stage holds the start, in logical pixels before
-/// zoom: smaller, so at 200% text in the smallest window the stage and its reason
-/// stay on the first screen instead of scrolling below the brand.
-pub const BRAND_MARK_STOPPED: f32 = 40.0;
+/// A smaller brand beside the name leaves the emphasis on recovery.
+pub const BRAND_MARK_STOPPED: f32 = 32.0;
 
 /// The widest the progress bar is, in logical pixels before zoom.
 const BAR_WIDTH: f32 = 200.0;
 
 /// The widest the words of a failed stage run, in logical pixels before zoom.
-const FAILURE_WIDTH: f32 = components::STATUS_CARD_WIDTH;
+const FAILURE_WIDTH: f32 = 520.0;
 
 /// Minimum scrollable remainder treated as real overflow, in logical pixels.
 const OVERFLOW_EPSILON: f32 = 0.5;
@@ -226,6 +222,28 @@ struct WorkspaceRead {
     layout: Result<WorkspaceSnapshot, PersistError>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RecoveryAction {
+    OpenFolder,
+    Continue,
+    #[default]
+    Retry,
+}
+
+impl RecoveryAction {
+    const ORDER: [Self; 3] = [Self::OpenFolder, Self::Continue, Self::Retry];
+
+    fn step(self, backwards: bool) -> Self {
+        let options = Self::ORDER;
+        let index = options
+            .iter()
+            .position(|&item| item == self)
+            .unwrap_or_default();
+        let step = if backwards { options.len() - 1 } else { 1 };
+        options[(index + step) % options.len()]
+    }
+}
+
 /// The progress of a start: the stages that reported, what they read, and what the
 /// start still waits for (R3).
 #[derive(Default)]
@@ -247,8 +265,8 @@ pub(super) struct StartupRun {
     frame_drawn: bool,
     /// The brand has had its entrance.
     entrance_over: bool,
-    /// Whether the keyboard focus on a stopped start is on "Open data folder" rather than "Continue".
-    focus_open_folder: bool,
+    /// Retry by default. Loading partial data must be a deliberate choice.
+    action: RecoveryAction,
     /// Where the bar's fill is going and where it set off from.
     bar: BarMotion,
 }
@@ -557,12 +575,22 @@ impl ShelluneView {
     /// always did.
     fn read_settings_stage(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let store = PreferencesStore::at(self.store.root());
-        let (saved, problem) = store.load_reported();
+        self.adopt_startup_settings(store.load_reported(), cx)
+    }
+
+    fn adopt_startup_settings(
+        &mut self,
+        (saved, problem): (shellune_storage::Preferences, Option<PreferencesProblem>),
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         self.apply_preferences(saved, problem, cx);
         match problem {
             None => Ok(()),
             Some(PreferencesProblem::Unreadable) => {
-                let file = store.path().display().to_string();
+                let file = PreferencesStore::at(self.store.root())
+                    .path()
+                    .display()
+                    .to_string();
                 Err(copy::fill(
                     copy::startup_for(self.workspace.locale()).settings_unreadable,
                     &[("file", &file)],
@@ -714,8 +742,24 @@ impl ShelluneView {
             layout: WorkspaceStore::at(root),
         };
         match next {
-            // Stage 1 is read inline before the first frame and always reports first.
-            Some(StartupStage::Settings) | None => self.end_startup_when_ready(cx),
+            None => self.end_startup_when_ready(cx),
+            // Only a retry reaches this branch. Keep the window responsive while the
+            // user waits for the file and reapply the recovered settings before stage 2.
+            Some(StartupStage::Settings) => {
+                let settings = PreferencesStore::at(self.store.root());
+                let read = cx
+                    .background_executor()
+                    .spawn(async move { settings.load_reported() });
+                cx.spawn(async move |this, cx| {
+                    let values = read.await;
+                    let _ = this.update(cx, |view, cx| {
+                        let outcome = view.adopt_startup_settings(values, cx);
+                        view.relabel_fields(cx);
+                        view.report_stage(StartupStage::Settings, outcome, cx);
+                    });
+                })
+                .detach();
+            }
             Some(StartupStage::Hosts) => {
                 let read = cx
                     .background_executor()
@@ -799,6 +843,25 @@ impl ShelluneView {
         {
             self.finish_startup(cx);
         }
+    }
+
+    fn recover_startup(&mut self, action: RecoveryAction, cx: &mut Context<Self>) {
+        if self.startup != Startup::Splash || self.startup_run.stop().is_none() {
+            return;
+        }
+        self.startup_run.action = RecoveryAction::Retry;
+        match action {
+            RecoveryAction::OpenFolder => self.open_data_folder(cx),
+            RecoveryAction::Continue => self.continue_startup(cx),
+            RecoveryAction::Retry => {
+                // Removing the failed report marks this stage in flight immediately.
+                // Earlier reports and their data survive, even after repeated attempts.
+                self.startup_run.reports.pop();
+                self.startup_scroll.set_offset(Default::default());
+                self.run_next_stage(cx);
+            }
+        }
+        cx.notify();
     }
 
     /// The user chose to go on past a failed stage: the page opens with what could be
@@ -956,10 +1019,17 @@ impl ShelluneView {
         if let (Some(reason), Some(last)) = (failure, run.reports.last_mut()) {
             last.failure = Some(reason.to_owned());
         }
+        run.bar.to = run.target();
         self.startup_run = run;
         self.startup = Startup::Splash;
         self.splash_held = true;
         cx.notify();
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_hold_startup_failure(&mut self, error: &StorageError, cx: &mut Context<Self>) {
+        let reason = localize_storage_error(error, self.workspace.locale());
+        self.capture_hold_startup(1, Some(&reason), cx);
     }
 
     /// The whole window while the start runs: the live caption and, once the motion it
@@ -976,8 +1046,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let brand = self.splash_brand_shown().then(|| self.splash_column());
         let stopped = self.startup_run.stop().is_some();
-        // The stop's two buttons stand under the words that scroll, so they are on the
-        // first screen even at 200% text in the smallest window (T9).
         let buttons = (stopped && self.splash_brand_shown()).then(|| {
             let strings = copy::startup_for(self.workspace.locale());
             self.startup_stop_buttons(strings, metrics, cx)
@@ -994,48 +1062,43 @@ impl ShelluneView {
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .key_context("Shellune")
             .track_focus(&self.root_focus)
-            // A stopped start goes on with Enter, steps between its two actions with Tab / Left / Right, and scrolls its details with arrow/page keys.
             .when(stopped, |el| {
                 el.on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                     let modifiers = &event.keystroke.modifiers;
-                    if modifiers.control || modifiers.alt || modifiers.platform {
+                    let key = event.keystroke.key.as_str();
+                    if modifiers.control
+                        || modifiers.alt
+                        || modifiers.platform
+                        || (modifiers.shift && key != "tab")
+                    {
                         return;
                     }
-                    if event.keystroke.key == "tab" {
-                        this.startup_run.focus_open_folder = !this.startup_run.focus_open_folder;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if modifiers.modified() {
-                        return;
-                    }
-                    match event.keystroke.key.as_str() {
-                        "left" | "right" => {
-                            this.startup_run.focus_open_folder =
-                                !this.startup_run.focus_open_folder;
+                    match key {
+                        "tab" | "left" | "right" => {
+                            this.pointer_input = false;
+                            this.startup_run.action = this
+                                .startup_run
+                                .action
+                                .step(key == "left" || modifiers.shift);
                             cx.notify();
-                            cx.stop_propagation();
                         }
                         "enter" | "space" => {
-                            if this.startup_run.focus_open_folder {
-                                this.open_data_folder(cx);
-                            } else {
-                                this.continue_startup(cx);
+                            if !event.is_held {
+                                this.recover_startup(this.startup_run.action, cx);
                             }
-                            cx.stop_propagation();
                         }
                         "up" | "down" | "pageup" | "pagedown" | "home" | "end" => {
-                            super::scroll_by_key(&this.startup_scroll, &event.keystroke.key);
+                            super::scroll_by_key(&this.startup_scroll, key);
                             cx.notify();
-                            cx.stop_propagation();
                         }
-                        _ => {}
+                        _ => return,
                     }
+                    cx.stop_propagation();
                 }))
             })
             .child(self.startup_caption(window, cx))
             .child(splash_body(
+                metrics,
                 brand,
                 buttons,
                 Some((
@@ -1055,34 +1118,24 @@ impl ShelluneView {
         let strings = copy::startup_for(locale);
         let still = self.splash_still();
         let choreography = Choreography::for_motion(self.effective_motion());
-        let stopped = self.startup_run.stop().is_some();
-        let status = match self.startup_run.stop() {
-            Some((stage, reason)) => Self::startup_stop_panel(stage, reason, strings, metrics),
-            None => self.startup_progress(strings, metrics, still, choreography),
-        };
-        // A stop is about what failed: the brand steps back so the stage and its
-        // reason are on the first screen even at 200% text in the smallest window.
-        let (mark, name_size) = if stopped {
-            (BRAND_MARK_STOPPED, metrics.title_size())
-        } else {
-            (BRAND_MARK, metrics.hero_size())
-        };
+        if let Some((stage, reason)) = self.startup_run.stop() {
+            return Self::startup_stop_panel(stage, reason, strings, metrics);
+        }
+        let status = self.startup_progress(strings, metrics, still, choreography);
         let column = div()
             .flex()
             .flex_col()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
-            // Never wider than the window: at 200% text in the smallest window the
-            // words wrap instead of running past the edges.
             .w_full()
             .max_w_full()
             .px(metrics.scale(spacing::LOOSE))
             .debug_selector(|| "startup.splash.brand".to_owned())
-            .child(brand_mark(metrics.scale(mark), still, choreography))
+            .child(brand_mark(metrics.scale(BRAND_MARK), still, choreography))
             .child(
                 div()
                     .mt(metrics.scale(spacing::HAIRLINE))
-                    .text_size(name_size)
+                    .text_size(metrics.hero_size())
                     .font_weight(metrics.title_weight())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .debug_selector(|| "startup.splash.name".to_owned())
@@ -1149,60 +1202,84 @@ impl ShelluneView {
             .into_any_element()
     }
 
-    /// The stop a failed stage makes: which stage, why, and the two ways on (R3).
     fn startup_stop_panel(
         stage: StartupStage,
         reason: &str,
         strings: &StartupStrings,
         metrics: Metrics,
     ) -> AnyElement {
-        let width = metrics.scale(FAILURE_WIDTH);
-        let line = |text: SharedString, selector: &'static str| {
-            components::capped_text(
-                width,
-                div()
-                    .text_center()
-                    .debug_selector(move || selector.to_owned())
-                    .child(text),
-            )
-        };
         div()
             .flex()
             .flex_col()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
             .w_full()
-            .mt(metrics.scale(spacing::LOOSE))
+            .p(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(spacing::BASE))
             .debug_selector(|| "startup.failure".to_owned())
             .child(
-                line(
-                    SharedString::from(stage.failure_title(strings)),
-                    "startup.failure.title",
-                )
-                .text_size(metrics.emphasis_size())
-                .font_weight(metrics.title_weight())
-                .text_color(Tone::Danger.text()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .text_size(metrics.emphasis_size())
+                    .font_weight(metrics.title_weight())
+                    .debug_selector(|| "startup.splash.brand".to_owned())
+                    .child(brand_mark(
+                        metrics.scale(BRAND_MARK_STOPPED),
+                        true,
+                        Choreography::for_motion(Motion::Reduced),
+                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "startup.splash.name".to_owned())
+                            .child(product::NAME),
+                    ),
             )
             .child(
-                line(
-                    SharedString::from(reason.to_owned()),
-                    "startup.failure.reason",
-                )
-                .text_size(metrics.body_size())
-                .text_color(theme::swatch(palette::TEXT_PRIMARY)),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        div()
+                            .debug_selector(|| "startup.failure.title".to_owned())
+                            .text_size(metrics.title_size())
+                            .font_weight(metrics.title_weight())
+                            .child(stage.failure_title(strings)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "startup.failure.hint".to_owned())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(strings.failed_hint),
+                    ),
             )
             .child(
-                line(
-                    SharedString::from(strings.failed_hint),
-                    "startup.failure.hint",
-                )
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY)),
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .rounded(metrics.radius_medium())
+                    .p(metrics.space(spacing::SNUG))
+                    .bg(theme::swatch(palette::SURFACE_SUNKEN))
+                    .child(icons::icon(
+                        icons::Icon::AlertTriangle,
+                        metrics.icon_size(),
+                        Tone::Warning.text(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.label_size())
+                            .debug_selector(|| "startup.failure.reason".to_owned())
+                            .child(reason.to_owned()),
+                    ),
             )
             .into_any_element()
     }
 
-    /// The two ways on from a stop: go on, or open the data folder (R3).
+    /// Keep recovery controls visible even for an unusually long diagnostic.
     fn startup_stop_buttons(
         &self,
         strings: &StartupStrings,
@@ -1211,75 +1288,87 @@ impl ShelluneView {
     ) -> AnyElement {
         let overflows = self.startup_scroll_overflows.get()
             || self.startup_scroll.max_offset().height > gpui::px(OVERFLOW_EPSILON);
-        let focus_continue = !self.pointer_input && !self.startup_run.focus_open_folder;
-        let focus_folder = !self.pointer_input && self.startup_run.focus_open_folder;
+        let mut controls = div()
+            .flex()
+            .items_center()
+            .w_full()
+            .gap(metrics.space(spacing::TIGHT));
+        for action in RecoveryAction::ORDER {
+            let (id, button) = match action {
+                RecoveryAction::OpenFolder => (
+                    "startup.open_folder",
+                    components::icon_label_button(
+                        icons::Icon::FolderOpen,
+                        strings.open_folder,
+                        Variant::Ghost,
+                        metrics,
+                    ),
+                ),
+                RecoveryAction::Continue => (
+                    "startup.continue",
+                    components::button(strings.continue_start, Variant::Secondary, metrics),
+                ),
+                RecoveryAction::Retry => (
+                    "startup.retry",
+                    components::icon_label_button(
+                        icons::Icon::Refresh,
+                        strings.retry,
+                        Variant::Primary,
+                        metrics,
+                    ),
+                ),
+            };
+            let focused = !self.pointer_input && self.startup_run.action == action;
+            controls = controls.child(
+                div()
+                    .flex_none()
+                    .rounded(metrics.radius_medium())
+                    .border_1()
+                    .border_color(if focused {
+                        theme::swatch(palette::FOCUS_RING)
+                    } else {
+                        gpui::transparent_black().into()
+                    })
+                    .p(metrics.space(spacing::HALF))
+                    .child(
+                        button
+                            .id(id)
+                            .debug_selector(move || id.to_owned())
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, _window, cx| {
+                                    if event.click_count() == 1 {
+                                        this.pointer_input = true;
+                                        this.recover_startup(action, cx);
+                                    }
+                                },
+                            )),
+                    ),
+            );
+            if action == RecoveryAction::OpenFolder {
+                controls = controls.child(div().flex_1());
+            }
+        }
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .items_center()
             .w_full()
             .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .px(metrics.scale(spacing::LOOSE))
-            .pt(metrics.scale(spacing::TIGHT))
-            .pb(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT))
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .px(metrics.space(spacing::WIDE))
+            .py(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "startup.failure.actions".to_owned())
             .when(overflows, |panel| {
                 panel.child(
                     div()
-                        .max_w_full()
-                        .text_center()
                         .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .debug_selector(|| "startup.failure.scroll_hint".to_owned())
-                        .child(SharedString::from(strings.scroll_hint)),
+                        .child(strings.scroll_hint),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .w_full()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        components::button(strings.continue_start, Variant::Primary, metrics)
-                            .id("startup.continue")
-                            .debug_selector(|| "startup.continue".to_owned())
-                            .border_2()
-                            .border_color(if focus_continue {
-                                theme::swatch(palette::FOCUS_RING)
-                            } else {
-                                gpui::transparent_black().into()
-                            })
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.continue_startup(cx);
-                            })),
-                    )
-                    .child(
-                        components::icon_label_button(
-                            icons::Icon::FolderOpen,
-                            strings.open_folder,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id("startup.open_folder")
-                        .debug_selector(|| "startup.open_folder".to_owned())
-                        .border_2()
-                        .border_color(if focus_folder {
-                            theme::swatch(palette::FOCUS_RING)
-                        } else {
-                            theme::swatch(palette::BORDER_STRONG)
-                        })
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.open_data_folder(cx);
-                            },
-                        )),
-                    ),
-            )
+            .child(controls)
             .into_any_element()
     }
 
@@ -1365,7 +1454,12 @@ impl ShelluneView {
             .debug_selector(|| "startup.crossfade".to_owned())
             // The caption's room, so the brand stays exactly where the start drew it.
             .child(div().flex_none().h(metrics.header_height()))
-            .child(splash_body(Some(picture.into_any_element()), None, None));
+            .child(splash_body(
+                metrics,
+                Some(picture.into_any_element()),
+                None,
+                None,
+            ));
         Some(
             layer
                 .with_animation(
@@ -1452,11 +1546,9 @@ impl<A: Future + Unpin, L: Future + Unpin> Future for Bounded<'_, A, L> {
     }
 }
 
-/// The floor under the caption, with the start centred in it. Centring on the floor
-/// rather than on the whole window keeps the brand clear of the caption at 200% text
-/// in the smallest window. A stop that is taller than the floor there scrolls rather
-/// than losing its buttons off the edge.
+/// Centre the running stage or the recovery card below the draggable caption.
 fn splash_body(
+    metrics: Metrics,
     brand: Option<AnyElement>,
     buttons: Option<AnyElement>,
     scroll: Option<(
@@ -1466,15 +1558,23 @@ fn splash_body(
     )>,
 ) -> impl IntoElement {
     let scroll_handle = scroll.as_ref().map(|(handle, _, _)| (*handle).clone());
-    // The floor centres the start and, under it, a stop's buttons; when the two are
-    // taller than the floor the words above the buttons scroll and the buttons stay.
-    div()
+    let recovery = buttons.is_some();
+    let content = div()
         .relative()
         .flex()
         .flex_col()
-        .flex_1()
+        .w_full()
         .min_h_0()
-        .justify_center()
+        .flex_shrink()
+        .when(recovery, |card| {
+            card.w(metrics.scale(FAILURE_WIDTH))
+                .max_w_full()
+                .rounded(metrics.radius_large())
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .bg(theme::swatch(palette::CARD))
+        })
         .child(
             div()
                 .id("startup.body")
@@ -1514,7 +1614,16 @@ fn splash_body(
                 handle.clone(),
             ))
         })
-        .children(buttons)
+        .children(buttons);
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .items_center()
+        .justify_center()
+        .when(recovery, |el| el.p(metrics.space(spacing::BASE)))
+        .child(content)
 }
 
 /// The logo, zooming from [`Choreography::brand_zoom_from`] of its size into place

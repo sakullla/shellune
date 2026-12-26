@@ -47,6 +47,31 @@ const SCROLL_EPSILON: f32 = 2.5;
 /// A thumb that fills virtually the entire track has nothing meaningful to drag.
 const MIN_TRAVEL: f32 = 2.0;
 
+/// Handle keyboard navigation inside a bounded preview while its controls have focus.
+pub fn scroll_by_key(
+    line: Pixels,
+    handle: &gpui::ScrollHandle,
+    key: &str,
+    window: &mut Window,
+) -> bool {
+    let page = handle.bounds().size.height * 0.85;
+    let max = handle.max_offset().height.max(px(0.));
+    let mut offset = handle.offset();
+    offset.y = match key {
+        "up" => offset.y + line,
+        "down" => offset.y - line,
+        "pageup" => offset.y + page,
+        "pagedown" => offset.y - page,
+        "home" => px(0.),
+        "end" => -max,
+        _ => return false,
+    }
+    .clamp(-max, px(0.));
+    handle.set_offset(offset);
+    window.refresh();
+    true
+}
+
 /// The scaled hit-strip width for `metrics`.
 #[must_use]
 pub fn track_width(metrics: theme::Metrics) -> Pixels {
@@ -153,6 +178,15 @@ pub fn for_list(id: impl Into<ElementId>, handle: &UniformListScrollHandle) -> i
 
 /// A scrollbar for a container scrolled with `overflow_y_scroll` and `track_scroll`.
 pub fn bar(id: impl Into<ElementId>, handle: ScrollHandle) -> impl IntoElement {
+    bar_in_viewport(id, handle, None)
+}
+
+/// Pin a vertical scrollbar to the visible edge of a horizontally scrolling table.
+pub(crate) fn bar_in_viewport(
+    id: impl Into<ElementId>,
+    handle: ScrollHandle,
+    horizontal: Option<ScrollHandle>,
+) -> impl IntoElement {
     let id = id.into();
     let paint_handle = handle.clone();
     canvas(
@@ -161,8 +195,11 @@ pub fn bar(id: impl Into<ElementId>, handle: ScrollHandle) -> impl IntoElement {
             let metrics = theme::metrics();
             let track_w = track_width(metrics);
             let viewport = handle.bounds();
+            let right = horizontal
+                .as_ref()
+                .map_or_else(|| viewport.right(), |outer| outer.bounds().right());
             let track = Bounds::new(
-                point(viewport.right() - track_w, viewport.top()),
+                point(right - track_w, viewport.top()),
                 size(track_w, viewport.size.height),
             );
             let geometry = Geometry::measure(&handle, track, metrics);
@@ -575,12 +612,12 @@ mod tests {
     #[test]
     fn track_width_scales_with_metrics() {
         let regular = theme::Metrics::new(theme::Zoom::Regular);
-        let comfortable = theme::Metrics::new(theme::Zoom::Comfortable);
+        let compact = theme::Metrics::new(theme::Zoom::Compact);
         assert_eq!(track_width(regular), px(TRACK_WIDTH));
         assert_eq!(track_height(regular), px(TRACK_WIDTH));
         assert!(
-            track_width(comfortable) > track_width(regular),
-            "scrollbar hit strip widens at larger zoom levels"
+            track_width(compact) < track_width(regular),
+            "scrollbar hit strip follows the configured scale"
         );
     }
 

@@ -18,7 +18,7 @@ test-support = ["dep:libc"]
 # no scenario fixture and no PrintWindow call.
 # The probe also builds the serial crate in-memory port double: a serial shot has no
 # device behind it, and a fixture port is the only way to show a port list without one.
-ui-capture = ["shellune-serial/test-support"]
+ui-capture = ["shellune-serial/test-support", "gpui/offscreen"]
 
 [[bin]]
 name = "shellune-flood"
@@ -198,7 +198,7 @@ zeroize = "1.8.1"
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
 # The capture tool needs the rendered frame itself. The patch only exposes a
-# CPU readback of the DirectX back buffer; it does not change rendering.
+# CPU readback of the DirectX back buffer and opt-in offscreen Metal frames.
 gpui = { path = "vendor/gpui" }
 # Minimal patch permitting standard IETF composite post-quantum algorithm names
 # (`ssh-mldsa44-ed25519` and `ssh-mldsa87-p384`) while still rejecting unknown

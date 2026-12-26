@@ -872,6 +872,45 @@ impl HostBook {
         Err(BookError::UnknownHost { id })
     }
 
+    /// Removes a reviewed selection across protocols in saved order.
+    /// Each list is compacted once, even when the entire book is selected.
+    ///
+    /// # Errors
+    ///
+    /// A stale identifier returns [`BookError::UnknownHost`] before anything changes.
+    pub fn remove_connections(
+        &mut self,
+        ids: &[HostId],
+    ) -> Result<Vec<ConnectionRecord>, BookError> {
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let mut missing = selected.clone();
+        for id in self
+            .hosts
+            .iter()
+            .map(HostConfig::id)
+            .chain(self.connections.iter().map(ConnectionRecord::id))
+        {
+            missing.remove(&id);
+        }
+        if let Some(id) = ids.iter().find(|id| missing.contains(id)) {
+            return Err(BookError::UnknownHost { id: *id });
+        }
+        self.recents
+            .retain(|entry| !selected.contains(&entry.host()));
+        self.favorites.retain(|id| !selected.contains(id));
+        let mut removed = Vec::with_capacity(selected.len());
+        removed.extend(
+            self.hosts
+                .extract_if(.., |host| selected.contains(&host.id()))
+                .map(ConnectionRecord::Ssh),
+        );
+        removed.extend(
+            self.connections
+                .extract_if(.., |record| selected.contains(&record.id())),
+        );
+        Ok(removed)
+    }
+
     /// Connections of any protocol matching a search phrase (R2).
     ///
     /// The phrase is matched the way the host list already matches it, and an SSH
@@ -1320,6 +1359,47 @@ fn matches(host: &HostConfig, phrase: &str) -> bool {
 mod tests {
     use super::*;
     use shellune_core::{RdpConfig, SerialConfig, TelnetConfig, VncConfig};
+
+    #[test]
+    fn removing_mixed_connections_is_atomic_and_keeps_unselected_order() {
+        let mut book = HostBook::new();
+        let mut ids = Vec::new();
+        for n in 1..=4 {
+            let host = HostConfig::new(format!("host-{n}"), "example.invalid", 22, "ops").unwrap();
+            ids.push(host.id());
+            book.insert(host).unwrap();
+        }
+        let console =
+            ConnectionRecord::Serial(SerialConfig::new("Console", "/dev/example").unwrap());
+        ids.push(console.id());
+        book.insert_connection(console).unwrap();
+        for id in &ids {
+            book.set_favorite(*id, true).unwrap();
+            book.record_connection(*id, 17).unwrap();
+        }
+        let old = book.clone();
+        assert!(matches!(
+            book.remove_connections(&[ids[1], HostId::new(), ids[4]]),
+            Err(BookError::UnknownHost { .. })
+        ));
+        assert_eq!(book, old);
+
+        let removed = book
+            .remove_connections(&[ids[4], ids[1], ids[4], ids[2]])
+            .unwrap();
+        assert_eq!(
+            removed.iter().map(ConnectionRecord::id).collect::<Vec<_>>(),
+            vec![ids[1], ids[2], ids[4]]
+        );
+        assert_eq!(
+            book.hosts().iter().map(HostConfig::id).collect::<Vec<_>>(),
+            vec![ids[0], ids[3]]
+        );
+        assert_eq!(book.favorites(), &[ids[0], ids[3]]);
+        assert_eq!(book.recents().len(), 2);
+        assert!(book.recent_of(ids[0]).is_some() && book.recent_of(ids[3]).is_some());
+        assert!(book.connections().is_empty());
+    }
 
     #[test]
     fn host_book_tags_and_search_cover_all_five_protocols() {

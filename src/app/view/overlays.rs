@@ -20,8 +20,8 @@ use shellune_core::{
 
 use super::shell::ModalContent;
 use super::{
-    AccentRow, PaneKind, ShelluneView, TabMenuTarget, TabRenameLimit, destination_icon,
-    program_label, session_target,
+    AccentRow, PaneKind, ShelluneView, TabMenuTarget, destination_icon, program_label,
+    session_target,
 };
 use crate::app::components::{self, Variant};
 use crate::app::copy;
@@ -33,7 +33,11 @@ use crate::app::snippets::body_preview;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Metrics, Tone, palette as colors, spacing};
 use crate::app::workspace::UnreadNotices;
-use shellune_terminal::paste_preview;
+
+mod command_palette;
+mod history;
+mod rename;
+pub(super) mod tabs;
 
 /// A template preview temporarily covers the palette. Keep its actual field so
 /// the query, selection and caret survive while the result catalogue is refreshed.
@@ -43,23 +47,11 @@ pub(super) struct PaletteReturn {
     command: Command,
 }
 
-/// The tallest the palette's list grows before it scrolls, in logical pixels.
-const PALETTE_LIST_MAX_HEIGHT: f32 = 380.0;
-
 /// The edge of one round colour drop in a tab's colour row, before zoom.
 const TAB_SWATCH_SIZE: f32 = 16.0;
 
 /// The edge of the check on the chosen drop and of the cross on "no colour".
 const TAB_SWATCH_MARK_SIZE: f32 = 10.0;
-/// The width of the leading accent bar on the selected palette row.
-const PALETTE_MARK_WIDTH: f32 = 2.0;
-/// The corner radius of the leading accent bar on the selected palette row.
-const PALETTE_MARK_CORNER: f32 = 1.0;
-
-/// The height of the palette's "no result" line.
-const PALETTE_EMPTY_HEIGHT: f32 = 72.0;
-/// The widest a palette result's title is drawn before its detail.
-const PALETTE_TITLE_MAX_WIDTH: f32 = 260.0;
 /// The least height a menu keeps in a window too short for all its entries.
 const MENU_MIN_HEIGHT: f32 = 120.0;
 /// The width the host menu is kept inside the window by.
@@ -68,12 +60,6 @@ pub(super) const HOST_MENU_WIDTH: f32 = 210.0;
 const TAB_MENU_WIDTH: f32 = 230.0;
 /// The narrowest the tab menu is drawn: a row of colours fits across it.
 const TAB_MENU_MIN_WIDTH: f32 = 220.0;
-/// The least width of a tab's name in the tab list.
-const TAB_LIST_NAME_MIN_WIDTH: f32 = 120.0;
-/// The least width of a tab's target in the tab list.
-const TAB_LIST_TARGET_MIN_WIDTH: f32 = 96.0;
-/// The tallest the paste preview grows before it scrolls.
-const PASTE_PREVIEW_MAX_HEIGHT: f32 = 220.0;
 
 /// The background marks of one tab, in the all-tabs list (R7).
 ///
@@ -241,14 +227,7 @@ impl ShelluneView {
             if view.palette.as_ref() != Some(&field) {
                 return;
             }
-            let query = field.read(cx).text().to_owned();
-            if view.palette_query != query {
-                view.palette_query = query;
-                view.palette_selected = 0;
-                view.palette_pointer_locked = true;
-                view.palette_scroll.scroll_to_item(0);
-                cx.notify();
-            }
+            view.sync_palette_search(cx);
         })
         .detach();
         let current = window.focused(cx);
@@ -283,9 +262,10 @@ impl ShelluneView {
         self.palette_query.clear();
         self.batch.palette_templates = self.batch_palette_templates();
         self.palette_cache = self.palette_entries();
+        self.rank_palette();
         self.palette_selected = 0;
-        self.palette_pointer_locked = false;
-        self.palette_last_mouse = None;
+        self.palette_scroll.scroll_to_item(0);
+        self.palette_last_mouse = Some(window.mouse_position());
         cx.notify();
     }
 
@@ -299,13 +279,13 @@ impl ShelluneView {
         self.palette_focus_return = search.focus.clone();
         self.batch.palette_templates = self.batch_palette_templates();
         self.palette_cache = self.palette_entries();
-        let results = self.palette_results();
+        self.rank_palette();
+        let results = &self.palette_matches.entries;
         self.palette_selected = results
             .iter()
             .position(|entry| entry.command == search.command)
             .unwrap_or(0);
-        self.palette_pointer_locked = true;
-        self.palette_reveal(&results, cx);
+        self.palette_reveal(cx);
         self.field_focus_pending = Some(search.field.read(cx).focus_handle().clone());
     }
 
@@ -337,18 +317,19 @@ impl ShelluneView {
             return;
         }
         let selected = self
-            .palette_results()
+            .palette_matches
+            .entries
             .get(self.palette_selected)
             .map(|entry| entry.command);
         self.palette_log = state;
         self.palette_cache = self.palette_entries();
-        let results = self.palette_results();
+        self.rank_palette();
+        let results = &self.palette_matches.entries;
         self.palette_selected = results
             .iter()
             .position(|entry| Some(entry.command) == selected)
             .unwrap_or_else(|| self.palette_selected.min(results.len().saturating_sub(1)));
-        self.palette_pointer_locked = true;
-        self.palette_reveal(&results, cx);
+        self.palette_reveal(cx);
     }
 
     /// Closes the palette and gives the keyboard back to what was on screen.
@@ -356,10 +337,7 @@ impl ShelluneView {
         if self.palette.take().is_none() {
             return;
         }
-        self.palette_query.clear();
-        self.palette_cache.clear();
-        self.palette_pointer_locked = false;
-        self.palette_last_mouse = None;
+        self.clear_palette_search();
         let modal_open = self.has_blocking_modal(cx);
         if let Some(handle) = self
             .palette_focus_return
@@ -503,7 +481,7 @@ impl ShelluneView {
                 title,
                 detail: format!(
                     "{auto}{kind_label} · {target} · {}",
-                    copy::session_state_label(session.state(), locale)
+                    self.session_display_state(session, locale)
                 ),
                 shortcut: (index < crate::app::TAB_JUMP_COUNT)
                     .then(|| crate::app::keymap::tab_jump_action(index + 1))
@@ -1393,64 +1371,80 @@ impl ShelluneView {
         });
     }
 
-    /// The entries that match what is typed, best first.
-    ///
-    /// Uses the snapshot cached when the palette opened to avoid rebuilding the entire
-    /// host/session catalog on every keystroke or frame, and prepends an inline quick
-    /// connect entry whenever the query parses as a valid SSH target.
-    fn palette_results(&self) -> Vec<Entry> {
-        let (mode, effective_query) = palette::parse_query(&self.palette_query);
-        let mut results = if !self.palette_cache.is_empty() {
-            palette::rank_with_frecency(
-                &self.palette_cache,
-                &self.palette_query,
-                &self.palette_frecency,
-            )
-        } else {
-            palette::rank_with_frecency(
-                &self.palette_entries(),
-                &self.palette_query,
-                &self.palette_frecency,
-            )
+    fn clear_palette_search(&mut self) {
+        self.palette_query.clear();
+        self.palette_cache.clear();
+        self.palette_matches = Default::default();
+        self.palette_last_mouse = None;
+    }
+
+    /// A new field can receive a programmatic query in the same event as
+    /// opening the palette, before its observer is installed. Use the field
+    /// as the source of truth for both initial and subsequent searches.
+    fn sync_palette_search(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = self.palette.as_ref() else {
+            return;
         };
+        let query = field.read(cx).text();
+        if self.palette_query != query {
+            self.palette_query = query.to_owned();
+            self.rank_palette();
+            self.palette_selected = 0;
+            self.palette_scroll.scroll_to_item(0);
+            cx.notify();
+        }
+    }
+
+    /// Run once per query or catalogue change. In particular, moving the mouse
+    /// and stepping a selection never re-sorts thousands of saved hosts.
+    fn rank_palette(&mut self) {
+        let (mode, query) = palette::parse_query(&self.palette_query);
+        let mut results = palette::rank_with_frecency(
+            &self.palette_cache,
+            &self.palette_query,
+            &self.palette_frecency,
+        );
         if matches!(
             mode,
             palette::QueryMode::All | palette::QueryMode::Connections
-        ) && let Some(target) = crate::app::hosts::parse_quick_target(effective_query)
+        ) && let Some(target) = crate::app::hosts::parse_quick_target(query)
         {
-            let ux = copy::ux();
             let label = target.label();
-            results.insert(
+            results.total += 1;
+            results.entries.insert(
                 0,
                 Entry {
                     command: Command::QuickConnectDirect,
-                    group: Group::Actions,
-                    title: copy::fill(ux.home_quick_temporary, &[("target", &label)]),
+                    group: Group::Hosts,
+                    title: copy::fill(copy::ux().home_quick_temporary, &[("target", &label)]),
                     detail: label,
                     shortcut: None,
                     icon: Icon::Plug,
                     current: false,
                 },
             );
+            results.entries.truncate(palette::MAX_RESULTS);
         }
-        results
+        self.palette_matches = results;
     }
 
     /// The palette's current search, for tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn palette_titles(&self) -> Vec<String> {
-        self.palette_results()
-            .into_iter()
-            .map(|entry| entry.title)
+        self.palette_matches
+            .entries
+            .iter()
+            .map(|entry| entry.title.clone())
             .collect()
     }
 
     /// The detail line the palette shows under each current result, for tests.
     #[cfg(test)]
     pub fn palette_details(&self) -> Vec<(String, String)> {
-        self.palette_results()
-            .into_iter()
-            .map(|entry| (entry.title, entry.detail))
+        self.palette_matches
+            .entries
+            .iter()
+            .map(|entry| (entry.title.clone(), entry.detail.clone()))
             .collect()
     }
 
@@ -1463,7 +1457,8 @@ impl ShelluneView {
     /// The highlighted entry, for keyboard-navigation tests.
     #[cfg(test)]
     pub fn palette_selected_title(&self) -> Option<String> {
-        self.palette_results()
+        self.palette_matches
+            .entries
             .get(self.palette_selected)
             .map(|entry| entry.title.clone())
     }
@@ -1489,25 +1484,24 @@ impl ShelluneView {
 
     /// Moves the highlight and keeps it in view.
     fn palette_step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let results = self.palette_results();
+        let results = &self.palette_matches.entries;
         self.palette_selected = palette::step(self.palette_selected, delta, results.len());
-        self.palette_pointer_locked = true;
-        self.palette_reveal(&results, cx);
+        self.palette_reveal(cx);
     }
 
     /// Jumps to the first or last result, including its group heading where there is one.
     fn palette_edge(&mut self, last: bool, cx: &mut Context<Self>) {
-        let results = self.palette_results();
+        let results = &self.palette_matches.entries;
         self.palette_selected = if last {
             results.len().saturating_sub(1)
         } else {
             0
         };
-        self.palette_pointer_locked = true;
-        self.palette_reveal(&results, cx);
+        self.palette_reveal(cx);
     }
 
-    fn palette_reveal(&mut self, results: &[Entry], cx: &mut Context<Self>) {
+    fn palette_reveal(&self, cx: &mut Context<Self>) {
+        let results = &self.palette_matches.entries;
         let (_, effective_query) = palette::parse_query(&self.palette_query);
         let searching = !effective_query.trim().is_empty();
         let drawn = rows(results, searching);
@@ -1515,12 +1509,13 @@ impl ShelluneView {
             .iter()
             .position(|row| *row == Row::Item(self.palette_selected))
         {
-            let position = if position > 0 && matches!(drawn[position - 1], Row::Heading(_)) {
-                position - 1
-            } else {
-                position
-            };
-            self.palette_scroll.scroll_to_item(position);
+            // Reveal the result itself when travelling down. Include the
+            // heading only when scrolling up to the start of a section.
+            let heading_above = position > 0
+                && matches!(drawn[position - 1], Row::Heading(_))
+                && (self.palette_selected == 0 || self.palette_scroll.top_item() >= position);
+            self.palette_scroll
+                .scroll_to_item(position - usize::from(heading_above));
         }
         cx.notify();
     }
@@ -1532,7 +1527,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let results = self.palette_results();
+        let results = &self.palette_matches.entries;
         if let Some(entry) = results.get(self.palette_selected) {
             let command = match (entry.command, shift) {
                 (Command::InsertSnippet(id), true) => Command::RunSnippet(id),
@@ -1787,6 +1782,14 @@ impl ShelluneView {
 
     /// Handles the keys the palette reads before its field does.
     fn palette_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|field| field.read(cx).is_composing())
+        {
+            return;
+        }
+        self.sync_palette_search(cx);
         let modifiers = &event.keystroke.modifiers;
         match event.keystroke.key.as_str() {
             "up" => self.palette_step(-1, cx),
@@ -1802,366 +1805,6 @@ impl ShelluneView {
             _ => return,
         }
         cx.stop_propagation();
-    }
-
-    /// The palette over a dimmed window.
-    pub(super) fn palette_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        let field = self.palette.clone()?;
-        self.modal_drawn.set(true);
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let viewport = window.viewport_size();
-        let results = self.palette_results();
-        let (mode, effective_query) = palette::parse_query(&self.palette_query);
-        let searching = !effective_query.trim().is_empty();
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let mode_chip_label = match mode {
-            palette::QueryMode::All => None,
-            palette::QueryMode::Commands => Some(wb.palette_mode_commands),
-            palette::QueryMode::Connections => Some(wb.palette_mode_connections),
-            palette::QueryMode::Library => Some(wb.palette_mode_library),
-        };
-        let width =
-            px(components::PALETTE_WIDTH).min(viewport.width - metrics.space(spacing::LOOSE) * 2.0);
-        let selected = self.palette_selected.min(results.len().saturating_sub(1));
-
-        let mut list = div()
-            .id("palette.list")
-            .debug_selector(|| "palette.list".to_owned())
-            .flex()
-            .flex_col()
-            .max_h(px(PALETTE_LIST_MAX_HEIGHT).min(viewport.height * 0.6))
-            // The list is the part that gives way when the window is short: it
-            // shrinks and scrolls, so the field and the key hints stay on screen.
-            .min_h_0()
-            .flex_shrink()
-            .overflow_y_scroll()
-            .track_scroll(&self.palette_scroll)
-            .on_mouse_move(
-                cx.listener(|this, event: &gpui::MouseMoveEvent, _window, _cx| {
-                    if this.palette_last_mouse != Some(event.position) {
-                        this.palette_last_mouse = Some(event.position);
-                        this.palette_pointer_locked = false;
-                    }
-                }),
-            )
-            .px(metrics.space(spacing::HAIRLINE + 2.0))
-            .pb(metrics.space(spacing::HAIRLINE + 2.0));
-        for row in rows(&results, searching) {
-            list = match row {
-                Row::Heading(group) => list.child(
-                    components::section_label(
-                        group_label(group, strings, self.workspace.locale()),
-                        metrics,
-                    )
-                    .px(metrics.space(spacing::TIGHT))
-                    .pt(metrics.space(spacing::TIGHT + 2.0))
-                    .pb(metrics.space(spacing::HAIRLINE)),
-                ),
-                Row::Item(index) => {
-                    let entry = &results[index];
-                    list.child(self.palette_row(entry, index, index == selected, searching, cx))
-                }
-            };
-        }
-        if results.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(metrics.scale(PALETTE_EMPTY_HEIGHT))
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .debug_selector(|| "palette.empty".to_owned())
-                    .child(strings.palette_empty),
-            );
-        }
-
-        let hint = |keys: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE + 1.0))
-                .child(components::kbd(keys, metrics))
-                .child(label)
-        };
-        // The palette floats like a menu - the popover surface, its radius and the
-        // overlay elevation (ADR-7) - over the window scrim, and settles into place like a
-        // dialog (R6).
-        let panel = components::popover_surface()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .occlude()
-            .id("palette")
-            .debug_selector(|| "palette".to_owned())
-            .absolute()
-            .top(viewport.height * 0.12)
-            .left((viewport.width - width) / 2.0)
-            .w(width)
-            // Never past the window's bottom: at 200% in a short window the field
-            // and the footer are taller, and the list makes the room (R4).
-            .max_h(viewport.height * 0.88 - metrics.space(spacing::TIGHT))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.palette_key(event, window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.space(spacing::SNUG))
-                    .h(metrics.large_control_height())
-                    .px(metrics.space(spacing::BASE))
-                    .text_size(metrics.emphasis_size())
-                    .child(icons::icon(
-                        Icon::Search,
-                        metrics.icon_size(),
-                        theme::swatch(colors::TEXT_MUTED),
-                    ))
-                    .when_some(mode_chip_label, |bar, label| {
-                        bar.child(
-                            components::chip(label, Tone::Accent, metrics)
-                                .debug_selector(|| "palette.mode_chip".to_owned()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .min_w_0()
-                            .debug_selector(|| "palette.field".to_owned())
-                            .child(field),
-                    ),
-            )
-            .child(components::form_rule())
-            .child(list)
-            .child(crate::app::scrollbar::bar(
-                "palette.scrollbar",
-                self.palette_scroll.clone(),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.space(spacing::SNUG))
-                    .h(metrics.compact_control_height())
-                    .px(metrics.space(spacing::SNUG))
-                    .border_t_1()
-                    .border_color(theme::swatch(colors::BORDER))
-                    .bg(theme::swatch(colors::CHROME))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.space(spacing::SNUG))
-                            .child(hint("\u{2191}\u{2193}", strings.palette_key_move))
-                            .child(hint("\u{21b5}", strings.palette_key_run))
-                            .child(hint("Esc", strings.palette_key_close)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink()
-                            .min_w_0()
-                            .truncate()
-                            .debug_selector(|| "palette.prefix_hint".to_owned())
-                            .child(wb.palette_prefix_hint),
-                    ),
-            );
-
-        Some(
-            super::overlay_layer().child(
-                div()
-                    .relative()
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .child(
-                        div()
-                            .id("palette.backdrop")
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, window, cx| {
-                                    this.close_palette(window, cx);
-                                }),
-                            ),
-                    )
-                    .child(theme::enter(panel, "palette.enter", theme::Enter::Settle)),
-            ),
-        )
-    }
-
-    /// One entry of the palette list.
-    fn palette_row(
-        &self,
-        entry: &Entry,
-        index: usize,
-        selected: bool,
-        searching: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let command = entry.command;
-        let accent = matches!(entry.group, Group::Sessions | Group::Shells | Group::Hosts);
-        // What the search matched is drawn in the accent, so a list of answers says
-        // why each one is there. Without a search nothing is marked.
-        let (title_marks, detail_marks) = if searching {
-            (
-                crate::app::palette::highlights(&entry.title, &self.palette_query),
-                crate::app::palette::highlights(&entry.detail, &self.palette_query),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        div()
-            .id(("palette.item", index))
-            .when(
-                matches!(command, Command::Connect(_) | Command::Switch(_)),
-                |row| row.tooltip(components::tooltip(entry.detail.clone())),
-            )
-            .debug_selector(move || format!("palette.item.{index}"))
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT + 2.0))
-            .h(metrics.large_control_height())
-            .px(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_medium())
-            .cursor_pointer()
-            .text_size(metrics.label_size())
-            .when(selected, |row| {
-                row.bg(theme::swatch(colors::SURFACE_SELECTED)).child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(metrics.space(spacing::TIGHT))
-                        .bottom(metrics.space(spacing::TIGHT))
-                        .w(px(PALETTE_MARK_WIDTH))
-                        .rounded(px(PALETTE_MARK_CORNER))
-                        .bg(theme::swatch(colors::ACCENT)),
-                )
-            })
-            .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                if *hovered && !this.palette_pointer_locked && this.palette_selected != index {
-                    this.palette_selected = index;
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.run_palette(command, window, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(metrics.scale(components::ICON_TILE))
-                    .rounded(metrics.radius_small())
-                    .bg(theme::swatch(if accent {
-                        colors::ACCENT_TINT
-                    } else {
-                        colors::SURFACE_HOVER
-                    }))
-                    .child(icons::icon(
-                        entry.icon,
-                        metrics.small_icon_size(),
-                        theme::swatch(if accent {
-                            colors::ACCENT
-                        } else {
-                            colors::TEXT_SECONDARY
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_baseline()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(metrics.scale(PALETTE_TITLE_MAX_WIDTH))
-                            .truncate()
-                            .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                            .when(selected, |title| title.font_weight(FontWeight::MEDIUM))
-                            .child(components::highlighted_text(
-                                entry.title.clone(),
-                                title_marks,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(colors::TEXT_MUTED))
-                            .child(components::highlighted_text(
-                                entry.detail.clone(),
-                                detail_marks,
-                            )),
-                    ),
-            )
-            .when_some(
-                match command {
-                    Command::InsertSnippet(id) => Some(id),
-                    _ => None,
-                },
-                |row, snippet_id| {
-                    let ux = copy::ux();
-                    let run_label = ux.snippet_run;
-                    let run_tip = format!(
-                        "{} (Shift+Enter)",
-                        copy::fill(ux.snippet_run_action, &[("name", &entry.title)])
-                    );
-                    let insert_tip =
-                        copy::fill(ux.snippet_insert_action, &[("name", &entry.title)]);
-                    row.tooltip(components::tooltip(SharedString::from(insert_tip)))
-                        .child(
-                            components::compact_button(run_label, Variant::Ghost, metrics)
-                                .id(("palette.snippet.run", index))
-                                .debug_selector(move || format!("palette.snippet.run.{index}"))
-                                .tooltip(components::tooltip(SharedString::from(run_tip)))
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    cx.stop_propagation();
-                                    this.run_palette(Command::RunSnippet(snippet_id), window, cx);
-                                })),
-                        )
-                },
-            )
-            .when(entry.current, |row| {
-                row.child(components::chip(
-                    strings.palette_current,
-                    Tone::Accent,
-                    metrics,
-                ))
-            })
-            .when(searching, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_MUTED))
-                        .child(group_label(entry.group, strings, self.workspace.locale())),
-                )
-            })
-            .children(
-                entry
-                    .shortcut
-                    .clone()
-                    .map(|shortcut| components::kbd(shortcut, metrics)),
-            )
     }
 
     // -----------------------------------------------------------------------
@@ -2243,8 +1886,7 @@ impl ShelluneView {
         if self.tool.is_some() {
             self.tool = None;
             self.forwards.close_editor();
-            self.pending_exposure = None;
-            self.forward_confirm = None;
+            self.dismiss_forward_actions();
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
         }
@@ -3025,9 +2667,7 @@ impl ShelluneView {
         let (_, tab, _) = self.tab_menu_subject(target)?;
         let metrics = self.metrics();
         let viewport = window.viewport_size();
-        // The menu holds more than it used to (a name, the colours and the close
-        // actions), so it caps its own height and scrolls: at 200% text in the
-        // smallest window the last entry still has to be reachable (R4).
+        // Keep the close actions reachable at the end of the tab menu.
         let max_height =
             (viewport.height - metrics.header_height() - metrics.space(spacing::LOOSE))
                 .max(metrics.scale(MENU_MIN_HEIGHT));
@@ -3175,9 +2815,8 @@ impl ShelluneView {
     /// The colour choices of one tab, as a labelled row of swatches.
     ///
     /// The chosen colour carries a ring and the rest do not, so the row says which one
-    /// is set without relying on the mark on the tab being visible. Choosing a colour
-    /// changes the mark at once and nothing else: the state, the target and the name of
-    /// every tab stay what they are.
+    /// is set without relying on the mark on the tab being visible. The context
+    /// menu applies a colour directly. The rename dialog keeps it with the draft.
     ///
     /// A swatch is a control like the button beside it, so it answers the pointer the
     /// same way: the fill and ring of a hovered or pressed swatch come from
@@ -3194,14 +2833,19 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let locale = self.workspace.locale();
-        let chosen = self.workspace.tab_accent(tab);
+        let renaming = row == AccentRow::Rename;
+        let chosen = if renaming {
+            self.tab_rename.as_ref().and_then(|draft| draft.accent)
+        } else {
+            self.workspace.tab_accent(tab)
+        };
         let prefix = row.selector();
         let mut swatches = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE))
-            .px(metrics.space(spacing::NARROW))
+            .when(!renaming, |line| line.px(metrics.space(spacing::NARROW)))
             .py(metrics.space(spacing::HALF))
             .debug_selector(move || format!("{prefix}.accents"));
         // "No colour" is a swatch like the others - an empty ring with a cross - so
@@ -3235,9 +2879,10 @@ impl ShelluneView {
                         .bg(none_hover.fill_color())
                         .border_color(none_hover.ring_color())
                 })
+                .when(renaming, components::tab_button)
                 .tooltip(components::tooltip(strings.tab_accent_none))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.set_tab_accent(tab, None, cx);
+                    this.choose_tab_accent(row, tab, None, cx);
                 }))
                 .child(
                     div()
@@ -3298,9 +2943,10 @@ impl ShelluneView {
                             cx.notify();
                         }
                     }))
+                    .when(renaming, components::tab_button)
                     .tooltip(components::tooltip(copy::tab_accent_label(accent, locale)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_tab_accent(tab, Some(accent), cx);
+                        this.choose_tab_accent(row, tab, Some(accent), cx);
                     }))
                     // A round drop of the colour; the chosen one carries a check, so
                     // the choice is said by a mark and not only by the ring around it.
@@ -3335,7 +2981,9 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .gap(metrics.space(spacing::NARROW))
-                    .px(metrics.space(spacing::TIGHT + 2.0))
+                    .when(!renaming, |line| {
+                        line.px(metrics.space(spacing::TIGHT + 2.0))
+                    })
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(colors::TEXT_MUTED))
                     .child(strings.tab_accent_label)
@@ -3408,137 +3056,21 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens the dialog that names one tab.
-    ///
-    /// The field is made per opening, so it starts with the name the tab has now (or
-    /// empty when it has none) and its placeholder is in the language on screen.
-    pub(super) fn open_tab_rename(
+    fn choose_tab_accent(
         &mut self,
+        row: AccentRow,
         tab: TabId,
-        window: &mut Window,
+        accent: Option<TabAccent>,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.layout().tab(tab).is_none() {
-            return;
-        }
-        let current = self
-            .workspace
-            .tab_custom_title(tab)
-            .unwrap_or_default()
-            .to_owned();
-        let placeholder = self.strings().tab_rename_placeholder;
-        let field = cx.new(|cx| TextField::with_text(placeholder, &current, cx));
-        let view = cx.entity().downgrade();
-        field.update(cx, |text_field, _cx| {
-            text_field.on_submit(move |_text, _window, app| {
-                view.update(app, |view, cx| {
-                    view.submit_tab_rename(cx);
-                    // The field keeps its text: a refused name stays visible beside the
-                    // reason it was refused.
-                    false
-                })
-                .unwrap_or(false)
-            });
-        });
-        let session = self
-            .workspace
-            .tab_anchors()
-            .into_iter()
-            .find(|id| self.workspace.tab_of_session(*id) == Some(tab));
-        self.remember_focus(window, cx);
-        window.focus(field.read(cx).focus_handle());
-        self.accent_hover = None;
-        self.tab_rename = Some(super::TabRename {
-            tab,
-            session,
-            field,
-            problem: None,
-            shortened: false,
-        });
-        cx.notify();
-    }
-
-    /// Closes the name dialog and gives the keyboard back to what was on screen.
-    pub(super) fn close_tab_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_rename.take().is_some() {
-            self.accent_hover = None;
-            self.restore_overlay_focus(window, cx);
+        if row == AccentRow::Menu {
+            self.set_tab_accent(tab, accent, cx);
+        } else if let Some(draft) = &mut self.tab_rename
+            && draft.tab == tab
+        {
+            draft.accent = accent;
             cx.notify();
         }
-    }
-
-    /// Closes the name dialog from a control that has no window, returning the keyboard
-    /// on the next frame.
-    fn close_tab_rename_pending(&mut self, cx: &mut Context<Self>) {
-        if self.tab_rename.take().is_some() {
-            self.accent_hover = None;
-            self.restore_focus_pending = true;
-            cx.notify();
-        }
-    }
-
-    /// Names the tab the dialog is about, or says why the name cannot be used.
-    ///
-    /// A name longer than [`MAX_TAB_NAME_CHARS`] is not refused. The tab keeps the
-    /// first [`MAX_TAB_NAME_CHARS`] characters, and the dialog stays open on that name
-    /// with a line saying what was kept and how to change it, so the shortening is
-    /// never the quiet difference between what was typed and what the tab says.
-    fn submit_tab_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = self.tab_rename.as_ref() else {
-            return;
-        };
-        let tab = dialog.tab;
-        let field = dialog.field.clone();
-        let entered = field.read(cx).text().to_owned();
-        let name = entered.trim().to_owned();
-        if name.is_empty() {
-            let reason = self.strings().tab_rename_empty.to_owned();
-            if let Some(dialog) = self.tab_rename.as_mut() {
-                dialog.problem = Some(reason);
-            }
-            cx.notify();
-            return;
-        }
-        let kept = tab_name_in_limits(&name);
-        let cut = kept.chars().count() < name.chars().count();
-        if self.workspace.rename_tab(tab, Some(kept.clone())) {
-            self.checkpoint_layout();
-        }
-        if !cut {
-            self.close_tab_rename_pending(cx);
-            return;
-        }
-        // The dialog stays open, holding the name the tab kept, so the line about the
-        // cut sits beside what was saved instead of closing over it.
-        field.update(cx, |field, cx| field.set_text(kept, cx));
-        if let Some(dialog) = self.tab_rename.as_mut() {
-            dialog.problem = None;
-            dialog.shortened = true;
-        }
-        cx.notify();
-    }
-
-    /// One line of the name dialog about the length limit, with its own selector so a
-    /// test can tell the line shown while typing from the one shown after saving.
-    fn tab_rename_notice(&self, selector: &'static str, template: &'static str) -> Div {
-        let metrics = self.metrics();
-        let text = copy::fill(template, &[("max", &MAX_TAB_NAME_CHARS.to_string())]);
-        components::banner(Tone::Warning, metrics)
-            .debug_selector(move || selector.to_owned())
-            .text_color(theme::swatch(colors::TEXT_PRIMARY))
-            .child(SharedString::from(text))
-    }
-
-    /// Which line the name dialog shows about the length limit, if any.
-    ///
-    /// The drawing and the tests read this one place, so the line a person sees and the
-    /// line a test expects cannot drift apart.
-    fn tab_rename_limit(&self, cx: &App) -> Option<TabRenameLimit> {
-        let dialog = self.tab_rename.as_ref()?;
-        if dialog.field.read(cx).text().trim().chars().count() > MAX_TAB_NAME_CHARS {
-            return Some(TabRenameLimit::Typing);
-        }
-        dialog.shortened.then_some(TabRenameLimit::Saved)
     }
 
     /// Returns one tab to its automatic title, keeping its colour and its panes.
@@ -3546,14 +3078,14 @@ impl ShelluneView {
         if self.workspace.rename_tab(tab, None) {
             self.checkpoint_layout();
         }
-        self.close_tab_rename_pending(cx);
+        cx.notify();
     }
 
     /// Whether the list of every tab is open.
     #[allow(dead_code)]
     #[must_use]
     pub fn tab_list_open(&self) -> bool {
-        self.tab_list_open
+        self.tab_list.is_some()
     }
 
     /// Whether the tab-name dialog is open.
@@ -3561,790 +3093,6 @@ impl ShelluneView {
     #[must_use]
     pub fn tab_rename_open(&self) -> bool {
         self.tab_rename.is_some()
-    }
-
-    /// Why the name dialog refused the name that was entered, if it did.
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn tab_rename_problem(&self) -> Option<&str> {
-        self.tab_rename
-            .as_ref()
-            .and_then(|dialog| dialog.problem.as_deref())
-    }
-
-    /// Opens the all-tabs list, or closes it when it is open.
-    pub(crate) fn toggle_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_list_open {
-            self.close_tab_list(window, cx);
-            return;
-        }
-        self.dismiss_open_launcher();
-        self.tab_menu = None;
-        self.host_menu = None;
-        self.home_menu = None;
-        self.session_menu = None;
-        self.session_more = None;
-        self.files_menu = None;
-        self.remember_focus(window, cx);
-        let strings = self.strings();
-        let search_field = cx.new(|cx| {
-            let mut field = TextField::new(strings.tab_list_search_placeholder, cx);
-            field.set_bare(true, cx);
-            field
-        });
-        cx.observe(&search_field, |view, field, cx| {
-            let query = field.read(cx).text().to_owned();
-            if view.tab_list_query != query {
-                view.tab_list_query = query;
-                view.tab_list_selected = 0;
-                view.tab_list_reveal.set(true);
-                cx.notify();
-            }
-        })
-        .detach();
-        // The list opens with the keyboard on the tab that is on screen, so Up and Down
-        // start from where the user already is and Enter never guesses (R17).
-        self.tab_list_selected = self
-            .workspace
-            .layout()
-            .active_tab_id()
-            .and_then(|active| {
-                (0..self.workspace.layout().tabs().len())
-                    .find(|index| self.workspace.layout().tabs()[*index].id() == active)
-            })
-            .unwrap_or(0);
-        self.tab_list_query.clear();
-        window.focus(search_field.read(cx).focus_handle());
-        self.tab_list_search = Some(search_field);
-        self.tab_list_open = true;
-        self.tab_list_reveal.set(true);
-        cx.notify();
-    }
-
-    /// The name the list of all tabs gives one tab: its label, followed by its
-    /// automatic name when a program chose the label, so a search for the shell
-    /// still finds it and the row never shows only what the program claims (R2).
-    fn tab_list_name(&self, id: SessionId) -> String {
-        match self.tab_label(id) {
-            (title, super::TitleSource::Program) => {
-                format!("{title} · {}", self.tab_auto_title(id))
-            }
-            (title, _) => title,
-        }
-    }
-
-    /// Indices (into `layout().tabs()`) and identifiers matching the current all-tabs filter.
-    fn filtered_tab_list_indices(&self) -> Vec<(usize, TabId, Option<SessionId>)> {
-        let strings = self.strings();
-        let locale = self.workspace.locale();
-        let words: Vec<String> = self
-            .tab_list_query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-        let tabs = self.workspace.layout().tabs();
-        let anchors = self.workspace.tab_anchors();
-        let mut out = Vec::with_capacity(tabs.len());
-        for (index, tab) in tabs.iter().enumerate() {
-            let tab_id = tab.id();
-            let session = anchors
-                .iter()
-                .copied()
-                .find(|id| self.workspace.tab_of_session(*id) == Some(tab_id));
-            if !words.is_empty() {
-                let name = match session {
-                    Some(id) => self.tab_list_name(id),
-                    None => tab.display_title().to_owned(),
-                };
-                let (kind_label, target, state_label) =
-                    match session.and_then(|id| self.workspace.session(id)) {
-                        Some(sess) => {
-                            let kind = PaneKind::of(sess.kind());
-                            let (kind_label, _, _) = kind_badge_parts(kind, strings);
-                            let target = match sess.kind() {
-                                SessionKind::Local { .. } => {
-                                    program_label(&session_target(&self.book, sess))
-                                }
-                                _ => self.target_of(sess),
-                            };
-                            (
-                                kind_label,
-                                target,
-                                copy::session_state_label(sess.state(), locale),
-                            )
-                        }
-                        None => {
-                            let kind = first_target(tab.root())
-                                .map(|target| match target {
-                                    PaneTarget::Local { .. } => PaneKind::Local,
-                                    PaneTarget::Remote { .. } => PaneKind::Remote,
-                                    PaneTarget::Rdp { .. } | PaneTarget::Vnc { .. } => {
-                                        PaneKind::Desktop
-                                    }
-                                    PaneTarget::Serial { .. } => PaneKind::Serial,
-                                    PaneTarget::Telnet { .. } => PaneKind::Telnet,
-                                })
-                                .unwrap_or(PaneKind::Local);
-                            let (kind_label, _, _) = kind_badge_parts(kind, strings);
-                            let target = first_target(tab.root())
-                                .map(|target| match target {
-                                    PaneTarget::Local { shell, .. } => shell
-                                        .as_deref()
-                                        .map(program_label)
-                                        .unwrap_or_else(|| strings.session_kind_local.to_owned()),
-                                    PaneTarget::Remote { host }
-                                    | PaneTarget::Rdp { host }
-                                    | PaneTarget::Vnc { host }
-                                    | PaneTarget::Serial { host }
-                                    | PaneTarget::Telnet { host } => {
-                                        self.saved_target(*host).unwrap_or_else(|| host.to_string())
-                                    }
-                                })
-                                .unwrap_or_default();
-                            (kind_label, target, strings.pane_pending.to_owned())
-                        }
-                    };
-                let accent_text = tab
-                    .accent()
-                    .map(|accent| copy::tab_accent_label(accent, locale))
-                    .unwrap_or_default();
-                let haystack = format!(
-                    "{} {} {} {} {}",
-                    name, target, kind_label, state_label, accent_text
-                )
-                .to_lowercase();
-                if !words.iter().all(|word| haystack.contains(word.as_str())) {
-                    continue;
-                }
-            }
-            out.push((index, tab_id, session));
-        }
-        out
-    }
-
-    /// The keys the all-tabs list reads while it has the keyboard.
-    ///
-    /// The list is a dialog of its own: it answers the arrow keys, Enter, F2 (rename),
-    /// Delete (close) and Escape rather than letting them reach the terminal behind it.
-    fn tab_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.number_of_modifiers() != 0 {
-            return;
-        }
-        let filtered = self.filtered_tab_list_indices();
-        let count = filtered.len();
-        match event.keystroke.key.as_str() {
-            "down" => {
-                self.tab_list_selected = palette::step(self.tab_list_selected, 1, count);
-                self.tab_list_reveal.set(true);
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "up" => {
-                self.tab_list_selected = palette::step(self.tab_list_selected, -1, count);
-                self.tab_list_reveal.set(true);
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "enter" if count > 0 => {
-                let pos = self.tab_list_selected.min(count - 1);
-                let (index, _, _) = filtered[pos];
-                self.close_tab_list(window, cx);
-                self.select_tab(index, window, cx);
-                cx.stop_propagation();
-            }
-            "f2" if count > 0 => {
-                let pos = self.tab_list_selected.min(count - 1);
-                let (_, tab_id, _) = filtered[pos];
-                self.close_tab_list(window, cx);
-                self.open_tab_rename(tab_id, window, cx);
-                cx.stop_propagation();
-            }
-            "delete" if count > 0 => {
-                let pos = self.tab_list_selected.min(count - 1);
-                let (index, _, session) = filtered[pos];
-                if let Some(id) = session {
-                    self.request_close_tab_anchor(id, cx);
-                    if self.closing.is_some() {
-                        self.close_tab_list(window, cx);
-                    }
-                } else {
-                    self.close_pending_tab(index, cx);
-                }
-                let remaining = self.filtered_tab_list_indices().len();
-                if remaining == 0 && self.workspace.layout().tabs().is_empty() {
-                    self.close_tab_list(window, cx);
-                } else {
-                    self.tab_list_selected =
-                        self.tab_list_selected.min(remaining.saturating_sub(1));
-                }
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "escape" => {
-                self.close_tab_list(window, cx);
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
-    }
-
-    /// Closes the all-tabs list and gives the keyboard back to what was on screen.
-    pub(super) fn close_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.tab_list_open) {
-            self.tab_list_search = None;
-            self.tab_list_query.clear();
-            self.restore_overlay_focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn tab_list_open_for_test(&self) -> bool {
-        self.tab_list_open
-    }
-
-    /// The list of every open tab, drawn over the page.
-    ///
-    /// The strip can only show the tabs that fit; this list shows all of them, in strip
-    /// order, with the target, the kind and the state of each, so a session can be found
-    /// by what it connects to and not only by its name (R2, R4). Choosing a row shows
-    /// that tab; the pencil names it and the colours give it a mark.
-    pub(super) fn tab_list_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.tab_list_open {
-            return None;
-        }
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let locale = self.workspace.locale();
-        let filtered = self.filtered_tab_list_indices();
-        let active = self.workspace.layout().active_tab_id();
-        let selected = self.tab_list_selected.min(filtered.len().saturating_sub(1));
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Layers),
-            strings.tab_list_title.to_owned(),
-            Some(strings.tab_list_hint.to_owned()),
-            "tabs.list.close",
-            cx,
-            |this, cx| {
-                this.tab_list_open = false;
-                this.tab_list_search = None;
-                this.tab_list_query.clear();
-                this.restore_focus_pending = true;
-                cx.notify();
-            },
-        );
-        let search_bar = self.tab_list_search.as_ref().map(|field| {
-            let focused = field.read(cx).focus_handle().is_focused(window);
-            div()
-                .debug_selector(|| "tabs.list.search".to_owned())
-                .child(components::search_field(
-                    field.clone().into_any_element(),
-                    None,
-                    None,
-                    if focused {
-                        components::ControlState::Focused
-                    } else {
-                        components::ControlState::Resting
-                    },
-                    metrics,
-                ))
-        });
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::HALF))
-            .debug_selector(|| "tabs.list".to_owned());
-        if filtered.is_empty() {
-            rows = rows.child(
-                div()
-                    .py(metrics.space(spacing::WIDE))
-                    .text_center()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .debug_selector(|| "tabs.list.empty".to_owned())
-                    .child(strings.tab_list_empty_search),
-            );
-        }
-        for (filtered_pos, &(index, tab_id, session)) in filtered.iter().enumerate() {
-            let Some(tab) = self.workspace.layout().tabs().get(index) else {
-                continue;
-            };
-            let name = match session {
-                Some(id) => self.tab_list_name(id),
-                None => tab.display_title().to_owned(),
-            };
-            let (kind_label, remote, kind_word, target, state_label, tone) = match session
-                .and_then(|id| self.workspace.session(id))
-            {
-                Some(session) => {
-                    let kind = PaneKind::of(session.kind());
-                    let (kind_label, remote, kind_word) = kind_badge_parts(kind, strings);
-                    let target = match session.kind() {
-                        SessionKind::Local { .. } => {
-                            program_label(&session_target(&self.book, session))
-                        }
-                        SessionKind::Remote { .. }
-                        | SessionKind::Rdp { .. }
-                        | SessionKind::Vnc { .. }
-                        | SessionKind::Serial { .. }
-                        | SessionKind::Telnet { .. } => self.target_of(session),
-                    };
-                    (
-                        kind_label,
-                        remote,
-                        kind_word,
-                        target,
-                        copy::session_state_label(session.state(), locale),
-                        super::session_tone(session.state()),
-                    )
-                }
-                None => {
-                    // A tab whose panes have no session yet still says what it would
-                    // start: a waiting desktop pane is a desktop tab, not a local one.
-                    let kind = first_target(tab.root())
-                        .map(|target| match target {
-                            PaneTarget::Local { .. } => PaneKind::Local,
-                            PaneTarget::Remote { .. } => PaneKind::Remote,
-                            PaneTarget::Rdp { .. } | PaneTarget::Vnc { .. } => PaneKind::Desktop,
-                            PaneTarget::Serial { .. } => PaneKind::Serial,
-                            PaneTarget::Telnet { .. } => PaneKind::Telnet,
-                        })
-                        .unwrap_or(PaneKind::Local);
-                    let (kind_label, remote, kind_word) = kind_badge_parts(kind, strings);
-                    let target = first_target(tab.root())
-                        .map(|target| match target {
-                            PaneTarget::Local { shell, .. } => shell
-                                .as_deref()
-                                .map(program_label)
-                                .unwrap_or_else(|| strings.session_kind_local.to_owned()),
-                            PaneTarget::Remote { host }
-                            | PaneTarget::Rdp { host }
-                            | PaneTarget::Vnc { host }
-                            | PaneTarget::Serial { host }
-                            | PaneTarget::Telnet { host } => {
-                                self.saved_target(*host).unwrap_or_else(|| host.to_string())
-                            }
-                        })
-                        .unwrap_or_default();
-                    (
-                        kind_label,
-                        remote,
-                        kind_word,
-                        target,
-                        strings.pane_pending.to_owned(),
-                        Tone::Warning,
-                    )
-                }
-            };
-            let accent = tab.accent();
-            // The strip shows a split tab's pane count as a badge beside its name; the
-            // list names the tab the same way, so the count is said here as well (R2).
-            let panes = (tab.pane_count() > 1).then(|| {
-                crate::app::copy::tabs_panes_ux::tabs_panes_ux_for(locale)
-                    .tab_list_panes
-                    .replace("{count}", &tab.pane_count().to_string())
-            });
-            let selector = format!("tabs.list.row.{index}");
-            let current = active == Some(tab_id);
-            // The row the keyboard is on, drawn the same way the palette draws its own
-            // highlight, so the two overlays answer the same keys the same way (R7).
-            let on_keyboard = filtered_pos == selected;
-            let jump = crate::app::keymap::tab_jump_action(index + 1)
-                .and_then(|spec| self.keymap.label(spec.id));
-            // What this tab is carrying from the background, spelled out: the strip has
-            // room for one word, the list says which news it was and what clears it
-            // (R7). Choosing the row shows the tab, which clears the marks.
-            let unread = self.workspace.unread(tab_id);
-            let marks = attention_rows(unread, strings, metrics, index);
-            let hover = theme::swatch(colors::SURFACE_HOVER);
-            let rename = tab_id;
-            let reveal_row = on_keyboard.then(|| {
-                let reveal = self.tab_list_reveal.clone();
-                let scroll = self.tab_list_scroll.clone();
-                let shell = cx.entity_id();
-                let margin = metrics.space(spacing::TIGHT);
-                gpui::canvas(
-                    move |bounds, _window, cx| {
-                        if !reveal.replace(false) {
-                            return;
-                        }
-                        let view = scroll.bounds();
-                        if view.size.height <= px(0.0) {
-                            return;
-                        }
-                        let mut offset = scroll.offset();
-                        let below = bounds.bottom() + margin - view.bottom();
-                        let above = view.top() - (bounds.top() - margin);
-                        if below > px(0.0) {
-                            offset.y -= below;
-                            scroll.set_offset(offset);
-                            cx.defer(move |cx| cx.notify(shell));
-                        } else if above > px(0.0) {
-                            offset.y = (offset.y + above).min(px(0.0));
-                            scroll.set_offset(offset);
-                            cx.defer(move |cx| cx.notify(shell));
-                        }
-                    },
-                    |_bounds, (), _window, _cx| {},
-                )
-                .absolute()
-                .inset_0()
-            });
-            let row = div()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector({
-                    let selector = selector.clone();
-                    move || selector.clone()
-                })
-                .relative()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(metrics.space(spacing::TIGHT))
-                .min_h(metrics.hit_target())
-                .px(metrics.space(spacing::TIGHT + 2.0))
-                .py(metrics.space(spacing::HALF))
-                .rounded(metrics.radius_small())
-                .border_1()
-                .border_color(if current {
-                    theme::swatch(colors::BORDER_STRONG)
-                } else {
-                    theme::clear()
-                })
-                .cursor_pointer()
-                .when(on_keyboard, |row| {
-                    row.bg(theme::swatch(colors::SURFACE_SELECTED))
-                })
-                .hover(move |style| style.bg(hover))
-                .children(reveal_row)
-                // The pointer and the arrow keys move the same highlight, so the row a
-                // click would choose is the row Enter would open.
-                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                    if *hovered && this.tab_list_selected != filtered_pos {
-                        this.tab_list_selected = filtered_pos;
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.close_tab_list(window, cx);
-                    this.select_tab(index, window, cx);
-                }))
-                .children(accent.map(|accent| {
-                    super::tab_accent_mark(accent, metrics, format!("tabs.list.accent.{index}"))
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(metrics.scale(TAB_LIST_NAME_MIN_WIDTH))
-                        .truncate()
-                        .text_size(metrics.label_size())
-                        .when(current, |name| name.font_weight(FontWeight::MEDIUM))
-                        .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                        .child(SharedString::from(name)),
-                )
-                .children(panes.map(|panes| {
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_MUTED))
-                        .debug_selector(move || format!("tabs.list.panes.{index}"))
-                        .child(panes)
-                }))
-                .children(accent.map(|accent| {
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_MUTED))
-                        .debug_selector(move || format!("tabs.list.accent-name.{index}"))
-                        .child(copy::tab_accent_label(accent, locale))
-                }))
-                // What the tab is, in the same words the palette uses: a desktop tab is
-                // never drawn as a local one, which is what it said while the badge only
-                // knew local from remote (R8).
-                .child(
-                    components::kind_badge(kind_label, remote, metrics)
-                        .debug_selector(move || format!("tabs.list.kind.{kind_word}.{index}")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .id(("tabs.list.target", index))
-                        .debug_selector(move || format!("tabs.list.target.{index}"))
-                        .tooltip(components::tooltip(target.clone()))
-                        .min_w(metrics.scale(TAB_LIST_TARGET_MIN_WIDTH))
-                        .truncate()
-                        .font_family(crate::app::terminal::monospace_family())
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_MUTED))
-                        .child(SharedString::from(target)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(metrics.space(spacing::HAIRLINE))
-                        .child(components::status_dot(tone, metrics))
-                        .child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .text_color(tone.text())
-                                .child(SharedString::from(state_label)),
-                        ),
-                )
-                .when(current, |row| {
-                    row.child(components::chip(
-                        strings.palette_current,
-                        Tone::Accent,
-                        metrics,
-                    ))
-                })
-                .children(marks)
-                // The shortcut that reaches this tab from anywhere, read from the
-                // bindings in force rather than written down here (R5, R17).
-                .children(jump.map(|shortcut| {
-                    div()
-                        .debug_selector(move || format!("tabs.list.jump.{index}"))
-                        .child(components::kbd(shortcut, metrics))
-                }))
-                .child(
-                    components::icon_only_button(Icon::Pencil, metrics)
-                        .id(SharedString::from(format!("tabs.list.rename.{index}")))
-                        .debug_selector(move || format!("tabs.list.rename.{index}"))
-                        .tooltip(components::tooltip(strings.tab_menu_rename))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab_list(window, cx);
-                            this.open_tab_rename(rename, window, cx);
-                        })),
-                )
-                // The board exists because a crowded strip cannot be clicked; closing
-                // has to be one press here too (R8) for both live and pending tabs.
-                .child(
-                    components::icon_only_button(Icon::Close, metrics)
-                        .id(SharedString::from(format!("tabs.list.close.{index}")))
-                        .debug_selector(move || format!("tabs.list.close.{index}"))
-                        .tooltip(components::tooltip(strings.tab_menu_close))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab_list(window, cx);
-                            if let Some(id) = session {
-                                this.request_close_tab_anchor(id, cx);
-                            } else {
-                                this.close_pending_tab(index, cx);
-                            }
-                        })),
-                );
-            rows = rows.child(row);
-        }
-        // The list takes the keyboard while it is open, so its arrows, Enter, F2, Delete
-        // and Escape work without a pointer and no key reaches the terminal behind it.
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::LOOSE))
-            .pb(metrics.space(spacing::LOOSE))
-            .track_focus(&self.tab_list_focus)
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.tab_list_key(event, window, cx);
-            }))
-            .children(search_bar)
-            .child(rows)
-            .into_any_element();
-        let hint = |keys: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE + 1.0))
-                .child(components::kbd(keys, metrics))
-                .child(label)
-        };
-        let footer = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::SNUG))
-            .min_h(metrics.compact_control_height())
-            .px(metrics.space(spacing::SNUG))
-            .py(metrics.space(spacing::HAIRLINE))
-            .border_t_1()
-            .border_color(theme::swatch(colors::BORDER))
-            .bg(theme::swatch(colors::CHROME))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(colors::TEXT_MUTED))
-            .child(hint("\u{2191}\u{2193}", strings.palette_key_move))
-            .child(hint("\u{21b5}", strings.palette_key_run))
-            .child(hint("F2", strings.tab_menu_rename))
-            .child(hint("Del", strings.tab_menu_close))
-            .child(hint("Esc", strings.palette_key_close));
-        let dismiss: components::ModalDismiss = Box::new(cx.listener(
-            |this, _event: &gpui::MouseDownEvent, window, cx| {
-                this.close_tab_list(window, cx);
-            },
-        ));
-        Some(self.modal_with(
-            window,
-            "tabs.list.dialog",
-            680.0,
-            ModalContent {
-                header,
-                subtitle,
-                body,
-                footer: Some(footer),
-            },
-            super::shell::ModalBehaviour {
-                scroll: Some(self.tab_list_scroll.clone()),
-                dismiss: Some(dismiss),
-                ..Default::default()
-            },
-        ))
-    }
-
-    /// The dialog that names one tab and chooses its colour.
-    pub(super) fn tab_rename_overlay(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let dialog = self.tab_rename.as_ref()?;
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let tab = dialog.tab;
-        // The dialog names the tab it is about by what the tab shows and by what it
-        // connects to, so two tabs with one name are still told apart here (R2).
-        let shown = self
-            .workspace
-            .layout()
-            .tab(tab)
-            .map(|tab| tab.display_title().to_owned());
-        let target = dialog
-            .session
-            .and_then(|id| self.workspace.session(id))
-            .map(|session| match session.kind() {
-                SessionKind::Local { .. } => program_label(&session_target(&self.book, session)),
-                SessionKind::Remote { .. }
-                | SessionKind::Rdp { .. }
-                | SessionKind::Vnc { .. }
-                | SessionKind::Serial { .. }
-                | SessionKind::Telnet { .. } => self.target_of(session),
-            });
-        let subtitle = shown.map(|shown| match target {
-            Some(target) => format!("{shown} · {target}"),
-            None => shown,
-        });
-        let has_name = self.workspace.tab_custom_title(tab).is_some();
-        let tab_for_auto = tab;
-        // What the field holds now: a name past the limit says so before it is saved,
-        // so the cut is visible while the user can still shorten it by hand.
-        let limit = self.tab_rename_limit(cx);
-        let (header, hint) = self.modal_header(
-            Some(Icon::Pencil),
-            strings.tab_rename_title.to_owned(),
-            subtitle,
-            "tab.rename.close",
-            cx,
-            |this, cx| this.close_tab_rename_pending(cx),
-        );
-        // The field is the first thing in the body, because at the smallest window with
-        // 200% text the body is only a few lines tall: the control the dialog exists for
-        // has to be the one that is on screen without scrolling. What explains the name
-        // and what changes the tab's mark follow it, and are reached by the body's own
-        // scroll (R4); the body always has one line to show and never collapses, which it
-        // did while the hint above the field was taller than the whole body.
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::LOOSE))
-            .pb(metrics.space(spacing::LOOSE))
-            .child(
-                div()
-                    .debug_selector(|| "tab.rename.field".to_owned())
-                    // Escape closes the dialog; without this the field would take it to
-                    // empty itself, and the name just typed would be lost.
-                    .capture_key_down(cx.listener(
-                        |this, event: &gpui::KeyDownEvent, window, cx| {
-                            if event.keystroke.key == "escape" {
-                                cx.stop_propagation();
-                                this.close_tab_rename(window, cx);
-                            }
-                        },
-                    ))
-                    .child(dialog.field.clone()),
-            )
-            // What the dialog says about the name sits right under the name, above the
-            // colours, so it is next to the field it is about.
-            .children(
-                dialog
-                    .problem
-                    .as_ref()
-                    .map(|problem| self.notice_line(problem.clone(), Tone::Danger)),
-            )
-            .children(limit.map(|limit| {
-                let (selector, template) = match limit {
-                    TabRenameLimit::Typing => ("tab.rename.limit", strings.tab_rename_limit),
-                    TabRenameLimit::Saved => ("tab.rename.shortened", strings.tab_rename_shortened),
-                };
-                self.tab_rename_notice(selector, template)
-            }))
-            .child(self.tab_accent_choices(tab, AccentRow::Rename, None, cx))
-            // The explanation of the whole dialog closes the body, where it scrolls
-            // rather than pushing the field out of the part of the body that is on screen.
-            .child(
-                div()
-                    .debug_selector(|| "tab.rename.hint".to_owned())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_SECONDARY))
-                    .child(strings.tab_rename_hint),
-            )
-            .into_any_element();
-        let footer = components::modal_footer(metrics)
-            .justify_between()
-            .child(
-                components::compact_button(strings.tab_rename_auto, Variant::Ghost, metrics)
-                    .id("tab.rename.auto")
-                    .debug_selector(|| "tab.rename.auto".to_owned())
-                    .when(!has_name, |button| button.opacity(0.5))
-                    .when(has_name, |button| {
-                        button.on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.restore_tab_title(tab_for_auto, cx);
-                        }))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(self.text_button(
-                        SharedString::from("tab.rename.cancel"),
-                        copy::ux().fwd_cancel,
-                        Variant::Ghost,
-                        cx,
-                        |this, cx| this.close_tab_rename_pending(cx),
-                    ))
-                    .child(
-                        components::button(strings.tab_rename_save, Variant::Primary, metrics)
-                            .id("tab.rename.save")
-                            .debug_selector(|| "tab.rename.save".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.submit_tab_rename(cx);
-                            })),
-                    ),
-            );
-        Some(self.modal(
-            window,
-            "tab.rename.dialog",
-            520.0,
-            ModalContent {
-                header,
-                subtitle: hint,
-                body,
-                footer: Some(footer),
-            },
-        ))
     }
 
     /// The control beside the strip that opens the list of every tab.
@@ -4362,7 +3110,7 @@ impl ShelluneView {
         }
         let metrics = self.metrics();
         let strings = self.strings();
-        let open = self.tab_list_open;
+        let open = self.tab_list.is_some();
         let tooltip = match self.keymap.label("tabs.overview") {
             Some(shortcut) => format!("{} ({}) ({shortcut})", strings.tab_list_title, count),
             None => format!("{} ({})", strings.tab_list_title, count),
@@ -4392,267 +3140,10 @@ impl ShelluneView {
     /// Shown only when more than one tab exists (or while the list is open) so a
     /// single-tab top bar stays free of redundant controls.
     pub(super) fn tab_list_wanted(&self) -> bool {
-        self.tab_list_open || self.workspace.layout().tabs().len() > 1
+        self.tab_list.is_some() || self.workspace.layout().tabs().len() > 1
     }
 }
 
-impl ShelluneView {
-    // -----------------------------------------------------------------------
-    // Paste confirmation (R17)
-    // -----------------------------------------------------------------------
-
-    /// The confirmation a multi-line or high-risk paste needs, as a centred dialog.
-    ///
-    /// The pane owns the text, the target and the answer; this draws them and nothing
-    /// else, so what the dialog names is exactly the session that would receive the
-    /// bytes. The terminal stays visible behind the dimmed layer but takes no input: a
-    /// click outside does not dismiss the dialog, Escape and Cancel write nothing, and
-    /// confirming writes into the pane that asked for it and into no other (R17).
-    pub(super) fn paste_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        let (id, pane) = self.paste_prompt(cx)?;
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let (target, text, runs) = {
-            let pane = pane.read(cx);
-            (
-                pane.pending_paste_target()?.to_owned(),
-                pane.pending_paste_text()?.to_owned(),
-                pane.pending_paste_runs(),
-            )
-        };
-        // A paste offered while broadcasting is answered once for every member: the
-        // dialog says how many panes the answer writes into - the live ones, since a
-        // member that is not connected is skipped (R1).
-        let receivers = self.broadcast_paste_receivers(id, &pane, cx);
-        let ux = copy::ux();
-        // What will be written is the editor's text when the user changed it.
-        let editor = self
-            .paste_editor
-            .as_ref()
-            .filter(|editor| editor.session == id)
-            .map(|editor| editor.area.clone());
-        let editing = editor
-            .as_ref()
-            .is_some_and(|area| area.read(cx).focus_handle().is_focused(window));
-        let current = editor
-            .as_ref()
-            .map_or_else(|| text.clone(), |area| area.read(cx).text().to_owned());
-        // A final break is what submits the text; it is counted as what it does, not as
-        // an extra empty line.
-        let trailing = current.ends_with('\n') || current.ends_with('\r');
-        let body_text = current.trim_end_matches(['\n', '\r']);
-        let lines = if body_text.is_empty() {
-            0
-        } else {
-            paste_preview(body_text, 1).0
-        };
-        // Where the text goes is named by the tab's own name or the user's, never
-        // by a title the program in that terminal chose for itself.
-        let session = self.tab_trusted_title(id);
-        let (header, _hint) = self.modal_header(
-            Some(Icon::Terminal),
-            strings.terminal_paste_title.to_owned(),
-            None,
-            "terminal.paste.close",
-            cx,
-            |this, cx| {
-                this.cancel_paste_prompt(cx);
-            },
-        );
-        // One line names where the text goes: the tab, then the target it is connected
-        // to, unless they are the same words.
-        let destination = if session == target {
-            target
-        } else {
-            format!("{session} · {target}")
-        };
-        let destination = div()
-            .flex()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .child(strings.terminal_paste_target),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(crate::app::terminal::monospace_family())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                    .debug_selector(|| "terminal.paste.target".to_owned())
-                    .child(SharedString::from(destination)),
-            );
-        // The whole block, editable: a long paste is read and corrected here rather
-        // than cut down to a preview that hides what would be written (R17).
-        let preview = div()
-            .id("terminal.paste.preview")
-            .debug_selector(|| "terminal.paste.preview".to_owned())
-            .w_full()
-            .min_w_0()
-            .font_family(crate::app::terminal::monospace_family())
-            .text_size(metrics.caption_size())
-            .when_some(editor, |preview, area| preview.child(area))
-            .when(
-                self.paste_editor.as_ref().is_none_or(|e| e.session != id),
-                |preview| {
-                    preview
-                        .max_h(
-                            px(PASTE_PREVIEW_MAX_HEIGHT).min(window.viewport_size().height * 0.4),
-                        )
-                        .overflow_y_scroll()
-                        .track_scroll(&self.paste_scroll)
-                        .rounded(metrics.radius_medium())
-                        .border_1()
-                        .border_color(theme::swatch(colors::BORDER))
-                        .bg(theme::swatch(colors::CANVAS))
-                        .p(metrics.space(spacing::TIGHT))
-                        .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                        .child(SharedString::from(text.clone()))
-                },
-            );
-        let confirm_key = match crate::app::nav::Platform::current() {
-            crate::app::nav::Platform::MacOs => "\u{2318}\u{21a9}",
-            _ => "Ctrl+Enter",
-        };
-        let hint = if editing {
-            copy::fill(ux.paste_editing_hint, &[("confirm", confirm_key)])
-        } else {
-            ux.paste_edit_hint.to_owned()
-        };
-        let body = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::LOOSE))
-            .pb(metrics.space(spacing::LOOSE))
-            // The dialog holds the keyboard while it is up; the window's keystroke
-            // interceptor turns the keys into answers, so nothing behind it is typed
-            // into and no bound shortcut runs through it (R17). The editor takes the
-            // keyboard only when it is clicked.
-            .track_focus(&self.paste_focus)
-            .child(destination)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(
-                        components::chip(
-                            format!("{lines} {}", strings.terminal_paste_lines),
-                            Tone::Neutral,
-                            metrics,
-                        )
-                        .debug_selector(|| "terminal.paste.lines".to_owned()),
-                    )
-                    .when_some(receivers, |row, label| {
-                        row.child(
-                            div()
-                                .debug_selector(|| "terminal.paste.broadcast".to_owned())
-                                .child(components::chip(label, Tone::Warning, metrics)),
-                        )
-                    })
-                    // A saved command asked to run says so before it is confirmed: the
-                    // dialog is otherwise the one a paste gets, and what follows differs.
-                    .when(runs, |row| {
-                        row.child(
-                            components::chip(strings.terminal_paste_runs, Tone::Warning, metrics)
-                                .debug_selector(|| "terminal.paste.runs".to_owned()),
-                        )
-                    })
-                    // A paste that ends in a line break runs the moment it lands; that
-                    // is usually a copied newline nobody meant, so it can go in one press.
-                    .when(trailing && !runs, |row| {
-                        row.child(
-                            components::chip(ux.paste_trailing_break, Tone::Warning, metrics)
-                                .debug_selector(|| "terminal.paste.trailing".to_owned()),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            components::compact_button(
-                                ux.paste_trim_break,
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id("terminal.paste.trim")
-                            .debug_selector(|| "terminal.paste.trim".to_owned())
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.trim_paste_break(cx);
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .child(preview)
-            .child(
-                div()
-                    .debug_selector(|| "terminal.paste.safe".to_owned())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_SECONDARY))
-                    .child(SharedString::from(hint)),
-            )
-            .into_any_element();
-        let footer = components::modal_footer(metrics)
-            .child(self.text_button(
-                SharedString::from("terminal.paste.cancel"),
-                strings.terminal_paste_cancel,
-                Variant::Ghost,
-                cx,
-                |this, cx| {
-                    this.cancel_paste_prompt(cx);
-                },
-            ))
-            .child(
-                components::button(
-                    if runs {
-                        strings.terminal_paste_run_confirm
-                    } else {
-                        strings.terminal_paste_confirm
-                    },
-                    Variant::Primary,
-                    metrics,
-                )
-                .id("terminal.paste.confirm")
-                .debug_selector(|| "terminal.paste.confirm".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.confirm_paste_prompt(cx);
-                })),
-            );
-        Some(self.modal(
-            window,
-            "terminal.paste",
-            620.0,
-            ModalContent {
-                header,
-                subtitle: None,
-                body,
-                footer: Some(footer),
-            },
-        ))
-    }
-
-    /// Drops the final line breaks of the waiting paste, so it is typed and not run.
-    fn trim_paste_break(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.paste_editor.as_ref() {
-            editor.area.update(cx, |area, cx| {
-                let trimmed = area.text().trim_end_matches(['\n', '\r']).to_owned();
-                area.replace_all(&trimmed, cx);
-            });
-        }
-        cx.notify();
-    }
-}
-
-/// The stable part of an accent's selector, for the tests that click one colour.
 fn accent_selector(accent: TabAccent) -> &'static str {
     match accent {
         TabAccent::Iris => "iris",
@@ -4682,7 +3173,7 @@ pub(super) struct DialogRing {
 
 impl DialogRing {
     /// Starts noting the order of a new draw, or of the layer drawn over the rest.
-    fn begin(&self) {
+    pub(super) fn begin(&self) {
         self.order.borrow_mut().clear();
     }
 
@@ -4696,13 +3187,13 @@ impl DialogRing {
     }
 
     /// Adds a text field to the walk.
-    fn field(&self, name: impl Into<SharedString>, handle: FocusHandle) {
+    pub(super) fn field(&self, name: impl Into<SharedString>, handle: FocusHandle) {
         self.order.borrow_mut().push((name.into(), handle));
     }
 
     /// Adds `control` to the walk: it takes the keyboard, shows that it has it, and
     /// Enter or Space press it like the pointer.
-    fn control(
+    pub(super) fn control(
         &self,
         name: impl Into<SharedString>,
         control: Stateful<Div>,
@@ -4716,7 +3207,12 @@ impl DialogRing {
 
     /// Moves the keyboard to the next control whose name starts with `prefix`, or the
     /// previous one with `back`, around the end, and returns its name.
-    fn step(&self, prefix: &str, back: bool, window: &mut Window) -> Option<SharedString> {
+    pub(super) fn step(
+        &self,
+        prefix: &str,
+        back: bool,
+        window: &mut Window,
+    ) -> Option<SharedString> {
         let order = self.order.borrow();
         let len = order.len();
         let at = order
@@ -4736,7 +3232,7 @@ impl DialogRing {
     }
 
     /// The name of the pressable control that has the keyboard.
-    fn focused_control(&self, window: &Window) -> Option<SharedString> {
+    pub(super) fn focused_control(&self, window: &Window) -> Option<SharedString> {
         self.handles
             .borrow()
             .iter()
@@ -4781,8 +3277,11 @@ pub(super) struct CommandHistoryModal {
     selected: usize,
     /// Whether "clear" waits for its confirmation.
     confirm_clear: bool,
+    clear_changed: bool,
     focus_pending: Option<FocusHandle>,
-    scroll: gpui::ScrollHandle,
+    scroll: gpui::UniformListScrollHandle,
+    preview: gpui::ScrollHandle,
+    results: history::HistoryResults,
     ring: DialogRing,
 }
 
@@ -5133,6 +3632,7 @@ impl ShelluneView {
         .with_exit_code(exit_code);
         self.refresh_command_history();
         if self.command_history.record(entry.clone()) {
+            self.invalidate_history();
             // The entry now stands for this run; an earlier one of the same command can
             // no longer say how it ended.
             self.command_history_runs
@@ -5174,6 +3674,7 @@ impl ShelluneView {
         }
         self.refresh_command_history();
         if self.command_history.set_exit_code(&entry, exit_code) {
+            self.invalidate_history();
             self.save_command_history_soon(cx);
             if self.command_history_modal.is_some() {
                 cx.notify();
@@ -5201,7 +3702,10 @@ impl ShelluneView {
             return;
         }
         match self.command_history_store.load_if_changed() {
-            Ok(Some(book)) => self.command_history = book,
+            Ok(Some(book)) => {
+                self.command_history = book;
+                self.invalidate_history();
+            }
             Ok(None) => {}
             Err(error) => self.command_history_read_problem = Some(error.to_string()),
         }
@@ -5245,6 +3749,7 @@ impl ShelluneView {
             Ok(book) => {
                 if let Some(book) = book {
                     self.command_history = book;
+                    self.invalidate_history();
                 }
                 self.command_history_read_problem = None;
                 self.command_history_unsaved = false;
@@ -5277,17 +3782,14 @@ impl ShelluneView {
             field.set_bubbles_vertical_arrows(true);
             field
         });
-        let mut phrase = String::new();
-        cx.observe(&search, move |view, field, cx| {
-            let text = field.read(cx).text();
-            if phrase != text {
-                phrase = text.to_owned();
-                if let Some(modal) = view.command_history_modal.as_mut() {
-                    modal.selected = 0;
-                    modal.scroll.scroll_to_item(0);
-                }
+        cx.observe(&search, |view, field, cx| {
+            if view
+                .command_history_modal
+                .as_ref()
+                .is_some_and(|modal| modal.search == field)
+            {
+                cx.notify();
             }
-            cx.notify();
         })
         .detach();
         let focus = search.read(cx).focus_handle().clone();
@@ -5297,18 +3799,25 @@ impl ShelluneView {
             failed_only: false,
             selected: 0,
             confirm_clear: false,
+            clear_changed: false,
             focus_pending: Some(focus),
-            scroll: gpui::ScrollHandle::new(),
+            scroll: gpui::UniformListScrollHandle::new(),
+            preview: gpui::ScrollHandle::new(),
+            results: history::HistoryResults::default(),
             ring: DialogRing::default(),
         });
+        self.sync_history_matches(cx);
     }
 
     pub(super) fn open_command_history_modal(&mut self, cx: &mut Context<Self>) {
         if !self.command_history_enabled() {
             return;
         }
-        self.palette = None;
-        self.tab_list_open = false;
+        if self.palette.take().is_some() {
+            self.clear_palette_search();
+            self.palette_focus_return = None;
+        }
+        self.tab_list = None;
         self.open_bottom_drawer_tab(crate::app::workbench::BottomDrawerTab::History, cx);
     }
 
@@ -5414,6 +3923,12 @@ impl ShelluneView {
             self.ask_clear_command_history(false, cx);
             return true;
         }
+        if self.command_history_modal.as_ref().is_some_and(|modal| {
+            let field = modal.search.read(cx);
+            field.focus_handle().is_focused(window) && field.is_composing()
+        }) {
+            return false;
+        }
         let history_focused = self.bottom_drawer_focus.contains_focused(window, cx)
             || self
                 .command_history_modal
@@ -5443,8 +3958,13 @@ impl ShelluneView {
 
     /// Asks whether to clear the history, or drops the question.
     fn ask_clear_command_history(&mut self, ask: bool, cx: &mut Context<Self>) {
+        if ask {
+            self.refresh_command_history();
+            self.sync_history_matches(cx);
+        }
         if let Some(modal) = self.command_history_modal.as_mut() {
             modal.confirm_clear = ask;
+            modal.clear_changed = false;
             modal.focus_pending = Some(if ask {
                 modal.ring.handle("history.clear.cancel", cx)
             } else {
@@ -5454,15 +3974,35 @@ impl ShelluneView {
         cx.notify();
     }
 
+    fn cancel_changed_history_clear(&mut self, cx: &mut Context<Self>) {
+        self.ask_clear_command_history(false, cx);
+        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+        self.toast(Tone::Warning, ops.history_clear_changed, None, cx);
+    }
+
     fn clear_command_history(&mut self, cx: &mut Context<Self>) {
         self.refresh_command_history();
+        if !self
+            .command_history_modal
+            .as_ref()
+            .is_some_and(|m| m.confirm_clear && !m.clear_changed)
+        {
+            self.cancel_changed_history_clear(cx);
+            return;
+        }
         self.command_history.clear();
+        self.invalidate_history();
         self.command_history_runs.clear();
         let saved = self.save_command_history_if_safe();
         self.ask_clear_command_history(false, cx);
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         if saved {
-            self.toast(Tone::Neutral, ops.history_cleared, None, cx);
+            let message = if self.command_history_read_problem.is_some() {
+                ops.history_cleared_in_memory
+            } else {
+                ops.history_cleared
+            };
+            self.toast(Tone::Neutral, message, None, cx);
         } else {
             self.toast(Tone::Warning, ops.history_save_failed, None, cx);
         }
@@ -5475,891 +4015,25 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.refresh_command_history();
-        if self.command_history.remove(entry).is_some() && !self.save_command_history_if_safe() {
-            let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-            self.toast(Tone::Warning, ops.history_save_failed, None, cx);
+        if self.command_history.remove(entry).is_some() {
+            self.command_history_runs
+                .retain(|run| !run.entry.same_key(entry));
+            self.invalidate_history();
+            if !self.save_command_history_if_safe() {
+                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
+                self.toast(Tone::Warning, ops.history_save_failed, None, cx);
+            }
         }
-        let len = self.command_history_matches(cx).len();
-        if let Some(modal) = self.command_history_modal.as_mut() {
-            modal.selected = modal.selected.min(len.saturating_sub(1));
-        }
+        self.sync_history_matches(cx);
         cx.notify();
     }
 
-    /// Whether `label` is how a local terminal is recorded, in either language.
     fn is_local_history_label(label: &str) -> bool {
         [copy::Locale::English, copy::Locale::Chinese]
             .into_iter()
             .any(|locale| {
                 copy::terminal_ops_ux::terminal_ops_ux_for(locale).history_local_shell == label
             })
-    }
-
-    fn command_history_matches(&self, cx: &App) -> Vec<shellune_storage::CommandHistoryEntry> {
-        let Some(modal) = self.command_history_modal.as_ref() else {
-            return Vec::new();
-        };
-        let phrase = modal.search.read(cx).text();
-        let host = self
-            .active
-            .filter(|_| modal.current_host_only)
-            .map(|id| self.history_identity_for_session(id));
-        // Local terminals and servers that were never saved all lack a host id; their
-        // label tells them apart.
-        let same_place = |entry: &shellune_storage::CommandHistoryEntry| match &host {
-            Some((None, label)) => match entry.host_label.as_deref() {
-                Some(saved) if Self::is_local_history_label(label) => {
-                    Self::is_local_history_label(saved)
-                }
-                Some(saved) => saved == label,
-                None => Self::is_local_history_label(label),
-            },
-            _ => true,
-        };
-        self.command_history
-            .query(phrase, host.as_ref().map(|(id, _)| *id), modal.failed_only)
-            .into_iter()
-            .filter(|entry| same_place(entry))
-            .take(100)
-            .cloned()
-            .collect()
-    }
-
-    /// The live terminal on screen a history entry can be put into.
-    fn history_target(&self, cx: &App) -> Option<gpui::Entity<crate::app::terminal::TerminalPane>> {
-        self.shows_terminal(self.workspace.destination())
-            .then(|| self.active_pane().cloned())
-            .flatten()
-            .filter(|pane| pane.read(cx).is_live())
-    }
-
-    /// Inserts (or explicitly executes) one selected history command into the active terminal (R5).
-    ///
-    /// Default Enter passes `execute = false`, filling the input line without executing.
-    /// Without a live terminal nothing happens: the dialog says why and keeps the search.
-    fn apply_command_history_entry(
-        &mut self,
-        command: &str,
-        execute: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pane) = self.history_target(cx) else {
-            cx.notify();
-            return;
-        };
-        if self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::History) {
-            self.bottom_drawer.close();
-            self.persist_preferences();
-        }
-        self.command_history_modal = None;
-        self.pane_focus_pending = self.active;
-        let _ = pane.update(cx, |pane, cx| pane.stage_snippet(command, execute, cx));
-        cx.notify();
-    }
-
-    fn command_history_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(modal) = self.command_history_modal.as_ref() else {
-            return;
-        };
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-        let in_control = modal.ring.focused_control(window).is_some();
-        match key {
-            "escape" => {
-                self.step_back_command_history(cx);
-                cx.stop_propagation();
-            }
-            "tab" if !mods.control && !mods.alt && !mods.platform => {
-                modal.ring.step("", mods.shift, window);
-                cx.stop_propagation();
-                cx.notify();
-            }
-            "up" | "down" if !mods.modified() && !modal.confirm_clear => {
-                let len = self.command_history_matches(cx).len();
-                if let Some(modal) = self.command_history_modal.as_mut()
-                    && len > 0
-                {
-                    let selected = modal.selected.min(len - 1);
-                    modal.selected =
-                        palette::step(selected, if key == "down" { 1 } else { -1 }, len);
-                    modal.scroll.scroll_to_item(modal.selected);
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }
-            // The focused control is pressed as the key comes up.
-            "enter" | "space" if in_control => cx.stop_propagation(),
-            "enter" => {
-                let matches = self.command_history_matches(cx);
-                let selected = modal.selected.min(matches.len().saturating_sub(1));
-                if let Some(entry) = matches.get(selected) {
-                    // Enter fills without executing; Shift+Enter / Cmd/Ctrl+Enter executes explicitly.
-                    let execute = mods.shift || mods.platform || mods.control;
-                    self.apply_command_history_entry(&entry.command, execute, cx);
-                }
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
-    }
-
-    /// One command of the history: its result, its text, where and when on one line; the
-    /// chosen one adds a line with the rest.
-    #[allow(clippy::too_many_arguments)]
-    fn command_history_row(
-        &self,
-        index: usize,
-        entry: shellune_storage::CommandHistoryEntry,
-        selected: bool,
-        can_use: bool,
-        phrase: &str,
-        ring: &DialogRing,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
-        let mut mark = div()
-            .id(SharedString::from(format!("history.mark.{index}")))
-            .flex()
-            .flex_none()
-            .size(metrics.small_icon_size());
-        if let Some(code) = entry.exit_code {
-            let (icon, tone, name, words) = if code == 0 {
-                (Icon::Check, Tone::Positive, "ok", ops.history_ok.to_owned())
-            } else {
-                let words = copy::fill(ops.history_failed, &[("code", &code.to_string())]);
-                (Icon::Close, Tone::Danger, "failed", words)
-            };
-            mark = mark
-                .debug_selector(move || format!("history.mark.{name}.{index}"))
-                .tooltip(components::tooltip(words))
-                .child(icons::icon(icon, metrics.small_icon_size(), tone.text()));
-        }
-        let host = entry
-            .host_label
-            .clone()
-            .filter(|label| !Self::is_local_history_label(label))
-            .unwrap_or_else(|| ops.history_local_shell.to_owned());
-        const PREVIEW_CHARS: usize = 160;
-        let preview = body_preview(&entry.command, PREVIEW_CHARS);
-        let hits = history_hits(&preview, phrase);
-        let host_hits = history_hits(&host, phrase);
-        let muted = theme::swatch(colors::TEXT_MUTED);
-        const HOST_MAX_WIDTH: f32 = 130.0;
-        let command = entry.command.clone();
-        let run_command = entry.command.clone();
-        let ai_command = entry.command.clone();
-        let ai_exit = entry.exit_code;
-        let ai_cwd = entry.cwd.clone();
-        let ai_host = entry.host_label.clone();
-        let snippet_command = entry.command.clone();
-        let note_command = entry.command.clone();
-        let note_host = entry.host_label.clone();
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let key = entry.clone();
-
-        // Both actions keep their room on every row, so nothing moves as they appear on
-        // the chosen row and under the pointer.
-        let shown_on_hover = |button: Stateful<Div>| {
-            button.when(!selected, |button| {
-                button
-                    .opacity(0.0)
-                    .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
-            })
-        };
-        let run = components::icon_only_button_with_state(
-            Icon::Play,
-            if can_use {
-                components::ControlState::Resting
-            } else {
-                components::ControlState::Disabled
-            },
-            metrics,
-        )
-        .id(SharedString::from(format!("history.run.{index}")))
-        .debug_selector(move || format!("history.run.{index}"))
-        .tooltip(components::tooltip(ops.history_run))
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            cx.stop_propagation();
-            this.apply_command_history_entry(&run_command, true, cx);
-        }));
-        let delete = components::icon_only_button(Icon::Trash, metrics)
-            .id(SharedString::from(format!("history.delete.{index}")))
-            .debug_selector(move || format!("history.delete.{index}"))
-            .tooltip(components::tooltip(ops.history_delete))
-            .on_click(
-                cx.listener(move |this, event: &gpui::ClickEvent, _window, cx| {
-                    cx.stop_propagation();
-                    this.delete_command_history_entry(&key, cx);
-                    this.history_pointer_done(event, cx);
-                }),
-            );
-        // The keyboard reaches the actions of the chosen row. Their names there do not
-        // change with the row, so it stays on the action as the choice moves.
-        let (run, delete) = if selected {
-            (
-                if can_use {
-                    ring.control("history.run", ring_room(run), cx)
-                } else {
-                    ring_room(run)
-                },
-                ring.control("history.delete", ring_room(delete), cx),
-            )
-        } else {
-            (ring_room(run), ring_room(delete))
-        };
-        let line = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(mark)
-            .child(
-                div()
-                    .debug_selector(move || format!("history.command.{index}"))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(crate::app::terminal::monospace_family())
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                    .child(components::highlighted_text(preview, hits)),
-            )
-            .child(
-                div()
-                    .debug_selector(move || format!("history.host.{index}"))
-                    .flex_shrink()
-                    .min_w_0()
-                    .max_w(metrics.scale(HOST_MAX_WIDTH))
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .text_color(muted)
-                    .child(components::highlighted_text(host, host_hits)),
-            )
-            .child(
-                div()
-                    .debug_selector(move || format!("history.time.{index}"))
-                    .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(muted)
-                    .child(SharedString::from(copy::relative_time(
-                        entry.executed_unix,
-                        crate::app::remote::now_unix(),
-                        locale,
-                    ))),
-            )
-            .child(
-                div()
-                    .debug_selector(move || format!("history.actions.{index}"))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .when(self.ai_enabled, |row| {
-                        row.child(shown_on_hover(
-                            components::icon_only_button(Icon::Sparkle, metrics)
-                                .id(SharedString::from(format!("history.ask_ai.{index}")))
-                                .debug_selector(move || format!("history.ask_ai.{index}"))
-                                .tooltip(components::tooltip(wb.history_ask_ai))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.history_ask_ai(
-                                        &ai_command,
-                                        ai_exit,
-                                        ai_cwd.clone(),
-                                        ai_host.clone(),
-                                        cx,
-                                    );
-                                })),
-                        ))
-                    })
-                    .child(shown_on_hover(
-                        components::icon_only_button(Icon::Star, metrics)
-                            .id(SharedString::from(format!("history.save_snippet.{index}")))
-                            .debug_selector(move || format!("history.save_snippet.{index}"))
-                            .tooltip(components::tooltip(wb.history_save_snippet))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.history_save_as_snippet(&snippet_command, cx);
-                            })),
-                    ))
-                    .when(self.notes_enabled, |row| {
-                        row.child(shown_on_hover(
-                            components::icon_only_button(Icon::File, metrics)
-                                .id(SharedString::from(format!("history.save_note.{index}")))
-                                .debug_selector(move || format!("history.save_note.{index}"))
-                                .tooltip(components::tooltip(wb.history_save_note))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.history_save_to_note(
-                                        &note_command,
-                                        note_host.as_deref(),
-                                        cx,
-                                    );
-                                })),
-                        ))
-                    })
-                    .child(shown_on_hover(run))
-                    .child(shown_on_hover(delete)),
-            );
-        let details = selected.then(|| {
-            let source = match entry.source {
-                shellune_storage::CommandHistorySource::Manual => ops.history_source_manual,
-                shellune_storage::CommandHistorySource::Ai => ops.history_source_ai,
-                shellune_storage::CommandHistorySource::Mcp => ops.history_source_mcp,
-            };
-            let mut parts = Vec::new();
-            parts.extend(entry.cwd.clone());
-            parts.push(copy::fill(
-                ops.history_count,
-                &[("count", &entry.count.to_string())],
-            ));
-            parts.push(source.to_owned());
-            if entry.failed() {
-                let code = entry.exit_code.unwrap_or_default().to_string();
-                parts.push(copy::fill(ops.history_failed, &[("code", &code)]));
-            }
-            div()
-                .debug_selector(|| "history.details".to_owned())
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .pl(metrics.small_icon_size() + metrics.space(spacing::TIGHT))
-                .pb(metrics.space(spacing::HAIRLINE))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(colors::TEXT_SECONDARY))
-                .child(components::line_text(parts.join(" · ")))
-        });
-        components::compact_row_frame(
-            if selected {
-                components::ControlState::Selected
-            } else {
-                components::ControlState::Resting
-            },
-            false,
-            metrics,
-        )
-        .flex_col()
-        .items_start()
-        .gap(px(0.0))
-        .id(SharedString::from(format!("history.row.{index}")))
-        .debug_selector(move || format!("history.row.{index}"))
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            this.apply_command_history_entry(&command, false, cx);
-        }))
-        .child(line)
-        .children(details)
-    }
-
-    /// A control pressed with the pointer hands the keyboard back to the search, where
-    /// Enter and the arrows work the list.
-    fn history_pointer_done(&mut self, event: &gpui::ClickEvent, cx: &mut Context<Self>) {
-        if event.mouse_position().is_some()
-            && let Some(modal) = self.command_history_modal.as_mut()
-        {
-            modal.focus_pending = Some(modal.search.read(cx).focus_handle().clone());
-        }
-        cx.notify();
-    }
-
-    /// Renders the non-blocking command history view inside the collapsible bottom drawer (R3, R4).
-    pub(super) fn command_history_drawer_content(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let Some(modal) = self.command_history_modal.as_mut() else {
-            return div();
-        };
-        if let Some(handle) = modal.focus_pending.take() {
-            window.focus(&handle);
-        }
-        let search_field = modal.search.clone();
-        let phrase = search_field.read(cx).text().to_owned();
-        let (current_host_only, failed_only) = (modal.current_host_only, modal.failed_only);
-        let (selected, confirm_clear) = (modal.selected, modal.confirm_clear);
-        let (scroll, ring) = (modal.scroll.clone(), modal.ring.clone());
-        let metrics = self.metrics();
-        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        let matches = self.command_history_matches(cx);
-        let selected = selected.min(matches.len().saturating_sub(1));
-        let can_use = self.history_target(cx).is_some();
-
-        ring.begin();
-        ring.field(
-            "history.search",
-            search_field.read(cx).focus_handle().clone(),
-        );
-        let has_host = self.active.is_some();
-        const HISTORY_DRAWER_SEARCH_MIN: f32 = 180.0;
-        let mut controls = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(metrics.scale(HISTORY_DRAWER_SEARCH_MIN))
-                    .debug_selector(|| "history.search".to_owned())
-                    .child(search_field),
-            )
-            .when(has_host, |row| {
-                row.child(
-                    ring.control(
-                        "history.current_host",
-                        ring_room(components::checkbox(
-                            "history.current_host",
-                            ops.history_current_host,
-                            current_host_only,
-                            metrics,
-                        )),
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, event, _window, cx| {
-                        if let Some(modal) = this.command_history_modal.as_mut() {
-                            modal.current_host_only = !modal.current_host_only;
-                            modal.selected = 0;
-                        }
-                        this.history_pointer_done(event, cx);
-                    })),
-                )
-            })
-            .child(
-                ring.control(
-                    "history.failed_only",
-                    ring_room(components::checkbox(
-                        "history.failed_only",
-                        ops.history_failed_only,
-                        failed_only,
-                        metrics,
-                    )),
-                    cx,
-                )
-                .on_click(cx.listener(|this, event, _window, cx| {
-                    if let Some(modal) = this.command_history_modal.as_mut() {
-                        modal.failed_only = !modal.failed_only;
-                        modal.selected = 0;
-                    }
-                    this.history_pointer_done(event, cx);
-                })),
-            );
-
-        let mut list = div()
-            .id("history.list")
-            .debug_selector(|| "history.list".to_owned())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .track_scroll(&scroll)
-            .overflow_y_scroll();
-        if matches.is_empty() {
-            list = list.child(
-                div()
-                    .p(metrics.space(spacing::BASE))
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .debug_selector(|| "history.empty".to_owned())
-                    .child(if self.command_history.is_empty() {
-                        ops.history_empty
-                    } else {
-                        ops.history_no_match
-                    }),
-            );
-        }
-        for (index, entry) in matches.into_iter().enumerate() {
-            list = list.child(self.command_history_row(
-                index,
-                entry,
-                index == selected,
-                can_use,
-                &phrase,
-                &ring,
-                cx,
-            ));
-        }
-
-        let read_problem_banner = self.command_history_read_problem.as_deref().map(|reason| {
-            let text = copy::fill(ops.history_read_problem, &[("reason", reason.trim())]);
-            components::banner(Tone::Warning, metrics)
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(metrics.space(spacing::TIGHT))
-                .debug_selector(|| "history.read_problem".to_owned())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                        .child(SharedString::from(text)),
-                )
-                .child(
-                    ring.control(
-                        "history.read_problem.retry",
-                        components::compact_button(
-                            ops.history_retry_read,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id("history.read_problem.retry"),
-                        cx,
-                    )
-                    .debug_selector(|| "history.read_problem.retry".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.retry_command_history_read(cx);
-                    })),
-                )
-        });
-
-        controls = controls
-            .when(!self.command_history.is_empty() && !confirm_clear, |row| {
-                row.child(
-                    ring.control(
-                        "history.clear",
-                        components::compact_button(ops.history_clear_ask, Variant::Ghost, metrics)
-                            .id("history.clear"),
-                        cx,
-                    )
-                    .debug_selector(|| "history.clear".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ask_clear_command_history(true, cx);
-                    })),
-                )
-            })
-            .child(
-                ring.control(
-                    "history.close",
-                    components::compact_button(
-                        copy::ux_for(self.workspace.locale()).tool_close,
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .id("history.close"),
-                    cx,
-                )
-                .debug_selector(|| "history.close".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.close_bottom_drawer(cx);
-                })),
-            );
-
-        let confirm_bar = confirm_clear.then(|| {
-            ring.begin();
-            self.dialog_question(
-                "history.clear.confirm_bar",
-                ops.history_clear_prompt.to_owned(),
-                ("history.clear.confirm", ops.history_clear),
-                "history.clear.cancel",
-                &ring,
-                cx,
-                |this, cx| this.clear_command_history(cx),
-                |this, cx| this.ask_clear_command_history(false, cx),
-            )
-        });
-        let no_terminal = (!can_use).then(|| {
-            components::callout_frame(Tone::Info, "history.no_terminal", metrics).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .child(components::line_text(ops.history_no_terminal)),
-            )
-        });
-
-        div()
-            .debug_selector(|| "command.history".to_owned())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.command_history_key(event, window, cx);
-            }))
-            .child(
-                div()
-                    .debug_selector(|| "command.history.body".to_owned())
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .p(metrics.space(spacing::SNUG))
-                    .gap(metrics.space(spacing::TIGHT))
-                    .children(read_problem_banner)
-                    .children(no_terminal)
-                    .children(confirm_bar)
-                    .child(controls)
-                    .child(list),
-            )
-    }
-
-    /// Renders the command history dialog (R2). Skipped when the non-blocking bottom
-    /// drawer is actively hosting Command History inside a terminal workspace (R3).
-    pub(super) fn command_history_overlay(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if !self.command_history_modal_blocking() {
-            return None;
-        }
-        let modal = self.command_history_modal.as_mut()?;
-        if let Some(handle) = modal.focus_pending.take() {
-            window.focus(&handle);
-        }
-        let search_field = modal.search.clone();
-        let phrase = search_field.read(cx).text().to_owned();
-        let (current_host_only, failed_only) = (modal.current_host_only, modal.failed_only);
-        let (selected, confirm_clear) = (modal.selected, modal.confirm_clear);
-        let (scroll, ring) = (modal.scroll.clone(), modal.ring.clone());
-        let metrics = self.metrics();
-        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        let matches = self.command_history_matches(cx);
-        let selected = selected.min(matches.len().saturating_sub(1));
-        let can_use = self.history_target(cx).is_some();
-
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Clock),
-            ops.history_title.to_owned(),
-            Some(ops.history_subtitle.to_owned()),
-            "history.close_x",
-            cx,
-            |view, cx| view.close_command_history_modal(cx),
-        );
-        ring.begin();
-        ring.field(
-            "history.search",
-            search_field.read(cx).focus_handle().clone(),
-        );
-        let has_host = self.active.is_some();
-        let toggles = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::BASE))
-            .when(has_host, |row| {
-                row.child(
-                    ring.control(
-                        "history.current_host",
-                        ring_room(components::checkbox(
-                            "history.current_host",
-                            ops.history_current_host,
-                            current_host_only,
-                            metrics,
-                        )),
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, event, _window, cx| {
-                        if let Some(modal) = this.command_history_modal.as_mut() {
-                            modal.current_host_only = !modal.current_host_only;
-                            modal.selected = 0;
-                        }
-                        this.history_pointer_done(event, cx);
-                    })),
-                )
-            })
-            .child(
-                ring.control(
-                    "history.failed_only",
-                    ring_room(components::checkbox(
-                        "history.failed_only",
-                        ops.history_failed_only,
-                        failed_only,
-                        metrics,
-                    )),
-                    cx,
-                )
-                .on_click(cx.listener(|this, event, _window, cx| {
-                    if let Some(modal) = this.command_history_modal.as_mut() {
-                        modal.failed_only = !modal.failed_only;
-                        modal.selected = 0;
-                    }
-                    this.history_pointer_done(event, cx);
-                })),
-            );
-
-        let mut list = div()
-            .id("history.list")
-            .debug_selector(|| "history.list".to_owned())
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .max_h(dialog_list_height(window, metrics))
-            .track_scroll(&scroll)
-            .overflow_y_scroll();
-        if matches.is_empty() {
-            list = list.child(
-                div()
-                    .p(metrics.space(spacing::BASE))
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .debug_selector(|| "history.empty".to_owned())
-                    .child(if self.command_history.is_empty() {
-                        ops.history_empty
-                    } else {
-                        ops.history_no_match
-                    }),
-            );
-        }
-        for (index, entry) in matches.into_iter().enumerate() {
-            list = list.child(self.command_history_row(
-                index,
-                entry,
-                index == selected,
-                can_use,
-                &phrase,
-                &ring,
-                cx,
-            ));
-        }
-
-        let read_problem_banner = self.command_history_read_problem.as_deref().map(|reason| {
-            let text = copy::fill(ops.history_read_problem, &[("reason", reason.trim())]);
-            components::banner(Tone::Warning, metrics)
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(metrics.space(spacing::TIGHT))
-                .debug_selector(|| "history.read_problem".to_owned())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_PRIMARY))
-                        .child(SharedString::from(text)),
-                )
-                .child(
-                    ring.control(
-                        "history.read_problem.retry",
-                        components::compact_button(
-                            ops.history_retry_read,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id("history.read_problem.retry"),
-                        cx,
-                    )
-                    .debug_selector(|| "history.read_problem.retry".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.retry_command_history_read(cx);
-                    })),
-                )
-        });
-        let no_terminal = (!can_use).then(|| {
-            components::callout_frame(Tone::Info, "history.no_terminal", metrics).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .child(components::line_text(ops.history_no_terminal)),
-            )
-        });
-
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
-            .px(metrics.space(spacing::LOOSE))
-            .pb(metrics.space(spacing::SNUG))
-            .children(read_problem_banner)
-            .children(no_terminal)
-            .child(
-                div()
-                    .debug_selector(|| "history.search".to_owned())
-                    .child(search_field),
-            )
-            .child(toggles)
-            .child(list);
-
-        let footer = if confirm_clear {
-            ring.begin();
-            self.dialog_question(
-                "history.clear.confirm_bar",
-                ops.history_clear_prompt.to_owned(),
-                ("history.clear.confirm", ops.history_clear),
-                "history.clear.cancel",
-                &ring,
-                cx,
-                |this, cx| this.clear_command_history(cx),
-                |this, cx| this.ask_clear_command_history(false, cx),
-            )
-        } else {
-            let mut actions = div();
-            if !self.command_history.is_empty() {
-                actions = actions.child(
-                    ring.control(
-                        "history.clear",
-                        components::compact_button(ops.history_clear_ask, Variant::Ghost, metrics)
-                            .id("history.clear"),
-                        cx,
-                    )
-                    .debug_selector(|| "history.clear".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ask_clear_command_history(true, cx);
-                    })),
-                );
-            }
-            components::modal_footer_noted(
-                div().child(ops.history_hints),
-                actions.child(
-                    ring.control(
-                        "history.close",
-                        components::compact_button(
-                            copy::ux().tool_close,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id("history.close"),
-                        cx,
-                    )
-                    .debug_selector(|| "history.close".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.close_command_history_modal(cx);
-                    })),
-                ),
-                metrics,
-            )
-        };
-
-        Some(
-            self.modal(
-                window,
-                "command.history",
-                680.0,
-                ModalContent {
-                    header,
-                    subtitle,
-                    body: body.into_any_element(),
-                    footer: Some(footer),
-                },
-            )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.command_history_key(event, window, cx);
-            })),
-        )
     }
 
     /// A question about something that cannot be undone, in the place of a dialog's
@@ -6396,19 +4070,17 @@ impl ShelluneView {
             )
             .debug_selector(move || confirm.to_owned())
             .on_click(cx.listener(move |this, _event, _window, cx| on_confirm(this, cx)));
-        components::modal_footer(metrics).child(
-            components::callout_frame(Tone::Danger, selector, metrics)
-                .flex_wrap()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(metrics.scale(components::FOOTER_NOTE_MIN_WIDTH))
-                        .whitespace_normal()
-                        .child(components::line_text(text)),
-                )
-                .child(cancel_button)
-                .child(confirm_button),
-        )
+        components::callout_frame(Tone::Danger, selector, metrics)
+            .flex_wrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(metrics.scale(components::FOOTER_NOTE_MIN_WIDTH))
+                    .whitespace_normal()
+                    .child(components::line_text(text)),
+            )
+            .child(cancel_button)
+            .child(confirm_button)
     }
 
     /// Opens the keyword highlight dialog on its list of rules (R3). `scope` is where
@@ -6448,7 +4120,10 @@ impl ShelluneView {
             .detach();
         let session = self.active.filter(|id| self.pane_for(*id).is_some());
         let focus = cx.focus_handle();
-        self.palette = None;
+        if self.palette.take().is_some() {
+            self.clear_palette_search();
+            self.palette_focus_return = None;
+        }
         self.custom_highlights_modal = Some(CustomHighlightsModal {
             session,
             view: HighlightView::List,
@@ -7550,7 +5225,7 @@ impl ShelluneView {
                     ops.highlights_import_replace,
                 ),
             };
-            self.dialog_question(
+            components::modal_footer(metrics).child(self.dialog_question(
                 "highlights.question",
                 text,
                 ("highlights.question.confirm", label),
@@ -7559,7 +5234,7 @@ impl ShelluneView {
                 cx,
                 |this, cx| this.confirm_highlight_question(cx),
                 |this, cx| this.drop_highlight_question(cx),
-            )
+            ))
         } else if in_list {
             components::modal_footer(metrics)
                 .child(
@@ -7659,6 +5334,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         if self.command_history.record(entry) {
+            self.invalidate_history();
             self.save_command_history_if_safe();
             cx.notify();
         }
@@ -7694,8 +5370,24 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub fn command_history_visible_count_for_test(&self, cx: &App) -> usize {
-        self.command_history_matches(cx).len()
+    pub fn history_focused_control_for_test(&self, window: &Window) -> Option<String> {
+        self.command_history_modal
+            .as_ref()?
+            .ring
+            .focused_control(window)
+            .map(|name| name.to_string())
+    }
+
+    #[cfg(test)]
+    pub fn history_search_for_test(&self) -> gpui::Entity<TextField> {
+        self.command_history_modal.as_ref().unwrap().search.clone()
+    }
+
+    #[cfg(test)]
+    pub fn command_history_visible_count_for_test(&self, _cx: &App) -> usize {
+        self.command_history_modal
+            .as_ref()
+            .map_or(0, |modal| modal.results.indices.len())
     }
 
     /// What the keyword highlight dialog has on top, for a test.
@@ -7722,12 +5414,33 @@ impl ShelluneView {
     /// Opens the command history on its first failed command, for a capture (R2).
     pub fn capture_open_command_history(&mut self, cx: &mut Context<Self>) {
         self.open_command_history_modal(cx);
-        let failed = self
-            .command_history_matches(cx)
-            .iter()
-            .position(shellune_storage::CommandHistoryEntry::failed);
-        if let Some(modal) = self.command_history_modal.as_mut() {
-            modal.selected = failed.unwrap_or_default();
+        self.sync_history_matches(cx);
+        if let Some(index) = self.command_history_modal.as_ref().and_then(|modal| {
+            modal
+                .results
+                .indices
+                .iter()
+                .position(|&i| self.command_history.entries()[i].failed())
+        }) {
+            self.select_history(index);
+        }
+    }
+
+    /// Exercise the live history filters and its non-destructive confirmation.
+    pub fn capture_history_filter(
+        &mut self,
+        query: &str,
+        confirm_clear: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.command_history_modal.as_ref() {
+            modal
+                .search
+                .update(cx, |field, cx| field.set_text(query, cx));
+        }
+        self.sync_history_matches(cx);
+        if confirm_clear {
+            self.ask_clear_command_history(true, cx);
         }
     }
 
@@ -7744,8 +5457,8 @@ impl ShelluneView {
     /// How many rows the open dialog of the two lists, for a capture.
     #[must_use]
     pub fn capture_dialog_rows(&self, cx: &App) -> Option<usize> {
-        if self.command_history_modal.is_some() {
-            return Some(self.command_history_matches(cx).len());
+        if let Some(modal) = &self.command_history_modal {
+            return Some(modal.results.indices.len());
         }
         self.custom_highlights_modal
             .is_some()

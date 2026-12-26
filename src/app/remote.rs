@@ -557,6 +557,9 @@ pub struct RemotePanel {
     /// is moved into the [AuthMethod] then; nothing typed or pasted can reach it.
     managed_key: Option<SecretString>,
     status: RemoteStatus,
+    /// The review belongs to this particular failure. No state survives a
+    /// different attempt, challenge, or error.
+    reviewing_identity_change: bool,
     form_error: Option<String>,
     /// Names the hop this form is collecting credentials for, when it is not obvious.
     hop_label: Option<String>,
@@ -594,6 +597,7 @@ impl RemotePanel {
             passphrase: String::new(),
             managed_key: None,
             status: RemoteStatus::Idle,
+            reviewing_identity_change: false,
             form_error: None,
             hop_label: None,
             x11: host.x11(),
@@ -677,7 +681,7 @@ impl RemotePanel {
             // describes what is on screen.
             self.form_error = None;
             if matches!(self.status, RemoteStatus::Failed(_)) {
-                self.status = RemoteStatus::Idle;
+                self.set_status(RemoteStatus::Idle);
             }
         }
     }
@@ -723,12 +727,26 @@ impl RemotePanel {
 
     /// Replaces the status.
     pub fn set_status(&mut self, status: RemoteStatus) {
+        self.reviewing_identity_change = false;
         self.status = status;
     }
 
     /// Records a failure.
     pub fn fail(&mut self, failure: RemoteFailure) {
-        self.status = RemoteStatus::Failed(failure);
+        self.set_status(RemoteStatus::Failed(failure));
+    }
+
+    pub fn reviewing_identity_change(&self) -> bool {
+        self.reviewing_identity_change
+    }
+
+    pub fn review_identity_change(&mut self, reviewing: bool) {
+        self.reviewing_identity_change = reviewing
+            && self
+                .status
+                .failure()
+                .and_then(RemoteFailure::identity_change)
+                .is_some();
     }
 
     /// Why the form itself refused to start an attempt.

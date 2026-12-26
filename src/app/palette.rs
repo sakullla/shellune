@@ -97,6 +97,9 @@ impl FrecencyStore {
     /// Returns a bounded frecency boost (`0..=15`) for `command` at `now_secs`.
     #[must_use]
     pub fn boost_at(&self, command: Command, now_secs: u64) -> u32 {
+        if self.entries.is_empty() {
+            return 0;
+        }
         let Some(key) = frecency_key(command) else {
             return 0;
         };
@@ -436,6 +439,23 @@ pub enum QueryMode {
 }
 
 impl QueryMode {
+    /// Change just the scope, leaving the user's search words in the field.
+    #[must_use]
+    pub fn apply(self, raw: &str) -> String {
+        let (_, query) = parse_query(raw);
+        let query = query.trim_start();
+        match self {
+            // A second leading prefix would immediately re-enter another
+            // scope when the new field value is parsed.
+            Self::All => query
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '@' | '>'))
+                .to_owned(),
+            Self::Connections => format!("@ {query}"),
+            Self::Commands => format!("> {query}"),
+            Self::Library => format!("# {query}"),
+        }
+    }
+
     /// Whether `group` belongs to this mode.
     #[must_use]
     pub fn matches_group(self, group: Group) -> bool {
@@ -476,52 +496,57 @@ pub fn parse_query(raw: &str) -> (QueryMode, &str) {
 #[cfg(test)]
 #[must_use]
 pub fn rank(entries: &[Entry], query: &str) -> Vec<Entry> {
-    rank_with_frecency_at(entries, query, None, 0)
+    rank_with_frecency_at(entries, query, None, 0).entries
 }
 
-/// Ranks palette entries with device-local frecency boosts (R11).
+/// One search snapshot for rendering, scrolling and execution. Keep the full
+/// match count even when only a subset is displayed.
+#[derive(Default)]
+pub struct Matches {
+    pub entries: Vec<Entry>,
+    pub total: usize,
+}
+
+/// Ranks palette entries with device-local frecency boosts.
 #[must_use]
-pub fn rank_with_frecency(entries: &[Entry], query: &str, frecency: &FrecencyStore) -> Vec<Entry> {
+pub fn rank_with_frecency(entries: &[Entry], query: &str, frecency: &FrecencyStore) -> Matches {
     rank_with_frecency_at(entries, query, Some(frecency), now_unix_secs())
 }
 
-/// Deterministic frecency ranking helper for tests.
-#[must_use]
-pub fn rank_with_frecency_at(
+fn rank_with_frecency_at(
     entries: &[Entry],
     query: &str,
     frecency: Option<&FrecencyStore>,
     now_secs: u64,
-) -> Vec<Entry> {
+) -> Matches {
     let (mode, effective) = parse_query(query);
     let words: Vec<String> = effective
         .split_whitespace()
         .map(str::to_lowercase)
         .collect();
     if words.is_empty() {
-        let mut all: Vec<Entry> = entries
+        // Sorting references avoids cloning an entire host book. A stable
+        // sort preserves session order and the most recent connections.
+        let mut all: Vec<&Entry> = entries
             .iter()
             .filter(|entry| mode.matches_group(entry.group))
-            .cloned()
             .collect();
-        all.sort_by(|a, b| {
-            let group_ord = a.group.cmp(&b.group);
-            if group_ord != std::cmp::Ordering::Equal {
-                return group_ord;
-            }
-            if let Some(store) = frecency
-                && matches!(a.group, Group::Hosts | Group::Snippets | Group::Notes)
-            {
-                let fa = store.boost_at(a.command, now_secs);
-                let fb = store.boost_at(b.command, now_secs);
-                return fb.cmp(&fa);
-            }
-            std::cmp::Ordering::Equal
+        all.sort_by_cached_key(|entry| {
+            let weight = if matches!(entry.group, Group::Hosts | Group::Snippets | Group::Notes) {
+                frecency.map_or(0, |store| store.boost_at(entry.command, now_secs))
+            } else {
+                0
+            };
+            (entry.group, std::cmp::Reverse(weight))
         });
-        if all.len() <= MAX_RESULTS {
-            return all;
-        }
-        return balanced_unfiltered(&all);
+        return Matches {
+            total: all.len(),
+            entries: if all.len() <= MAX_RESULTS {
+                all.into_iter().cloned().collect()
+            } else {
+                balanced_unfiltered(&all)
+            },
+        };
     }
     let mut scored: Vec<(u32, u32, &Entry)> = entries
         .iter()
@@ -543,84 +568,39 @@ pub fn rank_with_frecency_at(
             .then(b.1.cmp(&a.1))
             .then(a.2.group.cmp(&b.2.group))
     });
-    scored
-        .into_iter()
-        .take(MAX_RESULTS)
-        .map(|(_, _, entry)| entry.clone())
-        .collect()
+    Matches {
+        total: scored.len(),
+        entries: scored
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|(_, _, entry)| entry.clone())
+            .collect(),
+    }
 }
 
-/// Balances an unfiltered palette when saved records exceed [`MAX_RESULTS`], keeping
-/// navigation and window actions reachable instead of truncating everything after Hosts.
-fn balanced_unfiltered(sorted: &[Entry]) -> Vec<Entry> {
-    const RECENT_CAP: usize = 8;
-    const SNIPPETS_CAP: usize = 10;
-    const NOTES_CAP: usize = 10;
-    let fixed_count = sorted
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry.group,
-                Group::Sessions | Group::Shells | Group::Navigate | Group::Actions
-            )
-        })
-        .count();
-    let recent_total = sorted
-        .iter()
-        .filter(|entry| entry.group == Group::Recent)
-        .count();
-    let snippets_total = sorted
-        .iter()
-        .filter(|entry| entry.group == Group::Snippets)
-        .count();
-    let notes_total = sorted
-        .iter()
-        .filter(|entry| entry.group == Group::Notes)
-        .count();
-    let recent_cap = recent_total.min(RECENT_CAP);
-    let snippets_cap = snippets_total.min(SNIPPETS_CAP);
-    let notes_cap = notes_total.min(NOTES_CAP);
-    let hosts_cap = MAX_RESULTS
-        .saturating_sub(fixed_count + recent_cap + snippets_cap + notes_cap)
-        .max(4);
-
-    let mut out = Vec::with_capacity(MAX_RESULTS);
-    let mut recent_kept = 0;
-    let mut hosts_kept = 0;
-    let mut snippets_kept = 0;
-    let mut notes_kept = 0;
-    for entry in sorted {
-        let keep = match entry.group {
-            Group::Recent => {
-                let ok = recent_kept < recent_cap;
-                recent_kept += usize::from(ok);
-                ok
-            }
-            Group::Hosts => {
-                let ok = hosts_kept < hosts_cap;
-                hosts_kept += usize::from(ok);
-                ok
-            }
-            Group::Snippets => {
-                let ok = snippets_kept < snippets_cap;
-                snippets_kept += usize::from(ok);
-                ok
-            }
-            Group::Notes => {
-                let ok = notes_kept < notes_cap;
-                notes_kept += usize::from(ok);
-                ok
-            }
-            Group::Sessions | Group::Shells | Group::Navigate | Group::Actions => true,
-        };
-        if keep {
-            out.push(entry.clone());
-            if out.len() == MAX_RESULTS {
-                break;
+/// Share the available rows across non-empty groups. Small groups give their
+/// surplus back to larger ones, including in a single-scope search.
+fn balanced_unfiltered(sorted: &[&Entry]) -> Vec<Entry> {
+    let mut groups: Vec<_> = sorted
+        .chunk_by(|a, b| a.group == b.group)
+        .map(|group| (group, 0))
+        .collect();
+    let mut available = MAX_RESULTS.min(sorted.len());
+    while available > 0 {
+        for (group, count) in &mut groups {
+            if *count < group.len() {
+                *count += 1;
+                available -= 1;
+                if available == 0 {
+                    break;
+                }
             }
         }
     }
-    out
+    groups
+        .into_iter()
+        .flat_map(|(group, count)| group[..count].iter().copied().cloned())
+        .collect()
 }
 
 fn extra_keywords(command: Command) -> [&'static str; 2] {
@@ -675,7 +655,13 @@ fn score(entry: &Entry, words: &[String]) -> Option<u32> {
             3
         } else if word_len >= 2 && is_subsequence(word, &title) {
             2
-        } else if word_len >= 2 && is_subsequence(word, &detail) {
+        // Abbreviations may span the parts of an address or path. Crossing
+        // unrelated words in a full help sentence gives spurious matches.
+        } else if word_len >= 2
+            && detail
+                .split_whitespace()
+                .any(|part| is_subsequence(word, part))
+        {
             1
         } else {
             return None;
@@ -783,6 +769,60 @@ mod tests {
     }
 
     #[test]
+    fn palette_scope_changes_keep_the_query_and_internal_at_signs() {
+        let target = "dev@api-03:2222";
+        assert_eq!(QueryMode::Connections.apply(target), format!("@ {target}"));
+        assert_eq!(QueryMode::Commands.apply("@   new window"), "> new window");
+        assert_eq!(QueryMode::Library.apply("  >  构建 生产"), "# 构建 生产");
+        assert_eq!(QueryMode::All.apply("  #  cargo test"), "cargo test");
+        assert_eq!(QueryMode::Library.apply(""), "# ");
+        assert_eq!(QueryMode::All.apply("# @ > # deploy"), "deploy");
+        assert_eq!(QueryMode::All.apply("@ user@host"), "user@host");
+    }
+
+    #[test]
+    fn palette_shares_the_limit_without_hiding_entire_categories() {
+        let mut entries = Vec::new();
+        for group in [
+            Group::Sessions,
+            Group::Hosts,
+            Group::Snippets,
+            Group::Actions,
+        ] {
+            for index in 0..120 {
+                entries.push(entry(&format!("Item {index}"), "", group));
+            }
+        }
+        entries.push(entry("New note", "", Group::Notes));
+        let all = rank_with_frecency_at(&entries, "", None, 0);
+        assert_eq!(all.total, 481);
+        assert_eq!(all.entries.len(), MAX_RESULTS);
+        for group in [
+            Group::Sessions,
+            Group::Hosts,
+            Group::Snippets,
+            Group::Actions,
+            Group::Notes,
+        ] {
+            assert!(all.entries.iter().any(|entry| entry.group == group));
+        }
+        let library = rank_with_frecency_at(&entries, "#", None, 0);
+        assert_eq!(library.total, 121);
+        assert_eq!(library.entries.len(), MAX_RESULTS);
+        assert_eq!(library.entries[MAX_RESULTS - 2].title, "Item 58");
+        assert_eq!(library.entries[MAX_RESULTS - 1].title, "New note");
+        let search = rank_with_frecency_at(&entries, "# item", None, 0);
+        assert_eq!(search.total, 120);
+        assert_eq!(search.entries.len(), MAX_RESULTS);
+        assert!(
+            search
+                .entries
+                .iter()
+                .all(|item| item.group == Group::Snippets)
+        );
+    }
+
+    #[test]
     fn a_match_is_marked_where_each_word_was_found() {
         assert_eq!(highlights("prod-web-01", "web"), vec![5..8]);
         assert_eq!(highlights("Prod-Web-01", "WEB"), vec![5..8], "any case");
@@ -805,6 +845,17 @@ mod tests {
         let ranges = highlights(text, "本地");
         assert_eq!(ranges.len(), 1);
         assert_eq!(&text[ranges[0].clone()], "本地");
+    }
+
+    #[test]
+    fn search_abbreviations_do_not_stitch_together_unrelated_help_words() {
+        let entries = [
+            entry("Build", "cargo check", Group::Snippets),
+            entry("Manage", "create a recipe given options", Group::Snippets),
+        ];
+        let matches = rank(&entries, "# cargo");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].title, "Build");
     }
 
     #[test]
@@ -947,9 +998,9 @@ mod tests {
                 current: false,
             },
         ];
-        let ranked = rank_with_frecency_at(&entries, "db", Some(&reloaded), 1_000_100);
+        let ranked = rank_with_frecency_at(&entries, "db", Some(&reloaded), 1_000_100).entries;
         assert_eq!(ranked[0].command, Command::Connect(h2));
-        let empty_ranked = rank_with_frecency_at(&entries, "", Some(&reloaded), 1_000_100);
+        let empty_ranked = rank_with_frecency_at(&entries, "", Some(&reloaded), 1_000_100).entries;
         assert_eq!(empty_ranked[0].command, Command::Connect(h2));
 
         let _ = std::fs::remove_dir_all(&dir);

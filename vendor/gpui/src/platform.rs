@@ -569,6 +569,10 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn capture_frame(&self) -> Option<Result<FrameImage, String>> {
         None
     }
+    #[cfg(all(target_os = "macos", feature = "offscreen"))]
+    fn capture_scene(&self, _scene: &Scene) -> Result<FrameImage, String> {
+        Err("this renderer cannot capture a scene".into())
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
     // macOS specific methods

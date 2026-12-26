@@ -356,10 +356,14 @@ impl TextLayout {
                     None
                 };
 
+                let wrapped_clamp = text_style
+                    .line_clamp
+                    .filter(|lines| *lines > 1 && wrap_width.is_some() && !text.contains('\n'));
                 let (truncate_width, truncation_suffix) =
                     if let Some(text_overflow) = text_style.text_overflow.clone() {
                         let width = known_dimensions.width.or(match available_space.width {
                             crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
+                                _ if wrapped_clamp.is_some() => Some(x),
                                 Some(max_lines) => Some(x * max_lines),
                                 None => Some(x),
                             },
@@ -387,7 +391,19 @@ impl TextLayout {
                 // run could end inside a character.
                 let mut runs = runs.clone();
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-                let text = if let Some(truncate_width) = truncate_width {
+                let text = if let (Some(width), Some(lines)) = (truncate_width, wrapped_clamp) {
+                    let layout = window
+                        .text_system()
+                        .layout_line(&text, font_size, &runs, None);
+                    line_wrapper.truncate_wrapped_line(
+                        text.clone(),
+                        &layout,
+                        width,
+                        lines,
+                        &truncation_suffix,
+                        &mut runs,
+                    )
+                } else if let Some(truncate_width) = truncate_width {
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,

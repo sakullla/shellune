@@ -1251,9 +1251,7 @@ impl ShelluneView {
         // only what the head cannot hold - a failed bridge, the result of a save -
         // is drawn here, above the terminal it belongs to.
         for notice in self.session_notices(session_id, window, cx) {
-            // Edge to edge, like the banner it is: the box the reason lives in already
-            // carries its own padding, and another margin around it took the room the
-            // terminal needs at 720x480 with 200% text (R4).
+            // The notice already supplies its own padding.
             column = column.child(div().flex_none().child(notice));
         }
         let files = session_id
@@ -1650,7 +1648,43 @@ impl ShelluneView {
                 .connection_wait(id)
                 .is_some_and(|wait| !wait.due(cx))
         {
-            return None;
+            // Give a new SSH tab an immediate, quiet destination line. A
+            // fast connection still skips the full progress panel.
+            let session = self.workspace.session(id)?;
+            if !matches!(session.kind(), SessionKind::Remote { .. }) {
+                return None;
+            }
+            let target = self.target_of(session);
+            return Some(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .debug_selector(|| "session.connecting.target".to_owned())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .text_size(metrics.label_size())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(crate::app::components::loading_indicator(metrics))
+                            .child(strings.remote_connecting),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .truncate()
+                            .font_family(crate::app::terminal::monospace_family())
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(target)),
+                    ),
+            );
         }
         let tone = status
             .as_ref()
@@ -1673,7 +1707,7 @@ impl ShelluneView {
                 strings.session_no_terminal.to_owned(),
                 self.workspace
                     .session(id)
-                    .map(|session| crate::app::copy::session_state_label(session.state(), locale))
+                    .map(|session| self.session_display_state(session, locale))
                     .unwrap_or_default(),
             )
         };
@@ -2307,7 +2341,7 @@ impl ShelluneView {
                 }
                 _ => self.target_of(session),
             };
-            let state = crate::app::copy::session_state_label(session.state(), locale);
+            let state = self.session_display_state(session, locale);
             let detail = (!target.is_empty() && target != name).then_some(target);
             let tooltip = match &detail {
                 Some(detail) => format!("{name} · {detail} · {state}"),
@@ -2399,9 +2433,7 @@ impl ShelluneView {
             .and_then(|session| self.broadcast_badge(session, active, cx));
         let show_detach_in_head = broadcast_badge.is_none();
         let inactive_hovered = !active && self.hovered_pane_head == Some(pane);
-        // A pane narrower than its head - a side-by-side split at 200% text - lets the
-        // name and the "Zoomed" chip give way with an ellipsis, so zoom and close stay
-        // whole inside the pane instead of being cut at its edge.
+        // Reserve room for zoom and close. Clip the title and badge first.
         div()
             .id(SharedString::from(format!("pane.head.{pane}")))
             .debug_selector(move || format!("pane.head.{pane}"))
@@ -2820,7 +2852,7 @@ impl ShelluneView {
         // As wide as its title, within the strip's bounds, as a session tab (R2).
         .max_w(metrics.tab_max_width())
         .flex_shrink()
-        .min_w(self.tab_min_width() + panes_room)
+        .min_w((self.tab_min_width(title_width) + panes_room).min(metrics.tab_max_width()))
         .when_some(focus, |frame, focus| frame.track_focus(&focus))
         // A waiting tab the keyboard is on wears the same focus ring as a live one:
         // the current tab shows its close button anyway (R2).
@@ -2882,6 +2914,7 @@ impl ShelluneView {
             })
             .child(super::tab_title_label(
                 title,
+                None,
                 title_width,
                 selected,
                 format!("session.tab.title.{index}"),
@@ -3375,16 +3408,17 @@ impl ShelluneView {
                 };
                 let terminal = pane.read(cx);
                 if terminal.can_search() {
+                    let mut label =
+                        format!("{}.{} · {}", tab_index + 1, index + 1, tab.display_title());
+                    let target = terminal.connected_target();
+                    if !target.is_empty() && target != tab.display_title() {
+                        label.push_str(" · ");
+                        label.push_str(&target);
+                    }
                     sources.push(SearchSource {
                         pane: pane.downgrade(),
                         tag: terminal.tag(),
-                        label: format!(
-                            "{}.{} · {} · {}",
-                            tab_index + 1,
-                            index + 1,
-                            tab.display_title(),
-                            terminal.connected_target()
-                        ),
+                        label,
                     });
                 }
             }

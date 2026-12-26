@@ -3587,6 +3587,18 @@ impl TerminalCore {
         self.blocks.get(id)
     }
 
+    /// Locate this execution, even if another one used exactly the same text.
+    /// The input marker is preferred. Shells that omit it can still report the
+    /// start of the output. Positions expire independently of the retained copy.
+    #[must_use]
+    pub fn command_block_line(&self, id: CommandBlockId) -> Option<i32> {
+        if self.on_alternate_screen() {
+            return None;
+        }
+        let anchor = self.blocks.command_anchor(id)?;
+        self.line_from_stable(anchor.stable)
+    }
+
     /// Lightweight list metadata of one block, without copying its text (R5).
     #[must_use]
     pub fn command_block_meta(&self, id: CommandBlockId) -> Option<CommandBlockMeta> {
@@ -9264,6 +9276,58 @@ mod tests {
             bytes.extend(osc(end));
         }
         terminal.feed(&bytes);
+    }
+
+    #[test]
+    fn command_block_line_follows_the_execution_through_reflow_and_duplicate_text() {
+        let mut terminal = core();
+        let command = "echo repeated";
+        quick_block(&mut terminal, command, "first execution", Some("133;D;0"));
+        terminal.feed(b"wrapping log output with several extra words and numbers 123456789\r\n");
+        quick_block(&mut terminal, command, "second execution", None);
+        let blocks = terminal.command_blocks();
+        let (a, b) = (blocks[0].id, blocks[1].id);
+        assert_ne!(
+            terminal.command_block_line(a),
+            terminal.command_block_line(b)
+        );
+        terminal.feed(&osc("133;D;0"));
+        terminal.feed(&b"echo repeated\r\n".repeat(18));
+        for cols in [40, 26, 55] {
+            terminal.resize(GridSize::new(cols, 10));
+            for (id, output) in [(a, "first execution"), (b, "second execution")] {
+                let line = terminal
+                    .command_block_line(id)
+                    .expect("block still retained");
+                assert!(line < 0);
+                assert_eq!(terminal.line_text(Line(line)), "$ echo repeated");
+                terminal.reveal_history(line);
+                let view = terminal.snapshot().text();
+                assert_eq!(view[1].trim(), output, "{view:?}");
+            }
+        }
+        terminal.feed(b"\x1b[?1049h");
+        assert!(terminal.command_block_line(a).is_none());
+        terminal.feed(b"\x1b[?1049l");
+        assert!(terminal.command_block_line(a).is_some());
+        terminal.clear_screen_and_scrollback();
+        assert!(terminal.command_block_line(b).is_none());
+    }
+
+    #[test]
+    fn command_block_line_expires_before_the_block_instead_of_finding_a_later_copy() {
+        let mut terminal = core();
+        quick_block(&mut terminal, "echo same", "old", Some("133;D;0"));
+        let old = terminal.command_blocks()[0].id;
+        terminal.feed(&b"line\r\n".repeat(140));
+        quick_block(&mut terminal, "echo same", "new", Some("133;D;0"));
+        assert_eq!(terminal.command_block(old).unwrap().output, "old");
+        assert_eq!(terminal.command_block_line(old), None);
+        assert!(
+            terminal
+                .command_block_line(terminal.command_blocks()[1].id)
+                .is_some()
+        );
     }
 
     #[test]

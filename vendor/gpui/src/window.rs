@@ -752,6 +752,11 @@ impl Frame {
         self.tab_stops.clear();
         self.focus = None;
 
+        // A frame is reused two draws later. Removed controls must not survive
+        // that swap as invisible hit targets in VisualTestContext.
+        #[cfg(any(test, feature = "test-support"))]
+        self.debug_bounds.clear();
+
         #[cfg(any(feature = "inspector", debug_assertions))]
         {
             self.next_inspector_instance_ids.clear();
@@ -1365,6 +1370,23 @@ impl Window {
             .unwrap_or_else(|| Err("this platform has no frame readback".to_owned()))
     }
 
+    /// Hidden macOS windows have no display link. Advance layout and callbacks
+    /// explicitly without acquiring or presenting a drawable.
+    #[cfg(all(target_os = "macos", feature = "offscreen"))]
+    pub fn draw_offscreen(&mut self, cx: &mut App) {
+        for callback in self.next_frame_callbacks.take() {
+            callback(self, cx);
+        }
+        self.refresh();
+        self.draw(cx).clear();
+    }
+
+    /// Render the last laid-out scene to an independent Metal texture.
+    #[cfg(all(target_os = "macos", feature = "offscreen"))]
+    pub fn capture_offscreen(&self) -> Result<crate::FrameImage, String> {
+        self.platform_window.capture_scene(&self.rendered_frame.scene)
+    }
+
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
     pub fn refresh(&mut self) {
         if self.invalidator.not_drawing() {
@@ -1431,6 +1453,42 @@ impl Window {
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
             self.focus(&handle)
         }
+    }
+
+    /// Last painted bounds of the element tracking the current focus. This
+    /// also works after a form moved focus directly, e.g. on Enter.
+    pub fn focused_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        self.rendered_frame.tab_stops.bounds(&self.focused(cx)?)
+    }
+
+    /// Cycle through the tab stops of one dialog or popover in normal tab
+    /// order, wrapping at either end. Focus never visits the covered content.
+    /// Returns the focused control's last painted bounds so that the caller
+    /// can bring it into view in its own scroll container.
+    pub fn cycle_focus_within(
+        &mut self,
+        scope: &FocusHandle,
+        reverse: bool,
+    ) -> Option<Bounds<Pixels>> {
+        if !self.focus_enabled {
+            return None;
+        }
+        let stops = &self.rendered_frame.tab_stops;
+        let mut current = self.focus.filter(|id| *id != scope.id);
+        for _ in 0..stops.insertion_history.len() {
+            let candidate = if reverse {
+                stops.prev(current.as_ref())
+            } else {
+                stops.next(current.as_ref())
+            }?;
+            if candidate.id != scope.id && scope.contains(&candidate, self) {
+                let bounds = stops.bounds(&candidate);
+                self.focus(&candidate);
+                return bounds;
+            }
+            current = Some(candidate.id);
+        }
+        None
     }
 
     /// Accessor for the text system.

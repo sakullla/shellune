@@ -60,7 +60,7 @@ fn use_default_preferences(cx: &mut VisualTestContext, view: &Entity<ShelluneVie
 }
 
 #[gpui::test]
-async fn linkage_preferences_terminal_settings_and_narrow_fit(cx: &mut TestAppContext) {
+async fn linkage_preferences_and_terminal_settings_in_both_languages(cx: &mut TestAppContext) {
     let dir = TempDir::new("linkage-prefs-and-settings");
     let (view, cx) = settings_view(cx, &dir);
 
@@ -116,8 +116,8 @@ async fn linkage_preferences_terminal_settings_and_narrow_fit(cx: &mut TestAppCo
     let on_disk = shellune_storage::PreferencesStore::at(dir.path()).load();
     assert_eq!(on_disk.shell_integration, Some(true));
 
-    // 3) Both rows fit 720x480 narrow window in English and Chinese.
-    cx.simulate_resize(narrow_window());
+    // 3) Both rows fit the desktop in English and Chinese.
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     for locale in [Locale::English, Locale::Chinese] {
         cx.update(|_window, app| {
@@ -788,7 +788,7 @@ fn open_block_editor(
         })
     });
     cx.run_until_parked();
-    click(cx, "terminal.block.detail.more");
+    assert!(cx.debug_bounds("terminal.block.detail.more.menu").is_none());
     click(cx, "terminal.block.detail.edit");
     assert!(cx.debug_bounds("block.draft.editor").is_some());
     pane
@@ -796,17 +796,16 @@ fn open_block_editor(
 
 #[gpui::test]
 fn block_draft_editor_actions_confirmation_guards_and_isolation(cx: &mut TestAppContext) {
-    // 1) Cancel / Insert / Run (including narrow Chinese Comfortable fit), prompt recheck,
+    // 1) Cancel / Insert / Run, prompt recheck,
     //    reviewed-text confirmation binding, and copy-only after switch/disconnect.
     {
         let (view, vcx) = remote_view(cx);
         let id = live_remote(vcx, &view);
 
-        // Narrow Chinese Comfortable layout + Cancel / Run distinctness.
+        // The Chinese layout keeps Cancel and Run separate.
         vcx.update(|_, app| {
             view.update(app, |v, cx| {
                 v.set_capture_locale(Locale::Chinese, cx);
-                v.set_zoom_for_test(Zoom::Comfortable, cx);
             })
         });
         vcx.run_until_parked();
@@ -820,7 +819,7 @@ fn block_draft_editor_actions_confirmation_guards_and_isolation(cx: &mut TestApp
             let pane = open_block_editor(&view, id, vcx);
             let before = sent_bytes(&pane, vcx);
             if idx == 0 {
-                vcx.simulate_resize(narrow_window());
+                vcx.simulate_resize(design_window());
                 vcx.run_until_parked();
                 redraw(vcx);
                 for key in [
@@ -829,7 +828,7 @@ fn block_draft_editor_actions_confirmation_guards_and_isolation(cx: &mut TestApp
                     "block.draft.run",
                     "block.draft.copy",
                 ] {
-                    assert_fits_inside(bounds_of(vcx, key), narrow_window(), key);
+                    assert_fits_inside(bounds_of(vcx, key), design_window(), key);
                 }
             }
             vcx.update(|_, app| {

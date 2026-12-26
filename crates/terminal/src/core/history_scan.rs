@@ -138,6 +138,12 @@ impl HistoryPattern {
         Matcher::compile(query, options).map(Self)
     }
 
+    /// Matching byte ranges within already displayed command or output text.
+    /// Uses the same matcher as scrollback, including Unicode case folding.
+    pub fn ranges<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        self.0.find_all(text).map(|(start, end)| start..end)
+    }
+
     /// Keep just one copy of a matching row, even for a pattern like `.`.
     #[must_use]
     pub fn matches(&self, rows: Vec<SearchLine>) -> Vec<(SearchLine, usize)> {
@@ -153,11 +159,22 @@ impl HistoryPattern {
     /// a concealed cell in a different pane.
     #[must_use]
     pub fn excerpt(&self, row: &SearchLine, index: usize) -> String {
+        self.excerpt_with_match(row, index).0
+    }
+
+    /// The byte range is relative to the displayed excerpt, including a
+    /// leading ellipsis. Concealed rows give no clue about match length.
+    #[must_use]
+    pub fn excerpt_with_match(
+        &self,
+        row: &SearchLine,
+        index: usize,
+    ) -> (String, Option<Range<usize>>) {
         if row.hidden {
-            return "•••".into();
+            return ("•••".into(), None);
         }
-        let Some((column, _)) = self.0.find_all(&row.text).nth(index) else {
-            return String::new();
+        let Some((column, end)) = self.0.find_all(&row.text).nth(index) else {
+            return (String::new(), None);
         };
         let start = row.text[..column]
             .char_indices()
@@ -169,8 +186,14 @@ impl HistoryPattern {
         } else {
             "…".into()
         };
-        display.extend(row.text[start..].chars().take(160));
-        display
+        let prefix = display.len();
+        let mut chars = row.text[start..].chars();
+        display.extend(chars.by_ref().take(160));
+        let range = (prefix + column - start)..(prefix + end - start).min(display.len());
+        if chars.next().is_some() {
+            display.push('…');
+        }
+        (display, (!range.is_empty()).then_some(range))
     }
 
     /// Locate the exact occurrence again. Rotation can move it, while overwrites,
@@ -229,6 +252,30 @@ mod tests {
             core.feed(&b"\r\n".repeat(30));
             assert_eq!(core.search_position(anchor), None);
         }
+    }
+
+    #[test]
+    fn excerpts_highlight_only_the_chosen_utf8_occurrence_within_the_display_limit() {
+        let row = SearchLine {
+            text: format!("{}成功 / 成功 {}", "进度".repeat(15), "长".repeat(180)),
+            stable: 0,
+            epoch: 0,
+            hidden: false,
+        };
+        let pattern = HistoryPattern::new("成功", SearchOptions::literal()).unwrap();
+        let (display, range) = pattern.excerpt_with_match(&row, 1);
+        let range = range.unwrap();
+        assert!(display.starts_with('…') && display.ends_with('…'));
+        assert_eq!(&display[range.clone()], "成功");
+        assert!(display[..range.start].contains("成功 / "));
+        let long = HistoryPattern::new(&"长".repeat(180), SearchOptions::literal()).unwrap();
+        let (display, range) = long.excerpt_with_match(&row, 0);
+        assert_eq!(&display[range.unwrap()], "长".repeat(148));
+        let hidden = SearchLine {
+            hidden: true,
+            ..row
+        };
+        assert_eq!(pattern.excerpt_with_match(&hidden, 1), ("•••".into(), None));
     }
 
     #[test]

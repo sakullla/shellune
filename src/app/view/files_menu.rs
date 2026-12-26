@@ -135,100 +135,36 @@ impl ShelluneView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        const AI_ATTACH_MAX_BYTES: u64 = 256 * 1024;
         if !self.ai_enabled {
             return;
         }
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let Some(display_path) = self.files_path_text(session, source, Some(name)) else {
+        let Some(path) = self.files_path_text(session, source, Some(name)) else {
             return;
         };
-        let session_label = self
-            .workspace
-            .session(session)
-            .map(|s| s.title().to_owned());
+        let size = self
+            .files
+            .browser_in(session, source)
+            .and_then(|b| b.entry(name))
+            .and_then(shellune_core::DirEntry::size);
+        if size.is_some_and(|size| size > super::ai::AI_FILE_ATTACH_MAX_BYTES) {
+            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            self.toast(Tone::Warning, wb.ai_file_too_large, Some(path), cx);
+            return;
+        }
         match source {
             FileSource::Local => {
-                use std::io::Read as _;
-                let path = std::path::PathBuf::from(&display_path);
-                let meta_size = std::fs::metadata(&path).map(|m| m.len()).ok();
-                if let Some(size) = meta_size
-                    && size > AI_ATTACH_MAX_BYTES
-                {
-                    self.toast(Tone::Warning, wb.ai_file_too_large, Some(display_path), cx);
-                    return;
-                }
-                let read_res = std::fs::File::open(&path).and_then(|file| {
-                    let mut bytes = Vec::new();
-                    file.take(AI_ATTACH_MAX_BYTES + 1).read_to_end(&mut bytes)?;
-                    Ok(bytes)
-                });
-                match read_res {
-                    Ok(bytes) => {
-                        if bytes.len() as u64 > AI_ATTACH_MAX_BYTES {
-                            self.toast(Tone::Warning, wb.ai_file_too_large, Some(display_path), cx);
-                            return;
-                        }
-                        self.attach_file_bytes_to_ai(
-                            display_path,
-                            shellune_ai::FileContextSource::Local,
-                            session_label,
-                            &bytes,
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        self.toast(
-                            Tone::Danger,
-                            self.strings().failed_title,
-                            Some(error.to_string()),
-                            cx,
-                        );
-                    }
-                }
+                let label = self
+                    .workspace
+                    .session(session)
+                    .map(|s| s.title().to_owned());
+                self.ai_read_local_file(path.into(), label, cx);
             }
-            FileSource::Remote => {
-                // Fast path: reuse an already-downloaded preview temp file if present.
-                let cached_temp = self
-                    .active_remote_edits
-                    .iter()
-                    .find(|e| {
-                        e.session == session
-                            && !e.is_local
-                            && e.remote_path == display_path
-                            && !e.local_temp_path.as_os_str().is_empty()
-                            && e.local_temp_path.exists()
-                    })
-                    .map(|e| e.local_temp_path.clone());
-                if let Some(temp_path) = cached_temp
-                    && let Ok(bytes) = std::fs::read(&temp_path)
-                {
-                    self.attach_file_bytes_to_ai(
-                        display_path,
-                        shellune_ai::FileContextSource::Sftp,
-                        session_label,
-                        &bytes,
-                        cx,
-                    );
-                    return;
-                }
-                if let Some(size) = self
-                    .files
-                    .browser_in(session, FileSource::Remote)
-                    .and_then(|browser| browser.entry(name))
-                    .and_then(shellune_core::DirEntry::size)
-                    && size > AI_ATTACH_MAX_BYTES
-                {
-                    self.toast(Tone::Warning, wb.ai_file_too_large, Some(display_path), cx);
-                    return;
-                }
-                self.start_remote_ai_file_attach(session, display_path, AI_ATTACH_MAX_BYTES, cx);
-            }
+            // A file chosen in the remote browser is the server's version.
+            // Never attach an unsaved external-editor draft in its place.
+            FileSource::Remote => self.start_remote_ai_file_attach(session, path, cx),
         }
     }
 
-    /// Validates, redacts, and attaches file bytes as a `ContextChip::File` and opens the AI
-    /// panel in the right dock without closing SFTP or auto-sending (R4, R5).
     pub(super) fn attach_file_bytes_to_ai(
         &mut self,
         path: String,
@@ -243,9 +179,9 @@ impl ShelluneView {
                 let truncated = file_ctx.truncated;
                 let conv_id = self.ai_conversation_id();
                 self.ai_sync_composer_draft(&conv_id, cx);
-                let pushed = self
-                    .ai_panel
-                    .push_context_chip_dedup(shellune_ai::ContextChip::File(file_ctx));
+                let chip = shellune_ai::ContextChip::File(file_ctx);
+                let updated = self.ai_panel.remove_outdated_file(&chip);
+                let pushed = self.ai_panel.push_context_chip_dedup(chip);
                 if !pushed {
                     self.toast(
                         Tone::Info,
@@ -255,8 +191,10 @@ impl ShelluneView {
                     );
                 } else if truncated {
                     self.toast(Tone::Info, wb.ai_file_truncated_notice, Some(path), cx);
+                } else if updated {
+                    let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
+                    self.toast(Tone::Info, ux.attachment_updated, Some(path), cx);
                 }
-                self.open_ai_panel(cx);
             }
             Err(shellune_ai::FileContextError::BinaryFile { path }) => {
                 self.toast(Tone::Warning, wb.ai_file_binary_rejected, Some(path), cx);

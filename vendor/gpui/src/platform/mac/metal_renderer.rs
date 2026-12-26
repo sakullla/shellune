@@ -372,7 +372,7 @@ impl MetalRenderer {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
 
             let command_buffer =
-                self.draw_primitives(scene, &mut instance_buffer, drawable, viewport_size);
+                self.draw_primitives(scene, &mut instance_buffer, drawable.texture(), viewport_size);
 
             match command_buffer {
                 Ok(command_buffer) => {
@@ -417,11 +417,68 @@ impl MetalRenderer {
         }
     }
 
+    /// Encode the same primitives as a displayed frame into a readback texture.
+    /// A hidden window may never receive a CAMetalDrawable.
+    #[cfg(feature = "offscreen")]
+    pub(crate) fn capture(
+        &mut self,
+        scene: &Scene,
+        viewport: Size<DevicePixels>,
+    ) -> Result<crate::FrameImage, String> {
+        let (width, height) = (viewport.width.0, viewport.height.0);
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 64 * 1024 * 1024 {
+            return Err(format!("invalid frame size {width}x{height}"));
+        }
+        let (width, height) = (width as u32, height as u32);
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_width(width.into());
+        descriptor.set_height(height.into());
+        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        descriptor.set_usage(metal::MTLTextureUsage::RenderTarget);
+        let managed = !self.device.has_unified_memory();
+        descriptor.set_storage_mode(if managed {
+            metal::MTLStorageMode::Managed
+        } else {
+            metal::MTLStorageMode::Shared
+        });
+        let texture = try_new_texture(&self.device, &descriptor)
+            .ok_or("could not allocate the offscreen render target")?;
+        self.prepare_path_textures(scene, viewport);
+        let mut buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+        let commands = self
+            .draw_primitives(scene, &mut buffer, &texture, viewport)
+            .map_err(|error| error.to_string())?;
+        if managed {
+            let blit = commands.new_blit_command_encoder();
+            blit.synchronize_resource(&texture);
+            blit.end_encoding();
+        }
+        commands.commit();
+        commands.wait_until_completed();
+        self.instance_buffer_pool.lock().release(buffer);
+        if commands.status() != metal::MTLCommandBufferStatus::Completed {
+            return Err("the offscreen render failed".into());
+        }
+        let count = width as usize * height as usize;
+        let mut pixels = vec![0_u8; count * 4];
+        texture.get_bytes(
+            pixels.as_mut_ptr().cast(),
+            u64::from(width) * 4,
+            metal::MTLRegion::new_2d(0, 0, width.into(), height.into()),
+            0,
+        );
+        let mut rgb = Vec::with_capacity(count * 3);
+        for pixel in pixels.chunks_exact(4) {
+            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+        Ok(crate::FrameImage { width, height, rgb })
+    }
+
     fn draw_primitives(
         &mut self,
         scene: &Scene,
         instance_buffer: &mut InstanceBuffer,
-        drawable: &metal::MetalDrawableRef,
+        target: &metal::TextureRef,
         viewport_size: Size<DevicePixels>,
     ) -> Result<metal::CommandBuffer> {
         let command_queue = self.command_queue.clone();
@@ -431,7 +488,7 @@ impl MetalRenderer {
 
         let mut command_encoder = new_command_encoder(
             command_buffer,
-            drawable,
+            target,
             viewport_size,
             |color_attachment| {
                 color_attachment.set_load_action(metal::MTLLoadAction::Clear);
@@ -474,7 +531,7 @@ impl MetalRenderer {
 
                     command_encoder = new_command_encoder(
                         command_buffer,
-                        drawable,
+                        target,
                         viewport_size,
                         |color_attachment| {
                             color_attachment.set_load_action(metal::MTLLoadAction::Load);
@@ -1407,7 +1464,7 @@ mod path_textures {
 
 fn new_command_encoder<'a>(
     command_buffer: &'a metal::CommandBufferRef,
-    drawable: &'a metal::MetalDrawableRef,
+    target: &'a metal::TextureRef,
     viewport_size: Size<DevicePixels>,
     configure_color_attachment: impl Fn(&RenderPassColorAttachmentDescriptorRef),
 ) -> &'a metal::RenderCommandEncoderRef {
@@ -1416,7 +1473,7 @@ fn new_command_encoder<'a>(
         .color_attachments()
         .object_at(0)
         .unwrap();
-    color_attachment.set_texture(Some(drawable.texture()));
+    color_attachment.set_texture(Some(target));
     color_attachment.set_store_action(metal::MTLStoreAction::Store);
     configure_color_attachment(color_attachment);
 

@@ -10,6 +10,7 @@
 //!   and never overwritten while `read_problem` is set;
 //! * writes can be held during backup import / WebDAV sync and rebased cleanly.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -887,6 +888,24 @@ pub struct EditorSnapshot {
 }
 
 impl EditorSnapshot {
+    fn normalized_body(note: &Note) -> Cow<'_, str> {
+        let body = note.body();
+        if body.contains('\r') {
+            Cow::Owned(body.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(body)
+        }
+    }
+
+    /// Check for an external change without copying a whole note on each frame.
+    #[must_use]
+    pub fn matches_note(&self, note: &Note) -> bool {
+        self.title == note.title()
+            && self.tags == note.tags()
+            && &self.scope == note.scope()
+            && self.body == Self::normalized_body(note)
+    }
+
     /// What the library holds of `note`, with every line break written as the editor
     /// writes it.
     #[must_use]
@@ -895,14 +914,13 @@ impl EditorSnapshot {
             title: note.title().to_owned(),
             tags: note.tags().to_vec(),
             scope: note.scope().clone(),
-            body: note.body().replace("\r\n", "\n").replace('\r', "\n"),
+            body: Self::normalized_body(note).into_owned(),
         }
     }
 }
 
-/// Where the note editor is being left for. While its draft holds unsaved changes the
-/// way out waits behind an inline question; only the first way out asked for waits,
-/// so a second click never replaces what "Discard" would do.
+/// Where the editor goes after Save or Discard. The first request wins until
+/// the user answers the question.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaveEditor {
     /// Back to the notes list and the note's detail.
@@ -911,13 +929,15 @@ pub enum LeaveEditor {
     ToTerminal,
     /// Close the notes dialog.
     CloseTool,
-    /// Show another note, as a toast's "Open note" asks.
+    /// Show another note, from the list or a toast.
     RevealNote(NoteId),
     /// Open the notes list fresh: the dialog (narrowed to a host when one is given)
     /// or, from the AI panel, the session's notes side panel.
     OpenList(NotesEntry),
     /// Start a blank note in the notes dialog.
     NewNote,
+    /// Open a command history entry in a new draft.
+    PrefillNote { title: String, body: String },
     /// Swap the notes for the AI assistant.
     OpenAi,
     /// Pre-fill the Note Editor with an AI reply for review before saving (R5).
@@ -964,7 +984,11 @@ impl NoteQuestion {
     #[must_use]
     pub const fn answers(self) -> &'static [NoteAnswer] {
         match self {
-            Self::Leave => &[NoteAnswer::Discard, NoteAnswer::KeepEditing],
+            Self::Leave => &[
+                NoteAnswer::Discard,
+                NoteAnswer::Save,
+                NoteAnswer::KeepEditing,
+            ],
             Self::Overwrite => &[
                 NoteAnswer::KeepMine,
                 NoteAnswer::LoadLatest,
@@ -981,6 +1005,8 @@ pub enum NoteAnswer {
     KeepEditing,
     /// Drop the draft and go where was asked.
     Discard,
+    /// Persist the draft before continuing to the requested destination.
+    Save,
     /// Save the draft over the other version.
     KeepMine,
     /// Replace the draft with the other version.
@@ -989,7 +1015,7 @@ pub enum NoteAnswer {
 
 impl NoteAnswer {
     /// How many answers there are, each with its own place in the keyboard's way.
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 5;
 }
 
 /// Draft editor state for creating or editing a Runbook note.
@@ -1014,6 +1040,8 @@ pub struct NoteEditor {
     pub monospace: bool,
     /// Scroll handle for the live Markdown preview pane.
     pub preview_scroll: ScrollHandle,
+    /// Relative position to restore after Edit and Preview have exchanged places.
+    pub pending_scroll_ratio: Rc<Cell<Option<f32>>>,
     /// Last editor scroll ratio synced onto `preview_scroll` in Split mode (R5).
     pub last_synced_scroll_ratio: Rc<Cell<f32>>,
     /// Inline validation or write error shown in the footer banner.
@@ -1045,8 +1073,10 @@ pub struct NoteEditor {
     /// True for pre-filled unsaved drafts (AI handoff, terminal capture, `.md` import)
     /// so pressing Escape or switching away triggers unsaved-draft confirmation (R5).
     pub prefilled_unsaved: bool,
-    /// The way out that waits for "Discard" while the draft has unsaved changes.
+    /// Continue this action once the user saves or discards their changes.
     pub confirm_leave: Option<LeaveEditor>,
+    /// Preserve a requested switch through the external-change prompt after Save.
+    pub after_save: Option<LeaveEditor>,
     /// Scroll of the title, tags and scope rows when the editor is too short for them.
     pub fields_scroll: ScrollHandle,
     /// The field row last brought into view for the keyboard focus or an open scope
@@ -1096,7 +1126,16 @@ impl NoteEditor {
     /// unsaved pre-filled capture/import/AI draft (R5).
     #[must_use]
     pub fn is_dirty(&self, cx: &App) -> bool {
-        self.prefilled_unsaved || self.snapshot(cx) != self.original
+        self.prefilled_unsaved || self.differs_from(&self.original, cx)
+    }
+
+    /// Compare the current fields to a saved version or the version held for Revert.
+    #[must_use]
+    pub fn differs_from(&self, snapshot: &EditorSnapshot, cx: &App) -> bool {
+        self.title.read(cx).text() != snapshot.title
+            || self.body.read(cx).text() != snapshot.body
+            || self.scope != snapshot.scope
+            || self.effective_tags(cx) != snapshot.tags
     }
 }
 
@@ -1115,6 +1154,14 @@ pub enum NotesCaptureState {
     SideLongEdit,
 }
 
+/// Keyboard boundaries for the filter drawer covering a compact workspace.
+pub struct NotesFilterDrawer {
+    /// Initial focus and reverse traversal boundary in the drawer.
+    pub first: FocusHandle,
+    /// Last stop before Tab wraps to the first filter.
+    pub done: FocusHandle,
+}
+
 /// Interactive UI state for both the full-screen Notes workspace and session side panel.
 pub struct NotesPanelState {
     /// Search input field (lazily created with GPUI context).
@@ -1129,17 +1176,16 @@ pub struct NotesPanelState {
     pub scope_filter: NotesFilter,
     /// Device-local sort order (pinned notes always come first).
     pub sort: NotesSort,
-    /// Whether the left navigation rail drawer is open on narrow full-screen viewports (R5).
-    pub nav_rail_open: bool,
+    /// Present while the navigation rail is open over a narrow workspace.
+    pub nav_drawer: Option<NotesFilterDrawer>,
     /// Whether the Hosts section in the left navigation rail is expanded.
     pub nav_hosts_expanded: bool,
     /// Whether the Groups section in the left navigation rail is expanded.
     pub nav_groups_expanded: bool,
     /// Distraction-free focus reading mode in the terminal side panel (R5).
     pub focus_reading: bool,
-    /// The note open on its own page of the session side panel, which navigates
-    /// list -> note -> editor in one column; `None` shows the list (ADR-3). The
-    /// editor, when open, is drawn over either page and leaves back to it.
+    /// The open reader page in a single-column layout (dock or narrow workspace).
+    /// `None` shows the list. An editor returns to the page that opened it.
     pub side_detail: Option<NoteId>,
     /// Currently selected note for reading.
     pub selected: Option<NoteId>,
@@ -1168,6 +1214,8 @@ pub struct NotesPanelState {
     pub heading_anchors: MarkdownHeadingAnchors,
     /// Whether the heading outline popover is open in note detail.
     pub outline_open: bool,
+    /// Whether the reader shows individual runbook steps and their controls.
+    pub show_steps: bool,
     /// Whether the in-note find bar is open in note detail or editor (R5).
     pub find_open: bool,
     /// In-note find input field (decoupled from the library list search).
@@ -1178,6 +1226,8 @@ pub struct NotesPanelState {
     pub find_active_index: usize,
     /// Focuses `find_field` on the next frame after opening the in-note find bar.
     pub find_focus_pending: bool,
+    /// Reveal the next rendered match once. Reading or scrolling must not snap back.
+    pub find_scroll_pending: Cell<bool>,
     /// Whether the starter templates picker is open in a blank new note editor.
     pub templates_open: bool,
     /// Bulk multi-select mode in the full-screen notes list (R5).
@@ -1206,7 +1256,7 @@ impl Default for NotesPanelState {
             extra_tag_filters: Vec::new(),
             scope_filter: NotesFilter::default(),
             sort: NotesSort::default(),
-            nav_rail_open: false,
+            nav_drawer: None,
             nav_hosts_expanded: true,
             nav_groups_expanded: true,
             focus_reading: false,
@@ -1224,11 +1274,13 @@ impl Default for NotesPanelState {
             detail_scroll: ScrollHandle::new(),
             heading_anchors: MarkdownHeadingAnchors::new(),
             outline_open: false,
+            show_steps: false,
             find_open: false,
             find_field: None,
             find_query: String::new(),
             find_active_index: 0,
             find_focus_pending: false,
+            find_scroll_pending: Cell::new(false),
             templates_open: false,
             bulk_select_mode: false,
             bulk_selected: HashSet::new(),
@@ -1366,30 +1418,40 @@ impl NotesPanelState {
         self.pending_delete = None;
         self.pending_mismatch_run = None;
         self.outline_open = false;
+        self.show_steps = false;
         self.heading_anchors.clear();
         self.find_active_index = 0;
+        self.find_scroll_pending
+            .set(self.find_open && !self.find_query.is_empty());
         self.detail_scroll.set_offset(gpui::Point::default());
+    }
+
+    /// Drop the field together with its mirrored text. The next document starts
+    /// with a fresh search, even when the previous one closed through Save.
+    pub fn reset_find(&mut self) {
+        self.find_open = false;
+        self.find_field = None;
+        self.find_query.clear();
+        self.find_active_index = 0;
+        self.find_focus_pending = false;
+        self.find_scroll_pending.set(false);
     }
 
     /// Cancels any in-progress edit, delete confirmation, mismatch warning, template
     /// manager, or parameter dialog.
     pub fn reset_transient(&mut self) {
         self.editor = None;
-        self.pending_delete = None;
-        self.pending_mismatch_run = None;
+        self.side_detail = None;
+        self.focus_reading = false;
         self.template_fill = None;
         self.template_manager = None;
-        self.outline_open = false;
-        self.find_open = false;
-        self.find_query.clear();
-        self.find_active_index = 0;
-        self.find_focus_pending = false;
+        self.reset_find();
+        self.on_note_switched();
         self.list_focus_pending = false;
         self.templates_open = false;
-        self.nav_rail_open = false;
+        self.nav_drawer = None;
         self.bulk_select_mode = false;
         self.bulk_selected.clear();
-        self.heading_anchors.clear();
     }
 }
 

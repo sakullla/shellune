@@ -1,8 +1,7 @@
 //! Short messages about something that just happened, beside the current work area.
 //!
 //! A toast is for a result the user does not have to act on: a change applied, a
-//! path copied, an upload started or that could not start. It never takes room
-//! from the page and never sits over it for long: a success leaves after a few
+//! path copied, an upload started or that could not start. A success leaves after a few
 //! seconds, a problem stays a little longer and can be closed at once, and the
 //! pointer over the stack holds them while they are read. Anything the user must
 //! answer stays where it belongs - in the dialog or beside the item - not here.
@@ -36,6 +35,7 @@ pub(super) struct Toast {
     id: u64,
     tone: Tone,
     title: String,
+    copied: bool,
     detail: Option<String>,
     action: Option<ToastAction>,
 }
@@ -66,7 +66,7 @@ impl ShelluneView {
     ///
     /// Text drawn by the shell cannot be dragged over and selected, so the values
     /// worth copying say so under the pointer and go to the clipboard whole, with a
-    /// toast that shows what was copied.
+    /// brief confirmation that never repeats clipboard contents.
     pub(super) fn copyable_text(
         &self,
         selector: &'static str,
@@ -93,11 +93,15 @@ impl ShelluneView {
 
     /// Puts text on the clipboard and says so.
     pub(crate) fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.show_copied(cx);
+    }
+
+    pub(super) fn show_copied(&mut self, cx: &mut Context<Self>) {
         self.toast(
             Tone::Positive,
             crate::app::copy::ux().toast_copied,
-            Some(text),
+            None,
             cx,
         );
     }
@@ -126,19 +130,27 @@ impl ShelluneView {
         action: Option<ToastAction>,
         cx: &mut Context<Self>,
     ) -> u64 {
+        let title = title.into();
+        let copied = action.is_none() && title == crate::app::copy::ux().toast_copied;
+        if copied && let Some(old) = self.toasts.iter().find(|t| t.copied) {
+            self.dismiss_toast(old.id, cx);
+        }
         self.next_toast += 1;
         let id = self.next_toast;
         self.toasts.push(Toast {
             id,
             tone,
-            title: title.into(),
-            detail,
+            title,
+            copied,
+            detail: if copied { None } else { detail },
             action,
         });
         if self.toasts.len() > MOST {
-            self.toasts.remove(0);
+            let evicted = self.toasts.remove(0);
+            self.toast_cards_hovered.remove(&evicted.id);
         }
         let stay = match tone {
+            _ if copied => Duration::from_secs(2),
             Tone::Danger => LONG,
             Tone::Warning => MEDIUM,
             _ => SHORT,
@@ -159,6 +171,9 @@ impl ShelluneView {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(after).await;
             let _ = this.update(cx, |view, cx| {
+                if !view.toasts.iter().any(|t| t.id == id) {
+                    return;
+                }
                 if view.is_toasts_hovered() {
                     view.expire_toast(id, Duration::from_secs(2), cx);
                 } else {
@@ -211,10 +226,6 @@ impl ShelluneView {
         if self.side_panel_context() {
             self.notes_panel.reset_transient();
             self.show_side_panel_tab(super::SessionSidePanel::Notes, cx);
-            self.notes_panel.side_detail = Some(note);
-            self.notes_panel
-                .detail_scroll
-                .set_offset(gpui::Point::default());
         } else {
             self.open_notes_tool(cx);
         }
@@ -222,7 +233,7 @@ impl ShelluneView {
         // search that it does not match. The mirror is cleared first so the field's
         // observer finds nothing to change.
         self.notes_panel.scope_filter = crate::app::notes::NotesFilter::All;
-        self.notes_panel.tag_filter = None;
+        self.notes_panel.clear_tag_filters();
         self.notes_panel.query.clear();
         if let Some(field) = self.notes_panel.search.clone() {
             field.update(cx, |field, cx| {
@@ -232,6 +243,8 @@ impl ShelluneView {
             });
         }
         self.notes_panel.selected = Some(note);
+        self.notes_panel.side_detail = Some(note);
+        self.notes_panel.on_note_switched();
         cx.notify();
     }
 
@@ -291,16 +304,22 @@ impl ShelluneView {
             .collect()
     }
 
-    /// A floating stack cannot avoid the toolbar of every nested serial
-    /// pane. Use a single compact row outside the pane tree in that case.
+    /// Keep the floating stack clear of the editor's decisions, the serial
+    /// toolbar and the Back button when a dock fills the window.
     pub(super) fn needs_inline_notices(&self, cx: &gpui::App) -> bool {
+        if self.toasts.is_empty() {
+            return false;
+        }
+        if self.workspace.destination() == crate::app::nav::Destination::Notes {
+            return self.notes_panel.editor.is_some();
+        }
         // A split keeps the serial toolbar visible when another leaf has focus.
         let layout = self.workspace.layout();
-        !self.toasts.is_empty()
-            && self.shows_terminal(self.workspace.destination())
-            && (self
-                .active_pane()
-                .is_some_and(|pane| pane.read(cx).is_serial())
+        self.shows_terminal(self.workspace.destination())
+            && (self.right_dock_layout() == crate::app::workbench::RightDockLayout::NarrowFull
+                || self
+                    .active_pane()
+                    .is_some_and(|pane| pane.read(cx).is_serial())
                 || layout.active_tab().is_some_and(|tab| {
                     tab.zoomed().is_none()
                         && tab.pane_count() > 1
@@ -405,6 +424,23 @@ impl ShelluneView {
                     .text_color(tone.text())
                     .child(title.flex_1().min_w_0().truncate())
                     .children(action)
+            } else if toast.copied {
+                components::popover_surface()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .pl(metrics.space(spacing::SNUG))
+                    .pr(metrics.space(spacing::HALF))
+                    .py(metrics.space(spacing::HALF))
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(crate::app::icons::icon(
+                        Icon::Check,
+                        metrics.small_icon_size(),
+                        tone.text(),
+                    ))
+                    .child(title)
             } else {
                 components::toast_with_action(
                     tone,

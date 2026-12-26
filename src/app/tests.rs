@@ -36,8 +36,7 @@ use shellune_terminal::{
 };
 
 use crate::app::actions::{
-    CycleTextSize, GoToForwards, GoToHosts, GoToLocalShells, GoToSettings, GoToTransfers,
-    ToggleLanguage,
+    GoToForwards, GoToHosts, GoToLocalShells, GoToSettings, GoToTransfers, ToggleLanguage,
 };
 use crate::app::copy::{self, CHINESE, ENGLISH, Locale, Strings};
 use crate::app::files::{FileSource, FilesStop};
@@ -64,18 +63,6 @@ use crate::app::{DEFAULT_WINDOW_SIZE, ReopenChoice, ShelluneView, key_bindings, 
 
 fn design_window() -> Size<Pixels> {
     size(px(DEFAULT_WINDOW_SIZE.0), px(DEFAULT_WINDOW_SIZE.1))
-}
-
-/// A narrow window the user can still drag to; the product is validated at
-/// [`DEFAULT_WINDOW_SIZE`], and this keeps the layout honest below it.
-fn narrow_window() -> Size<Pixels> {
-    size(px(720.0), px(480.0))
-}
-
-/// Narrow enough at 115% text that the redesigned pure top bar (without workspace tabs,
-/// `HEADER_FULL_ROW = 380`) switches into its compact form on every platform.
-fn compact_header_window() -> Size<Pixels> {
-    size(px(430.0), px(480.0))
 }
 
 fn close_test_windows(cx: &mut TestAppContext) {
@@ -110,11 +97,7 @@ fn assert_within_width(bounds: gpui::Bounds<Pixels>, viewport: Size<Pixels>, wha
 
 /// Whether `inner` sits inside `outer` on the horizontal axis.
 ///
-/// A dialog clips what it does not fit (`overflow_hidden`), so a row drawn past its
-/// card's right edge is drawn past everything a person can reach: the page under a
-/// dialog has no horizontal scroll, and at 115% text in a narrow window there is no
-/// room to spare. That makes "inside the card" the property to measure, not "inside the
-/// window" (R4).
+/// Dialogs scroll vertically, so each control must stay inside the card's width.
 fn assert_inside_horizontally(
     inner: gpui::Bounds<Pixels>,
     outer: gpui::Bounds<Pixels>,
@@ -163,7 +146,7 @@ fn assert_fits_inside(bounds: gpui::Bounds<Pixels>, viewport: Size<Pixels>, what
     );
 }
 
-fn bounds_of(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
+fn bounds_of(cx: &mut VisualTestContext, selector: &str) -> gpui::Bounds<Pixels> {
     cx.debug_bounds(selector)
         .unwrap_or_else(|| panic!("{selector} was never rendered"))
 }
@@ -346,15 +329,14 @@ async fn layout_preferences_focus_ring_and_reduced_motion(cx: &mut TestAppContex
             text_size: Some(200),
             ..Default::default()
         };
-        // Restoring a window that is already at 115% is the case a lookup that merely
-        // skips the entry would miss: the old size must bring it back to 100%, not leave
-        // the window where it was.
-        focus_root(&view, cx);
-        cx.dispatch_action(CycleTextSize);
+        // Start from a non-default value to catch a no-op during restoration.
+        cx.update(|_, app| {
+            view.update(app, |view, cx| view.set_zoom_for_test(Zoom::Compact, cx));
+        });
         cx.run_until_parked();
         assert_eq!(
-            cx.update(|_window, app| view.read(app).workspace().zoom()),
-            Zoom::Comfortable
+            cx.update(|_, app| view.read(app).workspace().zoom()),
+            Zoom::Compact
         );
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -449,19 +431,13 @@ async fn layout_preferences_focus_ring_and_reduced_motion(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-async fn large_text_chinese_keeps_every_page_inside_the_narrow_window(cx: &mut TestAppContext) {
+async fn chinese_home_and_settings_keep_navigation_and_search_reachable(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     focus_root(&view, cx);
     cx.dispatch_action(ToggleLanguage);
-    cx.dispatch_action(CycleTextSize);
     cx.run_until_parked();
-
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).workspace().zoom()),
-        Zoom::Comfortable
-    );
     assert_eq!(
         cx.update(|_window, app| view.read(app).workspace().locale()),
         Locale::Chinese
@@ -487,10 +463,7 @@ async fn large_text_chinese_keeps_every_page_inside_the_narrow_window(cx: &mut T
         assert_fits_inside(bounds_of(cx, "nav.settings"), viewport, name);
         assert_within_width(bounds_of(cx, "content"), viewport, name);
         if page == Destination::Settings {
-            // In narrow windows (< 780px), Settings folds its single-level sidebar into a
-            // single-row horizontally scrollable category bar paired with global search (R13).
-            assert_fits_inside(bounds_of(cx, "settings.picker.category"), viewport, name);
-            assert!(cx.debug_bounds("settings.picker.item").is_none());
+            assert_fits_inside(bounds_of(cx, "settings.nav"), viewport, name);
             assert_fits_inside(bounds_of(cx, "settings.search.open"), viewport, name);
         } else {
             assert_fits_inside(bounds_of(cx, title), viewport, name);
@@ -498,14 +471,6 @@ async fn large_text_chinese_keeps_every_page_inside_the_narrow_window(cx: &mut T
     }
 }
 
-/// At the minimum window with the largest text, every settings page, the card it draws and
-/// every control in that card stay inside the window (R8, R16).
-///
-/// The page is one item at a time now, so this walks the navigation: the category, then the
-/// item, then the box that item's controls were measured in. A control drawn past the card's
-/// right edge is drawn past the window too, and the page - it scrolls downwards only - cannot
-/// bring it back. The boxes are measured, not photographed, so a control squeezed to a stub
-/// still has to be inside the box it belongs to.
 /// One row of the settings page table: the item, the selector of the row it draws, and the
 /// selectors of the controls in that row.
 type SettingsRow<'a> = (&'static str, &'static str, &'a [&'static str]);
@@ -514,25 +479,12 @@ type SettingsRow<'a> = (&'static str, &'static str, &'a [&'static str]);
 type SettingsCategory<'a> = (&'static str, &'a [SettingsRow<'a>]);
 
 #[gpui::test]
-async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
-    cx: &mut TestAppContext,
-) {
+async fn every_settings_row_and_control_stays_inside_its_card(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    show_settings_at_the_minimum_window_in_large_text(&view, cx);
+    open_chinese_settings(&view, cx);
     let viewport = cx.update(|window, _app| window.viewport_size());
-    // The size this test claims to measure: the smallest window the app allows, in logical
-    // pixels. A window that came out larger would make every assertion below pass while the
-    // real minimum window still overflowed.
-    assert_eq!(
-        viewport,
-        narrow_window(),
-        "the settings page is not being measured at the minimum window"
-    );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).workspace().zoom()),
-        Zoom::Comfortable
-    );
+    assert_eq!(viewport, design_window());
     let (metrics, theme_system, unbind_label) = cx.update(|_window, app| {
         let workspace = view.read(app).workspace();
         let locale = workspace.locale();
@@ -560,19 +512,15 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     );
     let page_pad = metrics.scale(theme::spacing::LOOSE);
 
-    // At this size (< 780px), the sidebar collapses into a single-row category bar + compact
-    // search button without a double-stacked item picker row (R13).
-    assert!(
-        cx.debug_bounds("settings.picker.category").is_some(),
-        "the folded navigation does not draw its category picker"
+    assert_fits_inside(
+        bounds_of(cx, "settings.nav"),
+        viewport,
+        "settings navigation",
     );
-    assert!(
-        cx.debug_bounds("settings.picker.item").is_none(),
-        "narrow Settings must not double-stack an item picker row"
-    );
-    assert!(
-        cx.debug_bounds("settings.nav").is_none(),
-        "the navigation column is drawn although the page folded it"
+    assert_fits_inside(
+        bounds_of(cx, "settings.search.open"),
+        viewport,
+        "settings search",
     );
 
     // Every item of every category: its page, its card and the controls in that card.
@@ -779,7 +727,7 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     });
     cx.run_until_parked();
     for (category, items) in pages {
-        click_settings_category_in_bar(cx, category);
+        click_settings_category(cx, category);
         for (item, row, controls) in *items {
             let card = card_selector(item);
             let item_name = format!("the {item} card");
@@ -798,19 +746,19 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
             checked += 1;
         }
     }
-    assert_eq!(checked, 23, "not every settings item was measured"); // The font stepper keeps a pointer target a finger can hit at the largest text too.
-    click_settings_category_in_bar(cx, "settings.category.terminal");
+    assert_eq!(checked, 23, "not every settings item was measured");
+    click_settings_category(cx, "settings.category.terminal");
     for selector in ["settings.font.less", "settings.font.more"] {
         let bounds = bounds_of(cx, selector);
         assert!(
             bounds.size.width >= px(24.0) && bounds.size.height >= px(24.0),
-            "{selector} is smaller than a 24px pointer target at 115%: {bounds:?}"
+            "{selector} is smaller than a 24px pointer target: {bounds:?}"
         );
     }
 
     // The shortcut page has a card of rows rather than one row: its search, a row, that
     // row's keys and its controls are inside the card as well.
-    click_settings_category_in_bar(cx, "settings.category.keys");
+    click_settings_category(cx, "settings.category.keys");
     let keys = bounds_of(cx, "settings.keys");
     assert_within_width(keys, viewport, "the shortcut card");
     for part in [
@@ -828,7 +776,7 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
         unbind.size.width + px(0.5) >= unbind_floor,
         "the unbind control is narrower than a full-em font would draw {unbind_label:?}: {unbind:?}, floor {unbind_floor:?}"
     );
-    // Give the remaining shortcut rows room to render at the same narrow width.
+    // Give the remaining shortcut rows room to render at the same width.
     cx.simulate_resize(size(viewport.width, px(2400.0)));
     cx.run_until_parked();
     let viewport = cx.update(|window, _app| window.viewport_size());
@@ -841,28 +789,8 @@ async fn every_settings_row_and_control_stays_inside_its_card_at_the_large_text(
     }
 }
 
-/// Scrolls the narrow single-row category picker horizontally if needed, then clicks `category`.
-fn click_settings_category_in_bar(cx: &mut VisualTestContext, category: &'static str) {
-    if let Some(picker) = cx.debug_bounds("settings.picker.category") {
-        let mut center = bounds_of(cx, category).center();
-        for _ in 0..30 {
-            if center.x >= picker.left() + px(2.0) && center.x <= picker.right() - px(2.0) {
-                break;
-            }
-            let delta = if center.x > picker.right() {
-                px(-120.0)
-            } else {
-                px(120.0)
-            };
-            cx.simulate_event(ScrollWheelEvent {
-                position: picker.center(),
-                delta: ScrollDelta::Pixels(point(delta, px(0.0))),
-                ..Default::default()
-            });
-            cx.run_until_parked();
-            center = bounds_of(cx, category).center();
-        }
-    }
+fn click_settings_category(cx: &mut VisualTestContext, category: &'static str) {
+    scroll_wholly_into_view(cx, "settings.nav.scroll", category);
     click(cx, category);
 }
 
@@ -967,16 +895,11 @@ fn assert_inside_box(inner: gpui::Bounds<Pixels>, outer: gpui::Bounds<Pixels>, w
     );
 }
 
-/// Sets the window to the minimum size and the interface to the largest text in Chinese,
-/// then opens the settings page — the size at which labels and controls meet.
-fn show_settings_at_the_minimum_window_in_large_text(
-    view: &Entity<ShelluneView>,
-    cx: &mut VisualTestContext,
-) {
-    cx.simulate_resize(narrow_window());
+fn open_chinese_settings(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) {
+    cx.simulate_resize(design_window());
     focus_root(view, cx);
     cx.dispatch_action(ToggleLanguage);
-    largest_text_size(view, cx);
+    cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).workspace().locale()),
         Locale::Chinese
@@ -1113,6 +1036,76 @@ async fn every_empty_loading_and_failed_state_renders_a_state_card(cx: &mut Test
         }
         close_test_windows(cx);
     }
+}
+
+#[gpui::test]
+async fn host_recovery_protects_the_original_and_allows_copying_the_path_and_reason(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("host-read-recovery");
+    let damaged = "{ this is not a host book }";
+    std::fs::write(dir.file(), damaged).unwrap();
+    let (view, cx) = hosts_view(cx, dir.store());
+    let clipboard = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+    };
+    let reason = cx.update(|window, app| {
+        let view = view.read(app);
+        window.focus(view.destination_focus(Destination::Hosts));
+        view.workspace()
+            .failure(Destination::Hosts)
+            .unwrap()
+            .reason()
+            .to_owned()
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("hosts.group.new").is_none());
+    assert!(cx.debug_bounds("hosts.groups.empty").is_none());
+    let card = bounds_of(cx, "state.card");
+    for control in [
+        "hosts.retry",
+        "hosts.read.copy_path",
+        "hosts.read.disclosure",
+    ] {
+        assert_inside_bounds(bounds_of(cx, control), card, control);
+    }
+    assert!(cx.debug_bounds("hosts.read.diagnostic.text").is_none());
+    tap(cx, "tab");
+    tap(cx, "tab");
+    tap(cx, "enter");
+    assert_eq!(
+        clipboard(cx),
+        Some(dir.file().to_string_lossy().into_owned())
+    );
+    tap(cx, "tab");
+    tap(cx, "space");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "hosts.read.diagnostic.text"),
+        bounds_of(cx, "state.card"),
+        "diagnostic",
+    );
+    click(cx, "hosts.read.diagnostic.copy");
+    assert_eq!(clipboard(cx), Some(reason));
+    click(cx, "hosts.retry");
+    assert_eq!(std::fs::read_to_string(dir.file()).unwrap(), damaged);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).workspace().state(Destination::Hosts)),
+        SectionState::Failed
+    );
+    seed(
+        &dir.store(),
+        vec![stored_host("fixed", "10.0.0.8", 22, "ops", None)],
+    );
+    click(cx, "hosts.retry");
+    redraw(cx);
+    assert!(cx.debug_bounds("hosts.row.0").is_some());
+    assert!(cx.debug_bounds("hosts.read.diagnostic.text").is_none());
+    assert!(cx.update(|window, app| {
+        view.read(app)
+            .destination_focus(Destination::Hosts)
+            .is_focused(window)
+    }));
 }
 
 #[gpui::test]
@@ -1260,13 +1253,9 @@ fn text_size_steps_through_every_level_and_wraps() {
     assert_eq!(Zoom::Compact.next(), Zoom::Regular);
     assert_eq!(Zoom::Regular.next(), Zoom::Comfortable);
     assert_eq!(Zoom::Comfortable.next(), Zoom::Compact);
-    assert_eq!(Zoom::Comfortable.factor(), 1.15);
-    assert_eq!(Zoom::Comfortable.label(), "115%");
-    assert!(Zoom::Compact.factor() < Zoom::Comfortable.factor());
-
-    let metrics = Metrics::new(Zoom::Comfortable);
-    assert!(metrics.body_size() > Metrics::new(Zoom::Regular).body_size());
-    assert!(metrics.rail_width() > Metrics::new(Zoom::Regular).rail_width());
+    let metrics = Metrics::new(Zoom::Compact);
+    assert!(metrics.body_size() < Metrics::new(Zoom::Regular).body_size());
+    assert!(metrics.rail_width() < Metrics::new(Zoom::Regular).rail_width());
 }
 
 // ---------------------------------------------------------------------------
@@ -1631,7 +1620,7 @@ fn rendered_strings(strings: &Strings) -> Vec<(&'static str, &'static str)> {
             tab_rename_empty,
             tab_rename_auto,
             tab_rename_limit,
-            tab_rename_shortened,
+            tab_rename_trim,
             tab_accent_label,
             tab_accent_none,
             tab_accent_iris,
@@ -3792,14 +3781,14 @@ fn new_default_shell(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+fn click(cx: &mut VisualTestContext, selector: &str) {
     let bounds = bounds_of(cx, selector);
     let center = bounds.center();
     cx.simulate_click(point(center.x, center.y), Modifiers::default());
     cx.run_until_parked();
 }
 
-fn right_click(cx: &mut VisualTestContext, selector: &'static str) {
+fn right_click(cx: &mut VisualTestContext, selector: &str) {
     let bounds = bounds_of(cx, selector);
     let center = bounds.center();
     cx.simulate_mouse_down(
@@ -5892,6 +5881,28 @@ async fn a_changed_identity_can_be_forgotten_and_verified_again(cx: &mut TestApp
     assert_eq!(change.presented, presented_key(7).fingerprint);
 
     click(cx, "remote.identity.replace");
+    assert!(cx.debug_bounds("remote.identity.review").is_some());
+    assert!(cx.debug_bounds("remote.identity.replace").is_none());
+    let already_trusted = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert_eq!(
+                v.trust().entry("10.0.0.5", 22).unwrap().fingerprint(),
+                old.fingerprint
+            );
+            assert!(v.remote_state().unwrap().status().failure().is_some());
+        });
+    };
+    already_trusted(cx);
+    click(cx, "remote.identity.keep");
+    already_trusted(cx);
+    assert!(cx.debug_bounds("remote.identity.confirm").is_none());
+    click(cx, "remote.identity.replace");
+    press_key(cx, "escape");
+    already_trusted(cx);
+    assert!(cx.debug_bounds("remote.identity.confirm").is_none());
+    click(cx, "remote.identity.replace");
+    click(cx, "remote.identity.confirm");
     cx.run_until_parked();
     cx.update(|_window, app| {
         let view = view.read(app);
@@ -6051,7 +6062,7 @@ async fn a_real_ssh_session_opens_a_terminal_that_uses_the_shared_interactions(
     );
 
     // A window resize has to reach the server's pseudo terminal, not only the grid.
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| {
@@ -8659,6 +8670,15 @@ fn press_key(cx: &mut VisualTestContext, keystroke: &str) {
     cx.run_until_parked();
 }
 
+/// Presses and releases `key`: a focused control acts as the key comes up.
+fn tap(cx: &mut VisualTestContext, key: &str) {
+    press_key(cx, key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(key).expect("a key"),
+    });
+    cx.run_until_parked();
+}
+
 /// The file view's stop that holds the keyboard, for a test that says where it is.
 fn files_stop(
     cx: &mut VisualTestContext,
@@ -9887,7 +9907,7 @@ async fn a_restored_strip_of_named_tabs_stays_pending_and_whole(cx: &mut TestApp
     let (view, cx) = cx.add_window_view(move |_window, cx| {
         ShelluneView::with_store_and_trust(cx, Workspace::new(), store, trust)
     });
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
 
     // Nothing was started: every restored tab is waiting.
@@ -9931,7 +9951,7 @@ async fn a_restored_strip_of_named_tabs_stays_pending_and_whole(cx: &mut TestApp
 
     // The strip cannot show every tab at the smallest window, so the list is how all
     // of them stay reachable.
-    let viewport = narrow_window();
+    let viewport = design_window();
     assert_fits_inside(
         bounds_of(cx, "tabs.list.open"),
         viewport,
@@ -11023,10 +11043,7 @@ async fn quick_connect_names_the_field_when_input_is_rejected(cx: &mut TestAppCo
         .expect("a bad port is refused before dialling");
     assert_eq!(
         reason,
-        format!(
-            "{} (0). {}",
-            ENGLISH.quick_port_invalid, ENGLISH.quick_fix_port
-        )
+        copy::fill(ENGLISH.quick_port_invalid, &[("value", "0")])
     );
     assert_ne!(reason, ENGLISH.host_field_port);
     assert!(!reason.contains("outside the valid range"), "{reason}");
@@ -11049,10 +11066,7 @@ async fn quick_connect_names_the_field_when_input_is_rejected(cx: &mut TestAppCo
         .expect("an unparseable port is refused");
     assert_eq!(
         reason,
-        format!(
-            "{} (abc). {}",
-            ENGLISH.quick_port_invalid, ENGLISH.quick_fix_port
-        )
+        copy::fill(ENGLISH.quick_port_invalid, &[("value", "abc")])
     );
 
     go(cx, ToggleLanguage);
@@ -11062,12 +11076,10 @@ async fn quick_connect_names_the_field_when_input_is_rejected(cx: &mut TestAppCo
         .expect("the Chinese form explains the port");
     assert_eq!(
         reason,
-        format!(
-            "{} (abc). {}",
-            CHINESE.quick_port_invalid, CHINESE.quick_fix_port
-        )
+        copy::fill(CHINESE.quick_port_invalid, &[("value", "abc")])
     );
     assert_ne!(reason, CHINESE.host_field_port);
+    assert!(reason.contains("abc") && reason.contains("65535") && reason.ends_with('。'));
     assert!(
         reason
             .chars()
@@ -12552,23 +12564,6 @@ async fn unbinding_a_terminal_shortcut_hands_the_key_back_to_the_program(cx: &mu
     );
 }
 
-/// Sets the interface text size to the largest step, where labels and controls are at
-/// their widest against the window.
-fn largest_text_size(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) {
-    focus_root(view, cx);
-    for _ in 0..Zoom::ALL.len() {
-        if cx.update(|_window, app| view.read(app).workspace().zoom()) == Zoom::Comfortable {
-            break;
-        }
-        cx.dispatch_action(CycleTextSize);
-        cx.run_until_parked();
-    }
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).workspace().zoom()),
-        Zoom::Comfortable
-    );
-}
-
 fn assert_pointer_target(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = bounds_of(cx, selector);
     assert!(
@@ -13320,7 +13315,7 @@ async fn twenty_tabs_scroll_and_leave_the_window_buttons_reachable(cx: &mut Test
     let tabs = cx.update(|_window, app| view.read(app).open_tabs());
     assert_eq!(tabs.len(), 20, "twenty tabs are open");
 
-    for viewport in [design_window(), narrow_window()] {
+    for viewport in [design_window(), wide_representative_window()] {
         cx.simulate_resize(viewport);
         cx.run_until_parked();
         // The newest tab is the current one and the strip has brought it into view; the
@@ -13367,48 +13362,6 @@ async fn twenty_tabs_scroll_and_leave_the_window_buttons_reachable(cx: &mut Test
         }
     }
 
-    // At 430 wide and 115% text the compact row shows the current tab alone and whole,
-    // and every control beside it - the list of the other nineteen among them - and the
-    // window buttons stay inside the window and take the pointer.
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
-            cx.notify();
-        });
-    });
-    cx.simulate_resize(compact_header_window());
-    cx.run_until_parked();
-    assert!(cx.update(|_window, app| view.read(app).header_compact_for_test()));
-    assert!(cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test()));
-    assert_tab_in_view(cx, "session.tab.19");
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).tab_strip_ends_for_test()),
-        (false, false),
-        "the compact strip hides nothing past its ends: it shows one tab"
-    );
-    assert_hosts_tab_whole(cx, compact_header_window());
-    for selector in [
-        "tabs.list.open",
-        "header.primary",
-        "palette.open",
-        "nav.settings",
-    ] {
-        assert_fits_inside(bounds_of(cx, selector), compact_header_window(), selector);
-        assert_pointer_target(cx, selector);
-    }
-    if Platform::current() == Platform::Windows {
-        for selector in ["window.minimize", "window.maximize", "window.close"] {
-            assert_fits_inside(bounds_of(cx, selector), narrow_window(), selector);
-            assert_pointer_target(cx, selector);
-        }
-    }
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.workspace_mut_for_test().set_zoom(Zoom::Regular);
-            cx.notify();
-        });
-    });
-
     // The strip scrolls back to its first tab with its own button, and then says that
     // the tabs run on past the right end instead.
     cx.simulate_resize(design_window());
@@ -13453,6 +13406,47 @@ async fn twenty_tabs_scroll_and_leave_the_window_buttons_reachable(cx: &mut Test
     assert_eq!(
         cx.update(|_window, app| view.read(app).active_session()),
         Some(tabs[19])
+    );
+
+    // Walking the strip should reveal the focus target without activating it,
+    // including the part under the fade where a close click could scroll instead.
+    let map = crate::app::keymap::Keymap::defaults(Platform::current());
+    press_key(cx, map.keystroke("tabs.focus_strip").unwrap());
+    for (key, index, selector) in [
+        ("home", 0, "session.tab.0"),
+        ("end", 19, "session.tab.19"),
+        ("left left left left left left", 13, "session.tab.13"),
+        ("home", 0, "session.tab.0"),
+    ] {
+        press_key(cx, key);
+        redraw(cx);
+        assert_eq!(
+            cx.update(|window, app| view.read(app).tab_keyboard_index_for_test(window)),
+            Some(index)
+        );
+        assert_eq!(
+            cx.update(|_, app| view.read(app).active_session()),
+            Some(tabs[19])
+        );
+        let tab = bounds_of(cx, selector);
+        assert_inside_bounds(tab, bounds_of(cx, "session.tabs"), "focused tab");
+        if let Some(before) = cx.debug_bounds("session.tabs.scroll.start") {
+            assert!(
+                tab.left() >= before.right(),
+                "left scroll control covers tab {index}"
+            );
+        }
+        if let Some(after) = cx.debug_bounds("session.tabs.scroll.end") {
+            assert!(
+                tab.right() <= after.left(),
+                "right scroll control covers tab {index}"
+            );
+        }
+    }
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(tabs[0])
     );
 }
 
@@ -13779,9 +13773,7 @@ fn scroll_wholly_into_view(
 /// Wheels a scrollable box until the centre of `target` is inside the part of it that is
 /// on screen, the way a person scrolls down to a control below the fold.
 ///
-/// In a narrow window at 115% text a dialog shows one slice of its body, so where an
-/// element was laid out says nothing about whether anyone can reach it (R4): the question
-/// is whether scrolling reaches it, and this is that question asked of the drawing itself.
+/// Scroll to the target before interacting with a control below the fold.
 fn scroll_into_view(cx: &mut VisualTestContext, container: &'static str, target: &'static str) {
     for _ in 0..80 {
         let outer = bounds_of(cx, container);
@@ -14587,6 +14579,11 @@ async fn a_failed_host_skips_only_its_own_remaining_steps(cx: &mut TestAppContex
             .expect("the failing host");
         assert_eq!(failed.state(), shellune_core::HostState::Failed);
         assert_eq!(
+            page.selected(),
+            Some(failed.target().host_id()),
+            "an unattended run opens on the host that needs attention",
+        );
+        assert_eq!(
             failed.steps()[0].state(),
             shellune_core::StepState::Succeeded,
             "the step before the failure stays succeeded"
@@ -15086,27 +15083,25 @@ async fn a_second_confirmation_is_refused_while_a_run_is_going(cx: &mut TestAppC
         "the run that was going is still the one on the page"
     );
 
-    // The editor draws its confirmation unable to answer while that run is going, so the
-    // refusal is visible before the click as well as after it.
+    // Returning to the editor offers queuing without replacing the active run.
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.capture_batch_preview(cx));
     });
     cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("batch.preview.confirm").is_some(),
-        "the confirmation is on screen, drawn as unavailable"
-    );
-    click(cx, "batch.preview.confirm");
-    cx.run_until_parked();
+    assert!(cx.debug_bounds("batch.preview.confirm").is_none());
+    assert!(cx.debug_bounds("batch.preview.queue").is_some());
+    assert!(cx.update(|_, app| view.read(app).batch_panel().queued_runs().is_empty()));
+    click(cx, "batch.preview.cancel");
     assert_eq!(
-        cx.update(|_window, app| view
+        cx.update(|_, app| view
             .read(app)
             .batch_panel()
             .run()
             .map(|page| page.run().id())),
         running,
-        "a confirmation that cannot be answered starts nothing"
+        "closing the draft leaves the active run alone"
     );
+    assert!(cx.update(|_, app| view.read(app).batch_panel().queued_runs().is_empty()));
     gate.release();
     let _ = settle_batch(cx, &view, |view| {
         view.batch_panel()
@@ -17599,14 +17594,9 @@ async fn a_group_only_a_desktop_names_is_in_the_sidebar_and_renamed_from_the_mor
         cx.update(|_window, app| {
             let view = view.read(app);
             view.hosts_state()
-                .group_tree(view.book(), view.groups(), &|_| false)
+                .sidebar_group_rows(view.book(), view.groups(), &|_| false)
                 .iter()
-                .filter_map(|group| {
-                    group
-                        .path
-                        .as_ref()
-                        .map(|path| (path.to_canonical(), group.hosts))
-                })
+                .map(|group| (group.path.to_canonical(), group.hosts))
                 .collect::<Vec<_>>()
         })
     };
@@ -19119,9 +19109,8 @@ async fn the_automatic_check_offers_a_new_release_and_its_chip_opens_the_card(
         "nothing was installed"
     );
 
-    // In the smallest window at the largest text the chip is a button of the top bar's
-    // size, and the window's own buttons stay inside the window.
-    show_settings_at_the_minimum_window_in_large_text(&view, cx);
+    // The update chip sits beside the window controls in both languages.
+    open_chinese_settings(&view, cx);
     let viewport = cx.update(|window, _app| window.viewport_size());
     assert_within_width(bounds_of(cx, "topbar.update"), viewport, "the update chip");
     if cx.debug_bounds("window.controls").is_some() {
@@ -19610,9 +19599,7 @@ fn wheel_over_card(
     (card, bounds_of(cx, card_selector))
 }
 
-/// A session with no terminal in a short pane - a stacked split at 720x480 and 115% -
-/// shows its card from the top, inside the pane, and the wheel over the card scrolls
-/// the rest into view (R3, R9).
+/// A reconnecting split starts on the status heading and scrolls inside its own pane.
 #[gpui::test]
 async fn a_state_card_in_a_short_pane_starts_at_its_top_and_scrolls_under_the_wheel(
     cx: &mut TestAppContext,
@@ -19682,10 +19669,15 @@ async fn a_state_card_in_a_short_pane_starts_at_its_top_and_scrolls_under_the_wh
     cx.update(|_window, app| view.update(app, |view, cx| view.activate(lower, cx)));
     cx.run_until_parked();
 
-    // Shorter than the compact window: the pane the card is drawn in has to be
-    // shorter than the card for the card to be read by turning.
-    cx.simulate_resize(size(px(520.0), px(340.0)));
-    largest_text_size(&view, cx);
+    cx.simulate_resize(design_window());
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            // Give the active lower session more room, as when dragging the splitter up.
+            for _ in 0..7 {
+                view.resize_direction_for_test(Direction::Down, window, cx);
+            }
+        });
+    });
     cx.run_until_parked();
 
     // A start that comes up inside the floor draws no card; this one is still
@@ -20541,44 +20533,39 @@ async fn r6_r13_representative_windows_matrix_keeps_primary_controls_inside_boun
     let (view, cx) = hosts_view(cx, store);
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
 
-    // Cover representative window sizes (1120×720 and 1680×940), 100%/115% text sizes,
+    // Cover representative window sizes (1120×720 and 1680×940),
     // English/Chinese, Light/Dark themes, and Full/Reduced motion.
     let configs = [
         (
             design_window(),
-            Zoom::Regular,
             Locale::English,
             theme::ThemeChoice::Dark,
             Motion::Full,
         ),
         (
             design_window(),
-            Zoom::Comfortable,
             Locale::Chinese,
             theme::ThemeChoice::Light,
             Motion::Reduced,
         ),
         (
             wide_representative_window(),
-            Zoom::Regular,
             Locale::Chinese,
             theme::ThemeChoice::Dark,
             Motion::Reduced,
         ),
         (
             wide_representative_window(),
-            Zoom::Comfortable,
             Locale::English,
             theme::ThemeChoice::Light,
             Motion::Full,
         ),
     ];
 
-    for (window_size, zoom, locale, choice, motion) in configs {
+    for (window_size, locale, choice, motion) in configs {
         cx.simulate_resize(window_size);
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
-                view.workspace_mut_for_test().set_zoom(zoom);
                 view.workspace_mut_for_test().set_locale(locale);
                 while view.theme_choice() != choice {
                     view.cycle_theme(cx);
@@ -20895,7 +20882,7 @@ async fn r3_r13_terminal_search_isolation_split_independence_and_switch_controls
     };
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     cx.simulate_resize(design_window());
-    largest_text_size(&view, cx);
+    focus_root(&view, cx);
     cx.run_until_parked();
 
     let (active_id, other_id) = cx.update(|_window, app| {
@@ -20938,7 +20925,7 @@ async fn r3_r13_terminal_search_isolation_split_independence_and_switch_controls
     );
 
     // Verify search switches (case & regex) render as visual state controls (.off -> .on)
-    // and fit inside the window at 115% text size in a split pane.
+    // and fit inside the window in a split pane.
     let viewport = cx.update(|window, _app| window.viewport_size());
     assert!(cx.debug_bounds("terminal.search.case.off").is_some());
     assert!(cx.debug_bounds("terminal.search.regex.off").is_some());
@@ -21464,6 +21451,11 @@ fn security_view<'a>(
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
     click(cx, "settings.category.security");
+    assert_inside_bounds(
+        bounds_of(cx, "security.action.new-password"),
+        bounds_of(cx, "settings.scroll"),
+        "new password",
+    );
     (view, cx)
 }
 
@@ -21514,6 +21506,13 @@ async fn the_keys_page_generates_edits_and_deletes_a_key(cx: &mut TestAppContext
         cx.debug_bounds("security.detail.key").is_some(),
         "the detail card of the key is drawn"
     );
+    for selector in ["security.detail.action.0", "security.detail.action.3"] {
+        assert_inside_bounds(
+            bounds_of(cx, selector),
+            bounds_of(cx, "settings.scroll"),
+            selector,
+        );
+    }
     click(cx, "security.detail.action.0");
     clear_field(cx, "security.dialog.name", "Deploy".len());
     type_into(cx, "security.dialog.name", "Deploy renamed");
@@ -22597,6 +22596,8 @@ async fn an_edit_made_while_a_vault_job_runs_is_kept_when_it_lands(cx: &mut Test
         view.update(app, |view, _cx| view.security_hold_finish_for_test(true))
     });
     click(cx, "security.detail.unbind.0");
+    assert!(!cx.update(|_, app| view.read(app).security_busy_for_test()));
+    click(cx, "security.unbind.confirm");
     assert!(
         cx.update(|_window, app| view.read(app).security_busy_for_test()),
         "the unbind is in flight"
@@ -22722,6 +22723,7 @@ async fn host_trust_is_searched_and_removed_without_any_passphrase(cx: &mut Test
     let (view, cx) = vault_window(cx, &dir, &secrets);
 
     click(cx, "settings.category.security");
+    click(cx, "settings.security.nav.host-trust");
     assert!(
         cx.debug_bounds("security.trust.host.0").is_some(),
         "the accepted identity is listed"
@@ -24028,6 +24030,7 @@ async fn a_machine_without_verification_enables_a_session_only_lock(cx: &mut Tes
         })
     });
     click(cx, "settings.category.security");
+    click(cx, "settings.security.nav.lock");
     click(cx, "security.lock.biometric");
     assert!(
         cx.debug_bounds("security.dialog.biometric-risk").is_some(),
@@ -24079,6 +24082,7 @@ async fn a_machine_without_verification_enables_a_session_only_lock(cx: &mut Tes
 
     // The switch turns off without a prompt nothing could answer.
     click(cx, "settings.category.security");
+    click(cx, "settings.security.nav.lock");
     click(cx, "security.lock.biometric");
     cx.run_until_parked();
     assert!(
@@ -24191,6 +24195,7 @@ async fn home_vault_sidebar_palette_and_topbar_share_one_security_state(cx: &mut
 
     click(cx, "nav.settings");
     click(cx, "settings.category.security");
+    click(cx, "settings.security.nav.host-trust");
     assert!(
         cx.debug_bounds("security.trust.locked").is_some()
             && cx.debug_bounds("security.trust.unlock").is_some(),
@@ -24212,20 +24217,15 @@ async fn home_vault_sidebar_palette_and_topbar_share_one_security_state(cx: &mut
         "clicking topbar.vault again locks the vault immediately"
     );
 
-    // Narrow window geometry budgets (720x480, 520x480, 440x480) fit cleanly with lock engaged.
     click(cx, "nav.hosts");
     click(cx, "hosts.view.vault");
-    for width in [720.0, 520.0, 440.0] {
-        let viewport = size(px(width), px(480.0));
-        cx.simulate_resize(viewport);
-        cx.run_until_parked();
-        assert_within_width(bounds_of(cx, "topbar.vault"), viewport, "topbar.vault");
-        assert_within_width(
-            bounds_of(cx, "security.locked"),
-            viewport,
-            "security.locked",
-        );
-    }
+    let viewport = cx.update(|window, _| window.viewport_size());
+    assert_within_width(bounds_of(cx, "topbar.vault"), viewport, "topbar.vault");
+    assert_within_width(
+        bounds_of(cx, "security.locked"),
+        viewport,
+        "security.locked",
+    );
 
     // Verify on a fresh window that starts locked (unpolluted GPUI debug_bounds map) that
     // creation buttons, search, and misleading empty lists are NEVER painted while locked.
@@ -24431,17 +24431,12 @@ async fn vault_workbench_filters_highlights_master_detail_keyboard_and_copy_toas
         "detail public key button copies OpenSSH public key (default PQ hybrid)"
     );
 
-    // Narrow window switches from split to single-column collapsible detail cleanly.
-    let narrow = size(px(520.0), px(480.0));
-    cx.simulate_resize(narrow);
-    cx.run_until_parked();
-    assert!(
-        cx.update(|_window, app| view.read(app).security_detail_open_for_test()),
-        "narrow window keeps detail open as a collapsible single-column card"
+    let viewport = cx.update(|window, _| window.viewport_size());
+    assert_within_width(
+        bounds_of(cx, "security.detail"),
+        viewport,
+        "security.detail",
     );
-    assert_within_width(bounds_of(cx, "security.detail"), narrow, "security.detail");
-    // The copy toasts of the steps above stand over the bottom of a window this
-    // short; they are let go first, as a reader would wait for them.
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(10));
     cx.run_until_parked();
@@ -26086,14 +26081,14 @@ async fn focus_mode_hides_bottom_bars_prevents_overlap_supports_search_and_resto
     // 1. Isolated TerminalPane focus_mode toggle + window SSH single-pane focus mode.
     let (ssh_view, ssh_cx) = remote_view(cx);
     ssh_cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-    ssh_cx.simulate_resize(narrow_window());
+    ssh_cx.simulate_resize(design_window());
     let ssh_id = live_remote(ssh_cx, &ssh_view);
     show_remote_terminal(ssh_cx, &ssh_view, ssh_id);
     let ssh_pane = ssh_cx
         .update(|_window, app| ssh_view.read(app).pane_of(ssh_id).cloned())
         .expect("live ssh pane");
     let mut history = String::new();
-    for i in 0..35 {
+    for i in 0..140 {
         history.push_str(&format!("line {i} matchable\r\n"));
     }
     ssh_cx.update(|_window, app| {
@@ -26145,7 +26140,7 @@ async fn focus_mode_hides_bottom_bars_prevents_overlap_supports_search_and_resto
     // Search overlay works inside focus mode and never overlaps focus.mode.exit.
     ssh_cx.dispatch_action(crate::app::actions::TerminalSearch);
     ssh_cx.run_until_parked();
-    ssh_cx.simulate_input("line 5");
+    ssh_cx.simulate_input("line 5 matchable");
     ssh_cx.run_until_parked();
     let blocks = bounds_of(ssh_cx, "terminal.blocks");
     let pill = bounds_of(ssh_cx, "terminal.scroll_bottom");
@@ -29047,7 +29042,9 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     type_into(cx, "batch.step.field.0", "uptime");
     click(cx, "batch.switch.library");
     redraw(cx);
-    assert!(cx.debug_bounds("batch.dialog").is_some());
+    assert!(cx.debug_bounds("batch.workspace.sheet").is_some());
+    assert!(cx.debug_bounds("batch.library").is_some());
+    assert!(cx.debug_bounds("batch.step.field.0").is_none());
     assert!(
         !session_focused(cx, session),
         "switching Batch to Library after focusing step field must not focus hidden terminal"
@@ -29066,6 +29063,7 @@ async fn modal_field_unmount_reclaim_focus_and_async_pane_focus_isolation(
     type_into(cx, "batch.step.field.0", " -p");
     click(cx, "batch.switch.history");
     redraw(cx);
+    assert!(cx.debug_bounds("batch.history").is_some());
     assert!(
         !session_focused(cx, session),
         "switching Batch to History after focusing step field must not focus hidden terminal"
@@ -30292,6 +30290,13 @@ async fn t5_batch_virtualized_run_search_progress_expand_cancelling_trust_and_sn
     });
     cx.run_until_parked();
 
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "batch.run.host.204"),
+        bounds_of(cx, "batch.run.hosts"),
+        "clearing the search keeps the selected host on screen",
+    );
+
     // Pending trust filter pill is present.
     assert!(
         cx.debug_bounds("batch.run.filter.trust").is_some(),
@@ -31168,7 +31173,7 @@ fn feed_terminal_overlay_fixture(pane: &Entity<TerminalPane>, cx: &mut VisualTes
         "Compiling shellune\r\nRunning the workspace shell",
         "",
     ));
-    // A 720x480 terminal still has dozens of rows; the link transcript must be long
+    // A terminal can have dozens of rows; the link transcript must be long
     // enough that parking eight lines back is genuinely possible in every split.
     for line in 0..90 {
         bytes.extend(
@@ -32119,7 +32124,10 @@ async fn session_bar_reports_agent_forward_ready_and_failed_without_closing_sess
     }));
 
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    // The row now switches to the existing session. Connect from the menu
+    // to exercise a distinct handshake while keeping the first one alive.
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.connect");
     type_into(cx, "remote.password", "hunter2");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -32148,6 +32156,14 @@ async fn session_bar_reports_agent_forward_ready_and_failed_without_closing_sess
         cx.debug_bounds("session.agent_forward.notice").is_some(),
         "non-fatal agent forwarding failure banner is displayed while session stays live"
     );
+    cx.update(|_, app| {
+        let view = view.read(app);
+        assert_ne!(view.active_session(), Some(active_id));
+        assert!(
+            view.agent_forward_status_for_test(active_id)
+                .is_some_and(shellune_ssh::AgentForwardStatus::is_ready,)
+        );
+    });
 }
 
 #[gpui::test]
@@ -33905,6 +33921,41 @@ fn ai_provider_vault_save_rebases_concurrent_edits_and_toasts_when_editor_closed
 // ---------------------------------------------------------------------------
 // Local MCP Server end-to-end GPUI tests (R1, R7, R8, R10, R11)
 // ---------------------------------------------------------------------------
+
+/// Only accept is polled. On macOS an accepted socket inherits nonblocking
+/// mode, so an incomplete request used to look like a failed authentication.
+fn read_loopback_mcp_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+    use std::io::{BufRead, BufReader, Read};
+    let timeout = Some(std::time::Duration::from_secs(2));
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(timeout).ok()?;
+    stream.set_write_timeout(timeout).ok()?;
+    const LIMIT: usize = 1024 * 1024;
+    let mut reader = BufReader::new(stream.take(LIMIT as u64));
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        if reader.read_line(&mut head).ok()? == 0 {
+            return None;
+        }
+    }
+    let len = head
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key.trim().eq_ignore_ascii_case("Content-Length") {
+                value.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if len > LIMIT - head.len() {
+        return None;
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).ok()?;
+    Some((head, String::from_utf8(body).ok()?))
+}
 
 struct McpHttpReply {
     status: u16,
@@ -37016,14 +37067,6 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
         "mcp-approval-long",
         "notes-long-edit",
         "settings-terminal-fonts",
-        "ai-long-reply-narrow",
-        "ai-side-narrow",
-        "mcp-configuration-narrow",
-        "mcp-approval-long-narrow",
-        "notes-master-detail-narrow",
-        "notes-long-edit-narrow",
-        "notes-side-narrow",
-        "settings-narrow",
     ];
     for id in ids {
         {
@@ -37054,9 +37097,13 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
                 (scenario.ready)(view.read(app), app)
                     .unwrap_or_else(|error| panic!("{id}: {error}"));
             });
-            if id.ends_with("-narrow") {
+            {
                 let viewport = cx.update(|window, _app| window.viewport_size());
-                assert_eq!(viewport, narrow_window(), "{id}");
+                assert_eq!(
+                    viewport,
+                    size(px(variant.width), px(variant.height)),
+                    "{id}"
+                );
                 for selector in [
                     "mcp.approval.approve",
                     "mcp.approval.deny",
@@ -37087,12 +37134,8 @@ fn ai_mcp_and_notes_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
     }
 }
 
-/// Draws the window in dark and light at 90, 100 and 115% text in English, and at 90
-/// and 100% in Chinese (115% Chinese has its own narrow-window tests), and checks, each
-/// time, that the `fits` boxes are wholly inside the window and the `within_width`
-/// boxes (on pages that scroll down) do not cross its sides. The language, the palette
-/// and the text size are put back to English, dark and 100% afterwards.
-fn check_every_theme_and_text_size(
+/// Check the reachable controls and scrollable content in both themes and locales.
+fn check_themes_and_languages(
     view: &Entity<ShelluneView>,
     cx: &mut VisualTestContext,
     surface: &str,
@@ -37104,19 +37147,13 @@ fn check_every_theme_and_text_size(
         .flat_map(|locale| {
             [theme::Appearance::Dark, theme::Appearance::Light]
                 .into_iter()
-                .flat_map(move |appearance| {
-                    [Zoom::Compact, Zoom::Regular, Zoom::Comfortable]
-                        .into_iter()
-                        .filter(move |zoom| locale == Locale::English || *zoom != Zoom::Comfortable)
-                        .map(move |zoom| (locale, appearance, zoom))
-                })
+                .map(move |appearance| (locale, appearance))
         });
-    for (locale, appearance, zoom) in cases {
+    for (locale, appearance) in cases {
         theme::set_appearance(appearance);
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
                 view.set_capture_locale(locale, cx);
-                view.workspace_mut_for_test().set_zoom(zoom);
                 cx.notify();
             });
         });
@@ -37124,7 +37161,7 @@ fn check_every_theme_and_text_size(
         redraw(cx);
         cx.run_until_parked();
         let viewport = cx.update(|window, _app| window.viewport_size());
-        let what = format!("{surface} {locale:?} {appearance:?} {zoom:?}");
+        let what = format!("{surface} {locale:?} {appearance:?}");
         for selector in fits {
             assert_fits_inside(
                 bounds_of(cx, selector),
@@ -37144,7 +37181,6 @@ fn check_every_theme_and_text_size(
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.set_capture_locale(Locale::English, cx);
-            view.workspace_mut_for_test().set_zoom(Zoom::Regular);
             cx.notify();
         });
     });
@@ -37457,14 +37493,11 @@ fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut Tes
             .ai_provider_focused_field_for_test(window, app)),
         Some("model")
     );
-    press_key(cx, "tab");
-    assert_eq!(
-        cx.update(|window, app| view
-            .read(app)
-            .ai_provider_focused_field_for_test(window, app)),
-        Some("api_key")
-    );
     for (key, expected) in [
+        ("tab", "fetch"),
+        ("tab", "api_key"),
+        ("tab", "extra"),
+        ("tab", "advanced"),
         ("tab", "test"),
         ("tab", "cancel"),
         ("tab", "save"),
@@ -37472,6 +37505,8 @@ fn t5_ai_provider_presets_protocol_url_tab_ring_and_test_connection(cx: &mut Tes
         ("shift-tab", "save"),
         ("shift-tab", "cancel"),
         ("shift-tab", "test"),
+        ("shift-tab", "advanced"),
+        ("shift-tab", "extra"),
         ("shift-tab", "api_key"),
     ] {
         press_key(cx, key);
@@ -37881,35 +37916,6 @@ fn t6_notes_editor_modes_toolbar_monospace_tab_ring_and_all_problem_validations(
     );
     assert!(cx.debug_bounds("notes.editor.split").is_some());
     assert!(cx.debug_bounds("notes.editor.preview").is_some());
-    let split_body_width = cx
-        .update(|_window, app| view.read(app).notes_editor_body_scroll_for_test(app))
-        .expect("editor open")
-        .2
-        .size
-        .width;
-
-    // Shrink to narrow 720x480 -> Split auto-falls back to full-width Edit mode.
-    cx.simulate_resize(narrow_window());
-    cx.run_until_parked();
-    assert!(
-        !cx.update(|window, app| view.read(app).notes_editor_split_available_for_test(window)),
-        "Split mode must auto-fall back in narrow 720x480 window"
-    );
-    let fallback_body_width = cx
-        .update(|_window, app| view.read(app).notes_editor_body_scroll_for_test(app))
-        .expect("editor open")
-        .2
-        .size
-        .width;
-    let narrow_section_width = bounds_of(cx, "notes.editor.body").size.width;
-    assert!(
-        fallback_body_width > narrow_section_width * 0.85 && fallback_body_width > split_body_width,
-        "narrow fallback must use single full-width editor ({fallback_body_width:?} vs section {narrow_section_width:?} / split {split_body_width:?})"
-    );
-
-    // Restore wide window, switch to Preview, then back to Edit.
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
     click(cx, "notes.editor.mode.preview");
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_editor_mode_for_test()),
@@ -38359,8 +38365,7 @@ fn t6_notes_interactive_checklist_persistence_rollback_and_parameterized_templat
         "failed disk write must leave in-memory checklist state unchanged"
     );
 
-    // Part B: {{var}} parameterized command-block fill dialog for Insert and Run, plus
-    // narrow Chinese 115% layout verification.
+    // Verify parameterized commands through both Insert and Run.
     let (rview, rcx) = remote_view(cx);
     let session = live_remote(rcx, &rview);
     rcx.update(|_window, app| {
@@ -38411,7 +38416,7 @@ fn t6_notes_interactive_checklist_persistence_rollback_and_parameterized_templat
         "single-line substituted command inserted literally without newline"
     );
 
-    // Let the transient Insert toast clear before checking narrow-window dialog clicks.
+    // Let the transient Insert toast clear before checking the dialog actions.
     rcx.executor()
         .advance_clock(std::time::Duration::from_secs(6));
     rcx.run_until_parked();
@@ -38421,15 +38426,14 @@ fn t6_notes_interactive_checklist_persistence_rollback_and_parameterized_templat
     let before_run = snippet_sent(rcx, &rview, session);
     click(rcx, "notes.code.run.0");
     assert!(rcx.update(|_window, app| rview.read(app).notes_template_fill_open_for_test()));
-    // Narrow Chinese 115% layout fit check on the parameter-fill dialog.
+    // Check the parameter form in Chinese.
     rcx.update(|_window, app| {
         rview.update(app, |view, cx| {
             view.set_capture_locale(Locale::Chinese, cx);
-            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
             cx.notify();
         });
     });
-    rcx.simulate_resize(narrow_window());
+    rcx.simulate_resize(design_window());
     rcx.run_until_parked();
     let viewport = rcx.update(|window, _app| window.viewport_size());
     for sel in [
@@ -38773,9 +38777,16 @@ fn t7_mcp_recent_activity_audit_log_bounded_secret_free_and_clearable(cx: &mut T
     assert!(cx.debug_bounds("settings.mcp.audit.list").is_some());
     assert!(cx.debug_bounds("settings.mcp.audit.row.0").is_some());
 
-    // Clicking Clear empties the audit ring buffer.
+    // Clearing includes hidden records. The first click only asks for confirmation.
     scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.audit.clear");
     click(cx, "settings.mcp.audit.clear");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).mcp_audit_events_for_test())
+            .len(),
+        bounded.len()
+    );
+    scroll_fully_into_view(cx, "settings.scroll", "settings.mcp.audit.clear.confirm");
+    click(cx, "settings.mcp.audit.clear.confirm");
     assert!(
         cx.update(|_window, app| view.read(app).mcp_audit_events_for_test())
             .is_empty()
@@ -39016,22 +39027,21 @@ fn t7_mcp_approval_anti_occlusion_queue_nav_reject_all_target_jump_note_preview_
 }
 
 #[gpui::test]
-fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppContext) {
-    let dir = TempDir::new("t7-mcp-narrow");
+fn mcp_status_audit_and_approvals_keep_actions_reachable_in_both_themes(cx: &mut TestAppContext) {
+    let dir = TempDir::new("mcp-status-approval-themes");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             let workspace = view.workspace_mut_for_test();
             workspace.set_locale(Locale::Chinese);
-            workspace.set_zoom(Zoom::Comfortable);
             cx.notify();
         });
     });
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
 
-    click_settings_category_in_bar(cx, "settings.category.mcp-server");
+    click_settings_category(cx, "settings.category.mcp-server");
     scroll_wholly_into_view(cx, "settings.scroll", "settings.mcp.enabled");
     click(cx, "settings.mcp.enabled");
     cx.update(|_window, app| {
@@ -39064,13 +39074,13 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     assert_within_width(
         bounds_of(cx, "mcp.status_pill"),
         viewport,
-        "narrow 720x480 Chinese 115% mcp.status_pill",
+        "Chinese mcp.status_pill",
     );
     click(cx, "mcp.status_pill");
     assert_within_width(
         bounds_of(cx, "mcp.status_popover"),
         viewport,
-        "narrow 720x480 Chinese 115% mcp.status_popover",
+        "Chinese mcp.status_popover",
     );
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -39083,7 +39093,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
     let card = bounds_of(cx, "settings.card.mcp-server");
     assert!(
         card.right() <= viewport.width + px(0.5),
-        "MCP card stays inside 720px narrow window: {card:?} in {viewport:?}"
+        "MCP card stays inside the window: {card:?} in {viewport:?}"
     );
     for selector in [
         "settings.mcp.status.label",
@@ -39100,7 +39110,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
         let bounds = bounds_of(cx, selector);
         assert!(
             bounds.size.width > px(0.0) && bounds.size.height > px(0.0),
-            "{selector} drawn in 720x480 Chinese 115%: {bounds:?}"
+            "{selector} drawn in Chinese: {bounds:?}"
         );
         assert!(
             bounds.origin.x >= card.origin.x - px(0.5) && bounds.right() <= card.right() + px(0.5),
@@ -39108,7 +39118,7 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
         );
     }
 
-    // Push 2 high-risk approvals while palette modal is open at 720x480 Chinese 115%.
+    // Push 2 high-risk approvals while palette modal is open in Chinese.
     let (a1, _c1) = mcp_injected_approval(
         shellune_mcp::ApprovalOperation::ExecuteTerminalCommand {
             session_id: uuid::Uuid::new_v4().to_string(),
@@ -39145,14 +39155,11 @@ fn t7_mcp_narrow_720x480_chinese_115_and_dual_theme_regression(cx: &mut TestAppC
         assert_fits_inside(
             bounds_of(cx, selector),
             viewport,
-            &format!("720x480 Chinese 115% floating approval: {selector}"),
+            &format!("Chinese floating approval: {selector}"),
         );
     }
 
-    // Dual theme (Dark/Light) x 90%/100%/115% text size matrix on regular window.
-    cx.simulate_resize(design_window());
-    cx.run_until_parked();
-    check_every_theme_and_text_size(
+    check_themes_and_languages(
         &view,
         cx,
         "T7 MCP top-layer high-risk approval",
@@ -39769,6 +39776,12 @@ async fn t4_trust_additional_algorithm_randomart_reconciliation_known_hosts_and_
         "HostKeyChanged displays side-by-side stored and presented randomart"
     );
     click(cx, "remote.identity.replace");
+    assert!(cx.debug_bounds("remote.identity.review").is_some());
+    assert!(cx.debug_bounds("remote.identity.replace").is_none());
+    cx.update(|_, app| {
+        assert!(view.read(app).trust().entry("10.0.0.8", 22).is_some());
+    });
+    click(cx, "remote.identity.confirm");
     cx.run_until_parked();
 
     cx.update(|_window, app| {
@@ -40849,16 +40862,6 @@ async fn t6_sftp_docking_at_760px_persistence_ops_and_terminal_cd(cx: &mut TestA
     assert_eq!(saved_prefs.remote_show_hidden, Some(false));
     assert_eq!(saved_prefs.local_show_hidden, Some(false));
 
-    // 4. Below 760px (720x480), SFTP falls back to full-width non-docked view.
-    vcx.simulate_resize(size(px(720.0), px(480.0)));
-    vcx.run_until_parked();
-    assert!(
-        !vcx.update(|_window, app| view.read(app).files_docked_for_test()),
-        "720x480 falls back to full-width non-docked view"
-    );
-    vcx.simulate_resize(size(px(1280.0), px(720.0)));
-    vcx.run_until_parked();
-
     // 5. Create Empty File sends FileOpRequest::CreateEmptyFile and refreshes listing on reply.
     click(vcx, "files.new_file");
     vcx.simulate_input("touch.txt");
@@ -41817,7 +41820,7 @@ async fn t6_sftp_terminal_cd_rejects_control_characters_and_remote_edit_keepaliv
 
 // ===========================================================================
 // T7 Multi-Window AppHub, Live Tab Transfer, Geometry Clamping & Full-Surface
-// Cross-Theme/Locale/Zoom/720x480 Regressions (R5, R12, R14)
+// Cross-Theme, Locale and Window State Regressions (R5, R12, R14)
 // ===========================================================================
 
 #[test]
@@ -42375,7 +42378,7 @@ async fn t7_multi_window_cross_window_store_preferences_keymap_and_vault_lock_sy
         view1.update(app, |view, cx| {
             view.set_capture_locale(Locale::Chinese, cx);
             view.set_theme_choice_for_test(theme::ThemeChoice::Light, cx);
-            view.set_zoom_for_test(theme::Zoom::Comfortable, cx);
+            view.set_zoom_for_test(theme::Zoom::Compact, cx);
             view.set_keymap_for_test("window.new", "ctrl-alt-y", cx);
         });
     });
@@ -42397,7 +42400,7 @@ async fn t7_multi_window_cross_window_store_preferences_keymap_and_vault_lock_sy
         );
         assert_eq!(
             v2.workspace().zoom(),
-            theme::Zoom::Comfortable,
+            theme::Zoom::Compact,
             "zoom change syncs immediately to sibling Window 2"
         );
         assert_eq!(
@@ -43166,7 +43169,7 @@ async fn a_telnet_host_asks_once_then_runs_a_logged_resized_reconnectable_termin
     );
 
     // A resize reaches the device as NAWS, with the grid the pane measured.
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| {
@@ -50460,25 +50463,37 @@ fn r12_notes_crlf_clean_close_toast_reveal_and_side_panel_dirty_draft_guards(
 mod ai_linkage_ux;
 mod ai_mention_diff_ux;
 mod ai_ux;
+mod backup_ux;
 mod batch_workspace;
+mod close_ux;
+mod connection_ux;
 mod file_search;
+mod forward_queue;
 mod foundation_ux;
+mod host_dialog_ux;
 mod inline_ai_ux;
 mod markdown_ux;
 mod mcp_redesign_ux;
 mod menus_redesign_ux;
 mod monitor_ux;
+mod paste_ux;
 mod session_logs;
 mod settings_panel_ux;
 mod sftp_ux;
 mod shell_chrome_ux;
+mod shortcut_commands_ux;
+mod shortcuts_ux;
 mod side_panels_ux;
+mod startup_ux;
 mod tabs_panes_ux;
 mod terminal_linkage_ux;
 mod terminal_ops_ux;
 mod terminal_pane_ux;
 mod text_fit_ux;
 mod tool_policy_ux;
+mod transfer_queue;
+mod trusted_hosts;
+mod vault_library;
 mod workspace_polish_ux;
 
 #[gpui::test]

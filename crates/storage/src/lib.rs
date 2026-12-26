@@ -191,9 +191,10 @@ pub use ssh_config::{
 pub use store::{FILE_NAME, HostStore, StorageLock, write_atomic_file};
 pub use trust::{
     HostKey, HostTrust, KnownHostImportConflict, KnownHostSkip, KnownHostSkipKind,
-    KnownHostsImportReport, KnownHostsParseReport, ParsedKnownHost, TRUST_BASE_FORMAT_VERSION,
-    TRUST_FILE_NAME, TRUST_FORMAT_VERSION, TrustEntry, TrustError, TrustStore, TrustVerdict,
-    format_openssh_known_hosts, is_sha256_fingerprint, parse_openssh_known_hosts,
+    KnownHostsImportReport, KnownHostsParseReport, KnownHostsPreview, ParsedKnownHost,
+    TRUST_BASE_FORMAT_VERSION, TRUST_FILE_NAME, TRUST_FORMAT_VERSION, TrustEntry, TrustError,
+    TrustStore, TrustVerdict, format_openssh_known_hosts, is_sha256_fingerprint,
+    parse_openssh_known_hosts,
 };
 pub use vault::{
     AiSecretState, HostReference, HostSecretState, KeySource, LOCAL_MASTER_FILE_NAME,

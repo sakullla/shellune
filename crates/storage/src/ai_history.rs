@@ -946,6 +946,25 @@ impl AiHistoryBook {
         self.conversations.clear();
     }
 
+    /// Retain the chats started while this file was unavailable. The provisional
+    /// threads have independent ids. Recovery must never append their messages
+    /// to an old conversation with the same scope, or evict an existing thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without changing either book if the combined history
+    /// would exceed the storage limits or contain conflicting ids.
+    pub fn append_distinct_threads(&mut self, provisional: &Self) -> Result<(), String> {
+        let previous_len = self.conversations.len();
+        self.conversations
+            .extend_from_slice(&provisional.conversations);
+        if let Err(reason) = self.validate() {
+            self.conversations.truncate(previous_len);
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     /// Validates a loaded history document.
     ///
     /// # Errors
@@ -1252,6 +1271,31 @@ mod tests {
             std::env::temp_dir().join(format!("shellune-ai-history-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn recovered_threads_remain_separate_and_a_conflict_never_removes_saved_history() {
+        let mut saved = AiHistoryBook::new();
+        saved.push_message("global", None, AiHistoryMessage::user("old", 1));
+        let mut temporary = AiHistoryBook::new();
+        let id = temporary.create_thread("global", 2);
+        temporary.push_message(&id, None, AiHistoryMessage::user("new", 2));
+        saved.append_distinct_threads(&temporary).unwrap();
+        assert_eq!(saved.threads_for_scope("global").len(), 2);
+        assert_eq!(saved.get("global").unwrap().messages[0].content, "old");
+        assert_eq!(saved.get(&id), temporary.get(&id));
+        let before = saved.clone();
+        assert!(saved.append_distinct_threads(&temporary).is_err());
+        assert_eq!(saved.conversations(), before.conversations());
+
+        while saved.conversations().len() < MAX_AI_CONVERSATIONS {
+            saved.create_thread("global", 3);
+        }
+        let mut more = AiHistoryBook::new();
+        more.create_thread("global", 4);
+        let before = saved.clone();
+        assert!(saved.append_distinct_threads(&more).is_err());
+        assert_eq!(saved.conversations(), before.conversations());
     }
 
     #[test]

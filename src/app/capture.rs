@@ -25,11 +25,10 @@
 //!   which is also what keeps a failed run from replacing the baseline.
 //!
 //! What this tool cannot do is part of the evidence, and it is written into the manifest:
-//! the pixels come from one Windows DirectX readback, the sessions are display-only
+//! the pixels come from the local GPU renderer, the sessions are display-only
 //! fixtures, and a PNG of a page is not proof that the page works.
-// Off Windows the probe only plans and lists: the scenarios and the shell's capture
-// hooks are compiled so the planner is checked everywhere, but nothing draws them.
-#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+// Unsupported platforms still build the planner, scenarios and capture hooks.
+#![cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
@@ -39,31 +38,29 @@ pub mod scenarios;
 
 use scenarios::{SCENARIOS, Scenario, Variant};
 
-// Everything below the planner is the Windows half: a platform without the hidden-window
-// readback still parses the same arguments, still lists the scenarios, and answers with
-// the one report that cannot be mistaken for a rendering result.
-#[cfg(target_os = "windows")]
+// Only the capture runner needs the native window and timer APIs.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use gpui::{
     App, AppContext as _, Application, AsyncWindowContext, Bounds, TitlebarOptions, Window,
     WindowBounds, WindowOptions, point, px, size,
 };
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::ShelluneView;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::icons;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::nav::Platform;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::product;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::view;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::workspace::Workspace;
 
 #[cfg(target_os = "windows")]
@@ -78,7 +75,8 @@ const MANIFEST_FILE: &str = "capture-ui-manifest.json";
 const USAGE: &str = "\
 usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
                              [--theme dark|light|both] [--language en|zh] [--size <width>[x<height>]]
-                             [--only <pattern>[,<pattern>...]]
+                             [--only <pattern>[,<pattern>...]] [--viewport <width>x<height>]
+                             [--density auto|compact|regular|comfortable]
 
   --list                print the scenarios and their shots as JSON, capture nothing
   --quick               run the three-page preview (also the default)
@@ -88,6 +86,8 @@ usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
   --language <code>     en or zh (default: en)
   --size <width>[x<h>]  keep the shots at this logical width (and height, if given);
                         repeat the flag to keep more than one
+  --viewport <w>x<h>    override logical desktop dimensions (up to 4096x4096)
+  --density <preset>    override spacing with auto, compact, regular or comfortable
   --only <pattern>      keep the scenarios whose id matches (glob: * and ?); repeat or
                         separate with commas
 
@@ -97,17 +97,17 @@ a manifest. It never shows a window, never reads the screen or the desktop, and 
 starts a shell, a connection or a user command. A shot that cannot be taken ends the run
 non-zero.";
 
-// The waits and the frame floors below belong to the Windows half: on a platform
+// The waits and the frame floors below belong to the native runner: on a platform
 // without the hidden-window readback nothing waits for a frame or judges one, and a
 // `Duration` there would be an unused import that stops the build outright - a platform
 // that cannot compile its tests cannot run them either.
 /// Frames a shot lets the shell draw after its state is installed, and how long a step
 /// may wait for the platform to deliver them at all.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const SETTLE_FRAMES: u32 = 3;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const SETTLE_POLL: Duration = Duration::from_millis(25);
 
 /// How long two identical readbacks must be apart before the shot is called settled.
@@ -117,17 +117,17 @@ const SETTLE_POLL: Duration = Duration::from_millis(25);
 /// for its icons. The window is an observation, not the reason a shot is right: the
 /// condition is still that the pixels stopped changing, and a frame that keeps changing
 /// inside the window is never accepted.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const STABLE_WINDOW: Duration = Duration::from_millis(150);
 
 /// How long a whole run may take before the watchdog ends it with a report.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const WATCHDOG_BASE: Duration = Duration::from_secs(120);
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const WATCHDOG_PER_SHOT: Duration = Duration::from_secs(30);
 
 /// A real page is not one colour; this is the floor below which the image is not a page.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const DISTINCT_COLOR_FLOOR: usize = 16;
 
 /// Entry point. Returns the process exit status: 0 for a run that captured every shot,
@@ -201,6 +201,9 @@ struct Options {
     language: super::copy::Locale,
     /// Logical sizes to keep: a width, and a height when the caller gave one.
     sizes: Vec<(f32, Option<f32>)>,
+    /// Override the selected fixtures without duplicating their setup and assertions.
+    viewport: Option<(f32, f32)>,
+    density: Option<super::theme::UiDensity>,
     /// Scenario id patterns. Empty means every scenario.
     only: Vec<String>,
     /// Where the PNGs and the manifest go.
@@ -215,6 +218,8 @@ impl Default for Options {
             theme: ThemeFilter::Dark,
             language: super::copy::Locale::English,
             sizes: Vec::new(),
+            viewport: None,
+            density: None,
             only: Vec::new(),
             out: default_out(),
         }
@@ -267,6 +272,27 @@ impl Options {
                         Some("zh") => super::copy::Locale::Chinese,
                         _ => return Err("--language needs en or zh".to_owned()),
                     };
+                }
+                "--viewport" => {
+                    let bounds = arguments.next().and_then(|value| parse_viewport(value));
+                    options.viewport = Some(bounds.ok_or_else(|| {
+                        "--viewport must fit the desktop window limits (whole pixels up to 4096x4096)"
+                            .to_owned()
+                    })?);
+                }
+                "--density" => {
+                    use super::theme::UiDensity;
+                    options.density = Some(match arguments.next().map(String::as_str) {
+                        Some("auto") => UiDensity::Auto,
+                        Some("compact") => UiDensity::Compact,
+                        Some("regular") => UiDensity::Regular,
+                        Some("comfortable") => UiDensity::Comfortable,
+                        _ => {
+                            return Err(
+                                "--density needs auto, compact, regular or comfortable".to_owned()
+                            );
+                        }
+                    });
                 }
                 "--size" => {
                     let value = arguments
@@ -325,6 +351,16 @@ fn parse_length(value: &str) -> Option<f32> {
     (number.is_finite() && number > 0.0).then_some(number)
 }
 
+/// Avoid fractional frame extents and accidentally requesting huge GPU textures.
+fn parse_viewport(value: &str) -> Option<(f32, f32)> {
+    let (width, height) = value.split_once(['x', 'X'])?;
+    let width = f32::from(width.parse::<u16>().ok()?);
+    let height = f32::from(height.parse::<u16>().ok()?);
+    let (min_width, min_height) = crate::app::MIN_WINDOW_SIZE;
+    ((min_width..=4096.0).contains(&width) && (min_height..=4096.0).contains(&height))
+        .then_some((width, height))
+}
+
 /// One frame the run will take.
 #[derive(Clone, Copy)]
 struct Shot {
@@ -369,6 +405,12 @@ fn plan(options: &Options) -> Result<Vec<Shot>, String> {
             let mut variant = scenario.variant(palette);
             variant.locale = options.language;
             if options.theme.keeps(variant.theme) && kept_size(options, variant) {
+                if let Some(size) = options.viewport {
+                    (variant.width, variant.height) = size;
+                }
+                if let Some(density) = options.density {
+                    variant.density = density;
+                }
                 shots.push(Shot { scenario, variant });
             }
         }
@@ -441,9 +483,9 @@ fn print_scenarios() {
 }
 
 /// What one shot measured about the frame it accepted.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct Accepted {
-    image: windows::Image,
+    image: gpui::FrameImage,
     window_visible: bool,
     frames: u32,
     /// The logical size the shell had laid out for when the pixels were read.
@@ -593,14 +635,18 @@ impl Manifest {
             "feature": "ui-capture",
             "platform": std::env::consts::OS,
             "mode": self.mode,
-            "method": "GPU back-buffer readback of a hidden GPUI window (Window::capture_frame)",
+            "method": if cfg!(target_os = "macos") {
+                "Offscreen Metal texture rendered from the hidden GPUI window's scene"
+            } else {
+                "GPU back-buffer readback of a hidden GPUI window (Window::capture_frame)"
+            },
             "window": {
                 "show": false,
                 "focus": false,
                 "activated": false,
             },
             "method_notes": [
-                "the pixels come from the hidden window's own DirectX back buffer; the screen, the desktop and other applications are never read",
+                "the pixels come from the hidden window's renderer. the screen, the desktop and other applications are never read",
                 "the window is created with show:false and focus:false and is never activated, moved to the foreground or asked for input",
                 "a shot is accepted only after the scenario reports its state and two consecutive readbacks are byte-identical",
             ],
@@ -615,7 +661,7 @@ impl Manifest {
             },
             "evidence_boundary": [
                 "the sessions in the shots are display-only fixtures; a PNG of a page is not proof that the page works",
-                "only the Windows DirectX readback path is exercised; macOS and Linux capture is unverified",
+                "only the platform named in this manifest was exercised",
                 "the text is rendered with the fonts installed on this machine, so a pixel comparison across machines is not meaningful",
                 "no layout selector is read: a scenario confirms arrival from the same model the render reads, not from where a pixel landed",
             ],
@@ -638,7 +684,7 @@ impl Manifest {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn stage(message: &str) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr(), "shellune ui-capture: {message}");
@@ -653,30 +699,31 @@ fn run(options: Options, shots: Vec<Shot>) -> i32 {
         );
         return 1;
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let mut manifest = Manifest::new(&options, shots.len());
         manifest.fail(Failure {
             scenario: "*",
             theme: options.theme.name(),
             size: "*".to_owned(),
-            reason: "hidden-window capture is implemented for Windows only; macOS and Linux \
+            reason:
+                "hidden-window capture is implemented for Windows and macOS only. Other platforms \
                      are unverified and this tool does not fall back to a visible window or a \
                      screen capture"
-                .to_owned(),
+                    .to_owned(),
         });
         write_manifest(&options.out, &manifest);
-        eprintln!("shellune ui-capture: hidden-window capture is Windows only and unverified here");
+        eprintln!("shellune ui-capture: no hidden-window capture on this platform");
         3
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        run_windows(options, shots)
+        run_native(options, shots)
     }
 }
 
-#[cfg(target_os = "windows")]
-fn run_windows(options: Options, shots: Vec<Shot>) -> i32 {
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn run_native(options: Options, shots: Vec<Shot>) -> i32 {
     // One root per run: every shot gets a directory under it, and the whole tree is
     // removed when the run ends, however it ends.
     let root = std::env::temp_dir().join("shellune-ui-capture").join("run");
@@ -696,13 +743,15 @@ fn run_windows(options: Options, shots: Vec<Shot>) -> i32 {
     let app_state = state.clone();
     let app_options = options.clone();
     let app_root = root.clone();
-    Application::new()
-        .with_assets(icons::Assets)
-        .run(move |cx| {
-            if let Err(message) = start(cx, &app_options, &app_root, shots, app_state.clone()) {
-                fail(cx, &app_options, &app_state, message);
-            }
-        });
+    #[cfg(target_os = "windows")]
+    let app = Application::new();
+    #[cfg(target_os = "macos")]
+    let app = Application::offscreen();
+    app.with_assets(icons::Assets).run(move |cx| {
+        if let Err(message) = start(cx, &app_options, &app_root, shots, app_state.clone()) {
+            fail(cx, &app_options, &app_state, message);
+        }
+    });
 
     let _ = std::fs::remove_dir_all(&root);
     state.lock().map_or(1, |state| state.exit_code.unwrap_or(1))
@@ -710,7 +759,7 @@ fn run_windows(options: Options, shots: Vec<Shot>) -> i32 {
 
 /// What the run has seen so far, shared by the frame callbacks, the capture task and the
 /// watchdog.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 #[derive(Default)]
 struct RunState {
     frames: u32,
@@ -718,7 +767,7 @@ struct RunState {
 }
 
 /// Ends the run with a report when the window system never lets it finish.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn start_watchdog(state: Arc<Mutex<RunState>>, options: Options, planned: usize, root: &Path) {
     let root = root.to_path_buf();
     let budget = WATCHDOG_BASE + WATCHDOG_PER_SHOT * u32::try_from(planned).unwrap_or(0);
@@ -760,10 +809,10 @@ fn disable_direct_composition() {
 }
 
 /// Where the capture window is created, on both axes: far outside any desktop.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const OFF_DESKTOP: f32 = -30_000.0;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn start(
     cx: &mut App,
     options: &Options,
@@ -812,6 +861,7 @@ fn start(
         .update(cx, move |_, window, cx| {
             // Focusing a field is part of what a shot shows; without this the hidden
             // window would become the foreground window when it did (R1).
+            #[cfg(target_os = "windows")]
             if let Ok(handle) = hwnd(window) {
                 windows::make_non_activating(handle);
                 windows::park_offscreen(handle);
@@ -834,7 +884,7 @@ fn start(
 ///
 /// A frame callback is one-shot, so each one arms the next: the count is then the number
 /// of frames the window system delivered, not the number the tool asked for.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn arm_frame_counter(window: &mut Window, state: Arc<Mutex<RunState>>) {
     window.on_next_frame(move |window, _cx| {
         if let Ok(mut state) = state.lock() {
@@ -844,13 +894,13 @@ fn arm_frame_counter(window: &mut Window, state: Arc<Mutex<RunState>>) {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn frames_drawn(state: &Arc<Mutex<RunState>>) -> u32 {
     state.lock().map_or(0, |state| state.frames)
 }
 
 /// Takes every shot, then writes the manifest and ends the process.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn run_shots(
     wx: &mut AsyncWindowContext,
     options: &Options,
@@ -866,6 +916,7 @@ async fn run_shots(
         let (ShotError::Scenario(reason) | ShotError::Window(reason)) = error;
         stage(&format!("the warm-up frames could not be drawn: {reason}"));
     }
+    #[cfg(target_os = "windows")]
     let foreground_before = windows::foreground();
     let mut manifest = Manifest::new(options, shots.len());
     manifest.started = Some(now_text());
@@ -895,15 +946,17 @@ async fn run_shots(
             }
         }
     }
-    let foreground_after = windows::foreground();
-    manifest.foreground = Some((foreground_before, foreground_after));
-    if foreground_after != foreground_before {
-        // Only this process taking the foreground is a capture failure. Another window
-        // doing it is the desktop being busy, which a hidden window cannot cause; it is
-        // recorded rather than failing a run that touched nothing (R1).
-        let own_window = on_window(wx, |window, _cx| hwnd(window)).ok();
-        if own_window == Some(foreground_after) {
-            manifest.fail(Failure {
+    #[cfg(target_os = "windows")]
+    {
+        let foreground_after = windows::foreground();
+        manifest.foreground = Some((foreground_before, foreground_after));
+        if foreground_after != foreground_before {
+            // Only this process taking the foreground is a capture failure. Another window
+            // doing it is the desktop being busy, which a hidden window cannot cause; it is
+            // recorded rather than failing a run that touched nothing (R1).
+            let own_window = on_window(wx, |window, _cx| hwnd(window)).ok();
+            if own_window == Some(foreground_after) {
+                manifest.fail(Failure {
                 scenario: "*",
                 theme: options.theme.name(),
                 size: "*".to_owned(),
@@ -911,10 +964,11 @@ async fn run_shots(
                     "the capture window took the foreground during the run ({foreground_before} -> {foreground_after}); the capture must not touch another application"
                 ),
             });
-        } else {
-            manifest.foreground_note = Some(format!(
-                "another application took the foreground during the run ({foreground_before} -> {foreground_after}); the hidden capture window was never shown"
-            ));
+            } else {
+                manifest.foreground_note = Some(format!(
+                    "another application took the foreground during the run ({foreground_before} -> {foreground_after}); the hidden capture window was never shown"
+                ));
+            }
         }
     }
     manifest.elapsed_ms = started.elapsed().as_millis();
@@ -936,18 +990,31 @@ async fn run_shots(
     if let Ok(mut state) = state.lock() {
         state.exit_code = Some(i32::from(manifest.status != "ok"));
     }
+    finish(wx, root, state);
+}
+
+#[cfg(target_os = "windows")]
+fn finish(wx: &mut AsyncWindowContext, _root: &Path, _state: &Arc<Mutex<RunState>>) {
     let _ = wx.update(|_, cx| cx.quit());
 }
 
+// AppKit terminates the process inside its quit handler, before run() can
+// return an error status or clean up the isolated fixture directory.
+#[cfg(target_os = "macos")]
+fn finish(_wx: &mut AsyncWindowContext, root: &Path, state: &Arc<Mutex<RunState>>) {
+    let _ = std::fs::remove_dir_all(root);
+    std::process::exit(state.lock().map_or(1, |state| state.exit_code.unwrap_or(1)));
+}
+
 /// The window's DPI scale, for the manifest's run-level line.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn state_scale(wx: &mut AsyncWindowContext) -> f64 {
     wx.update(|window, _cx| f64::from(window.scale_factor()))
         .unwrap_or(0.0)
 }
 
 /// A step that failed, and whether the window or the scenario is to blame.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 enum ShotError {
     /// The scenario never arrived, or its fixture could not be written.
     Scenario(String),
@@ -955,7 +1022,7 @@ enum ShotError {
     Window(String),
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl From<String> for ShotError {
     fn from(reason: String) -> Self {
         Self::Window(reason)
@@ -971,13 +1038,13 @@ impl From<String> for ShotError {
 /// difference in one glyph, which reads as a change that never happened. A shot's
 /// directory is named by the shot, so the plan it belongs to cannot be seen in its
 /// picture.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn shot_root_name(shot: Shot) -> String {
     shot.variant.file_stem(shot.scenario.id)
 }
 
 /// Takes one shot: fresh view, fresh isolated root, waited-for state, stable frame.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn capture_shot(
     wx: &mut AsyncWindowContext,
     options: &Options,
@@ -1015,7 +1082,7 @@ async fn capture_shot(
     outcome
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn capture_in(
     wx: &mut AsyncWindowContext,
     options: &Options,
@@ -1122,7 +1189,7 @@ async fn capture_in(
 }
 
 /// Builds the shot's shell in the window, with every store under the shot's own root.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn install_view(
     wx: &mut AsyncWindowContext,
     shot: Shot,
@@ -1149,7 +1216,7 @@ fn install_view(
 ///
 /// A hidden window is not painted by the system, so the wait has to keep asking for a
 /// frame; a fixed sleep would be a guess about how slow the machine is.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn wait_ready(wx: &mut AsyncWindowContext, shot: Shot) -> Result<(), ShotError> {
     let started = Instant::now();
     loop {
@@ -1180,7 +1247,7 @@ async fn wait_ready(wx: &mut AsyncWindowContext, shot: Shot) -> Result<(), ShotE
 /// That is what "settled" means here: fonts, layout and the terminal grid have all been
 /// drawn, and the next frame would be the same picture. It is a property observed on the
 /// pixels, not a number of milliseconds.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn stable_frame(
     wx: &mut AsyncWindowContext,
     state: &Arc<Mutex<RunState>>,
@@ -1219,23 +1286,16 @@ async fn stable_frame(
 }
 
 /// Reads the hidden window's frame back and measures it.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn grab(wx: &mut AsyncWindowContext, state: &Arc<Mutex<RunState>>) -> Result<Accepted, ShotError> {
     let frames = frames_drawn(state);
     on_window(wx, |window, _cx| {
-        let handle = hwnd(window)?;
-        // Read before the capture: the question is what the system said while the pixels
-        // were taken, not after.
-        let window_visible = windows::visible(handle);
-        // Read while the pixels are taken: the viewport is the size the frame was laid
-        // out for, and it is what tells this shot apart from a crop of a bigger layout.
         let viewport = window.viewport_size();
-        let frame = window.capture_frame()?;
-        let image = windows::Image {
-            width: frame.width,
-            height: frame.height,
-            rgb: frame.rgb,
-        };
+        #[cfg(target_os = "windows")]
+        let (image, window_visible) = (window.capture_frame()?, windows::visible(hwnd(window)?));
+        // The Metal renderer refuses to capture a visible window.
+        #[cfg(target_os = "macos")]
+        let (image, window_visible) = (window.capture_offscreen()?, window.is_window_active());
         Ok(Accepted {
             image,
             window_visible,
@@ -1250,7 +1310,7 @@ fn grab(wx: &mut AsyncWindowContext, state: &Arc<Mutex<RunState>>) -> Result<Acc
 ///
 /// A request is a message to the platform rather than a call that resizes the window, so
 /// it has to be given a turn of the loop before a second one would mean anything.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 const FIT_NUDGE: Duration = Duration::from_secs(1);
 
 /// The two sizes a window has to agree on before a shot may be taken.
@@ -1259,9 +1319,9 @@ const FIT_NUDGE: Duration = Duration::from_secs(1);
 /// that back buffer. The viewport is what the shell lays out for. They are not the same
 /// number, and this tool used to check only the first: a window whose back buffer had been
 /// resized while the layout still believed the old size draws the top-left of the bigger
-/// layout, so a 720x480 shot and a 1120x720 shot came out as one picture cut in half.
+/// layout, so a 1120x720 shot and a 1680x940 shot came out as one picture cut in half.
 /// Comparing both is what tells a shot of a layout apart from a crop of it.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WindowSize {
     /// The logical size the shell laid out for, as width and height.
@@ -1272,7 +1332,7 @@ struct WindowSize {
     scale: f64,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 impl WindowSize {
     /// The physical pixels a logical size means at this scale.
     fn target(self, width: f32, height: f32) -> (u32, u32) {
@@ -1306,11 +1366,24 @@ impl WindowSize {
 }
 
 /// Reads the window's two sizes back, from the window and from the system.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn measure(wx: &mut AsyncWindowContext) -> Result<WindowSize, ShotError> {
     on_window(wx, |window, _cx| {
         let viewport = window.viewport_size();
+        #[cfg(target_os = "windows")]
         let (frame_width, frame_height) = windows::client_size(hwnd(window)?)?;
+        #[cfg(target_os = "macos")]
+        let (frame_width, frame_height) = {
+            // An off-desktop NSWindow has no screen. AppKit cannot report
+            // screen-relative bounds. The accepted Metal frame is separately
+            // checked against the content viewport below.
+            let size = viewport;
+            let scale = window.scale_factor();
+            (
+                (f32::from(size.width) * scale).round() as i32,
+                (f32::from(size.height) * scale).round() as i32,
+            )
+        };
         Ok(WindowSize {
             viewport: (f32::from(viewport.width), f32::from(viewport.height)),
             frame: (frame_width.max(0) as u32, frame_height.max(0) as u32),
@@ -1335,7 +1408,7 @@ fn measure(wx: &mut AsyncWindowContext) -> Result<WindowSize, ShotError> {
 /// The step ends only when the frame and the viewport both name this shot's size, and only
 /// after the layout has been given frames to run at that size. A window that never gets
 /// there fails the shot, with both numbers in the reason.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn fit_window(
     wx: &mut AsyncWindowContext,
     state: &Arc<Mutex<RunState>>,
@@ -1386,7 +1459,7 @@ async fn fit_window(
     }
 }
 /// Asks the window to paint until it has drawn `target` frames.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 async fn settle(
     wx: &mut AsyncWindowContext,
     state: &Arc<Mutex<RunState>>,
@@ -1412,18 +1485,23 @@ async fn settle(
 /// Marks the window dirty and posts the paint message the platform posts for a visible
 /// window. The message is handled after the closure returns, so gpui never draws while
 /// the caller still holds its state.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn paint_once(wx: &mut AsyncWindowContext) -> Result<(), ShotError> {
     on_window(wx, |window, _cx| {
-        window.refresh();
-        windows::post_paint(hwnd(window)?);
+        #[cfg(target_os = "windows")]
+        {
+            window.refresh();
+            windows::post_paint(hwnd(window)?);
+        }
+        #[cfg(target_os = "macos")]
+        window.draw_offscreen(_cx);
         Ok(())
     })?;
     Ok(())
 }
 
 /// Runs a closure against the window, turning a closed window into a readable reason.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn on_window<T>(
     wx: &mut AsyncWindowContext,
     work: impl FnOnce(&mut Window, &mut App) -> Result<T, String>,
@@ -1450,7 +1528,7 @@ fn hwnd(window: &Window) -> Result<windows::Handle, String> {
 }
 
 /// Ends the run when the tool could not even start.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn fail(cx: &mut App, options: &Options, state: &Arc<Mutex<RunState>>, message: String) {
     let mut manifest = Manifest::new(options, 0);
     manifest.started = Some(now_text());
@@ -1465,7 +1543,13 @@ fn fail(cx: &mut App, options: &Options, state: &Arc<Mutex<RunState>>, message: 
     if let Ok(mut state) = state.lock() {
         state.exit_code = Some(1);
     }
+    #[cfg(target_os = "windows")]
     cx.quit();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cx;
+        std::process::exit(1);
+    }
 }
 
 /// Writes the manifest beside the images it describes.
@@ -1485,7 +1569,7 @@ fn write_manifest(out: &Path, manifest: &Manifest) {
 }
 
 /// The wall clock of the run, so a gallery can say when the baseline was taken.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn now_text() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1508,7 +1592,7 @@ fn now_text() -> String {
 /// The arithmetic is platform-free, and the test that pins it has to run on every
 /// platform: a Windows-only function made `cargo test` fail to compile on macOS and
 /// Linux instead of failing a test.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn civil_from_days(days: u64) -> (i64, u32, u32) {
     let z = days as i64 + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1523,7 +1607,7 @@ fn civil_from_days(days: u64) -> (i64, u32, u32) {
 }
 
 /// What a frame holds, in the terms the validation speaks: is it a page at all.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct Stats {
     distinct_colors: usize,
     mean_luminance: f64,
@@ -1532,8 +1616,8 @@ struct Stats {
     uniform_colour: String,
 }
 
-#[cfg(target_os = "windows")]
-fn analyse(image: &windows::Image) -> Result<Stats, String> {
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn analyse(image: &gpui::FrameImage) -> Result<Stats, String> {
     if image.rgb.is_empty() {
         return Err("the frame came back with no pixels".to_owned());
     }
@@ -1560,7 +1644,7 @@ fn analyse(image: &windows::Image) -> Result<Stats, String> {
 }
 
 /// Encode the published image once, directly from the accepted RGB frame.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn encode_png(width: u32, height: u32, rgb: &[u8]) -> image::ImageResult<Vec<u8>> {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -1570,7 +1654,7 @@ fn encode_png(width: u32, height: u32, rgb: &[u8]) -> image::ImageResult<Vec<u8>
     Ok(png)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn pixel_crc32(data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
@@ -1608,6 +1692,36 @@ mod tool_tests {
     fn options(args: &[&str]) -> Options {
         let arguments: Vec<String> = args.iter().map(|argument| (*argument).to_owned()).collect();
         Options::parse(&arguments).expect("the arguments parse")
+    }
+
+    #[test]
+    fn fixtures_accept_desktop_dimensions_and_spacing_presets() {
+        let args = options(&[
+            "--only",
+            "host-new",
+            "--size",
+            "1120",
+            "--viewport",
+            "1440x900",
+            "--density",
+            "comfortable",
+        ]);
+        let shots = plan(&args).unwrap();
+        assert_eq!(shots.len(), 1);
+        let variant = shots[0].variant;
+        assert_eq!((variant.width, variant.height), (1440.0, 900.0));
+        assert_eq!(variant.zoom_percent(), 100);
+        assert_eq!(variant.density, crate::app::theme::UiDensity::Comfortable);
+        for malformed in [
+            "1440",
+            "0x900",
+            "1440x0",
+            "1024.5x900",
+            "1440x99999",
+            "NaNx900",
+        ] {
+            assert!(Options::parse(&["--viewport".to_owned(), malformed.to_owned()]).is_err());
+        }
     }
 
     fn record() -> Record {
@@ -1670,7 +1784,7 @@ mod tool_tests {
             "--size",
             "1120x720",
             "--size",
-            "720",
+            "1536",
             "--only",
             "home-*,settings",
             "--out",
@@ -1678,7 +1792,7 @@ mod tool_tests {
         ]);
         assert!(parsed.quick);
         assert_eq!(parsed.theme, ThemeFilter::Light);
-        assert_eq!(parsed.sizes, vec![(1120.0, Some(720.0)), (720.0, None)]);
+        assert_eq!(parsed.sizes, vec![(1120.0, Some(720.0)), (1536.0, None)]);
         assert_eq!(
             parsed.only,
             vec!["home-*".to_owned(), "settings".to_owned()]
@@ -1729,7 +1843,7 @@ mod tool_tests {
                 .len(),
             2
         );
-        assert!(plan(&options(&["--size", "720x480"])).is_err());
+        assert!(plan(&options(&["--size", "1488x912"])).is_err());
         assert!(Options::parse(&["--language".into(), "fr".into()]).is_err());
     }
 
@@ -1894,18 +2008,18 @@ mod tool_tests {
 }
 
 /// The pixel decisions the tool runs on the frames it read.
-#[cfg(all(test, target_os = "windows"))]
+#[cfg(all(test, any(target_os = "windows", target_os = "macos")))]
 mod frame_tests {
     use super::*;
 
-    fn image(width: u32, height: u32, pixels: impl Fn(u32, u32) -> [u8; 3]) -> windows::Image {
+    fn image(width: u32, height: u32, pixels: impl Fn(u32, u32) -> [u8; 3]) -> gpui::FrameImage {
         let mut rgb = Vec::with_capacity((width * height * 3) as usize);
         for y in 0..height {
             for x in 0..width {
                 rgb.extend_from_slice(&pixels(x, y));
             }
         }
-        windows::Image { width, height, rgb }
+        gpui::FrameImage { width, height, rgb }
     }
 
     #[test]

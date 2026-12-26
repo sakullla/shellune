@@ -168,6 +168,8 @@ pub(crate) struct MacPlatformState {
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
     headless: bool,
+    #[cfg(feature = "offscreen")]
+    offscreen: bool,
     pasteboard: id,
     text_hash_pasteboard_type: id,
     metadata_pasteboard_type: id,
@@ -194,6 +196,13 @@ impl Default for MacPlatform {
 }
 
 impl MacPlatform {
+    #[cfg(feature = "offscreen")]
+    pub(crate) fn offscreen() -> Self {
+        let platform = Self::new(false);
+        platform.0.lock().offscreen = true;
+        platform
+    }
+
     pub(crate) fn new(headless: bool) -> Self {
         let dispatcher = Arc::new(MacDispatcher);
 
@@ -208,6 +217,8 @@ impl MacPlatform {
 
         Self(Mutex::new(MacPlatformState {
             headless,
+            #[cfg(feature = "offscreen")]
+            offscreen: false,
             text_system,
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
@@ -1434,7 +1445,13 @@ extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
 extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     unsafe {
         let app: id = msg_send![APP_CLASS, sharedApplication];
-        app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        #[cfg(feature = "offscreen")]
+        let background = get_mac_platform(this).0.lock().offscreen;
+        #[cfg(not(feature = "offscreen"))]
+        let background = false;
+        if !background {
+            app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        }
 
         let notification_center: *mut Object =
             msg_send![class!(NSNotificationCenter), defaultCenter];

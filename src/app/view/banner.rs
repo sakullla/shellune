@@ -35,17 +35,13 @@ use crate::app::workspace::{SessionPhase, SessionStatus, SessionStep};
 /// The tallest the unfolded diagnostic grows before it scrolls, in logical pixels.
 pub(crate) const DIAGNOSTIC_MAX_HEIGHT: f32 = 160.0;
 
-/// The largest share of its pane's height the unfolded diagnostic takes, whatever
-/// [`DIAGNOSTIC_MAX_HEIGHT`] allows at the window's text size: a short pane - 720x480
-/// at 200% - keeps rows of its last screen under the details (T9).
+/// Reserve part of the pane for the last terminal output below the diagnostic.
 pub(crate) const DIAGNOSTIC_MAX_SHARE: f32 = 0.4;
 
 /// The height of the copy button inside the unfolded diagnostic header, before zoom.
 const BANNER_COPY_HEIGHT: f32 = 24.0;
 
-/// The narrowest a banner draws its commands with their words, in logical pixels; a
-/// narrower one - a split pane, a small window at 200% - draws them as icons named by
-/// their tooltips, so the sentence keeps its room on the one line.
+/// Below this pane width, use icons with tooltips for banner actions.
 const BANNER_WORDS_WIDTH: f32 = 560.0;
 
 /// The banner's controls, in the order the keyboard walks them; each has its own
@@ -511,10 +507,7 @@ impl ShelluneView {
             .child(SharedString::from(sentence))
     }
 
-    /// The banner's one line: its full height while the pane has room, and in a pane
-    /// too short for it and the bar - a stacked split in a small window at 200% - the
-    /// line gives way and is cut rather than pushing the bar out of the window; the
-    /// bar keeps the session's Reconnect and menu.
+    /// In a stacked split, preserve space for Reconnect and the session menu.
     fn banner_line(frame: Div, metrics: theme::Metrics) -> Div {
         frame
             .h(metrics.large_control_height())

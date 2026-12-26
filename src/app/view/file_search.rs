@@ -178,11 +178,13 @@ impl ShelluneView {
                     cx,
                 );
             } else if self.active == Some(session) {
-                let names = self.files_entry_names(session, FileSource::Remote);
-                if let Some(selected) = self.files.selected(session, FileSource::Remote)
-                    && let Some(index) = names.iter().position(|n| n == selected)
-                {
-                    self.files_select_row(session, FileSource::Remote, &names, index, cx);
+                let rows = self.files.rows(session, FileSource::Remote);
+                let index = self
+                    .files
+                    .selected(session, FileSource::Remote)
+                    .and_then(|selected| rows.iter().position(|row| row.name() == selected));
+                if let Some(index) = index {
+                    self.files_select_row(session, FileSource::Remote, index, cx);
                 }
             }
         }
@@ -356,7 +358,7 @@ impl ShelluneView {
                 if let Some((path, failure)) = &search.first_error {
                     error.push_str(&format!(
                         " · {path} · {}",
-                        browse_failure_text(failure, FileSource::Remote, self.strings())
+                        browse_failure_text(failure, FileSource::Remote, self.workspace.locale())
                     ));
                 }
                 bar = bar.child(

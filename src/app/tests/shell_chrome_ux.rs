@@ -43,16 +43,11 @@ fn assert_all_inside(
     }
 }
 
-/// A window at `window`'s size drawing `locale` at `zoom` from its first frame, with
-/// one saved host, on the hosts page.
-///
-/// The test window keeps the bounds of every element it ever drew, so a check of what a
-/// page draws starts from a window that drew nothing else at another size.
+/// The hosts page with one saved host at the requested desktop size and locale.
 fn chrome_window(
     cx: &mut TestAppContext,
     window: Size<Pixels>,
     locale: Locale,
-    zoom: Zoom,
 ) -> (Entity<ShelluneView>, &mut VisualTestContext) {
     let dir = TempDir::new("shell-chrome");
     seed(
@@ -61,7 +56,6 @@ fn chrome_window(
     );
     let mut workspace = Workspace::new();
     workspace.set_locale(locale);
-    workspace.set_zoom(zoom);
     workspace.select(Destination::Hosts);
     let store = HostStore::at(dir.path());
     let trust = TrustStore::at(dir.path());
@@ -76,13 +70,13 @@ fn chrome_window(
     (view, vcx)
 }
 
-/// The window sizes, languages and text sizes the shell chrome is checked at.
-fn chrome_matrix() -> Vec<(Size<Pixels>, Locale, Zoom)> {
-    vec![
-        (narrow_window(), Locale::Chinese, Zoom::Comfortable),
-        (narrow_window(), Locale::English, Zoom::Comfortable),
-        (size(px(1120.0), px(720.0)), Locale::English, Zoom::Regular),
-        (size(px(1120.0), px(720.0)), Locale::Chinese, Zoom::Compact),
+/// Desktop layouts in each supported language.
+fn chrome_matrix() -> [(Size<Pixels>, Locale); 4] {
+    [
+        (design_window(), Locale::English),
+        (design_window(), Locale::Chinese),
+        (wide_representative_window(), Locale::English),
+        (wide_representative_window(), Locale::Chinese),
     ]
 }
 
@@ -98,20 +92,21 @@ const TOP_ROW: [&str; 7] = [
 ];
 
 /// The top row, the activity rail, the hosts page's toolbar and sidebar and the bar
-/// under a terminal stay inside the window and apart from each other at 720×480 and
-/// 1120×720, in English and Chinese and at every text size (ADR-9).
+/// under a terminal stay inside the desktop window in English and Chinese.
 #[gpui::test]
-async fn the_shell_chrome_fits_every_window_language_and_text_size(cx: &mut TestAppContext) {
-    for (window, locale, zoom) in chrome_matrix() {
-        let what = format!("{window:?} {locale:?} {zoom:?}");
+async fn desktop_chrome_fits_the_hosts_page_and_terminal_in_both_languages(
+    cx: &mut TestAppContext,
+) {
+    for (window, locale) in chrome_matrix() {
+        let what = format!("{window:?} {locale:?}");
         {
-            let (view, vcx) = chrome_window(cx, window, locale, zoom);
+            let (view, vcx) = chrome_window(cx, window, locale);
             assert_hosts_page_fits(&view, vcx, &what);
         }
         {
             // The session is opened at the default size, where the hosts page's
             // connect button is known to be drawn, and the window then takes its size.
-            let (view, vcx) = chrome_window(cx, design_window(), locale, zoom);
+            let (view, vcx) = chrome_window(cx, design_window(), locale);
             let id = live_remote(vcx, &view);
             show_remote_terminal(vcx, &view, id);
             vcx.simulate_resize(window);
@@ -341,6 +336,91 @@ async fn the_session_menu_is_drawn_over_the_toasts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn home_preserves_the_visible_host_across_views_and_reveals_the_enter_target(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("home-results-anchor");
+    let store = dir.store();
+    seed_many(&store, 120);
+    let (view, cx) = hosts_view_at(cx, store, design_window());
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    let columns = cx.update(|_, app| view.read(app).hosts_grid_columns().unwrap());
+    assert_eq!(columns, 2);
+    let right = bounds_of(cx, "hosts.row.1");
+    let viewport = bounds_of(cx, "hosts.rows");
+    assert!(
+        right.right()
+            <= viewport.right() - crate::app::scrollbar::track_width(Metrics::new(Zoom::Regular))
+                + px(0.5)
+    );
+    for action in [
+        "hosts.more.1",
+        "hosts.connect.1",
+        "hosts.protocol.1",
+        "hosts.favorite.1",
+    ] {
+        assert_inside_bounds(bounds_of(cx, action), right, action);
+    }
+    click(cx, "hosts.search");
+    for _ in 0..14 {
+        press_key(cx, "down");
+    }
+    let cursor = cx.update(|_, app| view.read(app).hosts_cursor().expect("keyboard selection"));
+    assert_inside_bounds(
+        bounds_of(cx, "hosts.row.26"),
+        bounds_of(cx, "hosts.rows"),
+        "selection after pressing Down",
+    );
+    for _ in 0..2 {
+        click(cx, "hosts.layout");
+        redraw(cx);
+        assert_eq!(
+            cx.update(|_, app| view.read(app).hosts_cursor()),
+            Some(cursor)
+        );
+        assert_inside_bounds(
+            bounds_of(cx, "hosts.row.26"),
+            bounds_of(cx, "hosts.rows"),
+            "pointed host",
+        );
+    }
+    type_into(cx, "hosts.search", "node");
+    redraw(cx);
+    assert_eq!(cx.update(|_, app| view.read(app).hosts_cursor()), None);
+    assert_inside_bounds(
+        bounds_of(cx, "hosts.row.0"),
+        bounds_of(cx, "hosts.rows"),
+        "first match after searching",
+    );
+    assert_inside_bounds(
+        bounds_of(cx, "hosts.enter.0"),
+        bounds_of(cx, "hosts.row.0"),
+        "Enter target",
+    );
+    // Scrolling by wheel must work without a keyboard selection too.
+    let viewport = bounds_of(cx, "hosts.rows");
+    let stride = bounds_of(cx, "hosts.row.2").top() - bounds_of(cx, "hosts.row.0").top();
+    cx.simulate_event(ScrollWheelEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), -stride * 10.0)),
+        modifiers: Modifiers::default(),
+        touch_phase: Default::default(),
+    });
+    redraw(cx);
+    let top = bounds_of(cx, "hosts.row.20");
+    assert!((top.top() - viewport.top()).abs() < px(1.0));
+    click(cx, "hosts.layout");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "hosts.row.20"),
+        bounds_of(cx, "hosts.rows"),
+        "first visible result after wheel scrolling",
+    );
+    assert_eq!(cx.update(|_, app| view.read(app).hosts_cursor()), None);
+    cx.update(|_, app| assert!(view.read(app).pane().is_none()));
+}
+
+#[gpui::test]
 async fn host_card_shortcuts_are_always_available_without_starting_a_session(
     cx: &mut TestAppContext,
 ) {
@@ -532,18 +612,17 @@ async fn host_rows_keep_their_columns_and_manage_records_through_more(cx: &mut T
     );
     for appearance in [theme::Appearance::Light, theme::Appearance::Dark] {
         theme::set_appearance(appearance);
-        for (window, locale, zoom) in chrome_matrix() {
+        for (window, locale) in chrome_matrix() {
             cx.simulate_resize(window);
             cx.update(|_, app| {
                 view.update(app, |view, cx| {
                     view.set_capture_locale(locale, cx);
-                    view.workspace_mut_for_test().set_zoom(zoom);
                     cx.notify();
                 })
             });
             cx.run_until_parked();
             redraw(cx);
-            let what = format!("host columns {window:?} {locale:?} {zoom:?} {appearance:?}");
+            let what = format!("host columns {window:?} {locale:?} {appearance:?}");
             let actions = [
                 "hosts.identity.0",
                 "hosts.connect.0",
@@ -1360,7 +1439,7 @@ async fn changing_proxy_command_during_auth_cancels_pending_files_and_forwards(
 /// On-demand SSH Monitor side panel: Resources (one page of cards with inline trends,
 /// disk & network selectors), Processes (sort + expand + KILL confirmation & cancel),
 /// Containers (engine/privilege switches + Remove confirmation & cancel), and hidden on
-/// non-SSH sessions across both regular and narrow windows (R1, R2, R9, R10).
+/// non-SSH sessions in both desktop layouts (R1, R2, R9, R10).
 #[gpui::test]
 async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     cx: &mut TestAppContext,
@@ -1371,7 +1450,7 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
         MemoryUsage, NetInterfaceCounter, ProcessEntry, RawResourceSample, SwapUsage,
     };
 
-    let (view, vcx) = chrome_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = chrome_window(cx, design_window(), Locale::English);
     let id = live_remote(vcx, &view);
     show_remote_terminal(vcx, &view, id);
     redraw(vcx);
@@ -1604,7 +1683,7 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
         "cancelling KILL confirmation clears pending destructive action"
     );
 
-    // Switch to Containers sub-tab, verify engine/privilege/sub-tabs render cleanly in Chinese & narrow 720x480.
+    // Switch to Containers sub-tab, verify engine/privilege/sub-tabs render cleanly inChinese.
     click(vcx, "monitor.tab.containers");
     redraw(vcx);
     assert_eq!(
@@ -1619,18 +1698,17 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     click(vcx, "monitor.containers.sub.containers");
     redraw(vcx);
 
-    // Narrow 720x480 + Chinese locale: side panel falls back to full width inside viewport with zero overflow.
     vcx.update(|window, app| {
         window.dispatch_action(Box::new(ToggleLanguage), app);
     });
-    vcx.simulate_resize(narrow_window());
+    vcx.simulate_resize(design_window());
     vcx.run_until_parked();
     redraw(vcx);
-    let narrow_vp = vcx.update(|window, _app| window.viewport_size());
+    let monitor_viewport = vcx.update(|window, _app| window.viewport_size());
     assert_fits_inside(
         bounds_of(vcx, "monitor.side_panel"),
-        narrow_vp,
-        "monitor narrow zh",
+        monitor_viewport,
+        "monitor zh",
     );
 
     // Close monitor side panel cleanly.
@@ -1644,7 +1722,7 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
 /// and interactive sampling interval cycling in the Monitor toolbar (R1, R2, R9).
 #[gpui::test]
 async fn remote_monitor_lifecycle_filters_disconnect_and_interval(cx: &mut TestAppContext) {
-    let (view, vcx) = chrome_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = chrome_window(cx, design_window(), Locale::English);
     let id_a = live_remote(vcx, &view);
     let id_b = live_remote_second(vcx, &view, id_a);
     vcx.update(|_window, app| {

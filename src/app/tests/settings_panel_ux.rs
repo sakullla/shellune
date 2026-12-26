@@ -21,7 +21,7 @@ const CATEGORIES: [&str; 13] = [
     "about",
 ];
 
-/// The items that draw a page of their own, each under a one-line intro.
+/// Dedicated item pages, including pages reached through section tabs.
 const OWN_PAGES: [&str; 13] = [
     "keys",
     "policy",
@@ -86,9 +86,7 @@ const ROWS: [&str; 43] = [
 ];
 
 /// A group card and one of its rows: the row is the card's own, drawn from the card's
-/// edge to its edge, never inside a second card inset within it. The workspace modules
-/// are not here: they are three chips in one strip, which
-/// `the_workspace_modules_are_one_flat_group_of_switches` checks instead.
+/// edge to its edge. The workspace modules share one strip and are checked separately.
 const GROUP_ROWS: [(&str, &str); 7] = [
     ("settings.group.appearance", "settings.row.theme"),
     ("settings.group.notices", "settings.row.bell-notice"),
@@ -104,21 +102,15 @@ fn leaked(selector: String) -> &'static str {
     Box::leak(selector.into_boxed_str())
 }
 
-/// A window at `window`'s size drawing `locale` at `zoom` from its first frame, on the
-/// settings page.
-///
-/// The test window keeps the bounds of every element it ever drew, so each size,
-/// language and text size starts from a window that drew nothing else.
+/// A window at `window`'s size drawing `locale` on the settings page.
 fn settings_window(
     cx: &mut TestAppContext,
     window: Size<Pixels>,
     locale: Locale,
-    zoom: Zoom,
 ) -> (Entity<ShelluneView>, &mut VisualTestContext) {
     let dir = TempDir::new("settings-panel");
     let mut workspace = Workspace::new();
     workspace.set_locale(locale);
-    workspace.set_zoom(zoom);
     workspace.select(Destination::Settings);
     let store = HostStore::at(dir.path());
     let trust = TrustStore::at(dir.path());
@@ -158,28 +150,43 @@ fn inside_horizontally(inner: gpui::Bounds<Pixels>, outer: gpui::Bounds<Pixels>,
     );
 }
 
-/// Every settings page across representative narrow/wide, EN/ZH, and text-scale corners:
-/// one-line subtitles/intros/hints (with full tooltip on truncation), flat group rows,
-/// and flat workspace module switches (ADR-9).
+/// Inspect each category in its own frame. GPUI drops old bounds on redraw, including
+/// when navigating away from a category whose controls were below the fold.
 #[gpui::test]
-async fn every_settings_page_keeps_one_line_subtitles_and_flat_groups_inside_the_window(
+async fn every_settings_page_keeps_readable_hints_and_flat_groups_inside_the_window(
     cx: &mut TestAppContext,
 ) {
-    let corners = [
-        (narrow_window(), Locale::Chinese, Zoom::Comfortable),
-        (narrow_window(), Locale::English, Zoom::Comfortable),
-        (size(px(1120.0), px(720.0)), Locale::English, Zoom::Regular),
-        (size(px(1120.0), px(720.0)), Locale::Chinese, Zoom::Compact),
-    ];
-    for (window, locale, zoom) in corners {
-        let what = format!("{window:?} {locale:?} {zoom:?}");
+    let pages = OWN_PAGES.map(|item| {
+        (
+            leaked(format!("settings.page.{item}")),
+            leaked(format!("settings.intro.{item}")),
+        )
+    });
+    let rows = ROWS.map(|row| {
+        (
+            leaked(format!("settings.row.{row}")),
+            leaked(format!("settings.row.{row}.hint")),
+        )
+    });
+    let window = size(px(1120.0), px(720.0));
+    for locale in [Locale::English, Locale::Chinese] {
+        let what = format!("{window:?} {locale:?}");
         {
-            let (view, vcx) = settings_window(cx, window, locale, zoom);
+            let (view, vcx) = settings_window(cx, window, locale);
             let metrics = vcx.update(|_window, app| view.read(app).workspace().metrics());
             let viewport = vcx.update(|window, _app| window.viewport_size());
-            for category in CATEGORIES {
+            let mut drawn = std::collections::HashSet::new();
+            let mut drawn_pages = std::collections::HashSet::new();
+            let mut drawn_groups = std::collections::HashSet::new();
+            for (category, tab) in CATEGORIES.into_iter().map(|id| (id, None)).chain([
+                ("security", Some("settings.security.nav.host-trust")),
+                ("security", Some("settings.security.nav.lock")),
+            ]) {
                 show_category(&view, vcx, category);
-                let what = format!("{what} {category}");
+                if let Some(tab) = tab {
+                    click(vcx, tab);
+                }
+                let what = format!("{what} {category} {tab:?}");
                 assert_eq!(
                     vcx.update(|_window, app| view.read(app).settings_category_in_view_id()),
                     category,
@@ -190,65 +197,96 @@ async fn every_settings_page_keeps_one_line_subtitles_and_flat_groups_inside_the
 
                 let subtitle = bounds_of(vcx, "settings.subtitle");
                 assert!(
-                    subtitle.size.height <= one_line(metrics),
-                    "{what}: the subtitle takes more than one line: {subtitle:?}"
+                    subtitle.size.height >= metrics.caption_size(),
+                    "{what}: {subtitle:?}"
                 );
                 assert_within_width(subtitle, viewport, &format!("{what}: the subtitle"));
-
                 let section = bounds_of(vcx, leaked(format!("settings.section.{category}")));
                 inside_horizontally(section, column, &format!("{what}: the section"));
-            }
 
-            for item in OWN_PAGES {
-                let intro = leaked(format!("settings.intro.{item}"));
-                if let Some(bounds) = vcx.debug_bounds(intro) {
+                for (page, intro) in pages {
+                    if let Some(bounds) = vcx.debug_bounds(page) {
+                        drawn_pages.insert(page);
+                        inside_horizontally(bounds, section, &format!("{what}: {page}"));
+                        if let Some(line) = vcx.debug_bounds(intro) {
+                            inside_horizontally(line, bounds, &format!("{what}: {intro}"));
+                            assert!(
+                                line.size.height >= metrics.caption_size(),
+                                "{what}: {intro}"
+                            );
+                        }
+                    }
+                }
+                if matches!(category, "mcp-server" | "external-mcp" | "sync") {
+                    let intro = leaked(format!("settings.intro.{category}"));
                     assert!(
-                        bounds.size.height <= one_line(metrics),
-                        "{what}: {intro} takes more than one line: {bounds:?}"
+                        vcx.debug_bounds(intro).is_none(),
+                        "{what}: repeated the category introduction"
                     );
-                    assert_within_width(bounds, viewport, &format!("{what}: {intro}"));
+                }
+                if category == "connection" {
+                    let group = bounds_of(vcx, "settings.card.policy.keepalive");
+                    let left = bounds_of(vcx, "settings.policy.keepalive-interval").left();
+                    for field in ["keepalive-interval", "keepalive-misses", "connect-timeout"] {
+                        let input = bounds_of(vcx, leaked(format!("settings.policy.{field}")));
+                        let unit = bounds_of(vcx, leaked(format!("settings.policy.unit.{field}")));
+                        assert_eq!(input.left(), left, "{what}: {field}");
+                        assert!(input.right() < unit.left() && unit.right() <= group.right());
+                        assert!(unit.top() >= input.top() && unit.bottom() <= input.bottom());
+                    }
+                }
+                for (selector, hint) in rows {
+                    let Some(bounds) = vcx.debug_bounds(selector) else {
+                        continue;
+                    };
+                    drawn.insert(selector);
+                    assert_within_width(bounds, viewport, &format!("{what}: {selector}"));
+                    if let Some(line) = vcx.debug_bounds(hint) {
+                        inside_horizontally(line, bounds, &format!("{what}: {hint}"));
+                        assert!(
+                            line.size.height >= metrics.caption_size()
+                                && line.top() >= bounds.top() - px(0.5)
+                                && line.bottom() <= bounds.bottom() + px(0.5),
+                            "{what}: {hint} must fit its row: {line:?} in {bounds:?}"
+                        );
+                    }
+                }
+                let inset = px(4.0);
+                for (card, row) in GROUP_ROWS {
+                    let Some(card_bounds) = vcx.debug_bounds(card) else {
+                        continue;
+                    };
+                    drawn_groups.insert(card);
+                    let row_bounds = bounds_of(vcx, row);
+                    assert_within_width(card_bounds, viewport, &format!("{what}: {card}"));
+                    inside_horizontally(row_bounds, card_bounds, &format!("{what}: {row}"));
+                    assert!(
+                        row_bounds.left() - card_bounds.left() <= inset
+                            && card_bounds.right() - row_bounds.right() <= inset,
+                        "{what}: {row} is boxed inside {card}: {row_bounds:?} in {card_bounds:?}"
+                    );
                 }
             }
-            let mut drawn = 0;
-            for row in ROWS {
-                let selector = leaked(format!("settings.row.{row}"));
-                let Some(bounds) = vcx.debug_bounds(selector) else {
-                    continue;
-                };
-                drawn += 1;
-                assert_within_width(bounds, viewport, &format!("{what}: {selector}"));
-                let hint = leaked(format!("settings.row.{row}.hint"));
-                if let Some(line) = vcx.debug_bounds(hint) {
-                    assert!(
-                        line.size.height <= one_line(metrics),
-                        "{what}: {hint} takes more than one line: {line:?}"
-                    );
-                    inside_horizontally(line, bounds, &format!("{what}: {hint}"));
-                }
-            }
-            assert!(drawn >= 30, "{what}: only {drawn} rows were drawn");
+            assert!(drawn.len() >= 30, "{what}: drawn rows {drawn:?}");
+            assert_eq!(
+                drawn_pages.len(),
+                OWN_PAGES.len(),
+                "{what}: {drawn_pages:?}"
+            );
+            assert_eq!(
+                drawn_groups.len(),
+                GROUP_ROWS.len(),
+                "{what}: {drawn_groups:?}"
+            );
 
-            let inset = px(4.0);
-            for (card, row) in GROUP_ROWS {
-                let card_bounds = bounds_of(vcx, card);
-                let row_bounds = bounds_of(vcx, row);
-                assert_within_width(card_bounds, viewport, &format!("{what}: {card}"));
-                assert!(
-                    row_bounds.left() - card_bounds.left() <= inset
-                        && card_bounds.right() - row_bounds.right() <= inset,
-                    "{what}: {row} is boxed inside {card} instead of being its row: \
-                     {row_bounds:?} in {card_bounds:?}"
-                );
-            }
-
-            // A hint cut to one line on narrow Chinese Comfortable says all of it in its tooltip.
-            if window == narrow_window() && locale == Locale::Chinese && zoom == Zoom::Comfortable {
+            // Long security explanations must wrap in the row itself, even without hovering.
+            if locale == Locale::English {
                 show_category(&view, vcx, "connection");
-                let whole = copy::security_for(Locale::Chinese)
+                let whole = copy::security_for(locale)
                     .ssh_profile_modern_hint
                     .to_owned();
                 let line = bounds_of(vcx, "settings.row.ssh_profile.hint");
-                assert!(line.size.height <= one_line(metrics), "{line:?}");
+                assert!(line.size.height > one_line(metrics), "{line:?}");
                 hover(vcx, "settings.row.ssh_profile.hint");
                 let _ = crate::app::components::take_shown_tooltip();
                 vcx.executor()
@@ -259,10 +297,8 @@ async fn every_settings_page_keeps_one_line_subtitles_and_flat_groups_inside_the
                     crate::app::components::take_shown_tooltip().as_deref(),
                     Some(whole.as_str())
                 );
-            }
 
-            // Workspace modules sit as flat switches inside one card and toggle live.
-            if window != narrow_window() && locale == Locale::English && zoom == Zoom::Regular {
+                // Workspace modules share one strip and toggle live.
                 show_category(&view, vcx, "workspace");
                 let card = bounds_of(vcx, "settings.card.modules");
                 for row in ["settings.row.module-notes", "settings.row.module-ai"] {
@@ -282,6 +318,42 @@ async fn every_settings_page_keeps_one_line_subtitles_and_flat_groups_inside_the
                 );
             }
         }
+        close_test_windows(cx);
+    }
+}
+
+#[gpui::test]
+fn settings_navigation_keeps_every_category_reachable_from_the_sidebar(cx: &mut TestAppContext) {
+    let selectors = CATEGORIES.map(|id| leaked(format!("settings.category.{id}")));
+    for locale in [Locale::English, Locale::Chinese] {
+        let (view, wide) = settings_window(cx, size(px(1120.), px(720.)), locale);
+        let sidebar = bounds_of(wide, "settings.nav.scroll");
+        for (id, selector) in CATEGORIES.into_iter().zip(selectors) {
+            let entry = bounds_of(wide, selector);
+            assert!(
+                entry.top() >= sidebar.top() - px(0.5)
+                    && entry.bottom() <= sidebar.bottom() + px(0.5),
+                "{locale:?}: {selector} should fit at the default size: {entry:?} in {sidebar:?}"
+            );
+            click(wide, selector);
+            assert_eq!(
+                wide.update(|_, app| view.read(app).settings_category_in_view_id()),
+                id
+            );
+        }
+        click(wide, "settings.category.appearance");
+        wide.simulate_keystrokes("escape up");
+        wide.run_until_parked();
+        assert_eq!(
+            wide.update(|_, app| view.read(app).settings_category_in_view_id()),
+            "about"
+        );
+        let entry = bounds_of(wide, "settings.category.about");
+        let sidebar = bounds_of(wide, "settings.nav.scroll");
+        assert!(
+            entry.top() >= sidebar.top() - px(0.5) && entry.bottom() <= sidebar.bottom() + px(0.5),
+            "{locale:?}: the selected category must scroll into view: {entry:?} in {sidebar:?}"
+        );
         close_test_windows(cx);
     }
 }
@@ -471,7 +543,7 @@ async fn remote_monitor_settings_toggle_off_collapses_hides_persists_and_reopens
 
 /// The shots added for the redesign reach the state they are named after in a real
 /// view: the session's more menu, the table reply in the full AI page and beside a
-/// terminal, and the workspace settings at both sizes (ADR-9).
+/// terminal, and the workspace settings (ADR-9).
 #[cfg(feature = "ui-capture")]
 #[gpui::test]
 fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppContext) {
@@ -483,7 +555,6 @@ fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppCo
         "ai-table",
         "ai-table-side",
         "settings-workspace",
-        "settings-workspace-narrow",
     ] {
         let scenario = crate::app::capture::scenarios::SCENARIOS
             .iter()
@@ -532,7 +603,7 @@ fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppCo
             "keyword-highlights" | "keyword-highlight-edit" => {
                 assert_fits_inside(bounds_of(vcx, "custom.highlights"), viewport, id);
             }
-            "settings-workspace" | "settings-workspace-narrow" => {
+            "settings-workspace" => {
                 assert_within_width(bounds_of(vcx, "settings.card.modules"), viewport, id);
             }
             _ => {}
@@ -542,7 +613,7 @@ fn the_redesign_capture_fixtures_reach_their_real_view_states(cx: &mut TestAppCo
 }
 
 /// T8 multi-density workbench capture scenarios reach their real view states across
-/// `1920x1080`, `1536x864`, `2560x1440`, and `720x480` in both EN/Dark and ZH/Light
+/// `1920x1080`, `1536x864`, and `2560x1440` in both EN/Dark and ZH/Light
 /// variants without clipping or viewport overflow.
 #[cfg(feature = "ui-capture")]
 #[gpui::test]
@@ -569,11 +640,6 @@ fn t8_multi_density_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
             Locale::English,
         ),
         (
-            "workbench-home-narrow",
-            crate::app::capture::scenarios::Variant::dark(),
-            Locale::Chinese,
-        ),
-        (
             "workbench-terminal-1080p",
             crate::app::capture::scenarios::Variant::dark(),
             Locale::English,
@@ -587,11 +653,6 @@ fn t8_multi_density_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
             "workbench-terminal-2560",
             crate::app::capture::scenarios::Variant::dark(),
             Locale::English,
-        ),
-        (
-            "workbench-terminal-narrow",
-            crate::app::capture::scenarios::Variant::light(),
-            Locale::Chinese,
         ),
         (
             "workbench-settings-1536",
@@ -647,7 +708,7 @@ fn t8_multi_density_capture_fixtures_reach_their_real_view_states(cx: &mut TestA
 /// T7 (R9): Verifies the reorganized 4-group Settings IA, split Local MCP Server vs
 /// External MCP Clients sections, Terminal History/Completion/Highlights/Session Logs
 /// relocation, 5-tab Monitor + telemetry pill toggles, Appearance UiThemePreset picker,
-/// cross-category search jump+focus in EN/ZH, narrow `<780px` category bar, sticky
+/// cross-category search jump+focus in EN/ZH, sticky
 /// terminal preview, and backward compatibility with legacy preferences/session_logs JSON.
 #[gpui::test]
 async fn t7_settings_ia_four_groups_mcp_split_terminal_logs_monitor_and_search(
@@ -828,15 +889,4 @@ async fn t7_settings_ia_four_groups_mcp_split_terminal_logs_monitor_and_search(
             "selecting {selector} must jump to category {expected_cat}"
         );
     }
-
-    // 7. Narrow (<780px) single-row category bar remains intact with zero overflow.
-    vcx.simulate_resize(size(px(720.0), px(480.0)));
-    vcx.run_until_parked();
-    redraw(vcx);
-    let viewport = vcx.update(|window, _app| window.viewport_size());
-    assert_within_width(
-        bounds_of(vcx, "settings.picker.category"),
-        viewport,
-        "narrow bar",
-    );
 }

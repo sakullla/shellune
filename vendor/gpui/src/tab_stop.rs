@@ -4,7 +4,7 @@ use ::sum_tree::SumTree;
 use collections::FxHashMap;
 use sum_tree::Bias;
 
-use crate::{FocusHandle, FocusId};
+use crate::{Bounds, FocusHandle, FocusId, Pixels};
 
 /// Represents a collection of focus handles using the tab-index APIs.
 #[derive(Debug)]
@@ -17,7 +17,7 @@ pub(crate) struct TabStopMap {
 
 #[derive(Debug, Clone)]
 pub enum TabStopOperation {
-    Insert(FocusHandle),
+    Insert(FocusHandle, Bounds<Pixels>),
     Group(TabIndex),
     GroupEnd,
 }
@@ -25,7 +25,7 @@ pub enum TabStopOperation {
 impl TabStopOperation {
     fn focus_handle(&self) -> Option<&FocusHandle> {
         match self {
-            TabStopOperation::Insert(focus_handle) => Some(focus_handle),
+            TabStopOperation::Insert(focus_handle, _) => Some(focus_handle),
             _ => None,
         }
     }
@@ -75,9 +75,14 @@ impl Default for TabStopMap {
 }
 
 impl TabStopMap {
+    #[cfg(test)]
     pub fn insert(&mut self, focus_handle: &FocusHandle) {
+        self.insert_at(focus_handle, Bounds::default());
+    }
+
+    pub fn insert_at(&mut self, focus_handle: &FocusHandle, bounds: Bounds<Pixels>) {
         self.insertion_history
-            .push(TabStopOperation::Insert(focus_handle.clone()));
+            .push(TabStopOperation::Insert(focus_handle.clone(), bounds));
         let mut path = self.current_path.clone();
         path.0.push(focus_handle.tab_index);
         let order = TabStopNode {
@@ -87,6 +92,14 @@ impl TabStopMap {
         };
         self.by_id.insert(focus_handle.id, order.clone());
         self.order.insert_or_replace(order, ());
+    }
+
+    pub fn bounds(&self, handle: &FocusHandle) -> Option<Bounds<Pixels>> {
+        let index = self.by_id.get(&handle.id)?.node_insertion_index;
+        match &self.insertion_history[index] {
+            TabStopOperation::Insert(_, bounds) => Some(*bounds),
+            _ => None,
+        }
     }
 
     pub fn begin_group(&mut self, tab_index: isize) {
@@ -185,7 +198,9 @@ impl TabStopMap {
     pub fn replay(&mut self, nodes: &[TabStopOperation]) {
         for node in nodes {
             match node {
-                TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
+                TabStopOperation::Insert(focus_handle, bounds) => {
+                    self.insert_at(focus_handle, *bounds)
+                }
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
             }

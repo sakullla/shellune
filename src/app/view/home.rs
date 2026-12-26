@@ -17,6 +17,10 @@
 //!   status filter narrows by are read from the sessions this window already has and the
 //!   recent-connection log the host file carries.
 
+mod record;
+mod recovery;
+
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -27,8 +31,8 @@ use gpui::{
     Window, div, px, uniform_list,
 };
 use shellune_core::{
-    ConnectionRecord, GroupPath, HostConfig, HostId, ProxyConfig, Session, SessionId, SessionKind,
-    SessionState, TelnetConfig,
+    ConnectionRecord, GroupPath, HostConfig, HostId, ProtocolKind, ProxyConfig, Session, SessionId,
+    SessionKind, SessionState, TelnetConfig,
 };
 
 use super::shell::ModalContent;
@@ -158,8 +162,7 @@ pub(crate) enum HostLayout {
     List,
 }
 
-/// The height of one host card, before zoom: its padding, the tile beside the two
-/// lines of name and address, a subtle divider, and the line of facts and actions under them.
+/// The virtual grid and the card share one height for the identity and action rows.
 const HOST_CARD_HEIGHT: f32 = 100.0;
 
 /// The narrowest a card becomes before the grid drops a column, before zoom.
@@ -228,63 +231,11 @@ fn adjacent_choice<T: Copy + PartialEq>(choices: &[T], current: T, backward: boo
     choices[(index + step) % choices.len()]
 }
 
-/// One row of the list, as the window draws it.
-enum SnapshotRow {
-    /// A saved host.
-    Host(HostRowView),
-    /// A saved connection of another protocol.
-    Connection(ConnectionRowView),
-}
-
-/// One connection of another protocol, with what its row shows (R2, R11, R18).
-///
-/// Participates in Home multi-select alongside SSH hosts so mixed-protocol selections
-/// can move groups and batch-delete cleanly.
-struct ConnectionRowView {
-    id: HostId,
-    /// The row's number among the connection rows, for its selector.
-    number: usize,
-    name: SharedString,
-    /// The letters its tile is drawn with (see [`crate::app::monogram`]).
-    monogram: SharedString,
-    /// The protocol, as the tag beside the name says it.
-    protocol: SharedString,
-    target: SharedString,
-    group: Option<SharedString>,
-    /// Tags attached to this connection (R3).
-    tags: Vec<SharedString>,
-    /// Whether this window already holds a running session for the record.
-    open: bool,
-    /// Relative time of the most recent connection, when reached and shown.
-    last: Option<SharedString>,
-    /// Exact timestamp and count of connections, for the hover tooltip.
-    last_exact: Option<SharedString>,
-    /// Whether the keyboard cursor is on this row.
-    cursor: bool,
-    /// Whether Enter in the search opens this row: it is the search's first match and
-    /// the arrows have not chosen another (see [`ShelluneView::home_enter_target`]).
-    enter: bool,
-    /// Whether the record is marked as a favourite (R1).
-    favorite: bool,
-    /// Which of the tag and time columns the list draws (see [`MetaColumns`]).
-    show_meta: MetaColumns,
-    /// Whether this record is currently selected for batch operations (R11).
-    selected: bool,
-    /// Whether any record is currently selected (keeps checkboxes visible while picking).
-    selecting: bool,
-    /// Warning chip and tooltip when a bound vault credential is missing.
-    vault_missing: Option<(SharedString, SharedString)>,
-    /// Warning chip and tooltip when no credential is stored at all, as for a
-    /// connection an import brought in without its password (R4).
-    credential_missing: Option<(SharedString, SharedString)>,
-}
-
-/// One host of the list, with what its row shows.
-///
-/// The values are read once per frame from the book: the row builder inside the
-/// uniform list cannot borrow the view, so what a row shows is prepared with the list
-/// it belongs to.
-struct HostRowView {
+/// One saved record in a virtual list. The book is borrowed only when the
+/// snapshot is built, so visible cards and rows can use the same renderer
+/// without keeping a connection record or its credentials in the view.
+struct SnapshotRow {
+    protocol: ProtocolKind,
     /// The host, by identifier.
     id: HostId,
     /// The host's number among the host rows of this list, for its selector.
@@ -312,7 +263,7 @@ struct HostRowView {
     selected: bool,
     /// Whether the keyboard cursor is on this row.
     cursor: bool,
-    /// Whether Enter in the search opens this row (see [`ConnectionRowView::enter`]).
+    /// Whether Enter in the search opens this row.
     enter: bool,
     /// Which of the tag and time columns the list draws (see [`MetaColumns`]).
     show_meta: MetaColumns,
@@ -327,9 +278,8 @@ struct HostRowView {
     key_missing: Option<(SharedString, SharedString)>,
     /// Warning chip and tooltip when a bound vault key or shared password is missing.
     vault_missing: Option<(SharedString, SharedString)>,
-    /// Warning chip and tooltip when the host keeps no way to sign in at all, as for a
-    /// host an import brought in without a key (R4).
-    credential_missing: Option<(SharedString, SharedString)>,
+    /// A prompt at connection time is normal and distinct from a broken reference.
+    ask_on_connect: bool,
 }
 
 /// Which of a row's quiet columns the list draws.
@@ -402,7 +352,7 @@ impl ResumeIdentity {
         })
     }
 
-    fn saved_ssh(host: &HostConfig, book: &HostBook) -> Option<Self> {
+    pub(super) fn saved_ssh(host: &HostConfig, book: &HostBook) -> Option<Self> {
         if host.jumps().is_empty() {
             return Some(Self {
                 hops: vec![SshHop::snapshot(host)],
@@ -749,8 +699,8 @@ impl ShelluneView {
                     panes,
                     selected: 0,
                 });
-                self.tab_list_scroll.scroll_to_item(0);
-                window.focus(&self.tab_list_focus);
+                self.split_picker_scroll.scroll_to_item(0);
+                window.focus(&self.split_picker_focus);
                 cx.notify();
             }
         }
@@ -796,7 +746,7 @@ impl ShelluneView {
                     if back { -1 } else { 1 },
                     choice.panes.len() + 1,
                 );
-                self.tab_list_scroll
+                self.split_picker_scroll
                     .scroll_to_item(choice.selected.min(choice.panes.len() - 1));
                 cx.notify();
             }
@@ -879,7 +829,7 @@ impl ShelluneView {
             );
         }
         menu = menu
-            .child(options.track_scroll(&self.tab_list_scroll))
+            .child(options.track_scroll(&self.split_picker_scroll))
             .child(components::menu_divider(metrics))
             .child(
                 components::menu_entry_selected(
@@ -899,7 +849,7 @@ impl ShelluneView {
         super::overlay_layer().child(
             div()
                 .id("hosts.sessions.overlay")
-                .track_focus(&self.tab_list_focus)
+                .track_focus(&self.split_picker_focus)
                 .on_key_down(cx.listener(Self::host_session_key))
                 .relative()
                 .flex()
@@ -948,7 +898,11 @@ impl ShelluneView {
     fn home_records_width(&self) -> Pixels {
         let metrics = self.metrics();
         let left_width = self.workbench_left_inline_width();
-        (self.viewport_width - left_width).min(metrics.scale(self.content_max_width()))
+        let gutter = metrics.space(super::SESSION_SHEET_GUTTER);
+        let sheet_edges =
+            gutter + if left_width <= px(0.) { gutter } else { px(0.) } + px(PANEL_EDGES);
+        (self.viewport_width - left_width - sheet_edges)
+            .min(metrics.scale(self.content_max_width()))
             - metrics.space(spacing::WIDE * 2.0)
     }
 
@@ -985,10 +939,51 @@ impl ShelluneView {
         }
     }
 
-    /// Lays the hosts out as cards or as rows, and persists the choice.
+    /// Enter opens the first match after a search. Do not leave that target
+    /// offscreen at a scroll offset inherited from a previous query.
+    pub(super) fn reset_host_results(&mut self) {
+        self.hosts_cursor = None;
+        self.hosts_scroll
+            .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+    }
+
+    /// Convert the current scroll position to a record index. Prefer a visible
+    /// keyboard selection, but respect a user who has since scrolled past it.
+    fn host_layout_anchor(&self) -> (usize, gpui::ScrollStrategy) {
+        let columns = self.hosts_grid_columns().unwrap_or(1);
+        let scroll = self.hosts_scroll.0.borrow();
+        // GPUI's last_item_size.item is the padded viewport. Use the same
+        // line height as the virtual row builder to recover a record index.
+        let height = match self.host_layout {
+            HostLayout::Grid => self.hosts_grid_line_height(),
+            HostLayout::List => self.metrics().list_row_height(),
+        };
+        let offset = -scroll.base_handle.offset().y;
+        let viewport = scroll.base_handle.bounds().size.height;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let first = (offset / height).floor() as usize;
+        if let Some(cursor) = self.hosts_cursor
+            && let Some(index) = self
+                .connectable_host_rows()
+                .iter()
+                .position(|(_, id)| *id == cursor)
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let top = height * (index / columns) as f32;
+            if top + height > offset && top < offset + viewport {
+                return (index, gpui::ScrollStrategy::Center);
+            }
+        }
+        (first * columns, gpui::ScrollStrategy::Top)
+    }
+
+    /// Switch layout without taking the reader back to an unrelated record.
     pub(crate) fn set_host_layout(&mut self, layout: HostLayout, cx: &mut Context<Self>) {
         if self.host_layout != layout {
+            let (index, strategy) = self.host_layout_anchor();
             self.host_layout = layout;
+            let line = index / self.hosts_grid_columns().unwrap_or(1);
+            self.hosts_scroll.scroll_to_item_strict(line, strategy);
             self.persist_preferences();
             cx.notify();
         }
@@ -996,7 +991,7 @@ impl ShelluneView {
 
     /// Formats a secondary-modifier shortcut (`Cmd+<key>` on macOS, `Ctrl+<key>` elsewhere)
     /// using the active keymap's platform formatter.
-    fn secondary_key_label(&self, key: &str) -> String {
+    pub(super) fn secondary_key_label(&self, key: &str) -> String {
         let platform = self.keymap.platform();
         let stroke = match platform {
             crate::app::Platform::MacOs => format!("cmd-{key}"),
@@ -1015,10 +1010,8 @@ impl ShelluneView {
         if let HomeSection::Group(path) = &section {
             self.hosts.set_expanded(path, true);
         }
-        self.hosts_cursor = None;
+        self.reset_host_results();
         self.home_menu = None;
-        self.hosts_scroll
-            .scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -1043,14 +1036,16 @@ impl ShelluneView {
     pub(super) fn home_enter_target(&self, list: &HostList) -> Option<HostId> {
         if self.hosts.search().trim().is_empty()
             || self.active_hosts_cursor().is_some()
-            || self.home_direct_target().is_some()
+            || !matches!(
+                parse_quick_target_detailed(self.hosts.search()),
+                QuickTargetParse::NotQuickTarget
+            )
         {
             return None;
         }
         list.rows().iter().find_map(|row| match row {
             HostListRow::Host(host) => self.book.host(host.id).map(|_| host.id),
             HostListRow::Connection(row) => self.book.connection(row.id).map(|_| row.id),
-            HostListRow::Group(_) => None,
         })
     }
 
@@ -1176,7 +1171,7 @@ impl ShelluneView {
                         )),
                         FilterRow::Clear => return,
                     }
-                    self.hosts_cursor = None;
+                    self.reset_host_results();
                 }
                 "space" | "enter" if self.home_filter_row == FilterRow::Clear => {
                     self.clear_host_narrowing(window, cx)
@@ -1264,17 +1259,15 @@ impl ShelluneView {
             // The navigation uses the same surface as the tab strip.
             .bg(theme::swatch(palette::CHROME));
         if matches!(state, SectionState::Loading | SectionState::Failed) {
-            let strings = self.strings();
-            let mut card = self.section_card(Destination::Hosts, state);
-            if state == SectionState::Failed {
-                card = card.child(self.text_button(
-                    SharedString::from("hosts.retry"),
-                    strings.hosts_retry,
-                    Variant::Primary,
-                    cx,
-                    |view, cx| view.retry_data_reads(cx),
-                ));
-            }
+            let (page, card) = if state == SectionState::Failed {
+                (
+                    page.tab_group()
+                        .on_key_down(cx.listener(Self::host_recovery_key)),
+                    self.host_recovery_card(cx),
+                )
+            } else {
+                (page, self.section_card(Destination::Hosts, state))
+            };
             return page.flex_col().overflow_y_scroll().child(
                 div()
                     .debug_selector(|| "home".to_owned())
@@ -1327,7 +1320,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
-        let folded = false;
         let section = self.hosts.section();
 
         let mut bar = div()
@@ -1346,7 +1338,7 @@ impl ShelluneView {
             (
                 0usize,
                 HomeSection::All,
-                Icon::Server,
+                Icon::Grid,
                 strings.hosts_view_all,
                 list.total(),
             ),
@@ -1370,11 +1362,13 @@ impl ShelluneView {
             let selector = place.debug_selector();
             let focus = self.sidebar_place_focus[slot].clone();
             let focus_click = focus.clone();
-            let item = if folded {
-                components::sidebar_icon_item(icon, chosen, metrics)
-            } else {
-                components::sidebar_item(icon, label, (!chosen).then_some(count), chosen, metrics)
-            };
+            let item = components::sidebar_item(
+                icon,
+                label,
+                (count > 0).then_some(count),
+                chosen,
+                metrics,
+            );
             bar = bar.child(
                 item.id(selector)
                     .debug_selector(move || selector.to_owned())
@@ -1384,7 +1378,6 @@ impl ShelluneView {
                     .when(keyboard_ring, |item| {
                         item.focus(move |style| style.border_color(ring))
                     })
-                    .when(folded, |item| item.tooltip(components::tooltip(label)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.sidebar_keyboard_focus = false;
                         window.focus(&focus_click);
@@ -1401,9 +1394,7 @@ impl ShelluneView {
         let vault_focus = self.sidebar_place_focus[3].clone();
         let vault_focus_click = vault_focus.clone();
         let vault_icon = if vault_locked { Icon::Lock } else { Icon::Key };
-        let vault_item = if folded {
-            components::sidebar_icon_item(vault_icon, vault_chosen, metrics)
-        } else if vault_locked {
+        let vault_item = if vault_locked {
             components::sidebar_item_status(
                 vault_icon,
                 security.vault_nav_title,
@@ -1415,18 +1406,10 @@ impl ShelluneView {
             components::sidebar_item(
                 vault_icon,
                 security.vault_nav_title,
-                Some(vault_count),
+                (vault_count > 0).then_some(vault_count),
                 vault_chosen,
                 metrics,
             )
-        };
-        let vault_tip = if vault_locked {
-            format!(
-                "{} · {}",
-                security.vault_nav_title, security.vault_locked_badge
-            )
-        } else {
-            format!("{} ({vault_count})", security.vault_nav_title)
         };
         bar = bar.child(
             vault_item
@@ -1438,7 +1421,6 @@ impl ShelluneView {
                 .when(keyboard_ring, |item| {
                     item.focus(move |style| style.border_color(ring))
                 })
-                .when(folded, |item| item.tooltip(components::tooltip(vault_tip)))
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.sidebar_keyboard_focus = false;
                     window.focus(&vault_focus_click);
@@ -1455,99 +1437,67 @@ impl ShelluneView {
                 .border_color(theme::swatch(palette::BORDER_SUBTLE)),
         );
 
-        if folded {
-            // The groups are one folder on the rail: pressing it opens the words, where
-            // the tree is, rather than squeezing a tree into the width of an icon.
-            let chosen = matches!(section, HomeSection::Group(_));
-            let groups_focus = self.sidebar_groups_focus.clone();
-            let groups_focus_click = groups_focus.clone();
-            bar = bar.child(
-                components::sidebar_icon_item(Icon::Folder, chosen, metrics)
-                    .id("home.sidebar.groups")
-                    .debug_selector(|| "home.sidebar.groups".to_owned())
-                    .track_focus(&groups_focus)
-                    .border_1()
-                    .border_color(theme::clear())
-                    .when(keyboard_ring, |item| {
-                        item.focus(move |style| style.border_color(ring))
-                    })
-                    .tooltip(components::tooltip(ux.hosts_groups_title))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.sidebar_keyboard_focus = false;
-                        window.focus(&groups_focus_click);
-                        this.set_workbench_left_mode(
-                            crate::app::workbench::WorkbenchLeftMode::Expanded,
-                            cx,
-                        );
-                    })),
-            );
+        // The empty stand-in used after a read failure says nothing about
+        // the saved groups. Keep the recovery actions and local shell usable.
+        bar = if self.hosts_load_blocked() {
+            bar.child(div().flex_1())
         } else {
-            bar = bar.child(self.home_group_tree(&section, window, cx));
-        }
+            bar.child(self.home_group_tree(&section, window, cx))
+        };
 
         // The local terminal sits at the sidebar's foot: it is this computer, not a
         // place of the list (ADR-3).
         let local_open = self.shell_menu_open && self.shell_menu_home;
         let anchor = self.home_local_anchor.clone();
-        let local = if folded {
-            components::sidebar_icon_item(Icon::Terminal, local_open, metrics)
-        } else {
-            components::sidebar_item(
-                Icon::Terminal,
-                ux.home_local_button,
-                None,
-                local_open,
-                metrics,
-            )
-        };
+        let local = components::sidebar_item(
+            Icon::Terminal,
+            ux.home_local_button,
+            None,
+            local_open,
+            metrics,
+        );
         let local_focus = self.sidebar_place_focus[4].clone();
         let local_focus_click = local_focus.clone();
-        bar.when(folded, |bar| bar.child(div().flex_1().min_h_0()))
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .w_full()
-                    .pt(metrics.space(spacing::TIGHT))
-                    .mt(metrics.space(spacing::HALF))
-                    .border_t_1()
-                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                    .when(folded, |slot| slot.justify_center())
-                    .child(
-                        local
-                            .id("home.local")
-                            .debug_selector(|| "home.local".to_owned())
-                            .track_focus(&local_focus)
-                            .border_1()
-                            .border_color(theme::clear())
-                            .when(keyboard_ring, |item| {
-                                item.focus(move |style| style.border_color(ring))
-                            })
-                            .when(!local_open, |item| {
-                                item.tooltip(components::tooltip(if folded {
-                                    ux.home_local_button
-                                } else {
-                                    ux.home_local_hint
-                                }))
-                            })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.sidebar_keyboard_focus = false;
-                                window.focus(&local_focus_click);
-                                this.home_menu = None;
-                                this.toggle_home_local_menu(cx);
-                            })),
+        bar.child(
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .w_full()
+                .pt(metrics.space(spacing::TIGHT))
+                .mt(metrics.space(spacing::HALF))
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
+                .child(
+                    local
+                        .id("home.local")
+                        .debug_selector(|| "home.local".to_owned())
+                        .track_focus(&local_focus)
+                        .border_1()
+                        .border_color(theme::clear())
+                        .when(keyboard_ring, |item| {
+                            item.focus(move |style| style.border_color(ring))
+                        })
+                        .when(!local_open, |item| {
+                            item.tooltip(components::tooltip(ux.home_local_hint))
+                        })
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.sidebar_keyboard_focus = false;
+                            window.focus(&local_focus_click);
+                            this.home_menu = None;
+                            this.toggle_home_local_menu(cx);
+                        })),
+                )
+                // Records where the entry is drawn, for the menu that opens beside it.
+                .child(
+                    gpui::canvas(
+                        move |bounds, _window, _cx| anchor.set(bounds),
+                        |_, _, _, _| {},
                     )
-                    // Records where the entry is drawn, for the menu that opens beside it.
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _window, _cx| anchor.set(bounds),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    ),
-            )
+                    .absolute()
+                    .inset_0(),
+                ),
+        )
     }
 
     /// The groups of the sidebar: heading with "+", independent group locator, and a
@@ -2276,7 +2226,7 @@ impl ShelluneView {
                         .tooltip(components::tooltip(HostProtocolFilter::All.label(ux)))
                         .on_click(cx.listener(|this, _event, window, cx| {
                             this.hosts.set_protocol_filter(HostProtocolFilter::All);
-                            this.hosts_cursor = None;
+                            this.reset_host_results();
                             this.focus_hosts_search(window, cx);
                         })),
                 );
@@ -2290,7 +2240,7 @@ impl ShelluneView {
                         .tooltip(components::tooltip(HostStatusFilter::Any.label(ux)))
                         .on_click(cx.listener(|this, _event, window, cx| {
                             this.hosts.set_status_filter(HostStatusFilter::Any);
-                            this.hosts_cursor = None;
+                            this.reset_host_results();
                             this.focus_hosts_search(window, cx);
                         })),
                 );
@@ -2309,7 +2259,7 @@ impl ShelluneView {
                     .tooltip(components::tooltip(ops.host_filter_all_tags))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.hosts.set_tag_filter(None);
-                        this.hosts_cursor = None;
+                        this.reset_host_results();
                         this.focus_hosts_search(window, cx);
                     })),
                 );
@@ -2327,6 +2277,7 @@ impl ShelluneView {
                     .tooltip(components::tooltip(HostSort::Saved.label(ux)))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.hosts.set_sort(HostSort::Saved);
+                        this.reset_host_results();
                         this.focus_hosts_search(window, cx);
                     })),
                 );
@@ -2403,28 +2354,19 @@ impl ShelluneView {
     fn home_heading(&self, list: &HostList, rows: &[SnapshotRow]) -> Div {
         let metrics = self.metrics();
         let labels = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
-        let mut columns = MetaColumns::default();
-        let mut open_count = 0;
-        for row in rows {
-            let (meta, open) = match row {
-                SnapshotRow::Host(host) => (host.show_meta, host.open),
-                SnapshotRow::Connection(conn) => (conn.show_meta, conn.open),
-            };
-            open_count += usize::from(open);
-            if self.host_layout == HostLayout::List {
-                columns = meta;
-            }
-        }
+        let columns = if self.host_layout == HostLayout::List {
+            rows.first()
+                .map_or_else(MetaColumns::default, |row| row.show_meta)
+        } else {
+            MetaColumns::default()
+        };
+        let open_count = rows.iter().filter(|row| row.open).count();
         let count = if list.matched_len() == list.total() {
             list.matched_len().to_string()
         } else {
             format!("{} / {}", list.matched_len(), list.total())
         };
-        let title = if !self.home_sidebar_folded() && self.hosts.section() == HomeSection::All {
-            labels.host_column.to_owned()
-        } else {
-            self.home_title()
-        };
+        let title = self.home_title();
         let connected =
             copy::session_state_label(&SessionState::Connected, self.workspace.locale());
         let gap = metrics.space(spacing::SNUG);
@@ -2432,10 +2374,10 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .h(metrics.control_height())
-            .border_1()
-            .border_color(theme::clear())
-            .px(gap)
+            .h(metrics.control_height() + metrics.space(spacing::TIGHT))
+            .when(self.host_layout == HostLayout::List, |heading| {
+                heading.px(gap + px(PANEL_EDGES) * 0.5)
+            })
             .gap(gap)
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -2452,12 +2394,16 @@ impl ShelluneView {
                             .truncate()
                             .min_w_0()
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .text_size(metrics.title_size())
+                            .font_weight(metrics.title_weight())
                             .debug_selector(|| "header.title".to_owned())
                             .child(components::line_text(title)),
                     )
                     .child(
                         div()
                             .flex_none()
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .text_size(metrics.body_size())
                             .debug_selector(|| "header.count".to_owned())
                             .child(components::line_text(count)),
                     )
@@ -2526,6 +2472,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
+        let has_records = !self.book.hosts().is_empty() || !self.book.connections().is_empty();
         let focused = self.hosts_search.read(cx).focus_handle().is_focused(window);
         let empty = self.hosts.search().is_empty();
         let search = div()
@@ -2555,24 +2502,36 @@ impl ShelluneView {
             .relative()
             .flex_none()
             .child(
-                components::toggle_icon_button(Icon::Filter, narrowing || filter_open, metrics)
-                    .id("hosts.filter")
-                    .track_focus(&self.home_filter_focus)
-                    .focus(|style| {
-                        style
-                            .border_1()
-                            .border_color(theme::swatch(palette::FOCUS_RING))
-                    })
-                    .on_key_down(cx.listener(Self::home_filter_key))
-                    .debug_selector(|| "hosts.filter".to_owned())
-                    .when(!filter_open, |button| {
-                        button.tooltip(components::tooltip(ux.home_filter))
-                    })
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.home_filter_row = FilterRow::Protocol;
-                        window.focus(&this.home_filter_focus);
-                        this.toggle_home_menu(HomeMenu::Filter, cx);
-                    })),
+                components::icon_label_button_sized(
+                    Icon::Filter,
+                    copy::redesign_ux::redesign_ux_for(self.workspace.locale()).host_filter,
+                    Variant::Ghost,
+                    components::ButtonSize::Compact,
+                    metrics,
+                )
+                .h(metrics.control_height())
+                .when(narrowing || filter_open, |filter| {
+                    filter
+                        .bg(theme::swatch(palette::ACCENT_TINT))
+                        .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                })
+                .id("hosts.filter")
+                .track_focus(&self.home_filter_focus)
+                .focus(|style| {
+                    style
+                        .border_1()
+                        .border_color(theme::swatch(palette::FOCUS_RING))
+                })
+                .on_key_down(cx.listener(Self::home_filter_key))
+                .debug_selector(|| "hosts.filter".to_owned())
+                .when(!filter_open, |button| {
+                    button.tooltip(components::tooltip(ux.home_filter))
+                })
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.home_filter_row = FilterRow::Protocol;
+                    window.focus(&this.home_filter_focus);
+                    this.toggle_home_menu(HomeMenu::Filter, cx);
+                })),
             )
             .child(
                 gpui::canvas(
@@ -2584,17 +2543,59 @@ impl ShelluneView {
             );
         // One switch between the two layouts: it shows the layout a press would bring,
         // as a sidebar's fold button shows the side it would open.
-        let (layout_icon, layout_next, layout_tip) = match self.host_layout {
-            HostLayout::Grid => (Icon::Rows, HostLayout::List, ux.home_layout_list),
-            HostLayout::List => (Icon::Grid, HostLayout::Grid, ux.home_layout_grid),
-        };
-        let layout = components::icon_only_button(layout_icon, metrics)
-            .id("hosts.layout")
-            .debug_selector(|| "hosts.layout".to_owned())
-            .tooltip(components::tooltip(layout_tip))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.set_host_layout(layout_next, cx);
-            }));
+        let mut layout = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .p(metrics.space(spacing::HAIRLINE))
+            .bg(theme::swatch(palette::SEGMENT_TRACK))
+            .rounded(metrics.radius_medium())
+            .debug_selector(|| "hosts.layout.options".to_owned());
+        for (choice, icon, tip) in [
+            (HostLayout::Grid, Icon::Grid, ux.home_layout_grid),
+            (HostLayout::List, Icon::Rows, ux.home_layout_list),
+        ] {
+            let selected = choice == self.host_layout;
+            let selector = if selected {
+                "hosts.layout.current"
+            } else {
+                "hosts.layout"
+            };
+            let ink = if selected {
+                palette::TEXT_PRIMARY
+            } else {
+                palette::TEXT_MUTED
+            };
+            layout = layout.child(
+                div()
+                    .id(selector)
+                    .debug_selector(move || selector.to_owned())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(metrics.hit_target())
+                    .rounded(metrics.radius_small())
+                    .when(selected, |button| {
+                        button
+                            .bg(theme::swatch(palette::SEGMENT_THUMB))
+                            .elevation(theme::Elevation::Raised)
+                    })
+                    .when(!selected, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                    })
+                    .tooltip(components::tooltip(tip))
+                    .child(icons::icon(
+                        icon,
+                        metrics.small_icon_size(),
+                        theme::swatch(ink),
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_host_layout(choice, cx))),
+            );
+        }
         let more_open = self.home_menu == Some(HomeMenu::More);
         let more_anchor = self.home_more_anchor.clone();
         let more = div()
@@ -2632,16 +2633,22 @@ impl ShelluneView {
                     .flex_none()
                     .items_center()
                     .gap(metrics.space(spacing::HALF))
-                    .child(layout)
-                    .child(filter)
+                    .when(has_records || narrowing, |tools| {
+                        tools.child(filter).child(layout)
+                    })
                     .child(more)
+                    .child(components::divider_vertical(metrics))
                     .child({
                         let shortcut = self.secondary_key_label("n");
                         let new_tip = format!("{} ({shortcut})", strings.primary_hosts);
                         components::icon_label_button(
                             Icon::Plus,
                             strings.primary_hosts,
-                            Variant::Primary,
+                            if self.home_welcome_shown() {
+                                Variant::Secondary
+                            } else {
+                                Variant::Primary
+                            },
                             metrics,
                         )
                         .h(metrics.control_height())
@@ -2666,8 +2673,8 @@ impl ShelluneView {
     ) -> Option<Div> {
         if let Some(choice) = &self.hosts.session_choice {
             if self.home_page_shown()
-                && self.tab_list_focus.is_focused(window)
-                && !self.tab_list_open
+                && self.split_picker_focus.is_focused(window)
+                && self.tab_list.is_none()
             {
                 return Some(self.host_session_picker(choice, window, cx));
             }
@@ -2723,7 +2730,7 @@ impl ShelluneView {
                                 this.home_filter_row = FilterRow::Protocol;
                                 window.focus(&this.home_filter_focus);
                                 this.hosts.set_protocol_filter(protocol);
-                                this.hosts_cursor = None;
+                                this.reset_host_results();
                                 cx.notify();
                             })),
                     );
@@ -2742,7 +2749,7 @@ impl ShelluneView {
                                 this.home_filter_row = FilterRow::Status;
                                 window.focus(&this.home_filter_focus);
                                 this.hosts.set_status_filter(status);
-                                this.hosts_cursor = None;
+                                this.reset_host_results();
                                 cx.notify();
                             })),
                     );
@@ -2773,7 +2780,7 @@ impl ShelluneView {
                             |this, _event, window, cx| {
                                 window.focus(&this.home_filter_focus);
                                 this.hosts.set_tag_filter(None);
-                                this.hosts_cursor = None;
+                                this.reset_host_results();
                                 cx.notify();
                             },
                         )),
@@ -2788,7 +2795,7 @@ impl ShelluneView {
                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                     window.focus(&this.home_filter_focus);
                                     this.hosts.set_tag_filter(Some(tag_value.clone()));
-                                    this.hosts_cursor = None;
+                                    this.reset_host_results();
                                     cx.notify();
                                 })),
                         );
@@ -2811,6 +2818,7 @@ impl ShelluneView {
                                     this.home_filter_row = FilterRow::Sort;
                                     window.focus(&this.home_filter_focus);
                                     this.hosts.set_sort(sort);
+                                    this.reset_host_results();
                                     cx.notify();
                                 })),
                         );
@@ -3336,18 +3344,12 @@ impl ShelluneView {
         } else {
             "hosts.direct.connect"
         };
-        let label = target.label();
-        let effective_port = target.port.unwrap_or(shellune_core::DEFAULT_SSH_PORT);
-        let parsed_fields = format!(
-            "{}: {} · {}: {} · {}: {} — {}",
-            ops.quick_ssh_field_host,
-            target.host,
-            ops.quick_ssh_field_port,
-            effective_port,
-            ops.quick_ssh_field_user,
-            target.user,
-            ops.quick_ssh_preview_hint,
-        );
+        let edit_target = target.clone();
+        let label = QuickTarget {
+            port: Some(target.port.unwrap_or(shellune_core::DEFAULT_SSH_PORT)),
+            ..target.clone()
+        }
+        .label();
         components::list_row_frame(
             if enter {
                 ControlState::Selected
@@ -3359,14 +3361,7 @@ impl ShelluneView {
         .flex_none()
         .id("hosts.direct")
         .debug_selector(|| "hosts.direct".to_owned())
-        .cursor_pointer()
-        .tooltip(components::tooltip(label.clone()))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            // The rendered choice, not a different address typed after the click began.
-            if this.home_direct_target().as_ref() == Some(&target) {
-                this.connect_quick_target(&target, window, cx);
-            }
-        }))
+        .gap(metrics.space(spacing::TIGHT))
         .child(
             div()
                 .flex()
@@ -3383,26 +3378,53 @@ impl ShelluneView {
                         .text_size(metrics.body_size())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
                         .debug_selector(|| "hosts.direct.target".to_owned())
-                        .child(components::line_text(format!("SSH · {label}"))),
+                        .font_weight(metrics.medium_weight())
+                        .child(components::line_text(label)),
                 )
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .truncate()
+                        .whitespace_normal()
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .debug_selector(|| "hosts.direct.parsed".to_owned())
-                        .child(SharedString::from(parsed_fields)),
+                        .child(ops.quick_ssh_preview_hint),
                 ),
         )
-        .when(enter, |row| {
-            row.child(components::kbd(ux.home_quick_enter, metrics))
-        })
+        .child(
+            components::compact_button(ops.quick_ssh_options, Variant::Secondary, metrics)
+                .id("hosts.direct.edit")
+                .debug_selector(|| "hosts.direct.edit".to_owned())
+                .tooltip(components::tooltip(ops.quick_ssh_options_hint))
+                .on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        if event.click_count() == 1
+                            && this.home_direct_target().as_ref() == Some(&edit_target)
+                        {
+                            this.edit_quick_target(&edit_target, window, cx);
+                        }
+                    }),
+                ),
+        )
         .child(
             components::compact_button(ops.quick_ssh_confirm, Variant::Primary, metrics)
                 .id(action)
-                .debug_selector(move || action.to_owned()),
+                .debug_selector(move || action.to_owned())
+                .when(enter, |button| {
+                    button.child(components::kbd_on_primary(ux.home_quick_enter, metrics))
+                })
+                .on_click(
+                    cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                        // A stale click must never start a different connection.
+                        if event.click_count() == 1
+                            && !this.hosts_keys_blocked()
+                            && this.home_direct_target().as_ref() == Some(&target)
+                        {
+                            this.connect_quick_target(&target, window, cx);
+                        }
+                    }),
+                ),
         )
     }
 
@@ -3468,12 +3490,14 @@ impl ShelluneView {
             let lines = rows.len().div_ceil(columns);
             #[allow(clippy::cast_precision_loss)]
             let content = self.hosts_grid_line_height() * lines as f32;
+            // The scrollbar lives in the sheet gutter. Its hit strip must never
+            // cover the last column's menu, action or border.
             let grid = div()
                 .relative()
                 .flex()
                 .flex_col()
                 .flex_shrink()
-                .w_full()
+                .mr(-crate::app::scrollbar::track_width(metrics))
                 .min_w_0()
                 .when(!short, |grid| grid.min_h_0())
                 .h(content)
@@ -3870,21 +3894,7 @@ impl ShelluneView {
         )
         .h(metrics.large_control_height())
         .px(metrics.space(spacing::WIDE))
-        // The shortcut rides on the button in the button's own ink, a veil of it
-        // behind: a keycap from the page's palette was a dark block on the accent.
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(metrics.scale(components::KBD_HEIGHT))
-                .px(metrics.space(spacing::NARROW))
-                .rounded(metrics.radius_small())
-                .bg(theme::faded(theme::swatch(palette::ON_ACCENT), 0.14))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::ON_ACCENT))
-                .child(shortcut),
-        )
+        .child(components::kbd_on_primary(shortcut, metrics))
         .id("hosts.empty.new")
         .debug_selector(|| "hosts.empty.new".to_owned())
         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -4013,19 +4023,14 @@ impl ShelluneView {
         theme::enter(welcome, "hosts.empty.enter", theme::Enter::Rise)
     }
 
-    /// The list itself: a uniform list that is asked for the rows it shows.
-    ///
-    /// The closure cannot borrow the view, so it is handed the prepared rows and a weak
-    /// handle for the actions a row offers. What it never gets is the book: five
-    /// thousand hosts are five thousand rows of data, and building an element for one of
-    /// them only happens when that row is about to be drawn.
-    #[allow(clippy::needless_pass_by_value)]
     /// The height of one line of the card grid: a card and the gap under it.
     fn hosts_grid_line_height(&self) -> Pixels {
         let metrics = self.metrics();
         metrics.scale(HOST_CARD_HEIGHT + HOST_GRID_GAP)
     }
 
+    /// Only build elements for visible rows. The callback holds a snapshot of
+    /// the display values and a weak handle for actions.
     fn hosts_virtual_list(
         &self,
         rows: Rc<Vec<SnapshotRow>>,
@@ -4059,31 +4064,18 @@ impl ShelluneView {
         let search_query = SharedString::from(self.hosts.search().trim().to_owned());
         let card = grid.is_some();
         let record = move |row: &SnapshotRow, height: Pixels| -> AnyElement {
-            match row {
-                SnapshotRow::Host(host) => host_row_element(
-                    host,
-                    &weak,
-                    height,
-                    prefix,
-                    search_query.as_ref(),
-                    card,
-                    metrics,
-                    strings,
-                    ux,
-                )
-                .into_any_element(),
-                SnapshotRow::Connection(connection) => connection_row_element(
-                    connection,
-                    &weak,
-                    height,
-                    search_query.as_ref(),
-                    card,
-                    metrics,
-                    strings,
-                    ux,
-                )
-                .into_any_element(),
-            }
+            record::saved_record(
+                row,
+                &weak,
+                height,
+                prefix,
+                search_query.as_ref(),
+                card,
+                metrics,
+                strings,
+                ux,
+            )
+            .into_any_element()
         };
         let count = grid.map_or(rows.len(), |columns| rows.len().div_ceil(columns));
         uniform_list("hosts.rows", count, move |range, _window, _cx| {
@@ -4127,20 +4119,14 @@ impl ShelluneView {
                 .collect::<Vec<_>>()
         })
         .track_scroll(self.hosts_scroll.clone())
+        .when(card, |list| {
+            list.pr(crate::app::scrollbar::track_width(metrics))
+        })
         .flex_1()
         .min_h(min_list_height)
         .min_w_0()
         .debug_selector(|| "hosts.rows".to_owned())
         .into_any_element()
-    }
-
-    /// The chip, and its tooltip, of a saved connection that keeps no way to sign in (R4).
-    fn credential_missing_chip(&self) -> (SharedString, SharedString) {
-        let words = copy::import_for(self.workspace.locale());
-        (
-            SharedString::from(words.credential_missing),
-            SharedString::from(words.host_credential_missing_tip),
-        )
     }
 
     /// Reads every row of the list once, for the frame about to be drawn.
@@ -4156,6 +4142,23 @@ impl ShelluneView {
         let show_meta = self.host_layout == HostLayout::Grid
             || self.home_records_width() >= metrics.scale(ROW_META_MIN_WIDTH);
         let mut rows = Vec::with_capacity(list.len());
+        // The book stores ordered slices. Index borrowed values once per frame
+        // so sorting or scrolling a long list never looks up each ID by a full
+        // scan, and an edit or reload cannot leave a stale index behind.
+        let hosts_by_id: HashMap<_, _> = self.book.hosts().iter().map(|h| (h.id(), h)).collect();
+        let connections_by_id: HashMap<_, _> = self
+            .book
+            .connections()
+            .iter()
+            .map(|record| (record.id(), record))
+            .collect();
+        let recent_by_id: HashMap<_, _> = self
+            .book
+            .recents()
+            .iter()
+            .map(|entry| (entry.host(), *entry))
+            .collect();
+        let favorites: HashSet<_> = self.book.favorites().iter().copied().collect();
         let monograms = self.monograms_cached();
         let monogram = |id: HostId, name: &str| {
             SharedString::from(
@@ -4169,13 +4172,13 @@ impl ShelluneView {
         let mut connections = 0usize;
         for row in list.rows() {
             match row {
-                HostListRow::Group(_) => {}
                 HostListRow::Host(host) => {
-                    let Some(saved) = self.book.host(host.id) else {
+                    let Some(&saved) = hosts_by_id.get(&host.id) else {
                         continue;
                     };
-                    let recent = self.book.recent_of(host.id);
-                    rows.push(SnapshotRow::Host(HostRowView {
+                    let recent = recent_by_id.get(&host.id);
+                    rows.push(SnapshotRow {
+                        protocol: ProtocolKind::Ssh,
                         id: host.id,
                         number: hosts,
                         name: SharedString::from(saved.name().to_owned()),
@@ -4193,14 +4196,14 @@ impl ShelluneView {
                             .map(|tag| SharedString::from(tag.clone()))
                             .collect(),
                         open: self.host_is_open(host.id),
-                        last: recent.as_ref().filter(|_| show_meta).map(|recent| {
+                        last: recent.filter(|_| show_meta).map(|recent| {
                             SharedString::from(copy::relative_time(
                                 recent.last_connected_unix(),
                                 now,
                                 copy::Locale::current(),
                             ))
                         }),
-                        last_exact: recent.as_ref().map(|recent| {
+                        last_exact: recent.map(|recent| {
                             SharedString::from(format!(
                                 "{} {} · {} {}",
                                 self.strings().host_last_connected,
@@ -4214,7 +4217,7 @@ impl ShelluneView {
                         enter: enter == Some(host.id),
                         show_meta: MetaColumns::default(),
                         selecting: !self.hosts.selected().is_empty(),
-                        favorite: self.book.is_favorite(host.id),
+                        favorite: favorites.contains(&host.id),
                         key_missing: saved
                             .identity_file()
                             .filter(|path| self.key_presence.missing(path))
@@ -4254,23 +4257,24 @@ impl ShelluneView {
                                         )
                                     })
                             }),
-                        credential_missing: crate::app::hosts::host_credential_missing(saved)
-                            .then(|| self.credential_missing_chip()),
-                    }));
+                        ask_on_connect: crate::app::hosts::host_credential_missing(saved),
+                    });
                     hosts += 1;
                 }
                 HostListRow::Connection(row) => {
-                    let Some(saved) = self.book.connection(row.id) else {
+                    let Some(&saved) = connections_by_id.get(&row.id) else {
                         continue;
                     };
-                    let recent = self.book.recent_of(row.id);
-                    rows.push(SnapshotRow::Connection(ConnectionRowView {
+                    let recent = recent_by_id.get(&row.id);
+                    rows.push(SnapshotRow {
+                        platform: None,
+                        key_missing: None,
                         id: row.id,
                         number: connections,
                         name: SharedString::from(saved.name().to_owned()),
                         monogram: monogram(row.id, saved.name()),
-                        protocol: SharedString::from(saved.protocol().label()),
-                        target: SharedString::from(self.record_target(&saved)),
+                        protocol: saved.protocol(),
+                        target: SharedString::from(self.record_target(saved)),
                         group: show_meta
                             .then(|| saved.group_text().map(SharedString::from))
                             .flatten(),
@@ -4280,14 +4284,14 @@ impl ShelluneView {
                             .map(|t| SharedString::from(t.clone()))
                             .collect(),
                         open: self.record_is_open(row.id),
-                        last: recent.as_ref().filter(|_| show_meta).map(|recent| {
+                        last: recent.filter(|_| show_meta).map(|recent| {
                             SharedString::from(copy::relative_time(
                                 recent.last_connected_unix(),
                                 now,
                                 copy::Locale::current(),
                             ))
                         }),
-                        last_exact: recent.as_ref().map(|recent| {
+                        last_exact: recent.map(|recent| {
                             SharedString::from(format!(
                                 "{} {} · {} {}",
                                 self.strings().host_last_connected,
@@ -4298,7 +4302,7 @@ impl ShelluneView {
                         }),
                         cursor: cursor == Some(row.id),
                         enter: enter == Some(row.id),
-                        favorite: self.book.is_favorite(row.id),
+                        favorite: favorites.contains(&row.id),
                         show_meta: MetaColumns::default(),
                         selected: self.hosts.selected().contains(row.id),
                         selecting: !self.hosts.selected().is_empty(),
@@ -4312,9 +4316,8 @@ impl ShelluneView {
                                     SharedString::from(security.vault_credential_missing_tip),
                                 )
                             }),
-                        credential_missing: crate::app::hosts::record_credential_missing(&saved)
-                            .then(|| self.credential_missing_chip()),
-                    }));
+                        ask_on_connect: crate::app::hosts::record_credential_missing(saved),
+                    });
                     connections += 1;
                 }
             }
@@ -4324,10 +4327,7 @@ impl ShelluneView {
         // A group column says something only when the rows differ in it: a list
         // narrowed to one group (the sidebar's choice) would repeat that choice on
         // every row and squeeze the names for it.
-        let mut groups = rows.iter().map(|row| match row {
-            SnapshotRow::Host(host) => host.group.as_ref(),
-            SnapshotRow::Connection(connection) => connection.group.as_ref(),
-        });
+        let mut groups = rows.iter().map(|row| row.group.as_ref());
         let first = groups.next().flatten();
         let groups_differ = first.is_some_and(|first| groups.any(|group| group != Some(first)))
             || (first.is_none() && groups.any(|group| group.is_some()));
@@ -4335,10 +4335,7 @@ impl ShelluneView {
         let in_single_group = matches!(self.hosts.section(), HomeSection::Group(_));
         let search_shows_tag = !search_trimmed.is_empty()
             && rows.iter().any(|row| {
-                let group = match row {
-                    SnapshotRow::Host(host) => host.group.as_deref(),
-                    SnapshotRow::Connection(connection) => connection.group.as_deref(),
-                };
+                let group = row.group.as_deref();
                 group.is_some_and(|text| {
                     !in_single_group
                         || !crate::app::palette::highlights(text, search_trimmed).is_empty()
@@ -4346,16 +4343,10 @@ impl ShelluneView {
             });
         let columns = MetaColumns {
             tag: groups_differ || search_shows_tag,
-            time: rows.iter().any(|row| match row {
-                SnapshotRow::Host(host) => host.last.is_some(),
-                SnapshotRow::Connection(connection) => connection.last.is_some(),
-            }),
+            time: rows.iter().any(|row| row.last.is_some()),
         };
         for row in &mut rows {
-            match row {
-                SnapshotRow::Host(host) => host.show_meta = columns,
-                SnapshotRow::Connection(connection) => connection.show_meta = columns,
-            }
+            row.show_meta = columns;
         }
         Rc::new(rows)
     }
@@ -4365,12 +4356,9 @@ impl ShelluneView {
         let list = self
             .hosts
             .list(&self.book, &self.groups, &|id| self.record_is_open(id));
-        self.host_rows_snapshot(&list).iter().any(|row| match row {
-            SnapshotRow::Host(host) => host.show_meta.tag && host.group.is_some(),
-            SnapshotRow::Connection(connection) => {
-                connection.show_meta.tag && connection.group.is_some()
-            }
-        })
+        self.host_rows_snapshot(&list)
+            .iter()
+            .any(|row| row.show_meta.tag && row.group.is_some())
     }
 
     // -----------------------------------------------------------------------
@@ -4785,7 +4773,7 @@ fn group_tree_row_element(
             .on_click(move |_event, _window, cx| {
                 cx.stop_propagation();
                 let _ = toggle_weak.update(cx, |this, cx| {
-                    this.toggle_group_row(Some(toggle_path.clone()), cx);
+                    this.toggle_group_row(&toggle_path, cx);
                 });
             })
             .into_any_element()
@@ -4994,146 +4982,6 @@ fn sidebar_group_item_highlighted(
         }))
 }
 
-/// The two lines of a row: the name with what is said beside it, and the address, each
-/// ending in an ellipsis where the row is too narrow.
-fn row_text(
-    title: SharedString,
-    subtitle: SharedString,
-    monospace: bool,
-    beside_title: Option<AnyElement>,
-    query: &str,
-    metrics: Metrics,
-) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(metrics.scale(ROW_TEXT_MIN_WIDTH))
-        .gap(metrics.space(spacing::HALF))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::NARROW))
-                .min_w_0()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(metrics.body_size())
-                        .font_weight(metrics.medium_weight())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(home_highlighted_line(title, query)),
-                )
-                .children(beside_title),
-        )
-        .child(
-            div().flex().min_w_0().child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .when(monospace, |line| {
-                        line.font_family(crate::app::terminal::monospace_family())
-                    })
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(home_highlighted_line(subtitle, query)),
-            ),
-        )
-}
-
-/// The quiet facts at a row's right end: the group tag, when it was last reached and
-/// the state dot.
-///
-/// They stand in columns of their own: the tag column is left-aligned and the time
-/// column right-aligned, both of a fixed width, and a row without a tag or a time leaves
-/// its column empty rather than letting the rest slide left (ADR-3). In a window too
-/// narrow for them both columns are left out of every row alike.
-///
-/// The dot is drawn only while this window holds a running session to the record: a
-/// record that was only saved has no state to show, and an "offline" it never had would
-/// be a guess (R2). Its place is kept either way, so the columns line up.
-#[allow(clippy::too_many_arguments)]
-fn row_meta(
-    number: usize,
-    prefix: &'static str,
-    show_meta: MetaColumns,
-    group: Option<SharedString>,
-    last: Option<(SharedString, SharedString)>,
-    open: bool,
-    query: &str,
-    metrics: Metrics,
-    ux: &'static UxStrings,
-) -> Div {
-    let dot = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(metrics.small_icon_size());
-    let tag_column = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_start()
-        .w(metrics.scale(ROW_TAG_WIDTH))
-        .min_w_0()
-        .children(group.map(|group| {
-            let marks = if query.is_empty() {
-                Vec::new()
-            } else {
-                crate::app::palette::highlights(group.as_ref(), query)
-            };
-            #[cfg(test)]
-            if !marks.is_empty() {
-                home_highlights::record_tag(group.as_ref(), &marks);
-            }
-            div()
-                .id(SharedString::from(format!("{prefix}.tag.{number}")))
-                .debug_selector(move || format!("{prefix}.tag.{number}"))
-                .min_w_0()
-                .truncate()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .tooltip(components::tooltip(group.clone()))
-                .child(components::highlighted_text(group, marks))
-        }));
-    let time_column = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_end()
-        .w(metrics.scale(ROW_TIME_WIDTH))
-        .min_w_0()
-        .children(last.map(|(last, exact)| {
-            div()
-                .id(SharedString::from(format!("{prefix}.last.{number}")))
-                .debug_selector(move || format!("{prefix}.last.{number}"))
-                .min_w_0()
-                .truncate()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .tooltip(components::tooltip(exact))
-                .child(components::line_text(last))
-        }));
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::TIGHT))
-        .when(show_meta.tag, |meta| meta.child(tag_column))
-        .when(show_meta.time, |meta| meta.child(time_column))
-        .child(if open {
-            dot.id(SharedString::from(format!("{prefix}.state.{number}")))
-                .debug_selector(move || format!("{prefix}.state.{number}"))
-                .tooltip(components::tooltip(ux.hosts_status_connected))
-                .child(components::status_dot(Tone::Positive, metrics))
-                .into_any_element()
-        } else {
-            dot.into_any_element()
-        })
-}
-
 /// One starting point: an icon tile, a name and one line on what it does, the whole
 /// card a target. The welcome and the foot of a small book both draw these, so a way
 /// to start looks the same wherever it is offered.
@@ -5251,998 +5099,6 @@ fn start_chip(
 
 /// The hover group of one [`start_tile`].
 const START_TILE_GROUP: &str = "start-tile";
-
-/// Reserve one action column for every row, including resting rows. The
-/// Enter hint occupies the name column so it cannot move group and time.
-fn row_facts_and_actions(meta: Div, connect: Stateful<Div>, metrics: Metrics) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::TIGHT))
-        .child(meta)
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .w(metrics.scale(ROW_ACTION_WIDTH))
-                .child(connect),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_action(
-    id: HostId,
-    selector: String,
-    open: bool,
-    emphasized: bool,
-    card: bool,
-    weak: &WeakEntity<ShelluneView>,
-    metrics: Metrics,
-    strings: &'static Strings,
-) -> Stateful<Div> {
-    let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
-    let (label, tip) = if open {
-        (labels.host_switch, labels.host_switch)
-    } else {
-        (strings.remote_connect, copy::ux().hosts_connect_hint)
-    };
-    let view = weak.clone();
-    components::row_action_button(label, card || open || emphasized, metrics)
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .when(card, |btn| {
-            btn.h(metrics.hit_target())
-                .px(metrics.space(spacing::TIGHT))
-                .when(!emphasized && !open, |btn| {
-                    btn.opacity(0.0)
-                        .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
-                })
-        })
-        .tooltip(components::tooltip(tip))
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            let _ = view.update(cx, |view, cx| view.open_home_record(id, window, cx));
-        })
-}
-
-/// The entry to every command a saved record offers (Edit, Duplicate, Delete, etc.).
-/// On grid cards, stays hidden at rest and reveals cleanly on hover or keyboard focus (R3).
-fn record_more_button(
-    selector: String,
-    id: HostId,
-    reveal_on_hover: bool,
-    weak: &WeakEntity<ShelluneView>,
-    metrics: Metrics,
-) -> Stateful<Div> {
-    let open = weak.clone();
-    components::icon_only_button(Icon::More, metrics)
-        .size(metrics.hit_target())
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .when(reveal_on_hover, |btn| {
-            btn.opacity(0.0)
-                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
-        })
-        .tooltip(components::tooltip(copy::ux().home_card_more))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            move |event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let _ = open.update(cx, |view, cx| {
-                    view.open_host_menu_at(id, event.position, window, cx);
-                });
-            },
-        )
-}
-
-/// One host inside the list: who it is, what it dials, its group, when it was reached,
-/// its state, and what can be done with it.
-#[allow(clippy::too_many_arguments)]
-fn host_row_element(
-    host: &HostRowView,
-    weak: &WeakEntity<ShelluneView>,
-    row_height: Pixels,
-    prefix: &'static str,
-    query: &str,
-    card: bool,
-    metrics: Metrics,
-    strings: &'static Strings,
-    ux: &'static UxStrings,
-) -> Stateful<Div> {
-    let number = host.number;
-    let id = host.id;
-    let selected = host.selected;
-    let cursor = host.cursor;
-    let pick = weak.clone();
-    let open_row = weak.clone();
-    let menu_row = weak.clone();
-    let state = if cursor || host.enter {
-        ControlState::Selected
-    } else {
-        ControlState::Resting
-    };
-    // The checkbox shares the avatar's place without erasing the host's identity when
-    // simply hovering the card: the avatar stays visible on card hover, and the checkbox
-    // appears when pointing directly at the avatar tile or once a selection has started.
-    let picking = selected || host.selecting;
-    let avatar = super::host_avatar(
-        host.name.as_ref(),
-        host.monogram.as_ref(),
-        host.platform.as_ref().map(SharedString::as_ref),
-        selected,
-        metrics,
-    );
-    let leading = div()
-        .group(AVATAR_SELECT_GROUP)
-        .relative()
-        .flex_none()
-        .child(if picking {
-            avatar.opacity(0.0)
-        } else {
-            avatar.group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(0.0))
-        })
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    components::checkbox_target(selected, metrics)
-                        .when(!picking, |boxed| {
-                            boxed
-                                .opacity(0.0)
-                                .group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(1.0))
-                        })
-                        .id(SharedString::from(format!("hosts.select.{number}")))
-                        .debug_selector(move || format!("hosts.select.{number}"))
-                        .tooltip(components::tooltip(ux.hosts_select_start))
-                        .on_click(move |_event, _window, cx| {
-                            cx.stop_propagation();
-                            let _ = pick.update(cx, |view, cx| view.toggle_host_selection(id, cx));
-                        }),
-                ),
-        );
-    // Beside the name a card carries only what belongs to the name: a live session's
-    // pill. The protocol tag was always "SSH" on a card, and the warnings pushed the
-    // name out of its own row, so a card said what was missing and never who it was.
-    // On a card the warnings sit at its foot as compact badges instead.
-    let beside = if card {
-        host.open
-            .then(|| card_live_pill(number, "hosts", metrics, ux).into_any_element())
-    } else {
-        (host.key_missing.is_some()
-            || host.vault_missing.is_some()
-            || host.credential_missing.is_some())
-        .then(|| {
-            let mut badges = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::HALF))
-                .min_w_0();
-            if let Some((label, tip)) = host.key_missing.clone() {
-                badges = badges.child(
-                    div()
-                        .id(SharedString::from(format!("hosts.key-missing.{number}")))
-                        .debug_selector(move || format!("hosts.key-missing.{number}"))
-                        .min_w_0()
-                        .flex_shrink()
-                        .tooltip(components::tooltip(tip))
-                        .child(components::chip_within(label, Tone::Warning, metrics)),
-                );
-            }
-            if let Some((label, tip)) = host.vault_missing.clone() {
-                badges = badges.child(
-                    div()
-                        .id(SharedString::from(format!("hosts.vault-missing.{number}")))
-                        .debug_selector(move || format!("hosts.vault-missing.{number}"))
-                        .min_w_0()
-                        .flex_shrink()
-                        .tooltip(components::tooltip(tip))
-                        .child(components::chip_within(label, Tone::Warning, metrics)),
-                );
-            }
-            if let Some((label, tip)) = host.credential_missing.clone() {
-                badges = badges.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "hosts.credential-missing.{number}"
-                        )))
-                        .debug_selector(move || format!("hosts.credential-missing.{number}"))
-                        .min_w_0()
-                        .flex_shrink()
-                        .tooltip(components::tooltip(tip))
-                        .child(components::chip_within(label, Tone::Warning, metrics)),
-                );
-            }
-            badges.into_any_element()
-        })
-    };
-    // The same warnings as badges at a card's foot: one for each thing the record is
-    // missing, in the tone and silhouette of the chip a row shows.
-    let warnings = card.then(|| {
-        let mut badges = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE));
-        if let Some((_, tip)) = host.key_missing.clone() {
-            badges = badges.child(card_warning_badge(
-                Icon::Key,
-                tip,
-                format!("hosts.key-missing.{number}"),
-                metrics,
-            ));
-        }
-        if let Some((_, tip)) = host.vault_missing.clone() {
-            badges = badges.child(card_warning_badge(
-                Icon::Lock,
-                tip,
-                format!("hosts.vault-missing.{number}"),
-                metrics,
-            ));
-        }
-        if let Some((_, tip)) = host.credential_missing.clone() {
-            badges = badges.child(card_warning_badge(
-                Icon::Key,
-                tip,
-                format!("hosts.credential-missing.{number}"),
-                metrics,
-            ));
-        }
-        badges.into_any_element()
-    });
-    let last = host
-        .last
-        .clone()
-        .map(|last| (last, host.last_exact.clone().unwrap_or_default()));
-
-    let connect_button = record_action(
-        id,
-        format!("hosts.connect.{number}"),
-        host.open,
-        cursor || host.enter,
-        card,
-        weak,
-        metrics,
-        strings,
-    );
-
-    let frame = if card {
-        card_frame(state, selected, host.open, metrics)
-    } else {
-        components::list_row_frame(state, metrics)
-            // A picked row is a soft tint: picked rows sit next to each other, and an
-            // outline on each of them would stack into a grid of borders.
-            .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
-    };
-    let frame = frame
-        .h(row_height)
-        .id(SharedString::from(format!("hosts.row.id.{number}")))
-        .debug_selector(move || format!("{prefix}.{number}"))
-        // A pressed card sinks a step, so a press is felt before the double press
-        // that connects it lands.
-        .when(card, |card| {
-            card.active(|style| {
-                style.bg(theme::swatch_over(palette::SURFACE_PRESSED, palette::CARD))
-            })
-        })
-        // A single press points at the row; a double press opens it; a right press
-        // offers every action on the record.
-        .on_click(move |event, window, cx| {
-            if event.click_count() >= 2 {
-                let _ = open_row.update(cx, |view, cx| view.open_home_record(id, window, cx));
-            } else {
-                let _ = open_row.update(cx, |view, cx| view.point_at_host(id, cx));
-            }
-        })
-        .on_mouse_down(
-            gpui::MouseButton::Right,
-            move |event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
-            },
-        );
-    let text = row_text(
-        host.name.clone(),
-        host.target.clone(),
-        true,
-        beside,
-        query,
-        metrics,
-    );
-    let hint = host
-        .enter
-        .then(|| enter_keycap(format!("hosts.enter.{number}"), metrics, ux));
-    let star = favorite_star(
-        host.favorite,
-        cursor,
-        format!("hosts.favorite.{number}"),
-        id,
-        weak,
-        metrics,
-    );
-    let more = record_more_button(
-        format!("hosts.more.{number}"),
-        id,
-        card && !cursor && !host.enter,
-        weak,
-        metrics,
-    );
-    if card {
-        return frame
-            .child(card_head(
-                leading,
-                text,
-                format!("hosts.card.text.{number}"),
-                card_tooltip_if_needed(&host.name, &host.target),
-                star,
-                more,
-                metrics,
-            ))
-            .child(card_foot(
-                card_facts(
-                    number,
-                    "hosts",
-                    host.group.clone(),
-                    &host.tags,
-                    last,
-                    warnings,
-                    query,
-                    metrics,
-                ),
-                hint,
-                connect_button,
-                metrics,
-            ));
-    }
-    frame
-        .child(leading)
-        .child(
-            text.id(SharedString::from(format!("hosts.identity.{number}")))
-                .debug_selector(move || format!("hosts.identity.{number}"))
-                .tooltip(components::tooltip(format!(
-                    "{}\n{}",
-                    host.name, host.target
-                ))),
-        )
-        .children(hint)
-        .child(row_facts_and_actions(
-            row_meta(
-                number,
-                "hosts",
-                host.show_meta,
-                host.group.clone(),
-                last,
-                host.open,
-                query,
-                metrics,
-                ux,
-            ),
-            connect_button,
-            metrics,
-        ))
-        .child(star)
-        .child(more)
-}
-
-/// One saved connection of another protocol inside the list.
-///
-/// Its primary action and menu occupy the same columns as SSH hosts.
-#[allow(clippy::too_many_arguments)]
-fn connection_row_element(
-    connection: &ConnectionRowView,
-    weak: &WeakEntity<ShelluneView>,
-    row_height: Pixels,
-    query: &str,
-    card: bool,
-    metrics: Metrics,
-    strings: &'static Strings,
-    ux: &'static UxStrings,
-) -> Stateful<Div> {
-    let number = connection.number;
-    let id = connection.id;
-    let cursor = connection.cursor;
-    let selected = connection.selected;
-    let picking = selected || connection.selecting;
-    let pick = weak.clone();
-    let open_row = weak.clone();
-    let menu_row = weak.clone();
-    let state = if selected || cursor || connection.enter {
-        ControlState::Selected
-    } else {
-        ControlState::Resting
-    };
-    let protocol = {
-        let proto_marks = if query.is_empty() {
-            Vec::new()
-        } else {
-            crate::app::palette::highlights(connection.protocol.as_ref(), query)
-        };
-        let proto_tag = if proto_marks.is_empty() {
-            components::tag(connection.protocol.clone(), metrics)
-        } else {
-            highlighted_tag(connection.protocol.clone(), proto_marks, metrics)
-        };
-        let mut badges = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::HALF))
-            .min_w_0()
-            .when(card && connection.open, |row| {
-                row.child(card_live_pill(number, "hosts.connection", metrics, ux))
-            })
-            .child(proto_tag);
-        // A card keeps its warnings for its foot, as a host card does, so the name and
-        // the protocol are what its first line says.
-        if let Some((label, tip)) = connection.vault_missing.clone().filter(|_| !card) {
-            badges = badges.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "hosts.connection.vault-missing.{number}"
-                    )))
-                    .debug_selector(move || format!("hosts.connection.vault-missing.{number}"))
-                    .min_w_0()
-                    .flex_shrink()
-                    .tooltip(components::tooltip(tip))
-                    .child(components::chip_within(label, Tone::Warning, metrics)),
-            );
-        }
-        if let Some((label, tip)) = connection.credential_missing.clone().filter(|_| !card) {
-            badges = badges.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "hosts.connection.credential-missing.{number}"
-                    )))
-                    .debug_selector(move || format!("hosts.connection.credential-missing.{number}"))
-                    .min_w_0()
-                    .flex_shrink()
-                    .tooltip(components::tooltip(tip))
-                    .child(components::chip_within(label, Tone::Warning, metrics)),
-            );
-        }
-        badges.into_any_element()
-    };
-    let warnings = card.then(|| {
-        let mut badges = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE));
-        if let Some((_, tip)) = connection.vault_missing.clone() {
-            badges = badges.child(card_warning_badge(
-                Icon::Lock,
-                tip,
-                format!("hosts.connection.vault-missing.{number}"),
-                metrics,
-            ));
-        }
-        if let Some((_, tip)) = connection.credential_missing.clone() {
-            badges = badges.child(card_warning_badge(
-                Icon::Key,
-                tip,
-                format!("hosts.connection.credential-missing.{number}"),
-                metrics,
-            ));
-        }
-        badges.into_any_element()
-    });
-    let connect_button = record_action(
-        id,
-        format!("hosts.connection.connect.{number}"),
-        connection.open,
-        cursor || connection.enter,
-        card,
-        weak,
-        metrics,
-        strings,
-    );
-    let frame = if card {
-        card_frame(state, selected, connection.open, metrics)
-    } else {
-        components::list_row_frame(state, metrics)
-    };
-    let frame = frame
-        .h(row_height)
-        .id(SharedString::from(format!("hosts.connection.id.{number}")))
-        .debug_selector(move || format!("hosts.connection.{number}"))
-        // A pressed card sinks a step, so a press is felt before the double press
-        // that connects it lands.
-        .when(card, |card| {
-            card.active(|style| {
-                style.bg(theme::swatch_over(palette::SURFACE_PRESSED, palette::CARD))
-            })
-        })
-        // A single press points at the row; a double press connects it; a right press
-        // opens the record's menu.
-        .on_click(move |event, window, cx| {
-            if event.click_count() >= 2 {
-                let _ = open_row.update(cx, |view, cx| view.open_home_record(id, window, cx));
-            } else {
-                let _ = open_row.update(cx, |view, cx| view.point_at_host(id, cx));
-            }
-        })
-        .on_mouse_down(
-            gpui::MouseButton::Right,
-            move |event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
-            },
-        );
-    let avatar = super::host_avatar(
-        connection.name.as_ref(),
-        connection.monogram.as_ref(),
-        None,
-        false,
-        metrics,
-    );
-    let leading = div()
-        .id(SharedString::from(format!(
-            "hosts.connection.leading.{number}"
-        )))
-        .relative()
-        .flex_none()
-        .group(AVATAR_SELECT_GROUP)
-        .child(if picking {
-            avatar.opacity(0.0)
-        } else {
-            avatar.group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(0.0))
-        })
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    components::checkbox_target(selected, metrics)
-                        .when(!picking, |boxed| {
-                            boxed
-                                .opacity(0.0)
-                                .group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(1.0))
-                        })
-                        .id(SharedString::from(format!(
-                            "hosts.connection.select.{number}"
-                        )))
-                        .debug_selector(move || format!("hosts.connection.select.{number}"))
-                        .tooltip(components::tooltip(ux.hosts_select_start))
-                        .on_click(move |_event, _window, cx| {
-                            cx.stop_propagation();
-                            let _ = pick.update(cx, |view, cx| view.toggle_host_selection(id, cx));
-                        }),
-                ),
-        );
-    let text = row_text(
-        connection.name.clone(),
-        connection.target.clone(),
-        true,
-        Some(protocol),
-        query,
-        metrics,
-    );
-    let last = connection
-        .last
-        .clone()
-        .map(|last| (last, connection.last_exact.clone().unwrap_or_default()));
-    let hint = connection
-        .enter
-        .then(|| enter_keycap(format!("hosts.connection.enter.{number}"), metrics, ux));
-    let star = favorite_star(
-        connection.favorite,
-        cursor,
-        format!("hosts.connection.favorite.{number}"),
-        id,
-        weak,
-        metrics,
-    );
-    let more = record_more_button(
-        format!("hosts.connection.more.{number}"),
-        id,
-        card && !cursor && !connection.enter,
-        weak,
-        metrics,
-    );
-    if card {
-        return frame
-            .child(card_head(
-                leading,
-                text,
-                format!("hosts.connection.card.text.{number}"),
-                card_tooltip_if_needed(&connection.name, &connection.target),
-                star,
-                more,
-                metrics,
-            ))
-            .child(card_foot(
-                card_facts(
-                    number,
-                    "hosts.connection",
-                    connection.group.clone(),
-                    &connection.tags,
-                    last,
-                    warnings,
-                    query,
-                    metrics,
-                ),
-                hint,
-                connect_button,
-                metrics,
-            ));
-    }
-    frame
-        .child(leading)
-        .child(
-            text.id(SharedString::from(format!(
-                "hosts.connection.identity.{number}"
-            )))
-            .debug_selector(move || format!("hosts.connection.identity.{number}"))
-            .tooltip(components::tooltip(format!(
-                "{}\n{}",
-                connection.name, connection.target
-            ))),
-        )
-        .children(hint)
-        .child(row_facts_and_actions(
-            row_meta(
-                number,
-                "hosts.connection",
-                connection.show_meta,
-                connection.group.clone(),
-                last,
-                connection.open,
-                query,
-                metrics,
-                ux,
-            ),
-            connect_button,
-            metrics,
-        ))
-        .child(star)
-        .child(more)
-}
-
-/// The frame of one record's card: a white sheet in the light, the panel layer in the
-/// dark, with the keyboard's card outlined in the accent, a live session gently rimmed
-/// in the positive tone, and a picked card tinted.
-fn card_frame(state: ControlState, picked: bool, open: bool, metrics: Metrics) -> Div {
-    let chosen = state != ControlState::Resting;
-    let fill = if picked {
-        theme::swatch(palette::ACCENT_TINT)
-    } else if chosen {
-        theme::swatch_over(palette::SURFACE_SELECTED, palette::CARD)
-    } else {
-        theme::swatch(palette::CARD)
-    };
-    let edge = if chosen {
-        theme::swatch(palette::ACCENT)
-    } else if open && !picked {
-        theme::faded(theme::swatch(palette::POSITIVE), 0.38)
-    } else {
-        theme::swatch(palette::BORDER)
-    };
-    div()
-        .group(components::ROW_GROUP)
-        .relative()
-        .flex()
-        .flex_col()
-        .justify_between()
-        .flex_1()
-        .min_w_0()
-        .px(metrics.space(spacing::SNUG))
-        .py(metrics.space(spacing::SNUG))
-        .rounded(metrics.radius_large())
-        .bg(fill)
-        .border_1()
-        .border_color(edge)
-        .when(!picked && !chosen, |card| {
-            card.elevation(theme::Elevation::Raised)
-        })
-        .cursor_pointer()
-        .when(!picked && !chosen, |card| {
-            card.hover(|style| {
-                style
-                    .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::CARD))
-                    // The pointer's card takes the accent at its edge: a grid of grey
-                    // frames gives the eye nothing to land on, and the one card a
-                    // press or a double press will act on should say so itself.
-                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.55))
-                    // The card under the pointer lifts a little off the page.
-                    .elevation(theme::Elevation::Raised)
-            })
-        })
-}
-
-/// Routes and domains always get a full tooltip, even on a narrow card.
-fn card_tooltip_if_needed(name: &str, target: &str) -> Option<String> {
-    (name.chars().count() > CARD_TOOLTIP_NAME_CHARS
-        || target.contains(['→', '\\'])
-        || target.chars().count() > CARD_TOOLTIP_TARGET_CHARS)
-        .then(|| format!("{name}\n{target}"))
-}
-
-/// The head of a card: the tile, the name and address, the favourite star and the menu.
-/// Hovering keeps every element in place so resting and hovered states read as one object.
-fn card_head(
-    leading: impl IntoElement,
-    text: Div,
-    id: String,
-    whole: Option<String>,
-    star: Stateful<Div>,
-    more: Stateful<Div>,
-    metrics: Metrics,
-) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(metrics.space(spacing::TIGHT + 2.0))
-        .w_full()
-        .min_w_0()
-        .child(leading)
-        .child(
-            div()
-                .id(SharedString::from(id.clone()))
-                .debug_selector(move || id.clone())
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .when_some(whole, |el, whole| {
-                    el.tooltip(components::tooltip(SharedString::from(whole)))
-                })
-                .child(text.w_full()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::HALF))
-                .child(star)
-                .child(more),
-        )
-}
-
-/// The foot of a card: its facts on the left and its Connect/Switch action on the right
-/// in a non-overlapping layout separated from the head by a quiet hairline. Edit/Duplicate/Delete
-/// stay in the More menu and keyboard shortcuts so resting cards remain calm (R3).
-fn card_foot(
-    facts: Div,
-    hint: Option<Stateful<Div>>,
-    connect: Stateful<Div>,
-    metrics: Metrics,
-) -> Div {
-    let actions = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_end()
-        .gap(metrics.space(spacing::HAIRLINE))
-        .children(hint)
-        .child(connect);
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(metrics.space(spacing::TIGHT))
-        .w_full()
-        .min_w_0()
-        .pt(metrics.space(spacing::TIGHT))
-        .border_t_1()
-        .border_color(theme::faded(theme::swatch(palette::BORDER), 0.6))
-        .child(facts)
-        .child(actions)
-}
-
-/// The live-session pill shown beside a connected record's title on a card.
-fn card_live_pill(
-    number: usize,
-    prefix: &'static str,
-    metrics: Metrics,
-    ux: &'static UxStrings,
-) -> Stateful<Div> {
-    let connected_label =
-        copy::session_state_label(&SessionState::Connected, copy::Locale::current());
-    div()
-        .id(SharedString::from(format!("{prefix}.state.{number}")))
-        .debug_selector(move || format!("{prefix}.state.{number}"))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::HALF))
-        .h(metrics.scale(TAG_HEIGHT))
-        .px(metrics.space(spacing::NARROW))
-        .rounded_full()
-        .bg(theme::swatch(palette::POSITIVE_TINT))
-        .border_1()
-        .border_color(theme::faded(theme::swatch(palette::POSITIVE), 0.28))
-        .text_size(metrics.caption_size())
-        .font_weight(metrics.medium_weight())
-        .text_color(theme::swatch(palette::POSITIVE))
-        .tooltip(components::tooltip(ux.hosts_status_connected))
-        .child(components::status_dot(Tone::Positive, metrics))
-        .child(components::line_text(connected_label))
-}
-
-/// One warning of a card, as a round badge in the warning tone: the drawing says what
-/// is missing and the tooltip says it in words.
-///
-/// A card shows many hosts at once, and the full chip on every one of them left each
-/// card with a warning and no name. The badge keeps the tone and the silhouette of that
-/// chip - a tinted disc with an edge - and gives the name back its row.
-fn card_warning_badge(
-    icon: Icon,
-    tip: SharedString,
-    selector: String,
-    metrics: Metrics,
-) -> Stateful<Div> {
-    let ink = theme::swatch(palette::WARNING);
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(metrics.scale(CARD_WARNING_SIZE))
-        .rounded_full()
-        .bg(theme::swatch(palette::WARNING_TINT))
-        .border_1()
-        .border_color(theme::faded(ink, 0.28))
-        .tooltip(components::tooltip(tip))
-        .child(icons::icon(icon, metrics.scale(CARD_WARNING_ICON), ink))
-}
-
-/// The quiet facts at a card's foot: the group tag and when it was last reached.
-/// Keeping the live-session pill in the card header leaves the footer plenty of room so
-/// neither the group tag nor the relative timestamp is ever clipped by the action bar.
-#[allow(clippy::too_many_arguments)]
-fn card_facts(
-    number: usize,
-    prefix: &'static str,
-    group: Option<SharedString>,
-    tags: &[SharedString],
-    last: Option<(SharedString, SharedString)>,
-    warnings: Option<AnyElement>,
-    query: &str,
-    metrics: Metrics,
-) -> Div {
-    let mut facts = div()
-        .flex()
-        .flex_1()
-        .items_center()
-        .gap(metrics.space(spacing::NARROW))
-        .min_w_0()
-        .overflow_hidden()
-        .children(group.map(|group| {
-            let marks = if query.is_empty() {
-                Vec::new()
-            } else {
-                crate::app::palette::highlights(group.as_ref(), query)
-            };
-            let pill = if marks.is_empty() {
-                components::tag(group, metrics)
-            } else {
-                highlighted_tag(group, marks, metrics)
-            };
-            pill.flex_shrink()
-                .min_w(metrics.scale(CARD_TAG_MIN_WIDTH))
-                .max_w(metrics.scale(CARD_TAG_MAX_WIDTH))
-                .debug_selector(move || format!("{prefix}.tag.{number}"))
-        }));
-    const HOST_TAG_MAX_WIDTH: f32 = 84.0;
-    for (tag_idx, tag) in tags.iter().take(2).enumerate() {
-        facts = facts.child(
-            components::tag(SharedString::from(format!("#{tag}")), metrics)
-                .flex_shrink()
-                .max_w(metrics.scale(HOST_TAG_MAX_WIDTH))
-                .debug_selector(move || format!("{prefix}.host_tag.{number}.{tag_idx}")),
-        );
-    }
-    if tags.len() > 2 {
-        let extra = tags.len() - 2;
-        facts = facts
-            .child(components::tag(SharedString::from(format!("+{extra}")), metrics).flex_none());
-    }
-    facts
-        .children(last.map(|(last, exact)| {
-            div()
-                .id(SharedString::from(format!("{prefix}.last.{number}")))
-                .debug_selector(move || format!("{prefix}.last.{number}"))
-                .flex_shrink()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .tooltip(components::tooltip(exact))
-                .child(
-                    icons::icon(
-                        Icon::Clock,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_PLACEHOLDER),
-                    )
-                    .flex_none(),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(components::line_text(last)),
-                )
-        }))
-        // The warnings come last, so a card reads group, time, then what it lacks.
-        .children(warnings)
-}
-
-/// The keycap a row shows while Enter in the search opens it, named by its tooltip.
-fn enter_keycap(selector: String, metrics: Metrics, ux: &'static UxStrings) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .flex_none()
-        .tooltip(components::tooltip(ux.home_enter_first_hint))
-        .child(components::kbd(ux.home_quick_enter, metrics))
-}
-
-/// The favourite mark of a row: a filled star that stays in view on a favourite, an
-/// outline that appears with the pointer or the keyboard cursor on any other (R1).
-///
-/// The press stops at the star, so marking a host never also points at or opens it.
-fn favorite_star(
-    favorite: bool,
-    cursor: bool,
-    selector: String,
-    id: HostId,
-    weak: &WeakEntity<ShelluneView>,
-    metrics: Metrics,
-) -> Stateful<Div> {
-    let ux = copy::ux();
-    let hover = theme::swatch(palette::SURFACE_HOVER);
-    let toggled = weak.clone();
-    let element_id = SharedString::from(selector.clone());
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(metrics.hit_target())
-        .rounded(metrics.radius_small())
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover))
-        .when(!favorite && !cursor, |star| {
-            star.opacity(0.0)
-                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
-        })
-        .child(icons::icon(
-            if favorite {
-                Icon::StarFilled
-            } else {
-                Icon::Star
-            },
-            metrics.small_icon_size(),
-            theme::swatch(if favorite {
-                palette::ACCENT
-            } else {
-                palette::TEXT_SECONDARY
-            }),
-        ))
-        .id(element_id)
-        .debug_selector(move || selector.clone())
-        .tooltip(components::tooltip(if favorite {
-            ux.favorite_remove
-        } else {
-            ux.favorite_add
-        }))
-        .on_click(move |_event, _window, cx| {
-            cx.stop_propagation();
-            let _ = toggled.update(cx, |view, cx| view.toggle_favorite(id, cx));
-        })
-}
 
 /// Records search highlight spans shaped by the home page during tests.
 #[cfg(test)]

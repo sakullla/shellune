@@ -102,9 +102,9 @@ locale_table! {
         /// Chip preview: how many secrets were replaced.
         chip_redacted_count: "{count} redacted", "已遮蔽 {count} 处";
         /// Chip preview: the chip will be sent as it is.
-        chip_unredacted_note: "{count} sent as is", "{count} 处将按原文发送";
+        chip_unredacted_note: "{count} matches will be shared as written", "{count} 处将按原文发送";
         /// Chip preview: lift redaction for this chip.
-        chip_send_original: "Send original", "显示原文发送";
+        chip_send_original: "Use original", "改用原文";
         /// Chip preview: redact this chip again.
         chip_redact_again: "Redact again", "恢复遮蔽";
         /// Inline command overlay: the request field's placeholder (R3).

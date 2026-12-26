@@ -6,6 +6,36 @@ use super::Locale;
 locale_table! {
     /// Bilingual copy for SFTP external edit watching, multi-format preview, and file panel UX.
     SftpUxStrings, ENGLISH_SFTP_UX, CHINESE_SFTP_UX {
+        source_path: "Local file", "本机文件";
+        local_destination: "Local folder", "本机目录";
+        file_name: "File name", "文件名";
+        octal_mode: "Octal permissions", "八进制权限";
+        address: "Folder path", "目录路径";
+        unavailable_title: "SFTP is unavailable", "无法使用 SFTP";
+        unavailable_help: "This connection cannot list or edit remote folders.", "此连接无法浏览或管理远程目录。";
+        permission_denied: "Permission denied for {path}", "没有权限访问 {path}";
+        not_found: "Could not find {path}", "找不到 {path}";
+        not_directory: "{path} is not a folder", "{path} 不是目录";
+        already_exists: "{path} already exists", "{path} 已存在";
+        lost: "The file connection was lost.", "文件连接已中断。";
+        refused: "The server declined the file request.", "服务器拒绝了文件请求。";
+        details: "Copy response", "复制服务器响应";
+        retry: "Try again", "重试";
+        scp_upload: "Upload via SCP", "通过 SCP 上传";
+        scp_download: "Download via SCP", "通过 SCP 下载";
+        only_hidden: "All items in this folder are hidden", "目录中只有隐藏项目";
+        filtering: "Try a different name or clear the filter.", "换个名称试试，或清除筛选。";
+        hidden_help: "Items with names starting with a dot are hidden.", "名称以点开头的文件和目录已隐藏。";
+        local_source: "Local", "本机";
+        dual_source: "Both", "双栏";
+        dual_hint: "Browse local and remote folders side by side", "并排浏览本机与远程目录";
+        single_hint: "Return to a single folder", "切回单栏浏览";
+        view_job: "View in queue", "查看任务";
+        resolve_conflict: "Review conflict", "处理同名文件";
+        transfer_failures: "Failed ({count})", "失败 {count} 项";
+        reveal_folder: "Show folder", "打开位置";
+        new_file: "New file", "新建文件";
+        terminal_here: "Open this folder in the terminal", "让终端切换到当前目录";
         // External edit auto-upload watcher (R3)
         edit_title: "Editing externally: {path}", "外部编辑中：{path}";
         edit_watching: "Auto-upload on save", "保存自动回传";

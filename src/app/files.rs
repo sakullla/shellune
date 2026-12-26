@@ -21,10 +21,14 @@ mod bookmarks;
 pub(crate) mod columns;
 pub(crate) mod external_edit;
 pub(crate) mod preview;
+mod rows;
 pub(crate) mod search;
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+use indexmap::IndexSet;
 use std::path::{Path, PathBuf};
 
 use shellune_core::{
@@ -235,6 +239,10 @@ impl FileSort {
     }
 }
 
+/// Sharing the ordered set lets drag handles take an immutable snapshot
+/// without copying every selected name for each visible row.
+pub(crate) type FileMarks = Rc<IndexSet<String>>;
+
 /// One browsable session: the remote connection, the local disk, and both views.
 pub(crate) struct SessionFiles {
     remote: Box<dyn BrowseChannel>,
@@ -290,20 +298,47 @@ pub(crate) struct SessionFiles {
     ///
     /// The mark is separate from the row the keyboard is on: one row is where typing
     /// and opening happen, and the marks are what a batch action acts on.
-    local_marked: Vec<String>,
+    local_marked: FileMarks,
     /// The remote entries the user marked, in the order they were marked (R14).
-    remote_marked: Vec<String>,
+    remote_marked: FileMarks,
+    local_rows: rows::RowCache,
+    remote_rows: rows::RowCache,
     /// Local deletions still to send, one at a time (R14).
     ///
     /// A browser answers one request at a time, so a batch is a queue rather than
     /// several requests at once: each deletion is sent when the previous one and its
     /// listing have been answered.
-    local_pending: VecDeque<String>,
+    local_pending: VecDeque<DeleteTarget>,
     /// Remote deletions still to send, one at a time (R14).
-    remote_pending: VecDeque<String>,
+    remote_pending: VecDeque<DeleteTarget>,
 }
 
 impl SessionFiles {
+    fn prune_hidden_selection(&mut self, source: FileSource) {
+        let (filter, show_hidden, cursor, marks) = match source {
+            FileSource::Local => (
+                &self.local_filter,
+                self.local_show_hidden,
+                &mut self.local_selected,
+                &mut self.local_marked,
+            ),
+            FileSource::Remote => (
+                &self.remote_filter,
+                self.remote_show_hidden,
+                &mut self.remote_selected,
+                &mut self.remote_marked,
+            ),
+        };
+        let needle = filter.trim().to_lowercase();
+        let keep = |name: &String| rows::visible(name, &needle, show_hidden);
+        if cursor.as_ref().is_some_and(|name| !keep(name)) {
+            *cursor = None;
+        }
+        if !marks.is_empty() && (!show_hidden || !needle.is_empty()) {
+            Rc::make_mut(marks).retain(keep);
+        }
+    }
+
     /// Whether this session's remote file browser is currently open.
     #[must_use]
     pub(crate) fn is_open(&self) -> bool {
@@ -386,8 +421,10 @@ impl FileViews {
                 remote_filter: String::new(),
                 local_show_hidden: self.default_local_show_hidden,
                 remote_show_hidden: self.default_remote_show_hidden,
-                local_marked: Vec::new(),
-                remote_marked: Vec::new(),
+                local_marked: Default::default(),
+                remote_marked: Default::default(),
+                local_rows: Default::default(),
+                remote_rows: Default::default(),
                 local_pending: VecDeque::new(),
                 remote_pending: VecDeque::new(),
             },
@@ -606,6 +643,7 @@ impl FileViews {
             return false;
         }
         *slot = text;
+        files.prune_hidden_selection(source);
         true
     }
 
@@ -637,6 +675,8 @@ impl FileViews {
         for files in self.sessions.values_mut() {
             files.local_show_hidden = local;
             files.remote_show_hidden = remote;
+            files.prune_hidden_selection(FileSource::Local);
+            files.prune_hidden_selection(FileSource::Remote);
         }
     }
 
@@ -651,6 +691,7 @@ impl FileViews {
         };
         *slot = !*slot;
         let next = *slot;
+        files.prune_hidden_selection(source);
         match source {
             FileSource::Local => self.default_local_show_hidden = next,
             FileSource::Remote => self.default_remote_show_hidden = next,
@@ -664,32 +705,33 @@ impl FileViews {
     /// Nothing is invented here: every row is an entry the server or this computer
     /// really returned, kept in the order the column asks for.
     #[must_use]
-    pub fn rows(&self, session: SessionId, source: FileSource) -> Vec<DirEntry> {
-        let Some(browser) = self.browser_in(session, source) else {
-            return Vec::new();
+    pub fn rows(&self, session: SessionId, source: FileSource) -> rows::FileRows<'_> {
+        let Some(files) = self.sessions.get(&session).filter(|files| files.open) else {
+            return Default::default();
+        };
+        let (browser, cache, sort, filter, hidden) = match source {
+            FileSource::Local => (
+                &files.local_browser,
+                &files.local_rows,
+                files.local_sort,
+                &files.local_filter,
+                files.local_show_hidden,
+            ),
+            FileSource::Remote => (
+                &files.remote_browser,
+                &files.remote_rows,
+                files.remote_sort,
+                &files.remote_filter,
+                files.remote_show_hidden,
+            ),
         };
         let Some(listing) = browser.state().listing() else {
-            return Vec::new();
+            return Default::default();
         };
-        let needle = self
-            .filter_of(session, source)
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        let show_hidden = self.show_hidden(session, source);
-        let sort = self.sort_of(session, source).unwrap_or_else(FileSort::name);
-        let mut rows: Vec<DirEntry> = listing
-            .entries()
-            .iter()
-            .filter(|entry| show_hidden || !entry.name().starts_with('.'))
-            .filter(|entry| needle.is_empty() || entry.name().to_lowercase().contains(&needle))
-            .cloned()
-            .collect();
-        rows.sort_by(|left, right| compare_entries(left, right, sort));
-        rows
+        cache.rows(listing.entries(), sort, filter, hidden)
     }
 
-    /// How many names one column shows out of how many it holds (R14).
+    /// Number of visible entries and total entries, including hidden files.
     #[must_use]
     pub fn counts(&self, session: SessionId, source: FileSource) -> Option<(usize, usize)> {
         let total = self
@@ -703,9 +745,9 @@ impl FileViews {
 
     /// The entries one column has marked, in the order they were marked (R14).
     #[must_use]
-    pub fn marked(&self, session: SessionId, source: FileSource) -> Vec<String> {
+    pub fn marked(&self, session: SessionId, source: FileSource) -> FileMarks {
         let Some(files) = self.sessions.get(&session) else {
-            return Vec::new();
+            return Default::default();
         };
         match source {
             FileSource::Local => files.local_marked.clone(),
@@ -720,8 +762,8 @@ impl FileViews {
             return false;
         };
         match source {
-            FileSource::Local => files.local_marked.iter().any(|marked| marked == name),
-            FileSource::Remote => files.remote_marked.iter().any(|marked| marked == name),
+            FileSource::Local => files.local_marked.contains(name),
+            FileSource::Remote => files.remote_marked.contains(name),
         }
     }
 
@@ -742,11 +784,11 @@ impl FileViews {
             FileSource::Local => &mut files.local_marked,
             FileSource::Remote => &mut files.remote_marked,
         };
-        if let Some(at) = marks.iter().position(|marked| marked == name) {
-            marks.remove(at);
+        let marks = Rc::make_mut(marks);
+        if marks.shift_remove(name) {
             false
         } else {
-            marks.push(name.to_owned());
+            marks.insert(name.to_owned());
             true
         }
     }
@@ -770,15 +812,17 @@ impl FileViews {
         } else {
             (end, start)
         };
-        let names: Vec<String> = rows[start..=end]
+        let names = rows
             .iter()
+            .skip(start)
+            .take(end - start + 1)
             .map(|row| row.name().to_owned())
             .collect();
         self.set_marked(session, source, names);
     }
 
     /// Replaces one column's marks.
-    pub fn set_marked(&mut self, session: SessionId, source: FileSource, names: Vec<String>) {
+    fn set_marked(&mut self, session: SessionId, source: FileSource, names: IndexSet<String>) {
         let Some(files) = self.sessions.get_mut(&session) else {
             return;
         };
@@ -786,7 +830,7 @@ impl FileViews {
             FileSource::Local => &mut files.local_marked,
             FileSource::Remote => &mut files.remote_marked,
         };
-        *marks = names;
+        *marks = Rc::new(names);
     }
 
     /// Drops one column's marks. Returns whether it had any.
@@ -799,7 +843,7 @@ impl FileViews {
             FileSource::Remote => &mut files.remote_marked,
         };
         let had = !marks.is_empty();
-        marks.clear();
+        *marks = Default::default();
         had
     }
 
@@ -808,12 +852,12 @@ impl FileViews {
         if !on {
             return self.clear_marked(session, source);
         }
-        let names: Vec<String> = self
+        let names: IndexSet<String> = self
             .rows(session, source)
             .iter()
             .map(|row| row.name().to_owned())
             .collect();
-        if names.is_empty() || names == self.marked(session, source) {
+        if names.is_empty() || names.iter().eq(self.marked(session, source).iter()) {
             return false;
         }
         self.set_marked(session, source, names);
@@ -835,7 +879,7 @@ impl FileViews {
         &mut self,
         session: SessionId,
         source: FileSource,
-        names: &[String],
+        targets: &[DeleteTarget],
     ) -> Result<usize, NameProblem> {
         let Some(files) = self.sessions.get_mut(&session) else {
             return Err(NameProblem::NoDirectory);
@@ -843,24 +887,29 @@ impl FileViews {
         let Some(browser) = side_mut(files, source) else {
             return Err(NameProblem::NoDirectory);
         };
-        if names.is_empty() {
+        let listing = browser.state().listing().ok_or(NameProblem::NoDirectory)?;
+        if targets.is_empty() {
             return Err(NameProblem::Missing);
         }
-        for name in names {
-            if browser.entry(name).is_none() {
-                return Err(NameProblem::Missing);
-            }
+        let present: HashMap<_, _> = listing
+            .entries()
+            .iter()
+            .map(|entry| (entry.name(), entry.kind()))
+            .collect();
+        if targets
+            .iter()
+            .any(|target| present.get(target.name.as_str()) != Some(&target.kind))
+        {
+            return Err(NameProblem::Missing);
         }
-        // A second batch replaces the first one's queue: the confirmation the user just
-        // gave is about the rows they see now.
         let queue = match source {
             FileSource::Local => &mut files.local_pending,
             FileSource::Remote => &mut files.remote_pending,
         };
         queue.clear();
-        queue.extend(names.iter().cloned());
+        queue.extend(targets.iter().cloned());
         advance_deletions(files, source);
-        Ok(names.len())
+        Ok(targets.len())
     }
 
     /// The local directory on screen, as a path of this computer.
@@ -951,8 +1000,10 @@ impl FileViews {
             files.remote_selected = None;
             // The entries the marks and the queue name are gone with the listing: a
             // reopened view cannot act on a row it has not read yet (R14).
-            files.local_marked.clear();
-            files.remote_marked.clear();
+            files.local_marked = Default::default();
+            files.remote_marked = Default::default();
+            files.remote_rows.invalidate();
+            files.local_rows.invalidate();
             files.local_pending.clear();
             files.remote_pending.clear();
         }
@@ -1242,7 +1293,11 @@ impl FileViews {
     ) -> Result<(), NameProblem> {
         // One entry is the smallest batch there is, so both go through the same queue
         // and the same "one request at a time" rule (R14).
-        self.delete_many(session, source, &[name.to_owned()])
+        let browser = self
+            .browser_in(session, source)
+            .ok_or(NameProblem::NoDirectory)?;
+        let kind = browser.entry(name).ok_or(NameProblem::Missing)?.kind();
+        self.delete_many(session, source, &[DeleteTarget::new(name, kind)])
             .map(|_count| ())
     }
 
@@ -1476,56 +1531,24 @@ impl FileViews {
     }
 }
 
-/// Orders two rows of one column (R14).
-///
-/// Folders come first whichever way the column is ordered: the folder a reader is about
-/// to open is not ranked against the files beside it. Inside one kind the column's own
-/// key decides, and a name breaks the remaining ties so the order cannot wobble between
-/// two listings of the same directory.
+/// DirectoryListing is already in name order, so a stable sort can keep
+/// equal values in place. Missing metadata stays last in both directions.
 fn compare_entries(left: &DirEntry, right: &DirEntry, sort: FileSort) -> Ordering {
-    let folders = right.is_directory().cmp(&left.is_directory());
-    if folders != Ordering::Equal {
-        return folders;
-    }
-    let by = match sort.key {
-        SortKey::Name => {
-            let order = left.name().to_lowercase().cmp(&right.name().to_lowercase());
-            if sort.descending {
-                order.reverse()
-            } else {
-                order
-            }
-        }
-        // A size the server did not report is not zero bytes: such an entry stays at
-        // the end of the column in both directions instead of pretending to be the
-        // smallest or the largest (R16).
-        SortKey::Size => match (left.size(), right.size()) {
-            (Some(one), Some(other)) => {
-                if sort.descending {
-                    other.cmp(&one)
-                } else {
-                    one.cmp(&other)
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
-        // As with a size, an entry without a time stays at the end either way.
-        SortKey::Modified => match (left.modified(), right.modified()) {
-            (Some(one), Some(other)) => {
-                if sort.descending {
-                    other.cmp(&one)
-                } else {
-                    one.cmp(&other)
-                }
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        },
+    let value = match sort.key {
+        SortKey::Size => DirEntry::size,
+        SortKey::Modified => DirEntry::modified,
+        SortKey::Name => return Ordering::Equal,
     };
-    by.then_with(|| left.name().to_lowercase().cmp(&right.name().to_lowercase()))
+    right
+        .is_directory()
+        .cmp(&left.is_directory())
+        .then_with(|| match (value(left), value(right)) {
+            (Some(a), Some(b)) if sort.descending => b.cmp(&a),
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        })
 }
 
 /// Sends the next deletion of one column's batch (R14).
@@ -1539,20 +1562,25 @@ fn advance_deletions(files: &mut SessionFiles, source: FileSource) -> bool {
     if !idle {
         return false;
     }
-    let next = {
-        let queue = match source {
-            FileSource::Local => &mut files.local_pending,
-            FileSource::Remote => &mut files.remote_pending,
+    loop {
+        let next = match source {
+            FileSource::Local => files.local_pending.pop_front(),
+            FileSource::Remote => files.remote_pending.pop_front(),
         };
-        queue.pop_front()
-    };
-    let Some(name) = next else {
-        return false;
-    };
-    let request = side_mut(files, source).and_then(|browser| browser.delete(&name).ok());
-    match request {
-        Some(request) => deliver(files, source, request),
-        None => false,
+        let Some(target) = next else {
+            return false;
+        };
+        let Some(browser) = side_mut(files, source) else {
+            return false;
+        };
+        // Each delete is followed by a fresh listing. A file may have
+        // disappeared or been replaced by a directory since confirmation.
+        if browser.entry(&target.name).map(DirEntry::kind) != Some(target.kind) {
+            continue;
+        }
+        if let Ok(request) = browser.delete(&target.name) {
+            return deliver(files, source, request);
+        }
     }
 }
 
@@ -1587,23 +1615,7 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
             continue;
         }
         changed = true;
-        forget_missing_selection(files, source);
-        forget_missing_marks(files, source);
-        // Only a successful navigation changes the owner of a filter. A
-        // failed follow followed by recovery of the old path keeps its filter.
-        if let Some(path) = side_mut(files, source)
-            .and_then(|browser| browser.current_directory())
-            .map(str::to_owned)
-        {
-            let (last, filter) = match source {
-                FileSource::Remote => (&mut files.last_good, &mut files.remote_filter),
-                FileSource::Local => (&mut files.local_last_good, &mut files.local_filter),
-            };
-            if last.as_ref().is_some_and(|old| old != &path) {
-                filter.clear();
-            }
-            *last = Some(path);
-        }
+        reconcile_selection(files, source);
         if source == FileSource::Remote {
             files.resolve_reveal(number);
         }
@@ -1622,50 +1634,56 @@ fn pump_side(files: &mut SessionFiles, source: FileSource) -> bool {
 ///
 /// A marked row that a Refresh no longer returns cannot be part of a batch: the mark
 /// would name a file nothing can reach, and the batch would ask a server to delete it.
-fn forget_missing_marks(files: &mut SessionFiles, source: FileSource) {
-    let kept: Vec<String> = {
-        let marks = match source {
-            FileSource::Local => files.local_marked.clone(),
-            FileSource::Remote => files.remote_marked.clone(),
-        };
-        let browser = side_mut(files, source);
-        match browser {
-            Some(browser) => marks
-                .into_iter()
-                .filter(|name| browser.entry(name).is_some())
-                .collect(),
-            // No listing at all: nothing a mark could still name is on screen.
-            None => Vec::new(),
-        }
+/// A row is identified by its directory and its name. A successful read
+/// of another directory must never carry marks or queued deletes across.
+fn reconcile_selection(files: &mut SessionFiles, source: FileSource) {
+    let (browser, cache, last, filter, selected, marks, pending) = match source {
+        FileSource::Local => (
+            &files.local_browser,
+            &mut files.local_rows,
+            &mut files.local_last_good,
+            &mut files.local_filter,
+            &mut files.local_selected,
+            &mut files.local_marked,
+            &mut files.local_pending,
+        ),
+        FileSource::Remote => (
+            &files.remote_browser,
+            &mut files.remote_rows,
+            &mut files.last_good,
+            &mut files.remote_filter,
+            &mut files.remote_selected,
+            &mut files.remote_marked,
+            &mut files.remote_pending,
+        ),
     };
-    match source {
-        FileSource::Local => files.local_marked = kept,
-        FileSource::Remote => files.remote_marked = kept,
+    cache.invalidate();
+    let Some(listing) = browser.state().listing() else {
+        *selected = None;
+        *marks = Default::default();
+        pending.clear();
+        return;
+    };
+    let path = listing.path();
+    if last.as_deref().is_some_and(|old| old != path) {
+        filter.clear();
+        *selected = None;
+        *marks = Default::default();
+        pending.clear();
+    }
+    *last = Some(path.to_owned());
+    if selected
+        .as_deref()
+        .is_some_and(|name| browser.entry(name).is_none())
+    {
+        *selected = None;
+    }
+    if !marks.is_empty() {
+        let present: HashSet<_> = listing.entries().iter().map(DirEntry::name).collect();
+        Rc::make_mut(marks).retain(|name| present.contains(name.as_str()));
     }
 }
 
-/// Drops a selection the latest listing no longer contains.
-fn forget_missing_selection(files: &mut SessionFiles, source: FileSource) {
-    let selected = match source {
-        FileSource::Local => files.local_selected.clone(),
-        FileSource::Remote => files.remote_selected.clone(),
-    };
-    let still = selected.as_deref().is_some_and(|name| {
-        side_mut(files, source).is_some_and(|browser| browser.entry(name).is_some())
-    });
-    if !still {
-        match source {
-            FileSource::Local => files.local_selected = None,
-            FileSource::Remote => files.remote_selected = None,
-        }
-    }
-}
-
-/// Delivers one request to one source.
-///
-/// A request that never left the process is a failure of that source only. The
-/// remote wording stays the one the connection already uses, so a lost SSH session
-/// is not described as a problem with this computer.
 fn deliver(files: &mut SessionFiles, source: FileSource, request: BrowseRequest) -> bool {
     files.bookmarks.cancel(source);
     let sent = match source {
@@ -2342,6 +2360,7 @@ pub enum FilesDialog {
         session: SessionId,
         /// Which source the directory belongs to.
         source: FileSource,
+        directory: String,
         /// What the user typed.
         text: String,
         /// Why the last attempt to send it was refused, when it was.
@@ -2353,6 +2372,7 @@ pub enum FilesDialog {
         session: SessionId,
         /// Which source the directory belongs to.
         source: FileSource,
+        directory: String,
         /// What the user typed.
         text: String,
         /// Why the last attempt to send it was refused, when it was.
@@ -2364,6 +2384,8 @@ pub enum FilesDialog {
         session: SessionId,
         /// Which source holds the entry.
         source: FileSource,
+        directory: String,
+        kind: FileKind,
         /// The entry as the listing named it.
         from: String,
         /// The name the user typed.
@@ -2381,8 +2403,9 @@ pub enum FilesDialog {
         session: SessionId,
         /// Which source holds the entries.
         source: FileSource,
+        directory: String,
         /// The entries as the listing named them, with what each one is.
-        entries: Vec<DeleteTarget>,
+        entries: Rc<[DeleteTarget]>,
         /// Why the deletion could not be sent, when it could not.
         ///
         /// A confirmation that is answered with nothing is the one thing this dialog
@@ -2446,6 +2469,8 @@ pub enum FilesDialog {
         session: SessionId,
         /// Which source holds the entry.
         source: FileSource,
+        directory: String,
+        kind: FileKind,
         /// The entry as the listing named it.
         name: String,
         /// The octal mode text the user typed (e.g. `0755`).
@@ -2456,6 +2481,40 @@ pub enum FilesDialog {
 }
 
 impl FilesDialog {
+    /// The directory the user saw when the form opened. Transfers have
+    /// editable absolute endpoints and Go To navigates independently.
+    #[must_use]
+    pub fn mutation_directory(&self) -> Option<&str> {
+        match self {
+            Self::NewDirectory { directory, .. }
+            | Self::NewFile { directory, .. }
+            | Self::Rename { directory, .. }
+            | Self::Delete { directory, .. }
+            | Self::SetPermissions { directory, .. } => Some(directory),
+            Self::Upload { .. } | Self::Download { .. } | Self::GoTo { .. } => None,
+        }
+    }
+
+    pub fn validate_origin(&self, browser: Option<&FileBrowser>) -> Result<(), NameProblem> {
+        let Some(expected) = self.mutation_directory() else {
+            return Ok(());
+        };
+        let browser = browser.ok_or(NameProblem::NoDirectory)?;
+        if browser.current_directory() != Some(expected) {
+            return Err(NameProblem::NoDirectory);
+        }
+        // Deletion validates all target kinds together just before queuing.
+        if let Self::Rename {
+            from: name, kind, ..
+        }
+        | Self::SetPermissions { name, kind, .. } = self
+            && browser.entry(name).map(DirEntry::kind) != Some(*kind)
+        {
+            return Err(NameProblem::Missing);
+        }
+        Ok(())
+    }
+
     /// The session this question belongs to.
     #[must_use]
     pub fn session(&self) -> SessionId {
@@ -2487,7 +2546,6 @@ impl FilesDialog {
     }
 
     /// The text the user is typing, when the question has a field.
-    #[cfg(test)]
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         match self {
@@ -2774,19 +2832,27 @@ pub fn problem_text(problem: &NameProblem, strings: &Strings) -> &'static str {
     }
 }
 
-/// What one source says about a directory it could not read.
-///
-/// The remote wording is the failure's own, which already names the server. The
-/// local wording must not say "server": a folder on this computer is a different
-/// object, and the two reasons have to stay distinguishable.
+/// Keep the explanation in the UI language. A remote diagnostic can be
+/// inspected separately without being mistaken for a local error.
 #[must_use]
 pub fn browse_failure_text(
     failure: &BrowseFailure,
     source: FileSource,
-    strings: &Strings,
+    locale: crate::app::copy::Locale,
 ) -> String {
+    let strings = locale.strings();
     if source == FileSource::Remote {
-        return failure.to_string();
+        let words = crate::app::copy::sftp_ux::sftp_ux_for(locale);
+        let message = match failure {
+            BrowseFailure::Unavailable { .. } => words.unavailable_help,
+            BrowseFailure::NotFound { .. } => words.not_found,
+            BrowseFailure::NotADirectory { .. } => words.not_directory,
+            BrowseFailure::PermissionDenied { .. } => words.permission_denied,
+            BrowseFailure::AlreadyExists { .. } => words.already_exists,
+            BrowseFailure::ConnectionLost { .. } => words.lost,
+            BrowseFailure::Refused { .. } => words.refused,
+        };
+        return crate::app::copy::fill(message, &[("path", failure.path().unwrap_or(""))]);
     }
     let path = failure.path().unwrap_or("");
     match failure {
@@ -2831,7 +2897,12 @@ pub const TYPE_AHEAD_PAUSE: std::time::Duration = std::time::Duration::from_mill
 /// matches, and otherwise finds the first row after it that does. Case is ignored;
 /// `None` means no row starts with the word, and the selection stays where it was.
 #[must_use]
-pub fn type_ahead_target(names: &[String], current: Option<usize>, typed: &str) -> Option<usize> {
+pub fn type_ahead_index<'a>(
+    len: usize,
+    current: Option<usize>,
+    typed: &str,
+    name_at: impl Fn(usize) -> &'a str,
+) -> Option<usize> {
     let word = typed.to_lowercase();
     let mut letters = word.chars();
     let first = letters.next()?;
@@ -2841,10 +2912,9 @@ pub fn type_ahead_target(names: &[String], current: Option<usize>, typed: &str) 
     } else {
         (word.clone(), current.unwrap_or(0))
     };
-    let len = names.len();
     (0..len)
         .map(|offset| (start + offset) % len)
-        .find(|&index| names[index].to_lowercase().starts_with(&needle))
+        .find(|&index| name_at(index).to_lowercase().starts_with(&needle))
 }
 
 #[cfg(test)]
@@ -2852,6 +2922,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+
+    fn type_ahead_target(names: &[String], current: Option<usize>, typed: &str) -> Option<usize> {
+        type_ahead_index(names.len(), current, typed, |index| &names[index])
+    }
 
     fn listing(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
@@ -3642,7 +3716,8 @@ mod tests {
         let dialog = FilesDialog::Delete {
             session,
             source: FileSource::Remote,
-            entries: vec![DeleteTarget::new("docs", FileKind::Directory)],
+            directory: "/home/deploy".into(),
+            entries: Rc::from([DeleteTarget::new("docs", FileKind::Directory)]),
             problem: None,
         };
         assert_eq!(dialog.source(), FileSource::Remote);
@@ -4013,7 +4088,7 @@ mod tests {
         assert!(views.show_hidden(session, FileSource::Local));
         let names: Vec<String> = views
             .rows(session, FileSource::Remote)
-            .into_iter()
+            .iter()
             .map(|entry| entry.name().to_owned())
             .collect();
         assert_eq!(names, vec!["notes.txt"]);
@@ -4021,5 +4096,93 @@ mod tests {
 
         assert!(views.toggle_show_hidden(session, FileSource::Remote));
         assert_eq!(views.rows(session, FileSource::Remote).len(), 3);
+    }
+
+    #[test]
+    fn a_large_listing_reuses_its_projection_and_rebuilds_after_a_matching_refresh() {
+        let session = SessionId::new();
+        let source = FileSource::Remote;
+        let channel = FakeChannel::accepting();
+        let mut views = FileViews::new();
+        views.attach(session, "web", "host", Box::new(channel.clone()));
+        assert!(views.open(session));
+        let mut names: Vec<_> = (0..5000).rev().map(|n| format!("file-{n:04}")).collect();
+        let reply = |request, names: &[String]| {
+            let mut entries = vec![("src", FileKind::Directory), (".env", FileKind::File)];
+            entries.extend(names.iter().map(|name| (name.as_str(), FileKind::File)));
+            channel.reply(request, "/project", &entries);
+        };
+        reply(1, &names);
+        assert!(views.pump());
+        let first = views.rows(session, source);
+        assert_eq!(first.len(), 5002);
+        assert_eq!(first[0].name(), "src");
+        assert_eq!(first[5001].name(), "file-4999");
+        assert_eq!(views.counts(session, source), Some((5002, 5002)));
+        assert!(first.shares_order(&views.rows(session, source)));
+        assert!(views.sort_by(session, source, SortKey::Name));
+        let desc = views.rows(session, source);
+        assert_eq!(desc[0].name(), "src");
+        assert_eq!(desc[1].name(), "file-4999");
+        assert_eq!(desc[5001].name(), ".env");
+        assert!(!views.toggle_show_hidden(session, source));
+        assert_eq!(views.rows(session, source).len(), 5001);
+        assert!(views.set_filter(session, source, " FILE-49 "));
+        assert_eq!(views.counts(session, source), Some((100, 5002)));
+        assert!(views.mark_all(session, source, true));
+        let snapshot = views.marked(session, source);
+        assert_eq!(snapshot.len(), 100);
+        assert!(Rc::ptr_eq(&snapshot, &views.marked(session, source)));
+        views.select(session, source, Some("file-4999".into()));
+        assert!(views.refresh(session));
+        assert!(views.rows(session, source).is_empty());
+        names[0] = "release".into();
+        reply(2, &names);
+        channel.reply(1, "/old", &[("old", FileKind::File)]);
+        assert!(views.pump());
+        assert_eq!(views.counts(session, source), Some((99, 5002)));
+        assert_eq!(views.rows(session, source)[0].name(), "file-4998");
+        assert_eq!(views.selected(session, source), None);
+        assert_eq!(views.marked(session, source).len(), 99);
+        assert_eq!(snapshot.len(), 100);
+    }
+
+    #[test]
+    fn only_visible_rows_in_the_current_directory_are_batch_targets() {
+        let session = SessionId::new();
+        let source = FileSource::Remote;
+        let channel = FakeChannel::accepting();
+        let mut views = FileViews::new();
+        views.attach(session, "web", "host", Box::new(channel.clone()));
+        views.open(session);
+        let names = [
+            ("logs", FileKind::Directory),
+            ("data", FileKind::File),
+            (".env", FileKind::File),
+        ];
+        channel.reply(1, "/app", &names);
+        views.pump();
+        views.mark_all(session, source, true);
+        views.select(session, source, Some(".env".into()));
+        assert!(!views.toggle_show_hidden(session, source));
+        assert_eq!(views.selected(session, source), None);
+        assert_eq!(views.marked(session, source).len(), 2);
+        views.select(session, source, Some("logs".into()));
+        views.set_filter(session, source, "data");
+        assert_eq!(views.selected(session, source), None);
+        assert!(
+            views
+                .marked(session, source)
+                .iter()
+                .map(String::as_str)
+                .eq(["data"])
+        );
+        views.select(session, source, Some("data".into()));
+        assert!(views.list_at(session, source, "/archive"));
+        channel.reply(2, "/archive", &names);
+        assert!(views.pump());
+        assert_eq!(views.filter_of(session, source), Some(""));
+        assert_eq!(views.selected(session, source), None);
+        assert!(views.marked(session, source).is_empty());
     }
 }

@@ -128,6 +128,38 @@ impl LineWrapper {
         })
     }
 
+    /// Shellune patch: a clamped paragraph may wrap at a word boundary long
+    /// before the edge of the box. Reserve the suffix on the last visible line
+    /// using the same shaped glyphs and break points as the painter.
+    pub(crate) fn truncate_wrapped_line(
+        &mut self,
+        line: SharedString,
+        layout: &super::LineLayout,
+        width: Pixels,
+        lines: usize,
+        suffix: &str,
+        runs: &mut Vec<TextRun>,
+    ) -> SharedString {
+        debug_assert!(lines > 1);
+        let breaks = layout.compute_wrap_boundaries(&line, width, Some(lines));
+        let Some(last) = breaks.get(lines - 2) else {
+            return line;
+        };
+        let origin = layout.runs[last.run_ix].glyphs[last.glyph_ix].position.x;
+        if layout.width <= origin + width {
+            return line;
+        }
+        let suffix_width = suffix
+            .chars()
+            .fold(px(0.), |sum, ch| sum + self.width_for_char(ch));
+        let Some(end) = layout.index_for_x((origin + width - suffix_width).max(origin)) else {
+            return line;
+        };
+        let result = SharedString::from(format!("{}{}", line[..end].trim_end(), suffix));
+        update_runs_after_truncation(&result, suffix, runs);
+        result
+    }
+
     /// Truncate a line of text to the given width with this wrapper's font and font size.
     pub fn truncate_line(
         &mut self,

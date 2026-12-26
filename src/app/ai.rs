@@ -5,6 +5,10 @@
 //!
 //! Deliberately contains zero ACP (Agent Client Protocol) state or configuration (R11).
 
+mod context;
+mod model_catalog;
+use context::ActiveContext;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -320,8 +324,13 @@ impl AiProviderLibrary {
 pub struct AiHistoryLibrary {
     store: AiHistoryStore,
     book: AiHistoryBook,
+    /// Prefix for provisional thread ids when a legacy scope id might already be on disk.
+    provisional: Option<String>,
     read_problem: Option<String>,
     write_problem: Option<String>,
+    /// Changes only when the visible history changes. The sidebar can reuse
+    /// matches while a model streams without scanning every saved reply.
+    revision: u64,
 }
 
 impl AiHistoryLibrary {
@@ -332,19 +341,35 @@ impl AiHistoryLibrary {
             Ok(book) => Self {
                 store,
                 book,
+                provisional: None,
                 read_problem: None,
                 write_problem: None,
+                revision: 0,
             },
             Err(error) => Self {
                 read_problem: Some(error.to_string()),
                 store,
                 book: AiHistoryBook::new(),
+                provisional: Some(new_draft_thread_id()),
                 write_problem: None,
+                revision: 0,
             },
         }
     }
 
-    /// All persisted conversations across every scope (R4).
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Reuse the legacy scope key only after successfully reading its history.
+    pub(crate) fn initial_thread(&self, scope: String) -> String {
+        match &self.provisional {
+            Some(prefix) => format!("{prefix}:{scope}"),
+            None => scope,
+        }
+    }
+
+    /// All visible conversations across every scope (R4).
     #[must_use]
     pub fn conversations(&self) -> &[AiConversation] {
         self.book.conversations()
@@ -431,24 +456,14 @@ impl AiHistoryLibrary {
         true
     }
 
-    /// Truncates messages in `conversation_id` from `index` onward (Edit & Resend / Regenerate, R4).
-    pub fn truncate_from(&mut self, conversation_id: &str, index: usize) -> bool {
+    /// Apply a complete turn or a compaction in one store replacement. A crash
+    /// cannot leave the history between clearing the old messages and adding
+    /// their replacements. Compute the wire context on the same snapshot.
+    pub(crate) fn update<R>(&mut self, change: impl FnOnce(&mut AiHistoryBook) -> R) -> R {
         let mut next = self.book.clone();
-        if !next.truncate_from(conversation_id, index) {
-            return false;
-        }
+        let result = change(&mut next);
         self.commit(next);
-        true
-    }
-
-    /// Pops a trailing cancelled assistant stub from `conversation_id`, if present (R4).
-    pub fn pop_trailing_cancelled_assistant(&mut self, conversation_id: &str) -> bool {
-        let mut next = self.book.clone();
-        if !next.pop_trailing_cancelled_assistant(conversation_id) {
-            return false;
-        }
-        self.commit(next);
-        true
+        result
     }
 
     /// Whether no local history is stored.
@@ -457,25 +472,33 @@ impl AiHistoryLibrary {
         self.book.is_empty()
     }
 
-    /// Reads `ai_history.json` again after it could not be read. Writes were held
-    /// back while it was unreadable, so the empty book in its place holds nothing to
-    /// lose. Returns whether the file is readable now.
+    /// Reload without overwriting an unreadable file. Merge provisional chats
+    /// only after a successful read. A conflict leaves both copies untouched.
     pub fn reload_after_read_problem(&mut self) -> bool {
         if self.read_problem.is_none() {
             return true;
         }
-        match self.store.load() {
-            Ok(book) => {
-                self.book = book;
-                self.read_problem = None;
-                self.write_problem = None;
-                true
-            }
+        let mut book = match self.store.load() {
+            Ok(book) => book,
             Err(error) => {
                 self.read_problem = Some(error.to_string());
-                false
+                return false;
             }
+        };
+        let pending = !self.book.is_empty();
+        if pending && let Err(reason) = book.append_distinct_threads(&self.book) {
+            self.read_problem = Some(reason);
+            return false;
         }
+        self.read_problem = None;
+        self.provisional = None;
+        if pending {
+            self.commit(book);
+        } else {
+            self.book = book;
+            self.revision = self.revision.wrapping_add(1);
+        }
+        true
     }
 
     /// Saves the history again after a save failed, so a cause that went away (a full
@@ -487,8 +510,11 @@ impl AiHistoryLibrary {
         if self.read_problem.is_some() {
             return false;
         }
-        let book = self.book.clone();
-        self.commit(book);
+        self.write_problem = self
+            .store
+            .save(&self.book)
+            .err()
+            .map(|error| error.to_string());
         self.write_problem.is_none()
     }
 
@@ -530,20 +556,6 @@ impl AiHistoryLibrary {
         self.commit(next);
     }
 
-    /// Ensures the final turn in `conversation_id` is `message` without duplicating
-    /// on Retry or Regenerate, and persists locally (R4).
-    pub fn ensure_last_user_turn(
-        &mut self,
-        conversation_id: impl Into<String>,
-        scope: Option<String>,
-        provider_id: Option<AiProviderId>,
-        message: AiHistoryMessage,
-    ) {
-        let mut next = self.book.clone();
-        next.ensure_last_user_turn(conversation_id, scope, provider_id, message);
-        self.commit(next);
-    }
-
     /// Removes one conversation by id.
     #[allow(dead_code)]
     pub fn clear_conversation(&mut self, conversation_id: &str) {
@@ -561,19 +573,14 @@ impl AiHistoryLibrary {
     }
 
     fn commit(&mut self, next: AiHistoryBook) {
-        if self.read_problem.is_some() {
-            // Never overwrite a corrupt or newer file on disk.
-            return;
+        // The next turn and Retry must see the latest visible messages even
+        // while the filesystem is unavailable. The store writes atomically,
+        // so the last durable copy remains intact until a save succeeds.
+        if self.read_problem.is_none() {
+            self.write_problem = self.store.save(&next).err().map(|error| error.to_string());
         }
-        match self.store.save(&next) {
-            Ok(()) => {
-                self.book = next;
-                self.write_problem = None;
-            }
-            Err(error) => {
-                self.write_problem = Some(error.to_string());
-            }
-        }
+        self.book = next;
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -793,8 +800,28 @@ pub struct AiProviderOriginal {
     pub allow_insecure_http: bool,
 }
 
+/// Non-secret invalidation keys. Focus, selection, scrolling and revealing a
+/// masked field do not change the configuration a request was made against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProviderRevisions {
+    name: u64,
+    endpoint: u64,
+    key: u64,
+    model: u64,
+    limit: u64,
+}
+
 /// Editor form state for adding or editing an AI provider in Settings (R2, R5).
 pub struct AiProviderEditor {
+    pub(crate) revisions: Option<ProviderRevisions>,
+    pub(crate) http_focus: FocusHandle,
+    pub(crate) reuse_focus: FocusHandle,
+    pub(crate) clear_focus: FocusHandle,
+    pub(crate) fetch_focus: FocusHandle,
+    pub(crate) catalog_focus: FocusHandle,
+    pub(crate) advanced_focus: FocusHandle,
+    /// Permission to use a previously saved key at this edited URL only.
+    pub(crate) reuse_key_from: Option<String>,
     /// Test (or stop testing), cancel and save, in visual order.
     pub action_focus: [FocusHandle; 3],
     /// Existing provider id, or `None` when adding a new provider.
@@ -819,6 +846,7 @@ pub struct AiProviderEditor {
     pub model_filter: Entity<TextField>,
     /// Whether the scrollable fetched-model dropdown is currently expanded (R2).
     pub model_dropdown_open: bool,
+    pub(crate) catalog: model_catalog::ProviderCatalog,
     /// Optional max output limit text field (`1..=1_000_000`, R2).
     pub max_output_limit: Entity<TextField>,
     /// Optional reasoning effort selection (R2).
@@ -850,35 +878,44 @@ pub struct AiProviderEditor {
 }
 
 impl AiProviderEditor {
-    pub fn add_models(&mut self, ids: impl IntoIterator<Item = String>, cx: &mut gpui::App) {
-        let mut primary = self.model.read(cx).text().trim().to_owned();
-        let mut seen: std::collections::HashSet<_> = self.models.iter().cloned().collect();
-        for id in ids {
-            if id.is_empty() || id == primary || !seen.insert(id.clone()) {
-                continue;
-            }
-            if primary.is_empty() {
-                primary = id;
-                self.model
-                    .update(cx, |field, cx| field.set_text(&primary, cx));
-            } else {
-                self.models.push(id)
-            }
+    pub(crate) fn sync_inputs(&mut self, cx: &gpui::App) -> bool {
+        let current = ProviderRevisions {
+            name: self.name.read(cx).revision(),
+            endpoint: self.base_url.read(cx).revision(),
+            key: self.api_key.read(cx).revision(),
+            model: self.model.read(cx).revision(),
+            limit: self.max_output_limit.read(cx).revision(),
+        };
+        let Some(old) = self.revisions.replace(current) else {
+            return false;
+        };
+        if old == current {
+            return false;
         }
-    }
-
-    pub fn accept_model_input(&mut self, cx: &mut gpui::App) {
-        let raw = self.custom_model_input.read(cx).text().to_owned();
-        if raw.is_empty() {
-            return;
+        self.problem = None;
+        if old.name != current.name {
+            self.name_problem = None;
         }
-        self.add_models(
-            raw.split([',', '，', '\n', ';', '；'])
-                .map(|s| s.trim().to_owned()),
-            cx,
-        );
-        self.custom_model_input
-            .update(cx, |field, cx| field.set_text("", cx));
+        if old.model != current.model {
+            self.model_problem = None;
+            self.cancel_connection_test();
+        }
+        if old.limit != current.limit {
+            self.max_output_problem = None;
+        }
+        if old.endpoint != current.endpoint {
+            self.base_url_problem = None;
+            // The HTTP exception was granted to the previous URL only.
+            self.allow_insecure_http = false;
+        }
+        if old.key != current.key {
+            self.clear_api_key = false;
+        }
+        if old.endpoint != current.endpoint || old.key != current.key {
+            self.reuse_key_from = None;
+            self.cancel_requests();
+        }
+        true
     }
 
     /// Whether this opening differs from its non-secret baseline or holds a new key.
@@ -897,10 +934,16 @@ impl AiProviderEditor {
     }
 
     /// Cancels any running connection test probe or model discovery request immediately.
-    pub fn cancel_test(&mut self) {
+    pub fn cancel_connection_test(&mut self) {
         if let Some(AiConnectionTestState::Running { cancel, .. }) = self.test_state.take() {
             cancel.store(true, Ordering::Release);
         }
+    }
+
+    pub fn cancel_requests(&mut self) {
+        self.cancel_connection_test();
+        self.model_dropdown_open = false;
+        self.catalog.reset();
         if let Some(AiModelsFetchState::Running { cancel, .. }) = self.models_state.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -976,6 +1019,17 @@ impl AiPendingOperation {
     }
 }
 
+/// A file selected for one composer. Only the matching ticket can add it.
+pub(crate) struct IncomingFile {
+    pub ticket: Uuid,
+    pub conversation: String,
+    pub path: String,
+    pub source: shellune_ai::FileContextSource,
+    pub session_label: Option<String>,
+    pub origin: Option<shellune_core::EventTag>,
+    pub download: Option<u64>,
+}
+
 /// One remote file write inside a unified Multi-File Diff Review approval batch (R6).
 pub struct AiMultiFileApprovalItem {
     /// Original tool call requested by the model.
@@ -992,6 +1046,9 @@ pub struct AiMultiFileApprovalItem {
     pub sftp_write_diff: SftpWriteDiff,
     /// Inline content editor for this file.
     pub payload_editor: Entity<TextArea>,
+    /// Shared by the displayed preview and its decision. Unedited content
+    /// stays in the request, so large files are not copied on each frame.
+    pub edited: Option<Arc<str>>,
     /// Whether this file is selected for approval (`true`) or rejection (`false`).
     pub approved: bool,
     /// Exact high-risk edited content displayed for a second confirmation.
@@ -1010,6 +1067,10 @@ pub struct AiMultiFileApprovalBatch {
     pub editing: bool,
     /// Whether long diffs are expanded.
     pub expanded: bool,
+    /// The file list and selected change scroll independently.
+    pub files_scroll: ScrollHandle,
+    pub body_scroll: ScrollHandle,
+    pub file_focus: FocusHandle,
     /// Focus handle for Escape handling inside the review card.
     pub review_focus: FocusHandle,
     /// Focus handle for the deny button.
@@ -1039,6 +1100,9 @@ pub struct AiPendingToolApproval {
     pub input_revision: Option<u64>,
     /// A session ID survives reconnect, but its process generation changes.
     pub session_tag: Option<shellune_core::EventTag>,
+    /// Per-request handle prevents a new approval from inheriting the old offset.
+    pub body_scroll: ScrollHandle,
+    pub body_focus: FocusHandle,
     /// Lets the window Escape handler leave the review before closing the AI panel.
     pub review_focus: FocusHandle,
     pub deny_focus: FocusHandle,
@@ -1111,7 +1175,7 @@ pub struct AiStreamState {
     /// Structured multi-step execution plan tracked across tool calls in this turn (R6).
     pub plan: Option<AiExecutionPlan>,
     /// Whether the live execution plan card is expanded.
-    pub plan_expanded: bool,
+    pub plan_expanded: Option<bool>,
     /// Whether the user requested cancelling remaining unexecuted plan steps (R6).
     pub cancel_remaining_requested: bool,
     /// Name of an async internal tool currently executing (e.g. SFTP, command wait, connect_host).
@@ -1183,7 +1247,7 @@ impl AiStreamState {
             current_approval: None,
             current_multi_file_approval: None,
             plan: None,
-            plan_expanded: true,
+            plan_expanded: None,
             cancel_remaining_requested: false,
             running_tool: None,
             streaming_tool_name: None,
@@ -1257,7 +1321,9 @@ impl AiStreamState {
             plan.steps.push(AiPlanStep {
                 call_id: Some(call.id.clone()),
                 tool_name: call.name.clone(),
-                title: summarize_plan_step_title(call),
+                // Arguments may contain credentials or private command text.
+                // Only the reviewed, redacted record can supply extra detail.
+                title: call.name.clone(),
                 status: AiPlanStepStatus::Pending,
                 summary: None,
             });
@@ -1306,41 +1372,6 @@ impl AiStreamState {
     }
 }
 
-/// Concise human-readable step title derived from a tool call name and primary argument (R6).
-#[must_use]
-pub fn summarize_plan_step_title(call: &AiToolCall) -> String {
-    let args = call.parsed_arguments().ok();
-    let detail = args.as_ref().and_then(|val| {
-        for key in [
-            "path",
-            "remote_path",
-            "command",
-            "query",
-            "title",
-            "note_id",
-            "host_id",
-        ] {
-            if let Some(s) = val.get(key).and_then(serde_json::Value::as_str) {
-                let first = s.lines().next().unwrap_or("").trim();
-                if !first.is_empty() {
-                    let truncated: String = if first.chars().count() > 48 {
-                        let head: String = first.chars().take(47).collect();
-                        format!("{head}…")
-                    } else {
-                        first.to_owned()
-                    };
-                    return Some(truncated);
-                }
-            }
-        }
-        None
-    });
-    match detail {
-        Some(arg) => format!("{} · {arg}", call.name),
-        None => call.name.clone(),
-    }
-}
-
 /// Scope filter for the full-screen Chat conversation sidebar (R4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AiScopeFilter {
@@ -1349,6 +1380,20 @@ pub enum AiScopeFilter {
     Global,
     Hosts,
     Sessions,
+}
+
+/// Inspectors that share one floating surface above the prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiInspectorKind {
+    Usage,
+    ExternalMcp,
+}
+
+pub struct AiInspector {
+    pub kind: AiInspectorKind,
+    pub scroll: ScrollHandle,
+    pub focus: FocusHandle,
+    pub close: FocusHandle,
 }
 
 /// Presentation surface for the Built-in AI Assistant body (R4, R6).
@@ -1530,6 +1575,47 @@ impl AiFailureKind {
 /// in pixels; anything smaller is layout rounding.
 const SCROLL_MOVED: f32 = 0.5;
 
+/// Only one local history operation can be pending in the chat at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiHistoryAction {
+    Clear,
+    Delete,
+    Regenerate(usize),
+}
+
+/// The two focus stops belong to this specific decision. Identifying the last
+/// message also prevents a delayed click from touching newly arrived turns.
+pub struct AiHistoryQuestion {
+    pub action: AiHistoryAction,
+    pub request_id: Option<u64>,
+    pub conversation: String,
+    pub count: usize,
+    pub last_id: Option<u64>,
+    pub cancel: FocusHandle,
+    pub accept: FocusHandle,
+}
+
+impl AiHistoryQuestion {
+    pub fn matches(&self, thread: &AiConversation) -> bool {
+        self.conversation == thread.id
+            && self.count == thread.messages.len()
+            && self.last_id
+                == self
+                    .count
+                    .checked_sub(1)
+                    .and_then(|i| thread.message_id_at(i))
+    }
+}
+
+/// A directory suggested by a live local pane. Only names are collected and
+/// no files are read unless the user chooses one.
+pub(crate) struct MentionDirectory {
+    pub ticket: Uuid,
+    pub session: shellune_core::EventTag,
+    pub report: shellune_terminal::WorkingDirectory,
+    pub names: Vec<std::ffi::OsString>,
+}
+
 /// Interactive state of the Built-in AI Assistant panel & full-screen workspace (R1–R4, R10).
 pub struct AiPanelState {
     /// Per-conversation `(provider_id, model)` selection, including unpersisted drafts (R2).
@@ -1552,6 +1638,13 @@ pub struct AiPanelState {
     pub sidebar_search: Option<Entity<TextField>>,
     /// Scroll handle for the full-screen sidebar thread list.
     pub sidebar_scroll: ScrollHandle,
+    /// The search target follows conversation IDs when concurrent replies reorder rows.
+    pub sidebar_cursor: Option<String>,
+    pub sidebar_menu_target: Option<String>,
+    /// Only the first message index is cached. No message text is duplicated.
+    pub sidebar_query: String,
+    pub sidebar_matches: HashMap<String, usize>,
+    pub sidebar_revision: u64,
     /// Whether in-chat search bar is open (R4).
     pub in_chat_find_open: bool,
     /// In-chat find text field (R4).
@@ -1560,10 +1653,14 @@ pub struct AiPanelState {
     pub in_chat_find_active: usize,
     /// Last query observed by the in-chat find bar (resets active index when query changes).
     pub in_chat_find_last_query: String,
+    /// Reveal the active glyph range once on query change or explicit navigation.
+    pub in_chat_find_reveal: bool,
+    /// Only one composer inspector may be open at a time.
+    pub inspector: Option<AiInspector>,
     /// Inline rename editor for a thread `(thread_id, input_field)` (R4).
     pub renaming_thread: Option<(String, Entity<TextField>)>,
-    /// Thread id awaiting inline delete confirmation (R4).
-    pub pending_delete_thread: Option<String>,
+    /// Inline confirmation for a local history change.
+    pub history_question: Option<AiHistoryQuestion>,
     /// Whether Settings "Clear all local history" is awaiting inline confirmation (R4).
     pub pending_clear_all: bool,
     /// Exposes history and provider removal controls only on demand.
@@ -1576,8 +1673,12 @@ pub struct AiPanelState {
     pub drafts: HashMap<String, AiComposerDraft>,
     /// Conversation id currently mirrored in the live `prompt` / `context` fields.
     pub draft_conversation: Option<String>,
-    /// Explicitly attached context chips for the active conversation (empty by default — R3, R4).
-    pub context: ExplicitContext,
+    pub(crate) incoming_files: Vec<IncomingFile>,
+    pub(crate) chip_scroll: ScrollHandle,
+    pub(crate) preview_scroll: ScrollHandle,
+    pub(crate) preview_format: bool,
+    /// Explicitly attached context chips for the active conversation.
+    pub(crate) context: ActiveContext,
     /// Index of the attached context chip whose inline preview card is currently expanded (R5).
     pub preview_chip: Option<usize>,
     /// Highlighted row inside the `/` slash command popover (R4).
@@ -1592,6 +1693,7 @@ pub struct AiPanelState {
     pub mention_dismissed_text: Option<String>,
     /// Scroll handle for the `@` mention popover list (R7).
     pub mention_scroll: ScrollHandle,
+    pub(crate) mention_directory: Option<MentionDirectory>,
     /// Last observed non-empty state of `prompt`, so typing normal text does not trigger
     /// full-window re-renders on every keystroke.
     pub prompt_has_text: bool,
@@ -1599,6 +1701,7 @@ pub struct AiPanelState {
     pub prompt_slash_active: bool,
     /// Last observed `@` mention active state of `prompt` (R7).
     pub prompt_mention_active: bool,
+    pub(crate) suggestion_prefix: Option<String>,
     /// Last observed rough token estimate of `prompt`, driving live context-budget updates (R5).
     pub prompt_estimated_tokens: u64,
     /// Multi-line prompt composer (lazily created with GPUI context).
@@ -1616,8 +1719,6 @@ pub struct AiPanelState {
     /// Strictly in-memory per-conversation allowlist of non-high-risk write tool names
     /// granted via "Approve & allow in this chat" (never persisted to disk, R3, R11).
     pub session_allowed_tools: HashMap<String, HashSet<String>>,
-    /// Whether "Clear chat" is waiting for its inline confirmation.
-    pub pending_clear: bool,
     /// Whether the transcript follows new text down.
     pub follow_bottom: bool,
     /// Whether text arrived while the reader was away from the end.
@@ -1632,6 +1733,9 @@ pub struct AiPanelState {
     pub place_anchor: Option<usize>,
     /// Scroll handle for the conversation transcript.
     pub scroll: ScrollHandle,
+    /// Physical layout evidence for the offscreen capture scenarios.
+    #[cfg(feature = "ui-capture")]
+    pub(crate) capture_tail: Rc<ChatTail>,
     /// Keyboard focus of the transcript, reached from the composer by Shift+Tab.
     pub transcript_focus: Option<FocusHandle>,
     /// Last offset observed while deciding whether the reader follows the end.
@@ -1696,19 +1800,30 @@ impl AiPanelState {
             sidebar_scope: AiScopeFilter::All,
             sidebar_search: None,
             sidebar_scroll: ScrollHandle::new(),
+            sidebar_cursor: None,
+            sidebar_menu_target: None,
+            sidebar_query: String::new(),
+            sidebar_matches: HashMap::new(),
+            sidebar_revision: 0,
             in_chat_find_open: false,
             in_chat_find: None,
             in_chat_find_active: 0,
             in_chat_find_last_query: String::new(),
+            in_chat_find_reveal: false,
+            inspector: None,
             renaming_thread: None,
-            pending_delete_thread: None,
+            history_question: None,
             pending_clear_all: false,
             manage_providers: false,
             editing_turn: None,
             edit_snapshot: None,
             drafts: HashMap::new(),
             draft_conversation: None,
-            context: ExplicitContext::new(),
+            context: ActiveContext::default(),
+            incoming_files: Vec::new(),
+            chip_scroll: ScrollHandle::new(),
+            preview_scroll: ScrollHandle::new(),
+            preview_format: false,
             preview_chip: None,
             slash_highlight: 0,
             slash_scroll: ScrollHandle::new(),
@@ -1716,9 +1831,11 @@ impl AiPanelState {
             mention_highlight: 0,
             mention_dismissed_text: None,
             mention_scroll: ScrollHandle::new(),
+            mention_directory: None,
             prompt_has_text: false,
             prompt_slash_active: false,
             prompt_mention_active: false,
+            suggestion_prefix: None,
             prompt_estimated_tokens: 0,
             prompt: None,
             streams: HashMap::new(),
@@ -1727,13 +1844,14 @@ impl AiPanelState {
             last_requests: HashMap::new(),
             failure_details_open: HashSet::new(),
             session_allowed_tools: HashMap::new(),
-            pending_clear: false,
             follow_bottom: true,
             unread_while_scrolled: false,
             transcript_conversation: None,
             transcript_surface: None,
             place_anchor: None,
             scroll: ScrollHandle::new(),
+            #[cfg(feature = "ui-capture")]
+            capture_tail: Rc::default(),
             transcript_focus: None,
             last_scroll_offset: px(0.0),
             empty_page_conversation: None,
@@ -1791,7 +1909,28 @@ impl AiPanelState {
             return false;
         }
         self.context.push(chip);
+        self.chip_scroll.scroll_to_bottom();
         true
+    }
+
+    /// Re-attaching the same file after a change refreshes its snapshot. An
+    /// exception to redaction belongs to the old bytes only.
+    pub(crate) fn remove_outdated_file(&mut self, chip: &ContextChip) -> bool {
+        let ContextChip::File(new) = chip else {
+            return false;
+        };
+        let outdated = self.context.chips().iter().position(|c| {
+            chips_same_identity(c,chip) && matches!(c, ContextChip::File(old)
+                if old.content != new.content || old.total_bytes != new.total_bytes || old.truncated != new.truncated)
+        });
+        outdated.is_some_and(|index| self.remove_context_chip(index))
+    }
+
+    pub(crate) fn set_preview_chip(&mut self, index: Option<usize>) {
+        self.context.dismiss_preview();
+        self.preview_chip = index;
+        self.preview_scroll.set_offset(Default::default());
+        self.preview_format = false;
     }
 
     /// Removes the chip at `index`, keeping `preview_chip` in bounds.
@@ -1801,7 +1940,7 @@ impl AiPanelState {
         }
         if let Some(preview) = self.preview_chip {
             if preview == index {
-                self.preview_chip = None;
+                self.set_preview_chip(None);
             } else if preview > index {
                 self.preview_chip = Some(preview - 1);
             }
@@ -1871,20 +2010,14 @@ impl AiPanelState {
         !self.streams.is_empty()
     }
 
-    /// Whether at least one conversation other than `conversation` is currently streaming.
-    #[must_use]
-    pub fn streaming_elsewhere(&self, conversation: &str) -> bool {
-        self.streams
-            .keys()
-            .any(|conv_id| conv_id.as_str() != conversation)
-    }
-
-    /// Returns one active stream running in a conversation other than `conversation`, if any.
+    /// The newest request outside this conversation. The displayed target
+    /// stays deterministic when more than one thread is working.
     #[must_use]
     pub fn other_active_stream(&self, conversation: &str) -> Option<&AiStreamState> {
         self.streams
             .values()
-            .find(|stream| stream.conversation_id != conversation)
+            .filter(|stream| stream.conversation_id != conversation)
+            .max_by_key(|stream| stream.request_id)
     }
 
     /// Cancels the active stream for `conversation_id`, if any, and clears its
@@ -1947,7 +2080,7 @@ impl AiPanelState {
         let before = self.context.len();
         strip_notes(&mut self.context);
         if self.context.len() != before {
-            self.preview_chip = None;
+            self.set_preview_chip(None);
         }
         for draft in self.drafts.values_mut() {
             let b = draft.context.len();
@@ -2066,6 +2199,8 @@ impl AiPanelState {
     /// Sends the reader back to the end, following again and clearing the mark.
     pub fn jump_to_bottom(&mut self) {
         self.follow_bottom = true;
+        self.last_scroll_offset = self.scroll.offset().y;
+        self.place_anchor = None;
         self.unread_while_scrolled = false;
         self.scroll.scroll_to_bottom();
     }
@@ -2077,7 +2212,7 @@ impl AiPanelState {
             return;
         }
         self.transcript_conversation = Some(conversation.to_owned());
-        self.pending_clear = false;
+        self.history_question = None;
         self.keyboard_reply = None;
         self.jump_to_bottom();
     }
@@ -2131,14 +2266,14 @@ pub fn new_draft_thread_id() -> String {
 
 /// Filters candidate model identifiers by case-insensitive substring query (R2).
 #[must_use]
-pub fn filter_model_candidates<'a>(models: &'a [String], query: &str) -> Vec<&'a String> {
-    let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return models.iter().collect();
-    }
+pub fn filter_model_candidates<'a>(
+    models: impl IntoIterator<Item = &'a String>,
+    query: &str,
+) -> Vec<&'a String> {
+    let needle = query.trim().to_lowercase();
     models
-        .iter()
-        .filter(|model| model.to_ascii_lowercase().contains(&needle))
+        .into_iter()
+        .filter(|model| needle.is_empty() || model.to_lowercase().contains(&needle))
         .collect()
 }
 
@@ -2416,7 +2551,7 @@ pub fn compact_wire_messages_for_window(
 pub fn ai_context_budget_estimate(
     conv: Option<&AiConversation>,
     prompt_text: &str,
-    context: &ExplicitContext,
+    context: &ActiveContext,
     redact: bool,
     window_tokens: u64,
 ) -> AiContextBudget {
@@ -2445,17 +2580,7 @@ pub fn ai_context_budget_estimate(
     });
 
     let pending_prompt_tokens = estimate_tokens(prompt_text);
-    let pending_context_tokens = if context.is_empty() {
-        0
-    } else {
-        let text_tokens = estimate_tokens(&assemble_user_prompt("", context, redact));
-        let image_tokens: u64 = context
-            .images()
-            .iter()
-            .map(shellune_ai::ImageAttachment::estimated_tokens)
-            .sum();
-        text_tokens.saturating_add(image_tokens)
-    };
+    let pending_context_tokens = context.token_count(redact);
     let used_tokens = history_tokens
         .saturating_add(pending_prompt_tokens)
         .saturating_add(pending_context_tokens);
@@ -2570,6 +2695,50 @@ pub fn format_conversation_markdown(title: &str, conv: &AiConversation) -> Strin
     out.trim_end().to_owned() + "\n"
 }
 
+/// Measured after the parent scroll offset is applied. A large blank tail
+/// can report a perfect scroll offset even when the final line is off screen.
+#[cfg(feature = "ui-capture")]
+#[derive(Default)]
+pub(crate) struct ChatTail {
+    pub text: std::cell::Cell<Option<gpui::Bounds<Pixels>>>,
+    pub actions: std::cell::Cell<Option<gpui::Bounds<Pixels>>>,
+}
+
+#[cfg(feature = "ui-capture")]
+impl ChatTail {
+    pub(crate) fn check(
+        &self,
+        viewport: gpui::Bounds<Pixels>,
+        completed: bool,
+    ) -> Result<(), String> {
+        let text = self
+            .text
+            .get()
+            .ok_or("the last Markdown block has no bounds")?;
+        let slack = px(1.);
+        if text.size.height <= px(0.)
+            || text.bottom() <= viewport.top()
+            || text.bottom() > viewport.bottom() + slack
+        {
+            return Err(format!(
+                "reply end outside transcript: {text:?} in {viewport:?}"
+            ));
+        }
+        if completed {
+            let buttons = self.actions.get().ok_or("reply actions have no bounds")?;
+            if buttons.size.height <= px(0.)
+                || buttons.top() + slack < text.bottom()
+                || buttons.bottom() > viewport.bottom() + slack
+            {
+                return Err(format!(
+                    "clipped reply actions: {buttons:?} after {text:?} in {viewport:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Static AI conversation states available to the hidden-window capture tool.
 #[cfg(feature = "ui-capture")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2579,8 +2748,43 @@ pub enum AiCaptureState {
     /// The stored conversation read from its top while a frozen partial reply sits
     /// at its end, marked as unseen.
     ScrolledUp,
+    /// The recorded operations for the last diagnostic reply are expanded.
+    Activity,
+    /// A static work-in-progress reply, with a follow-up being typed.
+    Drafting,
+    /// A thread's context budget, without starting a summary.
+    Usage,
+    /// External tools available to this chat, using static server metadata.
+    ExternalMcp,
     /// The stored conversation whose last question failed, offering Retry.
     Failure,
+}
+
+#[cfg(feature = "ui-capture")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatOverlay {
+    Models,
+    Providers,
+    AddProvider,
+    ProviderCatalog,
+    LeaveProvider,
+    ProbeFailed,
+    Attach,
+    Preview,
+    PreviewFile,
+    Loading,
+    Slash,
+    Mention,
+    MonitorSamples,
+    Reply,
+    Code,
+    Delete,
+    Regenerate,
+    Question,
+    Command,
+    File,
+    Files,
+    Sessions,
 }
 
 /// Whether two attached context chips represent the same semantic item (R5).
@@ -2885,7 +3089,7 @@ mod tests {
         }
 
         // 2. Live context budget updates cleanly as prompt/chips change and triggers warning/danger.
-        let mut ctx = ExplicitContext::new();
+        let mut ctx = ActiveContext::default();
         let empty_budget = ai_context_budget_estimate(None, "", &ctx, true, 1_000);
         assert_eq!(empty_budget.used_tokens, 0);
         assert!(!empty_budget.is_warning());
@@ -3050,7 +3254,7 @@ mod tests {
                 }),
         );
         let budget =
-            ai_context_budget_estimate(Some(&conv), "", &ExplicitContext::new(), true, 400_000);
+            ai_context_budget_estimate(Some(&conv), "", &ActiveContext::default(), true, 400_000);
         assert!(
             budget.percent < 10,
             "multi-round cumulative billed usage must not inflate next-turn context budget: {budget:?}"

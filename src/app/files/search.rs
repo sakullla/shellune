@@ -254,7 +254,7 @@ impl FileViews {
             answered: false,
         });
         files.remote_selected = None;
-        files.remote_marked.clear();
+        files.remote_marked = Default::default();
         files.search = None;
         if !super::deliver(files, FileSource::Remote, request) {
             files.reveal = None;

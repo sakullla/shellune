@@ -751,7 +751,11 @@ impl ContextChip {
                 }
             }
             Self::CommandBlock(block) => {
-                let first = block.command.lines().next().unwrap_or("").trim();
+                // Labels are also persisted in history and shown in tooltips. Scrub the
+                // complete command before shortening it, even when the user opted
+                // to share original text for this turn.
+                let safe = redact_sensitive_text(&block.command, &[]).text;
+                let first = safe.lines().next().unwrap_or("").trim();
                 if first.is_empty() {
                     "Command block".to_owned()
                 } else {
@@ -772,6 +776,8 @@ impl ContextChip {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    let safe = redact_sensitive_text(focus, &[]).text;
+                    let focus = safe.lines().next().unwrap_or_default();
                     if session.is_empty() {
                         format!("Monitor: {}", truncate_inline(focus, 40))
                     } else {
@@ -930,6 +936,18 @@ impl ContextChip {
     /// and snippets are rendered unchanged.
     #[must_use]
     pub fn render_block_with(&self, redact: bool) -> String {
+        self.render_section(redact, false)
+    }
+
+    /// The content shown when reviewing an attachment, with the same truncation
+    /// and redaction as the prompt, without Markdown wrappers and metadata.
+    /// Host metadata is itself the content. Images are sent separately.
+    #[must_use]
+    pub fn preview_body_with(&self, redact: bool) -> String {
+        self.render_section(redact, true)
+    }
+
+    fn render_section(&self, redact: bool, body_only: bool) -> String {
         let scrub = self.redacts_with(redact);
         match self {
             Self::SelectedTerminalText { label, text, .. } => {
@@ -938,6 +956,9 @@ impl ContextChip {
                     None => "### Selected Terminal Text".to_owned(),
                 };
                 let bounded = truncate_block(&maybe_redact(text, scrub), MAX_CONTEXT_CHIP_CHARS);
+                if body_only {
+                    return bounded;
+                }
                 format!("{heading}\n```text\n{bounded}\n```")
             }
             Self::RecentTerminalOutput { label, text, .. } => {
@@ -946,9 +967,22 @@ impl ContextChip {
                     None => "### Recent Terminal Output".to_owned(),
                 };
                 let bounded = truncate_block(&maybe_redact(text, scrub), MAX_CONTEXT_CHIP_CHARS);
+                if body_only {
+                    return bounded;
+                }
                 format!("{heading}\n```text\n{bounded}\n```")
             }
             Self::CommandBlock(block) => {
+                let bounded =
+                    |text: &str| truncate_block(&maybe_redact(text, scrub), MAX_CONTEXT_CHIP_CHARS);
+                let command = (!block.command.trim().is_empty()).then(|| bounded(&block.command));
+                let output = (!block.output.is_empty()).then(|| bounded(&block.output));
+                if body_only {
+                    return match (command, output) {
+                        (Some(cmd), Some(text)) => format!("{cmd}\n{text}"),
+                        (cmd, text) => cmd.or(text).unwrap_or_default(),
+                    };
+                }
                 let mut out = String::from("### Command Block\n");
                 if let Some(cwd) = block
                     .cwd
@@ -963,18 +997,12 @@ impl ContextChip {
                 if let Some(code) = block.exit_code {
                     out.push_str(&format!("- Exit code: {code}\n"));
                 }
-                if !block.command.trim().is_empty() {
-                    let cmd = truncate_block(
-                        &maybe_redact(&block.command, scrub),
-                        MAX_CONTEXT_CHIP_CHARS,
-                    );
+                if let Some(cmd) = command {
                     out.push_str("Command:\n```sh\n");
                     out.push_str(&cmd);
                     out.push_str("\n```\n");
                 }
-                if !block.output.is_empty() {
-                    let output =
-                        truncate_block(&maybe_redact(&block.output, scrub), MAX_CONTEXT_CHIP_CHARS);
+                if let Some(output) = output {
                     out.push_str("Output:\n```text\n");
                     out.push_str(&output);
                     out.push_str("\n```");
@@ -1014,6 +1042,9 @@ impl ContextChip {
                     out.push_str(&format!("- Tags: {}\n", note.tags.join(", ")));
                 }
                 let body = truncate_block(&note.body, MAX_CONTEXT_CHIP_CHARS);
+                if body_only {
+                    return body;
+                }
                 out.push_str(&body);
                 out
             }
@@ -1049,6 +1080,9 @@ impl ContextChip {
                     ));
                     bounded.push_str("\n...[truncated]");
                 }
+                if body_only {
+                    return bounded;
+                }
                 out.push_str("```text\n");
                 out.push_str(&bounded);
                 out.push_str("\n```");
@@ -1080,6 +1114,9 @@ impl ContextChip {
                     &maybe_redact(&monitor.summary, scrub),
                     MAX_CONTEXT_CHIP_CHARS,
                 );
+                if body_only {
+                    return bounded;
+                }
                 out.push_str("```text\n");
                 out.push_str(&bounded);
                 out.push_str("\n```");
@@ -1099,6 +1136,9 @@ impl ContextChip {
                     out.push_str(&format!("- Tags: {}\n", snippet.tags.join(", ")));
                 }
                 let body = truncate_block(&snippet.body, MAX_CONTEXT_CHIP_CHARS);
+                if body_only {
+                    return body;
+                }
                 out.push_str("```sh\n");
                 out.push_str(&body);
                 out.push_str("\n```");
@@ -1261,8 +1301,16 @@ fn maybe_redact(text: &str, scrub: bool) -> String {
 
 fn truncate_inline(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
+    let mut taken: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
+        // Keep a redaction marker legible when it straddles the display limit.
+        if let Some(start) = taken.rfind('<')
+            && text[start..].starts_with(shellune_core::redact::REDACTED_PLACEHOLDER)
+            && !taken[start..].contains('>')
+        {
+            taken.truncate(start);
+            taken.push_str(shellune_core::redact::REDACTED_PLACEHOLDER);
+        }
         format!("{taken}…")
     } else {
         taken
@@ -1323,6 +1371,39 @@ mod tests {
                 cwd: None,
                 unredacted,
             }))
+    }
+
+    #[test]
+    fn attachment_titles_stay_scrubbed_even_for_one_time_originals() {
+        for send_original in [false, true] {
+            let context = secret_context(send_original);
+            let command = &context.chips()[2];
+            let label = command.summary_label();
+            assert!(!label.contains(&SK_KEY[..7]), "{label}");
+            assert!(label.contains(REDACTED_PLACEHOLDER), "{label}");
+            for chip in context.chips() {
+                let body = chip.preview_body_with(true);
+                assert!(!body.contains("###"));
+                assert_eq!(body.contains(REDACTED_PLACEHOLDER), !send_original);
+                let wire = chip.render_block_with(true);
+                for line in body.lines() {
+                    assert!(wire.contains(line));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preview_matches_the_full_attachment_including_the_truncation_marker() {
+        let chip = ContextChip::SelectedTerminalText {
+            label: None,
+            text: "测".repeat(MAX_CONTEXT_CHIP_CHARS + 1),
+            unredacted: false,
+        };
+        let preview = chip.preview_body_with(true);
+        assert_eq!(preview.matches('测').count(), MAX_CONTEXT_CHIP_CHARS);
+        assert!(preview.ends_with("...[truncated]"));
+        assert!(chip.render_block_with(true).contains(&preview));
     }
 
     #[test]

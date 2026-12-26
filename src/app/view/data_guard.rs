@@ -22,7 +22,6 @@ use gpui::{Context, Div, SharedString, div};
 use super::ShelluneView;
 use crate::app::components::{self, Variant};
 use crate::app::copy;
-use crate::app::snippets::SnippetLibrary;
 use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::workspace::SectionStatus;
 
@@ -114,7 +113,7 @@ impl ShelluneView {
                 "hosts" => self.reload_hosts(cx),
                 "groups" => self.restore_groups(),
                 "forwards" => self.reload_forwards(),
-                "snippets" => self.reload_unreadable_snippets(),
+                "snippets" if !self.snippets.can_write() => self.reload_command_library(),
                 _ => {}
             }
         }
@@ -141,19 +140,6 @@ impl ShelluneView {
             );
         }
         cx.notify();
-    }
-
-    /// Reads the saved-commands library again, when it could not be read before.
-    fn reload_unreadable_snippets(&mut self) {
-        if self.snippets.can_write() {
-            return;
-        }
-        self.snippets = SnippetLibrary::load(self.snippets.store().clone());
-        // A writer that replaces the files may be running; the library waits for it
-        // like the one it replaces did.
-        if self.data_writes_held() {
-            self.snippets.hold_writes();
-        }
     }
 
     /// The banner that says which files could not be read, that saving is paused,

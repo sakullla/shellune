@@ -1,12 +1,18 @@
 //! The forwarding page: saved rules, their real runtime, and the form (R11).
 
+mod editor;
+mod review;
+mod rules;
+pub(super) use review::{DeleteRequest, StartReview, StopRequest};
+pub(super) use rules::Rules;
+
 use gpui::prelude::*;
 use gpui::{
-    App, ClipboardItem, Context, Entity, FontWeight, KeyDownEvent, ScrollHandle, SharedString,
-    Window, div, px,
+    App, ClipboardItem, Context, Entity, FontWeight, KeyDownEvent, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window, div, px,
 };
 use shellune_core::{
-    BindExposure, ForwardFault, ForwardId, ForwardKind, ForwardRule, HostConfig, HostId, SessionId,
+    BindExposure, ForwardId, ForwardKind, ForwardRule, HostConfig, HostId, SessionId,
 };
 use shellune_ssh::{ForwardCommand, ForwardFailure};
 use shellune_storage::ForwardStore;
@@ -31,7 +37,7 @@ const FORWARD_PORT_WIDTH: f32 = 120.0;
 const FORWARD_ROW_WORDS_MIN: f32 = 200.0;
 
 /// How many hosts the through-host picker lists before its list scrolls.
-const FORWARD_HOST_ROWS: f32 = 6.0;
+const FORWARD_HOST_ROWS: usize = 6;
 
 /// The widest a host's name gets in the through-host control and its picker, before
 /// text scale; its address takes the rest.
@@ -52,7 +58,7 @@ pub(super) struct ForwardHostPicker {
     phrase: String,
     /// The candidate Enter picks, as an index into the narrowed list.
     highlight: usize,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
 }
 
 impl ShelluneView {
@@ -79,7 +85,16 @@ impl ShelluneView {
         self.workspace.replace_forwards(rules);
     }
 
-    /// Opens the global page. Nothing listens.
+    /// Discard questions about the old surface, keeping any in-progress form.
+    pub(super) fn dismiss_forward_actions(&mut self) {
+        self.forward_host_picker = None;
+        self.forward_confirm = None;
+        self.forward_stop_all_confirm = None;
+        self.pending_exposure = None;
+        self.forwards.cancel_exposure();
+        self.forward_rules.leave_list();
+    }
+
     pub(super) fn open_global_forwards(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.show_forwards_scope(ForwardScope::All, cx);
     }
@@ -193,12 +208,11 @@ impl ShelluneView {
         initial
     }
 
-    /// Whether the through-host picker is open over a tunnel form on screen.
+    /// The editor and host filter share a single picker.
     pub(super) fn forward_host_picker_shown(&self) -> bool {
         self.forward_host_picker.is_some()
             && (self.tool == Some(super::shell::Tool::Forwards)
                 || self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::Forwards))
-            && self.forwards.editor().is_some()
     }
 
     /// Opens the through-host picker with an empty search that has the keyboard and the
@@ -216,32 +230,42 @@ impl ShelluneView {
         let search = cx.new(|cx| {
             let mut field = TextField::new(placeholder, cx);
             field.set_leading_icon(Icon::Search, cx);
+            field.set_clearable(true, cx);
             field
         });
-        // A new phrase marks the first candidate again; the list itself is read from
-        // the field on every draw.
         cx.observe(&search, |this, search, cx| {
-            let text = search.read(cx).text().to_owned();
+            let field = search.read(cx);
+            if field.is_composing() {
+                return;
+            }
+            let text = field.text().to_owned();
             if let Some(picker) = this.forward_host_picker.as_mut()
+                && picker.search == search
                 && picker.phrase != text
             {
                 picker.phrase = text;
                 picker.highlight = 0;
-                picker.scroll.scroll_to_item(0);
+                picker.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
             }
             cx.notify();
         })
         .detach();
         window.focus(search.read(cx).focus_handle());
-        let chosen = self.forwards.editor().and_then(|editor| editor.host);
+        let chosen = if let Some(editor) = self.forwards.editor() {
+            editor.host
+        } else {
+            match self.forwards.scope() {
+                ForwardScope::All => None,
+                ForwardScope::Host(id) => Some(id),
+            }
+        };
         let highlight = self
-            .book
-            .hosts()
+            .forward_host_candidates()
             .iter()
-            .position(|host| Some(host.id()) == chosen)
+            .position(|id| Some(*id) == chosen)
             .unwrap_or(0);
-        let scroll = ScrollHandle::new();
-        scroll.scroll_to_item(highlight);
+        let scroll = UniformListScrollHandle::new();
+        scroll.scroll_to_item(highlight, ScrollStrategy::Center);
         self.forward_host_picker = Some(ForwardHostPicker {
             search,
             phrase: String::new(),
@@ -258,26 +282,43 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         if self.forward_host_picker.take().is_some() {
-            window.focus(&self.forward_host_focus);
+            if self.forwards.editor().is_some() {
+                window.focus(&self.forward_host_focus);
+            } else {
+                window.focus(&self.bottom_drawer_focus);
+            }
             cx.notify();
         }
     }
 
-    /// The saved hosts the open picker offers for what is typed in it, in saved order:
-    /// those whose name or address holds the phrase, ignoring case.
-    fn forward_host_candidates(&self, cx: &App) -> Vec<HostId> {
+    fn forward_host_candidates(&self) -> Vec<HostId> {
         let phrase = self
             .forward_host_picker
             .as_ref()
-            .map(|picker| picker.search.read(cx).text().trim().to_lowercase())
+            .map(|picker| picker.phrase.trim().to_lowercase())
             .unwrap_or_default();
+        let terms: Vec<_> = phrase.split_whitespace().collect();
+        let scoped = self.forwards.editor().is_none().then(|| {
+            self.forwards
+                .book()
+                .rules()
+                .iter()
+                .map(ForwardRule::host)
+                .collect::<std::collections::HashSet<_>>()
+        });
         self.book
             .hosts()
             .iter()
             .filter(|host| {
-                phrase.is_empty()
-                    || host.name().to_lowercase().contains(&phrase)
-                    || host.address().to_lowercase().contains(&phrase)
+                if scoped.as_ref().is_some_and(|ids| !ids.contains(&host.id())) {
+                    return false;
+                }
+                if terms.is_empty() {
+                    return true;
+                }
+                let haystack =
+                    format!("{} {}", self.saved_ssh_name(host), ssh_address(host)).to_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
             })
             .map(HostConfig::id)
             .collect()
@@ -285,8 +326,16 @@ impl ShelluneView {
 
     /// Takes `id` as the host the tunnel goes through and closes the picker.
     fn pick_forward_host(&mut self, id: HostId, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = self.forwards.editor_mut() {
+        if let Some(editor) = self.forwards.editor_mut()
+            && self.book.host(id).is_some()
+        {
             editor.host = Some(id);
+            editor.error = None;
+        } else if self.forwards.editor().is_none()
+            && self.forwards.book().rules().iter().any(|r| r.host() == id)
+        {
+            self.forwards.set_scope(ForwardScope::Host(id));
+            self.forward_rules.reset();
         }
         self.close_forward_host_picker(window, cx);
         cx.notify();
@@ -304,27 +353,48 @@ impl ShelluneView {
         if event.keystroke.modifiers.number_of_modifiers() != 0 {
             return;
         }
-        let candidates = self.forward_host_candidates(cx);
+        if self
+            .forward_host_picker
+            .as_ref()
+            .is_none_or(|picker| picker.search.read(cx).is_composing())
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if !matches!(
+            key,
+            "up" | "down" | "pageup" | "pagedown" | "enter" | "escape" | "tab"
+        ) {
+            return;
+        }
+        let candidates = self.forward_host_candidates();
         let Some(picker) = self.forward_host_picker.as_mut() else {
             return;
         };
         let last = candidates.len().saturating_sub(1);
-        match event.keystroke.key.as_str() {
-            "down" => {
-                picker.highlight = (picker.highlight + 1).min(last);
-                picker.scroll.scroll_to_item(picker.highlight);
+        match key {
+            "up" | "down" | "pageup" | "pagedown" => {
+                let delta = if matches!(key, "up" | "down") {
+                    1
+                } else {
+                    FORWARD_HOST_ROWS
+                };
+                picker.highlight = if matches!(key, "down" | "pagedown") {
+                    picker.highlight.saturating_add(delta).min(last)
+                } else {
+                    picker.highlight.saturating_sub(delta).min(last)
+                };
+                picker
+                    .scroll
+                    .scroll_to_item(picker.highlight, ScrollStrategy::Center);
             }
-            "up" => {
-                picker.highlight = picker.highlight.saturating_sub(1).min(last);
-                picker.scroll.scroll_to_item(picker.highlight);
-            }
-            "enter" => {
+            "enter" if !event.is_held => {
                 if let Some(id) = candidates.get(picker.highlight.min(last)).copied() {
                     self.pick_forward_host(id, window, cx);
                 }
             }
-            "escape" => self.close_forward_host_picker(window, cx),
-            _ => return,
+            "escape" | "tab" => self.close_forward_host_picker(window, cx),
+            _ => {}
         }
         cx.stop_propagation();
         cx.notify();
@@ -370,7 +440,7 @@ impl ShelluneView {
         Some((
             picker.search.read(cx).text().to_owned(),
             picker.highlight,
-            self.forward_host_candidates(cx).len(),
+            self.forward_host_candidates().len(),
         ))
     }
 
@@ -488,88 +558,128 @@ impl ShelluneView {
                 }))
             })
             .child(trigger)
-            .children(self.forward_host_picker_card(editor, cx))
+            .children(self.forward_host_picker_card(editor.host, cx))
     }
 
     /// The open through-host picker: its search field over the hosts it narrows.
     fn forward_host_picker_card(
         &self,
-        editor: &ForwardEditor,
+        selected: Option<HostId>,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         let picker = self.forward_host_picker.as_ref()?;
         let metrics = self.metrics();
         let ux = copy::ux();
-        let candidates = self.forward_host_candidates(cx);
+        let candidates = self.forward_host_candidates();
         let marked = picker.highlight.min(candidates.len().saturating_sub(1));
         let row_height = metrics.control_height();
-        let mut list = div()
-            .id("forwards.host.options")
+        let weak = cx.entity().downgrade();
+        let route = candidates
+            .get(marked)
+            .and_then(|id| self.book.host(*id))
+            .map(|host| self.forward_route_detail(host, "forwards.host.route"));
+        let count = candidates.len();
+        let list = div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .h(row_height * count.min(FORWARD_HOST_ROWS))
             .debug_selector(|| "forwards.host.options".to_owned())
-            .flex()
-            .flex_col()
-            .max_h(row_height * FORWARD_HOST_ROWS)
-            .overflow_y_scroll()
-            .track_scroll(&picker.scroll);
-        for (index, id) in candidates.iter().copied().enumerate() {
-            let Some(host) = self.book.host(id) else {
-                continue;
-            };
-            let marked_row = index == marked;
-            let chosen = editor.host == Some(id);
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("forwards.host.option.{index}")))
-                    .debug_selector(move || format!("forwards.host.option.{index}"))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .h(row_height)
-                    .px(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::SMALL))
-                    .cursor_pointer()
-                    .tooltip(components::tooltip(self.saved_ssh_target(host)))
-                    .when(marked_row, |row| {
-                        row.bg(theme::swatch(palette::SURFACE_SELECTED))
+            .when(count != 0, |el| {
+                el.child(
+                    gpui::uniform_list("forwards.host.list", count, move |range, _, cx| {
+                        weak.update(cx, |view, cx| {
+                            range
+                                .filter_map(|index| {
+                                    let id = *candidates.get(index)?;
+                                    let host = view.book.host(id)?;
+                                    let marked_row = index == marked;
+                                    let chosen = selected == Some(id);
+                                    let hover = theme::swatch(palette::SURFACE_HOVER);
+                                    Some(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "forwards.host.option.{index}"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("forwards.host.option.{index}")
+                                            })
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap(metrics.scale(spacing::TIGHT))
+                                            .w_full()
+                                            .h(row_height)
+                                            .px(metrics.scale(spacing::TIGHT))
+                                            .rounded(px(radius::SMALL))
+                                            .cursor_pointer()
+                                            .tooltip(components::tooltip(
+                                                view.saved_ssh_target(host),
+                                            ))
+                                            .when(marked_row, |row| {
+                                                row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                                            })
+                                            .when(!marked_row, |row| {
+                                                row.hover(move |style| style.bg(hover))
+                                            })
+                                            .child(icons::icon(
+                                                if chosen { Icon::Check } else { Icon::Server },
+                                                metrics.small_icon_size(),
+                                                theme::swatch(if chosen || marked_row {
+                                                    palette::ACCENT
+                                                } else {
+                                                    palette::TEXT_MUTED
+                                                }),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .max_w(metrics.scale(FORWARD_HOST_NAME_MAX))
+                                                    .truncate()
+                                                    .text_size(metrics.label_size())
+                                                    .text_color(theme::swatch(
+                                                        palette::TEXT_PRIMARY,
+                                                    ))
+                                                    .child(SharedString::from(
+                                                        view.saved_ssh_name(host),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(
+                                                        crate::app::terminal::monospace_family(),
+                                                    )
+                                                    .text_size(metrics.caption_size())
+                                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                                    .debug_selector(move || {
+                                                        format!("forwards.host.endpoint.{index}")
+                                                    })
+                                                    .child(SharedString::from(ssh_address(host))),
+                                            )
+                                            .on_click(cx.listener(
+                                                move |view, _event, window, cx| {
+                                                    view.pick_forward_host(id, window, cx);
+                                                },
+                                            )),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
                     })
-                    .when(!marked_row, |row| row.hover(move |style| style.bg(hover)))
-                    .child(icons::icon(
-                        if chosen { Icon::Check } else { Icon::Server },
-                        metrics.small_icon_size(),
-                        theme::swatch(if chosen || marked_row {
-                            palette::ACCENT
-                        } else {
-                            palette::TEXT_MUTED
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(metrics.scale(FORWARD_HOST_NAME_MAX))
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(self.saved_ssh_name(host))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(crate::app::terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(move || format!("forwards.host.endpoint.{index}"))
-                            .child(SharedString::from(ssh_address(host))),
-                    )
-                    .on_click(cx.listener(move |view, _event, window, cx| {
-                        view.pick_forward_host(id, window, cx);
-                    })),
-            );
-        }
-        let none = candidates.is_empty().then(|| {
+                    .track_scroll(picker.scroll.clone())
+                    .size_full(),
+                )
+                .child(crate::app::scrollbar::for_list(
+                    "forwards.host.scrollbar",
+                    &picker.scroll,
+                ))
+            });
+        let none = (count == 0).then(|| {
             div()
                 .debug_selector(|| "forwards.host.none".to_owned())
                 .px(metrics.scale(spacing::TIGHT))
@@ -593,12 +703,7 @@ impl ShelluneView {
                         .child(picker.search.clone()),
                 )
                 .child(list)
-                .children(
-                    candidates
-                        .get(marked)
-                        .and_then(|id| self.book.host(*id))
-                        .map(|host| self.forward_route_detail(host, "forwards.host.route")),
-                )
+                .children(route)
                 .children(none),
         )
     }
@@ -628,6 +733,7 @@ impl ShelluneView {
         target_port: &str,
         cx: &mut Context<Self>,
     ) {
+        self.mark_forward_issue(None, cx);
         self.forward_label.update(cx, |field, cx| {
             field.set_text(label, cx);
         });
@@ -664,6 +770,51 @@ impl ShelluneView {
         cx.notify();
     }
 
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_rule_list(&mut self, deleting: bool, cx: &mut Context<Self>) {
+        let mut book = self.forwards.book().clone();
+        for i in 0..60 {
+            let host = &self.book.hosts()[i % self.book.hosts().len()];
+            let rule = ForwardRule::local(
+                host.id(),
+                shellune_core::Endpoint::loopback(12500 + i as u16).expect("fixture port"),
+                shellune_core::Endpoint::new("db.primary.internal", 5432)
+                    .expect("fixture destination"),
+            )
+            .with_label(Some(format!("Analytics {:02}", i + 1)))
+            .with_auto_start(i % 2 == 0);
+            book.insert(rule).expect("fixture rule");
+        }
+        self.forwards.replace_book(book);
+        self.forwards.set_scope(ForwardScope::All);
+        self.sync_forward_section();
+        if deleting && let Some(rule) = self.forwards.book().rules().first() {
+            self.ask_forward(rule.id(), ForwardConfirm::Delete, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_forward_draft(&mut self, invalid: bool, cx: &mut Context<Self>) {
+        self.fill_forward_fields(
+            "Analytics · Postgres",
+            "127.0.0.1",
+            if invalid { "65536" } else { "15432" },
+            "analytics.internal",
+            "5432",
+            cx,
+        );
+        if invalid
+            && let Some(editor) = self.forwards.editor()
+            && let Err(issue) = self.forward_route(editor, cx)
+        {
+            self.mark_forward_issue(Some(issue), cx);
+            self.forwards
+                .fail_editor(issue.message(self.workspace.locale()).to_owned());
+        }
+        cx.notify();
+    }
+
     fn report_forward_action_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.forwards.note_action_error(error.clone());
         let message = copy::fill(copy::ux().fwd_action_failed, &[("reason", &error)]);
@@ -671,6 +822,14 @@ impl ShelluneView {
     }
 
     fn save_forward_inner(&mut self, cx: &mut Context<Self>) -> Option<ForwardId> {
+        let editor = self.forwards.editor()?;
+        if let Err(issue) = self.forward_route(editor, cx) {
+            let message = issue.message(self.workspace.locale());
+            self.mark_forward_issue(Some(issue), cx);
+            self.forwards.fail_editor(message.to_owned());
+            cx.notify();
+            return None;
+        }
         let label = self.forward_label.read(cx).text().to_owned();
         let listen_host = self.forward_listen_host.read(cx).text().to_owned();
         let listen_port = self.forward_listen_port.read(cx).text().to_owned();
@@ -748,21 +907,12 @@ impl ShelluneView {
                 return;
             }
         };
-        let running = self
-            .forwards
-            .rows()
-            .into_iter()
-            .find(|row| row.rule.id() == id)
-            .and_then(|row| match row.phase {
-                ForwardPhase::Listening { session, .. }
-                | ForwardPhase::Starting { session, .. } => Some(session),
-                _ => None,
-            });
+        let running = self.forwards.phase_for(id).is_active();
         if let Err(error) = self.write_forwards_file(&book) {
             // Only a tunnel that is listening or starting keeps running; a rule that
             // was idle is just still saved.
             let strings = copy::ux_for(self.workspace.locale());
-            let template = if running.is_some() {
+            let template = if running {
                 strings.fwd_delete_unsaved
             } else {
                 strings.fwd_delete_unsaved_idle
@@ -772,189 +922,9 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        if let Some(session) = running {
-            let _ = self.forwards.send(session, ForwardCommand::Stop { id });
-        }
         self.forwards.adopt(book);
         self.sync_forward_section();
         self.note_data_changed(cx);
-        cx.notify();
-    }
-
-    pub(super) fn start_forward(&mut self, id: ForwardId, cx: &mut Context<Self>) {
-        self.forwards.clear_action_error();
-        let host = self.forwards.book().rule(id).map(ForwardRule::host);
-        let connected = host.and_then(|host| self.carrier_for_host(host));
-        match self.forwards.prepare_start(id, connected) {
-            Ok(ForwardStart::Exposure { id, .. }) => {
-                // Starting waits for the button that calls `confirm_forward_exposure`.
-                self.pending_exposure = Some(id);
-            }
-            Ok(ForwardStart::Connection { id, host }) => {
-                if let Some(saved) = self.book.host(host).cloned() {
-                    self.open_forward_connection(&saved, id, cx);
-                } else {
-                    self.report_forward_action_error(
-                        format!("host {host} is not saved. Nothing was connected."),
-                        cx,
-                    );
-                }
-            }
-            Ok(ForwardStart::Ready { session, spec }) => {
-                let id = spec.id;
-                if !self.forwards.send(session, ForwardCommand::Start(spec)) {
-                    self.forwards.detach(session);
-                }
-                let _ = id;
-                self.watch_forwards(cx);
-            }
-            Err(error) => self.report_forward_action_error(error, cx),
-        }
-        self.sync_forward_section();
-        cx.notify();
-    }
-
-    /// Starts every inactive rule belonging to `host`.
-    pub(super) fn start_host_forwards(&mut self, host: HostId, cx: &mut Context<Self>) {
-        let ids = self.forwards.startable_ids_for_host(host);
-        if ids.is_empty() {
-            return;
-        }
-        self.forwards.clear_action_error();
-        if self.carrier_for_host(host).is_some() {
-            for id in ids {
-                self.start_forward(id, cx);
-                if self.pending_exposure.is_some() {
-                    break;
-                }
-            }
-            return;
-        }
-        let Some(saved) = self.book.host(host).cloned() else {
-            self.report_forward_action_error(
-                format!("host {host} is not saved. Nothing was connected."),
-                cx,
-            );
-            cx.notify();
-            return;
-        };
-        let mut ready_for_dial = Vec::new();
-        for id in ids {
-            if let Some(rule) = self.forwards.book().rule(id)
-                && rule.needs_exposure_confirmation()
-            {
-                self.pending_exposure = Some(id);
-                cx.notify();
-                return;
-            }
-            ready_for_dial.push(id);
-        }
-        if !ready_for_dial.is_empty() {
-            self.open_forward_connection_many(&saved, ready_for_dial, cx);
-        }
-        self.sync_forward_section();
-        cx.notify();
-    }
-
-    /// Stops every active rule belonging to `host`.
-    pub(super) fn stop_host_forwards(&mut self, host: HostId, cx: &mut Context<Self>) {
-        let ids = self.forwards.active_ids_for_host(host);
-        if ids.is_empty() {
-            return;
-        }
-        self.forwards.clear_action_error();
-        for id in ids {
-            let _ = self.forwards.stop_one(id);
-        }
-        self.sync_forward_section();
-        self.watch_forwards(cx);
-        cx.notify();
-    }
-
-    /// Restarts all rules in the current scope that failed due to SSH carrier disconnect (R10).
-    ///
-    /// Recovers EVERY disconnected host instead of stopping after the first: hosts with a
-    /// live carrier restart their rules immediately, and all hosts needing a new carrier
-    /// receive independent forward-only dial attempts carrying their own `pending_rules`.
-    pub(super) fn restart_dropped_forwards(&mut self, cx: &mut Context<Self>) {
-        let dropped = self.forwards.dropped_rules();
-        if dropped.is_empty() {
-            return;
-        }
-        self.forwards.clear_action_error();
-        let mut by_host: Vec<(HostId, Vec<ForwardId>)> = Vec::new();
-        for rule in dropped {
-            if let Some((_, list)) = by_host.iter_mut().find(|(h, _)| *h == rule.host()) {
-                list.push(rule.id());
-            } else {
-                by_host.push((rule.host(), vec![rule.id()]));
-            }
-        }
-        let mut to_dial: Vec<(HostConfig, Vec<ForwardId>)> = Vec::new();
-        let mut restarted_now = 0usize;
-        let mut missing_hosts = 0usize;
-        for (host, ids) in by_host {
-            if self.carrier_for_host(host).is_some() {
-                for id in ids {
-                    self.start_forward(id, cx);
-                    restarted_now += 1;
-                }
-            } else if let Some(saved) = self.book.host(host).cloned() {
-                to_dial.push((saved, ids));
-            } else {
-                missing_hosts += 1;
-                self.report_forward_action_error(
-                    format!("host {host} is not saved. Nothing was connected."),
-                    cx,
-                );
-            }
-        }
-        let dial_host_count = to_dial.len();
-        for (saved, ids) in to_dial {
-            self.open_forward_connection_many(&saved, ids, cx);
-        }
-        if dial_host_count > 1 {
-            let zh = self.workspace.locale() == crate::app::copy::Locale::Chinese;
-            let summary = if zh {
-                format!(
-                    "已为 {dial_host_count} 台断线主机发起转发恢复{}",
-                    if restarted_now > 0 {
-                        format!("（另有 {restarted_now} 条规则立即重启）")
-                    } else if missing_hosts > 0 {
-                        format!("（{missing_hosts} 台主机未保存）")
-                    } else {
-                        String::new()
-                    }
-                )
-            } else {
-                format!(
-                    "Restarting dropped forwards across {dial_host_count} disconnected hosts{}",
-                    if restarted_now > 0 {
-                        format!(" ({restarted_now} rules restarted immediately)")
-                    } else if missing_hosts > 0 {
-                        format!(" ({missing_hosts} unsaved hosts skipped)")
-                    } else {
-                        String::new()
-                    }
-                )
-            };
-            self.toast(Tone::Accent, summary, None, cx);
-        }
-        self.sync_forward_section();
-        cx.notify();
-    }
-
-    pub(super) fn confirm_forward_exposure(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.pending_exposure.take() else {
-            return;
-        };
-        self.forwards.confirm_exposure(id);
-        self.start_forward(id, cx);
-    }
-
-    pub(super) fn cancel_forward_exposure(&mut self, cx: &mut Context<Self>) {
-        self.pending_exposure = None;
-        self.forwards.cancel_exposure();
         cx.notify();
     }
 
@@ -963,35 +933,6 @@ impl ShelluneView {
         self.sync_forward_section();
         self.watch_forwards(cx);
         cx.notify();
-    }
-
-    /// Dials a shell-less connection for one saved rule.
-    ///
-    /// The flag is set before the form can dial, so a host that already has
-    /// credentials does not open a terminal on the way.
-    fn open_forward_connection(
-        &mut self,
-        host: &HostConfig,
-        id: ForwardId,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_forward_connection_many(host, vec![id], cx);
-    }
-
-    /// Dials a shell-less connection for one or more saved rules on the same host (R10).
-    ///
-    /// Parks any previously focused form first (preserving its own per-attempt forward
-    /// metadata) and scopes the pending rules to `host.id()` so concurrent multi-host
-    /// recovery never overwrites another host's pending rules.
-    fn open_forward_connection_many(
-        &mut self,
-        host: &HostConfig,
-        ids: Vec<ForwardId>,
-        cx: &mut Context<Self>,
-    ) {
-        self.park_focused_form();
-        self.active_forward_dial = Some((host.id(), ids));
-        self.open_remote_after_park(host, cx);
     }
 
     /// Stops only the rules this session carries.
@@ -1093,54 +1034,8 @@ impl ShelluneView {
         changed
     }
 
-    /// Starts rules that were waiting for this pure-forward connection (R10).
-    pub(super) fn start_pending_forwards_for(
-        &mut self,
-        session: SessionId,
-        pending: Vec<ForwardId>,
-        cx: &mut Context<Self>,
-    ) {
-        for id in pending {
-            let Some(rule) = self.forwards.book().rule(id).cloned() else {
-                continue;
-            };
-            // A record, a nested gateway or the rule's through-host may
-            // have changed while authentication was in progress.
-            if self
-                .workspace
-                .session(session)
-                .and_then(|live| self.current_ssh_route(rule.host(), live))
-                .is_none()
-            {
-                let words = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
-                self.report_forward_action_error(words.host_route_changed.to_owned(), cx);
-                continue;
-            }
-            // Exposure was already accepted before this connection was dialled.
-            // Re-arm it: the first confirmation was spent when the dial was chosen.
-            if rule.needs_exposure_confirmation() {
-                self.forwards.confirm_exposure(id);
-            }
-            match self.forwards.prepare_start(id, Some(session)) {
-                Ok(ForwardStart::Ready { session, spec }) => {
-                    let _ = self.forwards.send(session, ForwardCommand::Start(spec));
-                }
-                Ok(ForwardStart::Exposure { id, .. }) => {
-                    self.pending_exposure = Some(id);
-                }
-                Ok(ForwardStart::Connection { .. }) | Err(_) => {}
-            }
-        }
-        self.watch_forwards(cx);
-        self.sync_forward_section();
-    }
-
-    /// Starts every saved rule for `host_id` that opted into auto-start once an
-    /// SSH connection has verified the host key and authenticated (R6).
-    ///
-    /// Non-loopback bindings still require explicit exposure confirmation and
-    /// are never bound silently; individual start failures remain isolated to
-    /// their rule and never disrupt the main SSH terminal.
+    /// Start opted-in loopback rules on a new SSH session. Public listeners
+    /// always require a separate, interactive review.
     pub(super) fn auto_start_forwards_for_session(
         &mut self,
         session: SessionId,
@@ -1189,723 +1084,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The port-forwarding dialog's content: the form when one is open, the
-    /// search/filter bar, batch controls, and one card per saved tunnel (with
-    /// stop/delete/exposure confirmation rendered directly beneath its target row).
-    pub(super) fn forward_rows(&self, list: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let mut list = list;
-        if let Some(error) = self.forwards.load_error() {
-            list = list.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "forwards.load".to_owned())
-                    .child(SharedString::from(error.to_owned())),
-            );
-        }
-        // A file that could not be read holds saving back; the list offers to read
-        // it again (R7).
-        if let Some(banner) = self.data_guard_banner("forwards.guard", cx) {
-            list = list.child(banner);
-        }
-        if let Some(error) = self.forwards.action_error() {
-            list = list.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "forwards.action_error".to_owned())
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(error.to_owned())),
-                    )
-                    .child(
-                        components::icon_button("×", metrics)
-                            .id("forwards.action_error.dismiss")
-                            .debug_selector(|| "forwards.action_error.dismiss".to_owned())
-                            .on_click(cx.listener(|view, _event, _window, cx| {
-                                view.forwards.clear_action_error();
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        if let Some(editor) = self.forwards.editor().cloned() {
-            return list.child(self.forward_form(&editor, cx));
-        }
-
-        let all_saved = self.forwards.book().rules();
-        let no_hosts = self.book.hosts().is_empty();
-        if all_saved.is_empty() && self.pending_exposure.is_none() {
-            // The shared empty state: what a tunnel is and the one way to make one
-            // (R6). With no host there is nothing to tunnel through, so it says that
-            // and offers nothing.
-            let action = (!no_hosts).then(|| {
-                self.icon_text_button(
-                    SharedString::from("forwards.new"),
-                    Icon::Plus,
-                    ux.fwd_new,
-                    Variant::Primary,
-                    cx,
-                    |view, cx| view.open_forward_editor(cx),
-                )
-                .h(metrics.control_height())
-                .into_any_element()
-            });
-            return list.child(
-                components::empty_state(
-                    Icon::Forward,
-                    ux.fwd_empty_title,
-                    Some(SharedString::from(if no_hosts {
-                        ux.fwd_no_hosts
-                    } else {
-                        ux.fwd_empty_body
-                    })),
-                    action,
-                    metrics,
-                )
-                .debug_selector(|| "forwards.empty".to_owned()),
-            );
-        }
-
-        // Top toolbar: search input + New tunnel button.
-        let mut toolbar = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(metrics.scale(FORWARD_SEARCH_MIN_WIDTH))
-                    .debug_selector(|| "forwards.search".to_owned())
-                    .child(self.forward_search.clone()),
-            );
-        let dropped_count = self.forwards.dropped_rules().len();
-        if dropped_count > 0 {
-            toolbar = toolbar.child(
-                self.icon_text_button(
-                    SharedString::from("forwards.restart_dropped"),
-                    Icon::Refresh,
-                    copy::fill(
-                        ux.fwd_restart_dropped,
-                        &[("count", &dropped_count.to_string())],
-                    ),
-                    Variant::Secondary,
-                    cx,
-                    |view, cx| view.restart_dropped_forwards(cx),
-                )
-                .h(metrics.control_height()),
-            );
-        }
-        if !no_hosts {
-            toolbar = toolbar.child(
-                self.icon_text_button(
-                    SharedString::from("forwards.new"),
-                    Icon::Plus,
-                    ux.fwd_new,
-                    Variant::Primary,
-                    cx,
-                    |view, cx| view.open_forward_editor(cx),
-                )
-                .h(metrics.control_height()),
-            );
-        }
-        list = list.child(toolbar);
-
-        // Status filter segments + host filter chips + per-host Start all / Stop all.
-        let active_status = self.forwards.status_filter();
-        let mut status_bar =
-            components::segmented(metrics).debug_selector(|| "forwards.filters.status".to_owned());
-        for filter in ForwardStatusFilter::ALL {
-            let (selector, label) = match filter {
-                ForwardStatusFilter::All => ("forwards.filter.all", ux.fwd_filter_all),
-                ForwardStatusFilter::Active => ("forwards.filter.active", ux.fwd_filter_active),
-                ForwardStatusFilter::Inactive => {
-                    ("forwards.filter.inactive", ux.fwd_filter_inactive)
-                }
-                ForwardStatusFilter::Failed => ("forwards.filter.failed", ux.fwd_filter_failed),
-            };
-            let selected = active_status == filter;
-            status_bar = status_bar.child(
-                components::segment(label, selected, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.forwards.set_status_filter(filter);
-                        cx.notify();
-                    })),
-            );
-        }
-
-        // Distinct hosts present in saved rules, preserving order.
-        let mut rule_hosts: Vec<HostId> = Vec::new();
-        for rule in all_saved {
-            if !rule_hosts.contains(&rule.host()) {
-                rule_hosts.push(rule.host());
-            }
-        }
-        let target_batch_host = match self.forwards.scope() {
-            ForwardScope::Host(id) => Some(id),
-            ForwardScope::All if rule_hosts.len() == 1 => rule_hosts.first().copied(),
-            ForwardScope::All => None,
-        };
-
-        let mut filters_left = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(status_bar);
-
-        // Host scope chips when rules span multiple hosts (or when scoped to one host).
-        if rule_hosts.len() > 1 || matches!(self.forwards.scope(), ForwardScope::Host(_)) {
-            let mut host_bar = components::segmented(metrics)
-                .flex_wrap()
-                .debug_selector(|| "forwards.filters.host".to_owned());
-            let all_selected = self.forwards.scope() == ForwardScope::All;
-            host_bar = host_bar.child(
-                components::segment(ux.fwd_filter_all_hosts, all_selected, metrics)
-                    .id("forwards.host_filter.all")
-                    .debug_selector(|| "forwards.host_filter.all".to_owned())
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.forwards.set_scope(ForwardScope::All);
-                        cx.notify();
-                    })),
-            );
-            for (h_index, host_id) in rule_hosts.iter().copied().enumerate() {
-                let name = self
-                    .book
-                    .host(host_id)
-                    .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
-                let selected = self.forwards.scope() == ForwardScope::Host(host_id);
-                host_bar = host_bar.child(
-                    components::segment(name, selected, metrics)
-                        .id(SharedString::from(format!(
-                            "forwards.host_filter.{h_index}"
-                        )))
-                        .debug_selector(move || format!("forwards.host_filter.{h_index}"))
-                        .on_click(cx.listener(move |view, _event, _window, cx| {
-                            view.forwards.set_scope(ForwardScope::Host(host_id));
-                            cx.notify();
-                        })),
-                );
-            }
-            filters_left = filters_left.child(host_bar);
-        }
-
-        let mut filter_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(filters_left);
-
-        if let Some(host_id) = target_batch_host {
-            let has_startable = !self.forwards.startable_ids_for_host(host_id).is_empty();
-            let has_active = !self.forwards.active_ids_for_host(host_id).is_empty();
-            if has_startable || has_active {
-                let mut batch_actions = div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF));
-                if has_startable {
-                    batch_actions = batch_actions.child(
-                        self.icon_text_button(
-                            SharedString::from("forwards.host.start_all"),
-                            Icon::Play,
-                            ux.fwd_start_all,
-                            Variant::Secondary,
-                            cx,
-                            move |view, cx| view.start_host_forwards(host_id, cx),
-                        )
-                        .h(metrics.compact_control_height()),
-                    );
-                }
-                if has_active {
-                    batch_actions = batch_actions.child(
-                        self.icon_text_button(
-                            SharedString::from("forwards.host.stop_all"),
-                            Icon::Stop,
-                            ux.fwd_stop_all,
-                            Variant::Ghost,
-                            cx,
-                            move |view, cx| {
-                                view.forward_stop_all_confirm = Some(host_id);
-                                view.forward_confirm = None;
-                                cx.notify();
-                            },
-                        )
-                        .h(metrics.compact_control_height()),
-                    );
-                }
-                filter_row = filter_row.child(batch_actions);
-            }
-        }
-        list = list.child(filter_row);
-        if let Some(confirm_host) = self.forward_stop_all_confirm {
-            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-            let host_label = self
-                .book
-                .host(confirm_host)
-                .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .p(metrics.space(spacing::SNUG))
-                    .rounded(metrics.radius_medium())
-                    .border_1()
-                    .border_color(theme::swatch(palette::DANGER))
-                    .bg(theme::swatch(palette::DANGER_TINT))
-                    .debug_selector(|| "forwards.stop_all.confirm".to_owned())
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(metrics.label_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(copy::fill(
-                                wb.fwd_stop_all_confirm_title,
-                                &[("host", &host_label)],
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(wb.fwd_stop_all_confirm_body),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .child(
-                                components::compact_button(
-                                    ux.fwd_cancel,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id("forwards.stop_all.no")
-                                .debug_selector(|| "forwards.stop_all.no".to_owned())
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.forward_stop_all_confirm = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                components::compact_button(
-                                    ux.fwd_stop_all,
-                                    Variant::Danger,
-                                    metrics,
-                                )
-                                .id("forwards.stop_all.yes")
-                                .debug_selector(|| "forwards.stop_all.yes".to_owned())
-                                .on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        view.forward_stop_all_confirm = None;
-                                        view.stop_host_forwards(confirm_host, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            );
-        }
-
-        let query = self.forward_search.read(cx).text().trim().to_lowercase();
-        let rows: Vec<_> = self
-            .forwards
-            .rows()
-            .into_iter()
-            .filter(|row| active_status.matches(&row.phase))
-            .filter(|row| {
-                if query.is_empty() {
-                    return true;
-                }
-                let host_name = self
-                    .book
-                    .host(row.rule.host())
-                    .map(HostConfig::name)
-                    .unwrap_or("");
-                let host_addr = self
-                    .book
-                    .host(row.rule.host())
-                    .map(HostConfig::address)
-                    .unwrap_or("");
-                let listen = displayed_listen(&row.rule, &row.phase);
-                let target = row
-                    .rule
-                    .target()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "SOCKS".to_owned());
-                let kind_text = kind_label(row.rule.kind(), strings);
-                row.rule
-                    .label()
-                    .is_some_and(|label| label.to_lowercase().contains(&query))
-                    || host_name.to_lowercase().contains(&query)
-                    || host_addr.to_lowercase().contains(&query)
-                    || listen.to_lowercase().contains(&query)
-                    || target.to_lowercase().contains(&query)
-                    || kind_text.to_lowercase().contains(&query)
-                    || row.rule.kind().label().contains(&query)
-            })
-            .collect();
-
-        // Fallback banners when the target rule of a pending exposure/confirm is not in the visible rows.
-        let exposure_in_rows = self
-            .pending_exposure
-            .is_some_and(|id| rows.iter().any(|row| row.rule.id() == id));
-        if let Some(id) = self.pending_exposure
-            && !exposure_in_rows
-        {
-            list = list.child(self.exposure_question(id, cx));
-        }
-        let confirm_in_rows = self
-            .forward_confirm
-            .is_some_and(|(id, _)| rows.iter().any(|row| row.rule.id() == id));
-        if let Some((id, question)) = self.forward_confirm
-            && !confirm_in_rows
-        {
-            list = list.child(self.forward_question(id, question, cx));
-        }
-
-        if rows.is_empty() {
-            let clear_action = Some(
-                self.text_button(
-                    SharedString::from("forwards.clear_filters"),
-                    ux.fwd_clear_filters,
-                    Variant::Secondary,
-                    cx,
-                    |view, cx| {
-                        view.forward_search
-                            .update(cx, |field, cx| field.set_text("", cx));
-                        view.forwards.set_status_filter(ForwardStatusFilter::All);
-                        view.forwards.set_scope(ForwardScope::All);
-                        cx.notify();
-                    },
-                )
-                .h(metrics.control_height())
-                .into_any_element(),
-            );
-            return list.child(
-                components::empty_state(
-                    Icon::Search,
-                    ux.fwd_filtered_empty_title,
-                    Some(SharedString::from(ux.fwd_filtered_empty_body)),
-                    clear_action,
-                    metrics,
-                )
-                .debug_selector(|| "forwards.filtered_empty".to_owned()),
-            );
-        }
-
-        let faults = self
-            .forwards
-            .book()
-            .faults(|host| self.book.host(host).is_some());
-        for (index, row) in rows.into_iter().enumerate() {
-            let id = row.rule.id();
-            let host_name = self
-                .book
-                .host(row.rule.host())
-                .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
-            let kind = kind_label(row.rule.kind(), strings);
-            let listen = displayed_listen(&row.rule, &row.phase);
-            let target = row
-                .rule
-                .target()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "SOCKS".to_owned());
-            let (status, tone, detail) = phase_text(&row.phase, row.attempt.as_ref(), strings);
-            let active = row.phase.is_active();
-            let listening = matches!(row.phase, ForwardPhase::Listening { .. });
-            let fault = faults.iter().find_map(|fault| match fault {
-                ForwardFault::MissingHost { rule, host, .. } if *rule == id => Some(copy::fill(
-                    ux.fwd_missing_host,
-                    &[("rule", &id.to_string()), ("host", &host.to_string())],
-                )),
-                _ => None,
-            });
-            let icon_tone = if fault.is_some() {
-                Tone::Danger
-            } else {
-                match row.phase {
-                    ForwardPhase::Listening { .. } => Tone::Positive,
-                    ForwardPhase::Starting { .. } => Tone::Warning,
-                    ForwardPhase::Failed { .. } => Tone::Danger,
-                    ForwardPhase::Saved => Tone::Accent,
-                    ForwardPhase::Stopped => Tone::Neutral,
-                }
-            };
-            // Which side each endpoint is on is part of what a tunnel is: a local
-            // forward listens here and reaches through the server, a remote one is the
-            // other way round. Naming the sides makes the same "8080 -> 5432" text mean
-            // the right thing in both rows (R6).
-            let mapping = match row.rule.kind() {
-                ForwardKind::Local => format!(
-                    "{} {listen}  \u{2192}  {} {target}",
-                    ux.fwd_here, ux.fwd_there
-                ),
-                ForwardKind::Remote => format!(
-                    "{} {listen}  \u{2192}  {} {target}",
-                    ux.fwd_there, ux.fwd_here
-                ),
-                ForwardKind::Dynamic => format!("{} {listen} · SOCKS", ux.fwd_here),
-            };
-            let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-            let auto_start = row.rule.auto_start();
-            let stats_text = listening.then(|| {
-                let stats = row.stats.unwrap_or_default();
-                let conns = copy::fill(
-                    ops.forward_stats_conns,
-                    &[("count", &stats.active_connections.to_string())],
-                );
-                let tx = format_forward_bytes(stats.tx_bytes);
-                let rx = format_forward_bytes(stats.rx_bytes);
-                let traffic = copy::fill(ops.forward_stats_traffic, &[("tx", &tx), ("rx", &rx)]);
-                format!("{conns} · {traffic}")
-            });
-            let title_row = if let Some(label) = row.rule.label() {
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .text_size(metrics.body_size())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(move || format!("forwards.label.{index}"))
-                            .child(SharedString::from(label.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(format!("{kind} · {host_name}"))),
-                    )
-                    .child(
-                        components::chip(status, tone, metrics).when(listening, move |chip| {
-                            chip.debug_selector(move || format!("forwards.listening.{index}"))
-                        }),
-                    )
-                    .when(auto_start, |row| {
-                        row.child(
-                            components::chip(ops.forward_auto_start_badge, Tone::Accent, metrics)
-                                .debug_selector(move || {
-                                    format!("forwards.auto_start_badge.{index}")
-                                }),
-                        )
-                    })
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .text_size(metrics.body_size())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(format!("{kind} · {host_name}"))),
-                    )
-                    .child(
-                        components::chip(status, tone, metrics).when(listening, move |chip| {
-                            chip.debug_selector(move || format!("forwards.listening.{index}"))
-                        }),
-                    )
-                    .when(auto_start, |row| {
-                        row.child(
-                            components::chip(ops.forward_auto_start_badge, Tone::Accent, metrics)
-                                .debug_selector(move || {
-                                    format!("forwards.auto_start_badge.{index}")
-                                }),
-                        )
-                    })
-            };
-            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-            let (bound_host, bound_port) = match &row.phase {
-                ForwardPhase::Listening { host, port, .. } => (host.as_str(), *port),
-                _ => (row.rule.listen().host(), row.rule.listen().port().get()),
-            };
-            let local_browser_url = if row.rule.kind() == ForwardKind::Local && active {
-                crate::app::path_open::local_forward_browser_url(bound_host, bound_port)
-            } else {
-                None
-            };
-            let ssh_l_cmd = if row.rule.kind() == ForwardKind::Local && active {
-                ssh_local_forward_command(
-                    &row.rule,
-                    self.book.host(row.rule.host()),
-                    bound_host,
-                    bound_port,
-                )
-            } else {
-                None
-            };
-            let mut row_actions = div()
-                .flex()
-                .flex_none()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.space(spacing::HALF))
-                .child(
-                    self.icon_text_button(
-                        SharedString::from(format!("forwards.start.{index}")),
-                        if active { Icon::Stop } else { Icon::Play },
-                        if active {
-                            strings.forward_stop
-                        } else {
-                            strings.forward_start
-                        },
-                        if active {
-                            Variant::Secondary
-                        } else {
-                            Variant::Primary
-                        },
-                        cx,
-                        move |view, cx| {
-                            if active {
-                                view.stop_forward(id, cx);
-                            } else {
-                                view.start_forward(id, cx);
-                            }
-                        },
-                    )
-                    .mr(metrics.space(spacing::HAIRLINE)),
-                );
-            if let Some(url) = local_browser_url {
-                row_actions = row_actions.child(self.row_icon_button(
-                    SharedString::from(format!("forwards.open_browser.{index}")),
-                    Icon::Globe,
-                    wb.fwd_open_browser,
-                    false,
-                    cx,
-                    move |view, cx| view.open_local_forward_in_browser(&url, cx),
-                ));
-            }
-            if let Some(cmd) = ssh_l_cmd {
-                row_actions = row_actions.child(self.row_icon_button(
-                    SharedString::from(format!("forwards.copy_ssh.{index}")),
-                    Icon::Terminal,
-                    wb.fwd_copy_ssh_l,
-                    false,
-                    cx,
-                    move |view, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                        let wb = copy::workbench_ux::workbench_ux_for(view.workspace.locale());
-                        view.toast(Tone::Positive, wb.fwd_copied_ssh_l.to_owned(), None, cx);
-                    },
-                ));
-            }
-            row_actions = row_actions
-                .child(self.row_icon_button(
-                    SharedString::from(format!("forwards.edit.{index}")),
-                    Icon::Pencil,
-                    strings.forward_edit,
-                    false,
-                    cx,
-                    move |view, cx| view.edit_forward(id, cx),
-                ))
-                .child(self.row_icon_button(
-                    SharedString::from(format!("forwards.copy.{index}")),
-                    Icon::Copy,
-                    ux.fwd_more,
-                    false,
-                    cx,
-                    move |view, cx| view.copy_forward(id, cx),
-                ))
-                .child(self.row_icon_button(
-                    SharedString::from(format!("forwards.delete.{index}")),
-                    Icon::Trash,
-                    strings.forward_delete,
-                    true,
-                    cx,
-                    move |view, cx| view.ask_forward(id, ForwardConfirm::Delete, cx),
-                ));
-
-            list = list.child(
-                // A tunnel is one row of the shared list kind, so the list reads like
-                // every other list of saved things (R6, ADR-2).
-                // The row wraps: when the dialog is too narrow for the words and the
-                // commands (the minimum window at 200% text), the commands take a line
-                // of their own under the words instead of drawing over them.
-                components::list_row_frame(ControlState::Resting, metrics)
-                    .flex_wrap()
-                    .debug_selector(move || format!("forwards.row.{index}"))
-                    .child(components::leading_icon(Icon::Forward, icon_tone, metrics))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.space(spacing::HALF))
-                            .child(title_row)
-                            .child(
-                                components::copy_on_click(
-                                    div()
-                                        .truncate()
-                                        .font_family(crate::app::terminal::monospace_family())
-                                        .text_size(metrics.label_size())
-                                        .text_color(theme::swatch(palette::TEXT_SECONDARY)),
-                                    listen.clone(),
-                                )
-                                .child(SharedString::from(mapping)),
-                            )
-                            .children(stats_text.map(|stats| {
-                                div()
-                                    .font_family(crate::app::terminal::monospace_family())
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .debug_selector(move || format!("forwards.stats.{index}"))
-                                    .child(SharedString::from(stats))
-                            }))
-                            .children(detail.map(|detail| {
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(Tone::Danger.text())
-                                    .child(SharedString::from(detail))
-                            }))
-                            .children(fault.map(|message| {
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(Tone::Danger.text())
-                                    .debug_selector(move || format!("forwards.fault.{index}"))
-                                    .child(SharedString::from(message))
-                            })),
-                    )
-                    .child(row_actions),
-            );
-            // Render exposure or stop/delete confirmation directly below the target row
-            // so it stays in view regardless of scroll position.
-            if self.pending_exposure == Some(id) {
-                list = list.child(self.exposure_question(id, cx));
-            }
-            if let Some((confirm_id, question)) = self.forward_confirm
-                && confirm_id == id
-            {
-                list = list.child(self.forward_question(id, question, cx));
-            }
-        }
-        list
-    }
-
-    /// Puts a saved rule into the listening phase and returns the link's commands.
-    ///
-    /// The rule is inserted when it is not already in the book. Nothing is bound.
     fn open_local_forward_in_browser(&mut self, url: &str, cx: &mut Context<Self>) {
         // Double-check the URL scheme/host so only validated local http:// URLs are opened.
         if !(url.starts_with("http://127.") || url.starts_with("http://[::1]:")) {
@@ -1928,6 +1106,8 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn forward_stop_all_confirm_for_test(&self) -> Option<HostId> {
         self.forward_stop_all_confirm
+            .as_ref()
+            .map(|request| request.host)
     }
 
     #[cfg(test)]
@@ -1983,6 +1163,8 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn forward_confirm_for_test(&self) -> Option<(ForwardId, ForwardConfirm)> {
         self.forward_confirm
+            .as_ref()
+            .map(|request| (request.rule.id(), request.action))
     }
 
     /// The kind the open tunnel form has chosen, for a test.
@@ -2082,87 +1264,6 @@ impl ShelluneView {
         self.forwards.scope()
     }
 
-    /// Number of forward rules matching the current scope, status filter, and search query, for a test.
-    #[cfg(test)]
-    pub fn forward_visible_count_for_test(&self, cx: &App) -> usize {
-        let active_status = self.forwards.status_filter();
-        let query = self.forward_search.read(cx).text().trim().to_lowercase();
-        let strings = self.strings();
-        self.forwards
-            .rows()
-            .into_iter()
-            .filter(|row| active_status.matches(&row.phase))
-            .filter(|row| {
-                if query.is_empty() {
-                    return true;
-                }
-                let host_name = self
-                    .book
-                    .host(row.rule.host())
-                    .map(HostConfig::name)
-                    .unwrap_or("");
-                let host_addr = self
-                    .book
-                    .host(row.rule.host())
-                    .map(HostConfig::address)
-                    .unwrap_or("");
-                let listen = displayed_listen(&row.rule, &row.phase);
-                let target = row
-                    .rule
-                    .target()
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| "SOCKS".to_owned());
-                let kind_text = kind_label(row.rule.kind(), strings);
-                row.rule
-                    .label()
-                    .is_some_and(|label| label.to_lowercase().contains(&query))
-                    || host_name.to_lowercase().contains(&query)
-                    || host_addr.to_lowercase().contains(&query)
-                    || listen.to_lowercase().contains(&query)
-                    || target.to_lowercase().contains(&query)
-                    || kind_text.to_lowercase().contains(&query)
-                    || row.rule.kind().label().contains(&query)
-            })
-            .count()
-    }
-
-    /// Asks before a stop or a delete, without doing anything yet (R6).
-    ///
-    /// One click on a row used to close a listener or remove a rule. Both end something
-    /// the user can see, so both are asked about, and the question names the tunnel, the
-    /// side its port is on and what the answer will do.
-    pub(super) fn ask_forward(
-        &mut self,
-        id: ForwardId,
-        question: ForwardConfirm,
-        cx: &mut Context<Self>,
-    ) {
-        self.forward_stop_all_confirm = None;
-        self.forward_confirm = Some((id, question));
-        cx.notify();
-    }
-
-    /// Puts the question away without stopping or deleting anything.
-    pub(super) fn cancel_forward_confirm(&mut self, cx: &mut Context<Self>) {
-        let cleared_row = self.forward_confirm.take().is_some();
-        let cleared_stop_all = self.forward_stop_all_confirm.take().is_some();
-        if cleared_row || cleared_stop_all {
-            cx.notify();
-        }
-    }
-
-    /// Carries out the action the question asked about.
-    pub(super) fn confirm_forward(&mut self, cx: &mut Context<Self>) {
-        let Some((id, question)) = self.forward_confirm.take() else {
-            return;
-        };
-        match question {
-            ForwardConfirm::Delete => self.delete_forward(id, cx),
-        }
-        cx.notify();
-    }
-
-    /// The question before a stop or a delete: what it is, and what the answer does.
     fn forward_question(
         &self,
         id: ForwardId,
@@ -2177,24 +1278,16 @@ impl ShelluneView {
             // nothing left to name.
             return div();
         };
-        let listen = self
-            .forwards
-            .rows()
-            .into_iter()
-            .find(|row| row.rule.id() == id)
-            .map(|row| {
-                let active = row.phase.is_active();
-                (displayed_listen(&row.rule, &row.phase), active)
-            })
-            .unwrap_or_else(|| (rule.listen().to_string(), false));
+        let phase = self.forwards.phase_for(id);
+        let listen = displayed_listen(rule, phase);
         let host_name = self
             .book
             .host(rule.host())
             .map_or_else(|| "?".to_owned(), |host| self.saved_ssh_name(host));
         let endpoint = match rule.kind() {
-            ForwardKind::Local => format!("{} {}", ux.fwd_here, listen.0),
-            ForwardKind::Remote => format!("{} {}", ux.fwd_there, listen.0),
-            ForwardKind::Dynamic => format!("{} {} (SOCKS)", ux.fwd_here, listen.0),
+            ForwardKind::Local => format!("{} {}", ux.fwd_here, listen),
+            ForwardKind::Remote => format!("{} {}", ux.fwd_there, listen),
+            ForwardKind::Dynamic => format!("{} {} (SOCKS)", ux.fwd_here, listen),
         };
         let (title, body, confirm_label, confirm_variant) = match question {
             ForwardConfirm::Delete => {
@@ -2203,7 +1296,7 @@ impl ShelluneView {
                     kind_label(rule.kind(), strings),
                     host_name
                 );
-                let running = if listen.1 {
+                let running = if phase.is_active() {
                     ux.fwd_delete_running
                 } else {
                     ux.fwd_delete_saved
@@ -2252,30 +1345,48 @@ impl ShelluneView {
                         confirm_label,
                         confirm_variant,
                         cx,
-                        |view, cx| view.confirm_forward(cx),
+                        move |view, cx| view.confirm_forward(id, cx),
                     )),
             )
     }
-    fn exposure_question(&self, id: ForwardId, cx: &mut Context<Self>) -> gpui::Div {
+    fn exposure_question(&self, review: &StartReview, cx: &mut Context<Self>) -> gpui::Div {
         let metrics = self.metrics();
         let strings = self.strings();
-        let listen = self
-            .forwards
-            .book()
-            .rule(id)
-            .map(|rule| rule.listen().to_string())
-            .unwrap_or_default();
-        let body = self
-            .forwards
-            .book()
-            .rule(id)
-            .map(|rule| match rule.listen().bind_exposure() {
-                BindExposure::AllInterfaces => strings.forward_exposure_all,
-                _ => strings.forward_exposure_named,
-            })
-            .unwrap_or(strings.forward_exposure_named);
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let rule = review.rule();
+        let id = rule.id();
+        let listen = rule.listen();
+        let body = match listen.bind_exposure() {
+            BindExposure::AllInterfaces => strings.forward_exposure_all,
+            _ => strings.forward_exposure_named,
+        };
+        let (n, total, batch_size) = review.progress();
+        let progress = copy::fill(
+            wb.fwd_exposure_progress,
+            &[
+                ("step", &n.to_string()),
+                ("steps", &total.to_string()),
+                ("count", &batch_size.to_string()),
+            ],
+        );
+        let confirm = if n < total {
+            wb.fwd_continue_review
+        } else if batch_size > 1 {
+            wb.fwd_confirm_batch
+        } else {
+            strings.forward_exposure_confirm
+        };
         components::inline_form(Tone::Warning, metrics)
             .debug_selector(|| "forwards.exposure".to_owned())
+            .when(batch_size > 1, |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "forwards.exposure.progress".to_owned())
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(progress),
+                )
+            })
             .child(components::form_heading(
                 Tone::Warning,
                 Icon::Globe,
@@ -2304,289 +1415,16 @@ impl ShelluneView {
                     ))
                     .child(self.text_button(
                         SharedString::from("forwards.exposure.confirm"),
-                        strings.forward_exposure_confirm,
+                        confirm,
                         Variant::Danger,
                         cx,
-                        |view, cx| view.confirm_forward_exposure(cx),
+                        move |view, cx| view.confirm_forward_exposure(id, cx),
                     )),
             )
     }
-
-    /// The tunnel form: what kind, through which host, what to listen on and where
-    /// it leads, with a sentence that says what the result will do.
-    fn forward_form(&self, editor: &ForwardEditor, cx: &mut Context<Self>) -> gpui::Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let kinds = [
-            ForwardKind::Local,
-            ForwardKind::Remote,
-            ForwardKind::Dynamic,
-        ];
-        let kind_control = self.segments(
-            "forwards.kind",
-            kinds
-                .iter()
-                .map(|kind| (kind_label(*kind, strings).to_owned(), *kind == editor.kind))
-                .collect(),
-            cx,
-            move |view, index, cx| {
-                if let Some(editor) = view.forwards.editor_mut() {
-                    editor.kind = kinds[index];
-                }
-                cx.notify();
-            },
-        );
-        // A searchable list instead of one segment per host: a book of any size fits
-        // the form (ADR-7).
-        let host_control = self.forward_host_control(editor, cx);
-        let hint = match editor.kind {
-            ForwardKind::Local => ux.fwd_kind_local_hint,
-            ForwardKind::Remote => ux.fwd_kind_remote_hint,
-            ForwardKind::Dynamic => ux.fwd_kind_dynamic_hint,
-        };
-        let (listen_label, target_label) = match editor.kind {
-            ForwardKind::Remote => (ux.fwd_listen_remote, ux.fwd_target_local),
-            _ => (ux.fwd_listen_local, ux.fwd_target_remote),
-        };
-        let host = editor.host.and_then(|id| self.book.host(id));
-        let host_name = host.map(HostConfig::name).unwrap_or("—").to_owned();
-
-        let field_label = |text: &'static str| components::form_label(text, metrics);
-        let pair = |label: &'static str,
-                    address: gpui::Entity<crate::app::text_field::TextField>,
-                    port: gpui::Entity<crate::app::text_field::TextField>,
-                    selector: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(metrics.scale(spacing::NARROW))
-                .debug_selector(move || selector.to_owned())
-                .child(field_label(label))
-                .child(
-                    div()
-                        .flex()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .child(div().flex_1().min_w_0().child(address))
-                        .child(
-                            div()
-                                .w(metrics.scale(FORWARD_PORT_WIDTH))
-                                .flex_none()
-                                .child(port),
-                        ),
-                )
-        };
-
-        let listen_text = format!(
-            "{}:{}",
-            self.field_text_or(&self.forward_listen_host, "127.0.0.1", cx),
-            self.field_text_or(&self.forward_listen_port, "8080", cx)
-        );
-        let target_text = format!(
-            "{}:{}",
-            self.field_text_or(&self.forward_target_host, "db.internal", cx),
-            self.field_text_or(&self.forward_target_port, "5432", cx)
-        );
-        let preview = copy::fill(
-            match editor.kind {
-                ForwardKind::Local => ux.fwd_preview_local,
-                ForwardKind::Remote => ux.fwd_preview_remote,
-                ForwardKind::Dynamic => ux.fwd_preview_dynamic,
-            },
-            &[
-                ("listen", &listen_text),
-                ("target", &target_text),
-                ("host", &host_name),
-            ],
-        );
-
-        // The tunnel form is the drawer's inline form (ADR-7): paired fields sit side
-        // by side on desktop drawers so the preview and footer stay visible without
-        // clipping, and wrap cleanly to single columns in narrow windows.
-        let mut form = components::inline_form(Tone::Accent, metrics)
-            .gap(metrics.scale(spacing::SNUG))
-            .p(metrics.scale(spacing::SNUG))
-            .debug_selector(|| "forwards.form".to_owned())
-            .child(components::form_heading(
-                Tone::Accent,
-                Icon::Forward,
-                if editor.id.is_some() {
-                    ux.fwd_edit
-                } else {
-                    ux.fwd_new
-                },
-                metrics,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .child(field_label(ux.fwd_type))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(kind_control)
-                            .child({
-                                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(
-                                    self.workspace.locale(),
-                                );
-                                components::checkbox(
-                                    "forwards.auto_start",
-                                    ops.forward_auto_start_label,
-                                    editor.auto_start,
-                                    metrics,
-                                )
-                                .debug_selector(|| "forwards.auto_start".to_owned())
-                                .tooltip(components::tooltip(ops.forward_auto_start_hint))
-                                .on_click(cx.listener(
-                                    |view, _event, _window, cx| {
-                                        if let Some(editor) = view.forwards.editor_mut() {
-                                            editor.auto_start = !editor.auto_start;
-                                        }
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(hint),
-                    ),
-            )
-            .child(
-                components::form_row(metrics)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.scale(spacing::NARROW))
-                            .child(field_label(ux.fwd_through))
-                            .child(host_control),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.scale(spacing::NARROW))
-                            .debug_selector(|| "forwards.label".to_owned())
-                            .child(field_label(ux.fwd_label))
-                            .child(self.forward_label.clone()),
-                    ),
-            );
-        let listen_field = pair(
-            listen_label,
-            self.forward_listen_host.clone(),
-            self.forward_listen_port.clone(),
-            "forwards.listen",
-        )
-        .flex_1()
-        .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN));
-        if editor.kind != ForwardKind::Dynamic {
-            let target_field = pair(
-                target_label,
-                self.forward_target_host.clone(),
-                self.forward_target_port.clone(),
-                "forwards.target",
-            )
-            .flex_1()
-            .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN));
-            form = form.child(
-                components::form_row(metrics)
-                    .child(listen_field)
-                    .child(target_field),
-            );
-        } else {
-            form = form.child(listen_field);
-        }
-        form = form.child(
-            components::banner(Tone::Accent, metrics)
-                .debug_selector(|| "forwards.preview".to_owned())
-                .text_size(metrics.label_size())
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(SharedString::from(preview))
-                .children(
-                    host.map(|host| self.forward_route_detail(host, "forwards.preview.route")),
-                ),
-        );
-        if let Some(error) = &editor.error {
-            form = form.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "forwards.error".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(error.clone())),
-            );
-        }
-        form.child(
-            div()
-                .flex()
-                .justify_end()
-                .flex_wrap()
-                .gap(metrics.scale(spacing::TIGHT))
-                .child(
-                    self.text_button(
-                        SharedString::from("forwards.form.close"),
-                        ux.fwd_cancel,
-                        Variant::Ghost,
-                        cx,
-                        |view, cx| {
-                            view.forwards.close_editor();
-                            cx.notify();
-                        },
-                    )
-                    .h(metrics.control_height()),
-                )
-                .child(
-                    self.text_button(
-                        SharedString::from("forwards.save"),
-                        strings.forward_save,
-                        Variant::Secondary,
-                        cx,
-                        |view, cx| view.save_forward(cx),
-                    )
-                    .h(metrics.control_height()),
-                )
-                .child(
-                    self.icon_text_button(
-                        SharedString::from("forwards.save_start"),
-                        Icon::Play,
-                        ux.fwd_save_and_start,
-                        Variant::Primary,
-                        cx,
-                        |view, cx| view.save_and_start_forward(cx),
-                    )
-                    .h(metrics.control_height()),
-                ),
-        )
-    }
-
-    /// A field's text, or the example it shows while empty.
-    fn field_text_or(
-        &self,
-        field: &gpui::Entity<crate::app::text_field::TextField>,
-        example: &str,
-        cx: &Context<Self>,
-    ) -> String {
-        let text = field.read(cx).text().trim().to_owned();
-        if text.is_empty() {
-            example.to_owned()
-        } else {
-            text
-        }
-    }
 }
 
-fn displayed_listen(rule: &ForwardRule, phase: &ForwardPhase) -> String {
+pub(super) fn displayed_listen(rule: &ForwardRule, phase: &ForwardPhase) -> String {
     match phase {
         ForwardPhase::Listening { host, port, .. } => {
             if host.contains(':') {
@@ -2615,7 +1453,7 @@ fn format_forward_bytes(bytes: u64) -> String {
     }
 }
 
-fn kind_label(kind: ForwardKind, _strings: &Strings) -> &'static str {
+pub(super) fn kind_label(kind: ForwardKind, _strings: &Strings) -> &'static str {
     let ux = copy::ux();
     match kind {
         ForwardKind::Local => ux.fwd_kind_local,

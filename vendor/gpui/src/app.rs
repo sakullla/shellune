@@ -140,6 +140,16 @@ impl Application {
         ))
     }
 
+    /// Run the native macOS event loop for hidden windows without joining the Dock.
+    #[cfg(all(target_os = "macos", feature = "offscreen"))]
+    pub fn offscreen() -> Self {
+        Self(App::new_app(
+            Rc::new(crate::MacPlatform::offscreen()),
+            Arc::new(()),
+            Arc::new(NullHttpClient),
+        ))
+    }
+
     /// Build an app in headless mode. This prevents opening windows,
     /// but makes it possible to run an application in an context like
     /// SSH, where GUI applications are not allowed.

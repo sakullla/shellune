@@ -134,11 +134,25 @@ fn five_sessions_of_one_client_are_one_group_that_unfolds_and_revokes(cx: &mut T
             view.mcp_token_for_test().expect("token"),
         )
     });
-    for _ in 0..5 {
+    for _ in 0..4 {
         mcp_initialize_session(cx, port, &token);
     }
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+
+    // A fifth session arrives between pressing and releasing Revoke all.
+    // The new group must not inherit the press from the old group.
+    let action = "settings.mcp.clients.group.0.revoke_all";
+    scroll_fully_into_view(cx, "settings.scroll", action);
+    let at = bounds_of(cx, action).center();
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    mcp_initialize_session(cx, port, &token);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(bounds_of(cx, action).contains(&at));
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).mcp_active_session_count_for_test()),
@@ -186,6 +200,70 @@ fn five_sessions_of_one_client_are_one_group_that_unfolds_and_revokes(cx: &mut T
         0
     );
     assert!(cx.debug_bounds("settings.mcp.clients.empty").is_some());
+}
+
+#[gpui::test]
+fn changing_client_membership_retires_the_focused_revoke_all_and_preserves_single_targets(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-client-keys");
+    let (view, cx) = running_mcp_settings(cx, &dir);
+    let (port, token) = cx.update(|_, app| {
+        let v = view.read(app);
+        (
+            v.mcp_bound_port_for_test().unwrap(),
+            v.mcp_token_for_test().unwrap(),
+        )
+    });
+    let connect = |cx: &mut VisualTestContext| {
+        mcp_initialize_session(cx, port, &token);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    for _ in 0..5 {
+        connect(cx);
+    }
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.mcp_focus_stop_for_test(McpStop::TestEndpoint, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Clients));
+    let outer = bounds_of(cx, "settings.scroll");
+    assert!(outer.contains(&bounds_of(cx, "settings.mcp.clients.group.0.toggle").center()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings.mcp.clients.row.4").is_some());
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Clients));
+    connect(cx);
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Advanced));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).mcp_active_session_count_for_test()),
+        6
+    );
+
+    // Shift+Tab reaches the last visible action, scrolling both the client
+    // list and the settings viewport before the user confirms it.
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Clients));
+    let list = bounds_of(cx, "settings.mcp.clients.list");
+    let last = bounds_of(cx, "settings.mcp.clients.revoke.5");
+    assert!(outer.contains(&last.center()) && list.contains(&last.center()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).mcp_active_session_count_for_test()),
+        5
+    );
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Advanced));
+    cx.update(|_, app| view.update(app, |v, cx| v.set_mcp_enabled(false, cx)));
 }
 
 /// Asserts the client drop-down and the segmented controls beside it share one line.
@@ -272,6 +350,11 @@ fn the_client_row_is_one_line_at_1120_and_the_preview_copies_what_is_selected(
         })
         .expect("a running server has a preview");
     let text = bounds_of(cx, "settings.mcp.preset.preview.text");
+    assert_inside_bounds(
+        text,
+        bounds_of(cx, "settings.mcp.preset.preview"),
+        "the entire config, including its closing braces",
+    );
     let from = point(text.left() + px(1.0), text.top() + px(4.0));
     let to = point(text.right() - px(8.0), text.top() + px(40.0));
     cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
@@ -609,53 +692,12 @@ impl LoopbackExternalMcpServer {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let calls_bg = Arc::clone(&calls);
         std::thread::spawn(move || {
-            use std::io::{Read as _, Write as _};
+            use std::io::Write as _;
             while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                        let mut raw = Vec::new();
-                        let mut chunk = [0u8; 4096];
-                        let mut header_end = None;
-                        let mut content_len = 0usize;
-                        loop {
-                            if let Some(end) = header_end
-                                && raw.len() >= end + content_len
-                            {
-                                break;
-                            }
-                            match stream.read(&mut chunk) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    raw.extend_from_slice(&chunk[..n]);
-                                    if header_end.is_none()
-                                        && let Some(pos) =
-                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
-                                    {
-                                        let head = String::from_utf8_lossy(&raw[..pos]);
-                                        content_len = head
-                                            .lines()
-                                            .find_map(|line| {
-                                                let (k, v) = line.split_once(':')?;
-                                                k.trim()
-                                                    .eq_ignore_ascii_case("content-length")
-                                                    .then(|| v.trim().parse::<usize>().ok())
-                                                    .flatten()
-                                            })
-                                            .unwrap_or(0);
-                                        header_end = Some(pos + 4);
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        let (head, body) = match header_end {
-                            Some(end) => (
-                                String::from_utf8_lossy(&raw[..end.saturating_sub(4)]).into_owned(),
-                                String::from_utf8_lossy(raw.get(end..).unwrap_or_default())
-                                    .into_owned(),
-                            ),
-                            None => (String::from_utf8_lossy(&raw).into_owned(), String::new()),
+                        let Some((head, body)) = read_loopback_mcp_request(&mut stream) else {
+                            continue;
                         };
                         let auth_ok = expected_auth.is_empty()
                             || head.lines().any(|line| {
@@ -744,6 +786,48 @@ impl LoopbackExternalMcpServer {
 impl Drop for LoopbackExternalMcpServer {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A Vault write and a real loopback handshake complete independently of
+/// GPUI's test clock. Pump both until discovery settles or the common deadline
+/// expires, and report which phase stopped without printing credentials.
+#[track_caller]
+fn wait_for_external_mcp(
+    view: &Entity<ShelluneView>,
+    cx: &mut VisualTestContext,
+    id: shellune_core::ExternalMcpServerId,
+    expect_error: bool,
+) {
+    use crate::app::mcp_client::ExternalMcpServerStatus as Status;
+    let mut status = None;
+    wait_for(|| {
+        cx.run_until_parked();
+        status = cx.update(|_, app| view.read(app).ext_mcp_status_for_test(id));
+        matches!(
+            status,
+            Some(Status::Connected { .. } | Status::Error { .. })
+        )
+    });
+    let phase = match status {
+        None => "waiting for the Vault write",
+        Some(Status::Disabled) => "disabled",
+        Some(Status::Disconnected) => "disconnected",
+        Some(Status::VaultLocked) => "Vault locked",
+        Some(Status::Connecting) => "connecting",
+        Some(Status::Connected { .. }) => "connected",
+        Some(Status::Error { .. }) => "error",
+    };
+    if expect_error {
+        assert!(
+            matches!(status, Some(Status::Error { .. })),
+            "expected an isolated error, got {phase}"
+        );
+    } else {
+        assert!(
+            matches!(status, Some(Status::Connected { .. })),
+            "expected successful tool discovery, got {phase}"
+        );
     }
 }
 
@@ -945,24 +1029,7 @@ fn t7_monitor_read_only_mcp_tools_and_external_mcp_client_settings_and_isolation
     });
 
     // Wait for Vault save + loopback HTTP handshake + tools/list discovery.
-    let mut connected = false;
-    for _ in 0..80 {
-        cx.run_until_parked();
-        if cx.update(|_, app| {
-            matches!(
-                view.read(app).ext_mcp_status_for_test(http_id),
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected { .. })
-            )
-        }) {
-            connected = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    assert!(
-        connected,
-        "Streamable HTTP external MCP server must connect using Vault v5 secret"
-    );
+    wait_for_external_mcp(&view, cx, http_id, false);
 
     // Verify mcp_clients.json on disk contains key name ONLY and ZERO plaintext secret!
     let clients_json =
@@ -1015,24 +1082,7 @@ fn t7_monitor_read_only_mcp_tools_and_external_mcp_client_settings_and_isolation
                 .expect("upsert bad stdio")
         })
     });
-    let mut errored = false;
-    for _ in 0..80 {
-        cx.run_until_parked();
-        if cx.update(|_, app| {
-            matches!(
-                view.read(app).ext_mcp_status_for_test(bad_id),
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Error { .. })
-            )
-        }) {
-            errored = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    assert!(
-        errored,
-        "broken stdio server must transition to isolated Error state"
-    );
+    wait_for_external_mcp(&view, cx, bad_id, true);
     redraw(cx);
     assert!(
         cx.debug_bounds("settings.ext_mcp.server.1.reconnect")
@@ -1134,24 +1184,7 @@ fn t7_enabled_external_mcp_server_auto_reconnects_on_startup_and_vault_locked_sh
     cx.run_until_parked();
 
     // Wait for `Auto HTTP` to connect automatically without any manual user click!
-    let mut auto_connected = false;
-    for _ in 0..80 {
-        cx.run_until_parked();
-        if cx.update(|_, app| {
-            matches!(
-                view.read(app).ext_mcp_status_for_test(auto_id),
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected { .. })
-            )
-        }) {
-            auto_connected = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    assert!(
-        auto_connected,
-        "enabled external MCP server must auto-connect on startup"
-    );
+    wait_for_external_mcp(&view, cx, auto_id, false);
     assert_eq!(
         cx.update(|_, app| view.read(app).ext_mcp_active_tool_names_for_test()),
         vec!["mcp__auto_http__query_incidents"]
@@ -1188,4 +1221,1096 @@ fn t7_enabled_external_mcp_server_auto_reconnects_on_startup_and_vault_locked_sh
         cx.debug_bounds("settings.ext_mcp.server.error").is_none(),
         "VaultLocked external MCP server must NOT render generic Error callout"
     );
+}
+
+#[gpui::test]
+fn an_approval_before_window_registration_can_be_shown_and_rejected(cx: &mut TestAppContext) {
+    let dir = TempDir::new("mcp-unregistered-approval");
+    let view = cx.new(|cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            dir.store(),
+            Arc::new(shellune_storage::MemorySecrets::new()),
+        )
+    });
+    let (pending, mut call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "Release".into(),
+            scope: "global".into(),
+            tags: Vec::new(),
+            body: "Review the rollout".into(),
+        },
+        120,
+    );
+    let id = pending.request_id();
+    view.update(cx, |view, cx| {
+        assert!(view.window_id_for_test().is_none());
+        view.mcp_push_approval_for_test(pending, cx);
+        assert_eq!(view.mcp_front_approval_id_for_test(), Some(id));
+    });
+    cx.run_until_parked();
+    assert!(mcp_injected_decision(&mut call).is_none());
+    view.update(cx, |view, cx| view.mcp_deny_request(id, cx));
+    assert!(matches!(
+        mcp_injected_decision(&mut call),
+        Some(Ok(shellune_mcp::ApprovalDecision::Denied { .. }))
+    ));
+}
+
+#[gpui::test]
+fn long_approval_review_keeps_decisions_visible_and_restarts_each_request_at_the_top(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    let note = |title: &str| shellune_mcp::ApprovalOperation::CreateNote {
+        title: title.into(),
+        scope: "global".into(),
+        tags: Vec::new(),
+        body: "Review this line before deciding.\n".repeat(70),
+    };
+    let (first, mut first_call) = mcp_injected_approval(note("First note"), 120);
+    let (second, mut second_call) = mcp_injected_approval(note("Next note"), 120);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_approval_for_test(first, cx);
+            view.mcp_push_approval_for_test(second, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f6");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalDeny));
+    cx.simulate_keystrokes("shift-tab shift-tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalExpand));
+    let body = bounds_of(cx, "mcp.approval.body");
+    assert!(body.contains(&bounds_of(cx, "mcp.approval.expand").center()));
+    cx.simulate_keystrokes("enter tab tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalDeny));
+    let content = bounds_of(cx, "mcp.approval.content");
+    let footer = bounds_of(cx, "mcp.approval.footer");
+    assert!(content.size.height > body.size.height * 2.);
+    assert!(body.bottom() <= footer.top());
+    assert_fits_inside(footer, design_window(), "approval decisions");
+    cx.simulate_keystrokes("pagedown");
+    cx.run_until_parked();
+    assert!(bounds_of(cx, "mcp.approval.content").top() < content.top());
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    let visible = bounds_of(cx, "mcp.approval.body");
+    let end = bounds_of(cx, "mcp.approval.content").bottom();
+    assert!(end <= visible.bottom() + px(1.) && end > visible.top());
+    assert_eq!(bounds_of(cx, "mcp.approval.footer"), footer);
+
+    click(cx, "mcp.approval.next");
+    let top = bounds_of(cx, "mcp.approval.full_target");
+    assert!(bounds_of(cx, "mcp.approval.body").contains(&top.center()));
+    assert!(cx.debug_bounds("mcp.approval.content.folded").is_some());
+    click(cx, "mcp.approval.deny_menu");
+    click(cx, "mcp.approval.deny_menu.option.0");
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalDenyReason));
+    let reason = bounds_of(cx, "mcp.approval.deny_reason");
+    let visible = bounds_of(cx, "mcp.approval.body");
+    assert!(reason.top() >= visible.top() && reason.bottom() <= visible.bottom() + px(1.));
+    assert!(mcp_injected_decision(&mut first_call).is_none());
+    assert!(mcp_injected_decision(&mut second_call).is_none());
+}
+
+#[gpui::test]
+fn keyboard_reset_restores_the_original_payload_without_deciding(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    let original = "Review the rollout";
+    let (pending, mut call) = mcp_injected_approval(
+        shellune_mcp::ApprovalOperation::CreateNote {
+            title: "Release".into(),
+            scope: "global".into(),
+            tags: Vec::new(),
+            body: original.into(),
+        },
+        120,
+    );
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_approval_for_test(pending, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("f6 shift-tab shift-tab shift-tab enter");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalEditInput));
+    cx.simulate_input(" updated");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mcp.approval.edited").is_some());
+    cx.simulate_keystrokes("shift-tab shift-tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalReset));
+    let reset = bounds_of(cx, "mcp.approval.edit_reset");
+    assert!(bounds_of(cx, "mcp.approval.body").contains(&reset.center()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalEdit));
+    assert!(cx.debug_bounds("mcp.approval.edited").is_none());
+    assert!(cx.debug_bounds("mcp.approval.edit_reset").is_none());
+    cx.simulate_keystrokes("tab enter");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::ApprovalCopy));
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(original)
+    );
+    assert!(mcp_injected_decision(&mut call).is_none());
+}
+
+fn external_mcp_settings<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+) -> (Entity<ShelluneView>, &'a mut VisualTestContext) {
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, dir, &secrets, Destination::Settings);
+    cx.simulate_resize(design_window());
+    cx.run_until_parked();
+    click(cx, "settings.category.external-mcp");
+    (view, cx)
+}
+
+fn press_setting(cx: &mut VisualTestContext, selector: &'static str) {
+    scroll_wholly_into_view(cx, "settings.scroll", selector);
+    click(cx, selector);
+    redraw(cx);
+}
+
+#[gpui::test]
+fn external_mcp_long_list_edit_focus_draft_and_return_position(cx: &mut TestAppContext) {
+    let dir = TempDir::new("external-mcp-long-editor");
+    let (view, cx) = external_mcp_settings(cx, &dir);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            for i in 0..10 {
+                let server = shellune_storage::ExternalMcpServerConfig::new(
+                    format!("Service {i}"),
+                    shellune_storage::ExternalMcpTransport::Stdio {
+                        command: "not-executed".into(),
+                        args: vec!["O'Reilly".into(), "/a b".into()],
+                        cwd: None,
+                        env_keys: vec![],
+                    },
+                );
+                view.ext_mcp_upsert_server_for_test(server, None, cx)
+                    .unwrap();
+            }
+            view.set_capture_locale(Locale::Chinese, cx);
+        })
+    });
+    cx.run_until_parked();
+    let header = bounds_of(cx, "settings.ext_mcp.header");
+    assert!(
+        header.size.height < px(92.),
+        "header words should not stack vertically: {header:?}"
+    );
+    press_setting(cx, "settings.ext_mcp.server.9.edit");
+    let scroller = bounds_of(cx, "settings.scroll");
+    assert!(scroller.contains(&bounds_of(cx, "settings.ext_mcp.editor.name").center()));
+    assert!(cx.debug_bounds("settings.ext_mcp.add").is_none());
+    assert!(cx.debug_bounds("settings.ext_mcp.server.9.edit").is_none());
+    cx.update(|window, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        let name = editor.name.read(app);
+        assert!(editor.id.is_some());
+        assert_eq!(name.text(), "Service 9");
+        assert!(name.focus_handle().is_focused(window));
+        assert_eq!(
+            crate::app::mcp_client::parse_stdio_args(editor.args.read(app).text()),
+            ["O'Reilly", "/a b"]
+        );
+    });
+    for selector in [
+        "settings.ext_mcp.editor.header",
+        "settings.ext_mcp.editor.secrets_header",
+    ] {
+        let header = bounds_of(cx, selector);
+        assert!(
+            header.size.height < px(84.),
+            "unexpected vertical header {selector}: {header:?}"
+        );
+    }
+    let card = bounds_of(cx, "settings.card.ext-mcp-clients");
+    for selector in [
+        "settings.ext_mcp.editor.name",
+        "settings.ext_mcp.editor.timeout",
+        "settings.ext_mcp.editor.transport.http",
+        "settings.ext_mcp.editor.args",
+        "settings.ext_mcp.editor.add_secret",
+        "settings.ext_mcp.editor.grant.always",
+        "settings.ext_mcp.editor.save",
+    ] {
+        let field = bounds_of(cx, selector);
+        assert!(
+            field.left() >= card.left() && field.right() <= card.right() + px(0.5),
+            "{selector} outside {card:?}: {field:?}"
+        );
+    }
+    cx.simulate_input(" draft");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.update(|window, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        assert!(
+            editor
+                .timeout_secs
+                .read(app)
+                .focus_handle()
+                .is_focused(window)
+        );
+        assert_eq!(editor.name.read(app).text(), "Service 9 draft");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(scroller.contains(&bounds_of(cx, "settings.ext_mcp.editor.keep").center()));
+    cx.simulate_keystrokes("enter");
+    release_key(cx, "enter");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.debug_bounds("settings.ext_mcp.editor.discard").is_none());
+    cx.update(|_, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        assert!(!editor.confirm_discard);
+        assert_eq!(editor.name.read(app).text(), "Service 9 draft");
+    });
+    press_setting(cx, "settings.ext_mcp.editor.cancel");
+    press_setting(cx, "settings.ext_mcp.editor.discard");
+    assert!(cx.debug_bounds("settings.ext_mcp.editor").is_none());
+    assert!(cx.update(|_, app| view.read(app).ext_mcp_editor_for_test().is_none()));
+    assert!(scroller.contains(&bounds_of(cx, "settings.ext_mcp.server.9.edit").center()));
+}
+
+#[gpui::test]
+fn external_mcp_tests_expire_on_edit_or_reopen_and_transports_keep_separate_secrets(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::mcp_client::ExternalMcpTestStatus as TestStatus;
+    let dir = TempDir::new("external-mcp-draft-safety");
+    let (view, cx) = external_mcp_settings(cx, &dir);
+    click(cx, "settings.ext_mcp.add");
+    let old = cx.update(|_, app| view.update(app, |v, _| v.ext_mcp_begin_test().unwrap()));
+    press_setting(cx, "settings.ext_mcp.editor.cancel");
+    click(cx, "settings.ext_mcp.add");
+    let current = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let current = v.ext_mcp_begin_test().unwrap();
+            assert_ne!(current, old);
+            v.ext_mcp_finish_test(old, TestStatus::Succeeded { tool_count: 9 }, cx);
+            assert_eq!(
+                v.ext_mcp_editor_for_test().unwrap().test_status,
+                Some(TestStatus::Running {
+                    generation: current
+                })
+            );
+            current
+        })
+    });
+    cx.simulate_input("Documentation");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ext_mcp_finish_test(current, TestStatus::Succeeded { tool_count: 9 }, cx);
+            assert!(v.ext_mcp_editor_for_test().unwrap().test_status.is_none());
+        })
+    });
+    press_setting(cx, "settings.ext_mcp.editor.transport.http");
+    cx.simulate_input("http://docs.example.invalid/mcp");
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.allow_insecure_http");
+    press_setting(cx, "settings.ext_mcp.editor.add_secret");
+    cx.simulate_input("Authorization");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.simulate_input("sample-sensitive-value");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        assert_eq!(
+            editor.confirmed_http_url.as_deref(),
+            Some("http://docs.example.invalid/mcp")
+        );
+        assert!(editor.secret_rows[0].value.read(app).is_masked());
+    });
+    press_setting(cx, "settings.ext_mcp.editor.transport.stdio");
+    cx.update(|_, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        assert!(editor.secret_rows.is_empty());
+        assert_eq!(editor.other_secret_rows.len(), 1);
+    });
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.editor.secret.0")
+            .is_none()
+    );
+    press_setting(cx, "settings.ext_mcp.editor.transport.http");
+    cx.update(|_, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        let value = editor.secret_rows[0].value.read(app);
+        assert!(value.is_masked());
+        assert_eq!(value.text(), "sample-sensitive-value");
+    });
+    cx.simulate_input("/v2");
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        assert!(editor.confirmed_http_url.is_none());
+    });
+    press_setting(cx, "settings.ext_mcp.editor.save");
+    assert!(cx.debug_bounds("settings.ext_mcp.editor.problem").is_some());
+    cx.update(|window, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        assert!(editor.url.read(app).focus_handle().is_focused(window));
+        assert!(
+            !editor
+                .invalid_field
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("sample-sensitive-value")
+        );
+    });
+    assert!(
+        !dir.path()
+            .join(shellune_storage::MCP_CLIENTS_FILE_NAME)
+            .exists()
+    );
+}
+
+#[gpui::test]
+fn external_mcp_transport_errors_reveal_the_first_invalid_field_without_saving(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("external-mcp-invalid-draft");
+    let (view, cx) = external_mcp_settings(cx, &dir);
+    click(cx, "settings.ext_mcp.add");
+    cx.simulate_input("Documentation");
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.enabled");
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_capture_locale(Locale::Chinese, cx);
+        })
+    });
+    cx.run_until_parked();
+    let invalid = |cx: &mut VisualTestContext, field: &'static str| {
+        press_setting(cx, "settings.ext_mcp.editor.save");
+        let problem = bounds_of(cx, "settings.ext_mcp.editor.problem");
+        assert!(bounds_of(cx, field).contains(&problem.center()));
+        assert!(bounds_of(cx, "settings.scroll").contains(&problem.center()));
+        cx.update(|_, app| {
+            let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+            let (selector, text) = editor.invalid_field.as_ref().unwrap();
+            assert_eq!(selector.as_ref(), field);
+            assert!(!text.contains("test-value"));
+            assert!(editor.problem.is_none());
+        });
+        assert!(
+            !dir.path()
+                .join(shellune_storage::MCP_CLIENTS_FILE_NAME)
+                .exists()
+        );
+    };
+    press_setting(cx, "settings.ext_mcp.editor.command");
+    cx.simulate_input("never-run");
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.args");
+    cx.simulate_input(&"one ".repeat(shellune_storage::MAX_EXTERNAL_MCP_ARGS + 1));
+    cx.run_until_parked();
+    invalid(cx, "settings.ext_mcp.editor.args");
+    press_setting(cx, "settings.ext_mcp.editor.transport.http");
+    cx.simulate_input("https://docs.example.invalid/mcp");
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.add_secret");
+    cx.simulate_input("Authorization:");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.simulate_input("test-value");
+    cx.run_until_parked();
+    invalid(cx, "settings.ext_mcp.editor.secret.0.key");
+    cx.simulate_keystrokes("end backspace");
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.add_secret");
+    cx.simulate_input("authorization");
+    cx.run_until_parked();
+    invalid(cx, "settings.ext_mcp.editor.secret.1.key");
+    assert!(!shellune_storage::VaultStore::at(dir.path()).exists());
+}
+
+#[gpui::test]
+fn external_mcp_probe_leaves_no_record_and_disabled_save_keeps_values_only_in_the_vault(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::mcp_client::{ExternalMcpServerStatus, ExternalMcpTestStatus};
+    let dir = TempDir::new("external-mcp-masked-save");
+    let store = shellune_storage::ExternalMcpClientStore::at(dir.path());
+    let auth = "Bearer loopback-test-only";
+    let endpoint = LoopbackExternalMcpServer::start(auth.to_owned());
+    let (view, cx) = external_mcp_settings(cx, &dir);
+    click(cx, "settings.ext_mcp.add");
+    cx.simulate_input("Documentation");
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.enabled");
+    press_setting(cx, "settings.ext_mcp.editor.transport.http");
+    cx.simulate_input(&endpoint.url);
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.add_secret");
+    cx.simulate_input("Authorization");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    cx.simulate_input(auth);
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.test");
+    assert!(wait_for(|| {
+        cx.run_until_parked();
+        cx.update(|_, app| {
+            let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+            editor.test_status == Some(ExternalMcpTestStatus::Succeeded { tool_count: 1 })
+        })
+    }));
+    assert!(!store.path().exists());
+    assert!(!shellune_storage::VaultStore::at(dir.path()).exists());
+    assert!(endpoint.calls.lock().unwrap().is_empty());
+
+    press_setting(cx, "settings.ext_mcp.editor.save");
+    assert!(wait_for(|| {
+        cx.run_until_parked();
+        cx.update(|_, app| view.read(app).ext_mcp_editor_for_test().is_none())
+    }));
+    let book = store.load().unwrap();
+    assert_eq!(book.servers().len(), 1);
+    let saved = &book.servers()[0];
+    let id = saved.id;
+    assert!(!saved.enabled);
+    assert_eq!(
+        saved.default_grant,
+        shellune_core::tool_policy::ExternalMcpGrant::Ask
+    );
+    assert_eq!(saved.transport.header_keys(), ["Authorization"]);
+    assert!(
+        !std::fs::read_to_string(store.path())
+            .unwrap()
+            .contains(auth)
+    );
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert!(matches!(
+            v.ext_mcp_status_for_test(id),
+            Some(ExternalMcpServerStatus::Disabled)
+        ));
+        assert!(v.ext_mcp_active_tool_names_for_test().is_empty());
+        let record = v.mcp_client_secret(id).unwrap().unwrap();
+        assert_eq!(record.header_value("Authorization").unwrap().expose(), auth);
+    });
+    expire_toasts(cx);
+    press_setting(cx, "settings.ext_mcp.server.0.edit");
+    cx.update(|_, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        let value = editor.secret_rows[0].value.read(app);
+        assert!(value.is_masked() && value.text().is_empty());
+    });
+    let key = "settings.ext_mcp.editor.secret.0.key";
+    scroll_wholly_into_view(cx, "settings.scroll", key);
+    clear_field(cx, key, "Authorization".len());
+    cx.simulate_input("X-Service");
+    cx.run_until_parked();
+    press_setting(cx, "settings.ext_mcp.editor.save");
+    assert!(cx.debug_bounds("settings.ext_mcp.editor.problem").is_some());
+    cx.update(|window, app| {
+        let v = view.read(app);
+        let editor = v.ext_mcp_editor_for_test().unwrap();
+        assert!(
+            editor.secret_rows[0]
+                .value
+                .read(app)
+                .focus_handle()
+                .is_focused(window)
+        );
+        let record = v.mcp_client_secret(id).unwrap().unwrap();
+        assert_eq!(record.header_value("Authorization").unwrap().expose(), auth);
+        assert!(record.header_value("X-Service").is_none());
+    });
+    assert_eq!(store.load().unwrap().get(id), Some(saved));
+    assert!(endpoint.calls.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn missing_external_credentials_block_connect_and_reveal_the_field_on_edit(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("external-mcp-missing-secret");
+    let (view, cx) = external_mcp_settings(cx, &dir);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut server = shellune_storage::ExternalMcpServerConfig::new(
+        "Documentation",
+        shellune_storage::ExternalMcpTransport::StreamableHttp {
+            url: format!("http://{}/mcp", listener.local_addr().unwrap()),
+            allow_insecure_http: false,
+            header_keys: vec!["Authorization".into()],
+        },
+    );
+    server.enabled = true;
+    let id = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ext_mcp_upsert_server_for_test(server, None, cx).unwrap()
+        })
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        cx.update(|_, app| view.read(app).ext_mcp_status_for_test(id)),
+        Some(crate::app::mcp_client::ExternalMcpServerStatus::Error { .. })
+    ));
+    assert!(cx.debug_bounds("settings.ext_mcp.server.error").is_some());
+    press_setting(cx, "settings.ext_mcp.server.0.edit");
+    press_setting(cx, "settings.ext_mcp.editor.test");
+    assert!(cx.debug_bounds("settings.ext_mcp.editor.problem").is_some());
+    cx.update(|window, app| {
+        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
+        assert!(
+            editor.secret_rows[0]
+                .value
+                .read(app)
+                .focus_handle()
+                .is_focused(window)
+        );
+        assert!(editor.test_status.is_none());
+    });
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[gpui::test]
+fn external_mcp_overrides_can_inherit_again_and_failed_removal_keeps_the_client_and_vault(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::tool_policy::ExternalMcpGrant;
+    let dir = TempDir::new("external-mcp-atomic-remove");
+    let (view, cx) = external_mcp_settings(cx, &dir);
+    let auth = "Bearer loopback-auth";
+    let endpoint = LoopbackExternalMcpServer::start(auth.to_owned());
+    let mut server = shellune_storage::ExternalMcpServerConfig::new(
+        "Docs",
+        shellune_storage::ExternalMcpTransport::StreamableHttp {
+            url: endpoint.url.clone(),
+            allow_insecure_http: false,
+            header_keys: vec!["Authorization".into()],
+        },
+    );
+    server.enabled = true;
+    let id = server.id;
+    let mut secret = shellune_storage::VaultMcpClientSecretRecord::default();
+    secret.set_header("Authorization", shellune_core::SecretString::new(auth));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ext_mcp_upsert_server_for_test(server, Some(secret), cx)
+                .unwrap();
+        })
+    });
+    let active = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ext_mcp_active_tool_names_for_test())
+    };
+    wait_for_external_mcp(&view, cx, id, false);
+    let expected_tools = ["mcp__docs__query_incidents"];
+    assert_eq!(active(cx), expected_tools);
+    let store = shellune_storage::ExternalMcpClientStore::at(dir.path());
+    press_setting(cx, "settings.ext_mcp.server.0.tools.toggle");
+    press_setting(cx, "settings.ext_mcp.server.0.tool.0.never");
+    assert!(active(cx).is_empty());
+    press_setting(cx, "settings.ext_mcp.server.0.tool.0.default");
+    assert_eq!(active(cx), expected_tools);
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .tool_overrides
+            .is_empty()
+    );
+    press_setting(cx, "settings.ext_mcp.server.0.grant.never");
+    assert!(active(cx).is_empty());
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .get(id)
+            .unwrap()
+            .grant_for_tool("query_incidents"),
+        ExternalMcpGrant::Never
+    );
+    press_setting(cx, "settings.ext_mcp.server.0.grant.ask");
+    press_setting(cx, "settings.ext_mcp.server.0.remove");
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.0.remove.question")
+            .is_some()
+    );
+    assert_eq!(active(cx), expected_tools);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.0.remove.confirm")
+            .is_none()
+    );
+    press_setting(cx, "settings.ext_mcp.server.0.remove");
+    click(cx, "settings.category.mcp-server");
+    click(cx, "settings.category.external-mcp");
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.0.remove")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.0.remove.confirm")
+            .is_none()
+    );
+    assert_eq!(active(cx), expected_tools);
+    press_setting(cx, "settings.ext_mcp.server.0.remove");
+    // A directory at the file path makes atomic replacement fail on all platforms.
+    let saved_path = dir.path().join("saved.json");
+    std::fs::rename(store.path(), &saved_path).unwrap();
+    std::fs::create_dir(store.path()).unwrap();
+    press_setting(cx, "settings.ext_mcp.server.0.remove.confirm");
+    assert_eq!(active(cx), expected_tools);
+    assert!(
+        cx.debug_bounds("settings.ext_mcp.server.0.remove.cancel")
+            .is_some()
+    );
+    cx.update(|_, app| {
+        let record = view.read(app).mcp_client_secret(id).unwrap().unwrap();
+        assert_eq!(record.header_value("Authorization").unwrap().expose(), auth);
+    });
+    std::fs::remove_dir(store.path()).unwrap();
+    std::fs::rename(saved_path, store.path()).unwrap();
+    expire_toasts(cx);
+    press_setting(cx, "settings.ext_mcp.server.0.remove.confirm");
+    assert!(active(cx).is_empty());
+    assert!(cx.debug_bounds("settings.ext_mcp.empty").is_some());
+    assert!(store.load().unwrap().get(id).is_none());
+    assert!(cx.update(|_, app| view.read(app).mcp_client_secret(id).unwrap().is_none()));
+    assert!(endpoint.calls.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn a_busy_loopback_port_offers_recovery_and_keyboard_retry_restores_configuration(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-retry");
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let store = shellune_storage::McpSettingsStore::at(dir.path());
+    store
+        .save(&shellune_storage::McpSettings::new(false, port))
+        .unwrap();
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.mcp-server");
+    cx.simulate_resize(design_window());
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_capture_locale(Locale::Chinese, cx);
+        })
+    });
+    cx.run_until_parked();
+    press_setting(cx, "settings.mcp.enabled");
+    expire_toasts(cx);
+    assert!(cx.debug_bounds("settings.mcp.error").is_some());
+    assert!(cx.debug_bounds("settings.mcp.retry").is_some());
+    assert!(!cx.update(|_, app| view.read(app).mcp_running()));
+    let stops = cx.update(|_, app| view.read(app).mcp_settings_stops_for_test(app));
+    assert!(!stops.contains(&McpStop::TestEndpoint) && !stops.contains(&McpStop::CopyPreset));
+    press_setting(cx, "settings.mcp.change_port");
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Port));
+    let viewport = bounds_of(cx, "settings.scroll");
+    assert!(viewport.contains(&bounds_of(cx, "settings.mcp.port").center()));
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.mcp_set_approval_timeout(Some(180), cx);
+            v.mcp_focus_stop_for_test(McpStop::Enabled, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings.mcp.error").is_some());
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Retry));
+    assert!(viewport.contains(&bounds_of(cx, "settings.mcp.retry").center()));
+    drop(occupied);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings.mcp.error").is_none());
+    assert!(cx.debug_bounds("settings.mcp.retry").is_none());
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::CopyUrl));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).mcp_bound_port_for_test()),
+        Some(port)
+    );
+    press_setting(cx, "settings.mcp.preset.token_mode.env");
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.mcp_focus_stop_for_test(McpStop::CopyPreset, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    for stop in [McpStop::CopyExport, McpStop::TestEndpoint] {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(mcp_focus(&view, cx), Some(stop));
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::CopyPreset));
+    assert!(wait_for(|| {
+        cx.run_until_parked();
+        cx.debug_bounds("settings.mcp.test_endpoint.result")
+            .is_some()
+    }));
+    press_setting(cx, "settings.mcp.enabled");
+    assert!(!cx.update(|_, app| view.read(app).mcp_running()));
+    let saved = store.load().unwrap();
+    assert!(!saved.enabled);
+    assert_eq!(saved.port, port);
+    assert_eq!(saved.approval_timeout_secs, Some(180));
+}
+
+#[gpui::test]
+fn mcp_numeric_enter_preserves_the_typed_value_and_never_saves_an_invalid_draft(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-enter");
+    let store = shellune_storage::McpSettingsStore::at(dir.path());
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.mcp-server");
+    click(cx, "settings.mcp.advanced");
+    for (selector, input) in [
+        ("settings.mcp.port", "47201"),
+        ("settings.mcp.timeout", "315"),
+    ] {
+        clear_field(cx, selector, 5);
+        cx.simulate_input(input);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+    }
+    let saved = store.load().unwrap();
+    assert!(!saved.enabled);
+    assert_eq!(saved.port, 47201);
+    assert_eq!(saved.approval_timeout_secs, Some(315));
+    for (selector, input, action, field) in [
+        (
+            "settings.mcp.port",
+            "47202",
+            McpStop::PortApply,
+            McpStop::Port,
+        ),
+        (
+            "settings.mcp.timeout",
+            "316",
+            McpStop::TimeoutApply,
+            McpStop::Timeout,
+        ),
+    ] {
+        clear_field(cx, selector, 5);
+        cx.simulate_input(input);
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(mcp_focus(&view, cx), Some(action));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(mcp_focus(&view, cx), Some(field));
+    }
+    let saved = store.load().unwrap();
+    assert_eq!(saved.port, 47202);
+    assert_eq!(saved.approval_timeout_secs, Some(316));
+    expire_toasts(cx);
+    for (selector, invalid_selector, input, stop) in [
+        (
+            "settings.mcp.port",
+            "settings.mcp.port.invalid",
+            "65536",
+            McpStop::Port,
+        ),
+        (
+            "settings.mcp.timeout",
+            "settings.mcp.timeout.invalid",
+            "14",
+            McpStop::Timeout,
+        ),
+    ] {
+        clear_field(cx, selector, 5);
+        cx.simulate_input(input);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        redraw(cx);
+        assert_eq!(mcp_focus(&view, cx), Some(stop));
+        assert!(cx.debug_bounds(invalid_selector).is_some());
+        assert!(cx.debug_bounds("settings.mcp.error").is_none());
+        assert_eq!(store.load().unwrap(), saved);
+        assert!(cx.update(|_, app| view.read(app).toast_entries().is_empty()));
+    }
+}
+
+fn audit_call(caller: &str, denied: bool) -> shellune_mcp::McpAuditEvent {
+    shellune_mcp::McpAuditEvent {
+        id: uuid::Uuid::new_v4(),
+        timestamp_unix: crate::app::remote::now_unix(),
+        caller: caller.to_owned(),
+        tool_name: if denied { "create_note" } else { "list_hosts" }.to_owned(),
+        target_summary: None,
+        outcome: if denied {
+            shellune_mcp::McpAuditOutcome::Denied
+        } else {
+            shellune_mcp::McpAuditOutcome::ReadAllowed
+        },
+        duration_ms: 12,
+        error_summary: None,
+        high_risk: denied,
+    }
+}
+
+#[gpui::test]
+fn a_keyboard_reader_can_reach_both_ends_of_tools_and_recent_activity(cx: &mut TestAppContext) {
+    let dir = TempDir::new("mcp-readable-lists");
+    let (view, cx) = running_mcp_settings(cx, &dir);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_capture_locale(Locale::Chinese, cx);
+            for _ in 0..20 {
+                v.mcp_push_audit_event_for_test(audit_call("Docs", false), cx);
+            }
+        })
+    });
+    cx.run_until_parked();
+    for (toggle, previous, list_stop, list, first, last) in [
+        (
+            "settings.mcp.tools.toggle",
+            McpStop::ManagePermissions,
+            McpStop::ToolsList,
+            "settings.mcp.tools.list",
+            "settings.mcp.tools.direct",
+            "settings.mcp.tools.resources_prompts",
+        ),
+        (
+            "settings.mcp.audit.toggle",
+            McpStop::AuditClear,
+            McpStop::AuditList,
+            "settings.mcp.audit.list",
+            "settings.mcp.audit.row.0",
+            "settings.mcp.audit.row.19",
+        ),
+    ] {
+        press_setting(cx, toggle);
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.mcp_focus_stop_for_test(previous, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(mcp_focus(&view, cx), Some(list_stop));
+        let viewport = bounds_of(cx, "settings.scroll");
+        let panel = bounds_of(cx, list);
+        assert!(
+            panel.top() >= viewport.top() - px(1.) && panel.bottom() <= viewport.bottom() + px(1.),
+            "the whole {list} viewport fits the page: {panel:?} in {viewport:?}"
+        );
+        let initial = bounds_of(cx, first);
+        assert!(panel.contains(&initial.center()));
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert!(bounds_of(cx, first).top() < initial.top());
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert!(
+            panel.contains(&bounds_of(cx, last).center()),
+            "missing the last row of {list}"
+        );
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        assert!(panel.contains(&bounds_of(cx, first).center()));
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert_eq!(mcp_focus(&view, cx), Some(previous));
+    }
+    cx.update(|_, app| view.update(app, |v, cx| v.set_mcp_enabled(false, cx)));
+}
+
+#[gpui::test]
+fn audit_clear_includes_filtered_calls_requires_confirmation_and_survives_a_failed_write(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-clear");
+    let store = shellune_storage::McpAuditStore::at(dir.path());
+    let calls = [audit_call("Docs", false), audit_call("Server", true)];
+    for call in &calls {
+        store
+            .append(crate::app::mcp::audit_event_to_record(call))
+            .unwrap();
+    }
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    let events =
+        |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).mcp_audit_events_for_test());
+    click(cx, "settings.category.mcp-server");
+    click(cx, "settings.mcp.audit.toggle");
+    assert_eq!(events(cx), calls);
+    assert!(cx.debug_bounds("settings.mcp.audit.row.1").is_some());
+    type_into(cx, "settings.mcp.audit.filter.query", "Server");
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditOutcome));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings.mcp.audit.no_matches").is_some());
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings.mcp.audit.row.0").is_some());
+    assert!(cx.debug_bounds("settings.mcp.audit.row.1").is_none());
+    press_setting(cx, "settings.mcp.audit.filter.high_risk");
+    press_setting(cx, "settings.mcp.audit.clear");
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditClearCancel));
+    assert_eq!(store.load().unwrap().len(), 2);
+    assert_eq!(events(cx), calls);
+    for locale in [Locale::Chinese, Locale::English] {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.set_capture_locale(locale, cx);
+            })
+        });
+        cx.run_until_parked();
+        let json = bounds_of(cx, "settings.mcp.audit.export_json");
+        let csv = bounds_of(cx, "settings.mcp.audit.export_csv");
+        let question = bounds_of(cx, "settings.mcp.audit.clear.question");
+        assert!(json.right() <= csv.left() && json.top() == csv.top());
+        assert!(json.bottom() <= question.top() && csv.bottom() <= question.top());
+        for selector in [
+            "settings.mcp.audit.clear.cancel",
+            "settings.mcp.audit.clear.confirm",
+        ] {
+            let button = bounds_of(cx, selector);
+            assert!(
+                button.left() >= question.left() && button.right() <= question.right() + px(1.)
+            );
+            assert!(
+                button.top() >= question.top() && button.bottom() <= question.bottom() + px(1.)
+            );
+        }
+    }
+    cx.simulate_resize(tall_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditClear));
+    assert!(
+        cx.debug_bounds("settings.mcp.audit.clear.confirm")
+            .is_none()
+    );
+
+    press_setting(cx, "settings.mcp.audit.clear");
+    press_setting(cx, "settings.mcp.audit.toggle");
+    press_setting(cx, "settings.mcp.audit.toggle");
+    assert!(
+        cx.debug_bounds("settings.mcp.audit.clear.confirm")
+            .is_none()
+    );
+    assert_eq!(events(cx), calls);
+
+    press_setting(cx, "settings.mcp.audit.clear");
+    let backup = dir.path().join("prior-audit.json");
+    std::fs::rename(store.path(), &backup).unwrap();
+    std::fs::create_dir(store.path()).unwrap();
+    press_setting(cx, "settings.mcp.audit.clear.confirm");
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditClearCancel));
+    assert!(cx.debug_bounds("settings.mcp.audit.warning").is_some());
+    assert_eq!(events(cx), calls);
+    std::fs::remove_dir(store.path()).unwrap();
+    std::fs::rename(backup, store.path()).unwrap();
+
+    press_setting(cx, "settings.mcp.audit.clear.confirm");
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::Audit));
+    assert!(cx.debug_bounds("settings.mcp.audit.warning").is_none());
+    assert!(cx.debug_bounds("settings.mcp.audit.empty").is_some());
+    assert!(store.load().unwrap().is_empty());
+    assert!(events(cx).is_empty());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_audit_event_for_test(audit_call("Fresh", false), cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings.mcp.audit.row.0").is_some(),
+        "success resets every filter"
+    );
+}
+
+#[gpui::test]
+fn a_call_arriving_during_clear_requires_new_confirmation_even_at_capacity(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("mcp-clear-at-capacity");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.mcp-server");
+    let limit = crate::app::mcp::MAX_MCP_AUDIT_EVENTS;
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            for _ in 0..limit {
+                view.mcp_push_audit_event_for_test(audit_call("Docs", false), cx);
+            }
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "settings.mcp.audit.toggle");
+    press_setting(cx, "settings.mcp.audit.clear");
+    assert!(
+        cx.debug_bounds("settings.mcp.audit.clear.confirm")
+            .is_some()
+    );
+    let arrival = audit_call("Fresh", false);
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditClearConfirm));
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.mcp_push_audit_event_for_test(arrival.clone(), cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings.mcp.audit.clear.changed")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("settings.mcp.audit.clear.confirm")
+            .is_none()
+    );
+    let current = cx.update(|_, app| view.read(app).mcp_audit_events_for_test());
+    assert_eq!(current.len(), limit);
+    assert_eq!(current.last(), Some(&arrival));
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditClearCancel));
+    press_setting(cx, "settings.mcp.audit.clear");
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditClearCancel));
+    assert!(
+        cx.debug_bounds("settings.mcp.audit.clear.confirm")
+            .is_some()
+    );
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(mcp_focus(&view, cx), Some(McpStop::AuditClearConfirm));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.update(|_, app| view.read(app).mcp_audit_events_for_test().is_empty()));
 }

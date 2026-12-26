@@ -25,8 +25,9 @@ use crate::app::components::{menu_card, menu_divider, menu_entry};
 /// The width a session row's menu is kept inside the window by, before zoom.
 const SESSION_MENU_WIDTH: f32 = 210.0;
 
-/// The width a split's menu is kept inside the window by, before zoom.
-const SPLIT_MENU_WIDTH: f32 = 220.0;
+const SESSION_MORE_WIDTH: f32 = 264.0;
+// The session identity and its divider precede the keyboard-selectable rows.
+const SESSION_MORE_HEADER_ITEMS: usize = 2;
 
 impl ShelluneView {
     /// Whether the session record is closed: its tab is gone and only the record is
@@ -391,6 +392,7 @@ impl ShelluneView {
         self.session_menu = None;
         self.accent_hover = None;
         self.remember_focus(window, cx);
+        self.session_more_rows.borrow_mut().clear();
         self.session_more = Some((id, position));
         self.session_more_cursor = None;
         self.session_more_scroll = gpui::ScrollHandle::new();
@@ -750,7 +752,7 @@ impl ShelluneView {
             selector,
             Some(icon),
             enabled,
-            false,
+            action == MoreAction::Close,
             selected,
             metrics,
         )
@@ -765,11 +767,18 @@ impl ShelluneView {
                 components::menu_check(metrics).debug_selector(move || format!("{selector}.check")),
             )
         })
-        .when(action == MoreAction::LogStart, |entry| {
-            entry.tooltip(components::tooltip(
-                crate::app::copy::session_logs_for(self.workspace.locale()).privacy,
-            ))
-        })
+        .when_some(
+            match action {
+                MoreAction::LogStart => {
+                    Some(crate::app::copy::session_logs_for(self.workspace.locale()).privacy)
+                }
+                MoreAction::TrzszUpload if !enabled => {
+                    Some(menus_redesign_ux_for(self.workspace.locale()).transfer_disabled)
+                }
+                _ => None,
+            },
+            |entry, tip| entry.tooltip(components::tooltip(tip)),
+        )
         .when(enabled, |entry| {
             entry.on_click(cx.listener(move |this, _event, window, cx| {
                 this.run_session_more(id, action, window, cx);
@@ -928,16 +937,18 @@ impl ShelluneView {
             return false;
         };
         let keystroke = &event.keystroke;
-        if keystroke.modifiers.modified() || keystroke.modifiers.shift {
+        let mods = keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt || keystroke.key == "escape" {
             return false;
         }
-        let key = keystroke.key.as_str();
-        if !matches!(
-            key,
-            "up" | "down" | "left" | "right" | "home" | "end" | "enter" | "space"
-        ) {
-            return false;
-        }
+        let key = match keystroke.key.as_str() {
+            "tab" if mods.shift => "up",
+            "tab" => "down",
+            key => key,
+        };
+        // Printable input belongs to the open menu. In particular a key
+        // with no matching row must never end up in a remote prompt.
+        window.prevent_default();
         if event.is_held && matches!(key, "enter" | "space") {
             return true;
         }
@@ -954,7 +965,10 @@ impl ShelluneView {
                 }
             };
             let items = self.session_more_submenu_items(id, submenu, cx);
-            match self.session_more_submenu.key(key, items.len()) {
+            match self
+                .session_more_submenu
+                .key_where(key, items.len(), |i| items[i].1)
+            {
                 components::SubmenuKey::Activate(row) => {
                     if let Some((action, true)) = items.get(row).copied() {
                         self.run_session_more(id, action, window, cx);
@@ -966,26 +980,17 @@ impl ShelluneView {
             return true;
         }
         let selectable: Vec<bool> = rows.iter().map(MoreRow::selectable).collect();
-        let step = |current: Option<usize>, delta: isize| -> Option<usize> {
-            let count = selectable.len() as isize;
-            if count == 0 || !selectable.iter().any(|row| *row) {
-                return None;
-            }
-            let mut at = match current {
-                Some(at) => at as isize,
-                None if delta > 0 => -1,
-                None => count,
-            };
-            loop {
-                at = (at + delta).rem_euclid(count);
-                if selectable[at as usize] {
-                    return Some(at as usize);
-                }
-            }
-        };
+        self.session_more_cursor = self.session_more_cursor.filter(|&i| i < rows.len());
+        self.session_more_submenu.close();
         match key {
-            "down" => self.session_more_cursor = step(self.session_more_cursor, 1),
-            "up" => self.session_more_cursor = step(self.session_more_cursor, -1),
+            "down" => {
+                self.session_more_cursor =
+                    components::step_menu_cursor(self.session_more_cursor, &selectable, 1)
+            }
+            "up" => {
+                self.session_more_cursor =
+                    components::step_menu_cursor(self.session_more_cursor, &selectable, -1)
+            }
             "home" => self.session_more_cursor = selectable.iter().position(|row| *row),
             "end" => self.session_more_cursor = selectable.iter().rposition(|row| *row),
             "left" => {}
@@ -994,12 +999,11 @@ impl ShelluneView {
                     return true;
                 };
                 match rows.get(index).copied() {
-                    Some(MoreRow::Submenu(_)) => {
-                        if key == "right" {
-                            self.session_more_submenu.parent_key(key, index, true);
-                        } else {
-                            self.session_more_submenu.open_now(index, true);
-                        }
+                    Some(MoreRow::Submenu(submenu)) => {
+                        let items = self.session_more_submenu_items(id, submenu, cx);
+                        self.session_more_submenu.open_now(index, true);
+                        self.session_more_submenu
+                            .key_where("home", items.len(), |i| items[i].1);
                     }
                     Some(MoreRow::Action(action)) if key != "right" => {
                         self.run_session_more(id, action, window, cx);
@@ -1013,7 +1017,26 @@ impl ShelluneView {
                     _ => {}
                 }
             }
-            _ => return false,
+            letter if letter.chars().count() == 1 && !event.is_held => {
+                let first = letter.to_lowercase();
+                let start = self.session_more_cursor.map_or(0, |i| i + 1);
+                if let Some(index) = (0..rows.len())
+                    .map(|i| (i + start) % rows.len())
+                    .find(|&i| {
+                        let label = match rows[i] {
+                            MoreRow::Action(action) => self.session_more_visual(id, action).0,
+                            MoreRow::Submenu(submenu) => {
+                                self.session_more_submenu_visual(submenu).0
+                            }
+                            _ => return false,
+                        };
+                        label.to_lowercase().starts_with(&first)
+                    })
+                {
+                    self.session_more_cursor = Some(index);
+                }
+            }
+            _ => {}
         }
         if let Some(cursor) = self.session_more_cursor {
             // The three font steps are one line of the menu.
@@ -1021,8 +1044,11 @@ impl ShelluneView {
                 .iter()
                 .filter(|row| matches!(row, MoreRow::Font(..)))
                 .count();
-            self.session_more_scroll
-                .scroll_to_item(cursor - steps.saturating_sub(1));
+            self.session_more_scroll.scroll_to_item(if cursor == 0 {
+                0
+            } else {
+                SESSION_MORE_HEADER_ITEMS + cursor - steps.saturating_sub(1)
+            });
         }
         cx.notify();
         true
@@ -1064,6 +1090,91 @@ impl ShelluneView {
         })
     }
 
+    fn session_more_header(&self, session: &Session) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let id = session.id();
+        let target = self.target_of(session);
+        let label = self.tab_trusted_title(id);
+        let status = crate::app::workspace::SessionStatus::of(session);
+        let state = self.session_display_state(session, locale);
+        let pane = self
+            .workspace
+            .tab_of_session(id)
+            .and_then(|id| self.workspace.layout().tab(id))
+            .filter(|tab| tab.pane_count() > 1)
+            .and_then(|tab| {
+                tab.leaves()
+                    .iter()
+                    .position(|leaf| leaf.session() == Some(id))
+            })
+            .map(|index| {
+                crate::app::copy::fill(
+                    menus_redesign_ux_for(locale).pane_number,
+                    &[("index", &(index + 1).to_string())],
+                )
+            });
+        let title = if let Some(pane) = pane {
+            format!("{pane} · {label}")
+        } else {
+            label.clone()
+        };
+        let hint = if target == label {
+            title.clone()
+        } else {
+            format!("{title}\n{target}")
+        };
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .min_w_0()
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::NARROW))
+            .gap(metrics.space(spacing::HALF))
+            .debug_selector(|| "session.more.header".to_owned())
+            .child(
+                div()
+                    .id("session.more.identity")
+                    .tooltip(components::tooltip(hint))
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .min_w_0()
+                    .child(components::status_dot(status.tone(), metrics))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.label_size())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .debug_selector(|| "session.more.title".to_owned())
+                            .child(components::line_text(title)),
+                    )
+                    .child(
+                        div()
+                            .max_w(gpui::relative(0.42))
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(components::line_text(state)),
+                    ),
+            )
+            .when(!target.is_empty() && target != label, |header| {
+                header.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "session.more.target".to_owned())
+                        .child(components::line_text(target)),
+                )
+            })
+    }
+
     /// The menu of the session on the head (ADR-6).
     pub(super) fn session_more_overlay(
         &self,
@@ -1071,14 +1182,32 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let (id, position) = self.session_more?;
-        self.workspace.session(id)?;
+        let session = self.workspace.session(id)?;
         let metrics = self.metrics();
         let viewport = window.viewport_size();
         let rows = self.session_more_rows(id, cx);
         let cursor = self
             .session_more_cursor
             .filter(|_| !self.session_more_submenu.keyboard_inside());
-        let mut menu = menu_card("session.more.menu", metrics);
+        let mut menu = menu_card("session.more.menu", metrics)
+            .w(metrics.scale(SESSION_MORE_WIDTH))
+            .child(self.session_more_header(session))
+            .child(menu_divider(metrics));
+        let above = position.y > viewport.height / 2.0;
+        let corner = if above {
+            gpui::Corner::BottomRight
+        } else {
+            gpui::Corner::TopRight
+        };
+        let gap = metrics.hit_target() / 2.0 + metrics.space(spacing::HAIRLINE);
+        let anchor = gpui::point(
+            position.x + metrics.hit_target() / 2.0,
+            if above {
+                position.y - gap
+            } else {
+                position.y + gap
+            },
+        );
         for (index, row) in rows.iter().copied().enumerate() {
             match row {
                 MoreRow::Divider => menu = menu.child(menu_divider(metrics)),
@@ -1171,18 +1300,11 @@ impl ShelluneView {
                     )
                     .child(
                         gpui::anchored()
-                            .position(clamp_menu(
-                                position,
-                                viewport,
-                                metrics.scale(SPLIT_MENU_WIDTH),
-                                px(0.0),
-                            ))
+                            .anchor(corner)
+                            .position(anchor)
                             .snap_to_window_with_margin(metrics.scale(spacing::TIGHT))
                             .child(
                                 div().occlude().child(
-                                    // A small window at 200% can still be shorter than
-                                    // the menu: it scrolls rather than running past the
-                                    // window's edge.
                                     menu.id("session.more.scroll")
                                         .track_scroll(&self.session_more_scroll)
                                         .max_w(viewport.width - metrics.scale(spacing::TIGHT) * 2.0)
@@ -1445,18 +1567,33 @@ enum MoreAction {
 
 #[cfg(feature = "ui-capture")]
 impl ShelluneView {
-    /// Opens the head's "more" menu of the session on screen where a press on its ⋯
-    /// at `position` would, for a capture (ADR-6). Nothing in it is run.
+    /// Show the menu at the end of the session bar without running a command.
     pub fn capture_open_session_more(
         &mut self,
-        position: Point<Pixels>,
+        split: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let id = self
             .active
             .ok_or_else(|| "no session on screen to open its more menu for".to_owned())?;
-        self.open_session_more(id, position, window, cx);
+        let corner = window.viewport_size();
+        let inset = self.metrics().hit_target() / 2.0 + self.metrics().space(spacing::HAIRLINE);
+        self.open_session_more(
+            id,
+            gpui::point(corner.width - inset, corner.height - inset),
+            window,
+            cx,
+        );
+        if split {
+            let row = self
+                .session_more_rows(id, cx)
+                .iter()
+                .position(|row| *row == MoreRow::Submenu(MoreSubmenu::Split))
+                .ok_or_else(|| "the split control is missing".to_owned())?;
+            self.session_more_cursor = Some(row);
+            self.session_more_submenu.open_now(row, true);
+        }
         Ok(())
     }
 }

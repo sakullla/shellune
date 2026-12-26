@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const RESULT_ROW_HEIGHT: f32 = 34.0;
+const VISIBLE_HITS: usize = 3;
 
 pub(crate) struct SearchSource {
     pub pane: WeakEntity<TerminalPane>,
@@ -63,6 +64,9 @@ impl WindowSearch {
     }
 
     pub(super) fn note(&self) -> SearchNote {
+        if self.stale {
+            return SearchNote::Stale;
+        }
         let total = self.total;
         let position = if total == 0 { 0 } else { self.selected + 1 };
         if self.searching {
@@ -74,21 +78,53 @@ impl WindowSearch {
         }
     }
 
+    fn select(&mut self, next: usize) {
+        let previous = self.selected;
+        self.selected = next;
+        self.stale = false;
+        self.scroll.scroll_to_item(
+            next,
+            if next > previous {
+                gpui::ScrollStrategy::Bottom
+            } else {
+                gpui::ScrollStrategy::Top
+            },
+        );
+    }
+
     fn step(&mut self, delta: i32) {
         if self.total > 0 {
-            self.selected = if delta > 0 {
-                (self.selected + 1) % self.total
-            } else {
-                (self.selected + self.total - 1) % self.total
-            };
-            self.stale = false;
-            self.scroll
-                .scroll_to_item(self.selected, gpui::ScrollStrategy::Center);
+            self.select(crate::app::palette::step(
+                self.selected,
+                delta as isize,
+                self.total,
+            ));
         }
     }
 }
 
 impl TerminalPane {
+    #[cfg(feature = "ui-capture")]
+    pub(crate) fn capture_window_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_window_search(window, cx);
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub(crate) fn captured_search_sources(&self) -> usize {
+        self.window_search
+            .as_ref()
+            .filter(|state| !state.searching)
+            .map(|state| {
+                state
+                    .rows
+                    .iter()
+                    .map(|hit| hit.source.pane.entity_id())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            })
+            .unwrap_or_default()
+    }
+
     pub(super) fn toggle_window_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_search.take().is_none() {
             let Some(view) = window.root::<ShelluneView>().flatten() else {
@@ -243,9 +279,46 @@ impl TerminalPane {
         }
     }
 
-    pub(super) fn choose_window_result(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn page_window_results(&mut self, down: bool, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.window_search
+            && state.total > 0
+        {
+            state.select(if down {
+                (state.selected + VISIBLE_HITS).min(state.total - 1)
+            } else {
+                state.selected.saturating_sub(VISIBLE_HITS)
+            });
+            cx.notify();
+        }
+    }
+
+    /// Repeat the scan against the current tabs without closing the bar or
+    /// jumping to an unrelated replacement session at the same list index.
+    pub(super) fn refresh_window_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_search.is_some() {
+            self.restart_window_scan(cx);
+            self.focus_search_query(window, cx);
+        }
+    }
+
+    // Submit runs while the text field is borrowed. It already has focus.
+    fn restart_window_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.window_search.as_mut() else {
+            return;
+        };
+        *state = WindowSearch::new(state.owner.clone());
+        self.search_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn choose_window_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(state) = &self.window_search {
-            self.jump_to_window_result(state.selected, window, cx);
+            if state.stale || (state.total == 0 && !state.searching && self.search_error.is_none())
+            {
+                self.restart_window_scan(cx);
+            } else {
+                self.jump_to_window_result(state.selected, window, cx);
+            }
         }
     }
 
@@ -332,45 +405,41 @@ impl TerminalPane {
     }
 
     pub(super) fn window_results(&self, metrics: Metrics, cx: &mut Context<Self>) -> gpui::Div {
-        let mut region = div().flex().flex_col().flex_none().w_full();
+        let region = div().flex().flex_col().flex_none().w_full();
         let Some(state) = &self.window_search else {
             return region;
         };
-        if state.stale {
-            region = region.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(Tone::Warning.text())
-                    .debug_selector(|| "terminal.window.stale".into())
-                    .child(match self.locale {
-                        Locale::Chinese => "会话已更换、关闭或原文已失效，请重新查找。",
-                        Locale::English => "Session or text no longer available. Search again.",
-                    }),
-            );
-        }
         if state.total == 0 {
             return region;
         }
         let weak = cx.entity().downgrade();
         let height = metrics.scale(RESULT_ROW_HEIGHT);
-        let list_height = height * state.total.min(3) as f32;
+        let list_height = height * state.total.min(VISIBLE_HITS) as f32;
         let list = uniform_list(
             "terminal.window.results",
             state.total,
             move |range, _, cx| {
                 range
                     .filter_map(|index| {
-                        let (title, preview, selected) = weak
+                        let (source, preview, selected) = weak
                             .read_with(cx, |pane, _| {
                                 let state = pane.window_search.as_ref()?;
                                 let hit = state.row(index)?;
-                                let text =
-                                    state.pattern.as_ref()?.excerpt(&hit.row, index - hit.first);
-                                Some((hit.source.label.clone(), text, state.selected == index))
+                                let text = state
+                                    .pattern
+                                    .as_ref()?
+                                    .excerpt_with_match(&hit.row, index - hit.first);
+                                Some((hit.source.clone(), text, state.selected == index))
                             })
                             .ok()
                             .flatten()?;
                         let pane = weak.clone();
+                        let title = &source.label;
+                        let (preview, occurrence) = preview;
+                        let display = components::highlighted_text(
+                            preview.clone(),
+                            occurrence.into_iter().collect(),
+                        );
                         Some(
                             div()
                                 .id(("terminal.window.row", index))
@@ -390,7 +459,7 @@ impl TerminalPane {
                                 .hover(|s| s.bg(theme::swatch(shell_palette::ACCENT_TINT)))
                                 .child(
                                     div()
-                                        .w(gpui::relative(0.38))
+                                        .w(gpui::relative(0.30))
                                         .flex_none()
                                         .truncate()
                                         .text_color(theme::swatch(if selected {
@@ -407,14 +476,21 @@ impl TerminalPane {
                                         .truncate()
                                         .font_family(monospace_family())
                                         .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                                        .child(SharedString::from(preview.clone())),
+                                        .child(display),
                                 )
                                 .tooltip(components::tooltip(SharedString::from(format!(
                                     "{title} · {preview}"
                                 ))))
                                 .on_click(move |_, window, cx| {
                                     let _ = pane.update(cx, |pane, cx| {
-                                        pane.jump_to_window_result(index, window, cx)
+                                        if pane
+                                            .window_search
+                                            .as_ref()
+                                            .and_then(|s| s.row(index))
+                                            .is_some_and(|row| Rc::ptr_eq(&row.source, &source))
+                                        {
+                                            pane.jump_to_window_result(index, window, cx);
+                                        }
                                     });
                                     cx.stop_propagation();
                                 }),
@@ -428,11 +504,17 @@ impl TerminalPane {
         .w_full();
         region.child(
             div()
+                .relative()
+                .debug_selector(|| "terminal.window.results".to_owned())
                 .h(list_height)
                 .flex_none()
                 .w_full()
                 .overflow_hidden()
-                .child(list),
+                .child(list)
+                .child(crate::app::scrollbar::for_list(
+                    "terminal.window.scroll",
+                    &state.scroll,
+                )),
         )
     }
 }

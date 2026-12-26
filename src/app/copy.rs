@@ -731,7 +731,7 @@ pub struct Strings {
     pub files_problem_unchanged: &'static str,
     /// Reason: the octal POSIX permissions mode is invalid.
     pub files_problem_invalid_permissions: &'static str,
-    /// Narrow-window button that shows the remote column.
+    /// Remote source in the file browser.
     pub files_show_remote: &'static str,
     /// Said while following waits for a shell that has not reported a directory.
     pub files_follow_no_report: &'static str,
@@ -1112,8 +1112,7 @@ pub struct Strings {
     pub attempt_cancel: &'static str,
     /// Palette group: hosts that were really reached, newest first.
     pub palette_group_recent: &'static str,
-    /// Label of the current session in the identity bar.
-    /// Quick connect: the port is not a number from 1 to 65535.
+    /// Quick connect rejects an out-of-range or malformed port.
     pub quick_port_invalid: &'static str,
     /// Quick connect: what to show when the port field is blank.
     pub quick_port_blank: &'static str,
@@ -1235,14 +1234,14 @@ pub struct Strings {
     pub tab_rename_hint: &'static str,
     /// Saves the tab name.
     pub tab_rename_save: &'static str,
-    /// Why an empty name was refused.
+    /// Explains the automatic title when the draft is blank.
     pub tab_rename_empty: &'static str,
     /// Clears the model name and goes back to the automatic title.
     pub tab_rename_auto: &'static str,
-    /// Says, while the name is too long, that saving keeps the first `{max}` characters.
+    /// The maximum length of a tab name.
     pub tab_rename_limit: &'static str,
-    /// Says, after such a save, what was kept and how to change it.
-    pub tab_rename_shortened: &'static str,
+    /// An explicit edit to keep only the part of a name that fits.
+    pub tab_rename_trim: &'static str,
     /// Heading above the colour choices of one tab.
     pub tab_accent_label: &'static str,
     /// No colour chosen for this tab.
@@ -1505,7 +1504,7 @@ pub static ENGLISH: Strings = Strings {
     host_field_user: "User",
     host_field_group: "Group",
     host_field_identity: "Key file",
-    host_identity_note: "Only the path is saved; Shellune never reads or copies the key itself.",
+    host_identity_note: "The host record stores only the path to the private key on this device.",
     host_editor_new: "New host",
     host_editor_edit: "Edit host",
     host_save: "Save host",
@@ -1514,7 +1513,7 @@ pub static ENGLISH: Strings = Strings {
     host_delete: "Delete",
     host_delete_question: "Delete this saved host?",
     host_delete_confirm: "Delete host",
-    host_delete_note: "Only the saved record is removed; nothing on the server changes.",
+    host_delete_note: "This removes the saved connection from this device. Open sessions and remote files are unaffected.",
     hosts_saved: "Host saved. No connection was opened.",
     hosts_deleted: "Host deleted.",
     hosts_retry: "Read the file again",
@@ -1551,7 +1550,7 @@ pub static ENGLISH: Strings = Strings {
     auth_key: "Key file",
     auth_key_passphrase: "Key file with passphrase",
     auth_agent: "System agent",
-    auth_password_hint: "Used for this attempt only; Shellune never saves it.",
+    auth_password_hint: "Used only for this connection. Shellune won’t save it.",
     auth_key_hint: "A readable private key the server authorizes.",
     auth_key_passphrase_hint: "The passphrase decrypts the key for this attempt only.",
     auth_agent_hint: "Signs with a key the system agent already holds.",
@@ -1567,11 +1566,11 @@ pub static ENGLISH: Strings = Strings {
     remote_waiting: "Waiting for you",
     remote_wait_identity: "the server's identity",
     remote_cancel_attempt: "Cancel connection",
-    trust_title: "This server identity is not known yet",
-    trust_body: "Compare this fingerprint with the one the server's administrator can print. Nothing is stored until you accept it.",
+    trust_title: "Verify the server identity",
+    trust_body: "Check this fingerprint with the server administrator. Accepting saves the key for future connections.",
     trust_algorithm: "Algorithm",
     trust_fingerprint: "SHA-256 fingerprint",
-    trust_accept: "Accept and connect",
+    trust_accept: "Trust and connect",
     trust_reject: "Reject",
     trust_rejected_note: "The identity was rejected, so no terminal was opened and no trust record was written.",
     trust_undelivered_note: "The connection attempt had already ended, so the identity was neither accepted nor stored. Connect again to see it once more.",
@@ -1601,7 +1600,7 @@ pub static ENGLISH: Strings = Strings {
     connection_not_started_note: "Saving a connection opens nothing: it dials, or opens the device, only when you start a session.",
     connection_copy_suffix: " (copy)",
     connection_delete: "Delete connection",
-    connection_delete_question: "Delete this saved connection? Nothing that is running is affected.",
+    connection_delete_question: "Delete this saved connection?",
     connection_duplicate: "Duplicate",
     connection_saved: "Connection saved",
     connection_deleted: "Connection deleted",
@@ -1615,7 +1614,7 @@ pub static ENGLISH: Strings = Strings {
     desktop_ended: "The remote desktop session ended",
     desktop_credentials_title: "Sign in to remote desktop",
     desktop_certificate_remember: "Remember this certificate for this host",
-    desktop_certificate_changed: "The server certificate has changed. Previously trusted fingerprint",
+    desktop_certificate_changed: "The server certificate has changed. Verify the new fingerprint before trusting it.",
     desktop_certificate_title: "Verify server certificate",
     desktop_certificate_subject: "Issued to",
     desktop_certificate_issuer: "Issued by",
@@ -1718,10 +1717,10 @@ pub static ENGLISH: Strings = Strings {
     files_parent_row: "Parent directory",
     files_loading: "Reading the directory…",
     files_empty: "This directory is empty.",
-    files_empty_hint: "Drag a file from the other side to copy it here, or use New folder above.",
+    files_empty_hint: "Create a folder or drag files between the two panes.",
     files_unknown_path: "Waiting for the server",
     files_failed: "The directory could not be read",
-    files_terminal_note: "The terminal keeps running. Only this source is affected.",
+    files_terminal_note: "You can continue using the terminal.",
     files_refresh_source: "Refresh reads this source again. The terminal stays connected.",
     files_kind_directory: "Directory",
     files_kind_file: "File",
@@ -1748,15 +1747,15 @@ pub static ENGLISH: Strings = Strings {
     files_change_done: "The server applied this change",
     files_change_failed: "The server did not apply every part of this change",
     files_change_changed: "changed",
-    files_problem_no_directory: "Open a directory before changing it.",
+    files_problem_no_directory: "The original folder is no longer open. Check the destination and try again.",
     files_problem_empty: "A name cannot be empty.",
     files_problem_navigation: "The names . and .. are navigation, not names.",
     files_problem_separator: "A name cannot contain a separator; create one directory at a time.",
     files_problem_taken: "An entry with that name already exists here.",
-    files_problem_missing: "That entry is no longer in this directory.",
+    files_problem_missing: "This item changed or disappeared. Check the folder and try again.",
     files_problem_unchanged: "The name did not change.",
     files_problem_invalid_permissions: "Enter a valid octal mode from 0000 to 07777.",
-    files_show_remote: "Show remote",
+    files_show_remote: "Remote",
     files_follow_no_report: "The shell has not reported a directory yet. It follows the next change, or browse by hand.",
     files_follow_manual: "Following is off because you browsed by hand. Turn it on to return to the terminal's directory.",
     files_follow_unreadable: "The shell reported a directory this server cannot read; showing the last readable one:",
@@ -1783,7 +1782,7 @@ pub static ENGLISH: Strings = Strings {
     files_sort_size_desc: "Sorted by size, largest first; press to reverse",
     files_sort_modified_new: "Sorted by modified time, newest first; press to reverse",
     files_sort_modified_old: "Sorted by modified time, oldest first; press to reverse",
-    files_filter_placeholder: "Filter names",
+    files_filter_placeholder: "Filter by name",
     files_filter_count: "{shown} of {total} names",
     files_item_count: "{total} items",
     files_filter_clear: "Clear filter",
@@ -1796,7 +1795,7 @@ pub static ENGLISH: Strings = Strings {
     files_delete_selected: "Delete {count}",
     files_delete_marked: "Delete the selection",
     files_copy_selected: "Copy {count} paths",
-    files_marked_hint: "Ctrl+click adds a row to the selection; Shift+click marks a range; Space marks the row the keyboard is on.",
+    files_marked_hint: "Ctrl/⌘ + click toggles a row. Shift + click selects a range. Space marks the current item.",
     files_delete_many_note: "{files} file(s) and {folders} folder(s). A folder is deleted with everything inside it.",
     files_delete_many_target: "Delete {count} entries in",
     files_mode_dock: "Show terminal beside files",
@@ -1810,16 +1809,16 @@ pub static ENGLISH: Strings = Strings {
     transfers_empty: "Nothing is being moved for this session.",
     transfers_upload: "Upload",
     transfers_upload_confirm: "Upload",
-    transfers_upload_placeholder: "Local file, for example C:\\work\\report.txt",
+    transfers_upload_placeholder: "Choose a file or enter its path",
     transfers_download: "Download",
     transfers_download_confirm: "Download",
-    transfers_download_placeholder: "Local folder",
+    transfers_download_placeholder: "Choose a folder or enter its path",
     transfers_cancel: "Cancel",
     transfers_retry: "Retry",
     transfers_residue: "Partial file left behind",
     transfers_overwrite_question: "This target already exists",
-    transfers_overwrite_replace: "Replace it",
-    transfers_overwrite_keep: "Keep the existing one",
+    transfers_overwrite_replace: "Replace",
+    transfers_overwrite_keep: "Keep",
     transfers_problem_empty_path: "Enter a path.",
     transfers_problem_no_name: "The path must end with a file name.",
     transfers_problem_no_source: "The source names no file.",
@@ -1829,17 +1828,17 @@ pub static ENGLISH: Strings = Strings {
     transfers_protocol: "Protocol",
     transfers_protocol_sftp: "SFTP",
     transfers_protocol_scp: "SCP",
-    transfers_protocol_note: "SCP copies one file or, when chosen, one directory with the server's own scp program. It has no resume and no directory listing.",
-    transfers_recursive: "Copy the directory and everything in it",
+    transfers_protocol_note: "SCP requires scp on the server and cannot resume interrupted transfers.",
+    transfers_recursive: "Include the entire folder and its contents",
     transfers_remote_directory: "Remote directory",
     transfers_remote_path: "Remote path",
     transfers_lands_at: "Saves to {path}",
-    files_sftp_scp_hint: "Listing and managing a directory need SFTP. Copying a file still works with SCP: open Upload and type a remote directory (for example ~), or open Download and type the remote file (for example ~/report.txt), then choose SCP.",
-    transfers_close_question: "Closing this session cancels its transfers",
+    files_sftp_scp_hint: "With SCP, upload to a remote directory (for example ~) or download a remote file (for example ~/report.txt).",
+    transfers_close_question: "Transfers that will be cancelled",
     transfers_close_cancel: "Keep the session open",
-    transfers_close_confirm: "Close and cancel",
+    transfers_close_confirm: "Close session",
     transfers_resume: "Resume",
-    transfers_restart: "Transfer again",
+    transfers_restart: "Restart",
     transfers_resume_from: "can resume from {size}",
     transfers_reveal: "Show in folder",
     transfers_remove: "Remove from list",
@@ -1847,15 +1846,15 @@ pub static ENGLISH: Strings = Strings {
     transfers_resume_unverifiable: "The partial file could not be checked, so it was not resumed.",
     transfers_resume_unsupported: "This target cannot resume, so the transfer did not continue.",
     transfers_resume_damaged: "The partial file is damaged, so it was not resumed.",
-    transfers_close_app_question: "Closing the application stops these transfers",
+    transfers_close_app_question: "Transfers that will stop",
     transfers_close_app_cancel: "Keep working",
-    transfers_close_app_confirm: "Close and stop them",
+    transfers_close_app_confirm: "Stop and close",
     transfers_host: "Host",
     transfer_details: "Transfer details",
     transfer_source: "From",
     transfer_destination: "To",
     transfer_checkpoint: "Confirmed offset",
-    palette_placeholder: "Search sessions, hosts, actions… (> commands, @ hosts, # library)",
+    palette_placeholder: "Search commands, hosts, sessions or notes…",
     palette_empty: "Nothing matches",
     palette_group_sessions: "Open sessions",
     palette_group_shells: "New local shell",
@@ -1894,7 +1893,7 @@ pub static ENGLISH: Strings = Strings {
     host_secret_passphrase: "Key passphrase",
     host_remember_password: "Remember password",
     host_remember_passphrase: "Remember passphrase",
-    host_remember_note: "Kept in the system credential store (Keychain or Credential Manager), never in the host file.",
+    host_remember_note: "When selected, Shellune saves the password or passphrase in the vault. The host file contains no secret.",
     host_secret_saved_placeholder: "Saved; leave empty to keep it",
     host_secret_failed: "The password was not saved to the vault",
     host_startup_label: "Run after connecting",
@@ -1908,8 +1907,8 @@ pub static ENGLISH: Strings = Strings {
     x11_connect_label: "X11 forwarding for this connection",
     x11_trusted_title: "Allow trusted X11 forwarding?",
     x11_trusted_body: "Trusted forwarding lets remote programs use this computer's display without the X11 SECURITY extension. A program on the server can then read what you type in other windows of that display, including windows of other applications. The choice applies to this connection only.",
-    x11_trusted_confirm: "Use trusted forwarding",
-    x11_trusted_restricted: "Use restricted forwarding",
+    x11_trusted_confirm: "Use trusted mode",
+    x11_trusted_restricted: "Use restricted mode",
     x11_trusted_cancel: "Do not connect",
     x11_bar_off: "X11 off",
     x11_bar_enabling: "X11 starting",
@@ -1947,13 +1946,13 @@ pub static ENGLISH: Strings = Strings {
     attempt_others: "Other connections",
     attempt_cancel: "Cancel",
     palette_group_recent: "Recent connections",
-    quick_port_invalid: "The port is not a whole number from 1 to 65535",
-    quick_port_blank: "empty",
-    quick_fix_port: "Change the Port field.",
-    quick_invalid_name: "The address is empty, so this connection has no name. Change the Address field.",
-    quick_invalid_address: "The address is empty. Change the Address field.",
-    quick_invalid_address_space: "The address contains a space. Change the Address field so it has none.",
-    quick_invalid_user: "The user name is empty. Change the User field.",
+    quick_port_invalid: "Invalid port “{value}”. Enter a whole number from 1 to 65535.",
+    quick_port_blank: "Enter a port. SSH uses port 22 by default.",
+    quick_fix_port: "Enter a port number from 1 to 65535.",
+    quick_invalid_name: "Enter an address to name this connection.",
+    quick_invalid_address: "Enter a host name or IP address.",
+    quick_invalid_address_space: "Remove the spaces from the host address.",
+    quick_invalid_user: "Enter the SSH user name.",
     quick_saved_next: "Open it later from the host list. This session stays connected.",
     quick_save_write_failed: "The host file could not be written, so this connection was not saved.",
     quick_save_write_next: "This session stays connected. Make the host file writable, then save again.",
@@ -2006,12 +2005,12 @@ pub static ENGLISH: Strings = Strings {
     tab_menu_rename: "Rename tab\u{2026}",
     tab_rename_title: "Rename tab",
     tab_rename_placeholder: "Tab name",
-    tab_rename_hint: "The name replaces the automatic title. The target, the kind and the state stay in the tooltip and in the tab list.",
-    tab_rename_save: "Save name",
-    tab_rename_empty: "A tab needs a name here. Choose \u{201c}Use automatic title\u{201d} to clear it.",
+    tab_rename_hint: "Only the tab changes. Your saved connection keeps its name.",
+    tab_rename_save: "Save",
+    tab_rename_empty: "The tab will use its automatic title.",
     tab_rename_auto: "Use automatic title",
-    tab_rename_limit: "A tab name holds {max} characters. Saving keeps the first {max} and drops the rest.",
-    tab_rename_shortened: "Saved the first {max} characters. Edit the name and save again to change it.",
+    tab_rename_limit: "Use at most {max} characters.",
+    tab_rename_trim: "Keep first {max}",
     tab_accent_label: "Tab colour",
     tab_accent_none: "No colour",
     tab_accent_iris: "Iris",
@@ -2024,7 +2023,7 @@ pub static ENGLISH: Strings = Strings {
     tabs_scroll_start: "Scroll tabs left",
     tabs_scroll_end: "Scroll tabs right",
     tab_list_hint: "Every open tab, in strip order. Choosing one shows it.",
-    tab_list_search_placeholder: "Filter tabs by name, address or state…",
+    tab_list_search_placeholder: "Search tabs and panes by name, address or status",
     tab_list_empty_search: "No tabs match that filter.",
     session_reopen_missing_host: "Cannot reopen: the saved host was deleted.",
     tab_mark_bell: "Bell",
@@ -2047,7 +2046,7 @@ pub static ENGLISH: Strings = Strings {
     terminal_block_copy_output_retained: "Copy retained output",
     terminal_block_copy_both: "Copy command and output",
     terminal_block_copy_both_retained: "Copy command and retained output",
-    terminal_block_omitted: "Earlier output is not kept; this is the retained tail.",
+    terminal_block_omitted: "Showing the retained end of the output. Earlier lines were discarded.",
     terminal_block_rerun: "Run again",
     terminal_rerun_running: "The command is still running",
     terminal_rerun_empty: "The block recorded no command",
@@ -2059,8 +2058,8 @@ pub static ENGLISH: Strings = Strings {
     terminal_blocks_cause_filter: "the \u{201C}{filter}\u{201D} filter",
     terminal_blocks_cause_both: "the query \u{201C}{query}\u{201D} and the \u{201C}{filter}\u{201D} filter",
     terminal_blocks_clear: "Clear conditions",
-    terminal_search: "Search this terminal",
-    terminal_search_empty: "No matches in this terminal",
+    terminal_search: "Find in terminal",
+    terminal_search_empty: "No matches in this pane",
     terminal_search_invalid: "Invalid regular expression",
     terminal_search_updating: "Updating",
     terminal_search_evicted: "The match you were on left the scrollback",
@@ -2074,18 +2073,18 @@ pub static ENGLISH: Strings = Strings {
     terminal_search_keyboard_terminal: "Keys go to the terminal",
     terminal_paste_title: "Confirm paste",
     terminal_paste_target: "Target session",
-    terminal_paste_confirm: "Paste into this session",
-    terminal_paste_cancel: "Do not paste",
+    terminal_paste_confirm: "Paste",
+    terminal_paste_cancel: "Cancel",
     terminal_paste_lines: "lines",
     terminal_paste_runs: "Runs once you confirm",
-    terminal_paste_run_confirm: "Run this command",
-    terminal_no_blocks: "This shell has not reported command blocks. The grid is unchanged.",
+    terminal_paste_run_confirm: "Run command",
+    terminal_no_blocks: "Run a command in a shell with shell integration enabled to see its output here.",
     terminal_blocks_failed: "Shell integration failed. The classic grid was kept.",
     terminal_filter_all: "All commands",
-    terminal_filter_running: "Running only",
+    terminal_filter_running: "Running",
     terminal_filter_unknown: "Unknown exit",
     terminal_filter_failed: "Non-zero exit",
-    terminal_filter_zero: "Exit 0 only",
+    terminal_filter_zero: "Exit 0",
     nav_forwards: "Forwards",
     nav_forwards_summary: "Local, remote and dynamic tunnels",
     empty_forwards_title: "No forwarding rules",
@@ -2105,8 +2104,8 @@ pub static ENGLISH: Strings = Strings {
     forward_exposure_named: "This address is not loopback. Machines that can reach it can connect. The rule is not started until you confirm.",
     forward_exposure_confirm: "Listen on this address",
     forward_exposure_cancel: "Keep it saved",
-    forward_close_rules: "Closing this connection stops only these forwards",
-    forward_close_app: "Closing the application stops these forwards",
+    forward_close_rules: "Port forwards that will stop",
+    forward_close_app: "Port forwards that will stop",
     forward_open: "Forwards",
     forward_carrier_lost: "The connection closed, so this forward is no longer listening.",
     forward_connect_only: "Connect without a terminal",
@@ -2173,7 +2172,7 @@ pub static CHINESE: Strings = Strings {
     host_field_user: "用户名",
     host_field_group: "分组",
     host_field_identity: "密钥文件",
-    host_identity_note: "只保存密钥路径，Shellune 从不读取或复制密钥内容。",
+    host_identity_note: "主机记录只保存这台设备上的私钥路径。",
     host_editor_new: "新建主机",
     host_editor_edit: "编辑主机",
     host_save: "保存主机",
@@ -2182,7 +2181,7 @@ pub static CHINESE: Strings = Strings {
     host_delete: "删除",
     host_delete_question: "要删除这台已保存的主机吗？",
     host_delete_confirm: "删除主机",
-    host_delete_note: "只删除本地保存的记录，服务器上的内容不会改变。",
+    host_delete_note: "只移除本机保存的连接，已打开的会话和远端文件不受影响。",
     hosts_saved: "主机已保存，没有打开任何连接。",
     hosts_deleted: "主机已删除。",
     hosts_retry: "重新读取文件",
@@ -2235,11 +2234,11 @@ pub static CHINESE: Strings = Strings {
     remote_waiting: "等待你操作",
     remote_wait_identity: "服务器身份",
     remote_cancel_attempt: "取消连接",
-    trust_title: "尚未信任该服务器身份",
-    trust_body: "请与服务器管理员可打印的指纹核对；在你接受之前不会写入任何记录。",
+    trust_title: "核对服务器身份",
+    trust_body: "请向服务器管理员核对下方指纹。接受后将保存密钥，用于验证后续连接。",
     trust_algorithm: "算法",
     trust_fingerprint: "SHA-256 指纹",
-    trust_accept: "接受并连接",
+    trust_accept: "信任并连接",
     trust_reject: "拒绝",
     trust_rejected_note: "已拒绝该身份，未打开终端，也未写入信任记录。",
     trust_undelivered_note: "连接尝试已结束，该身份既未被接受也未被记录。请重新连接以再次查看。",
@@ -2269,7 +2268,7 @@ pub static CHINESE: Strings = Strings {
     connection_not_started_note: "保存连接不会打开任何东西：只有你启动会话时才会拨号或打开设备。",
     connection_copy_suffix: "（副本）",
     connection_delete: "删除连接",
-    connection_delete_question: "删除这条已保存的连接？正在运行的内容不受影响。",
+    connection_delete_question: "删除这条已保存的连接？",
     connection_duplicate: "复制一份",
     connection_saved: "连接已保存",
     connection_deleted: "连接已删除",
@@ -2283,7 +2282,7 @@ pub static CHINESE: Strings = Strings {
     desktop_ended: "远程桌面会话已结束",
     desktop_credentials_title: "登录远程桌面",
     desktop_certificate_remember: "记住这台主机的证书",
-    desktop_certificate_changed: "服务器证书已变更。上次信任的指纹",
+    desktop_certificate_changed: "服务器证书已变更。请核实新指纹后再决定是否信任。",
     desktop_certificate_title: "核对服务器证书",
     desktop_certificate_subject: "颁发给",
     desktop_certificate_issuer: "颁发者",
@@ -2386,10 +2385,10 @@ pub static CHINESE: Strings = Strings {
     files_parent_row: "上级目录",
     files_loading: "正在读取目录…",
     files_empty: "这个目录是空的。",
-    files_empty_hint: "从另一侧把文件拖过来即可复制到这里，或使用上面的新建文件夹。",
+    files_empty_hint: "可以在这里新建文件夹，也可以在双栏之间拖动文件进行传输。",
     files_unknown_path: "等待服务器返回",
     files_failed: "无法读取这个目录",
-    files_terminal_note: "终端仍在运行，只有这个来源受影响。",
+    files_terminal_note: "仍可继续使用终端。",
     files_refresh_source: "刷新会重新读取这个来源，终端保持连接。",
     files_kind_directory: "目录",
     files_kind_file: "文件",
@@ -2416,15 +2415,15 @@ pub static CHINESE: Strings = Strings {
     files_change_done: "服务器已应用这次修改",
     files_change_failed: "服务器没有完成这次修改的全部内容",
     files_change_changed: "已修改",
-    files_problem_no_directory: "请先打开一个目录再修改。",
+    files_problem_no_directory: "原目录已关闭或变更，请核对目标后重试。",
     files_problem_empty: "名称不能为空。",
     files_problem_navigation: "“.” 和 “..” 是导航，不是名称。",
     files_problem_separator: "名称不能包含分隔符；请逐级创建目录。",
     files_problem_taken: "这里已经有同名条目。",
-    files_problem_missing: "这个条目已不在当前目录中。",
+    files_problem_missing: "这个项目已变更或不存在，请核对目录后重试。",
     files_problem_unchanged: "名称没有变化。",
     files_problem_invalid_permissions: "请输入 0000 到 07777 之间的有效八进制权限。",
-    files_show_remote: "显示远程",
+    files_show_remote: "远程",
     files_follow_no_report: "终端还没有报告目录。切换一次目录后会自动跟随，也可以手动浏览。",
     files_follow_manual: "已按你的浏览手动选择目录，跟随已关闭。重新打开可回到终端目录。",
     files_follow_unreadable: "终端报告的目录无法读取，仍在显示上一个可读目录：",
@@ -2451,7 +2450,7 @@ pub static CHINESE: Strings = Strings {
     files_sort_size_desc: "按大小排序，从大到小；再次点击反向",
     files_sort_modified_new: "按修改时间排序，最新的在前；再次点击反向",
     files_sort_modified_old: "按修改时间排序，最早的在前；再次点击反向",
-    files_filter_placeholder: "筛选名称",
+    files_filter_placeholder: "按名称筛选",
     files_filter_count: "{shown}/{total} 项",
     files_item_count: "{total} 项",
     files_filter_clear: "清除筛选",
@@ -2464,7 +2463,7 @@ pub static CHINESE: Strings = Strings {
     files_delete_selected: "删除 {count} 项",
     files_delete_marked: "删除所选项目",
     files_copy_selected: "复制 {count} 条路径",
-    files_marked_hint: "Ctrl+点击加入选择，Shift+点击选中连续范围，空格键选中光标所在行。",
+    files_marked_hint: "Ctrl 或 ⌘ 加单击可多选，Shift 加单击选择连续范围，空格切换当前项。",
     files_delete_many_note: "{files} 个文件，{folders} 个文件夹。文件夹会连同其中内容一起删除。",
     files_delete_many_target: "删除以下 {count} 项，位置",
     files_mode_dock: "同屏显示终端与文件",
@@ -2478,16 +2477,16 @@ pub static CHINESE: Strings = Strings {
     transfers_empty: "这个会话当前没有传输。",
     transfers_upload: "上传",
     transfers_upload_confirm: "上传",
-    transfers_upload_placeholder: "本地文件，例如 C:\\work\\报告.txt",
+    transfers_upload_placeholder: "选择文件或输入路径",
     transfers_download: "下载",
     transfers_download_confirm: "下载",
-    transfers_download_placeholder: "本地目录",
+    transfers_download_placeholder: "选择目录或输入路径",
     transfers_cancel: "取消",
     transfers_retry: "重试",
     transfers_residue: "残留的部分文件",
     transfers_overwrite_question: "目标已经存在",
-    transfers_overwrite_replace: "覆盖它",
-    transfers_overwrite_keep: "保留原文件",
+    transfers_overwrite_replace: "覆盖",
+    transfers_overwrite_keep: "保留原件",
     transfers_problem_empty_path: "请输入路径。",
     transfers_problem_no_name: "路径必须以文件名结尾。",
     transfers_problem_no_source: "源路径没有文件名。",
@@ -2497,17 +2496,17 @@ pub static CHINESE: Strings = Strings {
     transfers_protocol: "协议",
     transfers_protocol_sftp: "SFTP",
     transfers_protocol_scp: "SCP",
-    transfers_protocol_note: "SCP 用服务器自带的 scp 程序复制一个文件，或在你选择时复制整个目录；它不支持续传，也不提供目录列表。",
-    transfers_recursive: "复制整个目录及其内容",
+    transfers_protocol_note: "服务器需提供 scp 命令，传输中断后无法续传。",
+    transfers_recursive: "传输整个目录及其内容",
     transfers_remote_directory: "远端目录",
     transfers_remote_path: "远端路径",
     transfers_lands_at: "将保存到 {path}",
-    files_sftp_scp_hint: "目录列表与管理需要 SFTP。复制文件仍可用 SCP：打开“上传”并填写远端目录（例如 ~），或打开“下载”并填写远端文件（例如 ~/报告.txt），再选择 SCP。",
-    transfers_close_question: "关闭这个会话会取消它的传输",
+    files_sftp_scp_hint: "可尝试用 SCP 上传到远端目录（例如 ~），或下载远端文件（例如 ~/报告.txt）。",
+    transfers_close_question: "将取消以下传输",
     transfers_close_cancel: "保持会话打开",
-    transfers_close_confirm: "关闭并取消",
+    transfers_close_confirm: "关闭会话",
     transfers_resume: "续传",
-    transfers_restart: "重新传输",
+    transfers_restart: "从头传输",
     transfers_resume_from: "可从 {size} 处续传",
     transfers_reveal: "在文件夹中显示",
     transfers_remove: "从列表移除",
@@ -2515,15 +2514,15 @@ pub static CHINESE: Strings = Strings {
     transfers_resume_unverifiable: "无法校验部分文件，因此没有续传。",
     transfers_resume_unsupported: "目标不支持续传，因此没有继续。",
     transfers_resume_damaged: "部分文件已损坏，因此没有续传。",
-    transfers_close_app_question: "关闭应用会中断这些传输",
+    transfers_close_app_question: "将停止以下传输",
     transfers_close_app_cancel: "继续工作",
-    transfers_close_app_confirm: "关闭并停止",
+    transfers_close_app_confirm: "停止并关闭",
     transfers_host: "主机",
     transfer_details: "传输详情",
     transfer_source: "来源",
     transfer_destination: "目标",
     transfer_checkpoint: "已确认的断点位置",
-    palette_placeholder: "搜索会话、主机、操作…（> 命令，@ 主机，# 片段/笔记）",
+    palette_placeholder: "搜索命令、主机、会话或笔记…",
     palette_empty: "没有匹配的结果",
     palette_group_sessions: "已打开的会话",
     palette_group_shells: "新建本地终端",
@@ -2562,7 +2561,7 @@ pub static CHINESE: Strings = Strings {
     host_secret_passphrase: "私钥口令",
     host_remember_password: "记住密码",
     host_remember_passphrase: "记住口令",
-    host_remember_note: "保存在系统凭据库（钥匙串 / 凭据管理器），不会写入主机文件。",
+    host_remember_note: "勾选后，密码或口令会保存到密码库，不会写入主机文件。",
     host_secret_saved_placeholder: "已保存；留空则保持不变",
     host_secret_failed: "密码没有保存到密码库",
     host_startup_label: "连接后运行",
@@ -2615,13 +2614,13 @@ pub static CHINESE: Strings = Strings {
     attempt_others: "其他连接",
     attempt_cancel: "取消",
     palette_group_recent: "最近连接",
-    quick_port_invalid: "端口必须是 1 到 65535 的整数",
-    quick_port_blank: "空的",
-    quick_fix_port: "请修改端口这一栏。",
-    quick_invalid_name: "地址是空的，这次连接没有名称。请修改地址这一栏。",
-    quick_invalid_address: "地址是空的。请修改地址这一栏。",
-    quick_invalid_address_space: "地址里含有空格。请修改地址这一栏，去掉其中的空格。",
-    quick_invalid_user: "用户名是空的。请修改用户这一栏。",
+    quick_port_invalid: "端口“{value}”无效，请输入 1 至 65535 的整数。",
+    quick_port_blank: "请填写端口，SSH 默认使用 22。",
+    quick_fix_port: "请输入 1 至 65535 之间的端口号。",
+    quick_invalid_name: "请填写地址，用于命名本次连接。",
+    quick_invalid_address: "请填写主机名或 IP 地址。",
+    quick_invalid_address_space: "请去掉主机地址中的空格。",
+    quick_invalid_user: "请填写 SSH 用户名。",
     quick_saved_next: "之后可以从主机列表再次打开。当前会话保持连接。",
     quick_save_write_failed: "主机文件没有写入，所以这次连接没有保存成主机。",
     quick_save_write_next: "当前会话保持连接。让主机文件可以写入后，再保存一次。",
@@ -2674,12 +2673,12 @@ pub static CHINESE: Strings = Strings {
     tab_menu_rename: "重命名标签\u{2026}",
     tab_rename_title: "重命名标签",
     tab_rename_placeholder: "标签名称",
-    tab_rename_hint: "名称只替换自动标题；目标、类型和状态仍显示在悬停提示与标签列表里。",
-    tab_rename_save: "保存名称",
-    tab_rename_empty: "这里需要一个名称；要清除请用「恢复自动标题」。",
+    tab_rename_hint: "此处只修改标签，已保存的连接名称保持不变。",
+    tab_rename_save: "保存",
+    tab_rename_empty: "留空时使用自动标题。",
     tab_rename_auto: "恢复自动标题",
-    tab_rename_limit: "标签名称最多 {max} 个字符；保存时只保留前 {max} 个，其余不保存。",
-    tab_rename_shortened: "已保存前 {max} 个字符；修改名称后再次保存可更新。",
+    tab_rename_limit: "名称最多可用 {max} 个字符。",
+    tab_rename_trim: "保留前 {max} 个字符",
     tab_accent_label: "标签辨识色",
     tab_accent_none: "不设颜色",
     tab_accent_iris: "鸢尾蓝",
@@ -2692,7 +2691,7 @@ pub static CHINESE: Strings = Strings {
     tabs_scroll_start: "向左滚动标签",
     tabs_scroll_end: "向右滚动标签",
     tab_list_hint: "按顶栏顺序列出全部标签，选择即切换。",
-    tab_list_search_placeholder: "按名称、地址或状态筛选标签…",
+    tab_list_search_placeholder: "搜索标签或窗格的名称、地址、状态",
     tab_list_empty_search: "没有匹配的标签。",
     session_reopen_missing_host: "无法重新打开：原主机记录已被删除。",
     tab_mark_bell: "响铃",
@@ -2715,7 +2714,7 @@ pub static CHINESE: Strings = Strings {
     terminal_block_copy_output_retained: "复制保留的输出",
     terminal_block_copy_both: "复制命令和输出",
     terminal_block_copy_both_retained: "复制命令和保留的输出",
-    terminal_block_omitted: "更早的输出没有保留，这里显示的是保留下来的末尾。",
+    terminal_block_omitted: "仅保留末尾输出，较早的内容已丢弃。",
     terminal_block_rerun: "重新运行",
     terminal_rerun_running: "命令仍在运行",
     terminal_rerun_empty: "此块没有记录命令",
@@ -2727,8 +2726,8 @@ pub static CHINESE: Strings = Strings {
     terminal_blocks_cause_filter: "筛选“{filter}”",
     terminal_blocks_cause_both: "查询“{query}”和筛选“{filter}”",
     terminal_blocks_clear: "清除条件",
-    terminal_search: "搜索这个终端",
-    terminal_search_empty: "这个终端里没有匹配",
+    terminal_search: "查找终端内容",
+    terminal_search_empty: "当前窗格无匹配",
     terminal_search_invalid: "正则表达式无效",
     terminal_search_updating: "正在更新",
     terminal_search_evicted: "所在的匹配已移出回滚记录",
@@ -2742,18 +2741,18 @@ pub static CHINESE: Strings = Strings {
     terminal_search_keyboard_terminal: "键盘已回到终端",
     terminal_paste_title: "确认粘贴",
     terminal_paste_target: "目标会话",
-    terminal_paste_confirm: "粘贴到这个会话",
-    terminal_paste_cancel: "不粘贴",
+    terminal_paste_confirm: "粘贴",
+    terminal_paste_cancel: "取消",
     terminal_paste_lines: "行",
     terminal_paste_runs: "确认后执行",
-    terminal_paste_run_confirm: "执行这条命令",
-    terminal_no_blocks: "这个 Shell 没有报告命令块。网格保持原样。",
+    terminal_paste_run_confirm: "执行命令",
+    terminal_no_blocks: "请在已开启 Shell 集成的终端里运行命令，结果会显示在这里。",
     terminal_blocks_failed: "Shell 集成已失效。经典网格已保留。",
     terminal_filter_all: "全部命令",
-    terminal_filter_running: "仅进行中",
-    terminal_filter_unknown: "未知退出",
+    terminal_filter_running: "运行中",
+    terminal_filter_unknown: "状态未知",
     terminal_filter_failed: "非零退出",
-    terminal_filter_zero: "仅退出码 0",
+    terminal_filter_zero: "退出码 0",
     nav_forwards: "转发",
     nav_forwards_summary: "本地、远程与动态隧道",
     empty_forwards_title: "还没有转发规则",
@@ -2773,8 +2772,8 @@ pub static CHINESE: Strings = Strings {
     forward_exposure_named: "这个地址不是回环。能访问它的机器都可以连入。确认之前不会启动。",
     forward_exposure_confirm: "在这个地址上监听",
     forward_exposure_cancel: "只保留规则",
-    forward_close_rules: "关闭这个连接只会停止这些转发",
-    forward_close_app: "关闭应用会停止这些转发",
+    forward_close_rules: "将停止以下端口转发",
+    forward_close_app: "将停止以下端口转发",
     forward_open: "转发",
     forward_carrier_lost: "连接已关闭，这条转发不再监听。",
     forward_connect_only: "只建立转发连接，不打开终端",
@@ -3093,8 +3092,6 @@ pub struct UxStrings {
     pub connection_problem_timeout: &'static str,
     /// Connect to
     pub connect_title: &'static str,
-    /// Choose how this server checks it is you. A password is only kept if you tick Remember.
-    pub connect_hint: &'static str,
     /// Connect without saving. You can save the host afterwards from the session head.
     pub quick_hint: &'static str,
     /// Close
@@ -3478,10 +3475,6 @@ pub struct UxStrings {
     pub connect_step_login: &'static str,
     /// Connection progress: opening the terminal
     pub connect_step_terminal: &'static str,
-    /// Connection form: reveals the less common options
-    pub connect_more_options: &'static str,
-    /// Connection failure that was not about signing in: open the sign-in form anyway
-    pub connect_change_sign_in: &'static str,
     /// Paste dialog: a final line break will run the text as soon as it lands
     pub paste_trailing_break: &'static str,
     /// Paste dialog: drops the final line break so nothing runs on its own
@@ -3494,16 +3487,12 @@ pub struct UxStrings {
     pub identity_stored: &'static str,
     /// Changed server identity: the label of the fingerprint presented now
     pub identity_presented: &'static str,
-    /// Changed server identity: what to check before replacing the record
-    pub identity_replace_hint: &'static str,
     /// Changed server identity: drop the old record and verify the new one
     pub identity_replace: &'static str,
     /// Sign-in method: try what the computer has
     pub auth_auto: &'static str,
     /// What the automatic sign-in tries
     pub auth_auto_hint: &'static str,
-    /// Host dialog: under its title
-    pub host_dialog_intro: &'static str,
     /// Host dialog: name field, which may stay empty
     pub host_name_optional: &'static str,
     /// Host dialog: group field, which may stay empty
@@ -3514,8 +3503,6 @@ pub struct UxStrings {
     pub host_user_optional: &'static str,
     /// Host dialog: the key file is protected by a passphrase
     pub host_key_has_passphrase: &'static str,
-    /// Host dialog: the group of where and who
-    pub host_group_basic: &'static str,
     /// Host dialog: the group of jump hosts and the ProxyCommand
     pub host_group_route: &'static str,
     /// Host dialog: the group of the transfer protocol
@@ -3802,8 +3789,6 @@ pub struct UxStrings {
     pub batch_center_open_hint: &'static str,
     /// Title of the saved tasks
     pub batch_library_title: &'static str,
-    /// Subtitle of the saved tasks
-    pub batch_library_subtitle: &'static str,
     /// Empty state of the saved tasks: title
     pub batch_library_empty_title: &'static str,
     /// Empty state of the saved tasks: body
@@ -3865,6 +3850,8 @@ pub struct UxStrings {
     pub batch_history_output_unread: &'static str,
     /// The same, with the reason the log could not be read
     pub batch_history_output_unread_reason: &'static str,
+    /// No complete event could be recovered from the stored log.
+    pub batch_history_incomplete_log: &'static str,
     /// Button: copy the diagnostics of one run
     pub batch_diagnostics_copy: &'static str,
     /// Toast: the diagnostics were copied
@@ -4259,7 +4246,6 @@ impl UxStrings {
             self.connection_problem_misses,
             self.connection_problem_timeout,
             self.connect_title,
-            self.connect_hint,
             self.quick_hint,
             self.tool_close,
             self.connect_background,
@@ -4508,25 +4494,20 @@ impl UxStrings {
             self.connect_step_identity,
             self.connect_step_login,
             self.connect_step_terminal,
-            self.connect_more_options,
-            self.connect_change_sign_in,
             self.paste_trailing_break,
             self.paste_trim_break,
             self.paste_edit_hint,
             self.paste_editing_hint,
             self.identity_stored,
             self.identity_presented,
-            self.identity_replace_hint,
             self.identity_replace,
             self.auth_auto,
             self.auth_auto_hint,
-            self.host_dialog_intro,
             self.host_name_optional,
             self.host_group_optional,
             self.host_password_optional,
             self.host_user_optional,
             self.host_key_has_passphrase,
-            self.host_group_basic,
             self.host_group_route,
             self.host_group_transfer,
             self.host_group_options,
@@ -4653,7 +4634,6 @@ impl UxStrings {
             self.batch_center_open,
             self.batch_center_open_hint,
             self.batch_library_title,
-            self.batch_library_subtitle,
             self.batch_library_empty_title,
             self.batch_library_empty_body,
             self.batch_library_new,
@@ -4684,6 +4664,7 @@ impl UxStrings {
             self.batch_history_hosts,
             self.batch_history_output_unread,
             self.batch_history_output_unread_reason,
+            self.batch_history_incomplete_log,
             self.batch_diagnostics_copy,
             self.batch_diagnostics_copied,
             self.batch_run_background,
@@ -4875,8 +4856,8 @@ pub static ENGLISH_UX: UxStrings = UxStrings {
     home_local_section: "This computer",
     home_local_hint: "Opens in a new tab",
     home_hosts_section: "Servers",
-    home_welcome_title: "Add your first server",
-    home_welcome_body: "Enter the address, user and sign-in once, then connect with one click. Just trying a server? Type user@host into the search to connect without saving.",
+    home_welcome_title: "Add your first host",
+    home_welcome_body: "Save SSH, remote desktop and serial connections here. For a one-time session, choose Quick connect.",
     home_import: "Import from SSH config",
     terminals_empty_title: "No terminal is open",
     terminals_empty_body: "Open a shell on this computer or connect to a server from Hosts.",
@@ -4924,7 +4905,7 @@ included",
     connection_summary: "A probe every {interval} s, dropped after {misses} unanswered, connect timeout {timeout} s",
     connection_window: "{seconds} s without a reply before the connection is treated as lost",
     connection_window_off: "Keepalive is off: Shellune will not notice a link that went silent",
-    connection_window_hint: "One probe is sent per interval, and the link is dropped once the probes above have gone unanswered",
+    connection_window_hint: "Disconnect after the configured number of consecutive unanswered probes.",
     connection_defaults_note: "Hosts that do not override these numbers are dialled with them. An interval of 0 turns keepalive off.",
     host_connection_title: "Keepalive",
     host_connection_inherit: "Inherit",
@@ -4944,8 +4925,7 @@ included",
     connection_problem_misses: "{value} unanswered probes is outside 1-{max}; 0 would never notice a dead link",
     connection_problem_timeout: "{value} s is outside 1-{max} for the connect timeout",
     connect_title: "Connect to",
-    connect_hint: "Choose how this server checks it is you. A password is only kept if you tick Remember.",
-    quick_hint: "Connect without saving. You can save the host afterwards from the session head.",
+    quick_hint: "Save as a host after connecting.",
     tool_close: "Close",
     connect_background: "Continue in background",
     tool_forwards_title: "Port forwarding",
@@ -4963,7 +4943,7 @@ included",
     fwd_kind_remote_hint: "Let the server reach a service running on this computer.",
     fwd_kind_dynamic_hint: "Send apps through the server: set their SOCKS proxy to the local port.",
     fwd_through: "Through host",
-    fwd_host_search: "Search hosts by name or address",
+    fwd_host_search: "Search names, addresses, users or ports",
     fwd_host_no_match: "No saved host matches this search.",
     fwd_host_choose: "Choose a host",
     fwd_listen_local: "On this computer",
@@ -4995,9 +4975,9 @@ included",
     fwd_action_failed: "Action failed: {reason}",
     fwd_delete_title: "Delete this tunnel?",
     fwd_delete_action: "Delete rule",
-    fwd_delete_body: "{rule} is removed from the saved rules. {running}",
-    fwd_delete_running: "It is listening now, so it is stopped once the rule is removed.",
-    fwd_delete_saved: "It is not listening.",
+    fwd_delete_body: "This will delete {rule}. {running}",
+    fwd_delete_running: "The tunnel will stop and its connections will close.",
+    fwd_delete_saved: "The tunnel is currently inactive.",
     fwd_delete_unsaved: "The tunnel was not deleted and keeps running. {reason}",
     fwd_delete_unsaved_idle: "The rule was not deleted. {reason}",
     fwd_here: "This computer",
@@ -5056,7 +5036,7 @@ included",
     settings_monitor: "System monitor",
     settings_ai_assistant: "AI Assistant",
     settings_mcp_server: "Local MCP Server",
-    settings_ext_mcp: "External MCP Clients",
+    settings_ext_mcp: "External MCP servers",
     settings_sub_appearance: "Theme presets, light/dark mode, language, density, text size, and motion.",
     settings_sub_terminal: "Colors, fonts, cursor, highlights, history, completion, and session logs.",
     settings_sub_connection: "SSH security profile, automatic reconnect, keepalive defaults, and global triggers.",
@@ -5064,7 +5044,7 @@ included",
     settings_sub_workspace: "Models, tool permissions, rules, terminal linkage, and Runbook toggles.",
     settings_sub_mcp_server: "Expose Shellune terminals and SFTP locally to external AI IDEs.",
     settings_sub_ext_mcp: "Connect third-party stdio or Streamable HTTP MCP servers to built-in AI.",
-    settings_sub_keys: "Inspect, rebind, or restore every keyboard shortcut across the app.",
+    settings_sub_keys: "Unbind a shortcut to let terminal programs receive the combination.",
     settings_sub_notices: "Background tab indicators and desktop alerts for bells and long commands.",
     settings_sub_security: "Vault keys and passwords, SSH host trust, and lock policy.",
     settings_sub_data: "Hosts storage location, SSH config import, and encrypted backups.",
@@ -5114,7 +5094,7 @@ included",
     custom_shell_body: "Any program on this computer that runs in a terminal, by name or full path. It opens in a new tab.",
     custom_shell_run: "Open",
     settings_keys: "Keyboard shortcuts",
-    settings_keys_hint: "Every action the window offers. Unbinding one hands its key back to the terminal program. ↑↓ pick an action, ←→ pick Change, Unbind or Restore, Enter runs it. Esc moves to the categories.",
+    settings_keys_hint: "↑↓ Select action   ←→ Choose control   Enter Apply   Esc Categories",
     settings_nav_hint: "↑↓ choose a category, ←→ choose a setting, Enter opens it, Esc returns to the page.",
     keys_change: "Change",
     keys_unbind: "Unbind",
@@ -5133,7 +5113,7 @@ included",
     keys_save_failed_next: "The next change tries again; a restart shows what was saved.",
     keys_scope_label: "Scope",
     keys_scope_all: "Every scope",
-    keys_conflict_next: "Change or unbind one of the two, so one combination answers one action.",
+    keys_conflict_next: "The conflicting assignments were skipped. Select an action below to change its shortcut.",
     keys_shell_conflict_warning: "{key} may intercept shell word or line navigation inside terminals.",
     snippet_manage_title: "Shortcut commands",
     snippet_manage_hint: "Browsing and editing change nothing on screen. Fill in writes the command and runs nothing; Run writes it and submits it once, after a confirmation.",
@@ -5144,13 +5124,13 @@ included",
     snippet_field_body: "Command",
     snippet_name_placeholder: "Deploy the service",
     snippet_body_placeholder: "make deploy && obsctl status",
-    snippet_editor_keys: "Enter adds a new line in the command. {save_key} saves.",
+    snippet_editor_keys: "Enter for a new line  ·  {save_key} to save",
     snippet_save: "Save command",
     snippet_insert: "Fill in",
     snippet_run: "Run",
     snippet_fill_hint: "Writes the command into the terminal and runs nothing",
     snippet_run_hint: "Writes the command and submits it once, after a confirmation",
-    snippet_copy: "Copy",
+    snippet_copy: "Copy command",
     snippet_copy_hint: "Copy the command to the clipboard",
     snippet_edit: "Edit",
     snippet_delete: "Delete",
@@ -5165,13 +5145,13 @@ included",
     snippet_terminal_ended: "This terminal has no shell running",
     snippet_terminal_ended_body: "Nothing was written. Start a shell in this tab, or open another terminal, then choose the command again.",
     snippet_inserted: "Filled in; nothing was run",
-    snippet_sent: "Ran once in the terminal",
+    snippet_sent: "Command sent to the terminal",
     snippet_waiting: "Waiting in the paste dialog",
     snippet_waiting_body: "Nothing is written yet. Confirm it in the dialog; choosing “{cancel}” or pressing Esc writes nothing.",
     snippet_saved: "Shortcut command saved",
     snippet_deleted: "Shortcut command deleted",
     snippet_unreadable_title: "The saved commands could not be read",
-    snippet_unreadable_body: "The file {path} is left exactly as it is and is never written over. Repair or remove it, then reopen Shellune.",
+    snippet_unreadable_body: "Repair {path}, then retry. Your original file is unchanged.",
     snippet_save_failed_detail: "Nothing was saved: {reason}",
     snippet_line_count: "{count} lines",
     snippet_count: "{count} saved",
@@ -5193,24 +5173,19 @@ included",
     connect_step_identity: "Verify the server",
     connect_step_login: "Sign in",
     connect_step_terminal: "Open the terminal",
-    connect_more_options: "More options…",
-    connect_change_sign_in: "Change how to sign in…",
-    paste_trailing_break: "Ends with a line break: runs as soon as it is pasted",
-    paste_trim_break: "Remove final line break",
-    paste_edit_hint: "Click the text to edit it. Enter pastes, Esc pastes nothing.",
-    paste_editing_hint: "Editing: Enter adds a line, {confirm} pastes, Esc pastes nothing.",
+    paste_trailing_break: "A final line break may submit the last command immediately.",
+    paste_trim_break: "Trim final breaks",
+    paste_edit_hint: "Tab to edit · Enter to confirm · Esc to cancel",
+    paste_editing_hint: "Enter for a new line · {confirm} to confirm · Esc to cancel",
     identity_stored: "Trusted",
     identity_presented: "Now",
-    identity_replace_hint: "Continue only if you know why it changed - the server was reinstalled or its keys were replaced - or you checked the new fingerprint with its administrator. You will be asked to accept it once more.",
     identity_replace: "Remove old fingerprint and verify…",
     auth_auto: "Automatic",
-    host_dialog_intro: "An address and a user are enough; everything else can wait.",
     host_name_optional: "Name (optional)",
     host_group_optional: "Group (optional)",
     host_password_optional: "Password (optional)",
     host_user_optional: "User (optional)",
     host_key_has_passphrase: "This key has a passphrase",
-    host_group_basic: "Basics",
     host_group_route: "Jump hosts and proxy",
     host_group_transfer: "File transfer",
     host_group_options: "Options",
@@ -5301,8 +5276,8 @@ included",
     batch_cancel: "Cancel",
     batch_close: "Close",
     batch_run_running: "Running",
-    batch_run_paused: "Paused: no new step starts, and a command that is running goes on",
-    batch_run_cancelling: "Cancelling: stop was asked for, and the remote command has not ended yet",
+    batch_run_paused: "Running commands continue. No new steps will start until you resume.",
+    batch_run_cancelling: "Stop requested. Waiting for the remote command to exit.",
     batch_run_cancelled: "Cancelled",
     batch_run_completed: "Completed",
     batch_run_failed: "Finished with failures",
@@ -5317,7 +5292,7 @@ included",
     batch_run_output_dropped: "{count} earlier lines are not kept on screen",
     batch_run_timeline: "Timeline",
     batch_run_step: "Step {index}",
-    batch_no_rollback: "A retry runs the work still owed; nothing that already ran is undone.",
+    batch_no_rollback: "A retry runs unfinished steps only. Completed changes stay in place.",
     batch_retry_note: "Retry: only the hosts and steps that did not succeed.",
     batch_trust_question: "The host presented {algorithm} {fingerprint}. Accept it for this run?",
     batch_trust_accept: "Accept",
@@ -5338,7 +5313,6 @@ included",
     batch_center_open: "Batch tasks",
     batch_center_open_hint: "Edit a task, watch the run this window is driving, or read past runs",
     batch_library_title: "Saved tasks",
-    batch_library_subtitle: "Opening or editing one starts nothing: only a confirmation starts a run.",
     batch_library_empty_title: "No saved task yet",
     batch_library_empty_body: "Select hosts on the host page and open the batch editor; Save keeps the definition, and a confirmation runs it.",
     batch_library_new: "New task",
@@ -5367,6 +5341,7 @@ included",
     batch_history_no_host: "Choose a host to read its output and timeline.",
     batch_history_when: "Started {time}",
     batch_history_hosts: "{done}/{total} hosts finished",
+    batch_history_incomplete_log: "The log contains no complete events. Try reading it again.",
     batch_history_output_unread: "This host's output was not read.",
     batch_history_output_unread_reason: "This host's output could not be read: {reason}",
     batch_diagnostics_copy: "Copy diagnostics",
@@ -5406,10 +5381,10 @@ included",
     home_quick_enter: "Enter",
     home_enter_first_hint: "Enter connects to this host · ↑↓ to choose another",
     home_more_ways: "More ways to start",
-    home_more_import_hint: "Bring in the hosts of ~/.ssh/config",
-    home_more_restore_hint: "Hosts, keys and settings from a backup file",
+    home_more_import_hint: "Read ~/.ssh/config",
+    home_more_restore_hint: "Hosts, keys and settings",
     home_more_quick: "Quick connect",
-    home_more_quick_hint: "Type user@host in the search and press Enter",
+    home_more_quick_hint: "Connect without saving",
     home_layout_grid: "Show as cards",
     home_layout_list: "Show as list",
     home_local_button: "Local terminal",
@@ -5444,9 +5419,9 @@ included",
     palette_host_proxy_command: "ProxyCommand",
     hosts_group_empty_body: "This group has no saved connections yet.",
     hosts_delete_selected: "Delete selected",
-    hosts_delete_selected_title: "Delete {count} selected hosts?",
-    hosts_delete_selected_body: "These saved hosts will be removed from this computer. Active sessions stay open.",
-    hosts_deleted_many: "Deleted {count} hosts",
+    hosts_delete_selected_title: "Delete {count} selected connections?",
+    hosts_delete_selected_body: "This removes the selected connections from this device. Open sessions and remote files are unaffected.",
+    hosts_deleted_many: "Deleted {count} connections",
     host_jump_keys: "↑↓ select · Enter add · Esc close",
     host_jump_list_keys: "↑↓ select · {alt}↑↓ move · Delete remove",
     host_jump_none_saved: "No saved SSH host to add.",
@@ -5491,7 +5466,7 @@ included",
     snippet_search_placeholder: "Filter shortcut commands\u{2026}",
     snippet_search_empty: "No matching shortcut commands.",
     snippet_keys_hint: "↑↓ select · Enter fill in · {run_key} run · {new_key} new · F2 edit · Esc close",
-    quick_address_placeholder: "example.com or 192.0.2.10",
+    quick_address_placeholder: "host.example.com or deploy@host:2222",
     settings_reset_default: "Reset",
     sync_unsaved_changes: "Unsaved changes — click Save before syncing",
     host_move_to_group: "Move to group\u{2026}",
@@ -5558,8 +5533,8 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     home_local_section: "本机",
     home_local_hint: "在新标签中打开",
     home_hosts_section: "服务器",
-    home_welcome_title: "添加你的第一台服务器",
-    home_welcome_body: "填写一次地址、用户名和登录方式，以后一键连接。只是临时连一下？在搜索框输入 user@host 即可直接连接，不会保存。",
+    home_welcome_title: "添加第一台主机",
+    home_welcome_body: "在这里保存常用的 SSH、远程桌面和串口连接。临时访问可以使用「快速连接」。",
     home_import: "从 SSH 配置导入",
     terminals_empty_title: "没有打开的终端",
     terminals_empty_body: "在“主机”中打开本机终端或连接服务器。",
@@ -5604,7 +5579,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     connection_summary: "每 {interval} 秒探测一次，{misses} 次无回应即判定断开，连接超时 {timeout} 秒",
     connection_window: "{seconds} 秒没有任何回应就判定连接断开",
     connection_window_off: "保活已关闭：Shellune 不会主动发现静默断开的连接",
-    connection_window_hint: "每个间隔发一次探测，上面的次数都用完仍无回应就判定断开",
+    connection_window_hint: "按间隔发送探测，连续未响应达到设定次数时断开连接。",
     connection_defaults_note: "没有单独设置的主机都按这里的数字连接。间隔填 0 表示关闭保活。",
     host_connection_title: "保活",
     host_connection_inherit: "继承全局",
@@ -5624,8 +5599,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     connection_problem_misses: "{value} 次不在 1-{max} 之间；填 0 就永远不会判定断开",
     connection_problem_timeout: "{value} 秒不在连接超时允许的 1-{max} 秒之间",
     connect_title: "连接到",
-    connect_hint: "选择服务器验证你身份的方式。只有勾选“记住”时才会保存密码。",
-    quick_hint: "不保存直接连接。连接后可以在会话头部保存为主机。",
+    quick_hint: "连接后可另存为主机。",
     tool_close: "关闭",
     connect_background: "转到后台",
     tool_forwards_title: "端口转发",
@@ -5643,7 +5617,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     fwd_kind_remote_hint: "让服务器访问本机上运行的服务。",
     fwd_kind_dynamic_hint: "让应用经由服务器上网：把应用的 SOCKS 代理设置为本机这个端口。",
     fwd_through: "经由主机",
-    fwd_host_search: "按名称或地址搜索主机",
+    fwd_host_search: "按名称、地址、用户名或端口搜索",
     fwd_host_no_match: "没有与搜索匹配的已保存主机。",
     fwd_host_choose: "选择主机",
     fwd_listen_local: "本机监听",
@@ -5675,9 +5649,9 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     fwd_action_failed: "操作失败：{reason}",
     fwd_delete_title: "删除这条隧道？",
     fwd_delete_action: "删除规则",
-    fwd_delete_body: "{rule} 会从已保存的规则中移除。{running}",
-    fwd_delete_running: "它现在正在监听，规则移除后会随之停止。",
-    fwd_delete_saved: "它当前没有监听。",
+    fwd_delete_body: "将删除规则「{rule}」。{running}",
+    fwd_delete_running: "隧道将停止，现有连接也会断开。",
+    fwd_delete_saved: "该隧道当前未运行。",
     fwd_delete_unsaved: "隧道未删除，仍在运行。{reason}",
     fwd_delete_unsaved_idle: "规则未删除。{reason}",
     fwd_here: "本机",
@@ -5736,7 +5710,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     settings_monitor: "系统监控",
     settings_ai_assistant: "AI 助手",
     settings_mcp_server: "本地 MCP 服务器",
-    settings_ext_mcp: "外部 MCP 客户端",
+    settings_ext_mcp: "外部 MCP 服务",
     settings_sub_appearance: "联动主题预设、深浅外观、语言、界面密度、文字缩放与动效。",
     settings_sub_terminal: "终端配色、字体、光标、高亮、命令历史、补全与会话日志。",
     settings_sub_connection: "SSH 安全策略、断线自动重连、默认保活超时与全局触发器。",
@@ -5744,7 +5718,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     settings_sub_workspace: "管理模型提供方、工具权限、规则、终端联动与运维手册开关。",
     settings_sub_mcp_server: "通过本机回环向 Claude、Cursor、Zed 等外部客户端暴露终端与 SFTP。",
     settings_sub_ext_mcp: "为内置 AI 助手接入第三方 stdio 或 Streamable HTTP MCP 工具服务。",
-    settings_sub_keys: "查看、修改、解绑或恢复应用内全部键盘快捷键。",
+    settings_sub_keys: "解除绑定后，终端程序就能收到对应的组合键。",
     settings_sub_notices: "后台标签页提醒与响铃、长命令完成的系统桌面通知。",
     settings_sub_security: "保险库密钥与密码、SSH 主机信任指纹与锁定策略。",
     settings_sub_data: "主机存储路径、SSH 配置导入与加密便携备份。",
@@ -5768,7 +5742,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     settings_connection_group_security: "安全策略与自动重连",
     settings_connection_group_keepalive: "保活探测与超时",
     settings_auto_reconnect: "断线自动重连",
-    settings_auto_reconnect_hint: "已建立的 SSH 会话因网络瞬断中断时按指数退避自动重连；主机密钥变更、认证失败、Vault 锁定或主动断开时永不自动重试。",
+    settings_auto_reconnect_hint: "SSH 意外断开时按指数退避重连。主机密钥变更、认证失败、密码库锁定或主动断开时不重试。",
     settings_auto_reconnect_attempts: "自动重连最大次数",
     settings_auto_reconnect_attempts_hint: "连续失败达到上限后停止自动重试并保留手动重连入口。",
     settings_auto_reconnect_delay: "初始退避间隔",
@@ -5794,7 +5768,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     custom_shell_body: "本机上任何可以在终端里运行的程序，填名称或完整路径，会在新标签里打开。",
     custom_shell_run: "打开",
     settings_keys: "键盘快捷键",
-    settings_keys_hint: "窗口提供的全部动作。解除绑定后，该组合键会交还给终端程序。↑↓ 选择动作，←→ 选择修改、解除绑定或恢复默认，Enter 执行；Esc 回到分类。",
+    settings_keys_hint: "↑↓ 选择动作   ←→ 选择操作   Enter 执行   Esc 返回分类",
     settings_nav_hint: "↑↓ 选择分类，←→ 选择设置项，Enter 打开，Esc 返回当前页。",
     keys_change: "修改",
     keys_unbind: "解除绑定",
@@ -5813,7 +5787,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     keys_save_failed_next: "再改一次会重试；重启后显示的是已保存的状态。",
     keys_scope_label: "作用范围",
     keys_scope_all: "全部范围",
-    keys_conflict_next: "改掉或解除其中一个，让每个组合键只对应一个动作。",
+    keys_conflict_next: "已跳过冲突的绑定。选择下方动作即可重新设置。",
     keys_shell_conflict_warning: "{key} 可能与终端内 Shell 按词移动或行编辑快捷键冲突。",
     snippet_manage_title: "快捷命令",
     snippet_manage_hint: "浏览和编辑不会改动终端。「填入」只把命令写进当前终端，不执行；「执行」写入后提交一次，且先要确认。",
@@ -5824,18 +5798,18 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     snippet_field_body: "命令正文",
     snippet_name_placeholder: "部署服务",
     snippet_body_placeholder: "例如 make deploy && obsctl status",
-    snippet_editor_keys: "命令正文内按回车换行，按 {save_key} 保存。",
+    snippet_editor_keys: "Enter 换行  ·  {save_key} 保存",
     snippet_save: "保存命令",
     snippet_insert: "填入",
     snippet_run: "执行",
     snippet_fill_hint: "只把命令写进终端，不执行",
     snippet_run_hint: "写入命令后提交一次，提交前需要确认",
-    snippet_copy: "复制",
+    snippet_copy: "复制命令",
     snippet_copy_hint: "复制命令到剪贴板",
     snippet_edit: "编辑",
     snippet_delete: "删除",
     snippet_delete_title: "删除这条快捷命令？",
-    snippet_delete_body: "「{name}」会从本机删除；终端里已有的内容不受影响。",
+    snippet_delete_body: "「{name}」将从本机删除。终端中已有的内容会保留。",
     snippet_delete_yes: "删除",
     snippet_delete_no: "保留",
     snippet_empty_title: "还没有快捷命令",
@@ -5845,13 +5819,13 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     snippet_terminal_ended: "这条终端没有正在运行的 Shell",
     snippet_terminal_ended_body: "没有写入任何内容。在这个标签里重新启动 Shell，或换一个终端，再选这条命令。",
     snippet_inserted: "已填入，未执行",
-    snippet_sent: "已在终端执行一次",
+    snippet_sent: "命令已发往终端",
     snippet_waiting: "已在粘贴弹窗中等待确认",
     snippet_waiting_body: "还没有写入。请在弹窗里确认；选「{cancel}」或按 Esc 不会写入任何内容。",
     snippet_saved: "已保存快捷命令",
     snippet_deleted: "已删除快捷命令",
     snippet_unreadable_title: "快捷命令文件读取失败",
-    snippet_unreadable_body: "文件 {path} 保持原样，不会被覆盖。修复或删除它，然后重新打开 Shellune。",
+    snippet_unreadable_body: "请修复 {path} 后重试。原文件已保留。",
     snippet_save_failed_detail: "没有保存：{reason}",
     snippet_line_count: "{count} 行",
     snippet_count: "已保存 {count} 条",
@@ -5873,24 +5847,19 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     connect_step_identity: "验证服务器身份",
     connect_step_login: "登录",
     connect_step_terminal: "打开终端",
-    connect_more_options: "更多选项…",
-    connect_change_sign_in: "修改登录方式…",
-    paste_trailing_break: "末尾有换行：粘贴后会立即执行",
+    paste_trailing_break: "末尾的换行可能会直接提交最后一条命令。",
     paste_trim_break: "去掉末尾换行",
-    paste_edit_hint: "点击内容即可修改。Enter 粘贴，Esc 不粘贴。",
-    paste_editing_hint: "正在编辑：Enter 换行，{confirm} 粘贴，Esc 不粘贴。",
+    paste_edit_hint: "Tab 编辑 · Enter 确认 · Esc 取消",
+    paste_editing_hint: "Enter 换行 · {confirm} 确认 · Esc 取消",
     identity_stored: "原指纹",
     identity_presented: "现指纹",
-    identity_replace_hint: "仅在你清楚变化原因（服务器重装、更换了主机密钥）或已向管理员核对新指纹时继续。继续后会再次展示新指纹，由你确认是否信任。",
     identity_replace: "移除旧指纹并重新核验…",
     auth_auto: "自动",
-    host_dialog_intro: "填好地址和用户名就能连接，其余都可以以后再说。",
     host_name_optional: "名称（可选）",
     host_group_optional: "分组（可选）",
     host_password_optional: "密码（可选）",
     host_user_optional: "用户名（可选）",
     host_key_has_passphrase: "这个私钥设置了口令",
-    host_group_basic: "基本信息",
     host_group_route: "跳板与代理",
     host_group_transfer: "文件传输",
     host_group_options: "选项",
@@ -5981,8 +5950,8 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_cancel: "取消",
     batch_close: "关闭",
     batch_run_running: "运行中",
-    batch_run_paused: "已暂停：不再开始新步骤，正在执行的命令继续",
-    batch_run_cancelling: "取消中：已请求停止，远端命令尚未退出",
+    batch_run_paused: "当前命令会继续执行，恢复后才会启动新步骤。",
+    batch_run_cancelling: "已请求停止，正在等待远端命令退出。",
     batch_run_cancelled: "已取消",
     batch_run_completed: "已完成",
     batch_run_failed: "已结束，存在失败",
@@ -5997,7 +5966,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_run_output_dropped: "较早的 {count} 行未保留在界面上",
     batch_run_timeline: "时间线",
     batch_run_step: "第 {index} 步",
-    batch_no_rollback: "重试只执行尚未完成的部分，不会撤销已经执行的内容。",
+    batch_no_rollback: "只重试未完成的步骤，已执行的更改会保留。",
     batch_retry_note: "重试：只包含未成功的主机与步骤。",
     batch_trust_question: "该主机出示了 {algorithm} {fingerprint}。本次运行是否接受？",
     batch_trust_accept: "接受",
@@ -6018,7 +5987,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_center_open: "批量任务",
     batch_center_open_hint: "编辑任务、查看本窗口的运行，或翻阅历史运行",
     batch_library_title: "已保存的任务",
-    batch_library_subtitle: "打开或编辑都不会启动任何任务：只有确认才会开始运行。",
     batch_library_empty_title: "还没有保存的任务",
     batch_library_empty_body: "在主机页选择主机并打开批量编辑器；保存会留下定义，确认后才会运行。",
     batch_library_new: "新建任务",
@@ -6047,6 +6015,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_history_no_host: "选择一台主机查看它的输出与时间线。",
     batch_history_when: "开始于 {time}",
     batch_history_hosts: "{done}/{total} 台主机已结束",
+    batch_history_incomplete_log: "日志中暂无完整记录，请重新读取。",
     batch_history_output_unread: "这个主机的输出没有读到。",
     batch_history_output_unread_reason: "这个主机的输出没有读到：{reason}",
     batch_diagnostics_copy: "复制诊断",
@@ -6089,7 +6058,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     home_more_import_hint: "导入 ~/.ssh/config 中的主机",
     home_more_restore_hint: "从备份文件恢复主机、密钥和设置",
     home_more_quick: "快速连接",
-    home_more_quick_hint: "在搜索框输入 user@host 后按回车",
+    home_more_quick_hint: "仅连接一次，不保存主机",
     home_layout_grid: "卡片视图",
     home_layout_list: "列表视图",
     home_local_button: "本地终端",
@@ -6124,9 +6093,9 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     palette_host_proxy_command: "代理命令",
     hosts_group_empty_body: "这个分组下还没有保存的连接。",
     hosts_delete_selected: "删除所选",
-    hosts_delete_selected_title: "删除所选的 {count} 台主机？",
-    hosts_delete_selected_body: "这些已保存的主机将从本机移除；当前已打开的会话保持运行。",
-    hosts_deleted_many: "已删除 {count} 台主机",
+    hosts_delete_selected_title: "删除所选的 {count} 条连接？",
+    hosts_delete_selected_body: "只移除本机保存的这些连接，已打开的会话和远端文件不受影响。",
+    hosts_deleted_many: "已删除 {count} 条连接",
     host_jump_keys: "↑↓ 选择 · Enter 添加 · Esc 关闭",
     host_jump_list_keys: "↑↓ 选择 · {alt}↑↓ 移动 · Delete 移除",
     host_jump_none_saved: "没有可添加的已保存 SSH 主机。",
@@ -6139,7 +6108,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     files_go_to_path: "前往路径\u{2026}",
     files_go_to_title: "前往文件夹",
     files_go_to_action: "打开文件夹",
-    transfers_clear_finished: "清理已完成",
+    transfers_clear_finished: "清理记录",
     transfers_cancel_all: "全部取消",
     transfers_retry_failed: "重试全部失败",
     transfers_overwrite_keep_all: "全部保留",
@@ -6171,7 +6140,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     snippet_search_placeholder: "搜索快捷命令\u{2026}",
     snippet_search_empty: "没有匹配的快捷命令。",
     snippet_keys_hint: "↑↓ 选择 · Enter 填入 · {run_key} 执行 · {new_key} 新建 · F2 编辑 · Esc 关闭",
-    quick_address_placeholder: "example.com 或 192.0.2.10",
+    quick_address_placeholder: "host.example.com 或 deploy@host:2222",
     settings_reset_default: "重置",
     sync_unsaved_changes: "有未保存的修改——请先点击保存再同步",
     host_move_to_group: "移动到分组\u{2026}",
@@ -6286,15 +6255,16 @@ backup_strings! {
     /// Title of the export dialog
     export_title: "Export backup", "导出备份";
     /// What the export holds
-    export_intro: "The file holds your hosts, groups, port forwards, saved commands, trusted server keys and preferences. Private key files are not copied, only their paths.",
-        "文件包含主机、分组、端口转发、常用命令、已信任的服务器指纹和偏好设置。私钥文件本身不会被复制，只记录它们的路径。";
-    /// The checkbox
-    export_include_secrets: "Include saved passwords", "包含已保存的密码";
-    /// Under the checkbox, when it is on
-    export_secrets_hint: "The passwords are encrypted with a passphrase you choose. Without it nobody can read them, and Shellune cannot recover it.",
-        "密码会用你设置的口令加密。没有口令谁都无法读取，Shellune 也无法找回口令。";
-    /// Under the checkbox, when it is off
-    export_no_secrets: "No password will be written to the file.", "文件中不会写入任何密码。";
+    export_intro: "Includes connections, groups, port forwards, commands, notes, AI provider settings, trusted hosts and preferences. External key files are referenced by path.",
+        "包含连接、分组、端口转发、常用命令、笔记、AI 提供商设置、已信任主机和偏好设置。外部私钥文件仅记录路径。";
+    /// The three mutually exclusive export scopes
+    export_data_only: "Data only", "仅数据";
+    export_include_secrets: "With passwords", "含连接密码";
+    /// About exporting remembered passwords
+    export_secrets_hint: "Saved connection passwords are encrypted with this passphrase. Keep it for restoring the backup. Shellune can’t recover it.",
+        "已保存的连接密码将使用以下口令加密。恢复备份时需要输入该口令，丢失后无法找回。";
+    /// About the data-only option
+    export_no_secrets: "Saved passwords and the vault will be left out.", "不导出已保存的密码和密码库。";
     /// Label of the passphrase field
     passphrase: "Passphrase", "口令";
     /// Label of the confirmation field
@@ -6402,13 +6372,15 @@ backup_strings! {
     mode_merge_hint: "The file's version of a record wins; records only on this computer are kept.",
         "同一条记录以文件为准，只在本机存在的记录会保留。";
     /// What replace does
-    mode_replace_hint: "This computer's connections, groups, forwards, commands and trusted keys are replaced by the file's.",
-        "本机的连接、分组、转发、常用命令和已信任指纹会被文件内容整体替换。";
+    mode_replace_hint: "Use the backup as the new local data. Check the removals above before continuing.",
+        "用备份数据替换本地记录。请先核对上方将要删除的内容。";
     /// The second question of a replace
-    replace_confirm: "Replace deletes everything on this computer that is not in the file. A copy of the current data is kept in the snapshots folder first. Press Confirm replace to go on.",
-        "覆盖会删除本机上文件中没有的全部内容，应用前会先在快照文件夹保存一份当前数据。点击“确认覆盖”继续。";
+    replace_confirm: "Replace local data? Records missing from the backup will be removed. Shellune will save a snapshot first.",
+        "确认覆盖本机数据？备份中没有的本地记录将被删除。Shellune 会先保存当前数据的快照。";
     /// Apply a merge
-    apply_merge: "Import", "导入";
+    apply_merge: "Merge and import", "合并导入";
+    /// Impact on AI credentials shown alongside the data changes.
+    preview_ai_forget: "{count} saved provider API key(s) will be removed from this device.", "将从本机移除 {count} 个已保存的提供商 API 密钥。";
     /// Ask to replace
     apply_replace: "Replace…", "覆盖…";
     /// Really replace
@@ -6475,15 +6447,13 @@ backup_strings! {
     export_running: "Saving the backup…", "正在保存备份…";
     /// Unlocking or applying is running in the background
     import_running: "Working…", "正在处理…";
-    /// Export checkbox: take the whole vault along
-    export_include_vault: "Include the vault (keys, passwords, host trust)",
-        "包含密码库（密钥、密码、主机信任）";
-    /// Under the vault checkbox: why the sync passphrase is asked for
-    export_vault_hint: "A backup with the vault's secrets always needs the non-empty sync passphrase, even when WebDAV has a password.",
-        "包含密码库秘密的备份始终需要非空同步口令，即使 WebDAV 已设置密码。";
+    /// Include the vault in the export
+    export_include_vault: "With vault", "含完整密码库";
+    /// Why the sync passphrase is asked for
+    export_vault_hint: "Keys, passwords and trust records are protected by the sync passphrase. Keep it for restoring this backup.",
+        "密钥、密码和信任记录将使用同步口令加密。请妥善保管口令，恢复备份时需要用到。";
     /// The saved sync passphrase is used, no field is drawn
-    export_vault_saved: "The saved sync passphrase seals this backup; it is not retyped.",
-        "此备份使用已保存的同步口令密封，无需再次输入。";
+    export_vault_saved: "Using the saved sync passphrase.", "使用已保存的同步口令。";
     /// Field label when no sync passphrase is saved yet
     export_vault_passphrase: "Sync passphrase", "同步口令";
     /// Confirmation field label
@@ -6507,8 +6477,8 @@ backup_strings! {
     preview_vault_line: "{keys} keys, {passwords} passwords, {trust} trusted identities",
         "{keys} 把密钥、{passwords} 条密码、{trust} 条信任记录";
     /// Preview line: the vault part replaces this device's vault
-    preview_vault_replace: "The file's vault replaces this device's vault.",
-        "文件中的密码库将替换此设备的密码库。";
+    preview_vault_replace: "The backup replaces the local vault’s keys, shared passwords and trust records, even when merging.",
+        "即使选择合并，备份也会替换本机密码库中的密钥、共享密码和信任记录。";
     /// Applied: the vault was restored
     import_done_vault: "The vault was restored with all of its records and trust.",
         "密码库已连同全部记录与信任恢复。";
@@ -6638,8 +6608,8 @@ sync_strings! {
     /// Switch: encrypt synced vault with separate sync passphrase
     separate_passphrase: "Encrypt vault with separate sync passphrase", "使用独立同步口令加密密码库";
     /// Under it
-    separate_passphrase_hint: "When on, the synced vault is encrypted only with the sync passphrase below instead of your WebDAV password, so the WebDAV server cannot decrypt it.",
-        "开启后，同步的密码库仅使用下方的独立同步口令加密，不再复用 WebDAV 登录密码，WebDAV 服务器无法解密密码库内容。";
+    separate_passphrase_hint: "Only the sync passphrase below can decrypt the synced vault. Your WebDAV password cannot unlock it.",
+        "只用下方的同步口令加密密码库，WebDAV 登录密码无法解密。";
     /// Field: the sync passphrase
     passphrase: "Sync passphrase", "同步口令";
     /// Under it
@@ -7008,6 +6978,9 @@ macro_rules! guard_strings {
 }
 
 guard_strings! {
+    /// Explain the write guard before showing a technical storage diagnostic.
+    host_recovery: "Saving is paused to protect your data. Check the format and permissions of hosts.json, then try again.",
+        "已暂停保存以保护原文件。请检查 hosts.json 的格式和读取权限，然后重试。";
     /// The banner: which files could not be read and what is paused because of it
     banner: "Saving is paused: the {list} could not be read. Hosts, groups, forwards and imports are not saved until they can be, so the files stay exactly as they are.",
         "已暂停保存：无法读取{list}。在能够读取之前，主机、分组、转发和导入都不会保存，这些文件保持原样。";
@@ -7067,6 +7040,8 @@ macro_rules! import_strings {
 }
 
 import_strings! {
+    hidden_chosen: "{count} selected outside this view", "另有 {count} 个已选项未显示";
+    all_rows_hint: "Applies to the entire preview, including hidden rows.", "作用于全部预览项，包括被筛选隐藏的行。";
     /// Label of the source chooser at the top of the import dialog
     source_label: "Import from", "导入来源";
     /// The source chooser's choice of an OpenSSH configuration
@@ -7169,11 +7144,11 @@ import_strings! {
     /// Home tile: pull the data from WebDAV
     home_pull: "Pull from WebDAV sync", "从 WebDAV 同步拉取";
     /// Home tile hint: pull the data from WebDAV
-    home_pull_hint: "Bring in the hosts your other devices synced", "拉取其他设备同步的主机与数据";
+    home_pull_hint: "Sync from another device", "拉取其他设备同步的主机与数据";
     /// Home tile: import from other clients
     home_clients: "Import from other clients", "从其他客户端导入";
     /// Home tile hint: import from other clients
-    home_clients_hint: "PuTTY, Xshell, MobaXterm, SecureCRT or a CSV file", "PuTTY、Xshell、MobaXterm、SecureCRT 或 CSV 文件";
+    home_clients_hint: "PuTTY, Xshell, CSV and more", "支持 PuTTY、Xshell 和 CSV 等";
     /// Notification when sync has to be set up before the pull
     pull_setup: "Set up the WebDAV server first", "请先设置 WebDAV 服务器";
     /// Its detail: the pull follows the save
@@ -7533,9 +7508,9 @@ broadcast_strings! {
     ended: "Broadcast input ended: fewer than two panes are left in the group.",
         "广播输入已结束：组内已不足两个窗格。";
     /// The paste dialog of a broadcast paste
-    paste_receivers: "Sent to {count} panes", "将发送到 {count} 个窗格";
-    /// The paste dialog of a broadcast paste when some members are skipped
-    paste_receivers_partial: "Sent to {live} of {count} panes", "将发送到 {live}/{count} 个窗格";
+    paste_receivers: "Will send to {count} panes", "将发送到 {count} 个窗格";
+    paste_receivers_partial: "Will send to {live} of {count} panes", "将发送到 {live}/{count} 个窗格";
+    paste_tab: "Tab {number}", "标签 {number}";
     /// The position of a pane in the member picker, before its address
     picker_position: "Pane {position}", "窗格 {position}";
 }
@@ -7597,7 +7572,30 @@ snippet_var_strings! {
     /// Destination of a command inserted into a task.
     step_destination: "Batch step {count}", "批量任务 · 步骤 {count}";
     /// A step that would be submitted to multiple terminals.
-    broadcast_destination: "Broadcast", "广播";
+    broadcast_destination: "Broadcast to {count} panes", "广播至 {count} 个窗格";
+    review_run: "Review & run…", "确认执行…";
+    review_insert: "Review & insert…", "确认填入…";
+    resolve_insert: "Fill & insert…", "填写后插入…";
+    resolve_run: "Fill & run…", "填写后执行…";
+    template_copy: "Copy template", "复制模板";
+    template_copy_hint: "Copy the original text with placeholders", "复制原文，保留变量占位符";
+    delivery_lines: "Line by line · {ms} ms", "逐行发送 · 间隔 {ms} 毫秒";
+    keyboard_manage: "↑↓ select  ·  F2 edit  ·  {new_key} new  ·  Esc close", "↑↓ 选择  ·  F2 编辑  ·  {new_key} 新建  ·  Esc 关闭";
+    keyboard_new: "{new_key} new  ·  Esc close", "{new_key} 新建  ·  Esc 关闭";
+    confirm_keys: "← → choose  ·  Enter confirm  ·  Esc cancel", "← → 选择  ·  Enter 确认  ·  Esc 取消";
+    choose_keys: "↑↓ select  ·  Enter apply  ·  Esc close menu", "↑↓ 选择  ·  Enter 应用  ·  Esc 收起菜单";
+    retry_read: "Try again", "重新读取";
+    retry_done: "Commands reloaded", "快捷命令已重新载入";
+    show_path: "Copy file path", "复制文件路径";
+    reset_all: "Clear filters", "清除筛选";
+    insert_variable: "Insert variable", "插入变量";
+    copy_suffix: " copy", " 副本";
+    changed: "The saved command changed while you were editing. Save a copy to keep both versions.", "原命令已在编辑期间更新，可另存为副本以保留两个版本。";
+    save_copy: "Save a copy", "另存为副本";
+    discard_title: "Discard unsaved changes?", "放弃未保存的更改？";
+    continue_editing: "Keep editing", "继续编辑";
+    discard: "Discard", "放弃更改";
+    delay_help: "Delay applies only when running multiple lines.", "仅执行多行命令时使用行间延迟。";
     /// Editor field: the tags
     field_tags: "Tags", "标签";
     /// Placeholder of the tags field
@@ -7612,8 +7610,8 @@ snippet_var_strings! {
     /// A folder that cannot be used
     folder_invalid: "The folder cannot be used: {reason}", "目录无法使用：{reason}";
     /// How variables are written, under the command
-    syntax_hint: "Write {{name}} or {{name:default}} for a value filled in each time it is used; \\{{ types {{ as it is.",
-        "用 {{name}} 或 {{name:默认值}} 表示每次使用时填写的值；\\{{ 会原样输出 {{。";
+    syntax_hint: "Use {{name}} or {{name:default}} for values you fill in later. \\{{ types {{ as it is.",
+        "用 {{name}} 或 {{name:默认值}} 设置变量。\\{{ 会原样输出 {{。";
     /// A problem in a variable, at its place in the command
     template_problem: "Line {line}, column {column}: {reason}. This part is sent exactly as typed.",
         "第 {line} 行第 {column} 列：{reason}。这部分会按原文发送。";
@@ -7670,6 +7668,15 @@ snippet_var_strings! {
         "打开批量任务，以此命令作为步骤，在其中选择主机。";
     /// Button: close the form
     fill_cancel: "Cancel", "取消";
+    fill_value: "Enter a value", "输入参数值";
+    fill_required: "Required", "必填";
+    fill_optional: "Optional", "可选";
+    fill_caption: "Parameters", "参数";
+    fill_empty: "The command is empty after substitution.", "替换变量后命令为空。";
+    fill_left: "{count} required fields left", "还需填写 {count} 项";
+    fill_left_one: "1 required field left", "还需填写 1 项";
+    fill_ready: "All set", "已填完";
+    fill_next: "Enter next  ·  {key} continue", "Enter 下一项  ·  {key} 继续";
     /// A batch task is already running, so no new one is opened
     batch_busy: "A batch task is running. Open it when it is done to run this command on more hosts.",
         "已有批量任务在运行，请在其结束后再在多台主机上执行此命令。";
@@ -7677,19 +7684,14 @@ snippet_var_strings! {
     toolbar: "Shortcut commands", "快捷命令";
     /// Title of the picker
     picker_title: "Insert a shortcut command", "插入快捷命令";
-    /// The batch picker can only insert into the draft.
-    picker_step_hint: "↑↓ Select   ·   Enter Add to step   ·   Esc Back", "↑↓ 选择   ·   Enter 加入步骤   ·   Esc 返回";
-    /// Under the title of the picker
-    picker_hint: "↑↓ Select   ·   Enter Fill in   ·   {run_key} Run",
-        "↑↓ 选择   ·   Enter 填入   ·   {run_key} 执行";
     /// Placeholder of the picker's search field
     picker_search: "Search name, command, #tag or folder…", "搜索名称、命令、#标签或目录…";
     /// The library is empty
-    picker_empty: "No shortcut commands yet. Manage them to add one.", "还没有快捷命令，可在管理中新建。";
+    picker_empty: "No shortcut commands yet", "还没有快捷命令";
     /// Nothing matches the search
     picker_no_match: "No shortcut command matches.", "没有匹配的快捷命令。";
     /// Button: open the manager
-    picker_manage: "Manage…", "管理…";
+    picker_manage: "Manage commands…", "管理命令…";
 }
 
 /// The shortcut command strings of one language (R2).
@@ -8330,7 +8332,7 @@ startup_strings! {
     /// Stop title: stage 1 failed
     failed_settings: "The settings could not be read", "无法读取设置";
     /// Stop title: stage 2 failed
-    failed_hosts: "The host book could not be read", "无法读取主机簿";
+    failed_hosts: "Couldn’t load host data", "无法读取主机数据";
     /// Stop title: stage 3 failed
     failed_workspace: "Forwards, groups or the workspace could not be read",
         "无法读取转发、分组或工作区";
@@ -8357,9 +8359,10 @@ startup_strings! {
     /// Visual cue above the stop buttons indicating the details area can scroll
     scroll_hint: "Scroll or use ↑/↓ / PageUp / PageDown for full details",
         "滚动或按 ↑/↓ / PageUp / PageDown 查看完整详情";
-    /// Under the reason: what the two buttons do
-    failed_hint: "Continue opens Shellune with what could be read. The files are in the data folder.",
-        "选择“继续”将以已读取的内容打开 Shellune。相关文件都在配置文件夹中。";
+    /// Recovery choices underneath the stage name
+    failed_hint: "Check the file in the data folder and try again, or continue with the data that loaded.",
+        "请检查配置文件后重试，或仅使用已读取的数据继续启动。";
+    retry: "Try again", "重新读取";
     /// Button: go on with what could be read
     continue_start: "Continue", "继续";
     /// Button: open the folder the files are in
@@ -8431,10 +8434,20 @@ security_strings! {
     /// The connection form, naming the key that will sign
     managed_chosen: "Signing in with: {name}", "登录密钥：{name}";
     /// Search field placeholder of the page
-    search_placeholder: "Search by name, user, algorithm, fingerprint or host",
-        "按名称、用户名、算法、指纹或主机搜索";
+    search_placeholder: "Search vault", "搜索密码库";
+    search_help: "Search by name, username, comment, algorithm, fingerprint or host", "可搜索名称、用户名、备注、算法、指纹或关联主机";
     /// Section heading
     keys_title: "SSH keys", "SSH 密钥";
+    vault_empty: "Your vault is empty", "密码库还没有记录";
+    vault_get_started: "Import or generate an SSH key, or add a password to use with saved connections.", "可以导入或生成 SSH 密钥，也可以添加密码。保存后即可在连接配置中选用。";
+    show_all: "Show all records", "显示全部记录";
+    vault_entry: "Name and identity", "名称与身份";
+    confirm_unbind: "Confirm unbind", "确认解绑";
+    expand: "Expand", "展开";
+    collapse: "Collapse", "收起";
+    export_short: "Export", "导出";
+    vault_usage: "Used by", "关联连接";
+    vault_created: "Created", "创建时间";
     /// Section heading
     credentials_title: "Passwords", "密码";
     /// No key is in the vault
@@ -8512,9 +8525,15 @@ security_strings! {
     import_intro: "The key is re-protected by this app's vault. The original file is not changed, moved or read again.",
         "密钥导入后由应用密码库重新保护。原文件不会被修改、移动或再次读取。";
     /// Import field
-    import_pem: "OpenSSH private key text", "OpenSSH 私钥内容";
-    /// Import field
-    import_passphrase: "Key passphrase, when it has one", "密钥口令（如有）";
+    import_pem: "OpenSSH private key", "OpenSSH 私钥";
+    import_paste: "Paste the full private key, including the BEGIN and END lines", "在此粘贴完整私钥，包含 BEGIN 和 END 行";
+    import_optional: "Only for encrypted keys", "仅加密密钥需要填写";
+    import_reading: "Reading…", "读取中…";
+    import_regular_file: "Choose a private key file.", "请选择私钥文件。";
+    import_empty_file: "This file is empty. Choose another file or paste the private key.", "文件为空，请选择其他文件或粘贴私钥。";
+    import_changed: "Kept your edits. Select the file again to replace them.", "已保留你输入的内容。如需替换，请重新选择文件。";
+    import_submit: "Import key", "导入密钥";
+    import_passphrase: "Key passphrase", "密钥口令";
     /// Import field
     import_name: "Name", "名称";
     /// Import refusal: nothing typed
@@ -8529,7 +8548,10 @@ security_strings! {
     import_rsa_small: "The RSA key is {bits} bits, below the 3072 this build generates; replacing it is worth planning.",
         "这把 RSA 密钥为 {bits} 位，低于本应用生成密钥的 3072 位，建议计划更换。";
     /// Generate dialog title
-    generate_title: "Generate a key", "生成密钥";
+    generate_title: "Generate an SSH key", "生成 SSH 密钥";
+    generate_submit: "Generate key", "生成密钥";
+    key_record_changed: "This key has changed or is no longer available. Reopen its details before continuing.",
+        "密钥已变更或不可用，请重新打开详情核对后再操作。";
     /// Generate field
     generate_name: "Name", "名称";
     /// Generate field
@@ -8544,8 +8566,8 @@ security_strings! {
     /// Export dialog title
     export_title: "Export private key", "导出私钥";
     /// Export dialog intro
-    export_intro: "The export passphrase protects this one file and is never saved. It is not the WebDAV password and not a sync passphrase.",
-        "导出口令只保护这一个文件，不会被保存。它不是 WebDAV 密码，也不是同步口令。";
+    export_intro: "Choose a passphrase for this file. Shellune won’t save it.",
+        "请为导出文件设置独立口令，Shellune 不会保存该口令。";
     /// Export field
     export_passphrase: "Export passphrase", "导出口令";
     /// Export field
@@ -8572,14 +8594,26 @@ security_strings! {
     /// Rotate dialog title
     rotate_title: "Rotate a key", "轮换密钥";
     /// Rotate dialog intro
-    rotate_intro: "The chosen connections move to a newly generated key. Deploy the new public key on the servers yourself; this app does not change any server.",
-        "所选连接将迁移到新生成的密钥。新公钥需要你自行部署到服务器，此操作不会改动任何服务器。";
+    rotate_intro: "Move selected connections from “{name}” to a new key. Deploy the public key on the servers yourself.",
+        "将所选连接从“{name}”迁移到新密钥。请自行将新公钥部署到服务器。";
+    choose_all: "Select all", "全选";
+    clear_choice: "Clear selection", "取消全选";
+    rotate_all_required: "Keep the old key while any connections still use it.",
+        "仍有连接使用旧密钥，需要保留这把密钥。";
+    rotate_key_changed: "The key or its connections changed. Reopen the record to review the current bindings.",
+        "密钥或关联连接已变更，请重新打开记录核对。";
+    rotate_remaining: "Connections still using the old key · {count}. Move them before retiring it.",
+        "仍有 {count} 个连接使用旧密钥，请先迁移这些连接再退役。";
+    rotate_immediate_warning: "Deletion can’t be undone. Confirm you have another way to sign in before continuing.",
+        "旧密钥将被永久删除，请确认还有其他方式登录服务器。";
+    rotate_delete: "Rotate and delete old key", "轮换并删除旧密钥";
+    rotate_submit: "Rotate key", "轮换密钥";
     /// Rotate field
     rotate_new_name: "New key name", "新密钥名称";
     /// Rotate heading
     rotate_hosts: "Connections to move", "要迁移的连接";
     /// Rotate checkbox
-    rotate_retire: "Delete the old key once nothing uses it", "旧密钥不再被使用后删除";
+    rotate_retire: "Delete the old key immediately after moving", "迁移后立即删除旧密钥";
     /// Under the unchecked retire box
     rotate_keep_hint: "The old key is kept until you delete it yourself.", "旧密钥会保留，直到你自行删除。";
     /// Rotate refusal
@@ -8591,8 +8625,18 @@ security_strings! {
     /// Delete key dialog title
     delete_key_title: "Delete a key", "删除密钥";
     /// Delete key dialog: the connections that will lose their sign-in
-    delete_affected: "These connections sign in with it and will have to choose a way again:",
-        "以下连接正在使用它，删除后需要重新选择登录方式：";
+    delete_affected: "Affected connections · {count}", "受影响的连接 · {count}";
+    usage_sign_in: "Sign-in", "登录";
+    usage_proxy: "Proxy", "代理";
+    usage_script: "Login script", "登录脚本";
+    delete_indirect: "Deletion can’t be undone. Direct sign-ins will be unbound. Proxies and login scripts will keep their settings and need a replacement password.",
+        "删除后无法撤销。直接登录的绑定会解除，代理和登录脚本会保留原配置，需要另选密码才能继续使用。";
+    delete_warning: "You’ll need to set up sign-in again for these connections. This deletion can’t be undone.",
+        "删除后，这些连接需要重新配置登录方式。删除操作无法撤销。";
+    delete_changed: "The record or its connections changed. Review the updated details before deleting.",
+        "记录或关联连接已更改。请核对最新信息，再确认删除。";
+    delete_unavailable: "The record has changed or is no longer available. Reopen the vault to review it.",
+        "这条记录已变更或不可用，请重新打开密码库核对。";
     /// Delete password dialog title
     delete_credential_title: "Delete a password", "删除密码";
     /// Delete finished (a key)
@@ -8600,7 +8644,8 @@ security_strings! {
     /// Delete finished (a password)
     delete_credential_done: "Password deleted", "密码已删除";
     /// A record no connection references
-    delete_none_affected: "No connection uses it.", "没有连接使用它。";
+    delete_none_affected: "No connections use this record. Deletion can’t be undone.",
+        "当前没有连接使用这条记录。删除操作无法撤销。";
     /// New password dialog title
     new_credential_title: "New password", "新建密码";
     /// Field
@@ -8619,12 +8664,22 @@ security_strings! {
     charset_symbols: "Symbols", "符号";
     /// Length field label
     password_length: "Length", "长度";
+    password_generator: "Password generator", "密码生成器";
+    password_enter: "Enter a password or generate one below", "输入密码，或在下方生成";
+    password_keep: "Leave blank to keep the current password", "留空保留现有密码";
+    password_shared: "Connections using this password · {count}. Changes apply at the next sign-in.",
+        "关联连接 · {count}。新密码将在下次登录时使用。";
+    password_length_error: "Use a whole number from {min} to {max}. Your password hasn’t changed.",
+        "请输入 {min} 到 {max} 之间的整数。当前密码已保留。";
+    password_one_class: "Choose at least one character type.", "至少保留一种字符类型。";
+    password_changed_elsewhere: "This password changed elsewhere. Reopen the record before saving.",
+        "这条密码记录已在其他地方更改，请重新打开后再保存。";
     /// Refusal: neither typed nor generated
     password_missing: "Type a password or generate one.", "请输入或生成密码。";
     /// Edit password dialog title
     edit_credential_title: "Edit password", "编辑密码";
     /// Edit password field: empty keeps the current value
-    edit_credential_password: "New password (empty keeps the current one)", "新密码（留空保持不变）";
+    edit_credential_password: "New password", "新密码";
     /// A saved password edit reached every referencing connection
     credential_edited: "Saved. Every connection that shares this password now uses the new value.",
         "已保存。共享此密码的所有连接即使用新值。";
@@ -8662,16 +8717,38 @@ security_strings! {
     /// Nothing matches the search
     trust_no_match: "No accepted identity matches the search.", "没有匹配的信任记录。";
     /// Row caption: where the record came from
-    trust_from_vault: "vault", "密码库";
+    trust_from_vault: "Vault", "密码库";
     /// Row caption: where the record came from
-    trust_from_this_mac: "this device only", "仅此设备";
+    trust_from_this_mac: "This device", "本机";
+    trust_both: "Vault + device", "密码库和本机";
+    trust_conflict: "Keys differ", "指纹不同";
+    trust_conflict_hint: "Connections use the vault key while unlocked. The device has a different key for the same algorithm.",
+        "解锁后连接使用密码库中的密钥。本机为同一算法保存了另一枚指纹。";
+    trust_conflict_remove: "Check both fingerprints. Removing this entry also removes the different key saved on this device.",
+        "请核对两枚指纹。移除这条记录也会移除本机保存的另一把密钥。";
+    trust_changed: "A saved identity changed. Check the current fingerprints and select again.",
+        "信任记录已变化，请核对当前指纹后重新选择。";
+    trust_partial: "The vault was updated. Check the remaining records on this device.",
+        "密码库已更新，请检查本机保留的信任记录。";
+    trust_write_failed: "Couldn’t update the trusted hosts on this device.", "未能更新本机信任记录。";
+    trust_hidden: "{count} outside this search", "其中 {count} 条不在搜索结果中";
+    trust_status: "Source", "来源";
+    trust_endpoint: "Server", "服务器";
+    trust_time: "Accepted", "接受时间";
+    trust_shortcuts: "↑ ↓ Move · Space Select · Enter Details", "↑ ↓ 移动 · 空格选择 · 回车查看详情";
+    trust_select_matches: "Select matches", "全选搜索结果";
+    trust_deselect_matches: "Deselect matches", "取消选择当前结果";
+    trust_empty_guide: "Accept a server key when connecting, or import an OpenSSH known_hosts file.",
+        "连接时确认服务器指纹，或导入 OpenSSH 的 known_hosts 文件。";
+    trust_export_scope: "Export all {count} identities, including entries outside this search.",
+        "导出全部 {count} 条信任记录，包含当前搜索范围外的记录。";
     /// Detail label of a trust row
     trust_accepted: "Accepted {date}", "接受于 {date}";
     /// Delete dialog title of one trust record
     trust_delete_title: "Remove trusted identity", "移除信任身份";
     /// Delete dialog body
-    trust_delete_body: "The next connection to {server} asks about this server again, as an unknown host. No password is needed for this.",
-        "下次连接 {server} 时将按未知主机重新询问。此操作不需要任何口令。";
+    trust_delete_body: "You’ll need to verify this key again on the next connection to {server}. Other algorithms stay trusted.",
+        "下次连接 {server} 时，需要重新核验这把密钥。其他算法的信任记录会保留。";
     /// Delete dialog button
     trust_delete_action: "Remove", "移除";
     /// Delete finished
@@ -8790,8 +8867,8 @@ security_strings! {
     empty_unused: "Every record in the vault is bound to at least one connection.",
         "密码库中的记录均已绑定到连接。";
     /// Empty-selection guide in the wide master-detail vault workbench
-    detail_select_hint: "Select a key or password on the left to inspect its details, copy values or manage bound connections.",
-        "在左侧选择密钥或共享密码，以查看详情、复制内容或管理绑定的连接。";
+    detail_select_hint: "↑ ↓  Select a record    Enter  View details    Esc  Close details",
+        "↑ ↓  选择记录    回车  查看详情    Esc  关闭详情";
     /// Tooltip for copying a key's public key
     copy_public_key: "Copy public key", "复制公钥";
     /// Tooltip for copying a key's fingerprint
@@ -8909,8 +8986,8 @@ security_strings! {
     /// Export checkbox: also write companion .pub public key file
     export_include_pub: "Also write companion .pub public key file", "同时写出配套的 .pub 公钥文件";
     /// Rotate dialog stage 1 guidance
-    rotate_stage1_hint: "Step 1 generates the new key and switches the chosen connections while keeping the old key intact. Retire the old key in Step 2 after deploying and testing.",
-        "第 1 步生成新密钥并切换所选连接，同时保留旧密钥不删。请在远端部署并验证可用后，再执行第 2 步退役旧密钥。";
+    rotate_stage1_hint: "Keep the old key until you’ve deployed and tested the new one.",
+        "建议先保留旧密钥，部署并验证新密钥后再退役。";
     /// Rotate stage 2 button: retire previous key after deployment confirmation
     rotate_retire_old_action: "Deployed — Retire old key", "已部署——退役旧密钥";
     /// Rotate stage 2 dismiss button: keep previous key
@@ -8928,7 +9005,7 @@ security_strings! {
     ssh_profile_modern: "Modern", "现代安全";
     /// Profile description: Modern
     ssh_profile_modern_hint: "Prefers post-quantum mlkem768x25519-sha256 KEX and AEAD ciphers; compatible with modern servers.",
-        "优先抗量子 mlkem768x25519-sha256 与现代 AEAD 加密套件，兼容主流服务器。";
+        "优先使用 mlkem768x25519-sha256 抗量子密钥交换和 AEAD 加密。";
     /// Profile name: Strict Post-Quantum
     ssh_profile_strict_pq: "Strict PQ", "严格抗量子";
     /// Profile description: Strict Post-Quantum
@@ -8980,9 +9057,42 @@ security_strings! {
     trust_import_known_hosts: "Import known_hosts…", "导入 known_hosts…";
     /// Button to export OpenSSH known_hosts
     trust_export_known_hosts: "Export known_hosts…", "导出 known_hosts…";
+    trust_reading: "Reading known_hosts…", "正在读取 known_hosts…";
+    trust_review_import: "Review server keys", "核对待导入的主机密钥";
+    trust_add_new: "Import new keys ({count})", "导入 {count} 条新密钥";
+    trust_incoming: "New", "新增";
+    trust_existing: "Duplicates", "重复";
+    trust_conflicts: "Conflicts", "冲突";
+    trust_skipped: "Skipped", "跳过";
+    trust_line: "Line {line}", "第 {line} 行";
+    trust_add_hint: "Only the new keys below will be added. Make sure you trust their source.",
+        "只会添加下列新密钥，请确认文件来源可信。";
+    trust_existing_hint: "These keys are already trusted or appear earlier in this file. They won’t be added again.",
+        "这些密钥已受信任或已在文件中出现，不会重复添加。";
+    trust_conflict_hint_import: "A different key already exists or appears earlier in the file. The conflicting key will be skipped.",
+        "已有记录或文件中较早的行使用了不同密钥。下列冲突的密钥不会导入。";
+    trust_skipped_hint: "These entries can’t be used as host keys. Check the line numbers in the original file.",
+        "下列内容无法用作主机密钥，可按行号核对原文件。";
+    trust_keep: "Keep", "保留";
+    trust_skip: "Skip", "跳过";
+    trust_skip_revoked: "Key marked as revoked", "密钥已被吊销";
+    trust_skip_cert: "Certificate authority entry", "证书颁发机构记录";
+    trust_skip_hashed: "Hashed hostname", "主机名已哈希";
+    trust_skip_pattern: "Host pattern or exclusion", "通配符或排除规则";
+    trust_skip_invalid: "Invalid host, port or key format", "主机、端口或密钥格式无效";
+    trust_skip_revoked_detail: "A revoked key can’t be added as a trusted host key.", "同一密钥的其他记录也不会导入。";
+    trust_skip_cert_detail: "A CA entry identifies the issuer of a certificate.",
+        "证书颁发机构用于验证证书，无法作为单台服务器的密钥。";
+    trust_skip_hashed_detail: "The file doesn’t contain a readable server address.", "文件中没有可读取的服务器地址。";
+    trust_skip_pattern_detail: "Use an individual hostname or IP address for a server.", "请使用单台服务器的主机名或 IP 地址。";
+    trust_skip_invalid_detail: "Expected a host, a key algorithm and a Base64 public key.", "每行应包含主机、密钥算法和 Base64 公钥。";
+    trust_file_empty: "No server keys found in this file.", "此文件中没有主机密钥。";
+    trust_import_changed: "Saved keys changed. Reopen the file to compare it with the latest records.",
+        "已保存的密钥发生变化，请重新打开文件核对最新记录。";
+    trust_export_failed: "Couldn’t export known_hosts", "未能导出 known_hosts";
     /// Structured summary after importing known_hosts
-    trust_import_done: "Imported {imported} identities ({already} already trusted, {conflicts} conflicts, {skipped} skipped: {revoked} revoked, {hashed} hashed, {malformed} malformed)",
-        "已导入 {imported} 条身份（{already} 条已信任，{conflicts} 条冲突，{skipped} 条跳过：{revoked} 条已吊销、{hashed} 条哈希主机名、{malformed} 条损坏行）";
+    trust_import_done: "Imported {imported} · {already} duplicates · {conflicts} conflicts · {skipped} skipped",
+        "新增 {imported} 条 · 重复 {already} 条 · 冲突 {conflicts} 条 · 跳过 {skipped} 条";
     /// Summary after exporting known_hosts
     trust_export_done: "Exported {count} trusted identities to {path}",
         "已导出 {count} 条受信任身份至 {path}";
@@ -8995,8 +9105,8 @@ security_strings! {
     /// Trust batch delete dialog title
     trust_batch_delete_title: "Remove {count} trusted identities", "批量移除 {count} 条受信任身份";
     /// Trust batch delete dialog body
-    trust_batch_delete_body: "The selected host keys will be removed from both this device and the vault. Future connections to those hosts will ask to verify their keys again.",
-        "所选主机密钥将从本机和密码库中一并移除，下次连接这些主机时将重新询问核验。";
+    trust_batch_delete_body: "Each key will be removed from the locations shown below. You’ll need to verify these keys again when connecting.",
+        "将从下列位置移除所选密钥。下次连接时，需要重新核验这些密钥。";
     /// Trust batch delete finished notice
     trust_batch_deleted: "Removed {count} trusted identities", "已移除 {count} 条受信任身份";
     /// Randomart heading for previously stored key
@@ -9264,13 +9374,13 @@ notes_strings! {
     /// Tooltip of the detail's delete button
     delete_hint: "Delete this note", "删除此笔记";
     /// Inline question before an edited note is left
-    discard_prompt: "Discard your unsaved changes?", "放弃未保存的修改？";
+    discard_prompt: "Save changes to this runbook?", "要保存对这本手册的修改吗？";
     /// Inline question before an edited note is left for another session
     discard_prompt_session: "Discard your unsaved changes and switch sessions?",
         "放弃未保存的修改并切换会话？";
     /// Inline question before an edited note is left for the AI assistant
-    discard_prompt_ai: "Discard your unsaved changes and open the AI assistant?",
-        "放弃未保存的修改并打开 AI 助手？";
+    discard_prompt_ai: "Save changes before opening the AI assistant?",
+        "打开 AI 助手前保存修改吗？";
     /// Button that leaves the editor and drops its changes
     discard_confirm: "Discard", "放弃";
     /// Button that stays in the editor
@@ -9743,7 +9853,7 @@ ai_strings! {
     settings_providers: "AI providers", "AI 模型提供商";
     /// Settings item hint: AI providers
     settings_providers_hint: "Add a provider, test the connection, then select a default model. Keys are encrypted in the vault.",
-        "添加提供商，测试连接后选择默认模型。密钥加密保存在密码库中。";
+        "添加提供商并测试连接，再选择默认模型。密钥加密保存。";
     /// Add provider button
     add_provider: "Add provider", "新增提供商";
     /// Edit provider button
@@ -9774,8 +9884,12 @@ ai_strings! {
     protocol_responses_hint: "Uses the Responses API. The client appends /responses unless the base URL already ends in it.",
         "使用 Responses API；若 Base URL 尚未以 /responses 结尾，客户端会自动追加。";
     /// Explains unauthenticated and existing-key behavior
-    api_key_help: "No key is required: requests are sent without authentication. For an existing key, blank keeps it; only Remove deletes it.",
-        "可不设置 API Key，请求将不进行身份认证。编辑时留空会保留已有密钥，只有勾选清除才会删除。";
+    api_key_help: "Leave blank for a service that accepts requests without a key.", "服务无需认证时可留空。";
+    api_key_saved: "Leave blank to keep the key in your vault. Enter a new key to replace it.", "留空将保留密码库中的密钥。输入新密钥可替换。";
+    api_key_reuse: "Use the key saved for {from} at {to}", "允许将 {from} 的已存密钥用于 {to}";
+    api_key_reuse_problem: "Confirm the new destination, enter another key or remove the saved key.", "请确认新地址、输入其他密钥，或移除已存密钥。";
+    api_key_replacing: "Saving will replace the key in your vault.", "保存后将替换密码库中的密钥。";
+    api_key_removing: "Saving will remove the key from your vault.", "保存后将从密码库移除密钥。";
     /// Protocol option: Anthropic
     protocol_anthropic: "Anthropic", "Anthropic 协议";
     /// Field: base URL
@@ -9783,14 +9897,13 @@ ai_strings! {
     /// Field: base URL placeholder
     field_base_url_placeholder: "https://api.openai.com/v1", "https://api.openai.com/v1（或 http://127.0.0.1:11434/v1）";
     /// Field: model
-    field_model: "Model", "模型标识";
+    field_model: "Default model", "默认模型";
     /// Field: model placeholder
     field_model_placeholder: "e.g. gpt-4.1 or claude-sonnet-4-20250514", "例如：gpt-4.1 或 claude-sonnet-4-20250514";
     /// Field: API key
     field_api_key: "API key (stored in encrypted Vault)", "API Key（加密存入密码库）";
     /// Field: API key placeholder
-    field_api_key_placeholder: "Optional for local models; leave blank to keep existing key",
-        "本地模型可留空；编辑时留空则保留已有密钥";
+    field_api_key_placeholder: "Enter API key", "输入 API Key";
     /// Clear stored API key toggle
     clear_api_key: "Remove stored API key", "清除已存 API Key";
     /// Key stored badge
@@ -9800,8 +9913,8 @@ ai_strings! {
     /// Insecure HTTP warning badge
     insecure_http_badge: "Plaintext HTTP", "明文 HTTP";
     /// Insecure HTTP confirmation checkbox label (R5)
-    insecure_http_confirm: "I understand this non-loopback http:// endpoint sends requests and keys without TLS",
-        "我已了解该非回环 http:// 地址未经 TLS 加密，确认允许发送请求";
+    insecure_http_confirm: "Allow unencrypted HTTP. Requests and API keys will be sent in plain text.",
+        "允许此地址使用明文 HTTP。请求内容和 API Key 都将以明文发送。";
     /// Save provider button
     save_provider: "Save provider", "保存提供商";
     /// Saving provider button
@@ -9833,7 +9946,7 @@ ai_strings! {
     /// No selection available
     no_selection_toast: "Select text in the active terminal first", "请先在当前终端中选中文本";
     /// No active host metadata
-    no_host_toast: "No saved host metadata for this session", "当前会话没有关联的已保存主机信息";
+    no_host_toast: "No saved host linked", "未关联已保存的主机";
     /// Prompt placeholder
     prompt_placeholder: "Ask about an error, command, or runbook…", "询问报错原因、命令用法或排障建议……";
     /// Send button
@@ -9849,8 +9962,8 @@ ai_strings! {
     /// Clear all local history button
     clear_all_history: "Clear all history", "清空全部本机历史";
     /// Empty chat message
-    empty_chat: "Nothing from the terminal is sent unless you attach it. Try one of these:",
-        "除非你主动附加，终端内容不会被发送。可以试试：";
+    empty_chat: "Only attached terminal text is shared.",
+        "只会发送你主动附加的终端内容。";
     /// User role label
     role_user: "You", "你";
     /// Assistant role label
@@ -9918,8 +10031,8 @@ ai_strings! {
     providers_read_error: "AI providers file could not be loaded (original file preserved).",
         "无法加载 AI 提供商配置文件（磁盘原文件已保留未被覆写）。";
     /// History file load error
-    history_read_error: "Local AI history file could not be loaded (original file preserved).",
-        "无法加载本机 AI 对话历史文件（磁盘原文件已保留未被覆写）。";
+    history_read_error: "Couldn’t read chat history. The original file is untouched. New chats stay in memory until Retry succeeds.",
+        "暂时无法读取对话记录，原文件已保留。请在退出前重试，以保存本次的新对话。";
     /// Toast: provider saved
     toast_provider_saved: "AI provider saved", "AI 提供商已保存";
     /// Toast: provider deleted
@@ -9970,11 +10083,11 @@ ai_strings! {
     /// Detail of the attach menu's selection entry
     attach_menu_selection_detail: "From the active terminal", "来自当前终端";
     /// Detail of the attach menu's host entry
-    attach_menu_host_detail: "Name, protocol, address, port and group — no secrets", "名称、协议、地址、端口与分组，不含密钥";
+    attach_menu_host_detail: "Connection details without secrets", "连接信息，不含凭据";
     /// Attach menu entry: recent terminal output (last lines)
     attach_menu_recent_output: "Recent terminal output", "最近终端输出";
     /// Detail of the attach menu's recent output entry
-    attach_menu_recent_output_detail: "Last 100 lines from the active terminal", "当前终端最近 100 行输出";
+    attach_menu_recent_output_detail: "Last 100 lines", "当前终端最近 100 行";
     /// Command block drawer button: send command block to AI
     terminal_ask_block: "Send command block to AI", "发送命令块到 AI";
     /// Empty-state quick card for diagnosing the latest failed command block
@@ -10019,10 +10132,10 @@ ai_strings! {
     /// Way back to the newest text after scrolling up
     scroll_to_bottom: "Back to bottom", "回到底部";
     /// Heading of the empty conversation
-    empty_title: "Ask about your terminal", "向 AI 询问终端相关问题";
+    empty_title: "Ask about your terminal", "从一个终端问题开始";
     /// First example prompt of the empty conversation
-    example_one: "Why does ssh say \"Permission denied (publickey)\"?",
-        "为什么 ssh 提示 Permission denied (publickey)？";
+    example_one: "Why does SSH reject my public key?",
+        "怎样排查 SSH 公钥认证失败？";
     /// Second example prompt of the empty conversation
     example_two: "Write a command that lists the 10 largest files under /var",
         "写一条命令列出 /var 下最大的 10 个文件";
@@ -10102,8 +10215,8 @@ ai_strings! {
     /// Attach menu group header: Runbook notes
     attach_group_notes: "Runbook notes", "运维笔记";
     /// Disabled tooltip when terminal context is unavailable (e.g. standalone modal)
-    attach_requires_terminal: "Open an active terminal session to attach terminal context.",
-        "需要打开活跃终端会话后才能附带终端上下文。";
+    attach_requires_terminal: "Open a terminal to attach its output.",
+        "打开终端后可附加输出和主机信息。";
     /// Placeholder when no Runbook notes exist in the attach menu
     no_notes_to_attach: "No Runbook notes available yet.", "暂无可附带的运维笔记。";
     /// Size metadata shown on the inline chip preview card
@@ -10264,7 +10377,7 @@ ai_strings! {
     model_fallback_model: "Model \"{missing}\" is no longer listed on {provider}. Using {model}.",
         "模型“{missing}”已从 {provider} 移除，已回退为 {model}。";
     /// Reported token usage badge (R2)
-    usage_badge: "{total} tok ({input}↑ {output}↓)", "{total} tok（{input}↑ {output}↓）";
+    usage_badge: "{total} tokens · {input} input · {output} output", "{total} tokens · 输入 {input} · 输出 {output}";
     /// Estimated token usage badge when provider omits usage (R2)
     usage_estimated: "~{total} tok (est.)", "约 {total} tok（估算）";
     /// Truncation banner: output limit reached (R2)
@@ -10718,10 +10831,10 @@ mcp_strings! {
     tool_create_note: "Create a Runbook note", "新建运维笔记";
     /// Tool description: append_note
     tool_append_note: "Append to a Runbook note", "追加内容到运维笔记";
-    /// Heading of the tools a client may call without asking
-    tools_direct_label: "Run without asking", "直接调用";
-    /// Heading of the tools that wait for a decision in this window
-    tools_gated_label: "Ask in this window every time", "每次在本窗口审批";
+    /// Read-only capabilities. The effective access policy appears on each row.
+    tools_direct_label: "Read-only tools", "只读工具";
+    /// Capabilities that can change state or send input.
+    tools_gated_label: "Actions", "操作工具";
     /// Disclosure title of the advanced port and token section
     advanced_label: "Advanced: port and token", "高级：端口与令牌";
     /// Disclosure hint of the advanced port and token section
@@ -11111,6 +11224,12 @@ shared_strings! {
     md_link_tooltip: "{url} · Right-click to copy", "{url} · 右键复制链接";
     /// Toast when a Markdown link is copied
     md_link_copied: "Link copied", "已复制链接";
+    /// Table actions in Chat and Runbooks
+    md_table_title: "Table", "表格";
+    md_table_size: "{rows} × {cols}", "{rows} 行 · {cols} 列";
+    md_table_expand: "Expand", "放大查看";
+    md_table_copy: "Copy table", "复制表格";
+    md_table_copy_tip: "Copy just this table as Markdown", "仅复制这张表格的 Markdown 源码";
     /// Command palette group heading for Runbook notes
     palette_group_notes: "Runbook notes", "运维笔记";
     /// Top-bar and navigation label for full-screen AI workspace
@@ -11149,8 +11268,8 @@ shared_strings! {
     host_batch_delete_bound_notes_warning: "{count} Runbook notes are bound to the selected hosts and will become unlinked (notes are kept).",
         "有 {count} 条运维笔记关联了所选主机，删除后关联将失效（笔记内容会保留）。";
     /// App close confirmation heading when only an unsaved Runbook note draft blocks closing
-    close_app_unsaved_note_heading: "Unsaved Runbook note changes",
-        "存在未保存的运维笔记草稿";
+    close_app_unsaved_note_heading: "Unsaved changes will be lost",
+        "以下未保存的修改将丢失";
     /// Item line inside app close confirmation for an unsaved note draft
     close_app_unsaved_note_item: "Unsaved note draft: {title}", "未保存的笔记草稿：{title}";
     /// Fallback label when an unsaved note draft has an empty title

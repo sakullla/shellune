@@ -410,8 +410,8 @@ fn newer_format_of(reason: &str) -> Option<(FormatSide, Option<String>, u32, u32
     Some((side, dataset, found.parse().ok()?, supported.parse().ok()?))
 }
 
-/// The width of the sync passphrase field in its settings row, before zoom.
-const PASSPHRASE_FIELD_WIDTH: f32 = 240.0;
+/// A shared field column leaves space for the server and path of a typical WebDAV URL.
+const SYNC_FIELD_WIDTH: f32 = 400.0;
 
 /// The engine's wording of a credential-store failure, up to its detail. The store's
 /// error cannot be built outside the storage crate, so this one sentence is spelled
@@ -1434,8 +1434,11 @@ impl ShelluneView {
             return false;
         };
         // Work that started while the close waited is asked about like any other.
-        if !self.app_close_confirmed && (self.transfers.any_active() || self.forwards.any_active())
+        let drafts = self.exit_drafts(cx);
+        if !self.app_close_confirmed
+            && (self.transfers.any_active() || self.forwards.any_active() || !drafts.is_empty())
         {
+            self.closing_edits = drafts;
             self.closing_app = true;
             self.terminate_pending = exit == PendingExit::Quit;
             cx.notify();
@@ -1617,6 +1620,7 @@ impl ShelluneView {
 
     /// Writes the trusted identities the window holds, or holds the write back.
     pub(super) fn write_trust_file(&mut self) -> Result<(), StorageError> {
+        self.security.invalidate_trust_index();
         if let Some(gate) = self.sync.gate.as_mut() {
             gate.touched.known_hosts = true;
             return Ok(());
@@ -2212,7 +2216,7 @@ impl ShelluneView {
             label,
             hint,
             div()
-                .w(metrics.scale(PASSPHRASE_FIELD_WIDTH))
+                .w(metrics.scale(SYNC_FIELD_WIDTH))
                 .max_w(components::settings_row_content_cap(metrics))
                 .debug_selector(move || selector.to_owned())
                 .child(field.clone()),

@@ -285,6 +285,19 @@ impl CommandHistoryBook {
         host_filter: Option<Option<HostId>>,
         failed_only: bool,
     ) -> Vec<&CommandHistoryEntry> {
+        self.matching_indices(phrase, host_filter, failed_only)
+            .map(|index| &self.entries[index])
+            .collect()
+    }
+
+    /// A virtual list can cache indices instead of duplicating thousands of
+    /// commands. Rebuild them whenever the book or the filter changes.
+    pub fn matching_indices(
+        &self,
+        phrase: &str,
+        host_filter: Option<Option<HostId>>,
+        failed_only: bool,
+    ) -> impl Iterator<Item = usize> + '_ {
         let tokens: Vec<String> = phrase
             .split_whitespace()
             .map(str::to_lowercase)
@@ -292,7 +305,8 @@ impl CommandHistoryBook {
             .collect();
         self.entries
             .iter()
-            .filter(|entry| {
+            .enumerate()
+            .filter(move |(_, entry)| {
                 if let Some(expected_host) = host_filter
                     && entry.host_id != expected_host
                 {
@@ -314,7 +328,7 @@ impl CommandHistoryBook {
                     .iter()
                     .all(|token| cmd_lower.contains(token) || host_lower.contains(token))
             })
-            .collect()
+            .map(|(index, _)| index)
     }
 
     /// Removes the entry with the `(command, host_id, source)` of `key`.

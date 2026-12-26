@@ -3679,9 +3679,8 @@ impl ConnectionRecord {
 
     /// Whether this connection answers a search phrase (R2).
     ///
-    /// The phrase is matched case-insensitively against the name, the protocol name
-    /// and what the connection would reach, so "rdp", "office" and "10.0.0.5:3389"
-    /// all find the same record.
+    /// Search the same visible details for every protocol, including the group
+    /// path and tags. A mixed-protocol group should stay together when searched.
     #[must_use]
     pub fn matches(&self, phrase: &str) -> bool {
         let phrase = phrase.trim().to_lowercase();
@@ -3693,6 +3692,9 @@ impl ConnectionRecord {
             || protocol.label().to_lowercase().contains(&phrase)
             || protocol.wire_name().contains(&phrase)
             || self.target().to_lowercase().contains(&phrase)
+            || self
+                .group_text()
+                .is_some_and(|path| path.to_lowercase().contains(&phrase))
             || self
                 .tags()
                 .iter()
@@ -5277,10 +5279,14 @@ mod connection_tests {
     }
 
     #[test]
-    fn a_connection_is_found_by_its_name_its_protocol_or_its_target() {
-        let record = ConnectionRecord::Rdp(
-            RdpConfig::new("Office desktop", "10.0.0.9", Some("alice")).expect("valid"),
-        );
+    fn a_connection_is_found_by_name_protocol_target_or_nested_group() {
+        let mut desktop =
+            RdpConfig::new("Office desktop", "10.0.0.9", Some("alice")).expect("valid");
+        desktop.set_group_path(Some(GroupPath::parse("Region0/Team").expect("valid")));
+        let record = ConnectionRecord::Rdp(desktop);
+        assert!(record.matches("region0"));
+        assert!(record.matches("TEAM"));
+        assert!(record.matches(" Region0/Team "));
         assert!(record.matches("office"));
         assert!(record.matches("rdp"));
         assert!(record.matches("RDP"));

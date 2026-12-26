@@ -227,6 +227,18 @@ impl Tab {
         sessions_of(&self.root)
     }
 
+    /// Panes in the same order as the split layout, including pending targets.
+    pub fn leaves(&self) -> Vec<&Leaf> {
+        let mut result = Vec::new();
+        collect_leaves(&self.root, &mut result);
+        result
+    }
+
+    /// Pane that will receive focus when the tab is selected.
+    pub fn active_pane(&self) -> Option<PaneId> {
+        self.active
+    }
+
     /// Number of leaf panes in this tab.
     #[must_use]
     pub fn pane_count(&self) -> usize {

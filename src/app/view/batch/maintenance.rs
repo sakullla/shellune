@@ -59,7 +59,7 @@ impl ShelluneView {
 
     pub(super) fn maintenance_controls(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let mut group = div().flex().flex_col().gap(metrics.scale(spacing::TIGHT));
+        let mut group = div().flex().flex_col().gap(metrics.space(spacing::TIGHT));
         let operations = (0..self.batch.steps().len())
             .filter_map(|i| self.batch.operation(i))
             .collect::<Vec<_>>();
@@ -76,7 +76,7 @@ impl ShelluneView {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(
                     components::button_with_state(
                         format!(
@@ -196,7 +196,7 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::SNUG))
+                    .gap(metrics.space(spacing::SNUG))
                     .child(components::section_label(
                         self.batch_label("Reboot", "重启策略"),
                         metrics,
@@ -235,9 +235,9 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HALF))
             .bg(theme::swatch(palette::SURFACE))
             .rounded(px(radius::MEDIUM))
             .debug_selector(move || format!("batch.operation.{index}"))
@@ -280,12 +280,7 @@ impl ShelluneView {
             )
     }
 
-    pub(super) fn review_maintenance(
-        &self,
-        task: &BatchTask,
-        _window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn review_maintenance(&self, task: &BatchTask, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Server),
@@ -295,10 +290,7 @@ impl ShelluneView {
             None,
             "batch.review.close",
             cx,
-            |this, cx| {
-                this.batch.review = None;
-                cx.notify();
-            },
+            |this, cx| this.leave_batch_review(cx),
         );
         // A resumed reboot only reads the boot ID. Do not ask for another
         // reboot when every selected host has already reached that checkpoint.
@@ -331,21 +323,20 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
-            .px(metrics.scale(spacing::LOOSE))
-            .pb(metrics.scale(spacing::LOOSE))
-            .gap(metrics.scale(spacing::TIGHT))
+            .px(metrics.space(spacing::LOOSE))
+            .pb(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.review".to_owned())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::chip(
-                        format!(
-                            "{} {}",
+                        copy::fill_count(
+                            self.batch_label("{count} hosts", "{count} 台主机"),
                             task.targets().len(),
-                            self.batch_label("hosts", "台主机")
                         ),
                         Tone::Neutral,
                         metrics,
@@ -365,6 +356,19 @@ impl ShelluneView {
                     ))
                     .child(components::form_hint(policy, metrics)),
             );
+        let queued = self.batch.ui.queue_after.is_some() && self.batch.is_previewing();
+        if queued {
+            body = body.child(
+                components::form_hint(
+                    self.batch_label(
+                        "Once queued, this task runs automatically after earlier tasks finish.",
+                        "加入队列后，本任务将在前序任务结束时自动执行。",
+                    ),
+                    metrics,
+                )
+                .debug_selector(|| "batch.review.queue".into()),
+            );
+        }
         if task.steps()[first..]
             .iter()
             .any(|s| s.operation() == Some(Op::Upgrade))
@@ -395,6 +399,8 @@ impl ShelluneView {
         ));
         let mut targets = div()
             .id("batch.review.targets")
+            .debug_selector(|| "batch.review.targets".into())
+            .track_scroll(&self.batch.ui.review_targets)
             .flex()
             .flex_col()
             .flex_none()
@@ -417,33 +423,40 @@ impl ShelluneView {
             ));
         }
         let expanded = self.batch.show_builtin_commands;
-        body = body.child(targets).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.scale(spacing::SNUG))
-                .child(components::section_label(
-                    self.batch_label("Execution order", "执行顺序"),
-                    metrics,
-                ))
-                .child(
-                    components::compact_button(
-                        if expanded {
-                            self.batch_label("Hide built-in commands", "收起内置命令")
-                        } else {
-                            self.batch_label("Show built-in commands", "查看内置命令")
-                        },
-                        Variant::Secondary,
-                        metrics,
-                    )
-                    .id("batch.review.commands")
-                    .debug_selector(|| "batch.review.commands".into())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.batch.show_builtin_commands = !this.batch.show_builtin_commands;
-                        cx.notify();
-                    })),
+        body =
+            body.child(div().relative().flex_none().child(targets).child(
+                crate::app::scrollbar::bar(
+                    "batch.review.targets.scroll",
+                    self.batch.ui.review_targets.clone(),
                 ),
-        );
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::SNUG))
+                    .child(components::section_label(
+                        self.batch_label("Execution order", "执行顺序"),
+                        metrics,
+                    ))
+                    .child(
+                        components::compact_button(
+                            if expanded {
+                                self.batch_label("Hide built-in commands", "收起内置命令")
+                            } else {
+                                self.batch_label("Show built-in commands", "查看内置命令")
+                            },
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("batch.review.commands")
+                        .debug_selector(|| "batch.review.commands".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.batch.show_builtin_commands = !this.batch.show_builtin_commands;
+                            cx.notify();
+                        })),
+                    ),
+            );
 
         for (i, step) in task.steps().iter().enumerate().skip(first) {
             if !pending(i) {
@@ -475,7 +488,7 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .flex_col()
-                    .gap(metrics.scale(spacing::HALF))
+                    .gap(metrics.space(spacing::HALF))
                     .child(
                         div()
                             .text_size(metrics.label_size())
@@ -485,7 +498,7 @@ impl ShelluneView {
                     .when(expanded || step.operation().is_none(), |item| {
                         item.child(
                             div()
-                                .p(metrics.scale(spacing::TIGHT))
+                                .p(metrics.space(spacing::TIGHT))
                                 .rounded(px(radius::SMALL))
                                 .bg(theme::swatch(palette::SURFACE_SUNKEN))
                                 .whitespace_normal()
@@ -517,7 +530,9 @@ impl ShelluneView {
             .child(
                 self.editor_button(
                     components::button(
-                        if reboots {
+                        if queued {
+                            self.batch_queue_label(reboots)
+                        } else if reboots {
                             self.batch_label("Run with reboot", "确认执行并允许重启")
                         } else {
                             self.batch_label("Run task", "确认执行")
@@ -539,7 +554,7 @@ impl ShelluneView {
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
-            None,
+            self.batch.ui.review_scroll.clone(),
         )
     }
 }
@@ -547,7 +562,7 @@ impl ShelluneView {
 impl ShelluneView {
     pub(super) fn changed_key_review(
         &self,
-        host: HostId,
+        request: TrustRequest,
         label: &str,
         previous: &str,
         algorithm: &str,
@@ -571,20 +586,18 @@ impl ShelluneView {
             }
             lines
         };
-        let name = label.to_owned();
-        let key = fingerprint.to_owned();
-        let copy_key = key.clone();
+        let copy_key = fingerprint.to_owned();
         let actions = div()
             .flex()
             .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 components::compact_button(
                     self.batch_label("Copy new key", "复制新指纹"),
                     Variant::Ghost,
                     metrics,
                 )
-                .id("batch.key.copy")
+                .id(request.button_id("batch.key.copy"))
                 .debug_selector(|| "batch.key.copy".into())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_key.clone()))
@@ -596,11 +609,11 @@ impl ShelluneView {
                     Variant::Secondary,
                     metrics,
                 )
-                .id("batch.key.reject")
+                .id(request.button_id("batch.key.reject"))
                 .debug_selector(|| "batch.key.reject".into())
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.answer_batch_trust(host, false, cx)),
-                ),
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.answer_batch_trust(request, TrustAction::Decline, cx)
+                })),
             )
             .child(
                 components::compact_button(
@@ -608,13 +621,10 @@ impl ShelluneView {
                     Variant::Secondary,
                     metrics,
                 )
-                .id("batch.key.accept")
+                .id(request.button_id("batch.key.accept"))
                 .debug_selector(|| "batch.key.accept".into())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.batch.confirm_changed_key(host, &name, &key) {
-                        this.watch_batch(cx);
-                    }
-                    cx.notify();
+                    this.answer_batch_trust(request, TrustAction::VerifyChange, cx);
                 })),
             );
         let warning=self.batch_label(
@@ -624,7 +634,7 @@ impl ShelluneView {
         components::banner(Tone::Danger, metrics)
             .flex_col()
             .items_start()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.run.key.changed".to_owned())
             .child(
                 div()

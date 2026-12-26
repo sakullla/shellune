@@ -151,6 +151,36 @@ fn chinese_tables_keep_each_column_readable_and_scroll_sideways_at_the_least_pan
     );
 }
 
+#[gpui::test]
+fn a_priority_table_keeps_its_key_compact_and_gives_the_actions_room(cx: &mut TestAppContext) {
+    let dir = TempDir::new("markdown-ux-priority-table");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    let source = "\
+| 优先级 | 操作 | 预期结果 |\n\
+| --- | --- | --- |\n\
+| P0 🔴 | 检查实时内存压力和换页频率 | 确认是否有瓶颈 |\n\
+| P1 🟠 | 检查 Docker、虚拟机和本地服务 | 减少持续资源消耗 |\n";
+    let (table, viewport) = assert_table_columns_hold(cx, &view, source, 760.0, 2, 3);
+    let priority = bounds_of(cx, "probe.md.0.th.0");
+    let action = bounds_of(cx, "probe.md.0.th.1");
+    let result = bounds_of(cx, "probe.md.0.th.2");
+    assert!(
+        priority.size.width < table.size.width * 0.18,
+        "{priority:?}"
+    );
+    assert!(action.size.width > result.size.width);
+    assert!(result.size.width > priority.size.width);
+    assert!((result.right() - viewport.right()).abs() < px(1.0));
+
+    let short = "| 主机 | 状态 |\n| --- | --- |\n| 网关 | 正常 |\n";
+    assert_table_columns_hold(cx, &view, short, 760.0, 1, 2);
+    let name = bounds_of(cx, "probe.md.0.th.0");
+    let state = bounds_of(cx, "probe.md.0.th.1");
+    assert!((name.size.width - state.size.width).abs() < px(1.0));
+}
+
 #[test]
 fn a_column_asks_for_its_longest_word_within_a_floor_and_a_cap() {
     let metrics = Metrics::new(Zoom::Regular);
@@ -179,8 +209,11 @@ fn a_column_asks_for_its_longest_word_within_a_floor_and_a_cap() {
         columns[1].natural > columns[1].min,
         "a long Chinese cell starts wider than its least width"
     );
-    let zoomed = estimated_columns(source, Metrics::new(Zoom::Comfortable));
-    assert!(zoomed[0].min > columns[0].min, "the widths follow the zoom");
+    let compact = estimated_columns(source, Metrics::new(Zoom::Compact));
+    assert!(
+        compact[0].min < columns[0].min,
+        "the widths follow the zoom"
+    );
 }
 
 #[gpui::test]
@@ -252,4 +285,129 @@ fn a_reply_in_the_ai_transcript_selects_by_dragging_and_copies_while_the_compose
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some(selected)
     );
+}
+
+#[gpui::test]
+fn table_rows_in_a_terminal_sidebar_use_the_height_of_the_wrapped_text(cx: &mut TestAppContext) {
+    let dir = TempDir::new("markdown-table-row-height");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    let source = "\
+| 主机 | 分区 | 已用比例 | 下一步 |\n\
+| --- | --- | --- | --- |\n\
+| build-01 构建服务器 | 根分区挂载在 /dev/nvme0n1p2 | 百分之九十二，接近告警阈值 | 今晚维护窗口内清理构建缓存并扩容 |\n\
+| api-02 接口服务器 | 数据分区挂载在 /data | 百分之七十八，仍有余量 | 下周复查日志轮转策略是否生效 |";
+    for width in [336.0, 760.0, 380.0] {
+        let (table, _) = assert_table_columns_hold(cx, &view, source, width, 2, 4);
+        let header = bounds_of(cx, "probe.md.0.th.2");
+        let first = bounds_of(cx, "probe.md.0.tr.0.2");
+        let second = bounds_of(cx, "probe.md.0.tr.1.2");
+        assert!(first.size.height >= header.size.height);
+        assert!(second.size.height >= header.size.height);
+        // An extra layout between a flex cell and its text previously measured one
+        // character per line even when the rendered row was only four lines tall.
+        for row in [first, second] {
+            assert!(
+                row.size.height < header.size.height * 4.5,
+                "excess space at width {width}: {row:?} after {header:?}"
+            );
+        }
+        assert!((table.bottom() - second.bottom()).abs() <= px(1.0));
+        assert!(first.bottom() <= second.top() + px(0.5));
+    }
+}
+
+#[gpui::test]
+async fn a_chat_table_opens_without_moving_the_transcript_or_sending_the_draft(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-table-reader");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    let table = "| Host | Command | Result |\n| :--- | :---: | ---: |\n| **web** | `one | two` | ok \\| pending |";
+    let reply = format!("Here is the result.\n\n{table}\n\nNo changes were made.");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "Check the host",
+                cx,
+            );
+            view.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::Assistant,
+                &reply,
+                cx,
+            );
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    let composer = bounds_of(cx, "ai.composer");
+    cx.simulate_click(
+        point(composer.center().x, composer.top() + px(16.0)),
+        Modifiers::default(),
+    );
+    type_here(cx, "keep this question");
+    let before = bounds_of(cx, "ai.msg.1.md.1.table");
+    let clipboard = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+    };
+    click(cx, "ai.msg.1.md.1.table.copy");
+    assert_eq!(clipboard(cx).as_deref(), Some(table));
+    click(cx, "ai.msg.1.md.1.table.expand");
+    assert!(cx.update(|_, app| view.read(app).has_blocking_modal_for_test(app)));
+    assert!(!cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
+    let dialog = bounds_of(cx, "table.reader");
+    let header = bounds_of(cx, "table.reader.md.0.th.0");
+    assert_inside_bounds(header, dialog, "expanded table header");
+    assert_inside_bounds(
+        bounds_of(cx, "table.reader.md.0.tr.0.2"),
+        dialog,
+        "final cell",
+    );
+    assert!(cx.debug_bounds("table.reader.md.0.table.expand").is_none());
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("table.reader").is_some());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("stale".to_owned()));
+    cx.simulate_keystrokes(copy_chord());
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some(table));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("stale".to_owned()));
+    tap(cx, "tab");
+    tap(cx, "enter");
+    assert_eq!(clipboard(cx).as_deref(), Some(table));
+    let cell = bounds_of(cx, "table.reader.md.0.tr.0.0");
+    let metrics = Metrics::new(cx.update(|_, app| view.read(app).workspace().zoom()));
+    let text_start = cell.left() + metrics.scale(theme::spacing::TIGHT);
+    let from = point(text_start + px(1.0), cell.center().y);
+    let to = point(cell.right() - px(5.0), cell.center().y);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).markdown_selection_for_test().selected_text()),
+        Some("web".to_owned())
+    );
+    cx.simulate_keystrokes(copy_chord());
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("web"));
+    click(cx, "table.reader.copy");
+    assert_eq!(clipboard(cx).as_deref(), Some(table));
+    tap(cx, "escape");
+    redraw(cx);
+    assert!(cx.debug_bounds("table.reader").is_none());
+    assert_eq!(bounds_of(cx, "ai.msg.1.md.1.table"), before);
+    assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("keep this question")
+    );
+    assert!(!cx.update(|_, app| view.read(app).markdown_selection_for_test().has_selection()));
 }

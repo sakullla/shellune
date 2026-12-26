@@ -36,6 +36,20 @@ use crate::app::icons::{self, Icon};
 use crate::app::nav::Platform;
 use crate::app::theme::{self, palette, radius, spacing};
 
+/// Mark only the focused composition. Window-level shortcuts run before
+/// field listeners, so they need to know which keys belong to the platform.
+pub(crate) const IME_CONTEXT: &str = "ComposingText";
+
+pub(crate) fn composing_key(window: &Window, key: &str) -> bool {
+    matches!(
+        key,
+        "escape" | "enter" | "tab" | "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+    ) && window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains(IME_CONTEXT))
+}
+
 /// The character drawn in place of a masked character.
 const MASK: char = '•';
 
@@ -119,6 +133,8 @@ enum EditKind {
 #[derive(Clone, Debug, Default)]
 pub struct LineModel {
     text: String,
+    // Track an edit without copying secret values or counting focus/selection changes.
+    revision: u64,
     selection: Range<usize>,
     pub(crate) reversed: bool,
     /// Whether a line break is text this field keeps, as a snippet body does.
@@ -150,6 +166,7 @@ impl LineModel {
         let end = text.len();
         Self {
             text,
+            revision: 0,
             selection: end..end,
             reversed: false,
             keeps_line_breaks: false,
@@ -225,7 +242,9 @@ impl LineModel {
         if sensitive {
             self.zeroize_and_clear();
         }
+        let revision = self.revision.wrapping_add(1);
         *self = Self::new(text);
+        self.revision = revision;
         self.keeps_line_breaks = keeps_line_breaks;
         self.sensitive = sensitive;
     }
@@ -234,6 +253,7 @@ impl LineModel {
     /// [`shellune_core::SecretString`] and resets the selection, leaving no sensitive
     /// plaintext behind in memory (R4, R8).
     pub fn zeroize_and_clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         let _wipe = shellune_core::SecretString::new(std::mem::take(&mut self.text));
         self.clear_history_with_zeroize(true);
         self.selection = 0..0;
@@ -305,6 +325,7 @@ impl LineModel {
     }
 
     fn restore(&mut self, snapshot: UndoSnapshot) {
+        self.revision = self.revision.wrapping_add(1);
         self.text = snapshot.text;
         self.selection = snapshot.selection;
         self.reversed = snapshot.reversed;
@@ -348,6 +369,7 @@ impl LineModel {
         if range.is_empty() && replacement.is_empty() {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.record_undo(kind, now);
         self.text.replace_range(range.clone(), replacement);
         self.move_to(range.start + replacement.len());
@@ -966,6 +988,10 @@ impl TextField {
         }
     }
 
+    pub(crate) fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
     /// Marks whether this field's current value was rejected by validation.
     pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
         if self.invalid != invalid {
@@ -1059,10 +1085,32 @@ impl TextField {
         self.model.text()
     }
 
+    pub(crate) fn revision(&self) -> u64 {
+        self.model.revision
+    }
+
     /// The focus handle the caller focuses to type here.
     #[must_use]
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    /// The password toggle is a tab stop only while it is visible.
+    pub(crate) fn reveal_handle(&self) -> Option<&FocusHandle> {
+        (self.masked && self.revealable && !self.model.text().is_empty())
+            .then_some(&self.reveal_focus)
+    }
+
+    /// Includes this field in the window's tab order alongside ordinary buttons.
+    pub(crate) fn set_tab_stop(&mut self, enabled: bool) {
+        self.focus = self.focus.clone().tab_stop(enabled);
+    }
+
+    /// True while the input method is showing a candidate. A parent capturing
+    /// keys must leave its Enter, arrow and Escape events to the input method.
+    #[must_use]
+    pub(crate) fn is_composing(&self) -> bool {
+        self.marked.is_some()
     }
 
     /// Whether the field currently holds a non-empty text selection.
@@ -1201,6 +1249,16 @@ impl TextField {
         }
     }
 
+    /// Replace a draft as one editor operation, preserving Undo for intentional
+    /// transformations such as shortening a tab name or restoring its default.
+    pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.edit(cx, |model| {
+            model.select_all();
+            model.insert_boundary(text);
+        });
+    }
+
     /// Selects the entire field contents.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.edit(cx, LineModel::select_all);
@@ -1251,6 +1309,18 @@ impl TextField {
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The platform owns a marked candidate until it commits or cancels.
+        // A key used to choose the candidate must never also submit a form or
+        // move the selection of the list behind its search field.
+        if self.marked.is_some()
+            && matches!(
+                event.keystroke.key.as_str(),
+                "enter" | "up" | "down" | "escape" | "tab"
+            )
+        {
+            cx.stop_propagation();
+            return;
+        }
         let modifiers = &event.keystroke.modifiers;
         let mac = Platform::current() == Platform::MacOs;
         // The command key is Ctrl on Windows and Linux; a word move is Option on macOS.
@@ -1605,7 +1675,7 @@ impl Render for TextField {
         // The eye is offered only when there is something to show: an empty field
         // would toggle a flag nobody can see, and a saved password is never read back
         // into the field, so its eye would be a promise the field cannot keep.
-        let reveal = self.masked && self.revealable && !self.model.text().is_empty();
+        let reveal = self.reveal_handle().is_some();
         let revealed = self.revealed;
         let clear = self.clearable && !self.model.text().is_empty() && self.marked.is_none();
         let trailing = clear || reveal || self.browse.is_some();
@@ -1662,6 +1732,7 @@ impl Render for TextField {
             .text_size(metrics.label_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .track_focus(&self.focus)
+            .when(self.is_composing(), |field| field.key_context(IME_CONTEXT))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1994,6 +2065,7 @@ impl Element for LineElement {
         // Keep the caret inside the visible width, scrolling no further than needed,
         // and never past the end of the text.
         let width = bounds.size.width;
+        let focused = field.focus.is_focused(window);
         let mut scroll = field.scroll;
         if caret_x - scroll > width - px(CARET_WIDTH) {
             scroll = caret_x - width + px(CARET_WIDTH);
@@ -2002,11 +2074,16 @@ impl Element for LineElement {
             scroll = caret_x;
         }
         let overflow = (line.width + px(CARET_WIDTH) - width).max(px(0.0));
-        scroll = scroll.min(overflow).max(px(0.0));
+        // A saved address or command should show its beginning at rest. Keep selections
+        // and editing positions intact so refocusing still reveals the original caret.
+        scroll = if focused || field.has_selection() || field.selecting || field.marked.is_some() {
+            scroll.min(overflow).max(px(0.0))
+        } else {
+            px(0.0)
+        };
 
         let origin = point(bounds.left() - scroll, bounds.top());
         let selection_range = field.model.selection();
-        let focused = field.focus.is_focused(window);
         // A field without the keyboard keeps its selection, dimmed, so the field that
         // has the keyboard is the one whose selection stands out.
         let selection_alpha = if focused { 0.32 } else { 0.14 };
@@ -2429,19 +2506,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_saved_address_shows_the_server_until_the_field_has_focus(cx: &mut gpui::TestAppContext) {
+        let url = "https://files.example.com/team/storage/accounts/webdav/projects/";
+        let (view, cx) = cx.add_window_view(move |_, cx| Holder {
+            width: 240.0,
+            zoom: theme::Zoom::Regular,
+            field: cx.new(|cx| TextField::with_text("", url.to_owned(), cx)),
+        });
+        cx.run_until_parked();
+        let field = cx.read(|app| view.read(app).field.clone());
+        assert_eq!(cx.read(|app| field.read(app).scroll), px(0.0));
+        for _ in 0..2 {
+            cx.update(|window, app| window.focus(field.read(app).focus_handle()));
+            cx.run_until_parked();
+            assert!(cx.read(|app| field.read(app).scroll) > px(0.0));
+            cx.update(|window, _| window.blur());
+            cx.run_until_parked();
+            cx.read(|app| {
+                let field = field.read(app);
+                assert_eq!(field.text(), url);
+                assert_eq!(field.model.caret(), url.len());
+                assert_eq!(field.scroll, px(0.0));
+            });
+        }
+    }
+
+    #[gpui::test]
     fn a_placeholder_grows_with_the_window_zoom(cx: &mut gpui::TestAppContext) {
-        // The home search's hint stayed at 100% while everything around it was drawn
-        // at 200% (T4 review P3): the field took its size from the default metrics.
         let (regular_words, regular) =
             shaped_placeholder(cx, 1200.0, theme::Zoom::Regular, "Search");
-        let (largest_words, largest) =
-            shaped_placeholder(cx, 1200.0, theme::Zoom::Comfortable, "Search");
+        let (compact_words, compact) =
+            shaped_placeholder(cx, 1200.0, theme::Zoom::Compact, "Search");
         assert_eq!(regular_words, "Search");
-        assert_eq!(largest_words, "Search");
-        let ratio = largest / regular;
+        assert_eq!(compact_words, regular_words);
+        let ratio = compact / regular;
         assert!(
-            (1.05..=1.25).contains(&ratio),
-            "the hint is {ratio}× as wide at 115% as at 100%"
+            (0.8..0.99).contains(&ratio),
+            "compact to regular width: {ratio}"
         );
     }
 

@@ -35,11 +35,20 @@ use shellune_terminal::LocalMonitor;
 use crate::app::copy::Locale;
 use crate::app::theme::Tone;
 
+mod ports;
+pub use ports::{PortList, PortScope};
+
 /// Number of consecutive transient probe failures before polling stops automatically (R1).
 pub const MAX_CONSECUTIVE_FAILURES: u8 = 3;
 
 /// Most process rows the Processes tab draws at once; the rest are reachable by filtering (R3).
 pub const MAX_PROCESS_ROWS: usize = 200;
+
+/// Host diagnostics can combine two on-demand probes taken within this window.
+/// At longer refresh intervals allow two cycles so switching tabs is practical.
+const DIAGNOSTIC_WINDOW_MS: u64 = 30_000;
+
+const DIAGNOSTIC_PROCESS_LIMIT: usize = 5;
 
 /// Where a monitored session's samples come from (R2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +551,14 @@ pub enum MonitorDropdown {
     ProcessActions,
 }
 
+/// The exact rows shown and visited by the keyboard, with matching and capped
+/// counts computed before pinning a selection beyond the visible limit.
+pub struct ProcessList<'a> {
+    pub rows: Vec<(Option<ProcessTreeRow>, &'a ProcessEntry)>,
+    pub matched: usize,
+    pub before_cap: usize,
+}
+
 /// Per-SSH-session monitoring state (R1, R2).
 #[derive(Debug, Default)]
 pub struct SessionMonitorState {
@@ -559,10 +576,16 @@ pub struct SessionMonitorState {
     pub in_flight: bool,
     /// Monotonic token incremented whenever in-flight probes must be invalidated.
     pub generation: u64,
+    /// Actions outlive individual probes and tab changes, but never a reconnect.
+    pub connection_generation: u64,
     /// Cancellation token for the active in-flight probe, if any.
     pub cancel: Option<Cancel>,
     /// Unix milliseconds of the last successful probe on any sub-tab (R3 "last updated").
     pub last_updated_ms: Option<u64>,
+    /// Resource probes may run in the background while the foreground module is idle.
+    samples: [Option<u64>; MonitorTab::ALL.len()],
+    /// Samples from before a reconnect stay readable, but cannot be combined with new data.
+    prior_connection: [bool; MonitorTab::ALL.len()],
     /// Inline dropdown currently expanded, if any (R3).
     pub open_dropdown: Option<MonitorDropdown>,
 
@@ -597,13 +620,15 @@ pub struct SessionMonitorState {
     pub collapsed_tree_pids: HashSet<u32>,
     pub selected_pid: Option<u32>,
     pub process_action_busy: bool,
+    /// A PID can disappear and reappear with the same command while the user
+    /// reads a confirmation. A later sample must not revive that confirmation.
+    process_confirmation_lost_target: bool,
     pub process_notice: Option<(Tone, String)>,
     pub processes_scroll: MonitorScroll,
 
     // --- Listening Ports & Connections (R9, R10) ---
     pub ports: MonitorModuleStatus<Vec<NetworkPortEntry>>,
-    pub ports_filter: String,
-    pub ports_scroll: MonitorScroll,
+    pub port_list: PortList,
 
     // --- Containers (R2, R9, R10) ---
     pub container_sub_tab: ContainerSubTab,
@@ -612,6 +637,8 @@ pub struct SessionMonitorState {
     pub container_filter: String,
     pub container_overview: Option<ContainerOverview>,
     pub container_runtime: ContainerRuntimeDetails,
+    /// The container whose lifecycle controls are expanded. Rows can reorder on every probe.
+    pub container_actions_for: Option<String>,
     pub container_action_busy: bool,
     pub container_notice: Option<(Tone, String)>,
     /// One per container view, in [`ContainerSubTab::ALL`]'s order.
@@ -676,6 +703,9 @@ impl SessionMonitorState {
         self.polling_stopped = false;
         self.last_error = None;
         self.pending_confirm = None;
+        self.chart_hover = None;
+        self.open_dropdown = None;
+        self.container_actions_for = None;
     }
 
     /// Ensures `active_tab` is enabled in `prefs`; falls back to the first enabled tab.
@@ -704,9 +734,18 @@ impl SessionMonitorState {
     /// trend breaks where the connection did, and sampling may start afresh.
     pub fn begin_restart(&mut self, now_ms: u64) {
         self.retry();
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.prior_connection = self.samples.map(|sample| sample.is_some());
         self.process_action_busy = false;
         self.container_action_busy = false;
+        self.service_action_busy = false;
+        self.process_notice = None;
+        self.container_notice = None;
+        self.service_notice = None;
+        self.pending_confirm = None;
         self.open_dropdown = None;
+        self.container_actions_for = None;
+        self.chart_hover = None;
         if !self.sampler.history().is_empty() {
             self.sampler.record_gap(now_ms);
         }
@@ -731,7 +770,6 @@ impl SessionMonitorState {
         [
             &mut self.resources_scroll,
             &mut self.processes_scroll,
-            &mut self.ports_scroll,
             &mut self.services_scroll,
         ]
         .into_iter()
@@ -799,7 +837,21 @@ impl SessionMonitorState {
         self.adopt_resource_snapshot(snapshot.base);
     }
 
-    fn mark_success(&mut self, captured_at_ms: Option<u64>) {
+    /// Capture time of this module's last successful sample, independent of the current tab.
+    #[must_use]
+    pub fn sampled_at_ms(&self, tab: MonitorTab) -> Option<u64> {
+        self.samples[tab as usize]
+    }
+
+    /// Retained samples can be viewed after a restart. They cannot be acted on
+    /// until their module reports against the new connection, even at identical timestamps.
+    #[must_use]
+    pub fn sample_predates_connection(&self, tab: MonitorTab) -> bool {
+        self.prior_connection[tab as usize] && self.sampled_at_ms(tab).is_some()
+    }
+
+    fn mark_success(&mut self, tab: MonitorTab, captured_at_ms: Option<u64>) {
+        self.prior_connection[tab as usize] = false;
         self.in_flight = false;
         self.cancel = None;
         self.consecutive_failures = 0;
@@ -807,10 +859,11 @@ impl SessionMonitorState {
         self.last_error = None;
         self.last_updated_ms =
             Some(captured_at_ms.unwrap_or_else(shellune_core::monitor::now_unix_ms));
+        self.samples[tab as usize] = self.last_updated_ms;
     }
 
     fn adopt_resource_snapshot(&mut self, snapshot: ResourceSnapshot) {
-        self.mark_success(Some(snapshot.captured_at_ms));
+        self.mark_success(MonitorTab::Resources, Some(snapshot.captured_at_ms));
         if self
             .selected_disk_mount
             .as_deref()
@@ -834,23 +887,163 @@ impl SessionMonitorState {
 
     /// Applies a successful process probe result.
     pub fn apply_processes(&mut self, processes: Vec<ProcessEntry>) {
-        self.mark_success(None);
-        if let Some(pid) = self.selected_pid
-            && !processes.iter().any(|p| p.pid == pid)
-        {
-            self.selected_pid = None;
-            if self.open_dropdown == Some(MonitorDropdown::ProcessActions) {
-                self.open_dropdown = None;
+        self.mark_success(MonitorTab::Processes, None);
+        if let Some(MonitorConfirm::Process { pid, .. }) = &self.pending_confirm {
+            let previous = self.processes.iter().find(|p| p.pid == *pid);
+            let current = processes.iter().find(|p| p.pid == *pid);
+            self.process_confirmation_lost_target |=
+                previous.zip(current).is_none_or(|(old, new)| {
+                    old.user != new.user
+                        || old.command != new.command
+                        || old.command_line != new.command_line
+                });
+        }
+        if let Some(pid) = self.selected_pid {
+            let previous = self.processes.iter().find(|p| p.pid == pid);
+            let current = processes.iter().find(|p| p.pid == pid);
+            let replaced = previous
+                .zip(current)
+                .is_some_and(|(old, new)| old.command != new.command || old.user != new.user);
+            if current.is_none() || replaced {
+                self.selected_pid = None;
+                if self.open_dropdown == Some(MonitorDropdown::ProcessActions) {
+                    self.open_dropdown = None;
+                }
             }
         }
         self.processes = processes;
     }
 
+    /// Start a new confirmation for the exact process the user just selected.
+    pub fn confirm_process(
+        &mut self,
+        process: &ProcessEntry,
+        action: ProcessAction,
+        sensitive: bool,
+    ) {
+        self.process_confirmation_lost_target = false;
+        self.pending_confirm = Some(MonitorConfirm::Process {
+            pid: process.pid,
+            name: process.command.clone(),
+            command: process.command_line.clone(),
+            action,
+            sensitive,
+        });
+    }
+
+    fn current_process(&self, pid: u32, name: &str, command: &str) -> Option<&ProcessEntry> {
+        if self.process_action_busy || self.sample_predates_connection(MonitorTab::Processes) {
+            return None;
+        }
+        self.processes.iter().find(|entry| {
+            entry.pid == pid && entry.command == name && entry.command_line == command
+        })
+    }
+
+    /// Check the row again if a probe completed between drawing it and clicking an action.
+    #[must_use]
+    pub fn process_target_current(&self, process: &ProcessEntry) -> bool {
+        self.current_process(process.pid, &process.command, &process.command_line)
+            .is_some_and(|current| current.user == process.user)
+    }
+
+    /// Compare the identity the user saw with the latest collected data. Sampling
+    /// continues while a confirmation is open, and a PID can be reused.
+    #[must_use]
+    pub fn confirm_target_current(&self, confirm: &MonitorConfirm) -> bool {
+        match confirm {
+            MonitorConfirm::Process {
+                pid, name, command, ..
+            } => {
+                !self.process_confirmation_lost_target
+                    && self.current_process(*pid, name, command).is_some()
+            }
+            MonitorConfirm::ContainerAction {
+                engine,
+                privilege,
+                id,
+                name,
+                ..
+            } => {
+                !self.container_action_busy
+                    && !self.sample_predates_connection(MonitorTab::Containers)
+                    && self.container_overview.as_ref().is_some_and(|overview| {
+                        overview.engine == *engine
+                            && overview.privilege == *privilege
+                            && overview.containers.iter().any(|item| {
+                                let label = if item.name.is_empty() {
+                                    &item.id
+                                } else {
+                                    &item.name
+                                };
+                                item.id == *id && label == name
+                            })
+                    })
+            }
+            MonitorConfirm::ImageRemove {
+                engine,
+                privilege,
+                id,
+                reference,
+            } => {
+                !self.container_action_busy
+                    && !self.sample_predates_connection(MonitorTab::Containers)
+                    && self.container_overview.as_ref().is_some_and(|overview| {
+                        overview.engine == *engine
+                            && overview.privilege == *privilege
+                            && overview.images.iter().any(|item| {
+                                item.id == *id
+                                    && format!("{}:{}", item.repository, item.tag) == *reference
+                            })
+                    })
+            }
+            MonitorConfirm::ServiceAction {
+                manager,
+                privilege,
+                name,
+                ..
+            } => {
+                !self.service_action_busy
+                    && !self.sample_predates_connection(MonitorTab::Services)
+                    && self.service_privilege == *privilege
+                    && self.services.data().is_some_and(|overview| {
+                        overview.manager == *manager
+                            && overview
+                                .services
+                                .iter()
+                                .any(|service| service.name == *name)
+                    })
+            }
+        }
+    }
+
+    /// Changing engine or privilege invalidates even a paused list. A late result
+    /// from the old probe must not restore controls for the previous engine.
+    pub fn set_container_target(
+        &mut self,
+        engine: ContainerEnginePreference,
+        privilege: ContainerPrivilege,
+    ) -> bool {
+        if self.container_action_busy || (self.engine_pref == engine && self.privilege == privilege)
+        {
+            return false;
+        }
+        self.retry();
+        self.engine_pref = engine;
+        self.privilege = privilege;
+        self.container_overview = None;
+        self.container_runtime = ContainerRuntimeDetails::default();
+        self.samples[MonitorTab::Containers as usize] = None;
+        self.container_actions_for = None;
+        self.container_notice = None;
+        self.pending_confirm = None;
+        true
+    }
+
     /// Applies a successful container overview probe result.
     #[cfg(test)]
     pub fn apply_containers(&mut self, overview: ContainerOverview) {
-        self.mark_success(None);
-        self.container_overview = Some(overview);
+        self.apply_containers_with_runtime((overview, ContainerRuntimeDetails::default()));
     }
 
     /// Applies a successful container overview paired with isolated live stats and mounts (R9).
@@ -858,7 +1051,22 @@ impl SessionMonitorState {
         &mut self,
         (overview, runtime): (ContainerOverview, ContainerRuntimeDetails),
     ) {
-        self.mark_success(None);
+        self.mark_success(MonitorTab::Containers, None);
+        let changed = self.container_overview.as_ref().is_some_and(|previous| {
+            previous.engine != overview.engine || previous.privilege != overview.privilege
+        });
+        if changed
+            || self
+                .container_actions_for
+                .as_deref()
+                .is_some_and(|id| !overview.containers.iter().any(|item| item.id == id))
+        {
+            self.container_actions_for = None;
+        }
+        if changed {
+            self.pending_confirm = None;
+            self.container_notice = None;
+        }
         self.container_overview = Some(overview);
         self.container_runtime = runtime;
     }
@@ -870,7 +1078,8 @@ impl SessionMonitorState {
     pub fn apply_ports(&mut self, status: MonitorModuleStatus<Vec<NetworkPortEntry>>) {
         let outcome = module_status_poll_outcome(&status);
         self.ports = status;
-        self.apply_module_status_outcome(outcome);
+        self.index_ports();
+        self.apply_module_status_outcome(MonitorTab::Ports, outcome);
     }
 
     /// Applies an isolated system-services probe result (R9).
@@ -880,21 +1089,21 @@ impl SessionMonitorState {
     pub fn apply_services(&mut self, status: MonitorModuleStatus<SystemServiceOverview>) {
         let outcome = module_status_poll_outcome(&status);
         self.services = status;
-        self.apply_module_status_outcome(outcome);
+        self.apply_module_status_outcome(MonitorTab::Services, outcome);
     }
 
-    fn apply_module_status_outcome(&mut self, outcome: ModulePollOutcome) {
+    fn apply_module_status_outcome(&mut self, tab: MonitorTab, outcome: ModulePollOutcome) {
         self.in_flight = false;
         self.cancel = None;
         match outcome {
             ModulePollOutcome::Available => {
-                self.mark_success(None);
+                self.mark_success(tab, None);
             }
             ModulePollOutcome::Unavailable => {
                 self.consecutive_failures = MAX_CONSECUTIVE_FAILURES;
                 self.polling_stopped = true;
                 self.last_error = None;
-                self.last_updated_ms = Some(shellune_core::monitor::now_unix_ms());
+                self.samples[tab as usize] = None;
             }
             ModulePollOutcome::Error => {
                 self.last_error = None;
@@ -960,8 +1169,58 @@ impl SessionMonitorState {
     #[cfg(test)]
     #[must_use]
     pub fn visible_processes(&self) -> Vec<&ProcessEntry> {
-        let rows = self.filtered_processes();
-        visible_processes_from(&rows, self.selected_pid)
+        self.process_list()
+            .rows
+            .into_iter()
+            .map(|(_, process)| process)
+            .collect()
+    }
+
+    /// Count direct matches separately from ancestors made visible in tree mode.
+    #[must_use]
+    pub fn process_list(&self) -> ProcessList<'_> {
+        let mut rows: Vec<_> = match self.process_view_mode {
+            ProcessViewMode::Table => self
+                .filtered_processes()
+                .into_iter()
+                .map(|p| (None, p))
+                .collect(),
+            ProcessViewMode::Tree => self
+                .filtered_process_tree()
+                .into_iter()
+                .map(|(tree, proc)| (Some(tree), proc))
+                .collect(),
+        };
+        let before_cap = rows.len();
+        let matched = if !self.process_filter_active() {
+            self.processes.len()
+        } else {
+            rows.iter()
+                .filter(|(t, _)| t.as_ref().is_none_or(|row| row.is_direct_match))
+                .count()
+        };
+        if before_cap > MAX_PROCESS_ROWS {
+            if let Some(pid) = self.selected_pid
+                && let Some(offset) = rows[MAX_PROCESS_ROWS..]
+                    .iter()
+                    .position(|(_, proc)| proc.pid == pid)
+            {
+                rows.swap(MAX_PROCESS_ROWS, MAX_PROCESS_ROWS + offset);
+                rows.truncate(MAX_PROCESS_ROWS + 1);
+            } else {
+                rows.truncate(MAX_PROCESS_ROWS);
+            }
+        }
+        ProcessList {
+            rows,
+            matched,
+            before_cap,
+        }
+    }
+
+    pub fn process_filter_active(&self) -> bool {
+        !self.process_filter.trim().is_empty()
+            || self.process_filter_preset != ProcessFilterPreset::All
     }
 
     /// Counts running and zombie processes in the full snapshot.
@@ -979,33 +1238,80 @@ impl SessionMonitorState {
         (running, zombie)
     }
 
-    /// Processes filtered by `process_filter` and ordered by `(process_sort_key, process_sort_desc)`.
+    /// A summary outside the monitor must use the same freshness window
+    /// and connection generation as diagnostics.
     #[must_use]
-    pub fn filtered_processes(&self) -> Vec<&ProcessEntry> {
-        let query = self.process_filter.trim().to_ascii_lowercase();
-        let preset = self.process_filter_preset;
-        let mut rows: Vec<&ProcessEntry> = self
+    pub fn has_recent_sample(&self, tab: MonitorTab, now_ms: u64, prefs: &MonitorPrefs) -> bool {
+        let max_age = DIAGNOSTIC_WINDOW_MS.max(u64::from(prefs.interval_secs()) * 2_000);
+        self.sampled_at_ms(tab).is_some_and(|at| {
+            !self.sample_predates_connection(tab) && now_ms.abs_diff(at) <= max_age
+        })
+    }
+
+    /// The user's chosen interface also drives the terminal's live rates.
+    #[must_use]
+    pub fn active_interface<'a>(
+        &self,
+        interfaces: &'a [NetInterfaceRate],
+    ) -> Option<&'a NetInterfaceRate> {
+        self.selected_net_iface
+            .as_deref()
+            .and_then(|name| interfaces.iter().find(|iface| iface.name == name))
+            .or_else(|| ranked_net_interfaces(interfaces).first().copied())
+    }
+
+    /// Only combine recent samples from one connection. Checking this while drawing
+    /// the diagnostic action does not sort or copy the process table.
+    #[must_use]
+    pub fn can_rank_processes(&self, now_ms: u64, prefs: &MonitorPrefs) -> bool {
+        prefs.processes_enabled()
+            && [MonitorTab::Resources, MonitorTab::Processes]
+                .into_iter()
+                .all(|tab| self.has_recent_sample(tab, now_ms, prefs))
+            && self.processes.iter().any(|p| valid_cpu(p).is_some())
+    }
+
+    /// Host diagnoses describe the whole host, independent of list queries, sorting,
+    /// selection or tree expansion.
+    #[must_use]
+    pub fn diagnostic_processes(&self, now_ms: u64, prefs: &MonitorPrefs) -> Vec<&ProcessEntry> {
+        if !self.can_rank_processes(now_ms, prefs) {
+            return Vec::new();
+        }
+        let mut ranked: Vec<_> = self
             .processes
             .iter()
-            .filter(|entry| {
-                let preset_ok = match preset {
-                    ProcessFilterPreset::All => true,
-                    ProcessFilterPreset::Running => is_running_state(&entry.state),
-                    ProcessFilterPreset::HighCpu => entry.cpu_percent.is_some_and(|pct| pct >= 5.0),
-                };
-                if !preset_ok {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                entry.pid.to_string().contains(&query)
-                    || entry.user.to_ascii_lowercase().contains(&query)
-                    || entry.state.to_ascii_lowercase().contains(&query)
-                    || entry.command.to_ascii_lowercase().contains(&query)
-                    || entry.command_line.to_ascii_lowercase().contains(&query)
+            .filter_map(|process| {
+                let cpu = valid_cpu(process)?;
+                Some((cpu, process))
             })
             .collect();
+        ranked.sort_unstable_by(|(a, first), (b, second)| {
+            b.total_cmp(a).then_with(|| first.pid.cmp(&second.pid))
+        });
+        ranked
+            .into_iter()
+            .take(DIAGNOSTIC_PROCESS_LIMIT)
+            .map(|(_, proc)| proc)
+            .collect()
+    }
+
+    fn process_matches(&self, entry: &ProcessEntry, query: &str) -> bool {
+        let preset_ok = match self.process_filter_preset {
+            ProcessFilterPreset::All => true,
+            ProcessFilterPreset::Running => is_running_state(&entry.state),
+            ProcessFilterPreset::HighCpu => valid_cpu(entry).is_some_and(|pct| pct >= 5.0),
+        };
+        preset_ok
+            && (query.is_empty()
+                || entry.pid.to_string().contains(query)
+                || entry.user.to_ascii_lowercase().contains(query)
+                || entry.state.to_ascii_lowercase().contains(query)
+                || entry.command.to_ascii_lowercase().contains(query)
+                || entry.command_line.to_ascii_lowercase().contains(query))
+    }
+
+    fn compare_processes(&self, a: &ProcessEntry, b: &ProcessEntry) -> std::cmp::Ordering {
         let desc = self.process_sort_desc;
         // Unreadable values (`None`) always sort last, whichever the direction (R2, R3).
         let by_optional_f32 = |a: Option<f32>, b: Option<f32>| match (a, b) {
@@ -1026,32 +1332,42 @@ impl SessionMonitorState {
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (None, None) => std::cmp::Ordering::Equal,
         };
-        rows.sort_by(|a, b| {
-            let ord = match self.process_sort_key {
-                ProcessSortKey::Cpu => {
-                    return by_optional_f32(a.cpu_percent, b.cpu_percent)
-                        .then_with(|| a.pid.cmp(&b.pid));
-                }
-                ProcessSortKey::Mem => {
-                    return by_optional_f32(a.mem_percent, b.mem_percent)
-                        .then_with(|| a.pid.cmp(&b.pid));
-                }
-                ProcessSortKey::Rss => {
-                    return by_optional_u64(a.rss_kib, b.rss_kib).then_with(|| a.pid.cmp(&b.pid));
-                }
-                ProcessSortKey::User => a
-                    .user
-                    .to_ascii_lowercase()
-                    .cmp(&b.user.to_ascii_lowercase()),
-                ProcessSortKey::Pid => a.pid.cmp(&b.pid),
-                ProcessSortKey::Name => a
-                    .command
-                    .to_ascii_lowercase()
-                    .cmp(&b.command.to_ascii_lowercase()),
-            };
-            let ordered = if desc { ord.reverse() } else { ord };
-            ordered.then_with(|| a.pid.cmp(&b.pid))
-        });
+
+        let ord = match self.process_sort_key {
+            ProcessSortKey::Cpu => {
+                return by_optional_f32(valid_cpu(a), valid_cpu(b)).then_with(|| a.pid.cmp(&b.pid));
+            }
+            ProcessSortKey::Mem => {
+                return by_optional_f32(a.mem_percent, b.mem_percent)
+                    .then_with(|| a.pid.cmp(&b.pid));
+            }
+            ProcessSortKey::Rss => {
+                return by_optional_u64(a.rss_kib, b.rss_kib).then_with(|| a.pid.cmp(&b.pid));
+            }
+            ProcessSortKey::User => a
+                .user
+                .to_ascii_lowercase()
+                .cmp(&b.user.to_ascii_lowercase()),
+            ProcessSortKey::Pid => a.pid.cmp(&b.pid),
+            ProcessSortKey::Name => a
+                .command
+                .to_ascii_lowercase()
+                .cmp(&b.command.to_ascii_lowercase()),
+        };
+        let ordered = if desc { ord.reverse() } else { ord };
+        ordered.then_with(|| a.pid.cmp(&b.pid))
+    }
+
+    /// Processes filtered by the active query and preset and ordered by the selected column.
+    #[must_use]
+    pub fn filtered_processes(&self) -> Vec<&ProcessEntry> {
+        let query = self.process_filter.trim().to_ascii_lowercase();
+        let mut rows: Vec<_> = self
+            .processes
+            .iter()
+            .filter(|p| self.process_matches(p, &query))
+            .collect();
+        rows.sort_by(|a, b| self.compare_processes(a, b));
         rows
     }
 
@@ -1059,59 +1375,14 @@ impl SessionMonitorState {
     /// nodes when a filter/preset is active and skipping children of collapsed PIDs (R9).
     #[must_use]
     pub fn filtered_process_tree(&self) -> Vec<(ProcessTreeRow, &ProcessEntry)> {
-        let mut sorted: Vec<ProcessEntry> = self.processes.clone();
-        let desc = self.process_sort_desc;
-        let sort_key = self.process_sort_key;
-        let by_optional_f32 = |a: Option<f32>, b: Option<f32>| match (a, b) {
-            (Some(a), Some(b)) => {
-                let ord = a.total_cmp(&b);
-                if desc { ord.reverse() } else { ord }
-            }
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        };
-        let by_optional_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
-            (Some(a), Some(b)) => {
-                let ord = a.cmp(&b);
-                if desc { ord.reverse() } else { ord }
-            }
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        };
-        sorted.sort_by(|a, b| {
-            let ord = match sort_key {
-                ProcessSortKey::Cpu => {
-                    return by_optional_f32(a.cpu_percent, b.cpu_percent)
-                        .then_with(|| a.pid.cmp(&b.pid));
-                }
-                ProcessSortKey::Mem => {
-                    return by_optional_f32(a.mem_percent, b.mem_percent)
-                        .then_with(|| a.pid.cmp(&b.pid));
-                }
-                ProcessSortKey::Rss => {
-                    return by_optional_u64(a.rss_kib, b.rss_kib).then_with(|| a.pid.cmp(&b.pid));
-                }
-                ProcessSortKey::User => a
-                    .user
-                    .to_ascii_lowercase()
-                    .cmp(&b.user.to_ascii_lowercase()),
-                ProcessSortKey::Pid => a.pid.cmp(&b.pid),
-                ProcessSortKey::Name => a
-                    .command
-                    .to_ascii_lowercase()
-                    .cmp(&b.command.to_ascii_lowercase()),
-            };
-            let ordered = if desc { ord.reverse() } else { ord };
-            ordered.then_with(|| a.pid.cmp(&b.pid))
-        });
-
-        let filter_active = !self.process_filter.trim().is_empty()
-            || self.process_filter_preset != ProcessFilterPreset::All;
+        let mut sorted = self.processes.clone();
+        sorted.sort_by(|a, b| self.compare_processes(a, b));
+        let filter_active = self.process_filter_active();
         let matched_set: Option<HashSet<u32>> = filter_active.then(|| {
-            self.filtered_processes()
-                .into_iter()
+            let query = self.process_filter.trim().to_ascii_lowercase();
+            sorted
+                .iter()
+                .filter(|p| self.process_matches(p, &query))
                 .map(|p| p.pid)
                 .collect()
         });
@@ -1148,32 +1419,6 @@ impl SessionMonitorState {
         if !self.collapsed_tree_pids.remove(&pid) {
             self.collapsed_tree_pids.insert(pid);
         }
-    }
-
-    /// Listening ports / sockets matching `ports_filter` (R9).
-    #[must_use]
-    pub fn filtered_ports(&self) -> Vec<&NetworkPortEntry> {
-        let Some(entries) = self.ports.data() else {
-            return Vec::new();
-        };
-        let query = self.ports_filter.trim().to_ascii_lowercase();
-        entries
-            .iter()
-            .filter(|entry| {
-                if query.is_empty() {
-                    return true;
-                }
-                entry.local_port.to_string().contains(&query)
-                    || entry.protocol.label().contains(&query)
-                    || entry.local_address.to_ascii_lowercase().contains(&query)
-                    || entry.state.to_ascii_lowercase().contains(&query)
-                    || entry.pid.is_some_and(|p| p.to_string().contains(&query))
-                    || entry
-                        .process_name
-                        .as_deref()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
-            })
-            .collect()
     }
 
     /// Counts `(total, active, failed)` system services in the current snapshot (R9).
@@ -1417,6 +1662,17 @@ impl MonitorCenter {
         self.sessions.get_mut(&session)
     }
 
+    /// Only update the session that issued this action. The same tab can now
+    /// hold a new SSH connection with a different command in progress.
+    pub fn action_state(
+        &mut self,
+        session: SessionId,
+        connection: u64,
+    ) -> Option<&mut SessionMonitorState> {
+        self.get_mut(session)
+            .filter(|state| state.connection_generation == connection)
+    }
+
     /// Gets or creates state for `session`, reconciling the active tab with `prefs`.
     pub fn ensure(&mut self, session: SessionId, prefs: &MonitorPrefs) -> &mut SessionMonitorState {
         let initial = prefs.first_enabled_tab().unwrap_or(MonitorTab::Resources);
@@ -1440,6 +1696,7 @@ impl MonitorCenter {
             state
                 .scrolls_mut()
                 .for_each(MonitorScroll::enter_fullscreen);
+            state.port_list.enter_fullscreen();
         }
     }
 
@@ -1451,6 +1708,7 @@ impl MonitorCenter {
             state
                 .scrolls_mut()
                 .for_each(MonitorScroll::leave_fullscreen);
+            state.port_list.leave_fullscreen();
         }
     }
 
@@ -1508,26 +1766,10 @@ const fn module_status_poll_outcome<T>(status: &MonitorModuleStatus<T>) -> Modul
     }
 }
 
-/// Slices `filtered` to at most [`MAX_PROCESS_ROWS`], pinning `selected_pid` at the end
-/// when it fell past the cap.
-#[must_use]
-pub fn visible_processes_from<'a>(
-    filtered: &[&'a ProcessEntry],
-    selected_pid: Option<u32>,
-) -> Vec<&'a ProcessEntry> {
-    if filtered.len() <= MAX_PROCESS_ROWS {
-        return filtered.to_vec();
-    }
-    let mut rows = filtered[..MAX_PROCESS_ROWS].to_vec();
-    if let Some(pid) = selected_pid
-        && let Some(entry) = filtered[MAX_PROCESS_ROWS..]
-            .iter()
-            .copied()
-            .find(|entry| entry.pid == pid)
-    {
-        rows.push(entry);
-    }
-    rows
+fn valid_cpu(process: &ProcessEntry) -> Option<f32> {
+    process
+        .cpu_percent
+        .filter(|pct| pct.is_finite() && *pct >= 0.0)
 }
 
 fn is_running_state(state: &str) -> bool {
@@ -1767,8 +2009,8 @@ pub fn format_host_monitor_summary(
         ));
     }
     if !top_processes.is_empty() {
-        lines.push("Top processes:".to_owned());
-        for proc in top_processes.iter().take(5) {
+        lines.push("Top processes by CPU:".to_owned());
+        for proc in top_processes.iter().take(DIAGNOSTIC_PROCESS_LIMIT) {
             let cpu = format_percent(proc.cpu_percent, "N/A");
             let mem = format_percent(proc.mem_percent, "N/A");
             let rss = proc.rss_kib.map_or_else(
@@ -1868,6 +2110,16 @@ pub fn format_container_monitor_summary(
     shellune_core::redact::redact_sensitive_text(&lines.join("\n"), &[]).text
 }
 
+/// Present IPv6 addresses unambiguously, including link-local scope IDs.
+#[must_use]
+pub fn format_socket_endpoint(address: &str, port: u16) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    }
+}
+
 /// Builds a concise, redacted diagnostic summary of one listening port for AI chat (R10).
 #[must_use]
 pub fn format_port_monitor_summary(target_label: &str, entry: &NetworkPortEntry) -> String {
@@ -1878,10 +2130,9 @@ pub fn format_port_monitor_summary(target_label: &str, entry: &NetworkPortEntry)
         (None, None) => "N/A".to_owned(),
     };
     let text = format!(
-        "Target: {target_label}\nProtocol: {}\nBind: {}:{}\nState: {}\nProcess: {}",
+        "Target: {target_label}\nProtocol: {}\nBind: {}\nState: {}\nProcess: {}",
         entry.protocol.label(),
-        entry.local_address,
-        entry.local_port,
+        format_socket_endpoint(&entry.local_address, entry.local_port),
         entry.state,
         proc_text,
     );
@@ -2117,6 +2368,40 @@ mod tests {
     }
 
     #[test]
+    fn action_results_survive_refresh_but_cannot_modify_a_reconnected_session() {
+        let mut center = MonitorCenter::default();
+        let id = SessionId::new();
+        let state = center.ensure(id, &MonitorPrefs::default());
+        let first = state.connection_generation;
+        state.process_action_busy = true;
+        state.container_action_busy = true;
+        state.service_action_busy = true;
+        state.process_notice = Some((Tone::Positive, "old process".into()));
+        state.container_notice = Some((Tone::Positive, "old container".into()));
+        state.service_notice = Some((Tone::Positive, "old service".into()));
+        state.begin_probe();
+        state.select_tab(MonitorTab::Services);
+        let state = center.action_state(id, first).expect("same connection");
+        state.begin_restart(1_000);
+        assert!(
+            !state.process_action_busy
+                && !state.container_action_busy
+                && !state.service_action_busy
+        );
+        assert!(
+            state.process_notice.is_none()
+                && state.container_notice.is_none()
+                && state.service_notice.is_none()
+        );
+        let second = state.connection_generation;
+        state.service_action_busy = true;
+        assert!(center.action_state(id, first).is_none());
+        assert!(center.action_state(id, second).unwrap().service_action_busy);
+        center.remove(id);
+        assert!(center.action_state(id, second).is_none());
+    }
+
+    #[test]
     fn a_monitor_scroll_survives_a_full_screen_it_did_not_move_in() {
         let at = |y: f32| gpui::point(Pixels::ZERO, gpui::px(y));
         let scroll = MonitorScroll::default();
@@ -2224,6 +2509,97 @@ mod tests {
     }
 
     #[test]
+    fn host_rankings_require_separate_recent_samples_from_this_connection() {
+        let mut state = SessionMonitorState::new(MonitorTab::Resources);
+        let mut prefs = MonitorPrefs::default();
+        let measurements = [
+            (8, Some(95.0)),
+            (2, Some(95.0)),
+            (3, Some(120.0)),
+            (1, Some(f32::NAN)),
+            (4, None),
+            (7, Some(-1.0)),
+            (12, Some(f32::INFINITY)),
+            (10, Some(15.0)),
+            (11, Some(10.0)),
+            (9, Some(5.0)),
+        ];
+        state.apply_processes(
+            measurements
+                .into_iter()
+                .map(|(pid, cpu_percent)| ProcessEntry {
+                    pid,
+                    ppid: None,
+                    user: String::new(),
+                    state: "S".into(),
+                    cpu_percent,
+                    mem_percent: None,
+                    rss_kib: None,
+                    elapsed: None,
+                    command: format!("p{pid}"),
+                    command_line: format!("p{pid}"),
+                })
+                .collect(),
+        );
+        let first = state
+            .sampled_at_ms(MonitorTab::Processes)
+            .expect("process time");
+        assert!(!state.can_rank_processes(first, &prefs));
+        state.apply_resource_sample(sample(first, 100, 50));
+        let ids: Vec<_> = state
+            .diagnostic_processes(first, &prefs)
+            .iter()
+            .map(|proc| proc.pid)
+            .collect();
+        assert_eq!(ids, [3, 2, 8, 10, 11]);
+        let later = first + DIAGNOSTIC_WINDOW_MS + 1;
+        state.apply_resource_sample(sample(later, 200, 80));
+        assert_eq!(state.sampled_at_ms(MonitorTab::Resources), Some(later));
+        assert_eq!(state.sampled_at_ms(MonitorTab::Processes), Some(first));
+        assert!(!state.can_rank_processes(later, &prefs));
+        prefs.set_interval_secs(60);
+        assert!(state.can_rank_processes(later, &prefs));
+        prefs.processes_enabled = Some(false);
+        assert!(state.diagnostic_processes(later, &prefs).is_empty());
+        prefs.processes_enabled = Some(true);
+
+        state.begin_restart(later);
+        assert!(state.sample_predates_connection(MonitorTab::Resources));
+        assert!(state.sample_predates_connection(MonitorTab::Processes));
+        state.apply_resource_sample(sample(later, 300, 100));
+        assert!(!state.sample_predates_connection(MonitorTab::Resources));
+        assert!(!state.can_rank_processes(later, &prefs));
+        state.apply_processes(state.processes.clone());
+        assert!(state.can_rank_processes(later, &prefs));
+    }
+
+    #[test]
+    fn endpoint_search_and_diagnostic_summary_use_the_copyable_address() {
+        assert_eq!(format_socket_endpoint("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(format_socket_endpoint("::", 443), "[::]:443");
+        assert_eq!(format_socket_endpoint("[::1]", 80), "[::1]:80");
+        let mut state = SessionMonitorState::new(MonitorTab::Ports);
+        state.apply_ports(MonitorModuleStatus::Available(vec![NetworkPortEntry {
+            protocol: shellune_core::monitor::SocketProtocol::Tcp6,
+            local_address: "fe80::1%en0".into(),
+            local_port: 80,
+            peer_address: None,
+            peer_port: None,
+            state: "LISTEN".into(),
+            pid: None,
+            process_name: None,
+        }]));
+        state.set_port_filter("[fe80::1%en0]:80".into(), PortScope::Tcp);
+        assert_eq!(state.port_list.len(), 1);
+        let entry = state.port_at(0).expect("IPv6 address matches exactly");
+        assert!(format_port_monitor_summary("dev", entry).contains("Bind: [fe80::1%en0]:80"));
+        state.apply_ports(MonitorModuleStatus::Unavailable {
+            reason: "unavailable".into(),
+        });
+        assert_eq!(state.sampled_at_ms(MonitorTab::Ports), None);
+    }
+
+    #[test]
     fn process_filter_and_sort_work_deterministically() {
         let mut state = SessionMonitorState::new(MonitorTab::Processes);
         state.apply_processes(vec![
@@ -2299,6 +2675,13 @@ mod tests {
         assert_eq!(rows.len(), MAX_PROCESS_ROWS + 1);
         assert_eq!(rows.last().map(|p| p.pid), Some(10));
         assert_eq!(rows.iter().filter(|p| p.pid == 10).count(), 1);
+
+        state.process_view_mode = ProcessViewMode::Tree;
+        let tree = state.process_list();
+        assert_eq!(tree.before_cap, count as usize);
+        assert_eq!(tree.rows.len(), MAX_PROCESS_ROWS + 1);
+        assert_eq!(tree.rows.last().map(|(_, p)| p.pid), Some(10));
+        assert!(tree.rows.iter().all(|(node, _)| node.is_some()));
 
         // A selection inside the cap is not duplicated.
         state.selected_pid = Some(count);
@@ -2603,9 +2986,18 @@ mod tests {
                 process_name: Some("dnsmasq".to_owned()),
             },
         ]));
-        state.ports_filter = "8080".to_owned();
-        assert_eq!(state.filtered_ports().len(), 1);
-        assert_eq!(state.filtered_ports()[0].local_port, 8080);
+        state.set_port_filter("8080".to_owned(), PortScope::All);
+        assert_eq!(state.port_list.len(), 1);
+        assert_eq!(state.port_at(0).expect("match").local_port, 8080);
+        state.set_port_filter("  NginX  412  listen  :8080 ".to_owned(), PortScope::Udp);
+        assert_eq!(state.port_list.len(), 0);
+        assert_eq!(state.port_list.count(PortScope::Tcp), 1);
+        assert_eq!(state.port_list.count(PortScope::Udp), 0);
+        state.set_port_filter("udp 127 dns".to_owned(), PortScope::All);
+        assert_eq!(state.port_at(0).expect("UDP match").local_port, 53);
+        state.apply_ports(MonitorModuleStatus::Available(Vec::new()));
+        assert_eq!(state.port_list.len(), 0);
+        assert!(state.port_at(0).is_none());
 
         state.apply_services(MonitorModuleStatus::Available(SystemServiceOverview {
             manager: ServiceManagerKind::Systemd,

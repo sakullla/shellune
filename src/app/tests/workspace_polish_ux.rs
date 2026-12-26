@@ -37,7 +37,7 @@ async fn split_panes_session_bar_heights_and_menu_shortcuts(cx: &mut TestAppCont
     assert_eq!(bounds_of(cx, "pane.active"), idle_frame);
 
     // Every session bar control shares hit_target height across zooms.
-    for zoom in [Zoom::Compact, Zoom::Regular, Zoom::Comfortable] {
+    for zoom in [Zoom::Compact, Zoom::Regular] {
         cx.update(|_window, app| {
             view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
         });
@@ -118,9 +118,11 @@ async fn split_panes_session_bar_heights_and_menu_shortcuts(cx: &mut TestAppCont
 }
 
 /// Side panel opening/closing preserves terminal slot & unified bottom bar, divider width
-/// and drag bounds scale with text size, and narrow standalone bar keeps identical height (R5).
+/// and drag bounds reserve enough room for the terminal.
 #[gpui::test]
-async fn side_panel_slot_divider_scaling_and_narrow_bar_consistency(cx: &mut TestAppContext) {
+async fn side_panel_divider_reserves_a_terminal_and_keeps_the_bottom_bar_stable(
+    cx: &mut TestAppContext,
+) {
     let (view, cx) = remote_view(cx);
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let id = live_remote(cx, &view);
@@ -152,18 +154,17 @@ async fn side_panel_slot_divider_scaling_and_narrow_bar_consistency(cx: &mut Tes
             Some(pane.clone())
         );
 
-        click(cx, "session.sidebar");
+        click(cx, "session.sidebar.ai");
         redraw(cx);
         assert!(!cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
         assert_eq!(bounds_of(cx, "workspace.terminal_slot"), closed);
         assert_eq!(bounds_of(cx, "terminal.bar"), bar);
     }
 
-    // 2) Divider width & drag bounds scale with Comfortable text size.
+    // 2) Drag the divider all the way to the left and verify both surfaces.
     cx.update(|window, app| {
         window.resize(size(px(1280.0), px(800.0)));
         view.update(app, |view, cx| {
-            view.set_zoom_for_test(Zoom::Comfortable, cx);
             view.open_ai_panel(cx);
         });
     });
@@ -187,32 +188,11 @@ async fn side_panel_slot_divider_scaling_and_narrow_bar_consistency(cx: &mut Tes
             + cx.update(|_window, app| view.read(app).side_panel_width_for_test())
             <= window.width + px(1.0)
     );
-
-    // 3) Narrow standalone bar matches terminal bar height and bottom anchor.
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.close_side_panel(cx);
-            view.set_zoom_for_test(Zoom::Regular, cx);
-        });
-    });
-    cx.simulate_resize(size(px(720.0), px(480.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    let terminal_bar = bounds_of(cx, "terminal.bar");
-    cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
-    cx.run_until_parked();
-    redraw(cx);
-    assert!(!cx.update(|_window, app| view.read(app).side_panel_dock_capable_for_test()));
-    let unified = bounds_of(cx, "terminal.bar");
-    assert_eq!(unified.size.height, terminal_bar.size.height);
-    assert_eq!(unified.size.width, terminal_bar.size.width);
-    assert_eq!(unified.bottom(), terminal_bar.bottom());
 }
 
 /// R2: Unified collapsible left workbench sidebar eliminates double-sidebar stacking on
 /// Home and Settings, reveals a searchable Quick Host Tree in Terminal views (`Ctrl/Cmd+B`),
-/// supports opening in a split without leaving the active tab, degrades to a non-crushing
-/// overlay below 900px, and hides cleanly in Focus Mode.
+/// supports opening in a split without leaving the active tab and hides in Focus Mode.
 #[gpui::test]
 async fn r2_unified_left_sidebar_eliminates_double_stacking_and_quick_host_tree_works(
     cx: &mut TestAppContext,
@@ -329,24 +309,6 @@ async fn r2_unified_left_sidebar_eliminates_double_stacking_and_quick_host_tree_
     assert!(
         cx.debug_bounds("quick.host.0").is_some(),
         "Quick Host Tree filters saved hosts to match query"
-    );
-
-    // 4. Narrow window (< 900px): toggling left sidebar draws a non-crushing floating overlay.
-    go(cx, crate::app::actions::ToggleSidebar); // hide first
-    cx.simulate_resize(size(px(820.0), px(640.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    let slot_before_overlay = bounds_of(cx, "workspace.terminal_slot");
-    go(cx, crate::app::actions::ToggleSidebar);
-    redraw(cx);
-    assert!(
-        cx.debug_bounds("workbench.sidebar.overlay").is_some(),
-        "below 900px, toggling left sidebar opens a floating overlay drawer"
-    );
-    assert_eq!(
-        bounds_of(cx, "workspace.terminal_slot").size.width,
-        slot_before_overlay.size.width,
-        "narrow overlay sidebar never crushes the terminal viewport width"
     );
 
     // 5. Focus mode hides workbench sidebar cleanly and restores cleanly on exit.
@@ -468,14 +430,6 @@ async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
         "AI send button stays completely visible at 1122x640 SingleTabbed: send={ai_send_short:?} panel={ai_panel_short:?}"
     );
 
-    // 3. Narrow-dock (820x640): degrades to SingleTabbed with compact tool switcher.
-    cx.simulate_resize(size(px(820.0), px(640.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::SingleTabbed
-    );
     assert!(cx.debug_bounds("right_dock.tabs").is_some());
     click(cx, "right_dock.tab.files");
     redraw(cx);
@@ -490,7 +444,7 @@ async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
     // 4. Close Files and open Monitor alongside AI at wide width: Monitor + AI coexist.
     cx.simulate_resize(size(px(1920.0), px(1080.0)));
     cx.run_until_parked();
-    click(cx, "session.files");
+    click(cx, "files.close");
     click(cx, "session.monitor");
     cx.run_until_parked();
     redraw(cx);
@@ -570,10 +524,6 @@ async fn r3_non_blocking_bottom_drawer_tabs_height_floor_and_ssh_hint(cx: &mut T
     );
     assert!(cx.debug_bounds("command.history.body").is_some());
 
-    // Short window clamping preserves >= 140px vertical terminal floor.
-    cx.simulate_resize(size(px(720.0), px(480.0)));
-    cx.run_until_parked();
-    redraw(cx);
     let slot = bounds_of(cx, "workspace.terminal_slot");
     assert!(
         slot.size.height >= px(139.0),
@@ -705,11 +655,10 @@ async fn r4_sftp_context_menu_exposes_attach_to_ai_chat(cx: &mut TestAppContext)
 }
 
 /// T5-A2 P1 regression: persisted `Hidden` mode in a terminal never strands non-terminal
-/// pages without navigation, narrow (<900px) Home/Settings always auto-collapse to Rail
-/// (opening overlay on toggle), and Quick Host Tree supports auto-focus, keyboard launch,
+/// pages without navigation. The Quick Host Tree supports auto-focus, keyboard launch,
 /// Escape focus return, double-click dedup, and locale placeholder relabeling.
 #[gpui::test]
-async fn t5_a2_left_sidebar_hidden_guard_narrow_home_overlay_and_quick_tree_keyboard(
+async fn hidden_sidebar_preserves_navigation_and_quick_host_tree_keyboard_access(
     cx: &mut TestAppContext,
 ) {
     use crate::app::workbench::WorkbenchLeftMode;
@@ -797,8 +746,6 @@ async fn t5_a2_left_sidebar_hidden_guard_narrow_home_overlay_and_quick_tree_keyb
         "Settings maps persisted Hidden to Rail"
     );
 
-    // Narrow (< 900px) Home auto-collapses to Rail even if Expanded was persisted, and
-    // toggling opens the floating overlay instead of cramming 240px inline.
     go(cx, GoToHosts);
     go(cx, crate::app::actions::ToggleSidebar); // expands at 1280px
     redraw(cx);
@@ -806,23 +753,6 @@ async fn t5_a2_left_sidebar_hidden_guard_narrow_home_overlay_and_quick_tree_keyb
         cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
         WorkbenchLeftMode::Expanded
     );
-    cx.simulate_resize(size(px(760.0), px(600.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
-        WorkbenchLeftMode::Rail,
-        "narrow Home (<900px) auto-collapses to Rail regardless of persisted Expanded"
-    );
-    go(cx, crate::app::actions::ToggleSidebar);
-    redraw(cx);
-    assert!(
-        cx.debug_bounds("workbench.sidebar.overlay").is_some(),
-        "toggling narrow Home sidebar opens the floating overlay drawer"
-    );
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-
     // Quick Host Tree keyboard Enter launches the highlighted shell in a new tab.
     cx.simulate_resize(design_window());
     cx.run_until_parked();
@@ -853,13 +783,9 @@ async fn t5_a2_left_sidebar_hidden_guard_narrow_home_overlay_and_quick_tree_keyb
     );
 }
 
-/// T5-A2 P1 regression: `NarrowFull` back-to-terminal temporarily hides the narrow overlay
-/// without losing either concurrent right-dock slot, and `apply_preferences` disabling AI or
-/// Notes closes their right-dock slots immediately.
+/// Disabling AI or Notes in Preferences closes its dock without disturbing other tools.
 #[gpui::test]
-async fn t5_a2_right_dock_narrow_back_preserves_slots_and_apply_prefs_closes_disabled(
-    cx: &mut TestAppContext,
-) {
+async fn right_dock_closes_only_tools_disabled_in_preferences(cx: &mut TestAppContext) {
     use crate::app::workbench::{DockTool, RightDockLayout};
 
     let (view, cx) = remote_view(cx);
@@ -885,32 +811,6 @@ async fn t5_a2_right_dock_narrow_back_preserves_slots_and_apply_prefs_closes_dis
         vec![DockTool::Files, DockTool::Ai]
     );
 
-    // Narrow (< 760px) degrades to NarrowFull; clicking back_to_terminal returns to terminal
-    // WITHOUT discarding either of the 2 open dock slots.
-    cx.simulate_resize(size(px(700.0), px(540.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::NarrowFull
-    );
-    click(cx, "right_dock.back_to_terminal");
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::Hidden,
-        "back_to_terminal hides the narrow overlay so the terminal is immediately usable"
-    );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_slots_for_test()),
-        vec![DockTool::Files, DockTool::Ai],
-        "back_to_terminal preserves both concurrent right-dock slots"
-    );
-
-    // Widening back restores both panels SideBySide automatically.
-    cx.simulate_resize(size(px(1920.0), px(1080.0)));
-    cx.run_until_parked();
-    redraw(cx);
     assert_eq!(
         cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
         RightDockLayout::SideBySide
@@ -1081,7 +981,7 @@ async fn t5_a2_find_bar_paste_ctrl_w_preserve_cursor_undo_and_pane_head_fits_but
 }
 
 /// T8 multi-density viewport layout verification (R1-R10): verifies `1920x1080`, `1536x864`,
-/// `2560x1440`, and `720x480` across EN/ZH and Dark/Light themes on Home, Settings, and
+/// `2560x1440`, and `1680x940` across EN/ZH and Dark/Light themes on Home, Settings, and
 /// Terminal + concurrent Right Dock + Bottom Drawer with zero overlap or overflow.
 #[gpui::test]
 async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_light(
@@ -1153,7 +1053,7 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
         (size(px(1920.0), px(1080.0)), Zoom::Regular, "1920x1080"),
         (size(px(1536.0), px(864.0)), Zoom::Regular, "1536x864"),
         (size(px(2560.0), px(1440.0)), Zoom::Regular, "2560x1440"),
-        (size(px(720.0), px(480.0)), Zoom::Comfortable, "720x480"),
+        (size(px(1680.0), px(940.0)), Zoom::Regular, "1680x940"),
     ];
     let themes_locales = [
         (ThemeChoice::Dark, Locale::English),
@@ -1176,30 +1076,17 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
             go(cx, GoToHosts);
             redraw(cx);
             assert_within_width(bounds_of(cx, "topbar"), viewport, &format!("{tag} topbar"));
-            if viewport.width >= px(900.0) {
-                assert_eq!(
-                    cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
-                    WorkbenchLeftMode::Expanded,
-                    "{tag}: Home expands unified sidebar on wide viewports"
-                );
-                let sidebar = bounds_of(cx, "home.sidebar");
-                assert!(
-                    sidebar.origin.x <= px(0.5),
-                    "{tag}: unified Home sidebar starts at x=0 with no stacked second rail ({sidebar:?})"
-                );
-                assert_within_width(sidebar, viewport, &format!("{tag} home.sidebar"));
-            } else {
-                assert_eq!(
-                    cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
-                    WorkbenchLeftMode::Rail,
-                    "{tag}: narrow Home auto-collapses to Rail"
-                );
-                assert_within_width(
-                    bounds_of(cx, "home.sidebar.folded"),
-                    viewport,
-                    &format!("{tag} home.sidebar.folded"),
-                );
-            }
+            assert_eq!(
+                cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
+                WorkbenchLeftMode::Expanded,
+                "{tag}: Home expands unified sidebar on wide viewports"
+            );
+            let sidebar = bounds_of(cx, "home.sidebar");
+            assert!(
+                sidebar.origin.x <= px(0.5),
+                "{tag}: unified Home sidebar starts at x=0 with no stacked second rail ({sidebar:?})"
+            );
+            assert_within_width(sidebar, viewport, &format!("{tag} home.sidebar"));
 
             // Settings Appearance at every viewport.
             go(cx, GoToSettings);
@@ -1276,122 +1163,44 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
             );
 
             let layout = cx.update(|_window, app| view.read(app).right_dock_layout_for_test());
-            if viewport.width >= px(1536.0) {
-                assert_eq!(
-                    layout,
-                    RightDockLayout::SideBySide,
-                    "{tag}: wide viewports show Monitor + AI SideBySide"
-                );
-                let term = bounds_of(cx, "workspace.terminal_slot");
-                let primary = bounds_of(cx, "right_dock.primary");
-                let secondary = bounds_of(cx, "right_dock.secondary");
-                let drawer = bounds_of(cx, "bottom_drawer");
-                assert_within_width(term, viewport, &format!("{tag} terminal_slot"));
-                assert_within_width(primary, viewport, &format!("{tag} primary"));
-                assert_within_width(secondary, viewport, &format!("{tag} secondary"));
-                assert_within_width(drawer, viewport, &format!("{tag} bottom_drawer"));
-                assert!(
-                    term.right() <= primary.left() + px(1.0)
-                        && primary.right() <= secondary.left() + px(1.0),
-                    "{tag}: terminal, primary dock, and secondary dock never overlap ({term:?}, {primary:?}, {secondary:?})"
-                );
-                assert!(
-                    drawer.bottom() <= bar.top() + px(1.0) && term.size.height > px(80.0),
-                    "{tag}: bottom drawer sits cleanly above terminal.bar while preserving terminal rows"
-                );
-            } else {
-                assert_eq!(
-                    layout,
-                    RightDockLayout::NarrowFull,
-                    "{tag}: 720x480 degrades concurrent right dock cleanly to NarrowFull"
-                );
-                assert_within_width(
-                    bounds_of(cx, "right_dock.narrow"),
-                    viewport,
-                    &format!("{tag} right_dock.narrow"),
-                );
-            }
+            assert_eq!(
+                layout,
+                RightDockLayout::SideBySide,
+                "{tag}: wide viewports show Monitor + AI SideBySide"
+            );
+            let term = bounds_of(cx, "workspace.terminal_slot");
+            let primary = bounds_of(cx, "right_dock.primary");
+            let secondary = bounds_of(cx, "right_dock.secondary");
+            let drawer = bounds_of(cx, "bottom_drawer");
+            assert_within_width(term, viewport, &format!("{tag} terminal_slot"));
+            assert_within_width(primary, viewport, &format!("{tag} primary"));
+            assert_within_width(secondary, viewport, &format!("{tag} secondary"));
+            assert_within_width(drawer, viewport, &format!("{tag} bottom_drawer"));
+            assert!(
+                term.right() <= primary.left() + px(1.0)
+                    && primary.right() <= secondary.left() + px(1.0),
+                "{tag}: terminal, primary dock, and secondary dock never overlap ({term:?}, {primary:?}, {secondary:?})"
+            );
+            assert!(
+                drawer.bottom() <= bar.top() + px(1.0) && term.size.height > px(80.0),
+                "{tag}: bottom drawer sits cleanly above terminal.bar while preserving terminal rows"
+            );
         }
     }
 }
 
-/// T8 / T5-A2 P3 regression:
-/// 1. On narrow (<900px) Home, clicking `home.sidebar.groups` opens the floating overlay drawer,
-///    inline `activity_rail` is suppressed underneath to avoid duplicate selectors/focus handles,
-///    and choosing a Home section or Settings category closes the overlay automatically.
-/// 2. On narrow Terminal, opening the left overlay suppresses duplicate `nav.settings` in `top_bar`.
 /// 3. In Quick Host Tree, active IME marked text prevents `Enter`/`Up`/`Down` from hijacking
 ///    composition confirmation.
-/// 4. In Right Dock on narrow (<760px) viewports, `narrow_hidden = true` is preserved when
-///    switching tabs back to a tab with Files open.
 #[gpui::test]
-async fn t8_p3_narrow_left_overlay_dedup_groups_button_ime_guard_and_right_dock_narrow_hidden(
+async fn composing_text_in_quick_host_search_keeps_enter_and_arrow_keys_in_the_ime(
     cx: &mut TestAppContext,
 ) {
-    use crate::app::workbench::{DockTool, RightDockLayout, WorkbenchLeftMode};
+    use crate::app::workbench::WorkbenchLeftMode;
     use gpui::EntityInputHandler as _;
 
     let (view, cx) = remote_view(cx);
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
 
-    // 1. Narrow Home: `home.sidebar.groups` opens the floating overlay drawer and closes on section pick.
-    cx.simulate_resize(size(px(760.0), px(600.0)));
-    go(cx, GoToHosts);
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).workbench_left_mode_for_test()),
-        WorkbenchLeftMode::Rail
-    );
-    assert!(cx.debug_bounds("home.sidebar.folded").is_some());
-    click(cx, "home.sidebar.groups");
-    redraw(cx);
-    assert!(
-        cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
-        "clicking home.sidebar.groups on <900px Home opens the floating overlay drawer"
-    );
-    assert!(
-        cx.debug_bounds("workbench.sidebar.overlay").is_some(),
-        "floating overlay drawer renders on screen"
-    );
-    assert!(
-        cx.debug_bounds("workbench.sidebar.overlay_spacer")
-            .is_some(),
-        "inline rail yields to passive spacer while narrow Home overlay is open (no duplicate activity_rail)"
-    );
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.show_home_section(HomeSection::Recent, cx);
-        });
-    });
-    redraw(cx);
-    assert!(
-        !cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
-        "selecting a Home section dismisses the narrow overlay drawer"
-    );
-
-    // 2. Narrow Settings: opening overlay and selecting a category dismisses the overlay.
-    go(cx, GoToSettings);
-    redraw(cx);
-    go(cx, crate::app::actions::ToggleSidebar);
-    redraw(cx);
-    assert!(
-        cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
-        "toggling sidebar on narrow Settings opens the overlay"
-    );
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.settings_select_category_for_test("terminal", cx);
-        });
-    });
-    redraw(cx);
-    assert!(
-        !cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
-        "selecting a Settings category dismisses the narrow overlay drawer"
-    );
-
-    // 3. Narrow Terminal: opening left overlay renders `nav.settings` in the overlay strip
-    //    (not duplicated at the topbar right edge) and Quick Host Tree IME marked text
-    //    blocks Enter/Down from launching/moving.
     cx.simulate_resize(design_window());
     go(cx, GoToHosts);
     cx.update(|_window, app| {
@@ -1401,37 +1210,7 @@ async fn t8_p3_narrow_left_overlay_dedup_groups_button_ime_guard_and_right_dock_
     });
     redraw(cx);
     let first = live_remote(cx, &view);
-    let second = live_remote_second(cx, &view, first);
-    let files = FileAnswers::accepting();
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.attach_files_for_test(first, "web", "deploy@10.0.0.5:22", Box::new(files), cx);
-        });
-    });
     show_remote_terminal(cx, &view, first);
-    cx.simulate_resize(size(px(760.0), px(600.0)));
-    redraw(cx);
-    let nav_settings_topbar = bounds_of(cx, "nav.settings");
-    assert!(
-        nav_settings_topbar.origin.x > px(450.0),
-        "when narrow terminal sidebar is hidden, nav.settings lives in the trailing topbar ({nav_settings_topbar:?})"
-    );
-    go(cx, crate::app::actions::ToggleSidebar);
-    redraw(cx);
-    assert!(
-        cx.update(|_window, app| view.read(app).workbench_left_overlay_drawn_for_test()),
-        "toggling sidebar on narrow Terminal opens Quick Host Tree overlay"
-    );
-    let overlay_sidebar = bounds_of(cx, "workbench.sidebar");
-    let nav_settings_overlay = bounds_of(cx, "nav.settings");
-    assert_inside_horizontally(
-        nav_settings_overlay,
-        overlay_sidebar,
-        "when narrow terminal overlay is open, nav.settings lives inside the overlay nav strip rather than topbar",
-    );
-    go(cx, crate::app::actions::ToggleSidebar);
-    redraw(cx);
-
     cx.simulate_resize(size(px(1280.0), px(720.0)));
     redraw(cx);
     if cx.update(|_window, app| view.read(app).workbench_left_mode_for_test())
@@ -1474,50 +1253,6 @@ async fn t8_p3_narrow_left_overlay_dedup_groups_button_ime_guard_and_right_dock_
     });
     go(cx, crate::app::actions::ToggleSidebar);
     redraw(cx);
-
-    // 4. Narrow (<760px) Right Dock preserves `narrow_hidden` when switching tabs back to a tab
-    //    whose Files panel is open outside `right_dock.slots()`.
-    cx.simulate_resize(size(px(1920.0), px(1080.0)));
-    redraw(cx);
-    click(cx, "session.files");
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.open_ai_panel(cx);
-        });
-    });
-    redraw(cx);
-    click(cx, "session.monitor");
-    redraw(cx);
-    // Right dock holds 2 slots (AI + Monitor), while `first` still has Files open per-tab.
-    cx.simulate_resize(size(px(700.0), px(540.0)));
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::NarrowFull
-    );
-    click(cx, "right_dock.back_to_terminal");
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::Hidden,
-        "back_to_terminal hides the narrow dock"
-    );
-    // Switch away to `second` and back to `first`: `narrow_hidden` must stay true even though
-    // `first` hydrates `DockTool::Files` in `right_dock_layout()`.
-    show_remote_terminal(cx, &view, second);
-    redraw(cx);
-    show_remote_terminal(cx, &view, first);
-    redraw(cx);
-    assert!(
-        cx.update(|_window, app| view.read(app).right_dock_slots_for_test())
-            .contains(&DockTool::Files),
-        "first tab still reports Files in effective right dock tools"
-    );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::Hidden,
-        "hydrating per-tab Files in right_dock_layout preserves narrow_hidden=true across tab switches"
-    );
 }
 
 /// T8 R11 verification guard: confirms the explicit non-goals and security boundaries remain
@@ -1788,7 +1523,7 @@ async fn r3_keyboard_f6_cycles_workbench_regions_without_closing_panels(cx: &mut
     assert!(cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
 
     // 4. Right Dock with Monitor + Notes (concurrent SideBySide, then degraded SingleTabbed).
-    click(cx, "session.files"); // close Files -> [Ai]
+    click(cx, "files.close"); // close Files -> [Ai]
     click(cx, "session.monitor"); // open Monitor -> [Ai, Monitor]
     go(cx, crate::app::keymap::AiTogglePanel); // close Ai -> [Monitor]
     go(cx, crate::app::keymap::NotesTogglePanel); // open Notes -> [Monitor, Notes]
@@ -2206,34 +1941,8 @@ async fn t2_r2_navigation_stability_nonblocking_workbench_right_dock_and_topbar(
     redraw(cx);
     assert!(!cx.update(|_window, app| view.read(app).bottom_drawer_open_for_test()));
 
-    // In compact/folded topbar mode (NoticeForm::Folded), active transfer badge stays visible.
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.set_zoom_for_test(Zoom::Comfortable, cx);
-        });
-    });
-    cx.simulate_resize(compact_header_window());
-    cx.run_until_parked();
-    redraw(cx);
-    assert!(cx.update(|_window, app| view.read(app).header_compact_for_test()));
-    assert!(
-        cx.debug_bounds("topbar.transfers").is_some()
-            && cx.debug_bounds("topbar.transfers.folded").is_some(),
-        "NoticeForm::Folded preserves active transfer indicator as a folded badge"
-    );
-    assert_fits_inside(
-        bounds_of(cx, "topbar.transfers"),
-        compact_header_window(),
-        "folded topbar.transfers",
-    );
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.set_zoom_for_test(Zoom::Regular, cx);
-        });
-    });
-
     // 5. Right Dock: SingleTabbed single integrated header, layout toggle cycling,
-    //    3rd-tool replacement feedback, and NarrowFull back button for both 1 and 2 tools.
+    //    and 3rd-tool replacement feedback.
     cx.simulate_resize(size(px(1920.0), px(1080.0)));
     cx.run_until_parked();
     redraw(cx);
@@ -2273,36 +1982,12 @@ async fn t2_r2_navigation_stability_nonblocking_workbench_right_dock_and_topbar(
         "SingleTabbed integrates right_dock.tabs directly inside side_panel.header",
     );
 
-    // NarrowFull with 2 open tools renders right_dock.back_to_terminal.
-    cx.simulate_resize(size(px(700.0), px(540.0)));
-    cx.run_until_parked();
-    redraw(cx);
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::NarrowFull
-    );
-    assert!(
-        cx.debug_bounds("right_dock.back_to_terminal").is_some(),
-        "NarrowFull with 2 open tools renders right_dock.back_to_terminal"
-    );
-
-    // Close AI via its header close button so only 1 tool (Files) remains open in NarrowFull
-    // -> right_dock.back_to_terminal STILL renders!
     click(cx, "ai.side.close");
     redraw(cx);
     assert_eq!(
         cx.update(|_window, app| view.read(app).right_dock_slots_for_test().len()),
         1
     );
-    assert_eq!(
-        cx.update(|_window, app| view.read(app).right_dock_layout_for_test()),
-        RightDockLayout::NarrowFull
-    );
-    assert!(
-        cx.debug_bounds("right_dock.back_to_terminal").is_some(),
-        "NarrowFull with 1 open tool (Files) also renders right_dock.back_to_terminal"
-    );
-
     // Also test 3rd-tool replacement feedback at wide width: open AI alongside Files, then
     // open Monitor -> Monitor replaces inactive slot with an informative toast!
     cx.simulate_resize(size(px(1920.0), px(1080.0)));

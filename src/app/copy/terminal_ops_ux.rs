@@ -22,22 +22,33 @@ locale_table! {
         history_search_placeholder: "Search commands or hosts…", "搜索命令或主机…";
         history_current_host: "Current host only", "仅当前主机";
         history_failed_only: "Failed only", "仅失败";
-        history_source_manual: "Typed", "人工";
+        history_source_manual: "Manual", "手动";
         history_source_ai: "AI", "AI";
         history_source_mcp: "MCP", "MCP";
         history_ok: "Succeeded", "成功";
         history_failed: "Failed, exit code {code}", "失败，退出码 {code}";
         history_count: "Ran {count} times", "执行 {count} 次";
+        history_once: "Ran once", "执行 1 次";
         history_empty: "No commands recorded yet. Commands run in terminals, AI, or MCP appear here.", "暂无命令历史。在终端、AI 或 MCP 中执行过的命令会自动记录在此。";
         history_no_match: "No commands match the current filter.", "没有匹配当前筛选条件的命令。";
         history_run: "Run", "执行";
         history_delete: "Delete from history", "从历史中删除";
-        history_clear_ask: "Clear…", "清空…";
+        history_clear_ask: "Clear history…", "清空历史…";
+        history_insert: "Insert", "填入";
+        history_run_confirm: "Run…", "执行…";
+        history_quick_insert: "Insert in the current terminal without running", "填入当前终端，暂不执行";
+        history_copy: "Copy command", "复制命令";
+        history_reset: "Reset filters", "重置筛选";
+        history_matching: "{count} results", "{count} 条记录";
+        history_one: "1 result", "1 条记录";
+        history_clear_confirm_count: "Clear all {count} commands on this device? This includes hidden results and cannot be undone.", "清空本机全部 {count} 条命令历史？包括筛选外的记录，清空后无法恢复。";
+        history_read_only_clear: "Clear the {count} commands in memory? The unreadable file will be kept.", "清空内存中的 {count} 条命令？无法读取的本地文件会保留。";
         history_clear: "Clear history", "清空历史";
-        history_clear_prompt: "Clear every recorded command? This cannot be undone.", "清空全部命令历史？此操作无法撤销。";
+        history_clear_changed: "History changed. Review the updated list before clearing.", "历史记录有更新，请核对后再清空。";
+        history_cleared_in_memory: "Cleared in-memory history. The file is unchanged.", "已清空内存中的历史记录，本机文件保持原样。";
         history_cleared: "Command history cleared", "已清空命令历史";
         history_save_failed: "The command history could not be saved. The change may be gone after a restart.", "命令历史保存失败，重启后此更改可能丢失。";
-        history_hints: "Enter inserts · Shift+Enter runs · ↑↓ select", "Enter 填入 · Shift+Enter 执行 · ↑↓ 选择";
+        history_hints: "↑↓ Select · Enter insert · Shift+Enter run", "↑↓ 选择 · Enter 填入 · Shift+Enter 执行";
         history_local_shell: "Local shell", "本地终端";
         history_open_menu: "Command history…", "命令历史…";
         history_no_terminal: "No live terminal is on screen, so commands cannot be inserted or run. Searching still works.", "当前没有活动终端，无法填入或执行命令，仍可搜索。";
@@ -152,12 +163,11 @@ locale_table! {
         host_tags_hint: "Up to 16 tags, 32 characters each.", "最多 16 个标签，单个不超过 32 个字符。";
         host_filter_all_tags: "All tags", "全部标签";
         host_filter_tag_prefix: "Tag", "标签";
-        quick_ssh_preview_hint: "Opens a temporary session without saving to your host library. You can save it with one click after connecting.", "将以临时会话打开，不会写入已保存主机库；连接后支持一键保存。";
-        quick_ssh_field_host: "Host", "目标主机";
-        quick_ssh_field_port: "Port", "端口";
-        quick_ssh_field_user: "User", "用户名";
-        quick_ssh_confirm: "Connect now", "确认连接";
-        quick_ssh_rejected_title: "Direct SSH string rejected for safety", "出于安全原因已拦截该直连字符串";
+        quick_ssh_preview_hint: "Temporary SSH session · Automatic authentication · Save after connecting", "临时 SSH 会话 · 自动认证 · 连接后可保存";
+        quick_ssh_options: "Options", "连接选项";
+        quick_ssh_options_hint: "Edit the address, port, user or authentication method (F2)", "修改地址、端口、用户名或认证方式（F2）";
+        quick_ssh_confirm: "Connect now", "立即连接";
+        quick_ssh_rejected_title: "Check the SSH address", "请检查 SSH 地址";
     }
 }
 

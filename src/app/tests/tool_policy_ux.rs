@@ -344,12 +344,12 @@ async fn the_permissions_page_sets_grants_edits_the_lists_and_resets(cx: &mut Te
 }
 
 #[gpui::test]
-async fn the_permissions_page_fits_the_minimum_window_in_both_languages(cx: &mut TestAppContext) {
+async fn the_permissions_page_fits_in_both_languages(cx: &mut TestAppContext) {
     for locale in [Locale::English, Locale::Chinese] {
         // A fresh window per language, so each starts at the top of the page.
         let dir = TempDir::new("tool-policy-fit");
         let (view, cx) = settings_view(cx, &dir);
-        cx.simulate_resize(narrow_window());
+        cx.simulate_resize(design_window());
         cx.run_until_parked();
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -357,8 +357,13 @@ async fn the_permissions_page_fits_the_minimum_window_in_both_languages(cx: &mut
                 cx.notify();
             });
         });
-        click_settings_category_in_bar(cx, "settings.category.workspace");
-        scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.nav.tool-permissions");
+        click_settings_category(cx, "settings.category.workspace");
+        let tab = bounds_of(cx, "settings.ai.nav.tool-permissions");
+        let scroll = bounds_of(cx, "settings.scroll");
+        assert!(
+            tab.bottom() <= scroll.top() && tab.top() >= px(0.),
+            "the permissions tab belongs to the fixed header"
+        );
         click(cx, "settings.ai.nav.tool-permissions");
         redraw(cx);
         let window = cx.update(|window, _app| window.viewport_size());
@@ -369,6 +374,11 @@ async fn the_permissions_page_fits_the_minimum_window_in_both_languages(cx: &mut
             "settings.tool_policy.deny.add",
         ] {
             scroll_fully_into_view(cx, "settings.scroll", selector);
+            assert_eq!(
+                bounds_of(cx, "settings.ai.nav.tool-permissions"),
+                tab,
+                "the tab stays reachable when editing {selector}"
+            );
             let bounds = bounds_of(cx, selector);
             assert!(
                 bounds.origin.x >= px(0.0) && bounds.right() <= window.width + px(0.5),
@@ -1046,18 +1056,9 @@ fn long_ai_commands_copy_in_full_and_keep_the_decisions_visible(cx: &mut TestApp
     let folded = bounds_of(cx, "ai.approval.payload");
     click(cx, "ai.approval.expand");
     assert!(bounds_of(cx, "ai.approval.payload").size.height > folded.size.height);
-    for (locale, zoom, dimensions) in [
-        (Locale::English, Zoom::Compact, design_window()),
-        (Locale::English, Zoom::Regular, narrow_window()),
-        (Locale::Chinese, Zoom::Comfortable, narrow_window()),
-    ] {
-        cx.update(|_, app| {
-            view.update(app, |v, cx| {
-                v.workspace_mut_for_test().set_locale(locale);
-                v.set_zoom_for_test(zoom, cx);
-            })
-        });
-        cx.simulate_resize(dimensions);
+    for locale in [Locale::English, Locale::Chinese] {
+        cx.update(|_, app| view.update(app, |v, cx| v.set_capture_locale(locale, cx)));
+        cx.simulate_resize(design_window());
         redraw(cx);
         let viewport = cx.update(|window, _| window.viewport_size());
         for selector in [
@@ -1866,7 +1867,7 @@ fn a_host_recording_survives_model_switch_and_single_approval(cx: &mut TestAppCo
     log_action(cx, "session.more.log_start");
     assert!(cx.debug_bounds("terminal.log.indicator").is_some());
     feed_session(cx, &view, session, b"staging-output-only\r\n");
-    click(cx, "session.sidebar");
+    click(cx, "session.sidebar.ai");
     click(cx, "ai.provider.trigger");
     click(cx, "ai.provider.pick.1");
     assert_eq!(
@@ -1889,7 +1890,7 @@ fn a_host_recording_survives_model_switch_and_single_approval(cx: &mut TestAppCo
     click(cx, "ai.approval.approve");
     wait_for_ai_stream(cx, &view);
     assert!(sent_contains(&sent_bytes(cx, &view, session), "pwd"));
-    click(cx, "session.sidebar");
+    click(cx, "session.sidebar.ai");
     log_action(cx, "session.more.log_stop");
     log_action(cx, "session.more.log_history");
     type_into(cx, "logs.search", "10.0.0.5");
@@ -2094,49 +2095,13 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
     let ext_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let ext_calls_bg = Arc::clone(&ext_calls);
     std::thread::spawn(move || {
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
         while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut raw = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let mut header_end = None;
-                    let mut content_len = 0usize;
-                    loop {
-                        if let Some(end) = header_end
-                            && raw.len() >= end + content_len
-                        {
-                            break;
-                        }
-                        match stream.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                raw.extend_from_slice(&chunk[..n]);
-                                if header_end.is_none()
-                                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                                {
-                                    let head = String::from_utf8_lossy(&raw[..pos]);
-                                    content_len = head
-                                        .lines()
-                                        .find_map(|line| {
-                                            let (k, v) = line.split_once(':')?;
-                                            k.trim()
-                                                .eq_ignore_ascii_case("content-length")
-                                                .then(|| v.trim().parse::<usize>().ok())
-                                                .flatten()
-                                        })
-                                        .unwrap_or(0);
-                                    header_end = Some(pos + 4);
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    let body = header_end
-                        .and_then(|end| raw.get(end..))
-                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                        .unwrap_or_default();
+                    let Some((_, body)) = read_loopback_mcp_request(&mut stream) else {
+                        continue;
+                    };
                     let val: serde_json::Value =
                         serde_json::from_str(body.trim()).unwrap_or_default();
                     let method = val.get("method").and_then(|m| m.as_str()).unwrap_or("");

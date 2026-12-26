@@ -84,9 +84,15 @@ struct TestPrompt {
     tx: oneshot::Sender<usize>,
 }
 
+struct TestPathsPrompt {
+    options: crate::PathPromptOptions,
+    tx: oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
+}
+
 #[derive(Default)]
 pub(crate) struct TestPrompts {
     multiple_choice: VecDeque<TestPrompt>,
+    paths: VecDeque<TestPathsPrompt>,
     new_path: VecDeque<(PathBuf, oneshot::Sender<Result<Option<PathBuf>>>)>,
 }
 
@@ -121,6 +127,22 @@ impl TestPlatform {
             bitmap_factory,
             text_system,
         })
+    }
+
+    #[track_caller]
+    pub(crate) fn simulate_paths_selection(
+        &self,
+        paths: Option<Vec<PathBuf>>,
+    ) -> crate::PathPromptOptions {
+        let prompt = self
+            .prompts
+            .borrow_mut()
+            .paths
+            .pop_front()
+            .expect("no pending open dialog");
+        self.background_executor().set_waiting_hint(None);
+        let _ = prompt.tx.send(Ok(paths));
+        prompt.options
     }
 
     pub(crate) fn simulate_new_path_selection(
@@ -333,9 +355,16 @@ impl Platform for TestPlatform {
 
     fn prompt_for_paths(
         &self,
-        _options: crate::PathPromptOptions,
+        options: crate::PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<std::path::PathBuf>>>> {
-        unimplemented!()
+        let (tx, rx) = oneshot::channel();
+        self.background_executor()
+            .set_waiting_hint(Some("PROMPT FOR PATHS".into()));
+        self.prompts
+            .borrow_mut()
+            .paths
+            .push_back(TestPathsPrompt { options, tx });
+        rx
     }
 
     fn prompt_for_new_path(

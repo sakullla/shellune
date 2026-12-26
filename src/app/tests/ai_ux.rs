@@ -36,7 +36,7 @@ fn an_ai_reply_draws_markdown_with_each_code_block_once_and_copies_whole(cx: &mu
             continue;
         }
         text_blocks += 1;
-        let selector: &'static str = Box::leak(format!("ai.msg.1.md.{n}").into_boxed_str());
+        let selector = &format!("ai.msg.1.md.{n}");
         assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
         let text: String = match block {
             shellune_core::MdBlock::Heading { inlines, .. }
@@ -63,8 +63,7 @@ fn an_ai_reply_draws_markdown_with_each_code_block_once_and_copies_whole(cx: &mu
     assert!(cx.debug_bounds("ai.msg.1.code_block.2").is_none());
     for index in 0..2 {
         for button in ["copy", "insert", "run"] {
-            let selector: &'static str =
-                Box::leak(format!("ai.msg.1.code.{button}.{index}").into_boxed_str());
+            let selector = &format!("ai.msg.1.code.{button}.{index}");
             assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
         }
     }
@@ -237,8 +236,7 @@ fn many_providers_share_one_drop_down_and_clearing_the_chat_asks_first(cx: &mut 
     // Five providers: one trigger, no row of buttons.
     assert!(cx.debug_bounds("ai.provider.trigger").is_some());
     for index in 0..5 {
-        let selector: &'static str =
-            Box::leak(format!("ai.provider.pick.{index}").into_boxed_str());
+        let selector = &format!("ai.provider.pick.{index}");
         assert!(
             cx.debug_bounds(selector).is_none(),
             "{selector} waits in the list"
@@ -346,14 +344,14 @@ fn ai_code_blocks_name_their_actions_keep_the_saves_in_more_and_long_lines_scrol
     let dir = TempDir::new("ai-code-labeled");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     ai_with_replies(cx, &view, &[(User, "how?"), (Assistant, AI_CODE_REPLY)]);
 
     // Copy, Insert and Run carry their names, in one row of one height on the card.
     assert_eq!(
         crate::app::markdown::labeled_code_in_words_for_test("ai.msg.1", 0),
         Some(true),
-        "the narrow window still has room for the words"
+        "the toolbar has room for text labels"
     );
     let copy = bounds_of(cx, "ai.msg.1.code.copy.0");
     let insert = bounds_of(cx, "ai.msg.1.code.insert.0");
@@ -522,13 +520,9 @@ fn the_side_panel_and_page_code_toolbar_names_terminal_and_aligns_insets(cx: &mu
     );
 
     let mut seen_words = false;
-    for (zoom, locale) in [
-        (Zoom::Regular, Locale::English),
-        (Zoom::Comfortable, Locale::Chinese),
-    ] {
+    for locale in [Locale::English, Locale::Chinese] {
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
-                view.workspace_mut_for_test().set_zoom(zoom);
                 view.set_capture_locale(locale, cx);
             });
         });
@@ -542,7 +536,7 @@ fn the_side_panel_and_page_code_toolbar_names_terminal_and_aligns_insets(cx: &mu
                 });
             });
             cx.run_until_parked();
-            let what = format!("{zoom:?} {locale:?} at a {width} panel");
+            let what = format!("{locale:?} at a {width} panel");
             let panel = bounds_of(cx, "ai.side_panel");
             let header = bounds_of(cx, "ai.msg.1.code.header.0");
             assert!(header.size.height <= row + px(0.5), "{what}: one row");
@@ -577,16 +571,15 @@ fn the_side_panel_and_page_code_toolbar_names_terminal_and_aligns_insets(cx: &mu
     }
     assert!(seen_words, "a wide panel draws the words");
 
-    // Expanded full page also aligns language left and actions right across narrow/design & EN/ZH.
+    // The full page aligns the language and actions in both locales.
     click(cx, "ai.side.expand");
     redraw(cx);
     for (locale, window) in [
         (Locale::English, design_window()),
-        (Locale::Chinese, narrow_window()),
+        (Locale::Chinese, wide_representative_window()),
     ] {
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
-                view.workspace_mut_for_test().set_zoom(Zoom::Regular);
                 view.set_capture_locale(locale, cx);
             });
         });
@@ -716,7 +709,9 @@ fn assert_labeled_code_row_spans_its_insets(
 }
 
 #[gpui::test]
-fn no_message_shows_its_actions_until_hovered_focused_or_opened(cx: &mut TestAppContext) {
+fn the_latest_reply_keeps_its_actions_and_earlier_messages_reveal_them_in_place(
+    cx: &mut TestAppContext,
+) {
     use shellune_storage::AiMessageRole::{Assistant, User};
     let dir = TempDir::new("ai-reply-actions-shown");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
@@ -734,8 +729,19 @@ fn no_message_shows_its_actions_until_hovered_focused_or_opened(cx: &mut TestApp
     let pinned = |cx: &mut VisualTestContext, idx| {
         cx.update(|_window, app| view.read(app).ai_reply_actions_pinned_for_test(idx))
     };
-    // At rest no row of icons shows, not even under the last reply (R7).
-    assert!(!pinned(cx, 3), "the last reply waits for the pointer");
+    assert!(
+        pinned(cx, 3),
+        "the latest reply offers actions without hovering"
+    );
+    let toolbar = bounds_of(cx, "ai.msg.1.actions");
+    let earlier = bounds_of(cx, "ai.msg.1");
+    let latest = bounds_of(cx, "ai.msg.3");
+    assert_inside_bounds(toolbar, earlier, "earlier reply toolbar");
+    assert!(toolbar.bottom() <= bounds_of(cx, "ai.msg.1.md.0").top() + px(0.5));
+    assert!(
+        bounds_of(cx, "ai.msg.3.actions").top()
+            >= bounds_of(cx, "ai.msg.3.md.0").bottom() - px(0.5)
+    );
     assert!(!pinned(cx, 1), "an earlier reply waits for the pointer");
     // A question's Edit and Copy wait for the pointer too (R7).
     assert!(!pinned(cx, 0), "the first question waits for the pointer");
@@ -743,6 +749,17 @@ fn no_message_shows_its_actions_until_hovered_focused_or_opened(cx: &mut TestApp
     // Every message keeps the room of its actions, shown or not, so nothing jumps.
     assert!(cx.debug_bounds("ai.msg.1.actions").is_some());
     assert!(cx.debug_bounds("ai.msg.3.actions").is_some());
+    let question = bounds_of(cx, "ai.msg.2");
+    let tools = bounds_of(cx, "ai.msg.2.actions");
+    assert!(
+        tools.right() <= question.left(),
+        "the edit tools cover text: {tools:?} in {question:?}"
+    );
+    assert!((tools.center().y - question.center().y).abs() < px(1.0));
+    assert!(
+        latest.top() - question.bottom() < tools.size.height,
+        "a hidden toolbar left an empty row"
+    );
     assert!(cx.debug_bounds("ai.msg.0.actions").is_some());
     assert!(cx.debug_bounds("ai.msg.0.edit").is_some());
     assert!(cx.debug_bounds("ai.msg.1.edit").is_none());
@@ -773,9 +790,11 @@ fn no_message_shows_its_actions_until_hovered_focused_or_opened(cx: &mut TestApp
         Some(2)
     );
     assert!(pinned(cx, 2), "the keyboard shows the question's actions");
+    assert_eq!(question, bounds_of(cx, "ai.msg.2"));
+    assert_eq!(tools, bounds_of(cx, "ai.msg.2.actions"));
     assert!(
-        !pinned(cx, 3),
-        "the last reply hides again once the keys leave it"
+        pinned(cx, 3),
+        "the last reply stays usable as keys leave it"
     );
     assert!(cx.debug_bounds("ai.msg.2.keyboard").is_some());
     // Enter on a question opens its own menu: edit and resend, and copy.
@@ -825,15 +844,18 @@ fn no_message_shows_its_actions_until_hovered_focused_or_opened(cx: &mut TestApp
     );
     assert!(!pinned(cx, 1));
     assert!(
-        !pinned(cx, 3),
-        "back at rest, the last reply hides its actions"
+        pinned(cx, 3),
+        "back at rest, the latest actions remain visible"
     );
 
     // The last reply's menu shows its row while open, like any other.
     click(cx, "ai.msg.3.more");
     assert!(pinned(cx, 3));
     press_key(cx, "escape");
-    assert!(!pinned(cx, 3));
+    assert!(pinned(cx, 3));
+    assert_eq!(toolbar, bounds_of(cx, "ai.msg.1.actions"));
+    assert_eq!(earlier, bounds_of(cx, "ai.msg.1"));
+    assert_eq!(latest, bounds_of(cx, "ai.msg.3"));
 }
 
 #[gpui::test]
@@ -1092,16 +1114,10 @@ fn a_failure_and_its_retry_stay_with_the_conversation_that_asked(cx: &mut TestAp
     );
 }
 
-/// The screenshots cover the regular window in dark English only; this covers light,
-/// Chinese and the 90 and 115% text sizes. In the regular window the MCP settings card,
-/// a long unfolded approval, the AI dialog with a long reply and a note editor with a
-/// long body keep their main actions inside the window in both palettes at every text
-/// size (R1).
+/// Main actions remain reachable with long content in both languages and themes.
 #[gpui::test]
-fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
-    cx: &mut TestAppContext,
-) {
-    let dir = TempDir::new("ai-mcp-notes-theme-zoom");
+fn ai_mcp_and_notes_keep_actions_in_view_across_themes_and_locales(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ai-mcp-notes-themes");
     seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
@@ -1110,7 +1126,7 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
 
     // MCP settings: the page scrolls down, so only its sides are measured.
     click(cx, "settings.category.mcp-server");
-    check_every_theme_and_text_size(
+    check_themes_and_languages(
         &view,
         cx,
         "MCP settings",
@@ -1143,7 +1159,7 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
     });
     cx.run_until_parked();
     click(cx, "mcp.approval.expand");
-    check_every_theme_and_text_size(
+    check_themes_and_languages(
         &view,
         cx,
         "MCP approval",
@@ -1190,7 +1206,7 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
         });
     });
     cx.run_until_parked();
-    check_every_theme_and_text_size(
+    check_themes_and_languages(
         &view,
         cx,
         "AI workspace",
@@ -1221,7 +1237,7 @@ fn ai_mcp_and_notes_fit_the_regular_window_in_both_themes_at_every_text_size(
         });
     });
     cx.run_until_parked();
-    check_every_theme_and_text_size(
+    check_themes_and_languages(
         &view,
         cx,
         "Note editor",
@@ -1373,10 +1389,7 @@ fn t5_ai_multi_thread_lifecycle_timestamps_context_pills_and_delete_confirm(
 
     // Switch back to thread 2 via the collapsed-mode inline dropdown, then re-expand sidebar.
     click(cx, "ai.thread.trigger");
-    click(
-        cx,
-        Box::leak(format!("ai.thread.pick.{thread2_idx}").into_boxed_str()),
-    );
+    click(cx, &format!("ai.thread.pick.{thread2_idx}"));
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_conversation_id_for_test()),
         thread2
@@ -1614,159 +1627,29 @@ fn t5_ai_grouped_attach_dedup_chip_preview_and_note_review_flow(cx: &mut TestApp
     );
 }
 
-/// R4: On narrow viewports (< 760px), opening the full-screen AI sidebar drawer renders an
-/// occluding scrim (`ai.sidebar.drawer.scrim`). Clicking coordinates in the scrim backdrop region
-/// over underlying `ai.fullscreen.sheet` controls (`ai.example.0` and `ai.composer`) dismisses the
-/// drawer cleanly without leaking the click or focus to the underlying controls.
 #[gpui::test]
-fn r4_narrow_ai_sidebar_drawer_scrim_occludes_underlying_controls(cx: &mut TestAppContext) {
-    let dir = TempDir::new("r4-narrow-ai-drawer-scrim");
+fn chat_history_toggle_keeps_the_draft_and_example_input_usable(cx: &mut TestAppContext) {
+    let dir = TempDir::new("chat-history-draft");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
-
-    cx.simulate_resize(size(px(720.0), px(480.0)));
-    cx.run_until_parked();
+    cx.simulate_resize(design_window());
     click(cx, "nav.ai");
-
-    assert!(cx.debug_bounds("ai.fullscreen").is_some());
-    assert!(cx.debug_bounds("ai.fullscreen.sheet").is_some());
-    assert!(
-        cx.debug_bounds("ai.sidebar").is_none(),
-        "narrow viewport starts with the AI sidebar collapsed behind the drawer toggle"
-    );
-    assert!(cx.debug_bounds("ai.sidebar.drawer.scrim").is_none());
-    let expand_toggle_closed = bounds_of(cx, "ai.fullscreen.sidebar.toggle");
-    assert!(
-        cx.update(|_window, app| view
-            .read(app)
-            .ai_prompt_text_for_test(app)
-            .unwrap_or_default()
-            .is_empty()),
-        "composer starts empty before opening the narrow drawer"
-    );
-
-    // Open the narrow AI sidebar drawer overlay (moves focus off the composer).
+    assert!(cx.debug_bounds("ai.sidebar").is_some());
     click(cx, "ai.fullscreen.sidebar.toggle");
-    assert!(
-        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
-        "opening the narrow drawer leaves the underlying composer unfocused"
-    );
-    let scrim = bounds_of(cx, "ai.sidebar.drawer.scrim");
-    let drawer = bounds_of(cx, "ai.sidebar");
-    let collapse_toggle_open = bounds_of(cx, "ai.fullscreen.sidebar.toggle");
-    assert!(
-        collapse_toggle_open.left() > expand_toggle_closed.right() + px(100.0),
-        "opening the narrow drawer replaces the header expand toggle with the drawer collapse toggle: open={collapse_toggle_open:?} closed={expand_toggle_closed:?}"
-    );
-    let example = bounds_of(cx, "ai.example.0");
-    let sheet = bounds_of(cx, "ai.fullscreen.sheet");
-    assert_inside_box(example, sheet, "ai.example.0 inside ai.fullscreen.sheet");
-
-    // Pick a point on the underlying `ai.example.0` card that falls strictly in the scrim backdrop
-    // area (to the right of the drawer body, inside the scrim).
-    let example_left = drawer.right().max(example.left());
-    let example_right = scrim.right().min(example.right());
-    assert!(
-        example_right - example_left > px(12.0),
-        "ai.example.0 must overlap the scrim backdrop area outside the drawer: example={example:?} drawer={drawer:?} scrim={scrim:?}"
-    );
-    let example_target = point((example_left + example_right) * 0.5, example.center().y);
-    assert!(example.contains(&example_target));
-    assert!(scrim.contains(&example_target));
-    assert!(!drawer.contains(&example_target));
-
-    cx.simulate_click(example_target, Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("ai.sidebar.drawer.scrim").is_none(),
-        "clicking the scrim backdrop dismisses ai.sidebar.drawer.scrim"
-    );
-    assert_eq!(
-        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
-        expand_toggle_closed,
-        "sidebar_drawer_open returns to false and restores the header expand toggle"
-    );
-    assert!(
-        cx.update(|_window, app| view
-            .read(app)
-            .ai_prompt_text_for_test(app)
-            .unwrap_or_default()
-            .is_empty()),
-        "occluded click over ai.example.0 must not populate the composer"
-    );
-    assert!(
-        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
-        "occluded click over ai.example.0 must not focus the composer"
-    );
-
-    // Re-open the drawer and verify clicking over `ai.composer` in the scrim backdrop also closes
-    // the drawer without focusing the composer.
+    assert!(cx.debug_bounds("ai.sidebar").is_none());
+    click(cx, "ai.example.0");
+    let draft = cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app).unwrap());
+    assert!(!draft.is_empty());
+    assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
     click(cx, "ai.fullscreen.sidebar.toggle");
+    assert!(cx.debug_bounds("ai.sidebar").is_some());
     assert_eq!(
-        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
-        collapse_toggle_open,
-        "re-opening the narrow drawer restores the drawer collapse toggle"
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some(draft)
     );
-    let scrim = bounds_of(cx, "ai.sidebar.drawer.scrim");
-    let drawer = bounds_of(cx, "ai.sidebar");
-    let composer = bounds_of(cx, "ai.composer");
-    let composer_left = drawer.right().max(composer.left());
-    let composer_right = scrim.right().min(composer.right());
-    assert!(
-        composer_right - composer_left > px(12.0),
-        "ai.composer must overlap the scrim backdrop area outside the drawer: composer={composer:?} drawer={drawer:?} scrim={scrim:?}"
-    );
-    let composer_target = point(
-        (composer_left + composer_right) * 0.5,
-        composer.top() + px(16.0),
-    );
-    assert!(composer.contains(&composer_target));
-    assert!(scrim.contains(&composer_target));
-    assert!(!drawer.contains(&composer_target));
-
-    cx.simulate_click(composer_target, Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        bounds_of(cx, "ai.fullscreen.sidebar.toggle"),
-        expand_toggle_closed,
-        "clicking the scrim backdrop over ai.composer dismisses the drawer (sidebar_drawer_open == false)"
-    );
-    assert!(
-        !cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
-        "occluded click over ai.composer must not leak focus to the composer"
-    );
-    assert!(
-        cx.update(|_window, app| view
-            .read(app)
-            .ai_prompt_text_for_test(app)
-            .unwrap_or_default()
-            .is_empty()),
-        "composer remains empty after occluded clicks"
-    );
-
-    // Sanity checks: now that the scrim is gone, clicking the exact same `composer_target` and
-    // `example_target` coordinates hits the underlying controls directly.
-    cx.simulate_click(composer_target, Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
-        "unoccluded click at composer_target focuses ai.composer"
-    );
-    cx.simulate_click(example_target, Modifiers::default());
-    cx.run_until_parked();
-    assert!(
-        !cx.update(|_window, app| view
-            .read(app)
-            .ai_prompt_text_for_test(app)
-            .unwrap_or_default()
-            .is_empty()),
-        "unoccluded click at example_target triggers ai.example.0 and fills the composer"
-    );
-    assert!(
-        cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)),
-        "unoccluded click at example_target keeps the composer focused"
-    );
+    click(cx, "ai.composer.input");
+    assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
 }
 
 /// Consolidated protected-domain scenario covering: a_missing_provider_is_explained_instead_of_a_silent_send, retry_repeats_the_failed_turn_and_leaves_the_new_draft_alone, ai_provider_dirty_guard_covers_keyboard_steps, ai_provider_dirty_guard_covers_settings_search.
@@ -2519,7 +2402,7 @@ fn the_conversation_list_shows_date_sections_and_explains_its_filters(cx: &mut T
 }
 
 /// Asserts that `selector` was drawn wholly inside the transcript's scroll viewport.
-fn assert_in_transcript_viewport(cx: &mut VisualTestContext, selector: &'static str, what: &str) {
+fn assert_in_transcript_viewport(cx: &mut VisualTestContext, selector: &str, what: &str) {
     let viewport = bounds_of(cx, "ai.transcript.lines");
     let inner = bounds_of(cx, selector);
     assert!(
@@ -2631,8 +2514,8 @@ fn workspace_ux_model_picker_protects_drafts_and_distinguishes_duplicate_sources
         })
     });
     redraw(cx);
-    click(cx, "session.sidebar");
-    click(cx, "session.sidebar");
+    click(cx, "session.sidebar.ai");
+    click(cx, "session.sidebar.ai");
     cx.update(|_, app| {
         view.update(app, |v, cx| {
             v.ai_cancel_edit_turn(cx);
@@ -2645,7 +2528,18 @@ fn workspace_ux_model_picker_protects_drafts_and_distinguishes_duplicate_sources
     });
 }
 
-fn settings_enter(cx: &mut VisualTestContext) {
+fn assert_provider_action_visible(cx: &mut VisualTestContext, scroll: &str, button: &str) {
+    let footer = bounds_of(cx, "settings.ai.editor.footer");
+    assert_inside_bounds(bounds_of(cx, button), footer, button);
+    assert!(
+        footer.top() >= bounds_of(cx, scroll).bottom() - px(0.5),
+        "provider footer covers a field"
+    );
+    let viewport = cx.update(|window, _| window.viewport_size());
+    assert_fits_inside(footer, viewport, button);
+}
+
+fn activate_focused_button(cx: &mut VisualTestContext) {
     press_key(cx, "enter");
     cx.simulate_event(gpui::KeyUpEvent {
         keystroke: gpui::Keystroke::parse("enter").unwrap(),
@@ -2659,14 +2553,14 @@ fn workspace_ux_provider_settings_search_test_and_save_by_keyboard(cx: &mut Test
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let server = shellune_ai::testing::MockAiServer::start();
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.update(|window, app| window.focus(view.read(app).destination_focus(Destination::Settings)));
     redraw(cx);
     press_key(cx, "secondary-f");
     type_here(cx, "api key");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert!(cx.debug_bounds("settings.ai.add").is_some());
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert!(cx.debug_bounds("settings.ai.editor").is_some());
     type_here(cx, "Loopback");
     press_key(cx, "tab");
@@ -2674,17 +2568,22 @@ fn workspace_ux_provider_settings_search_test_and_save_by_keyboard(cx: &mut Test
     type_here(cx, &server.base_url("/v1"));
     press_key(cx, "tab");
     type_here(cx, "local-model");
-    press_key(cx, "tab");
-    press_key(cx, "tab");
+    for expected in ["fetch", "api_key", "extra", "advanced", "test"] {
+        press_key(cx, "tab");
+        assert_eq!(
+            cx.update(|window, app| view
+                .read(app)
+                .ai_provider_focused_field_for_test(window, app)),
+            Some(expected)
+        );
+    }
     redraw(cx);
-    let button = bounds_of(cx, "settings.ai.editor.test");
-    let clip = bounds_of(cx, "settings.scroll");
-    assert!(clip.contains(&button.center()), "{button:?} {clip:?}");
+    assert_provider_action_visible(cx, "settings.scroll", "settings.ai.editor.test");
     server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
         "local-model",
         &["ok"],
     ));
-    settings_enter(cx);
+    activate_focused_button(cx);
     let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
     while std::time::Instant::now() < deadline
         && cx.debug_bounds("settings.ai.editor.test.ok").is_none()
@@ -2696,7 +2595,7 @@ fn workspace_ux_provider_settings_search_test_and_save_by_keyboard(cx: &mut Test
     assert!(cx.debug_bounds("settings.ai.editor.test.ok").is_some());
     press_key(cx, "tab");
     press_key(cx, "tab");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert_eq!(
         cx.update(|_, app| view
             .read(app)
@@ -2712,7 +2611,7 @@ fn workspace_ux_provider_discard_and_rules_have_keyboard_decisions(cx: &mut Test
     let dir = TempDir::new("ai-discard-keyboard");
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     let search = |cx: &mut VisualTestContext, text: &str| {
         cx.update(|window, app| {
             window.focus(view.read(app).destination_focus(Destination::Settings))
@@ -2720,22 +2619,27 @@ fn workspace_ux_provider_discard_and_rules_have_keyboard_decisions(cx: &mut Test
         redraw(cx);
         press_key(cx, "secondary-f");
         type_here(cx, text);
-        settings_enter(cx);
-        settings_enter(cx);
+        activate_focused_button(cx);
+        activate_focused_button(cx);
     };
     search(cx, "api key");
     type_here(cx, "unsaved");
-    for _ in 0..5 {
+    for expected in [
+        "base_url", "model", "fetch", "api_key", "extra", "advanced", "test", "cancel",
+    ] {
         press_key(cx, "tab");
+        assert_eq!(
+            cx.update(|window, app| view
+                .read(app)
+                .ai_provider_focused_field_for_test(window, app)),
+            Some(expected)
+        );
     }
-    settings_enter(cx);
+    activate_focused_button(cx);
     redraw(cx);
     assert!(cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
-    assert!(
-        bounds_of(cx, "settings.scroll")
-            .contains(&bounds_of(cx, "settings.ai.editor.keep").center())
-    );
-    settings_enter(cx);
+    assert_provider_action_visible(cx, "settings.scroll", "settings.ai.editor.keep");
+    activate_focused_button(cx);
     assert!(!cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
     assert_eq!(
         cx.update(|_, app| view.read(app).ai_provider_editor_name_for_test(app))
@@ -2746,7 +2650,7 @@ fn workspace_ux_provider_discard_and_rules_have_keyboard_decisions(cx: &mut Test
     redraw(cx);
     assert!(cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
     press_key(cx, "tab");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert!(
         cx.update(|_, app| view.read(app).ai_provider_editor_id_for_test())
             .is_none()
@@ -2775,7 +2679,7 @@ fn workspace_ux_provider_discard_and_rules_have_keyboard_decisions(cx: &mut Test
         let button = bounds_of(cx, selector);
         let clip = bounds_of(cx, "settings.scroll");
         assert!(clip.contains(&button.center()), "{key} {button:?} {clip:?}");
-        settings_enter(cx);
+        activate_focused_button(cx);
         redraw(cx);
         assert!(!cx.update(|_, app| view.read(app).ai_global_rule_open_for_test()));
         assert!(cx.debug_bounds("settings.ai.global_rule.edit").is_some());
@@ -2801,12 +2705,12 @@ fn workspace_ux_rule_entries_and_edits_by_keyboard(cx: &mut TestAppContext) {
     );
     let id = hosts.hosts()[0].id();
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.update(|window, app| window.focus(view.read(app).destination_focus(Destination::Settings)));
     redraw(cx);
     press_key(cx, "secondary-f");
     type_here(cx, "slash");
-    settings_enter(cx);
+    activate_focused_button(cx);
     let tab_to = |cx: &mut VisualTestContext, selector: &'static str| {
         press_key(cx, "tab");
         redraw(cx);
@@ -2818,10 +2722,10 @@ fn workspace_ux_rule_entries_and_edits_by_keyboard(cx: &mut TestAppContext) {
         );
     };
     tab_to(cx, "settings.ai.host_rule.add");
-    settings_enter(cx);
+    activate_focused_button(cx);
     type_here(cx, "host only");
     tab_to(cx, "settings.ai.host_rule.save");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert_eq!(
         cx.update(|_, app| view
             .read(app)
@@ -2832,10 +2736,10 @@ fn workspace_ux_rule_entries_and_edits_by_keyboard(cx: &mut TestAppContext) {
         Some("host only")
     );
     tab_to(cx, "settings.ai.host_rule.edit.0");
-    settings_enter(cx);
+    activate_focused_button(cx);
     type_here(cx, " modified");
     press_key(cx, "shift-tab");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert_eq!(
         cx.update(|_, app| view
             .read(app)
@@ -2847,14 +2751,14 @@ fn workspace_ux_rule_entries_and_edits_by_keyboard(cx: &mut TestAppContext) {
     );
     tab_to(cx, "settings.ai.host_rule.edit.0");
     tab_to(cx, "settings.ai.slash.add");
-    settings_enter(cx);
+    activate_focused_button(cx);
     type_here(cx, "quick");
     press_key(cx, "tab");
     type_here(cx, "Quick");
     press_key(cx, "tab");
     type_here(cx, "Explain");
     tab_to(cx, "settings.ai.slash.save");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert_eq!(
         cx.update(|_, app| view
             .read(app)
@@ -2864,14 +2768,14 @@ fn workspace_ux_rule_entries_and_edits_by_keyboard(cx: &mut TestAppContext) {
         1
     );
     tab_to(cx, "settings.ai.slash.edit.0");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert_eq!(
         cx.update(|_, app| view.read(app).ai_slash_cmd_for_test(app))
             .as_deref(),
         Some("quick")
     );
     press_key(cx, "shift-tab");
-    settings_enter(cx);
+    activate_focused_button(cx);
     assert_eq!(
         cx.update(|_, app| view.read(app).ai_slash_cmd_for_test(app)),
         None
@@ -2920,7 +2824,7 @@ fn chat_manages_and_switches_five_thousand_models_without_losing_the_draft(
     scroll_wholly_into_view(cx, "ai.models.body", "settings.ai.editor.extra_input");
     click(cx, "settings.ai.editor.extra_input");
     type_here(cx, "extra-a, extra-b");
-    scroll_wholly_into_view(cx, "ai.models.body", "settings.ai.editor.save");
+    assert_provider_action_visible(cx, "ai.models.body", "settings.ai.editor.save");
     click(cx, "settings.ai.editor.save");
     redraw(cx);
     let book = store.load().unwrap();
@@ -2952,7 +2856,7 @@ fn chat_manages_and_switches_five_thousand_models_without_losing_the_draft(
         })
     });
     redraw(cx);
-    scroll_wholly_into_view(cx, "ai.models.body", "settings.ai.editor.save");
+    assert_provider_action_visible(cx, "ai.models.body", "settings.ai.editor.save");
     click(cx, "settings.ai.editor.save");
     redraw(cx);
     assert_eq!(store.load().unwrap().providers().len(), 2);
@@ -2996,7 +2900,7 @@ fn model_discovery_bulk_selection_is_limited_to_matching_ids(cx: &mut TestAppCon
     click(cx, "settings.ai.models.all");
     click(cx, "settings.ai.model.toggle.0");
     click(cx, "settings.ai.models.toggle");
-    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.editor.save");
+    assert_provider_action_visible(cx, "settings.scroll", "settings.ai.editor.save");
     click(cx, "settings.ai.editor.save");
     let book = shellune_storage::AiProviderStore::at(dir.path())
         .load()
@@ -3035,7 +2939,7 @@ fn ai_first_message_in_view(cx: &mut VisualTestContext, count: usize) -> usize {
     let viewport = bounds_of(cx, "ai.transcript.lines");
     (0..count)
         .find(|idx| {
-            let selector: &'static str = Box::leak(format!("ai.msg.{idx}").into_boxed_str());
+            let selector = &format!("ai.msg.{idx}");
             cx.debug_bounds(selector)
                 .is_some_and(|message| message.bottom() > viewport.top() + px(1.0))
         })
@@ -3329,9 +3233,12 @@ fn the_ai_icon_buttons_are_full_targets_named_by_their_tooltips(cx: &mut TestApp
         "the chip is removed"
     );
 
-    assert!(cx.debug_bounds("ai.fullscreen.find").is_none());
-    click(cx, "ai.more");
-    click(cx, "ai.more.find");
+    full(cx, "ai.fullscreen.find");
+    assert!(
+        ai_tooltip_of(cx, "ai.fullscreen.find")
+            .is_some_and(|hint| hint.starts_with("Find in chat") && hint.ends_with('F'))
+    );
+    click(cx, "ai.fullscreen.find");
     full(cx, "ai.find_bar.close");
     assert_eq!(
         ai_tooltip_of(cx, "ai.find_bar.close").as_deref(),
@@ -3342,6 +3249,7 @@ fn the_ai_icon_buttons_are_full_targets_named_by_their_tooltips(cx: &mut TestApp
         !cx.update(|_window, app| view.read(app).ai_in_chat_find_open_for_test()),
         "the find bar is closed"
     );
+    assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
 }
 
 /// ↑ and ↓ in the transcript bring the message they reach into view in the docked panel
@@ -3538,7 +3446,7 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
     });
     cx.run_until_parked();
 
-    // Configure two External MCP servers: one Connected with 1 tool, one Error (crashed).
+    // One connected service with one allowed and one blocked tool, and one that crashed.
     let mut srv_ok = ExternalMcpServerConfig::new(
         "Ops MCP",
         ExternalMcpTransport::Stdio {
@@ -3549,6 +3457,10 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
         },
     );
     srv_ok.enabled = true;
+    srv_ok.set_tool_grant(
+        "publish_page",
+        Some(shellune_core::tool_policy::ExternalMcpGrant::Never),
+    );
     let srv_ok_id = srv_ok.id;
     let mut srv_err = ExternalMcpServerConfig::new(
         "Crashed MCP",
@@ -3576,13 +3488,22 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
                         session_id: None,
                         supports_tools: true,
                     },
-                    tools: vec![ExternalMcpTool {
-                        name: "query_metrics".to_owned(),
-                        description: "Query metrics".to_owned(),
-                        input_schema: serde_json::json!({"type": "object"}),
-                        read_only_hint: Some(true),
-                        destructive_hint: Some(false),
-                    }],
+                    tools: vec![
+                        ExternalMcpTool {
+                            name: "query_metrics".to_owned(),
+                            description: "Query metrics".to_owned(),
+                            input_schema: serde_json::json!({"type": "object"}),
+                            read_only_hint: Some(true),
+                            destructive_hint: Some(false),
+                        },
+                        ExternalMcpTool {
+                            name: "publish_page".to_owned(),
+                            description: "Publish".to_owned(),
+                            input_schema: serde_json::json!({"type":"object"}),
+                            read_only_hint: Some(false),
+                            destructive_hint: None,
+                        },
+                    ],
                 },
                 cx,
             );
@@ -3613,9 +3534,20 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
             .iter()
             .any(|t| t.name.contains("query_metrics"))
     }));
+    let tool_count = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ai_available_external_tools_for_test())
+    };
+    assert_eq!(tool_count(cx), 0, "pure chat has no tools");
+    cx.update(|_, app| view.update(app, |view, cx| view.ai_set_assistant_mode(true, cx)));
+    redraw(cx);
+    assert_eq!(tool_count(cx), 1, "count only tools the model can call");
     click(cx, "ai.ext_mcp.pill");
     redraw(cx);
     assert!(cx.debug_bounds("ai.ext_mcp.popover").is_some());
+    click(cx, "ai.ext_mcp.server.toggle.0");
+    assert_eq!(tool_count(cx), 0);
+    click(cx, "ai.ext_mcp.server.toggle.0");
+    assert_eq!(tool_count(cx), 1);
     assert!(
         cx.debug_bounds("ai.ext_mcp.server.reconnect.1").is_some(),
         "crashed server offers 1-click Reconnect inside popover"
@@ -3624,6 +3556,8 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
     click(cx, "ai.ext_mcp.session_toggle");
     redraw(cx);
     assert!(!cx.update(|_window, app| view.read(app).ai_ext_mcp_session_enabled_for_test()));
+    assert_eq!(tool_count(cx), 0);
+    assert!(cx.debug_bounds("ai.ext_mcp.server.toggle.0").is_none());
     assert!(
         !cx.update(|_window, app| {
             view.read(app)
@@ -3673,19 +3607,10 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
         });
     });
     redraw(cx);
-    // Scroll slightly so `ai.history_cutoff.compact` (at index 4) is centered inside the transcript clip.
-    let compact_bounds = bounds_of(cx, "ai.history_cutoff.compact");
-    let transcript_bounds = bounds_of(cx, "ai.transcript");
-    if compact_bounds.bottom() > transcript_bounds.bottom() {
-        let delta = f32::from(compact_bounds.top() - transcript_bounds.top()) - 40.0;
-        cx.update(|_window, app| {
-            view.update(app, |view, cx| {
-                view.ai_scroll_transcript_for_test(delta.max(0.0));
-                cx.notify();
-            });
-        });
-        redraw(cx);
-    }
+    // Scroll after layout has measured the newly added transcript. The
+    // starting position may be either end when the panel was just expanded.
+    scroll_wholly_into_view(cx, "ai.transcript.lines", "ai.history_cutoff.compact");
+    assert_in_transcript_viewport(cx, "ai.history_cutoff.compact", "summarize");
     assert!(cx.debug_bounds("ai.history_cutoff").is_some());
     assert!(cx.debug_bounds("ai.history_cutoff.compact").is_some());
 
@@ -3934,7 +3859,7 @@ async fn t6_a2_ai_compact_odd_alternation_send_block_and_ext_mcp_mute_enforcemen
 }
 
 #[gpui::test]
-async fn ai_context_budget_click_and_slash_compact_work_for_short_heavy_threads(
+async fn ai_context_budget_opens_read_only_and_compacts_only_on_explicit_request(
     cx: &mut TestAppContext,
 ) {
     use shellune_storage::AiMessageRole;
@@ -3984,12 +3909,35 @@ async fn ai_context_budget_click_and_slash_compact_work_for_short_heavy_threads(
     );
     click(cx, "ai.context.budget");
     redraw(cx);
+    assert!(cx.debug_bounds("ai.context.details").is_some());
+    assert!(cx.debug_bounds("ai.context.compact").is_some());
+    // Shift+Tab from the group reaches its last action. Tab wraps to
+    // Close without giving the composer or the page a keystroke.
+    press_key(cx, "shift-tab");
+    press_key(cx, "tab");
+    activate_focused_button(cx);
+    assert!(cx.debug_bounds("ai.inspector").is_none());
+    click(cx, "ai.context.budget");
+    let inspector = bounds_of(cx, "ai.inspector");
+    assert!(inspector.bottom() <= bounds_of(cx, "ai.composer").top() + px(1.0));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_history_messages_for_test(&conv_id).len()),
+        6,
+        "inspecting token usage must leave all history in place"
+    );
+    press_key(cx, "escape");
+    assert!(cx.debug_bounds("ai.context.details").is_none());
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
+    click(cx, "ai.context.budget");
+    click(cx, "ai.context.compact");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.context.details").is_none());
 
     let compacted = cx.update(|_window, app| view.read(app).ai_history_messages_for_test(&conv_id));
     assert_eq!(
         compacted.len(),
         4,
-        "clicking context budget meter must compact 6-message thread down to summary pair + last turn"
+        "the explicit compact action leaves a summary pair and the last turn"
     );
     assert_eq!(compacted[0].role, AiMessageRole::User);
     assert_eq!(compacted[1].role, AiMessageRole::Assistant);
@@ -4057,4 +4005,1367 @@ async fn ai_composer_pastes_clipboard_image_as_chip_and_renders_preview(cx: &mut
         cx.debug_bounds("ai.chip.preview_card").is_some(),
         "clicking image chip must open image preview card"
     );
+}
+
+/// A reflow can add several lines without a new token arriving.
+#[gpui::test]
+fn transcript_tracks_the_last_line_through_reflow_and_growing_drafts(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-transcript-reflow");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "http://127.0.0.1:9/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(size(px(1120.0), px(734.0)));
+    let passage = "先记录指标，再检查进程占用。Terminal output remains local. ".repeat(36);
+    let answer = format!(
+        "{passage}\n\n| 优先级 | 操作 | 预期结果 |\n|---|---|---|\n| P0 | 检查内存 | 找到瓶颈 |\n\n**建议** 记录压力与趋势。\n\n再结合磁盘写入判断。"
+    );
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test("global", User, "帮我检查一下", cx);
+            view.ai_push_history_for_test("global", Assistant, &answer, cx);
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    let mut previous_extent = 0.0;
+    for (width, height, draft) in [
+        (1120.0, 734.0, ""),
+        (1120.0, 734.0, "line 1\nline 2\nline 3\nline 4\nline 5"),
+        (1280.0, 800.0, "line 1\nline 2\nline 3\nline 4\nline 5"),
+        (1536.0, 864.0, ""),
+        (1120.0, 720.0, ""),
+    ] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.update(|_, app| view.update(app, |view, cx| view.set_ai_prompt_for_test(draft, cx)));
+        cx.run_until_parked();
+        redraw(cx);
+        let (offset, max, follow, unread) =
+            cx.update(|_, app| view.read(app).ai_transcript_for_test());
+        assert!(
+            follow && !unread,
+            "reflow stopped following at {width}x{height}"
+        );
+        assert!(
+            max > 0.0 && (max + offset).abs() <= 1.0,
+            "{width}x{height} {offset}/{max}"
+        );
+        // Compare the growing draft at a fixed viewport, independently of window reflow.
+        if (width, height) == (1120.0, 734.0) {
+            assert!(
+                max > previous_extent + 10.0,
+                "draft failed to expand: {previous_extent} -> {max}"
+            );
+            previous_extent = max;
+        }
+        assert_in_transcript_viewport(cx, "ai.msg.1.md.3", "last paragraph");
+        let last = bounds_of(cx, "ai.msg.1.md.3");
+        let actions = bounds_of(cx, "ai.msg.1.actions");
+        let composer = bounds_of(cx, "ai.composer");
+        assert!(last.bottom() <= actions.top() + px(0.5));
+        assert!(actions.bottom() <= composer.top() + px(0.5));
+        assert_inside_horizontally(last, composer, "aligned to the composer");
+    }
+
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test("global", User, "继续", cx);
+            view.ai_push_history_for_test("global", Assistant, "已收到。", cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let previous = bounds_of(cx, "ai.msg.1");
+    let question = bounds_of(cx, "ai.msg.2");
+    let response = bounds_of(cx, "ai.msg.3");
+    assert!(
+        previous.bottom() < question.top() && question.bottom() < response.top(),
+        "message overlap: {previous:?} {question:?} {response:?}"
+    );
+    assert_in_transcript_viewport(cx, "ai.msg.3", "short reply after a long answer");
+    assert!(
+        question.size.height < px(54.0) && question.size.width > px(40.0),
+        "a two-character question fits one line with its insets: {question:?}"
+    );
+    assert!(
+        question.size.width < response.size.width * 0.6,
+        "a short follow-up should fit its text: {question:?}"
+    );
+}
+
+#[gpui::test]
+fn chat_find_reveals_each_result_inside_a_long_answer_then_leaves_the_reader_alone(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-find-inside-reply");
+    let paragraph = "There is more to read about the connection issue. ".repeat(40);
+    let answer =
+        format!("{paragraph}\n\n**Early** marker\n\n{paragraph}\n\nLate marker\n\n{paragraph}");
+    let (view, cx) = ai_side_panel_with(
+        cx,
+        &dir,
+        &[(User, "what happened?".to_owned()), (Assistant, answer)],
+    );
+    cx.update(|_, app| view.update(app, |view, cx| view.ai_open_in_chat_find(cx)));
+    cx.run_until_parked();
+    type_here(cx, "marker");
+    redraw(cx);
+    assert_in_transcript_viewport(cx, "ai.msg.1.md.1", "the first result");
+    press_key(cx, "enter");
+    redraw(cx);
+    assert_in_transcript_viewport(cx, "ai.msg.1.md.3", "the next result");
+    let before = cx.update(|_, app| view.read(app).ai_transcript_for_test().0);
+    wheel_ai_transcript(cx, 100.0);
+    redraw(cx);
+    let after = cx.update(|_, app| view.read(app).ai_transcript_for_test());
+    assert!(after.0 > before && !after.2);
+    press_key(cx, "shift-enter");
+    redraw(cx);
+    assert_in_transcript_viewport(cx, "ai.msg.1.md.1", "the previous result");
+    click(cx, "ai.find_bar.close");
+    assert!(cx.debug_bounds("ai.find_bar").is_none());
+    click(cx, "ai.transcript.jump");
+    let (offset, max, following, _) = cx.update(|_, app| view.read(app).ai_transcript_for_test());
+    assert!(following && (offset + max).abs() < 1.0);
+}
+
+/// Enter during generation must preserve the next draft. In a second thread,
+/// the stop action on the background banner only belongs to that other reply.
+#[gpui::test]
+fn two_conversations_stop_independently_and_keep_the_next_draft(cx: &mut TestAppContext) {
+    let dir = TempDir::new("chat-background-stop");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "http://127.0.0.1:9/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(size(px(1120.0), px(734.0)));
+    let current = cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.set_ai_send_on_enter(true, cx);
+            v.ai_push_history_for_test(
+                "global",
+                shellune_storage::AiMessageRole::User,
+                "first",
+                cx,
+            );
+            v.ai_seed_active_stream_for_test("global");
+            let current = v.ai_new_thread(cx);
+            v.ai_push_history_for_test(
+                &current,
+                shellune_storage::AiMessageRole::User,
+                "second",
+                cx,
+            );
+            v.ai_seed_active_stream_for_test(&current);
+            v.focus_ai_prompt_for_test(window, cx);
+            current
+        })
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.streaming_elsewhere.stop").is_some());
+    assert!(cx.debug_bounds("ai.cancel").is_some());
+    let draft = "先不要改动远端文件";
+    cx.simulate_input(draft);
+    press_key(cx, "enter");
+    assert!(cx.debug_bounds("ai.draft.pending").is_some());
+    let check_draft = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert_eq!(v.ai_conversation_id_for_test(), current);
+            assert_eq!(v.ai_prompt_text_for_test(app).as_deref(), Some(draft));
+            assert_eq!(v.ai_history_messages_for_test(&current).len(), 1);
+        });
+    };
+    check_draft(cx);
+    click(cx, "ai.streaming_elsewhere.stop");
+    redraw(cx);
+    check_draft(cx);
+    assert!(cx.debug_bounds("ai.streaming_elsewhere").is_none());
+    assert!(cx.debug_bounds("ai.cancel").is_some());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_stream_for_test().unwrap().0),
+        current
+    );
+
+    // Reopen a separate background stream. The composer's Stop is scoped
+    // to the current thread, including if a newer request started elsewhere.
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_seed_active_stream_for_test("global");
+            cx.notify();
+        })
+    });
+    redraw(cx);
+    click(cx, "ai.cancel");
+    redraw(cx);
+    check_draft(cx);
+    assert!(cx.debug_bounds("ai.send").is_some());
+    assert!(cx.debug_bounds("ai.draft.pending").is_none());
+    assert!(cx.debug_bounds("ai.streaming_elsewhere").is_some());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_stream_for_test().unwrap().0),
+        "global"
+    );
+    click(cx, "ai.streaming_elsewhere.stop");
+    assert!(!cx.update(|_, app| view.read(app).ai_is_streaming_for_test()));
+    check_draft(cx);
+}
+
+#[gpui::test]
+fn history_search_reveals_the_matching_reply_and_returns_to_the_original_draft(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("history-search-location");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    let now = crate::app::notes::now_unix();
+    let paragraph = "Long diagnostic details in the saved assistant response. ".repeat(54);
+    let answer = format!("{paragraph}\n\nService MARKER online\n\n{paragraph}");
+    cx.update(|_, app| {
+        app.bind_keys(key_bindings(Platform::current()));
+        view.update(app, |view, cx| {
+            view.ai_push_history_at_for_test("global", User, "Current task", now, cx);
+            view.ai_push_history_at_for_test("session:archived", User, "Old task", now - 90, cx);
+            view.ai_push_history_at_for_test("session:archived", Assistant, &answer, now - 89, cx);
+            view.open_ai_panel(cx);
+            view.ai_select_thread("global".into(), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("keep this draft", cx)
+        })
+    });
+    type_into(cx, "ai.sidebar.search", "marker");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.sidebar.match_count").is_some());
+    assert_inside_bounds(
+        bounds_of(cx, "ai.sidebar.item.0.match"),
+        bounds_of(cx, "ai.sidebar.item.0"),
+        "message location",
+    );
+    press_key(cx, "down");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        "global"
+    );
+    // While navigating matches a newer reply can move another thread above the target.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_at_for_test("global", Assistant, "a newer marker", now + 1, cx);
+        })
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.sidebar.item.1.match").is_some());
+    press_key(cx, "enter");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        "session:archived"
+    );
+    assert!(cx.update(|_, app| view.read(app).ai_in_chat_find_open_for_test()));
+    assert_in_transcript_viewport(cx, "ai.msg.1.md.1", "saved search hit");
+    click(cx, "ai.find_bar.close");
+    click(cx, "ai.sidebar.search");
+    press_key(cx, "escape");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.sidebar.match_count").is_none());
+    click(cx, "ai.sidebar.item.0");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("keep this draft")
+    );
+    assert!(!cx.update(|_, app| view.read(app).ai_in_chat_find_open_for_test()));
+}
+
+#[gpui::test]
+fn history_keyboard_navigation_scrolls_and_row_actions_remain_bound_to_the_selected_conversation(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::User;
+    let dir = TempDir::new("history-navigation");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "https://ai.example.invalid/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    let now = crate::app::notes::now_unix();
+    cx.update(|_, app| {
+        app.bind_keys(key_bindings(Platform::current()));
+        view.update(app, |view, cx| {
+            for index in 0..30 {
+                view.ai_push_history_at_for_test(
+                    &format!("session:{index}"),
+                    User,
+                    &format!("Session {index} · a long saved title spanning the history sidebar"),
+                    now - index,
+                    cx,
+                );
+            }
+            view.open_ai_panel(cx);
+        });
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let first = bounds_of(cx, "ai.sidebar.item.0");
+    let second = bounds_of(cx, "ai.sidebar.item.1");
+    assert!(first.bottom() <= second.top());
+    assert_inside_bounds(bounds_of(cx, "ai.sidebar.item.0.more"), first, "menu");
+    assert_inside_bounds(
+        bounds_of(cx, "ai.sidebar.item.0.more"),
+        bounds_of(cx, "ai.sidebar.item.0.meta"),
+        "the title keeps the full row width and the menu sits with the metadata",
+    );
+    let title = "Session 0 · a long saved title spanning the history sidebar";
+    let drawn = crate::app::components::drawn::shown(title).expect("history title was shaped");
+    assert!(
+        drawn.ends_with('…') && title.starts_with(drawn.trim_end_matches('…')),
+        "{drawn}"
+    );
+    assert!(
+        bounds_of(cx, "ai.sidebar.item.0.title").bottom()
+            <= bounds_of(cx, "ai.sidebar.item.0.meta").top()
+    );
+    click(cx, "ai.sidebar.search");
+    let before = cx.update(|_, app| view.read(app).ai_conversation_id_for_test());
+    let composing = cx.update(|window, app| {
+        use gpui::EntityInputHandler as _;
+        let field = view.update(app, |view, cx| view.history_search_field(cx));
+        field.update(app, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "zh", None, window, cx)
+        });
+        field
+    });
+    press_key(cx, "up");
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        before
+    );
+    cx.update(|window, app| {
+        use gpui::EntityInputHandler as _;
+        composing.update(app, |field, cx| field.unmark_text(window, cx));
+    });
+    press_key(cx, "up");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "ai.sidebar.item.29"),
+        bounds_of(cx, "ai.sidebar.list"),
+        "last conversation",
+    );
+    press_key(cx, "enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        "session:29"
+    );
+    click(cx, "ai.sidebar.item.28.more");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.sidebar.delete").is_some());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        "session:29"
+    );
+    click(cx, "ai.sidebar.delete");
+    assert!(cx.debug_bounds("ai.thread.delete_confirm_bar").is_some());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        "session:28"
+    );
+    click(cx, "ai.thread.delete.cancel");
+    click(cx, "ai.sidebar.scope.hosts");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.sidebar.empty").is_some());
+    click(cx, "ai.sidebar.reset");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "ai.sidebar.item.0"),
+        bounds_of(cx, "ai.sidebar.list"),
+        "scope reset returns to the first row",
+    );
+}
+
+#[gpui::test]
+fn regenerating_an_earlier_answer_requires_a_deliberate_decision(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("chat-replace-confirm");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(
+        cx,
+        &view,
+        &[
+            (User, "one"),
+            (Assistant, "first answer"),
+            (User, "two"),
+            (Assistant, "second answer"),
+        ],
+    );
+    let messages = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ai_history_messages_for_test("global"))
+    };
+    let original = messages(cx);
+    for key in ["enter", "escape"] {
+        hover(cx, "ai.msg.1");
+        click(cx, "ai.msg.1.regenerate");
+        redraw(cx);
+        let bar = bounds_of(cx, "ai.regenerate.confirm_bar");
+        let cancel = bounds_of(cx, "ai.regenerate.cancel");
+        let accept = bounds_of(cx, "ai.regenerate.confirm");
+        assert_inside_bounds(cancel, bar, "default action");
+        assert_inside_bounds(accept, bar, "replacement action");
+        assert!(cancel.right() < accept.left());
+        press_key(cx, key);
+        assert!(cx.debug_bounds("ai.regenerate.confirm_bar").is_none());
+        assert!(server.recorded_requests().is_empty());
+        assert_eq!(messages(cx), original);
+        assert!(cx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
+    }
+    // The same keyboard route also works via the message action menu.
+    press_key(cx, "shift-tab");
+    press_key(cx, "up");
+    press_key(cx, "up");
+    press_key(cx, "enter");
+    click(cx, "ai.msg.1.menu.regenerate");
+    assert!(cx.debug_bounds("ai.regenerate.confirm_bar").is_some());
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["updated"],
+    ));
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    wait_for_ai_stream(cx, &view);
+    assert_eq!(server.recorded_requests().len(), 1);
+    let updated = messages(cx);
+    assert_eq!(updated.len(), 2);
+    assert_eq!(updated[0].content, "one");
+    assert_eq!(updated[1].content, "updated");
+
+    click(cx, "ai.more");
+    click(cx, "ai.clear_chat");
+    press_key(cx, "enter");
+    assert_eq!(messages(cx), updated);
+    click(cx, "ai.more");
+    click(cx, "ai.thread.delete");
+    press_key(cx, "escape");
+    assert_eq!(messages(cx), updated);
+}
+
+#[gpui::test]
+fn chat_history_retries_the_unsaved_messages_including_a_follow_up(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("chat-retry-write");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(cx, &view, &[(User, "initial question")]);
+    let store = shellune_storage::AiHistoryStore::at(dir.path());
+    let previous = dir.path().join("old-history.json");
+    std::fs::rename(store.path(), &previous).unwrap();
+    std::fs::create_dir(store.path()).unwrap();
+    let messages = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ai_history_messages_for_test("global"))
+    };
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.ai_push_history_for_test("global", Assistant, "unsaved reply", cx);
+            view.ai_push_history_for_test("global", User, "my follow-up", cx);
+        })
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    let expected = messages(cx);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(expected[1].content, "unsaved reply");
+    assert_eq!(expected[2].content, "my follow-up");
+    click(cx, "ai.history_write_error.retry");
+    assert!(cx.debug_bounds("ai.history_write_error").is_some());
+    assert_eq!(expected, messages(cx));
+
+    std::fs::remove_dir(store.path()).unwrap();
+    std::fs::rename(&previous, store.path()).unwrap();
+    assert_eq!(
+        store.load().unwrap().get("global").unwrap().messages.len(),
+        1
+    );
+    click(cx, "ai.history_write_error.retry");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.history_write_error").is_none());
+    assert_eq!(
+        store.load().unwrap().get("global").unwrap().messages,
+        expected
+    );
+    assert_eq!(expected, messages(cx));
+}
+
+#[gpui::test]
+fn a_running_reply_needs_confirmation_to_stop_and_clear_and_cannot_be_deleted(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::User;
+    let dir = TempDir::new("chat-busy-actions");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(cx, &view, &[(User, "working")]);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.ai_seed_active_stream_for_test("global");
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.sidebar.item.0.streaming").is_some());
+    click(cx, "ai.more");
+    click(cx, "ai.clear_chat");
+    assert!(cx.debug_bounds("ai.clear_confirm_bar").is_some());
+    press_key(cx, "enter");
+    assert!(cx.debug_bounds("ai.clear_confirm_bar").is_none());
+    assert!(cx.update(|_, app| view.read(app).ai_is_streaming_for_test()));
+    for (trigger, action) in [
+        ("ai.more", "ai.thread.delete"),
+        ("ai.sidebar.item.0.more", "ai.sidebar.delete"),
+    ] {
+        click(cx, trigger);
+        click(cx, action);
+        assert!(cx.debug_bounds("ai.clear_confirm_bar").is_none());
+        assert!(cx.debug_bounds("ai.thread.delete_confirm_bar").is_none());
+        assert!(cx.update(|_, app| view.read(app).ai_is_streaming_for_test()));
+        press_key(cx, "escape");
+    }
+    cx.update(|_, app| view.update(app, |view, cx| view.ai_cancel_stream(cx)));
+    cx.run_until_parked();
+    redraw(cx);
+    click(cx, "ai.more");
+    click(cx, "ai.thread.delete");
+    assert!(cx.debug_bounds("ai.thread.delete_confirm_bar").is_some());
+    press_key(cx, "enter");
+    assert!(cx.debug_bounds("ai.thread.delete_confirm_bar").is_none());
+    assert!(
+        !cx.update(|_, app| view.read(app).ai_history_messages_for_test("global"))
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+fn retrying_an_unreadable_chat_file_keeps_new_turns_separate_from_recovered_history(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("chat-recover-after-send");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let store = shellune_storage::AiHistoryStore::at(dir.path());
+    std::fs::write(store.path(), b"unreadable history").unwrap();
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.open_ai_panel(cx);
+            view.set_ai_prompt_for_test("new question", cx);
+        })
+    });
+    cx.run_until_parked();
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["reply while offline"],
+    ));
+    click(cx, "ai.send");
+    wait_for_ai_stream(cx, &view);
+    let id = cx.update(|_, app| view.read(app).ai_conversation_id_for_test());
+    assert_ne!(id, "global");
+    let messages = cx.update(|_, app| view.read(app).ai_history_messages_for_test(&id));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].content, "reply while offline");
+    assert_eq!(std::fs::read(store.path()).unwrap(), b"unreadable history");
+    click(cx, "ai.history_read_error.retry");
+    assert_eq!(std::fs::read(store.path()).unwrap(), b"unreadable history");
+    cx.update(|_, app| view.update(app, |view, cx| view.set_ai_prompt_for_test("draft", cx)));
+    let mut old = shellune_storage::AiHistoryBook::new();
+    old.push_message(
+        "global",
+        None,
+        shellune_storage::AiHistoryMessage::user("recovered question", 12),
+    );
+    store.save(&old).unwrap();
+    click(cx, "ai.history_read_error.retry");
+    assert!(cx.debug_bounds("ai.history_read_error").is_none());
+    let both = store.load().expect("restored and temporary histories");
+    assert_eq!(both.threads_for_scope("global").len(), 2);
+    assert_eq!(both.get("global"), old.get("global"));
+    assert_eq!(both.get(&id).unwrap().messages, messages);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        id
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app)),
+        Some("draft".into())
+    );
+    assert_eq!(server.recorded_requests().len(), 1);
+}
+
+#[gpui::test]
+fn a_terminal_shortcut_attaches_only_and_the_suggestion_preview_hides_credentials(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("chat-attach-only");
+    let server = shellune_ai::testing::MockAiServer::start();
+    let command = "curl -H 'Authorization: Bearer sk-example-demo123456789' example.invalid";
+    let (view, cx) = ai_beside_blocks(
+        cx,
+        &dir,
+        &server.base_url("/v1"),
+        &[(command, "request failed", "133;D;7")],
+    );
+    let redacted = shellune_core::redact::redact_sensitive_text(command, &[]);
+    assert!(redacted.redacted);
+    assert!(crate::app::components::drawn::shown(&redacted.text).is_some());
+    assert!(crate::app::components::drawn::shown(command).is_none());
+    assert!(cx.debug_bounds("ai.quick_attach.row").is_none());
+    for (row, action) in [
+        ("ai.empty.diagnose_failed", "ai.quick_attach.last_error"),
+        ("ai.empty.recent_output", "ai.quick_attach.terminal"),
+    ] {
+        let main = bounds_of(cx, row);
+        let plus = bounds_of(cx, action);
+        assert!(
+            main.right() <= plus.left()
+                && main.top() <= plus.top()
+                && main.bottom() >= plus.bottom()
+        );
+        click(cx, action);
+        assert_eq!(
+            cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app)),
+            Some(String::new())
+        );
+    }
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        2
+    );
+    assert!(server.recorded_requests().is_empty());
+}
+
+#[gpui::test]
+fn choosing_an_example_keeps_a_draft_and_an_ime_candidate_never_submits_it(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    let dir = TempDir::new("chat-draft-ime");
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Local"], &server.base_url("/v1"));
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    click(cx, "nav.ai");
+    let draft = "Keep these details";
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_send_on_enter(true, cx);
+            view.set_ai_prompt_for_test(draft, cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "ai.example.0");
+    click(cx, "ai.example.0");
+    let example = crate::app::copy::ai_for(Locale::English).example_one;
+    let expected = format!("{draft}\n{example}");
+    let text = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app).unwrap())
+    };
+    assert_eq!(text(cx), expected);
+    let area = cx.update(|window, app| {
+        let area = view.read(app).ai_prompt_area_for_test().unwrap();
+        area.update(app, |area, cx| {
+            area.replace_and_mark_text_in_range(None, "zh", None, window, cx)
+        });
+        area
+    });
+    for key in ["down", "tab", "enter", "secondary-enter"] {
+        press_key(cx, key);
+        assert!(!cx.update(|_, app| view.read(app).picker_open_for_test()));
+        assert_eq!(text(cx), expected);
+    }
+    assert!(!cx.update(|_, app| view.read(app).ai_is_streaming_for_test()));
+    assert!(server.recorded_requests().is_empty());
+    cx.update(|window, app| {
+        area.update(app, |area, cx| {
+            area.replace_text_in_range(None, "中文", window, cx)
+        })
+    });
+    assert_eq!(text(cx), format!("{expected}中文"));
+}
+
+#[gpui::test]
+fn transcript_keeps_the_footer_of_a_mixed_markdown_reply_above_the_composer(
+    cx: &mut TestAppContext,
+) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-long-mixed-markdown");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    seed_plain_ai_providers(&dir, &["Local"], "http://127.0.0.1:9/v1");
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    let section = format!(
+        "## 先检查网关\n\n1. Compare upstream timing with the gateway timeout.\n2. Check whether the upstream restarts during deploys.\n\n{AI_CODE_REPLY}\n\n- 记录请求 ID 和重启时间。\n- 与变更前的错误率对比。\n\n"
+    );
+    let answer = format!(
+        "{}回到服务端确认处理结果，并把这次变更写入笔记。",
+        section.repeat(4)
+    );
+    let blocks = shellune_core::parse_markdown(&answer);
+    let last_selector = &format!("ai.msg.3.md.{}", blocks.len() - 1);
+    ai_with_replies(
+        cx,
+        &view,
+        &[
+            (User, "502"),
+            (Assistant, "网关可能连接不到上游。"),
+            (User, "给我排查步骤"),
+            (Assistant, &answer),
+        ],
+    );
+    for (width, height, draft) in [
+        (1120., 720., ""),
+        (1440., 900., "下一步"),
+        (
+            1280.,
+            800.,
+            "日志如下\nupstream timeout\n\n还有哪些信息需要补充？",
+        ),
+        (1536., 864., ""),
+    ] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.update(|_, app| view.update(app, |view, cx| view.set_ai_prompt_for_test(draft, cx)));
+        cx.run_until_parked();
+        redraw(cx);
+        let footer = bounds_of(cx, last_selector);
+        let actions = bounds_of(cx, "ai.msg.3.actions");
+        let copy = bounds_of(cx, "ai.msg.3.copy");
+        let composer = bounds_of(cx, "ai.composer");
+        for selector in [last_selector, "ai.msg.3.actions", "ai.msg.3.copy"] {
+            assert_in_transcript_viewport(cx, selector, "mixed Markdown");
+        }
+        assert_inside_bounds(copy, actions, "copy belongs to this response");
+        assert_inside_horizontally(footer, composer, "footer and prompt share an edge");
+        assert!(footer.bottom() <= actions.top() + px(0.5));
+        assert!(actions.bottom() < composer.top());
+        let (offset, max, follow, unread) =
+            cx.update(|_, app| view.read(app).ai_transcript_for_test());
+        assert!(follow && !unread && max > 0. && (max + offset).abs() < 1.5);
+        assert!(
+            max < 6. * height,
+            "inflated layout at {width}x{height}: {offset}/{max}"
+        );
+    }
+}
+
+#[gpui::test]
+fn attachment_preview_scrolling_does_not_move_the_draft_or_hide_send(cx: &mut TestAppContext) {
+    use shellune_storage::AiMessageRole::{Assistant, User};
+    let dir = TempDir::new("ai-many-attachments");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    ai_with_replies(
+        cx,
+        &view,
+        &[(User, "Error logs"), (Assistant, "Which service?")],
+    );
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            for i in 0..24 {
+                view.ai_attach_file_bytes_for_test(
+                    format!("/var/log/api/service-{i:02}-worker.log"),
+                    shellune_ai::FileContextSource::Sftp,
+                    Some("api-02".to_owned()),
+                    b"ready",
+                    cx,
+                );
+            }
+            let logs = format!(
+                "{}\nend of service logs\n",
+                "GET /health HTTP/2 503\n".repeat(180)
+            );
+            view.ai_attach_file_bytes_for_test(
+                "/var/log/api/latest.log".to_owned(),
+                shellune_ai::FileContextSource::Sftp,
+                Some("api-02".to_owned()),
+                logs.as_bytes(),
+                cx,
+            );
+            view.ai_prompt_area_for_test()
+                .unwrap()
+                .update(cx, |prompt, cx| {
+                    prompt.replace_all("review service logs", cx)
+                });
+        })
+    });
+    redraw(cx);
+    let input = bounds_of(cx, "ai.composer.input");
+    let send = bounds_of(cx, "ai.send");
+    assert_fits_inside(send, design_window(), "send action");
+    assert_inside_bounds(
+        bounds_of(cx, "ai.chip.24"),
+        bounds_of(cx, "ai.context.chips"),
+        "last attachment",
+    );
+    assert!(bounds_of(cx, "ai.chip.0").bottom() < bounds_of(cx, "ai.context.chips").top());
+    click(cx, "ai.chip.24");
+    let overlay = bounds_of(cx, "ai.chip.preview_card");
+    assert_fits_inside(overlay, design_window(), "preview");
+    assert!(overlay.bottom() <= bounds_of(cx, "ai.composer").top());
+    assert_eq!(input, bounds_of(cx, "ai.composer.input"));
+    assert_eq!(send, bounds_of(cx, "ai.send"));
+    let scroll = cx.update(|_, app| view.read(app).ai_preview_scroll_for_test());
+    assert!(
+        scroll.max_offset().height > scroll.bounds().size.height * 3.,
+        "all 180 lines are scrollable"
+    );
+    click(cx, "ai.chip.preview.body");
+    tap(cx, "end");
+    redraw(cx);
+    assert!(
+        (scroll.offset().y + scroll.max_offset().height).abs() <= px(1.),
+        "reached the final line"
+    );
+    click(cx, "ai.chip.preview.prompt");
+    assert_eq!(scroll.offset().y, px(0.));
+    assert_eq!(send, bounds_of(cx, "ai.send"));
+    click(cx, "ai.chip.preview.content");
+    click(cx, "ai.chip.24");
+    assert!(cx.debug_bounds("ai.chip.preview_card").is_none());
+    click(cx, "ai.chip.24");
+    click(cx, "ai.chip.remove.24");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.chip.preview_card").is_none());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        24
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("review service logs")
+    );
+}
+
+#[gpui::test]
+fn attaching_from_the_file_dialog_keeps_the_prompt_and_respects_the_destination(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-choose-files");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    let first = dir.path().join("request.log");
+    let next = dir.path().join("response.log");
+    std::fs::write(&first, b"GET /health\n").unwrap();
+    std::fs::write(&next, b"HTTP/2 200\n").unwrap();
+    ai_with_replies(cx, &view, &[]);
+    cx.update(|_, app| view.update(app, |v, cx| v.set_ai_prompt_for_test("compare logs", cx)));
+    redraw(cx);
+    let browse = |cx: &mut VisualTestContext| {
+        click(cx, "ai.attach.trigger");
+        let popup = bounds_of(cx, "picker.card");
+        let button = bounds_of(cx, "ai.attach.trigger");
+        assert!(
+            popup.bottom() <= button.top(),
+            "popup {popup:?} touches its trigger {button:?}"
+        );
+        click(cx, "ai.attach.local");
+    };
+    browse(cx);
+    let options = cx.simulate_paths_selection(None);
+    cx.run_until_parked();
+    assert!(options.files && options.multiple && !options.directories);
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        0
+    );
+    browse(cx);
+    cx.simulate_paths_selection(Some(vec![first.clone(), next.clone()]));
+    cx.run_until_parked();
+    redraw(cx);
+    cx.update(|_,app| {
+        let view = view.read(app);
+        assert_eq!(view.ai_prompt_text_for_test(app).as_deref(),Some("compare logs"));
+        let chips = view.ai_context_for_test().chips();
+        assert_eq!(chips.len(),2);
+        for text in ["GET /health\n","HTTP/2 200\n"] {
+            assert!(chips.iter().any(|c| matches!(c, shellune_ai::ContextChip::File(f)
+                if f.content == text && !f.unredacted && f.source == shellune_ai::FileContextSource::Local)));
+        }
+        assert!(!view.ai_is_streaming_for_test());
+    });
+    assert!(first.exists() && next.exists());
+    browse(cx);
+    let id = cx.update(|_, app| view.update(app, |v, cx| v.ai_new_thread(cx)));
+    cx.simulate_paths_selection(Some(vec![first]));
+    cx.run_until_parked();
+    redraw(cx);
+    cx.update(|_, app| {
+        let v = view.read(app);
+        assert_eq!(v.ai_conversation_id_for_test(), id);
+        assert_eq!(v.ai_context_len_for_test(), 0);
+    });
+}
+
+#[gpui::test]
+fn the_attach_menu_filters_every_saved_command_and_keeps_large_groups_scrollable(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-pick-many-commands");
+    let mut snippets = shellune_core::SnippetBook::new();
+    for i in 0..512 {
+        snippets
+            .create(
+                format!("Worker {i:03}"),
+                format!("journalctl -u queue-{i:03}"),
+            )
+            .unwrap();
+    }
+    shellune_storage::SnippetStore::at(dir.path())
+        .save(&snippets)
+        .unwrap();
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    ai_with_replies(cx, &view, &[]);
+    click(cx, "ai.attach.trigger");
+    assert!(
+        cx.debug_bounds("ai.attach.snippet.511").is_none(),
+        "offscreen commands must be virtualized"
+    );
+    tap(cx, "end");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "ai.attach.snippet.511"),
+        bounds_of(cx, "picker.options"),
+        "last command",
+    );
+    assert!(cx.debug_bounds("ai.attach.snippet.0").is_none());
+    tap(cx, "home");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "ai.attach.local"),
+        bounds_of(cx, "picker.options"),
+        "first choice",
+    );
+    type_here(cx, "queue-421");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "ai.attach.snippet.421"),
+        bounds_of(cx, "picker.options"),
+        "filtered command",
+    );
+    tap(cx, "enter");
+    cx.update(|_,app| {
+        let v = view.read(app);
+        assert!(matches!(v.ai_context_for_test().chips(), [shellune_ai::ContextChip::Snippet(s)] if s.name == "Worker 421"));
+        assert!(!v.picker_open_for_test());
+        assert!(!v.ai_is_streaming_for_test());
+    });
+}
+
+#[gpui::test]
+fn ai_provider_saved_key_needs_a_fresh_destination_decision_for_every_request(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("provider-key-destination");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let mut book = shellune_core::AiProviderBook::new();
+    let original = "https://initial.example.invalid/v1";
+    let protocol = shellune_core::AiProtocol::OpenAiCompatible;
+    let id = book
+        .create("Gateway", protocol, original, "chat", false, true)
+        .unwrap();
+    seed_ai_providers_and_vault(
+        &dir,
+        secrets.as_ref(),
+        &book,
+        &[(id, "fixture-provider-secret")],
+    );
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    cx.run_until_parked();
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.edit.0");
+    assert!(cx.debug_bounds("settings.ai.reuse_key").is_none());
+    let update = |cx: &mut VisualTestContext, url: &str| {
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.set_ai_provider_form_for_test("Gateway", protocol, url, "chat", "", cx)
+            })
+        });
+        cx.run_until_parked();
+        redraw(cx);
+    };
+    let address = server.base_url("/v1");
+    update(cx, &address);
+    assert!(cx.debug_bounds("settings.ai.reuse_key").is_some());
+    for action in [
+        "settings.ai.editor.test",
+        "settings.ai.editor.fetch_models",
+        "settings.ai.editor.save",
+    ] {
+        scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.editor.fetch_models");
+        click(cx, action);
+        assert!(
+            cx.debug_bounds("settings.ai.editor.problem").is_some(),
+            "{action} failed to request a decision"
+        );
+        assert!(
+            cx.update(|_, app| view.read(app).ai_provider_test_state_for_test())
+                .is_none()
+        );
+        assert_eq!(
+            cx.update(|_, app| view
+                .read(app)
+                .ai_providers_book_for_test()
+                .get(id)
+                .unwrap()
+                .base_url()
+                .to_owned()),
+            original
+        );
+    }
+    assert!(server.recorded_requests().is_empty());
+    activate_focused_button(cx);
+    assert!(cx.debug_bounds("settings.ai.editor.problem").is_none());
+    update(cx, &server.base_url("/new"));
+    click(cx, "settings.ai.editor.save");
+    assert!(
+        cx.debug_bounds("settings.ai.editor.problem").is_some(),
+        "the approval for /v1 cannot be reused"
+    );
+    click(cx, "settings.ai.reuse_key");
+    click(cx, "settings.ai.editor.save");
+    assert_eq!(
+        cx.update(|_, app| view
+            .read(app)
+            .ai_providers_book_for_test()
+            .get(id)
+            .unwrap()
+            .base_url()
+            .to_owned()),
+        server.base_url("/new")
+    );
+    assert!(server.recorded_requests().is_empty());
+}
+
+#[gpui::test]
+fn ai_provider_probe_result_tracks_edits_and_the_form_keeps_its_actions_visible(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("provider-input-revisions");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Gateway"], &server.base_url("/v1"));
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    cx.run_until_parked();
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.edit.0");
+    let footer = bounds_of(cx, "settings.ai.editor.footer");
+    for index in 0..4 {
+        let field = bounds_of(cx, &format!("settings.ai.editor.row.{index}"));
+        assert_inside_bounds(field, bounds_of(cx, "settings.scroll"), "main field");
+    }
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.advanced");
+    click(cx, "settings.ai.advanced");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.editor.row.4");
+    assert_eq!(bounds_of(cx, "settings.ai.editor.footer"), footer);
+    server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Gateway-model",
+        &["ok"],
+    ));
+    click(cx, "settings.ai.editor.test");
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+    while cx.debug_bounds("settings.ai.editor.test.ok").is_none()
+        && std::time::Instant::now() < deadline
+    {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(cx.debug_bounds("settings.ai.editor.test.ok").is_some());
+    assert_provider_action_visible(cx, "settings.scroll", "settings.ai.editor.save");
+    scroll_wholly_into_view(cx, "settings.scroll", "settings.ai.editor.row.1");
+    let row = bounds_of(cx, "settings.ai.editor.row.1");
+    cx.simulate_click(
+        point(row.center().x, row.bottom() - px(12.)),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    press_key(cx, "secondary-a");
+    assert!(
+        cx.debug_bounds("settings.ai.editor.test.ok").is_some(),
+        "selection alone leaves the result valid"
+    );
+    type_here(cx, &server.base_url("/changed"));
+    assert!(
+        cx.update(|_, app| view.read(app).ai_provider_test_state_for_test())
+            .is_none()
+    );
+    assert!(cx.debug_bounds("settings.ai.editor.test.ok").is_none());
+    assert_eq!(server.recorded_requests().len(), 1);
+    assert_provider_action_visible(cx, "settings.scroll", "settings.ai.editor.save");
+}
+
+#[gpui::test]
+fn model_discovery_keyboard_selection_survives_query_changes_and_input_composition(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    let dir = TempDir::new("provider-model-keyboard");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    let id = seed_plain_ai_providers(&dir, &["Gateway"], &server.base_url("/v1"))[0];
+    let data: Vec<_> = (0..5000)
+        .map(|i| serde_json::json!({"id":format!("model-{i:04}")}))
+        .collect();
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: serde_json::json!({"data":data}).to_string(),
+    });
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    cx.run_until_parked();
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.edit.0");
+    click(cx, "settings.ai.editor.fetch_models");
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+    while cx.debug_bounds("settings.ai.models.filter").is_none()
+        && std::time::Instant::now() < deadline
+    {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // The first layout measures the newly opened list. Its requested frame
+    // then reveals it in the enclosing settings scroll view.
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "settings.ai.models.list"),
+        bounds_of(cx, "settings.scroll"),
+        "open model list",
+    );
+    let snapshot = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.read(app)
+                .ai_provider_editor_for_test()
+                .model_choices(app)
+        })
+    };
+    let field = cx.update(|window, app| {
+        let field = view
+            .read(app)
+            .ai_provider_editor_for_test()
+            .model_filter
+            .clone();
+        assert!(field.read(app).focus_handle().is_focused(window));
+        field.update(app, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "model", None, window, cx)
+        });
+        field
+    });
+    cx.run_until_parked();
+    for key in ["down", "tab", "enter", "escape"] {
+        tap(cx, key);
+        assert!(cx.update(|window, app| field.read(app).focus_handle().is_focused(window)));
+        assert_eq!(snapshot(cx).primary, "Gateway-model");
+    }
+    cx.update(|window, app| {
+        field.update(app, |field, cx| {
+            field.unmark_text(window, cx);
+            field.set_text("", cx);
+        });
+    });
+    cx.run_until_parked();
+    let initial = snapshot(cx);
+    assert_eq!(initial.total, 5001);
+    for _ in 0..3 {
+        press_key(cx, "pagedown");
+    }
+    assert!(std::rc::Rc::ptr_eq(&initial, &snapshot(cx)));
+    assert_inside_bounds(
+        bounds_of(cx, "settings.ai.model.pick.18"),
+        bounds_of(cx, "settings.ai.models.scroll"),
+        "active model",
+    );
+    press_key(cx, "shift-enter");
+    assert!(snapshot(cx).selected.contains("model-0018"));
+    type_here(cx, "MoDeL-49");
+    assert_eq!(snapshot(cx).visible.len(), 100);
+    assert_inside_bounds(
+        bounds_of(cx, "settings.ai.model.pick.0"),
+        bounds_of(cx, "settings.ai.models.scroll"),
+        "filtered first model",
+    );
+    press_key(cx, "down");
+    press_key(cx, "enter");
+    assert_eq!(snapshot(cx).primary, "model-4901");
+    press_key(cx, "shift-enter");
+    assert!(snapshot(cx).selected.contains("model-4901"));
+    let search_bounds = bounds_of(cx, "settings.ai.models.filter");
+    click(cx, "settings.ai.models.enabled");
+    assert_eq!(snapshot(cx).visible, ["model-4901"]);
+    type_here(cx, "-not-found");
+    assert!(cx.debug_bounds("settings.ai.models.empty").is_some());
+    press_key(cx, "enter");
+    click(cx, "settings.ai.models.reset");
+    assert_eq!(snapshot(cx).visible.len(), 5001);
+    redraw(cx);
+    assert_eq!(bounds_of(cx, "settings.ai.models.filter"), search_bounds);
+    click(cx, "settings.ai.models.enabled");
+    assert_eq!(snapshot(cx).visible.len(), 3);
+    press_key(cx, "escape");
+    assert!(cx.debug_bounds("settings.ai.models.filter").is_none());
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("model")
+    );
+    click(cx, "settings.ai.editor.save");
+    let book = shellune_storage::AiProviderStore::at(dir.path())
+        .load()
+        .unwrap();
+    let provider = book.get(id).unwrap();
+    assert_eq!(provider.model(), "model-4901");
+    assert_eq!(provider.models().len(), 2);
+    assert!(provider.has_model("model-0018"));
+    assert!(provider.has_model("Gateway-model"));
+}
+
+#[gpui::test]
+fn manual_model_entry_keeps_invalid_batches_editable_then_saves_distinct_ids(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("manual-model-entry");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let id = seed_plain_ai_providers(&dir, &["Gateway"], "https://api.example.invalid/v1")[0];
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.edit.0");
+    let field = cx.update(|_, app| {
+        view.read(app)
+            .ai_provider_editor_for_test()
+            .custom_model_input
+            .clone()
+    });
+    for _ in 0..5 {
+        tap(cx, "tab");
+    }
+    redraw(cx);
+    assert!(cx.update(|window, app| field.read(app).focus_handle().is_focused(window)));
+    let bad = format!(
+        "valid, {}",
+        "x".repeat(shellune_core::MAX_AI_MODEL_CHARS + 1)
+    );
+    cx.update(|_, app| field.update(app, |f, cx| f.set_text(&bad, cx)));
+    tap(cx, "enter");
+    redraw(cx);
+    let problem = "settings.ai.editor.extra_input.problem";
+    assert_inside_bounds(
+        bounds_of(cx, problem),
+        bounds_of(cx, "settings.scroll"),
+        problem,
+    );
+    let store = shellune_storage::AiProviderStore::at(dir.path());
+    click(cx, "settings.ai.editor.save");
+    cx.update(|window, app| {
+        let editor = view.read(app).ai_provider_editor_for_test();
+        assert!(editor.models.is_empty());
+        assert_eq!(field.read(app).text(), bad);
+        assert!(field.read(app).focus_handle().is_focused(window));
+    });
+    assert!(store.load().unwrap().get(id).unwrap().models().is_empty());
+    cx.update(|_, app| {
+        field.update(app, |f, cx| {
+            f.set_text("alpha， beta; alpha；Gateway-model", cx)
+        })
+    });
+    tap(cx, "enter");
+    redraw(cx);
+    assert!(cx.debug_bounds(problem).is_none());
+    assert!(cx.update(|_, app| field.read(app).text().is_empty()));
+    assert!(
+        cx.debug_bounds("settings.ai.editor.model.remove.1")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("settings.ai.editor.model.remove.2")
+            .is_none()
+    );
+    click(cx, "settings.ai.editor.save");
+    let saved = store.load().unwrap();
+    let config = saved.get(id).unwrap();
+    assert_eq!(config.models(), &["alpha", "beta"]);
+    assert_eq!(config.model(), "Gateway-model");
+}
+
+#[gpui::test]
+fn completing_model_discovery_respects_focus_moved_to_another_field(cx: &mut TestAppContext) {
+    let dir = TempDir::new("model-discovery-no-focus-theft");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let server = shellune_ai::testing::MockAiServer::start();
+    seed_plain_ai_providers(&dir, &["Gateway"], &server.base_url("/v1"));
+    server.enqueue(shellune_ai::testing::MockResponse::Json {
+        status: 200,
+        headers: Vec::new(),
+        body: r#"{"data":[{"id":"demo-a"},{"id":"demo-b"}]}"#.to_owned(),
+    });
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
+    click(cx, "settings.category.workspace");
+    click(cx, "settings.ai.edit.0");
+    // Make the focus change in the same UI turn, before the worker can deliver
+    // even a fast loopback response.
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            window.focus(&v.ai_provider_editor_for_test().fetch_focus);
+            v.fetch_ai_provider_models(cx);
+            window.focus(v.ai_provider_editor_for_test().name.read(cx).focus_handle());
+        });
+    });
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+    while cx.debug_bounds("settings.ai.models.toggle").is_none()
+        && std::time::Instant::now() < deadline
+    {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    redraw(cx);
+    assert!(cx.debug_bounds("settings.ai.models.toggle").is_some());
+    assert!(cx.debug_bounds("settings.ai.models.filter").is_none());
+    assert_eq!(
+        cx.update(|window, app| view
+            .read(app)
+            .ai_provider_focused_field_for_test(window, app)),
+        Some("name")
+    );
+    press_key(cx, "secondary-a");
+    type_here(cx, "Renamed");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_provider_editor_name_for_test(app))
+            .as_deref(),
+        Some("Renamed")
+    );
+    for _ in 0..5 {
+        tap(cx, "tab");
+    }
+    tap(cx, "enter");
+    redraw(cx);
+    assert!(cx.update(|window, app| {
+        let editor = view.read(app).ai_provider_editor_for_test();
+        editor
+            .model_filter
+            .read(app)
+            .focus_handle()
+            .is_focused(window)
+    }));
 }

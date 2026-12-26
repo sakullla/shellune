@@ -4,6 +4,28 @@
 //! Never reads terminal scrollback implicitly: only user-attached chips in
 //! [`shellune_ai::ExplicitContext`] are ever sent to a model provider (R6).
 
+mod activity;
+mod attach_menu;
+mod attachments;
+pub(super) use attach_menu::AttachCatalog;
+mod context;
+pub(super) use attachments::AI_FILE_ATTACH_MAX_BYTES;
+#[cfg(feature = "ui-capture")]
+mod capture;
+mod external;
+#[cfg(any(test, feature = "ui-capture"))]
+mod fixtures;
+mod history;
+mod history_question;
+mod inspector;
+mod mentions;
+mod monitor_sources;
+mod provider_editor;
+mod provider_models;
+mod review;
+mod suggestions;
+mod welcome;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -55,15 +77,16 @@ use super::shell::{ModalBehaviour, ModalContent, PickerItem, PickerKind, Tool};
 use crate::app::ai::ai_read_approval_risk;
 use crate::app::ai::{
     AI_AUTO_COMPACT_TRIGGER_PCT, AI_MAX_TOOL_STEPS, AiComposerDraft, AiConnectionTestState,
-    AiContextBudget, AiFailureKind, AiLastRequest, AiModelsFetchState, AiMultiFileApprovalBatch,
+    AiContextBudget, AiFailureKind, AiHistoryAction, AiHistoryQuestion, AiInspector,
+    AiInspectorKind, AiLastRequest, AiModelsFetchState, AiMultiFileApprovalBatch,
     AiMultiFileApprovalItem, AiPendingOperation, AiPendingToolApproval, AiProviderEditor,
     AiProviderOriginal, AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState,
     AiSurfaceMode, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
     ai_context_budget_estimate, ai_error_looks_like_unsupported_tools, ai_tool_is_read_only,
     compact_wire_messages_for_window, default_base_url_for_protocol, estimate_tokens,
-    estimate_wire_context_tokens, filter_model_candidates, format_compact_tokens,
-    format_conversation_markdown, is_protocol_default_base_url, new_draft_thread_id,
-    parse_ai_mention_token, parse_optional_output_limit, strip_ai_mention_token,
+    estimate_wire_context_tokens, format_compact_tokens, format_conversation_markdown,
+    is_protocol_default_base_url, new_draft_thread_id, parse_ai_mention_token,
+    parse_optional_output_limit, strip_ai_mention_token,
 };
 use crate::app::components::{self, ButtonSize, ControlState, Variant};
 use crate::app::copy;
@@ -71,8 +94,8 @@ use crate::app::files::FileSource;
 use crate::app::icons::{self, Icon};
 use crate::app::layout::Node;
 use crate::app::markdown::{
-    CodeAction, MarkdownOptions, count_markdown_find_matches, parse_markdown_cached,
-    render_markdown, selectable_plain_text,
+    CodeAction, MarkdownOptions, count_markdown_find_matches, find_matches_in_text,
+    parse_markdown_cached, render_markdown, selectable_plain_text,
 };
 use crate::app::nav::Destination;
 use crate::app::notes::now_unix;
@@ -96,19 +119,18 @@ pub(crate) const AI_COMPOSER_COMPACT_WIDTH: f32 = 340.0;
 const AI_THINKING_MAX_HEIGHT: f32 = 140.0;
 const AI_SIDEBAR_WIDTH: f32 = 252.0;
 const AI_SIDEBAR_BREAKPOINT: f32 = 760.0;
-const AI_SIDEBAR_ROW_ACTION_SIZE: f32 = 22.0;
 const AI_FULLSCREEN_CONTENT_MAX_WIDTH: f32 = 760.0;
-const AI_MODEL_DROPDOWN_MAX_HEIGHT: f32 = 200.0;
+/// Border drawn by the composer and the user message, independent of zoom.
+const AI_FRAME_BORDER: f32 = components::HAIRLINE_WIDTH;
+/// Allow for subpixel rounding when aligning the measured text with its bubble.
+const AI_TEXT_ROUNDING: f32 = 2.0;
+const AI_MODEL_ROWS: usize = 6;
 const AI_MODEL_ROW_HEIGHT: f32 = 30.0;
 const AI_PROVIDER_DIALOG_WIDTH: f32 = 660.0;
 const AI_RULE_AREA_MAX_HEIGHT: f32 = 120.0;
 const AI_APPROVAL_PAYLOAD_MAX_HEIGHT: f32 = 140.0;
-const AI_APPROVAL_BODY_MAX_HEIGHT: f32 = 160.0;
-/// Reserve the panel header, conversation tools and composer on short screens.
-const AI_APPROVAL_CHROME_HEIGHT: f32 = 360.0;
-const AI_APPROVAL_BODY_MIN_HEIGHT: f32 = 64.0;
 const AI_TOOL_SUMMARY_MAX_HEIGHT: f32 = 120.0;
-const AI_OPTION_FIELD_WIDTH: f32 = 156.0;
+const AI_OPTION_FIELD_WIDTH: f32 = 210.0;
 const AI_FIND_BAR_MAX_WIDTH: f32 = 240.0;
 const AI_STREAM_DOT_SIZE: f32 = 8.0;
 
@@ -120,15 +142,6 @@ const AI_MODAL_CHAT_MIN_HEIGHT: f32 = 128.0;
 /// the padding. The transcript gets what the window leaves, so the composer stays
 /// inside a small window.
 const AI_MODAL_CHAT_CHROME: f32 = 294.0;
-
-/// Maximum height of the inline attached context chip preview card, before zoom.
-const AI_CHIP_PREVIEW_MAX_HEIGHT: f32 = 76.0;
-
-/// Maximum characters shown inside an inline attached context chip preview.
-const AI_CHIP_PREVIEW_MAX_CHARS: usize = 600;
-
-/// Maximum height of the `/` slash command popover, before zoom.
-const AI_SLASH_MENU_MAX_HEIGHT: f32 = 180.0;
 
 /// How many recent command blocks the attach menu offers.
 const AI_ATTACH_BLOCKS: usize = 20;
@@ -150,6 +163,14 @@ const AI_MODEL_SHARE: f32 = 0.7;
 /// Minimum interval between intermediate streaming UI repaints (~30 fps).
 /// First token and stream completion always paint immediately with zero delay.
 const AI_STREAM_PAINT_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Keep the exact approved session generation through each asynchronous write.
+struct ApprovedFile {
+    call: AiToolCall,
+    operation: ApprovalOperation,
+    input_summary: Option<String>,
+    session_tag: Option<shellune_core::EventTag>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ApprovalScope {
@@ -186,19 +207,9 @@ enum AiSlashKind {
     ClearChat,
 }
 
-/// Maximum height of the upward-anchored `@` mention popover, before zoom.
-const AI_MENTION_MENU_MAX_HEIGHT: f32 = 240.0;
-
-/// Maximum number of candidates shown inside the `@` mention popover.
-/// Maximum bytes read from a local or remote file when attaching via `@file` or `+ Attach` (R5).
-const AI_FILE_ATTACH_MAX_BYTES: u64 = 256 * 1024;
 /// Maximum file entries listed in one `@file` mention query.
 const AI_MENTION_FILE_LIMIT: usize = 16;
-/// Maximum scrollable height of the file list inside Multi-File Diff Review, before zoom.
-const AI_DIFF_REVIEW_FILE_LIST_MAX_HEIGHT: f32 = 120.0;
-/// Maximum height of the Execution Plan steps list, before zoom.
-const AI_PLAN_STEPS_MAX_HEIGHT: f32 = 180.0;
-
+/// Maximum number of candidates in the context menu.
 const AI_MENTION_MAX_ITEMS: usize = 36;
 
 /// Category grouping inside the `@` multi-context mention popover (R5, R7).
@@ -251,9 +262,10 @@ enum AiMentionKind {
     HostMetadata(HostId),
     File(AiMentionFileTarget),
     Monitor {
-        session_id: Option<SessionId>,
+        session_id: SessionId,
         scope: MonitorContextKind,
     },
+    OpenMonitor,
     Snippet(SnippetId),
 }
 
@@ -451,6 +463,7 @@ enum AiMoreAction {
     Clear,
     SendOnEnter,
     Settings,
+    Inspector(AiInspectorKind),
 }
 
 /// Action backing each row of a reply's save menu (R3, R5).
@@ -480,19 +493,6 @@ enum AiReplyAction {
 enum AiUserAction {
     Edit,
     Copy,
-}
-
-/// Action backing each row in the grouped `+ Attach` picker (R5).
-enum AiAttachAction {
-    Selection,
-    RecentOutput,
-    HostMetadata,
-    CommandBlock(CommandBlockId),
-    Note(NoteId),
-    File(AiMentionFileTarget),
-    Monitor(MonitorContextKind),
-    Snippet(SnippetId),
-    Disabled,
 }
 
 /// The action deferred while an edited provider asks whether to keep or discard.
@@ -1057,8 +1057,7 @@ impl ShelluneView {
     /// `edit_snapshot`, `preview_chip`), which [`Self::ai_sync_composer_draft`] saves
     /// and restores per conversation.
     pub(super) fn ai_reset_non_draft_transient_ui(&mut self) {
-        self.ai_panel.pending_clear = false;
-        self.ai_panel.pending_delete_thread = None;
+        self.ai_panel.history_question = None;
         self.ai_panel.renaming_thread = None;
         self.ai_panel.slash_highlight = 0;
         self.ai_panel.slash_dismissed_text = None;
@@ -1070,10 +1069,11 @@ impl ShelluneView {
     /// Clears transient AI panel UI state (confirm bars, rename input, edit mode,
     /// chip preview, slash popover dismissal) without touching conversation history.
     pub(super) fn ai_reset_transient_ui(&mut self) {
+        self.ai_cancel_file_reads(None);
         self.ai_reset_non_draft_transient_ui();
         self.ai_panel.editing_turn = None;
         self.ai_panel.edit_snapshot = None;
-        self.ai_panel.preview_chip = None;
+        self.ai_panel.set_preview_chip(None);
     }
 
     /// Synchronizes the active composer draft (`prompt`, `context`, `preview_chip`,
@@ -1083,6 +1083,13 @@ impl ShelluneView {
         if self.ai_panel.draft_conversation.as_deref() == Some(next_conv_id) {
             return;
         }
+        self.ai_cancel_file_reads(None);
+        self.ai_panel.preview_scroll.set_offset(Default::default());
+        self.ai_panel.preview_format = false;
+        self.ai_panel.mention_directory = None;
+        self.ai_panel.chip_scroll.set_offset(Default::default());
+        self.ai_panel.in_chat_find_last_query.clear();
+        self.ai_panel.inspector = None;
         if let Some(prev_conv) = self.ai_panel.draft_conversation.take() {
             let prev_text = self
                 .ai_panel
@@ -1098,7 +1105,7 @@ impl ShelluneView {
                 .map(|(_, idx)| *idx);
             let prev_draft = AiComposerDraft {
                 text: prev_text,
-                context: std::mem::take(&mut self.ai_panel.context),
+                context: self.ai_panel.context.take(),
                 preview_chip: self.ai_panel.preview_chip.take(),
                 editing_turn: prev_editing,
                 edit_snapshot: self.ai_panel.edit_snapshot.take(),
@@ -1119,7 +1126,7 @@ impl ShelluneView {
             .get(next_conv_id)
             .cloned()
             .unwrap_or_default();
-        self.ai_panel.context = loaded.context;
+        self.ai_panel.context = loaded.context.into();
         if !self.notes_enabled {
             self.ai_panel.strip_note_chips();
         }
@@ -1153,6 +1160,18 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.workspace.destination() == Destination::Ai
+            && self.ai_panel.sidebar_search.as_ref().is_some_and(|search| {
+                search.read(cx).focus_handle().is_focused(window)
+                    && search.read(cx).text().is_empty()
+            })
+        {
+            self.ai_panel.sidebar_cursor = None;
+            self.ai_panel.sidebar_drawer_open = false;
+            self.focus_ai_prompt_pending = true;
+            cx.notify();
+            return true;
+        }
         if self.workspace.destination() == Destination::Ai && self.ai_panel.sidebar_drawer_open {
             self.ai_panel.sidebar_drawer_open = false;
             cx.notify();
@@ -1175,29 +1194,15 @@ impl ShelluneView {
             window.focus(area.read(cx).focus_handle());
             return true;
         }
-        let has_messages = self
-            .ai_history
-            .get(&conv_id)
-            .is_some_and(|conv| !conv.messages.is_empty());
-        if !self.ai_slash_matches(cx).is_empty() {
-            if let Some(area) = self.ai_panel.prompt.as_ref() {
-                self.ai_panel.slash_dismissed_text = Some(area.read(cx).text().to_owned());
-            }
-            self.ai_panel.slash_highlight = 0;
-            cx.notify();
+        if self.ai_panel.history_question.is_some() {
+            self.answer_history_question(false, cx);
             return true;
         }
-        if !self.ai_mention_matches(cx).is_empty() {
-            if let Some(area) = self.ai_panel.prompt.as_ref() {
-                self.ai_panel.mention_dismissed_text = Some(area.read(cx).text().to_owned());
-            }
-            self.ai_panel.reset_mention_navigation();
-            cx.notify();
+        if self.ai_suggestion_key("escape", window, cx) {
             return true;
         }
-        if self.ai_ext_mcp_popover_open {
-            self.ai_ext_mcp_popover_open = false;
-            cx.notify();
+        if self.ai_panel.inspector.is_some() {
+            self.ai_close_inspector(window, cx);
             return true;
         }
         if self.ai_panel.in_chat_find_open {
@@ -1207,12 +1212,11 @@ impl ShelluneView {
             }
             return true;
         }
-        if self
-            .ai_panel
-            .preview_chip
-            .take()
-            .is_some_and(|idx| idx < self.ai_panel.context.len())
-        {
+        if self.ai_panel.preview_chip.is_some() {
+            self.ai_panel.set_preview_chip(None);
+            if let Some(area) = &self.ai_panel.prompt {
+                window.focus(area.read(cx).focus_handle());
+            }
             cx.notify();
             return true;
         }
@@ -1241,19 +1245,6 @@ impl ShelluneView {
             }
             return true;
         }
-        if self.ai_panel.pending_delete_thread.as_deref() == Some(conv_id.as_str()) {
-            self.ai_panel.pending_delete_thread = None;
-            cx.notify();
-            return true;
-        }
-        if self.ai_panel.pending_clear
-            && has_messages
-            && self.ai_panel.transcript_conversation.as_deref() == Some(conv_id.as_str())
-        {
-            self.ai_panel.pending_clear = false;
-            cx.notify();
-            return true;
-        }
         false
     }
 
@@ -1280,8 +1271,7 @@ impl ShelluneView {
         if let Some(editor) = self.ai_provider_editor.as_mut()
             && editor.model_dropdown_open
         {
-            editor.model_dropdown_open = false;
-            cx.notify();
+            self.set_provider_models_open(false, cx);
             return true;
         }
         if self.chat_models.is_some() {
@@ -1512,13 +1502,26 @@ impl ShelluneView {
             self.toast(Tone::Info, wb.ai_quick_attach_no_error, None, cx);
             return;
         };
+        self.ai_attach_failed_block(block_id, cwd, cx);
+    }
+
+    /// Both actions on a suggestion refer to the exact command shown there.
+    fn ai_attach_failed_block(
+        &mut self,
+        block_id: CommandBlockId,
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.ai_enabled {
+            return false;
+        }
         let Some(block) = self
-            .active_pane()
+            .ai_empty_terminal_pane()
             .and_then(|pane| pane.read(cx).command_block(block_id))
         else {
             let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
             self.toast(Tone::Info, wb.ai_quick_attach_no_error, None, cx);
-            return;
+            return false;
         };
         let exit_code = match block.status {
             BlockStatus::Exited(code) => Some(code),
@@ -1534,6 +1537,7 @@ impl ShelluneView {
             },
             cx,
         );
+        true
     }
 
     /// Attaches one OSC 133/633 command block explicitly to the pending AI turn (deduplicated, R5, R6).
@@ -1897,7 +1901,7 @@ impl ShelluneView {
         if let Some(latest) = self.ai_history.threads_for_scope(&scope).first() {
             return latest.id.clone();
         }
-        scope
+        self.ai_history.initial_thread(scope)
     }
 
     /// Scope key associated with `conv_id` (falling back to the active workspace scope).
@@ -1993,8 +1997,7 @@ impl ShelluneView {
             });
             field
         });
-        self.ai_panel.pending_delete_thread = None;
-        self.ai_panel.pending_clear = false;
+        self.ai_panel.history_question = None;
         self.ai_inline_focus_pending = Some(field.read(cx).focus_handle().clone());
         self.ai_panel.renaming_thread = Some((conv_id, field));
         cx.notify();
@@ -2023,7 +2026,7 @@ impl ShelluneView {
         if self.ai_panel.draft_conversation.as_deref() == Some(thread_id) {
             self.ai_panel.draft_conversation = None;
             self.ai_panel.context.clear();
-            self.ai_panel.preview_chip = None;
+            self.ai_panel.set_preview_chip(None);
             if let Some(area) = self.ai_panel.prompt.as_ref() {
                 area.update(cx, |area, cx| area.replace_all("", cx));
             }
@@ -2043,7 +2046,7 @@ impl ShelluneView {
         self.ai_sync_composer_draft(&next_conv, cx);
         self.ai_panel.transcript_conversation = Some(next_conv);
         self.ai_panel.jump_to_bottom();
-        if deleted {
+        if deleted && self.ai_history.write_problem().is_none() {
             self.toast(
                 Tone::Positive,
                 copy::ai_for(self.workspace.locale()).toast_thread_deleted,
@@ -2061,11 +2064,20 @@ impl ShelluneView {
             .ai_panel
             .in_chat_find
             .get_or_insert_with(|| {
-                let field = cx.new(|cx| TextField::new(placeholder, cx));
+                let field = cx.new(|cx| {
+                    let mut field = TextField::new(placeholder, cx);
+                    field.set_leading_icon(Icon::Search, cx);
+                    field
+                });
                 cx.observe(&field, |_, _, cx| cx.notify()).detach();
                 field
             })
             .clone();
+        field.update(cx, |field, cx| {
+            field.set_placeholder(placeholder, cx);
+            field.select_all(cx);
+        });
+        self.focus_ai_prompt_pending = false;
         self.ai_panel.in_chat_find_open = true;
         self.ai_inline_focus_pending = Some(field.read(cx).focus_handle().clone());
         cx.notify();
@@ -2076,6 +2088,7 @@ impl ShelluneView {
         self.ai_panel.in_chat_find_open = false;
         self.ai_panel.in_chat_find_active = 0;
         self.ai_panel.in_chat_find_last_query.clear();
+        self.ai_panel.in_chat_find_reveal = false;
         if let Some(field) = self.ai_panel.in_chat_find.as_ref() {
             field.update(cx, |f, cx| f.set_text("", cx));
         }
@@ -2089,20 +2102,11 @@ impl ShelluneView {
             return;
         };
         let conv_id = self.ai_conversation_id();
-        let counts: Vec<usize> = self
+        let total: usize = self
             .ai_history
             .get(&conv_id)
-            .map(|conv| {
-                conv.messages
-                    .iter()
-                    .map(|m| {
-                        let blocks = parse_markdown_cached(&m.content);
-                        count_markdown_find_matches(&blocks, &query)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let total: usize = counts.iter().sum();
+            .map(|conv| conv.messages.iter().map(|m| ai_find_count(m, &query)).sum())
+            .unwrap_or(0);
         if total == 0 {
             self.ai_panel.in_chat_find_active = 0;
             return;
@@ -2115,14 +2119,7 @@ impl ShelluneView {
             (current + total - back) % total
         };
         self.ai_panel.in_chat_find_active = next;
-        let mut cursor = next;
-        for (msg_idx, count) in counts.iter().enumerate() {
-            if cursor < *count {
-                self.ai_panel.scroll.scroll_to_top_of_item(msg_idx);
-                break;
-            }
-            cursor -= *count;
-        }
+        self.ai_panel.in_chat_find_reveal = true;
         cx.notify();
     }
 
@@ -2296,6 +2293,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let area = cx.new(|cx| {
             let mut area = TextArea::new("", metrics.scale(AI_PROMPT_MAX_HEIGHT), cx);
+            area.set_tab_stop(true);
             area.set_placeholder(placeholder, cx);
             area.set_frameless(true, cx);
             area
@@ -2305,12 +2303,21 @@ impl ShelluneView {
             let text = area.read(cx).text();
             let has_text = !text.trim().is_empty();
             let slash_active = text.trim_start().starts_with('/');
-            let mention_active = parse_ai_mention_token(text).is_some();
-            if this.ai_panel.slash_dismissed_text.as_deref() != Some(text) {
+            let prefix = area.read(cx).completion_prefix();
+            let mention_active = prefix.and_then(parse_ai_mention_token).is_some();
+            let suggestion = if slash_active {
+                Some(text)
+            } else if mention_active {
+                prefix
+            } else {
+                None
+            };
+            if this.ai_panel.suggestion_prefix.as_deref() != suggestion {
+                this.ai_panel.suggestion_prefix = suggestion.map(str::to_owned);
                 this.ai_panel.slash_dismissed_text = None;
                 this.ai_panel.slash_highlight = 0;
-            }
-            if this.ai_panel.mention_dismissed_text.as_deref() != Some(text) {
+                this.ai_panel.slash_scroll.set_offset(Default::default());
+                this.ai_panel.slash_scroll.scroll_to_item(0);
                 this.ai_panel.mention_dismissed_text = None;
                 this.ai_panel.reset_mention_navigation();
             }
@@ -2323,6 +2330,7 @@ impl ShelluneView {
             this.ai_panel.prompt_slash_active = slash_active;
             this.ai_panel.prompt_mention_active = mention_active;
             this.ai_panel.prompt_estimated_tokens = prompt_tokens;
+            this.ai_sync_mention_directory(mention_active, cx);
             if send_toggled || slash_changed || mention_changed || tokens_changed {
                 cx.notify();
             }
@@ -2464,11 +2472,14 @@ impl ShelluneView {
 
     /// Closes any drop-down the AI panel opened.
     pub(super) fn drop_ai_pickers(&mut self) {
+        self.ai_panel.sidebar_menu_target = None;
+        self.ai_panel.inspector = None;
         if matches!(
             self.open_picker_kind(),
             Some(
                 PickerKind::AiProvider
                     | PickerKind::AiThread
+                    | PickerKind::AiHistoryActions
                     | PickerKind::AiAttach
                     | PickerKind::AiMore
                     | PickerKind::AiSaveNote(_)
@@ -2489,7 +2500,9 @@ impl ShelluneView {
             return Vec::new();
         };
         let raw = area.read(cx).text();
-        if self.ai_panel.slash_dismissed_text.as_deref() == Some(raw) {
+        if area.read(cx).completion_prefix() != Some(raw)
+            || self.ai_panel.slash_dismissed_text.as_deref() == Some(raw)
+        {
             return Vec::new();
         }
         let trimmed = raw.trim_start();
@@ -2556,702 +2569,22 @@ impl ShelluneView {
                 if let Some(area) = self.ai_panel.prompt.clone() {
                     area.update(cx, |area, cx| area.replace_all("", cx));
                 }
-                self.ai_panel.pending_clear = true;
+                self.ask_history_question(AiHistoryAction::Clear, cx);
             }
         }
         cx.notify();
     }
 
-    /// Searchable `@` multi-context mention candidates for the active AI composer
-    /// (other & current open terminal sessions' recent output, current terminal
-    /// command blocks, Runbook notes when enabled, and desensitized host metadata) (R7).
-    fn ai_mention_matches(&self, cx: &App) -> Vec<AiMentionItem> {
-        let Some(area) = self.ai_panel.prompt.as_ref() else {
-            return Vec::new();
-        };
-        let raw = area.read(cx).text();
-        if self.ai_panel.mention_dismissed_text.as_deref() == Some(raw) {
-            return Vec::new();
-        }
-        let Some(token) = parse_ai_mention_token(raw) else {
-            return Vec::new();
-        };
-        let query = token.query.to_lowercase();
-        let locale = self.workspace.locale();
-        let strings = copy::ai_for(locale);
-        let mention_strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
-        let mut candidates = Vec::new();
-
-        // 1. Open terminal sessions in the current window (other sessions first so
-        //    cross-session referencing from a side panel surfaces peers immediately).
-        let mut session_ids = Vec::new();
-        for tab in self.workspace.layout().tabs() {
-            collect_mention_session_ids(tab.root(), &mut session_ids);
-        }
-        let mut other_sessions = Vec::new();
-        let mut active_sessions = Vec::new();
-        let mut open_host_ids = Vec::new();
-        for sid in session_ids {
-            if self.is_closed(sid) {
-                continue;
-            }
-            let Some(pane) = self.pane_for(sid) else {
-                continue;
-            };
-            let Some(session) = self.workspace.session(sid) else {
-                continue;
-            };
-            let (protocol, host_id) = match session.kind() {
-                SessionKind::Local { .. } => ("local", None),
-                SessionKind::Remote { host } => ("ssh", Some(*host)),
-                SessionKind::Serial { host } => ("serial", Some(*host)),
-                SessionKind::Telnet { host } => ("telnet", Some(*host)),
-                SessionKind::Rdp { host } => ("rdp", Some(*host)),
-                SessionKind::Vnc { host } => ("vnc", Some(*host)),
-            };
-            if let Some(hid) = host_id
-                && !open_host_ids.contains(&hid)
-            {
-                open_host_ids.push(hid);
-            }
-            let title = self.tab_trusted_title(sid);
-            let cwd = pane.read(cx).directory();
-            let is_active = self.active == Some(sid);
-            let badge = if is_active {
-                Some((
-                    mention_strings.mention_badge_current.to_owned(),
-                    Tone::Accent,
-                ))
-            } else {
-                Some((protocol.to_ascii_uppercase(), Tone::Neutral))
-            };
-            let detail = match cwd.as_deref().filter(|d| !d.is_empty()) {
-                Some(dir) => format!("{} · {dir}", mention_strings.mention_session_output_detail),
-                None => mention_strings.mention_session_output_detail.to_owned(),
-            };
-            let haystack = format!(
-                "{title} {protocol} {} terminal session output 终端 会话 输出",
-                cwd.as_deref().unwrap_or("")
-            )
-            .to_lowercase();
-            let entry = (sid, title, badge, detail, haystack);
-            if is_active {
-                active_sessions.push(entry);
-            } else {
-                other_sessions.push(entry);
-            }
-        }
-        for (idx, (sid, title, badge, detail, search_haystack)) in other_sessions
-            .into_iter()
-            .chain(active_sessions)
-            .enumerate()
-        {
-            candidates.push(AiMentionItem {
-                selector: format!("ai.mention.session.{idx}"),
-                category: AiMentionCategory::Session,
-                icon: Icon::Terminal,
-                title,
-                badge,
-                detail: Some(detail),
-                search_haystack,
-                kind: AiMentionKind::SessionOutput(sid),
-            });
-        }
-
-        // 2. Current active terminal's recent OSC 133/633 command blocks.
-        if let Some(pane) = self.active_pane() {
-            let (_, blocks) = pane.read(cx).recent_command_blocks(AI_ATTACH_BLOCKS);
-            for (idx, block) in blocks.rev().enumerate() {
-                let (status, tone) = match block.status {
-                    BlockStatus::Running => (strings.block_running.to_owned(), Tone::Accent),
-                    BlockStatus::Unknown => (strings.block_ended.to_owned(), Tone::Neutral),
-                    BlockStatus::Exited(code) => (
-                        copy::fill(strings.block_exit, &[("code", &code.to_string())]),
-                        if code == 0 {
-                            Tone::Positive
-                        } else {
-                            Tone::Danger
-                        },
-                    ),
-                };
-                let label = block
-                    .command
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .map_or_else(|| format!("#{}", idx + 1), str::to_owned);
-                let detail = block
-                    .duration
-                    .map(block_duration)
-                    .or_else(|| block.cwd.clone());
-                let search_haystack = format!(
-                    "{label} {} {status} command block 命令 命令块",
-                    block.cwd.as_deref().unwrap_or("")
-                )
-                .to_lowercase();
-                candidates.push(AiMentionItem {
-                    selector: format!("ai.mention.block.{idx}"),
-                    category: AiMentionCategory::CommandBlock,
-                    icon: Icon::Play,
-                    title: label,
-                    badge: Some((status, tone)),
-                    detail,
-                    search_haystack,
-                    kind: AiMentionKind::CommandBlock(block.id),
-                });
-            }
-        }
-
-        // 3. Runbook notes (strictly gated on `notes_enabled`).
-        if self.notes_enabled {
-            let mut notes: Vec<&shellune_core::Note> = self.notes.notes().iter().collect();
-            notes.sort_by_key(|note| std::cmp::Reverse(note.updated_unix()));
-            for (idx, note) in notes.into_iter().enumerate() {
-                let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
-                let tags_text = if note.tags().is_empty() {
-                    None
-                } else {
-                    Some(
-                        note.tags()
-                            .iter()
-                            .map(|tag| format!("#{tag}"))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    )
-                };
-                let search_haystack = format!(
-                    "{} {} {scope_label} note runbook 笔记",
-                    note.title(),
-                    tags_text.as_deref().unwrap_or("")
-                )
-                .to_lowercase();
-                candidates.push(AiMentionItem {
-                    selector: format!("ai.mention.note.{idx}"),
-                    category: AiMentionCategory::Note,
-                    icon: Icon::File,
-                    title: note.title().to_owned(),
-                    badge: Some((scope_label, scope_tone)),
-                    detail: tags_text,
-                    search_haystack,
-                    kind: AiMentionKind::Note(note.id()),
-                });
-            }
-        }
-
-        // 4. Desensitized saved host metadata (active/open session hosts first; zero credentials).
-        let (active_host_id, _) = self.active_session_host_and_group();
-        let mut ordered_host_ids = Vec::new();
-        if let Some(hid) = active_host_id {
-            ordered_host_ids.push(hid);
-        }
-        for hid in open_host_ids {
-            if !ordered_host_ids.contains(&hid) {
-                ordered_host_ids.push(hid);
-            }
-        }
-        for record in self.book.connections() {
-            let hid = record.id();
-            if !ordered_host_ids.contains(&hid) {
-                ordered_host_ids.push(hid);
-            }
-        }
-        for (idx, hid) in ordered_host_ids.into_iter().enumerate() {
-            let Some(record) = self.book.connection(hid) else {
-                continue;
-            };
-            let meta = HostMetadataContext::from_connection(&record);
-            let addr_port = match (meta.address.as_deref(), meta.port) {
-                (Some(addr), Some(port)) => format!("{addr}:{port}"),
-                (Some(addr), None) => addr.to_owned(),
-                (None, _) => mention_strings.mention_host_desensitized.to_owned(),
-            };
-            let detail = match meta.group.as_deref() {
-                Some(group) if !group.is_empty() => format!("{addr_port} · {group}"),
-                _ => addr_port.clone(),
-            };
-            let search_haystack = format!(
-                "{} {} {} {} host server 主机",
-                meta.name,
-                meta.protocol,
-                addr_port,
-                meta.group.as_deref().unwrap_or("")
-            )
-            .to_lowercase();
-            candidates.push(AiMentionItem {
-                selector: format!("ai.mention.host.{idx}"),
-                category: AiMentionCategory::Host,
-                icon: Icon::Server,
-                title: meta.name,
-                badge: Some((meta.protocol.to_ascii_uppercase(), Tone::Neutral)),
-                detail: Some(detail),
-                search_haystack,
-                kind: AiMentionKind::HostMetadata(hid),
-            });
-        }
-
-        // 5. `@file` candidates: files from the active session's SFTP/local browser or local cwd (R5).
-        let mut file_idx = 0usize;
-        if let Some(active_sid) = self.active {
-            let active_label = self
-                .workspace
-                .session(active_sid)
-                .map(|s| s.title().to_owned());
-            if let Some(browser) = self.files.browser_in(active_sid, FileSource::Remote)
-                && let Some(dir_path) = browser.path().map(str::to_owned)
-            {
-                for entry in self
-                    .files
-                    .rows(active_sid, FileSource::Remote)
-                    .into_iter()
-                    .filter(|e| e.kind() == FileKind::File)
-                    .take(AI_MENTION_FILE_LIMIT)
-                {
-                    let name = entry.name().to_owned();
-                    let remote_path = join_path(&dir_path, &name);
-                    let search_haystack =
-                        format!("file 文件 {name} {remote_path} sftp").to_lowercase();
-                    candidates.push(AiMentionItem {
-                        selector: format!("ai.mention.file.{file_idx}"),
-                        category: AiMentionCategory::File,
-                        icon: Icon::File,
-                        title: name,
-                        badge: Some(("SFTP".to_owned(), Tone::Accent)),
-                        detail: Some(remote_path.clone()),
-                        search_haystack,
-                        kind: AiMentionKind::File(AiMentionFileTarget::Sftp {
-                            session_id: active_sid,
-                            remote_path,
-                        }),
-                    });
-                    file_idx += 1;
-                }
-            } else if let Some(cwd_path) = self
-                .pane_for(active_sid)
-                .and_then(|pane| pane.read(cx).directory())
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-                && let Ok(read_dir) = std::fs::read_dir(&cwd_path)
-            {
-                let mut local_entries: Vec<(String, PathBuf)> = read_dir
-                    .flatten()
-                    .filter_map(|e| {
-                        let path = e.path();
-                        if !path.is_file() {
-                            return None;
-                        }
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        if name.starts_with('.') && query.is_empty() {
-                            return None;
-                        }
-                        Some((name, path))
-                    })
-                    .collect();
-                local_entries.sort_by(|a, b| a.0.cmp(&b.0));
-                for (name, path) in local_entries.into_iter().take(AI_MENTION_FILE_LIMIT) {
-                    let path_text = path.to_string_lossy().into_owned();
-                    let search_haystack =
-                        format!("file 文件 {name} {path_text} local").to_lowercase();
-                    candidates.push(AiMentionItem {
-                        selector: format!("ai.mention.file.{file_idx}"),
-                        category: AiMentionCategory::File,
-                        icon: Icon::File,
-                        title: name,
-                        badge: Some(("LOCAL".to_owned(), Tone::Neutral)),
-                        detail: Some(path_text),
-                        search_haystack,
-                        kind: AiMentionKind::File(AiMentionFileTarget::Local {
-                            path,
-                            session_label: active_label.clone(),
-                        }),
-                    });
-                    file_idx += 1;
-                }
-            }
-        }
-
-        // 6. `@monitor` structured snapshot candidates for the active monitored session (R5).
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let monitor_sid = self.active.filter(|sid| self.monitor_available_for(*sid));
-        let monitor_scopes: [(MonitorContextKind, &str, &str); 5] = [
-            (
-                MonitorContextKind::Overview,
-                "Overview",
-                "overview cpu mem disk 概览 资源",
-            ),
-            (
-                MonitorContextKind::Processes,
-                "Processes",
-                "processes pid 进程",
-            ),
-            (
-                MonitorContextKind::Ports,
-                "Ports",
-                "ports listen socket 端口",
-            ),
-            (
-                MonitorContextKind::Containers,
-                "Containers",
-                "containers docker podman 容器",
-            ),
-            (
-                MonitorContextKind::Services,
-                "Services",
-                "services systemd 服务",
-            ),
-        ];
-        if let Some(sid) = monitor_sid {
-            let target_label = self.tab_trusted_title(sid);
-            for (idx, (scope, label, kw)) in monitor_scopes.into_iter().enumerate() {
-                let search_haystack =
-                    format!("monitor 监控 {label} {kw} {target_label}").to_lowercase();
-                candidates.push(AiMentionItem {
-                    selector: format!("ai.mention.monitor.{idx}"),
-                    category: AiMentionCategory::Monitor,
-                    icon: Icon::Monitor,
-                    title: format!("{} · {label}", wb.ai_mention_monitor),
-                    badge: Some((target_label.clone(), Tone::Accent)),
-                    detail: None,
-                    search_haystack,
-                    kind: AiMentionKind::Monitor {
-                        session_id: Some(sid),
-                        scope,
-                    },
-                });
-            }
-        } else if !query.is_empty() && ("monitor 监控".contains(&query) || query.starts_with("mon"))
-        {
-            candidates.push(AiMentionItem {
-                selector: "ai.mention.monitor.0".to_owned(),
-                category: AiMentionCategory::Monitor,
-                icon: Icon::Monitor,
-                title: wb.ai_mention_monitor.to_owned(),
-                badge: Some((wb.ext_mcp_status_disconnected.to_owned(), Tone::Warning)),
-                detail: Some(wb.ai_monitor_unavailable.to_owned()),
-                search_haystack: "monitor 监控".to_owned(),
-                kind: AiMentionKind::Monitor {
-                    session_id: None,
-                    scope: MonitorContextKind::Overview,
-                },
-            });
-        }
-
-        // 7. `@snippet` candidates from saved command snippets (R5).
-        for (idx, snippet) in self.snippets.snippets().iter().enumerate() {
-            let folder = snippet.folder().map(ToString::to_string);
-            let first_line = snippet
-                .body()
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("")
-                .to_owned();
-            let search_haystack = format!(
-                "snippet 片段 {} {} {} {}",
-                snippet.name(),
-                snippet.tags().join(" "),
-                folder.as_deref().unwrap_or(""),
-                first_line
-            )
-            .to_lowercase();
-            candidates.push(AiMentionItem {
-                selector: format!("ai.mention.snippet.{idx}"),
-                category: AiMentionCategory::Snippet,
-                icon: Icon::Terminal,
-                title: snippet.name().to_owned(),
-                badge: folder.map(|f| (f, Tone::Neutral)),
-                detail: (!first_line.is_empty()).then_some(first_line),
-                search_haystack,
-                kind: AiMentionKind::Snippet(snippet.id()),
-            });
-        }
-
-        candidates
-            .into_iter()
-            .filter(|item| query.is_empty() || item.search_haystack.contains(&query))
-            .take(AI_MENTION_MAX_ITEMS)
-            .collect()
-    }
-
-    /// Removes the active `@query` token from the AI composer and attaches the
-    /// chosen standard desensitized context chip (R7).
-    fn ai_apply_mention_item(
-        &mut self,
-        item: AiMentionItem,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ensure_ai_prompt_field(cx);
-        if let Some(area) = self.ai_panel.prompt.clone() {
-            let raw = area.read(cx).text().to_owned();
-            if let Some(token) = parse_ai_mention_token(&raw) {
-                let remaining = strip_ai_mention_token(&raw, &token);
-                area.update(cx, |area, cx| area.replace_all(&remaining, cx));
-            }
-            window.focus(area.read(cx).focus_handle());
-        }
-        self.ai_panel.mention_dismissed_text = None;
-        self.ai_panel.reset_mention_navigation();
-        self.ai_panel.prompt_mention_active = false;
-
-        match item.kind {
-            AiMentionKind::SessionOutput(session_id) => {
-                self.ai_attach_session_recent_output(session_id, cx);
-            }
-            AiMentionKind::CommandBlock(id) => {
-                if let Some((block, cwd)) = self.active_pane().and_then(|pane| {
-                    let pane_ref = pane.read(cx);
-                    let cwd = pane_ref.directory();
-                    pane_ref.command_block(id).map(|b| (b, cwd))
-                }) {
-                    let exit_code = match block.status {
-                        BlockStatus::Exited(code) => Some(code),
-                        BlockStatus::Running | BlockStatus::Unknown => None,
-                    };
-                    self.ai_attach_command_block(
-                        CommandBlockContext {
-                            command: block.command,
-                            output: block.output,
-                            exit_code,
-                            cwd: block.cwd.or(cwd),
-                            unredacted: false,
-                        },
-                        cx,
-                    );
-                }
-            }
-            AiMentionKind::Note(note_id) => self.ai_attach_note_inline(note_id, cx),
-            AiMentionKind::HostMetadata(host_id) => {
-                self.ai_attach_host_metadata_by_id(host_id, cx);
-            }
-            AiMentionKind::File(target) => self.ai_attach_file_target(target, cx),
-            AiMentionKind::Monitor { session_id, scope } => {
-                self.ai_attach_monitor_snapshot(session_id, scope, cx);
-            }
-            AiMentionKind::Snippet(snippet_id) => self.ai_attach_snippet(snippet_id, cx),
-        }
-        cx.notify();
-    }
-
-    /// Attaches a local or remote SFTP file as a `ContextChip::File` with binary/size
-    /// validation and default redaction (R5).
     fn ai_attach_file_target(&mut self, target: AiMentionFileTarget, cx: &mut Context<Self>) {
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         match target {
             AiMentionFileTarget::Local {
                 path,
                 session_label,
-            } => {
-                let display = path.to_string_lossy().into_owned();
-                if let Ok(meta) = std::fs::metadata(&path)
-                    && meta.len() > AI_FILE_ATTACH_MAX_BYTES
-                {
-                    self.toast(Tone::Warning, wb.ai_file_too_large, Some(display), cx);
-                    return;
-                }
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        self.attach_file_bytes_to_ai(
-                            display,
-                            FileContextSource::Local,
-                            session_label,
-                            &bytes,
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        self.toast(
-                            Tone::Danger,
-                            self.strings().failed_title,
-                            Some(err.to_string()),
-                            cx,
-                        );
-                    }
-                }
-            }
+            } => self.ai_read_local_file(path, session_label, cx),
             AiMentionFileTarget::Sftp {
                 session_id,
                 remote_path,
-            } => {
-                self.start_remote_ai_file_attach(
-                    session_id,
-                    remote_path,
-                    AI_FILE_ATTACH_MAX_BYTES,
-                    cx,
-                );
-            }
-        }
-    }
-
-    /// Attaches a structured `@monitor` snapshot chip for `session_id` and `scope` (R5).
-    pub(crate) fn ai_attach_monitor_snapshot(
-        &mut self,
-        session_id: Option<SessionId>,
-        scope: MonitorContextKind,
-        cx: &mut Context<Self>,
-    ) {
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let Some(sid) = session_id.filter(|id| self.monitor_available_for(*id)) else {
-            self.toast(Tone::Warning, wb.ai_monitor_unavailable, None, cx);
-            return;
-        };
-        let target = self.tab_trusted_title(sid);
-        let Some(summary_info) = self.build_monitor_context_summary(sid, &target, scope) else {
-            self.toast(Tone::Warning, wb.ai_monitor_unavailable, None, cx);
-            return;
-        };
-        let (summary, captured_at_ms) = summary_info;
-        let conv_id = self.ai_conversation_id();
-        self.ai_sync_composer_draft(&conv_id, cx);
-        let chip = ContextChip::Monitor(MonitorContext {
-            session_label: target,
-            scope,
-            focus: None,
-            captured_at_ms,
-            summary,
-            unredacted: false,
-        });
-        if !self.ai_panel.push_context_chip_dedup(chip) {
-            self.toast(
-                Tone::Info,
-                copy::ai_for(self.workspace.locale()).chip_already_attached,
-                None,
-                cx,
-            );
-        }
-        cx.notify();
-    }
-
-    fn build_monitor_context_summary(
-        &self,
-        session_id: SessionId,
-        target: &str,
-        scope: MonitorContextKind,
-    ) -> Option<(String, Option<u64>)> {
-        let st = self.monitor.get(session_id)?;
-        let captured = st.last_updated_ms;
-        match scope {
-            MonitorContextKind::Overview => {
-                let snap = st.latest_resource.as_ref()?;
-                let mut lines = vec![format!("Target: {target}")];
-                if let Some(cpu) = snap.cpu_percent {
-                    lines.push(format!("CPU: {cpu:.1}%"));
-                }
-                if let Some(mem) = snap.memory.as_ref() {
-                    lines.push(format!(
-                        "Memory: {:.1}% ({} / {})",
-                        mem.usage_percent,
-                        crate::app::monitor::format_bytes(mem.used_bytes),
-                        crate::app::monitor::format_bytes(mem.total_bytes),
-                    ));
-                }
-                if let Some(load) = snap.host.load_avg {
-                    lines.push(format!(
-                        "Load avg: {:.2} {:.2} {:.2}",
-                        load[0], load[1], load[2]
-                    ));
-                }
-                for disk in snap.disks.iter().take(6) {
-                    lines.push(format!(
-                        "Disk {}: {:.1}% ({} / {})",
-                        disk.mount_point,
-                        disk.usage_percent,
-                        crate::app::monitor::format_bytes(disk.used_bytes),
-                        crate::app::monitor::format_bytes(disk.total_bytes),
-                    ));
-                }
-                Some((lines.join("\n"), Some(snap.captured_at_ms)))
-            }
-            MonitorContextKind::Processes => {
-                if st.processes.is_empty() {
-                    return None;
-                }
-                let mut sorted: Vec<_> = st.processes.iter().collect();
-                sorted.sort_by(|a, b| {
-                    b.cpu_percent
-                        .unwrap_or(-1.0)
-                        .total_cmp(&a.cpu_percent.unwrap_or(-1.0))
-                });
-                let mut lines = vec![format!(
-                    "Target: {target} · Top processes ({} total):",
-                    st.processes.len()
-                )];
-                for p in sorted.into_iter().take(15) {
-                    lines.push(format!(
-                        "PID {} ({}) CPU={:.1}% MEM={:.1}% {}",
-                        p.pid,
-                        p.user,
-                        p.cpu_percent.unwrap_or(0.0),
-                        p.mem_percent.unwrap_or(0.0),
-                        p.command_line,
-                    ));
-                }
-                Some((lines.join("\n"), captured))
-            }
-            MonitorContextKind::Ports => {
-                let ports = st.ports.data()?;
-                let mut lines = vec![format!(
-                    "Target: {target} · Listening ports ({}):",
-                    ports.len()
-                )];
-                for p in ports.iter().take(25) {
-                    let proc_str = p
-                        .process_name
-                        .as_deref()
-                        .map(|n| format!(" ({n})"))
-                        .unwrap_or_default();
-                    lines.push(format!(
-                        "{} {}:{} [{}]{proc_str}",
-                        p.protocol.label(),
-                        p.local_address,
-                        p.local_port,
-                        p.state,
-                    ));
-                }
-                Some((lines.join("\n"), captured))
-            }
-            MonitorContextKind::Containers => {
-                let overview = st.container_overview.as_ref()?;
-                let mut lines = vec![format!(
-                    "Target: {target} · {} containers ({}):",
-                    overview.engine.cli_name(),
-                    overview.containers.len()
-                )];
-                for c in overview.containers.iter().take(20) {
-                    let stats = st
-                        .container_runtime
-                        .stats_for(&c.id)
-                        .map(|s| {
-                            format!(
-                                " · CPU={:.1}% MEM={}",
-                                s.cpu_percent.unwrap_or(0.0),
-                                s.mem_usage_text
-                            )
-                        })
-                        .unwrap_or_default();
-                    lines.push(format!(
-                        "{} ({}) [{}] {}{stats}",
-                        c.name, c.image, c.state, c.ports
-                    ));
-                }
-                Some((lines.join("\n"), captured))
-            }
-            MonitorContextKind::Services => {
-                let overview = st.services.data()?;
-                let mut lines = vec![format!(
-                    "Target: {target} · {} services ({}):",
-                    overview.manager.label(),
-                    overview.services.len()
-                )];
-                for svc in overview.services.iter().take(25) {
-                    lines.push(format!(
-                        "{} [{}] {}",
-                        svc.name,
-                        svc.state.label(),
-                        svc.description
-                    ));
-                }
-                Some((lines.join("\n"), captured))
-            }
+            } => self.start_remote_ai_file_attach(session_id, remote_path, cx),
         }
     }
 
@@ -3347,13 +2680,27 @@ impl ShelluneView {
     fn ai_use_example(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_ai_prompt_field(cx);
         if let Some(area) = self.ai_panel.prompt.clone() {
-            area.update(cx, |area, cx| area.replace_all(text, cx));
+            let strings = copy::ai_for(self.workspace.locale());
+            area.update(cx, |area, cx| {
+                let draft = area.text();
+                let examples = [
+                    strings.example_one,
+                    strings.example_two,
+                    strings.example_three,
+                ];
+                if draft.trim().is_empty() || examples.contains(&draft) {
+                    area.replace_all(text, cx);
+                } else if !draft.lines().any(|line| line.trim() == text) {
+                    let separator = if draft.ends_with('\n') { "" } else { "\n" };
+                    area.replace_all(&format!("{draft}{separator}{text}"), cx);
+                }
+            });
             window.focus(area.read(cx).focus_handle());
         }
         cx.notify();
     }
 
-    /// Follows a wheel over the transcript.
+    /// Records a wheel movement so subsequent streaming updates respect the reading position.
     fn ai_note_scroll(&mut self, event: &ScrollWheelEvent, window: &Window) {
         let slack = self.metrics().scale(AI_FOLLOW_SLACK);
         let conversation = self.ai_conversation_id();
@@ -3367,20 +2714,11 @@ impl ShelluneView {
         self.ai_panel.note_user_scroll(next, slack);
     }
 
-    /// Cancels the active streaming AI request for the current conversation (or, if none
-    /// is active in the current conversation, cancels one running elsewhere — preserving
-    /// the Stop action on `ai.streaming_elsewhere.stop`) (R1, R3, R4).
+    /// The composer stop button belongs only to the conversation on screen.
     pub fn ai_cancel_stream(&mut self, cx: &mut Context<Self>) {
         let conv_id = self.ai_conversation_id();
-        let target = if self.ai_panel.is_streaming_conversation(&conv_id) {
-            Some(conv_id)
-        } else {
-            self.ai_panel
-                .other_active_stream(&conv_id)
-                .map(|s| s.conversation_id.clone())
-        };
-        if let Some(target_conv) = target {
-            self.ai_cancel_stream_for(&target_conv, cx);
+        if self.ai_panel.is_streaming_conversation(&conv_id) {
+            self.ai_cancel_stream_for(&conv_id, cx);
         }
     }
 
@@ -3457,12 +2795,14 @@ impl ShelluneView {
         self.ai_panel.last_requests.remove(&conv_id);
         self.ai_panel.transcript_conversation = Some(conv_id);
         self.ai_panel.jump_to_bottom();
-        self.toast(
-            Tone::Positive,
-            copy::ai_for(self.workspace.locale()).toast_history_cleared,
-            None,
-            cx,
-        );
+        if self.ai_history.write_problem().is_none() {
+            self.toast(
+                Tone::Positive,
+                copy::ai_ux::ai_ux_for(self.workspace.locale()).history_cleared_one,
+                None,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -3488,12 +2828,14 @@ impl ShelluneView {
         self.ai_panel.pending_clear_all = false;
         self.ai_panel.transcript_conversation = None;
         self.ai_panel.jump_to_bottom();
-        self.toast(
-            Tone::Positive,
-            copy::ai_for(self.workspace.locale()).toast_history_cleared,
-            None,
-            cx,
-        );
+        if self.ai_history.write_problem().is_none() {
+            self.toast(
+                Tone::Positive,
+                copy::ai_for(self.workspace.locale()).toast_history_cleared,
+                None,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -3526,6 +2868,7 @@ impl ShelluneView {
         }) else {
             return;
         };
+        self.ai_cancel_file_reads(None);
         self.ensure_ai_prompt_field(cx);
         if self.ai_panel.editing_turn.is_none() {
             let current_text = self
@@ -3542,14 +2885,14 @@ impl ShelluneView {
             .turn_contexts
             .get(&(conv_id.clone(), msg_id))
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into();
         if !self.notes_enabled {
             self.ai_panel.strip_note_chips();
         }
-        self.ai_panel.preview_chip = None;
+        self.ai_panel.set_preview_chip(None);
         self.ai_panel.editing_turn = Some((conv_id, msg_idx));
-        self.ai_panel.pending_clear = false;
-        self.ai_panel.pending_delete_thread = None;
+        self.ai_panel.history_question = None;
         self.ai_panel.renaming_thread = None;
         self.ai_panel.slash_dismissed_text = None;
         self.ai_panel.mention_dismissed_text = None;
@@ -3564,13 +2907,14 @@ impl ShelluneView {
     /// Cancels an active Edit & Resend turn and restores the pre-edit composer snapshot (R4).
     pub fn ai_cancel_edit_turn(&mut self, cx: &mut Context<Self>) {
         if self.ai_panel.editing_turn.take().is_some() {
+            self.ai_cancel_file_reads(None);
             let (restored_text, restored_ctx) =
                 self.ai_panel.edit_snapshot.take().unwrap_or_default();
-            self.ai_panel.context = restored_ctx;
+            self.ai_panel.context = restored_ctx.into();
             if !self.notes_enabled {
                 self.ai_panel.strip_note_chips();
             }
-            self.ai_panel.preview_chip = None;
+            self.ai_panel.set_preview_chip(None);
             if let Some(area) = self.ai_panel.prompt.as_ref() {
                 area.update(cx, |area, cx| area.replace_all(&restored_text, cx));
             }
@@ -3681,6 +3025,15 @@ impl ShelluneView {
             return;
         }
         self.ai_sync_composer_draft(&conv_id, cx);
+        if !self.ai_panel.incoming_files.is_empty() {
+            self.toast(
+                Tone::Info,
+                copy::ai_ux::ai_ux_for(self.workspace.locale()).wait_files,
+                None,
+                cx,
+            );
+            return;
+        }
         if !self.notes_enabled {
             self.ai_panel.strip_note_chips();
         }
@@ -3693,7 +3046,7 @@ impl ShelluneView {
         if prompt_text.is_empty() && self.ai_panel.context.is_empty() {
             return;
         }
-        let context = std::mem::take(&mut self.ai_panel.context);
+        let context = self.ai_panel.context.take();
         let scope = self.ai_scope_for_conversation(&conv_id);
         let editing_idx = self
             .ai_panel
@@ -3709,7 +3062,7 @@ impl ShelluneView {
             Ok(()) => {
                 self.ai_panel.editing_turn = None;
                 self.ai_panel.edit_snapshot = None;
-                self.ai_panel.preview_chip = None;
+                self.ai_panel.set_preview_chip(None);
                 self.ai_panel.slash_dismissed_text = None;
                 self.ai_panel.slash_highlight = 0;
                 self.ai_panel.mention_dismissed_text = None;
@@ -3720,7 +3073,7 @@ impl ShelluneView {
                     area.update(cx, |area, cx| area.replace_all("", cx));
                 }
             }
-            Err(context) => self.ai_panel.context = context,
+            Err(context) => self.ai_panel.context = context.into(),
         }
         cx.notify();
     }
@@ -4063,6 +3416,7 @@ impl ShelluneView {
         }
         let scope = conv.effective_scope().to_owned();
         let provider_id = conv.provider_id;
+        let original_title = conv.title.is_none().then(|| conv.display_title()).flatten();
         let tail: Vec<AiHistoryMessage> = conv.messages[split_idx..].to_vec();
         let now = now_unix();
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
@@ -4087,17 +3441,19 @@ impl ShelluneView {
                 compacted.push(msg);
             }
         }
-        self.ai_history.clear_conversation_messages(conv_id, now);
+        self.ai_history.update(|book| {
+            book.clear_conversation_messages(conv_id, now);
+            if let Some(title) = original_title {
+                // Without a title all compacted threads would share the same
+                // summary prefix in the history list.
+                book.rename_thread(conv_id, title);
+            }
+            for msg in compacted {
+                book.push_message_in_scope(conv_id, Some(scope.clone()), provider_id, msg);
+            }
+        });
         self.ai_panel.turn_contexts.retain(|(c, _), _| c != conv_id);
         self.ai_auto_compact_attempted.remove(conv_id);
-        for msg in compacted {
-            self.ai_history.push_message_in_scope(
-                conv_id.to_owned(),
-                Some(scope.clone()),
-                provider_id,
-                msg,
-            );
-        }
         self.toast(
             Tone::Positive,
             wb.ai_summarize_compact_done.to_owned(),
@@ -4163,115 +3519,63 @@ impl ShelluneView {
 
         // Chip-only turns keep `content` empty so subsequent turns never inject
         // synthetic chip summary labels into `User request:` (R4).
-        let stored_user_text = prompt_text.clone();
-
         let redact = self.ai_redact_context();
-        let history: Vec<ChatMessage> = match mode {
-            AiDispatchMode::NewTurn => {
-                let history = build_chat_history(
-                    self.ai_history.get(&conv_id),
-                    None,
-                    &self.ai_panel.turn_contexts,
-                    redact,
-                );
-                self.ai_history.push_message_in_scope(
-                    conv_id.clone(),
+        let history: Vec<ChatMessage> = self.ai_history.update(|book| {
+            match mode {
+                AiDispatchMode::Regenerate { truncate_from }
+                | AiDispatchMode::EditTurn { truncate_from } => {
+                    if let Some(id) = book
+                        .get(&conv_id)
+                        .and_then(|thread| thread.message_id_at(truncate_from))
+                    {
+                        book.truncate_from(&conv_id, truncate_from);
+                        self.ai_panel.prune_turn_metadata(&conv_id, id);
+                    }
+                }
+                AiDispatchMode::Retry => {
+                    book.pop_trailing_cancelled_assistant(&conv_id);
+                }
+                AiDispatchMode::NewTurn => {}
+            }
+            let thread = book.get(&conv_id);
+            let trailing_user = thread.and_then(|thread| {
+                let (last, prior) = thread.messages.split_last()?;
+                if last.role != AiMessageRole::User {
+                    return None;
+                }
+                match mode {
+                    AiDispatchMode::Regenerate { .. } => Some(prior.len()),
+                    AiDispatchMode::Retry if last.content == prompt_text => Some(prior.len()),
+                    _ => None,
+                }
+            });
+            let history =
+                build_chat_history(thread, trailing_user, &self.ai_panel.turn_contexts, redact);
+            let message = AiHistoryMessage::user(prompt_text.clone(), now_unix())
+                .with_context_labels(context_labels);
+            if matches!(
+                mode,
+                AiDispatchMode::Regenerate { .. } | AiDispatchMode::Retry
+            ) {
+                book.ensure_last_user_turn(
+                    &conv_id,
                     Some(scope.clone()),
                     Some(provider.id()),
-                    AiHistoryMessage::user(stored_user_text, now_unix())
-                        .with_context_labels(context_labels),
+                    message,
                 );
-                history
-            }
-            AiDispatchMode::EditTurn { truncate_from } => {
-                let prune_from_id = self
-                    .ai_history
-                    .get(&conv_id)
-                    .and_then(|c| c.message_id_at(truncate_from))
-                    .unwrap_or(0);
-                self.ai_history.truncate_from(&conv_id, truncate_from);
-                self.ai_panel.prune_turn_metadata(&conv_id, prune_from_id);
-                let history = build_chat_history(
-                    self.ai_history.get(&conv_id),
-                    None,
-                    &self.ai_panel.turn_contexts,
-                    redact,
-                );
-                self.ai_history.push_message_in_scope(
-                    conv_id.clone(),
+            } else {
+                book.push_message_in_scope(
+                    &conv_id,
                     Some(scope.clone()),
                     Some(provider.id()),
-                    AiHistoryMessage::user(stored_user_text, now_unix())
-                        .with_context_labels(context_labels),
+                    message,
                 );
-                history
             }
-            AiDispatchMode::Regenerate { truncate_from } => {
-                let prune_from_id = self
-                    .ai_history
-                    .get(&conv_id)
-                    .and_then(|c| c.message_id_at(truncate_from))
-                    .unwrap_or(0);
-                self.ai_history.truncate_from(&conv_id, truncate_from);
-                self.ai_panel.prune_turn_metadata(&conv_id, prune_from_id);
-                let trailing_user_idx = self.ai_history.get(&conv_id).and_then(|conv| {
-                    conv.messages
-                        .last()
-                        .filter(|msg| msg.role == AiMessageRole::User)
-                        .map(|_| conv.messages.len() - 1)
-                });
-                let history = build_chat_history(
-                    self.ai_history.get(&conv_id),
-                    trailing_user_idx,
-                    &self.ai_panel.turn_contexts,
-                    redact,
-                );
-                self.ai_history.ensure_last_user_turn(
-                    conv_id.clone(),
-                    Some(scope.clone()),
-                    Some(provider.id()),
-                    AiHistoryMessage::user(stored_user_text, now_unix())
-                        .with_context_labels(context_labels),
-                );
-                history
-            }
-            AiDispatchMode::Retry => {
-                let _ = self.ai_history.pop_trailing_cancelled_assistant(&conv_id);
-                let trailing_matching_user = self.ai_history.get(&conv_id).and_then(|conv| {
-                    conv.messages
-                        .last()
-                        .filter(|msg| {
-                            msg.role == AiMessageRole::User && msg.content == stored_user_text
-                        })
-                        .map(|_| conv.messages.len() - 1)
-                });
-                let history = build_chat_history(
-                    self.ai_history.get(&conv_id),
-                    trailing_matching_user,
-                    &self.ai_panel.turn_contexts,
-                    redact,
-                );
-                self.ai_history.ensure_last_user_turn(
-                    conv_id.clone(),
-                    Some(scope.clone()),
-                    Some(provider.id()),
-                    AiHistoryMessage::user(stored_user_text, now_unix())
-                        .with_context_labels(context_labels),
-                );
-                history
-            }
-        };
-
-        // Persist conversation-level model & assistant_mode bindings once the thread is on disk (R2, R3).
+            book.set_conversation_model(&conv_id, Some(provider.id()), Some(model_name.clone()));
+            book.set_conversation_assistant_mode(&conv_id, Some(assistant_mode));
+            history
+        });
         self.ai_panel.draft_threads.remove(&conv_id);
-        let _ = self.ai_history.set_conversation_model(
-            &conv_id,
-            Some(provider.id()),
-            Some(model_name.clone()),
-        );
-        let _ = self
-            .ai_history
-            .set_conversation_assistant_mode(&conv_id, Some(assistant_mode));
 
         // Key turn_contexts by stable message_id (safe across >200-message pruning, R4).
         if !context.is_empty()
@@ -4298,10 +3602,9 @@ impl ShelluneView {
                 failure_kind: None,
             },
         );
-        self.ai_panel.pending_clear = false;
-        self.ai_panel.pending_delete_thread = None;
+        self.ai_panel.history_question = None;
         self.ai_panel.renaming_thread = None;
-        self.ai_panel.preview_chip = None;
+        self.ai_panel.set_preview_chip(None);
         self.drop_ai_pickers();
         self.ai_panel.transcript_conversation = Some(conv_id.clone());
         self.ai_panel.jump_to_bottom();
@@ -6390,6 +5693,7 @@ impl ShelluneView {
         sftp_write_preview: Option<SftpWritePreview>,
         cx: &mut Context<Self>,
     ) {
+        self.ai_prepare_split_review(conv_id);
         let deny_placeholder =
             copy::ai_for(self.workspace.locale()).approval_deny_reason_placeholder;
         let deny_reason = cx.new(|cx| TextField::new(deny_placeholder, cx));
@@ -6407,6 +5711,8 @@ impl ShelluneView {
             stream.current_approval = Some(AiPendingToolApproval {
                 input_revision,
                 session_tag,
+                body_scroll: gpui::ScrollHandle::new(),
+                body_focus: cx.focus_handle().tab_stop(false),
                 review_focus: cx.focus_handle().tab_stop(false),
                 deny_focus: cx.focus_handle().tab_stop(true),
                 editing: false,
@@ -6812,6 +6118,7 @@ impl ShelluneView {
                 card.context = context;
                 card.risk = risk;
                 card.recheck = Some(updated.full_content().to_owned());
+                card.body_scroll.set_offset(Default::default());
                 card.expanded = true;
                 card.options_open = false;
                 card.editing = false;
@@ -7433,12 +6740,7 @@ impl ShelluneView {
         let redacted = already_redacted || scrubbed_result.redacted;
         let result_summary = Some(truncate_tool_summary(&scrubbed_result.text));
         if let Some(stream) = self.ai_panel.streams.get_mut(conv_id) {
-            let plan_status = match status {
-                "ok" => AiPlanStepStatus::Completed,
-                "denied" | AI_TOOL_STATUS_POLICY_DENIED => AiPlanStepStatus::Denied,
-                "cancelled" | "skipped" => AiPlanStepStatus::Skipped,
-                _ => AiPlanStepStatus::Failed,
-            };
+            let plan_status = activity::plan_status(status);
             stream.set_plan_step_status(&call.id, plan_status, result_summary.clone());
             stream.running_tool = None;
             stream.tool_records.push(AiStoredToolRecord {
@@ -7720,6 +7022,12 @@ impl ShelluneView {
                     && let Some(item) = batch.items.get_mut(idx)
                     && item.payload_editor.entity_id() == area.entity_id()
                 {
+                    let original = item.operation.full_content();
+                    if item.edited.as_deref().unwrap_or(original) == updated_text {
+                        return;
+                    }
+                    item.edited =
+                        (original != updated_text).then(|| Arc::from(updated_text.as_str()));
                     if item
                         .recheck
                         .as_ref()
@@ -7742,11 +7050,13 @@ impl ShelluneView {
                 sftp_write_preview: preview,
                 sftp_write_diff: diff,
                 payload_editor: editor,
+                edited: None,
                 approved: true,
                 recheck: None,
                 session_tag,
             });
         }
+        self.ai_prepare_split_review(conv_id);
         let deny_placeholder =
             copy::ai_for(self.workspace.locale()).approval_deny_reason_placeholder;
         let deny_reason = cx.new(|cx| TextField::new(deny_placeholder, cx));
@@ -7763,6 +7073,9 @@ impl ShelluneView {
                 selected_index: 0,
                 editing: false,
                 expanded: false,
+                files_scroll: gpui::ScrollHandle::new(),
+                body_scroll: gpui::ScrollHandle::new(),
+                file_focus: cx.focus_handle().tab_stop(true),
                 review_focus: cx.focus_handle().tab_stop(false),
                 deny_focus: cx.focus_handle().tab_stop(true),
                 deny_reason,
@@ -7837,6 +7150,8 @@ impl ShelluneView {
                 .and_then(|s| s.current_multi_file_approval.as_mut())
             {
                 batch.selected_index = idx;
+                batch.files_scroll.scroll_to_item(idx);
+                batch.body_scroll.set_offset(Default::default());
                 batch.editing = false;
                 batch.expanded = true;
                 if let Some(item) = batch.items.get_mut(idx) {
@@ -7859,7 +7174,7 @@ impl ShelluneView {
         };
         let dur = batch.started_at.elapsed().as_millis() as u64;
         let all_user_rejected = !batch.items.is_empty() && batch.items.iter().all(|i| !i.approved);
-        let mut to_execute: Vec<(AiToolCall, ApprovalOperation, Option<String>)> = Vec::new();
+        let mut to_execute = VecDeque::new();
 
         for (item, (approved, final_op, decision)) in batch.items.into_iter().zip(evaluated) {
             let target = Some(ai_operation_target_label(&final_op));
@@ -7917,7 +7232,12 @@ impl ShelluneView {
                 }
                 continue;
             }
-            to_execute.push((item.call, final_op, input_summary));
+            to_execute.push_back(ApprovedFile {
+                call: item.call,
+                operation: final_op,
+                input_summary,
+                session_tag: item.session_tag,
+            });
         }
 
         if to_execute.is_empty() {
@@ -7933,43 +7253,73 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        self.ai_execute_multi_file_queue(conv_id.to_owned(), to_execute.into(), cx);
+        self.ai_execute_multi_file_queue(conv_id.to_owned(), to_execute, cx);
     }
 
     fn ai_execute_multi_file_queue(
         &mut self,
         conv_id: String,
-        mut queue: VecDeque<(AiToolCall, ApprovalOperation, Option<String>)>,
+        mut queue: VecDeque<ApprovedFile>,
         cx: &mut Context<Self>,
     ) {
-        let cancel_requested = self
-            .ai_panel
-            .streams
-            .get(&conv_id)
-            .is_some_and(|s| s.cancel_remaining_requested);
-        if cancel_requested {
+        let Some(stream) = self.ai_panel.streams.get(&conv_id) else {
+            return;
+        };
+        let cancelled = stream.cancel_remaining_requested
+            || stream.cancel.load(std::sync::atomic::Ordering::Acquire);
+        // The next operation may start much later than the click. A reconnect
+        // preserves the session ID while replacing its SFTP transport.
+        let stop = if cancelled {
+            Some("Skipped because remaining steps were cancelled.")
+        } else if let Some(next) = queue.front() {
+            let current = next
+                .operation
+                .session_id()
+                .and_then(|sid| self.internal_tool_preflight_terminal(sid, cx).ok())
+                .and_then(|info| info.session_tag);
+            if current.is_none() || current != next.session_tag {
+                Some(copy::tool_policy_ux::tool_policy_for(self.workspace.locale()).approval_stale)
+            } else if matches!(
+                self.tool_policy().decide("sftp_write_file", None, true),
+                PolicyDecision::Deny(_)
+            ) {
+                Some(copy::workbench_ux::workbench_ux_for(self.workspace.locale()).ai_diff_revoked)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(reason) = stop {
+            if !cancelled {
+                self.toast(Tone::Warning, reason, None, cx);
+            }
             if let Some(stream) = self.ai_panel.streams.get_mut(&conv_id) {
-                for (call, op, input_summary) in queue {
+                for ApprovedFile {
+                    call,
+                    operation,
+                    input_summary,
+                    ..
+                } in queue
+                {
                     stream.set_plan_step_status(
                         &call.id,
                         AiPlanStepStatus::Skipped,
-                        Some("Cancelled remaining steps".to_owned()),
+                        Some(reason.to_owned()),
                     );
                     stream.tool_records.push(AiStoredToolRecord {
                         tool_name: call.name.clone(),
-                        target: Some(ai_operation_target_label(&op)),
+                        target: Some(ai_operation_target_label(&operation)),
                         status: "skipped".to_owned(),
                         input_summary,
-                        result_summary: Some(
-                            "Skipped because remaining steps were cancelled.".to_owned(),
-                        ),
+                        result_summary: Some(reason.to_owned()),
                         redacted: false,
                         duration_ms: Some(0),
                     });
                     stream.wire_messages.push(ChatMessage::tool_result(
                         call.id,
                         Some(call.name),
-                        "Skipped: user cancelled remaining execution plan steps.".to_owned(),
+                        reason.to_owned(),
                         true,
                     ));
                 }
@@ -7978,7 +7328,13 @@ impl ShelluneView {
             self.ai_finalize_stream(&conv_id, false, cx);
             return;
         }
-        let Some((call, op, input_summary)) = queue.pop_front() else {
+        let Some(ApprovedFile {
+            call,
+            operation: op,
+            input_summary,
+            ..
+        }) = queue.pop_front()
+        else {
             self.ai_process_next_tool_call(&conv_id, cx);
             cx.notify();
             return;
@@ -8294,503 +7650,14 @@ impl ShelluneView {
                 if query.is_empty() {
                     return true;
                 }
-                if conv
-                    .display_title()
+                conv.display_title()
                     .is_some_and(|t| contains_ascii_case_insensitive(&t, query))
-                {
-                    return true;
-                }
-                conv.messages
-                    .iter()
-                    .any(|m| contains_ascii_case_insensitive(&m.content, query))
+                    || contains_ascii_case_insensitive(&self.ai_scope_display_label(scope), query)
+                    || self.ai_panel.sidebar_matches.contains_key(&conv.id)
             })
             .collect();
         threads.sort_by_key(|a| std::cmp::Reverse(a.updated_unix));
         threads
-    }
-
-    /// Collapsible cross-scope conversation sidebar for the full-screen Chat workspace (R3, R4).
-    fn ai_fullscreen_sidebar(&mut self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let strings = copy::ai_for(locale);
-        let active_conv_id = self.ai_conversation_id();
-        let search_placeholder = strings.sidebar_search_short;
-        let search_field = self
-            .ai_panel
-            .sidebar_search
-            .get_or_insert_with(|| {
-                let field = cx.new(|cx| TextField::new(search_placeholder, cx));
-                cx.observe(&field, |_, _, cx| cx.notify()).detach();
-                field
-            })
-            .clone();
-        let query = search_field.read(cx).text().trim().to_ascii_lowercase();
-        let scope_filter = self.ai_panel.sidebar_scope;
-        let threads = self.ai_sidebar_threads(&query, scope_filter);
-
-        let new_hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.5);
-        let new_chat_button = div()
-            .id("ai.sidebar.new")
-            .debug_selector(|| "ai.sidebar.new".to_owned())
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .justify_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .h(metrics.control_height())
-            .px(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::ACCENT_TINT))
-            .border_1()
-            .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.25))
-            .text_size(metrics.label_size())
-            .font_weight(metrics.medium_weight())
-            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-            .cursor_pointer()
-            .hover(move |style| style.border_color(new_hover_border))
-            .tooltip(components::tooltip(strings.new_conversation))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                let _ = this.ai_new_thread(cx);
-                if as_drawer {
-                    this.ai_panel.sidebar_drawer_open = false;
-                }
-            }))
-            .child(
-                icons::icon(
-                    Icon::Plus,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::ACCENT_ON_TINT),
-                )
-                .flex_none(),
-            )
-            .child(div().min_w_0().truncate().child(strings.new_conversation));
-
-        let collapse_button = components::icon_only_button(Icon::Sidebar, metrics)
-            .flex_none()
-            .id("ai.fullscreen.sidebar.toggle")
-            .debug_selector(|| "ai.fullscreen.sidebar.toggle".to_owned())
-            .tooltip(components::tooltip(strings.sidebar_collapse))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                if as_drawer {
-                    this.ai_panel.sidebar_drawer_open = false;
-                } else {
-                    this.ai_panel.sidebar_open = false;
-                }
-                cx.notify();
-            }));
-
-        let hover_seg_text = theme::swatch(palette::TEXT_PRIMARY);
-        let mut scope_pills = components::segmented(metrics)
-            .w_full()
-            .flex_nowrap()
-            .debug_selector(|| "ai.sidebar.scopes".to_owned());
-        let ux = copy::ai_ux::ai_ux_for(locale);
-        // Each filter says what it holds, since "Temp" and "Global" are not
-        // self-explanatory (R12).
-        for (filter, label, hint, sel) in [
-            (
-                AiScopeFilter::All,
-                strings.scope_all,
-                ux.scope_all_hint,
-                "ai.sidebar.scope.all",
-            ),
-            (
-                AiScopeFilter::Global,
-                strings.scope_global,
-                ux.scope_global_hint,
-                "ai.sidebar.scope.global",
-            ),
-            (
-                AiScopeFilter::Hosts,
-                strings.scope_hosts,
-                ux.scope_hosts_hint,
-                "ai.sidebar.scope.hosts",
-            ),
-            (
-                AiScopeFilter::Sessions,
-                strings.scope_sessions_short,
-                ux.scope_sessions_hint,
-                "ai.sidebar.scope.sessions",
-            ),
-        ] {
-            let active = scope_filter == filter;
-            let seg = div()
-                .id(sel)
-                .debug_selector(move || sel.to_owned())
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .justify_center()
-                .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::SMALL))
-                .text_size(metrics.caption_size())
-                .cursor_pointer()
-                .tooltip(components::tooltip(hint))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_panel.sidebar_scope = filter;
-                    cx.notify();
-                }))
-                .child(div().min_w_0().truncate().child(label));
-            let seg = if active {
-                seg.bg(theme::swatch(palette::SEGMENT_THUMB))
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .font_weight(metrics.medium_weight())
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .elevation(Elevation::Raised)
-            } else {
-                seg.text_color(theme::swatch(palette::TEXT_MUTED))
-                    .border_1()
-                    .border_color(theme::clear())
-                    .hover(move |style| style.text_color(hover_seg_text))
-            };
-            scope_pills = scope_pills.child(seg);
-        }
-
-        let now = now_unix();
-        let hover_bg = theme::swatch(palette::SURFACE_HOVER);
-        let action_hover_bg = theme::swatch(palette::SURFACE_HOVER);
-        let action_hover_ink = theme::swatch(palette::TEXT_PRIMARY);
-        let delete_hover_ink = theme::swatch(palette::DANGER);
-        let action_size = metrics.scale(AI_SIDEBAR_ROW_ACTION_SIZE);
-        let mut list = div()
-            .id("ai.sidebar.list")
-            .debug_selector(|| "ai.sidebar.list".to_owned())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.ai_panel.sidebar_scroll)
-            .gap(metrics.scale(spacing::HALF));
-
-        if threads.is_empty() {
-            // An empty list says why and, when nothing is searched for, offers the way
-            // to start; a search with no match only says so (R12).
-            let searching = !query.is_empty();
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::LOOSE))
-                    .debug_selector(|| "ai.sidebar.empty".to_owned())
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .whitespace_normal()
-                            .child(if searching {
-                                strings.sidebar_empty_search
-                            } else {
-                                strings.sidebar_empty
-                            }),
-                    )
-                    .when(!searching, |empty| {
-                        empty
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .whitespace_normal()
-                                    .child(ux.sidebar_empty_hint),
-                            )
-                            .child(
-                                components::icon_label_button_sized(
-                                    Icon::Plus,
-                                    strings.new_conversation,
-                                    Variant::Secondary,
-                                    ButtonSize::Compact,
-                                    metrics,
-                                )
-                                .flex_none()
-                                .max_w_full()
-                                .id("ai.sidebar.empty.new")
-                                .debug_selector(|| "ai.sidebar.empty.new".to_owned())
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
-                                        let _ = this.ai_new_thread(cx);
-                                        if as_drawer {
-                                            this.ai_panel.sidebar_drawer_open = false;
-                                        }
-                                    },
-                                )),
-                            )
-                    }),
-            );
-        } else {
-            // Newest first, under Today, Yesterday, Previous 7 days and Earlier by the
-            // local day each was last updated; a search's matches are sectioned the
-            // same way, and a section with nothing in it is left out (R12).
-            let updated: Vec<u64> = threads.iter().map(|conv| conv.updated_unix).collect();
-            let today = copy::ai_ux::local_day_number(now);
-            let mut headings = ai_history_sections(&updated, today, copy::ai_ux::local_day_number)
-                .into_iter()
-                .map(|(group, rows)| (rows.start, group))
-                .peekable();
-            for (idx, conv) in threads.into_iter().enumerate() {
-                if let Some(&(start, group)) = headings.peek()
-                    && start == idx
-                {
-                    headings.next();
-                    let key = group.key();
-                    list = list.child(
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .min_w_0()
-                            .px(metrics.scale(spacing::TIGHT))
-                            .pt(metrics.scale(if idx == 0 {
-                                spacing::HALF
-                            } else {
-                                spacing::TIGHT
-                            }))
-                            .text_size(metrics.caption_size())
-                            .font_weight(metrics.medium_weight())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .truncate()
-                            .debug_selector(move || format!("ai.sidebar.group.{key}"))
-                            .child(group.heading(locale)),
-                    );
-                }
-                let tid = conv.id.clone();
-                let rename_tid = tid.clone();
-                let delete_tid = tid.clone();
-                let is_active = tid == active_conv_id;
-                let is_streaming = self.ai_panel.is_streaming_conversation(&tid);
-                let row_group = SharedString::from(format!("ai-sidebar-row-{idx}"));
-                let title = conv
-                    .display_title()
-                    .unwrap_or_else(|| strings.new_chat.to_owned());
-                let scope_label = self.ai_scope_display_label(conv.effective_scope());
-                let msg_count = conv.messages.len().to_string();
-                let meta = if conv.updated_unix > 0 {
-                    format!(
-                        "{scope_label} · {} · {}",
-                        copy::fill(strings.thread_message_count, &[("count", &msg_count)]),
-                        copy::relative_time(conv.updated_unix, now, locale)
-                    )
-                } else {
-                    scope_label
-                };
-                let title_ink = if is_active {
-                    theme::swatch(palette::ACCENT_ON_TINT)
-                } else {
-                    theme::swatch(palette::TEXT_PRIMARY)
-                };
-                let meta_ink = if is_active {
-                    theme::faded(theme::swatch(palette::ACCENT_ON_TINT), 0.78)
-                } else {
-                    theme::swatch(palette::TEXT_MUTED)
-                };
-
-                let row_actions = div()
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .px(metrics.scale(spacing::HALF))
-                    .rounded(px(radius::SMALL))
-                    .bg(theme::swatch(palette::RAISED))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .opacity(0.0)
-                    .group_hover(row_group.clone(), |style| style.opacity(1.0))
-                    .child(
-                        div()
-                            .id(("ai.sidebar.item.rename", idx))
-                            .debug_selector(move || format!("ai.sidebar.item.{idx}.rename"))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(action_size)
-                            .rounded(px(radius::SMALL))
-                            .cursor_pointer()
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .hover(move |style| {
-                                style.bg(action_hover_bg).text_color(action_hover_ink)
-                            })
-                            .tooltip(components::tooltip(strings.rename_thread))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.ai_select_thread(rename_tid.clone(), cx);
-                                this.ai_start_rename_thread(cx);
-                                if as_drawer {
-                                    this.ai_panel.sidebar_drawer_open = false;
-                                }
-                            }))
-                            .child(icons::icon(
-                                Icon::Pencil,
-                                metrics.small_icon_size(),
-                                theme::swatch(palette::TEXT_MUTED),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id(("ai.sidebar.item.delete", idx))
-                            .debug_selector(move || format!("ai.sidebar.item.{idx}.delete"))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(action_size)
-                            .rounded(px(radius::SMALL))
-                            .cursor_pointer()
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .hover(move |style| {
-                                style.bg(action_hover_bg).text_color(delete_hover_ink)
-                            })
-                            .tooltip(components::tooltip(strings.delete_thread))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.ai_select_thread(delete_tid.clone(), cx);
-                                this.ai_panel.pending_delete_thread = Some(delete_tid.clone());
-                                this.ai_panel.renaming_thread = None;
-                                this.ai_panel.pending_clear = false;
-                                if as_drawer {
-                                    this.ai_panel.sidebar_drawer_open = false;
-                                }
-                                cx.notify();
-                            }))
-                            .child(icons::icon(
-                                Icon::Trash,
-                                metrics.small_icon_size(),
-                                theme::swatch(palette::TEXT_MUTED),
-                            )),
-                    );
-
-                list = list.child(
-                    div()
-                        .id(("ai.sidebar.item", idx))
-                        .debug_selector(move || format!("ai.sidebar.item.{idx}"))
-                        .group(row_group)
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HALF))
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::NARROW))
-                        .rounded(px(radius::MEDIUM))
-                        .cursor_pointer()
-                        .when(is_active, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
-                        .when(!is_active, |row| row.hover(move |style| style.bg(hover_bg)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.ai_select_thread(tid.clone(), cx);
-                            if as_drawer {
-                                this.ai_panel.sidebar_drawer_open = false;
-                            }
-                        }))
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .gap(metrics.scale(spacing::HALF))
-                                .w_full()
-                                .min_w_0()
-                                .when(is_streaming, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .size(metrics.scale(AI_STREAM_DOT_SIZE))
-                                            .rounded_full()
-                                            .bg(theme::swatch(palette::ACCENT))
-                                            .debug_selector(move || {
-                                                format!("ai.sidebar.item.{idx}.streaming")
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(metrics.label_size())
-                                        .font_weight(if is_active {
-                                            metrics.medium_weight()
-                                        } else {
-                                            metrics.body_weight()
-                                        })
-                                        .text_color(title_ink)
-                                        .child(SharedString::from(title)),
-                                )
-                                .child(row_actions),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(meta_ink)
-                                .child(SharedString::from(meta)),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(metrics.scale(AI_SIDEBAR_WIDTH))
-            .h_full()
-            .min_h_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(if as_drawer {
-                spacing::SNUG
-            } else {
-                spacing::TIGHT
-            }))
-            .when(as_drawer, |bar| {
-                bar.bg(theme::swatch(palette::OVERLAY))
-                    .border_r_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .rounded_r(px(radius::XLARGE))
-                    .elevation(Elevation::Overlay)
-            })
-            .when(!as_drawer, |bar| bar.bg(theme::swatch(palette::CHROME)))
-            .debug_selector(|| "ai.sidebar".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .w_full()
-                    .min_w_0()
-                    .child(new_chat_button)
-                    .child(collapse_button),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(|| "ai.sidebar.search".to_owned())
-                    .child(search_field),
-            )
-            .child(scope_pills)
-            .child(list)
     }
 
     /// Human-readable scope label for sidebar rows (resolving host names when saved).
@@ -8810,7 +7677,9 @@ impl ShelluneView {
         if scope.starts_with("session:") {
             return strings.scope_badge_session.to_owned();
         }
-        scope.to_owned()
+        copy::ai_ux::ai_ux_for(self.workspace.locale())
+            .history_legacy
+            .to_owned()
     }
 
     /// Renders the Built-in AI Assistant session right-side docked panel (`SessionSidePanel::Ai`).
@@ -8912,6 +7781,14 @@ impl ShelluneView {
         }
         self.ai_panel
             .sync_transcript(&conv_id, metrics.scale(AI_FOLLOW_SLACK));
+        if self
+            .ai_panel
+            .history_question
+            .as_ref()
+            .is_some_and(|q| !self.history_question_current(&conv_id, q))
+        {
+            self.ai_panel.history_question = None;
+        }
         let in_chat_find_query = self.ai_in_chat_find_query(cx);
         let messages = self
             .ai_history
@@ -8938,14 +7815,21 @@ impl ShelluneView {
                         .prompt
                         .as_ref()
                         .is_some_and(|area| area.read(cx).focus_handle().is_focused(window))
-                    && let Some(pending) = this
+                    && let Some(deny) = this
                         .ai_panel
                         .streams
                         .get(&this.ai_conversation_id())
-                        .and_then(|s| s.current_approval.as_ref())
+                        .and_then(|s| {
+                            s.current_multi_file_approval
+                                .as_ref()
+                                .map(|batch| &batch.deny_focus)
+                                .or_else(|| {
+                                    s.current_approval.as_ref().map(|card| &card.deny_focus)
+                                })
+                        })
                 {
                     cx.stop_propagation();
-                    window.focus(&pending.deny_focus);
+                    window.focus(deny);
                     return;
                 }
                 if event.keystroke.key == "f" && m.number_of_modifiers() == 1 && m.secondary() {
@@ -8966,17 +7850,12 @@ impl ShelluneView {
             let query_str = in_chat_find_query.as_deref().unwrap_or("");
             if query_str != self.ai_panel.in_chat_find_last_query {
                 self.ai_panel.in_chat_find_last_query = query_str.to_owned();
+                self.ai_panel.in_chat_find_reveal = !query_str.is_empty();
                 self.ai_panel.in_chat_find_active = 0;
             }
             let total_matches: usize = match in_chat_find_query.as_deref() {
                 Some(q) => {
-                    find_msg_counts = messages
-                        .iter()
-                        .map(|m| {
-                            let blocks = parse_markdown_cached(&m.content);
-                            count_markdown_find_matches(&blocks, q)
-                        })
-                        .collect();
+                    find_msg_counts = messages.iter().map(|m| ai_find_count(m, q)).collect();
                     find_msg_counts.iter().sum()
                 }
                 None => 0,
@@ -9000,14 +7879,9 @@ impl ShelluneView {
         {
             banners.push(self.ai_thread_rename_bar(rename_field.clone(), cx));
         }
-        if self.ai_panel.pending_delete_thread.as_deref() == Some(conv_id.as_str()) {
-            banners.push(self.ai_thread_delete_confirm_bar(&conv_id, cx));
+        if let Some(question) = self.ai_panel.history_question.as_ref() {
+            banners.push(self.history_question_bar(question, cx));
         }
-        if self.ai_panel.pending_clear && !messages.is_empty() {
-            banners.push(self.ai_clear_confirm_bar(cx));
-        }
-
-        // Gentle non-blocking notice when a conversation's persisted provider/model was removed (R2).
         if let Some(notice) = fallback_notice {
             banners.push(
                 components::callout_frame(Tone::Info, "ai.model_fallback", metrics)
@@ -9090,28 +7964,8 @@ impl ShelluneView {
                 cx,
             ));
         }
-        if let Some(problem) = self.ai_history.read_problem() {
-            banners.push(self.ai_storage_banner(
-                Tone::Warning,
-                "ai.history_read_error",
-                format!("{} ({problem})", strings.history_read_error),
-                AiStorageRetry::HistoryRead,
-                false,
-                ux,
-                cx,
-            ));
-        }
-
-        if let Some(problem) = self.ai_history.write_problem() {
-            banners.push(self.ai_storage_banner(
-                Tone::Warning,
-                "ai.history_write_error",
-                problem.to_owned(),
-                AiStorageRetry::HistoryWrite,
-                false,
-                ux,
-                cx,
-            ));
+        if let Some(banner) = self.history_storage_banner(false, cx) {
+            banners.push(banner);
         }
 
         // Vault locked guidance when selected provider requires an encrypted API key (R5).
@@ -9186,6 +8040,16 @@ impl ShelluneView {
         // A reply streaming into another conversation is not drawn here (R2).
         let partial = self.ai_panel.partial_for(&conv_id);
         let is_empty_chat = messages.is_empty() && partial.is_none();
+        let reveal_match =
+            std::mem::take(&mut self.ai_panel.in_chat_find_reveal) && find_active_global.is_some();
+        if reveal_match {
+            self.ai_panel.follow_bottom = false;
+            self.ai_panel.place_anchor = None;
+        } else if !is_empty_chat && self.ai_panel.follow_bottom {
+            // GPUI consumes the request in prepaint. A reflow, growing prompt
+            // or settling tool can move the end without a new chunk of text.
+            self.ai_panel.scroll.scroll_to_bottom();
+        }
         // The empty page opens at its top: its heading and the line on what is sent
         // come first, and a jump to the end that a new or cleared thread asked for
         // would push them off a short panel (R11). The reader may still scroll it;
@@ -9200,7 +8064,7 @@ impl ShelluneView {
             self.ai_panel.empty_page_conversation = None;
         }
         // Nothing on the empty page is newer than the rest, so it offers no way down.
-        let way_down = if is_empty_chat {
+        let way_down = if is_empty_chat || self.ai_panel.follow_bottom {
             None
         } else {
             self.ai_panel.way_down(&conv_id, slack)
@@ -9286,7 +8150,7 @@ impl ShelluneView {
                 };
                 this.ai_panel.scroll.set_offset(gpui::point(px(0.0), next));
                 let slack = this.metrics().scale(AI_FOLLOW_SLACK);
-                this.ai_panel.sync_follow(slack);
+                this.ai_panel.note_user_scroll(next, slack);
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -9309,9 +8173,12 @@ impl ShelluneView {
                     .children(self.ai_failure_notice(&conv_id, cx)),
             );
         } else {
-            let last_reply = messages
-                .iter()
-                .rposition(|msg| msg.role == AiMessageRole::Assistant);
+            #[cfg(feature = "ui-capture")]
+            {
+                self.ai_panel.capture_tail.text.set(None);
+                self.ai_panel.capture_tail.actions.set(None);
+            }
+            let latest_reply = latest_assistant_index(messages);
             let keyboard = self.ai_keyboard_reply();
             let times = ai_times_shown(messages, now_unix(), self.workspace.locale());
             let cutoff_idx = (messages.len() > MAX_HISTORY_TURNS_SENT)
@@ -9319,7 +8186,7 @@ impl ShelluneView {
             let mut rendered_messages: Vec<Div> = Vec::with_capacity(messages.len() + 2);
             let mut match_offset = 0usize;
             for (idx, msg) in messages.iter().enumerate() {
-                let pinned = self.ai_reply_actions_pinned(idx, keyboard);
+                let pinned = self.ai_reply_actions_pinned(idx, keyboard, latest_reply);
                 let msg_id = self
                     .ai_history
                     .get(&conv_id)
@@ -9337,10 +8204,12 @@ impl ShelluneView {
                     msg,
                     pinned,
                     keyboard == Some(idx),
-                    last_reply == Some(idx),
+                    latest_reply == Some(idx),
                     times.get(idx).copied().unwrap_or(true),
                     in_chat_find_query.as_deref(),
                     local_active,
+                    reveal_match && local_active.is_some(),
+                    window,
                     cx,
                 );
                 if cutoff_idx == Some(idx) {
@@ -9423,24 +8292,20 @@ impl ShelluneView {
                 rendered_messages.push(notice);
             }
             if fullscreen {
-                // Each message is a child of the scrolled column of its own, held to
-                // the reading width, so the column's children are the messages in
-                // order and ↑/↓ scroll to the message they reach (R4).
+                // Keep the reading width on the actual scroll children. A
+                // second flex row can measure the text at its minimum width
+                // while assigning the block the full width at paint time.
+                let column = metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH);
                 lines = lines
-                    .gap(metrics.scale(spacing::LOOSE))
-                    .pt(metrics.scale(spacing::TIGHT) + metrics.scale(spacing::SNUG))
-                    .pb(metrics.scale(spacing::TIGHT) + metrics.scale(spacing::SNUG))
-                    .children(rendered_messages.into_iter().map(|message| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .w_full()
-                            .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
-                            .min_w_0()
-                            .px(h_pad)
-                            .child(message)
-                    }));
+                    .gap(metrics.space(spacing::TIGHT))
+                    .px((h_pad - px(AI_FRAME_BORDER)).max(px(0.0)))
+                    .pt(metrics.space(spacing::BASE))
+                    .pb(metrics.scale(spacing::TIGHT))
+                    .children(
+                        rendered_messages
+                            .into_iter()
+                            .map(|message| message.flex_none().w(column).min_w_0().max_w_full()),
+                    );
             } else {
                 lines = lines.children(rendered_messages);
             }
@@ -9523,11 +8388,16 @@ impl ShelluneView {
 
         // Bottom dock: floating rounded composer card centered to the reading column in
         // full-screen mode (no full-width divider line), with streaming/editing notices.
+        let reviewing = self.ai_panel.streams.get(&conv_id).is_some_and(|stream| {
+            stream.current_approval.is_some() || stream.current_multi_file_approval.is_some()
+        });
         let mut dock_items: Vec<Div> = Vec::new();
 
         // A reply streaming into another conversation keeps its Stop and its outcome
         // there; offer direct Jump and Stop controls so the user is never stuck (R4).
-        if self.ai_panel.streaming_elsewhere(&conv_id) {
+        if !reviewing && let Some(other) = self.ai_panel.other_active_stream(&conv_id) {
+            let other_id = other.conversation_id.clone();
+            let other_request = other.request_id;
             let can_jump = self.ai_streaming_jump_target().is_some();
             dock_items.push(
                 components::banner(Tone::Info, metrics)
@@ -9587,9 +8457,13 @@ impl ShelluneView {
                                 .id("ai.streaming_elsewhere.stop")
                                 .debug_selector(|| "ai.streaming_elsewhere.stop".to_owned())
                                 .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
+                                    move |this, _event, _window, cx| {
                                         cx.stop_propagation();
-                                        this.ai_cancel_stream(cx);
+                                        if this.ai_panel.streams.get(&other_id).is_some_and(
+                                            |stream| stream.request_id == other_request,
+                                        ) {
+                                            this.ai_cancel_stream_for(&other_id, cx);
+                                        }
                                     },
                                 )),
                             ),
@@ -9650,14 +8524,33 @@ impl ShelluneView {
             dock_items.push(self.ai_approval_card(&conv_id, pending, cx));
         }
 
-        dock_items.push(self.ai_composer(&conv_id, active_provider.is_some(), mode, window, cx));
+        dock_items.push(
+            self.ai_composer(
+                &conv_id,
+                active_provider.is_some(),
+                mode,
+                is_empty_chat || reviewing,
+                window,
+                cx,
+            )
+            .flex_none(),
+        );
 
+        // With a pending decision, let the preview use the height left
+        // after the real composer (including attachments) has been laid out.
+        let dock_height = |el: Div| {
+            if reviewing {
+                el.flex_shrink().min_h_0()
+            } else {
+                el.flex_none()
+            }
+        };
         let input = if fullscreen {
             div()
                 .debug_selector(|| "ai.input".to_owned())
                 .flex()
                 .flex_col()
-                .flex_none()
+                .map(dock_height)
                 .items_center()
                 .w_full()
                 .min_w_0()
@@ -9668,7 +8561,7 @@ impl ShelluneView {
                     div()
                         .flex()
                         .flex_col()
-                        .flex_none()
+                        .map(dock_height)
                         .w_full()
                         .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH))
                         .min_w_0()
@@ -9680,7 +8573,7 @@ impl ShelluneView {
                 .debug_selector(|| "ai.input".to_owned())
                 .flex()
                 .flex_col()
-                .flex_none()
+                .map(dock_height)
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::TIGHT))
@@ -9779,36 +8672,33 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HALF))
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HALF))
-            .rounded(px(radius::SMALL))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::RAISED))
             .debug_selector(|| "ai.find_bar".to_owned())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if event.keystroke.key == "enter" {
-                    let m = &event.keystroke.modifiers;
-                    if !m.control && !m.alt && !m.platform {
-                        cx.stop_propagation();
-                        this.ai_step_in_chat_find(if m.shift { -1 } else { 1 }, cx);
-                    }
+                let key = &event.keystroke;
+                if key.key == "enter"
+                    && !key.modifiers.control
+                    && !key.modifiers.alt
+                    && !key.modifiers.platform
+                    && !this
+                        .ai_panel
+                        .in_chat_find
+                        .as_ref()
+                        .is_some_and(|field| field.read(cx).is_composing())
+                {
+                    cx.stop_propagation();
+                    this.ai_step_in_chat_find(if key.modifiers.shift { -1 } else { 1 }, cx);
                 }
-            }))
-            .child(icons::icon(
-                Icon::Search,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
-            ));
+            }));
         if let Some(field) = self.ai_panel.in_chat_find.as_ref() {
             bar = bar.child(
                 div()
                     .flex_1()
                     .max_w(metrics.scale(AI_FIND_BAR_MAX_WIDTH))
                     .min_w_0()
+                    .debug_selector(|| "ai.find_bar.input".to_owned())
                     .child(field.clone()),
             );
         }
@@ -9845,7 +8735,7 @@ impl ShelluneView {
                         })),
                 );
         }
-        bar.child(div().flex_1()).child(
+        bar.child(
             components::icon_only_button(Icon::Close, metrics)
                 .flex_none()
                 .id("ai.find_bar.close")
@@ -9853,6 +8743,7 @@ impl ShelluneView {
                 .tooltip(components::tooltip(ux.find_bar_close))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.ai_close_in_chat_find(cx);
+                    this.focus_ai_prompt_pending = true;
                 })),
         )
     }
@@ -9873,24 +8764,26 @@ impl ShelluneView {
             .and_then(shellune_storage::AiConversation::display_title)
             .unwrap_or_else(|| strings.new_chat.to_owned());
         let has_stored_thread = stored_active.is_some();
+        let busy = self.history_change_busy(conv_id);
         let has_messages = stored_active.is_some_and(|conv| !conv.messages.is_empty());
 
-        let mut more = vec![
-            (
+        let mut more = Vec::new();
+        if !mode.is_fullscreen() {
+            more.push((
                 PickerItem::new("ai.more.find", strings.in_chat_find_open)
                     .icon(Icon::Search)
                     .group(strings.conversation_group)
                     .enabled(has_messages),
                 AiMoreAction::FindInChat,
-            ),
-            (
-                PickerItem::new("ai.export.markdown", strings.export_markdown)
-                    .icon(Icon::Download)
-                    .group(strings.conversation_group)
-                    .enabled(has_messages),
-                AiMoreAction::ExportMarkdown,
-            ),
-        ];
+            ));
+        }
+        more.push((
+            PickerItem::new("ai.export.markdown", strings.export_markdown)
+                .icon(Icon::Download)
+                .group(strings.conversation_group)
+                .enabled(has_messages),
+            AiMoreAction::ExportMarkdown,
+        ));
         if self.notes_enabled {
             more.push((
                 PickerItem::new("ai.export.note", strings.export_as_note)
@@ -9912,14 +8805,25 @@ impl ShelluneView {
                 PickerItem::new("ai.thread.delete", strings.delete_thread)
                     .icon(Icon::Trash)
                     .group(strings.conversation_group)
-                    .enabled(has_stored_thread),
+                    .enabled(has_stored_thread && !busy),
                 AiMoreAction::Delete,
             ),
             (
-                PickerItem::new("ai.clear_chat", strings.clear_chat)
-                    .icon(Icon::Close)
-                    .group(strings.conversation_group)
-                    .enabled(has_messages),
+                PickerItem::new(
+                    "ai.clear_chat",
+                    if self.ai_panel.is_streaming_conversation(conv_id) {
+                        copy::ai_ux::ai_ux_for(locale).history_stop_clear
+                    } else {
+                        strings.clear_chat
+                    },
+                )
+                .icon(if self.ai_panel.is_streaming_conversation(conv_id) {
+                    Icon::Stop
+                } else {
+                    Icon::Close
+                })
+                .group(strings.conversation_group)
+                .enabled(has_messages && self.can_clear_history(conv_id)),
                 AiMoreAction::Clear,
             ),
             (
@@ -9936,10 +8840,31 @@ impl ShelluneView {
                 AiMoreAction::Settings,
             ),
         ]);
+        if has_messages || self.ai_panel.is_streaming_conversation(conv_id) {
+            more.push((
+                PickerItem::new(
+                    "ai.more.context",
+                    copy::ai_ux::ai_ux_for(self.workspace.locale()).usage_title,
+                )
+                .group(strings.assistant_group),
+                AiMoreAction::Inspector(AiInspectorKind::Usage),
+            ));
+        }
+        if !self.ext_mcp.library.servers().is_empty() {
+            more.push((
+                PickerItem::new(
+                    "ai.more.external",
+                    copy::workbench_ux::workbench_ux_for(self.workspace.locale())
+                        .ai_ext_mcp_popover_title,
+                )
+                .icon(Icon::Plug)
+                .group(strings.assistant_group),
+                AiMoreAction::Inspector(AiInspectorKind::ExternalMcp),
+            ));
+        }
         let (more_items, more_actions): (Vec<PickerItem>, Vec<AiMoreAction>) =
             more.into_iter().unzip();
         let more_count = more_items.len();
-        let delete_target = conv_id.to_owned();
 
         let more_button = self
             .panel_menu_stop(
@@ -9961,25 +8886,20 @@ impl ShelluneView {
         let more_popover = self.picker_popover(
             PickerKind::AiMore,
             more_items,
-            move |this, index, _window, cx| match more_actions.get(index) {
+            move |this, index, window, cx| match more_actions.get(index) {
                 Some(AiMoreAction::FindInChat) => this.ai_open_in_chat_find(cx),
                 Some(AiMoreAction::ExportMarkdown) => this.ai_export_conversation_markdown(cx),
                 Some(AiMoreAction::ExportAsNote) => this.ai_export_conversation_as_note(cx),
                 Some(AiMoreAction::Rename) => this.ai_start_rename_thread(cx),
                 Some(AiMoreAction::Delete) => {
-                    this.ai_panel.pending_delete_thread = Some(delete_target.clone());
-                    this.ai_panel.renaming_thread = None;
-                    this.ai_panel.pending_clear = false;
-                    cx.notify();
+                    this.ask_history_question(AiHistoryAction::Delete, cx)
                 }
-                Some(AiMoreAction::Clear) => {
-                    this.ai_panel.pending_clear = true;
-                    cx.notify();
-                }
+                Some(AiMoreAction::Clear) => this.ask_history_question(AiHistoryAction::Clear, cx),
                 Some(AiMoreAction::SendOnEnter) => {
                     this.set_ai_send_on_enter(!this.ai_send_on_enter, cx);
                 }
                 Some(AiMoreAction::Settings) => this.open_ai_provider_settings(cx),
+                Some(AiMoreAction::Inspector(kind)) => this.ai_open_inspector(*kind, window, cx),
                 None => {}
             },
             cx,
@@ -10068,7 +8988,8 @@ impl ShelluneView {
                     let label = self.ai_scope_display_label(&scope);
                     div()
                         .flex()
-                        .flex_none()
+                        .min_w_0()
+                        .max_w(relative(0.32))
                         .items_center()
                         .gap(metrics.scale(spacing::HAIRLINE))
                         .px(metrics.scale(spacing::TIGHT))
@@ -10086,6 +9007,8 @@ impl ShelluneView {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(metrics.caption_size())
                                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                 .child(SharedString::from(label)),
@@ -10107,7 +9030,10 @@ impl ShelluneView {
                         .when(has_stored_thread, |title| {
                             title
                                 .cursor_pointer()
-                                .tooltip(components::tooltip(strings.rename_thread_hint))
+                                .tooltip(components::tooltip(format!(
+                                    "{}\n{}",
+                                    active_title, strings.rename_thread_hint
+                                )))
                                 .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
                                     if event.click_count() >= 2 {
                                         this.ai_start_rename_thread(cx);
@@ -10132,6 +9058,32 @@ impl ShelluneView {
                     }))
                 });
 
+                let find = (has_messages || self.ai_panel.in_chat_find_open).then(|| {
+                    let active = self.ai_panel.in_chat_find_open;
+                    let hint = if active {
+                        copy::ai_ux::ai_ux_for(locale).find_bar_close.to_owned()
+                    } else {
+                        format!(
+                            "{}  {}",
+                            strings.in_chat_find_open,
+                            self.secondary_key_label("f")
+                        )
+                    };
+                    self.panel_stop(
+                        components::toggle_icon_button(Icon::Search, active, metrics)
+                            .id("ai.fullscreen.find"),
+                    )
+                    .debug_selector(|| "ai.fullscreen.find".to_owned())
+                    .tooltip(components::tooltip(hint))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.ai_panel.in_chat_find_open {
+                            this.ai_close_in_chat_find(cx);
+                            this.focus_ai_prompt_pending = true;
+                        } else {
+                            this.ai_open_in_chat_find(cx);
+                        }
+                    }))
+                });
                 let inline_new = mode.shows_inline_thread_switcher().then_some(new_button);
 
                 let trailing = div()
@@ -10142,6 +9094,7 @@ impl ShelluneView {
                     .h(metrics.compact_control_height())
                     .gap(metrics.scale(spacing::HALF))
                     .children(inline_new)
+                    .children(find)
                     .child(more_button)
                     .children(dock_button)
                     .children(more_popover);
@@ -10243,42 +9196,6 @@ impl ShelluneView {
             )
     }
 
-    /// Inline confirmation banner before deleting the active conversation thread (R4).
-    fn ai_thread_delete_confirm_bar(&self, conv_id: &str, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let target = conv_id.to_owned();
-        components::callout_frame(Tone::Danger, "ai.thread.delete_confirm_bar", metrics)
-            .flex_wrap()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(metrics.caption_size())
-                    .whitespace_normal()
-                    .child(strings.delete_thread_prompt),
-            )
-            .child(
-                components::compact_button(strings.delete_thread_confirm, Variant::Danger, metrics)
-                    .flex_none()
-                    .id("ai.thread.delete.confirm")
-                    .debug_selector(|| "ai.thread.delete.confirm".to_owned())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.ai_delete_thread(&target, cx);
-                    })),
-            )
-            .child(
-                components::compact_button(strings.cancel, Variant::Ghost, metrics)
-                    .flex_none()
-                    .id("ai.thread.delete.cancel")
-                    .debug_selector(|| "ai.thread.delete.cancel".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_panel.pending_delete_thread = None;
-                        cx.notify();
-                    })),
-            )
-    }
-
     /// The composer card's bottom row: `+ Attach`, high-contrast Pure Chat / Assistant
     /// mode pill, searchable provider-grouped model drop-down, and Send (or Stop) on the right (R2, R3, R4).
     fn ai_composer_bar(
@@ -10298,108 +9215,56 @@ impl ShelluneView {
         let compact = self.ai_composer_compact(mode);
         // Compact token usage & live context-window budget meter beside Send/Stop (R5).
         let usage_indicator = self.ai_usage_indicator(conversation);
-        let budget = self.ai_context_budget_for(conversation, cx);
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let budget_label = format!(
-            "{} / {} ({}%)",
-            format_compact_tokens(budget.used_tokens, true),
-            format_compact_tokens(budget.window_tokens, false),
-            budget.percent,
-        );
-        let budget_tooltip = if budget.is_warning() {
-            copy::fill(
-                wb.ai_context_usage_warn,
-                &[("pct", &budget.percent.to_string())],
-            )
-        } else {
-            copy::fill(
-                wb.ai_context_usage,
-                &[
-                    ("used", &format_compact_tokens(budget.used_tokens, false)),
-                    ("limit", &format_compact_tokens(budget.window_tokens, false)),
-                    ("pct", &budget.percent.to_string()),
-                ],
-            )
-        };
-        let budget_color = if budget.is_danger() {
-            palette::DANGER
-        } else if budget.is_warning() {
-            palette::WARNING
-        } else {
-            palette::TEXT_MUTED
-        };
+        let meter = self.ai_usage_button(conversation, usage_indicator.as_ref(), mode, compact, cx);
 
-        let mode_button = {
-            let icon = if assistant_mode {
-                Icon::Terminal
-            } else {
-                Icon::Sparkle
-            };
-            let label = if assistant_mode {
-                strings.mode_assistant
-            } else {
-                strings.mode_pure_chat
-            };
-            let base = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .h(metrics.compact_control_height())
-                .when(compact, |pill| {
-                    pill.w(metrics.compact_control_height()).justify_center()
-                })
-                .when(!compact, |pill| pill.px(metrics.scale(spacing::TIGHT)))
-                .rounded_full()
-                .border_1()
-                .text_size(metrics.caption_size())
-                .cursor_pointer()
-                .id("ai.mode.toggle")
-                .debug_selector(|| "ai.mode.toggle".to_owned())
-                .tooltip(components::tooltip(self.ai_mode_tooltip(assistant_mode)))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_set_assistant_mode(!assistant_mode, cx);
-                }));
-            if assistant_mode {
-                let hover_border = theme::swatch(palette::ACCENT);
-                base.bg(theme::swatch(palette::ACCENT_TINT))
-                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.45))
-                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                    .font_weight(metrics.medium_weight())
-                    .hover(move |style| style.border_color(hover_border))
-                    .child(
-                        icons::icon(
-                            icon,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::ACCENT_ON_TINT),
-                        )
-                        .flex_none(),
-                    )
-                    .when(!compact, |pill| pill.child(label))
-            } else {
-                let hover_bg = theme::swatch(palette::SURFACE_PRESSED);
-                let hover_border = theme::swatch(palette::BORDER_STRONG);
-                let hover_text = theme::swatch(palette::TEXT_PRIMARY);
-                base.bg(theme::swatch(palette::SURFACE_SELECTED))
-                    .border_color(theme::swatch(palette::BORDER))
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .hover(move |style| {
-                        style
-                            .bg(hover_bg)
-                            .border_color(hover_border)
-                            .text_color(hover_text)
-                    })
-                    .child(
-                        icons::icon(
-                            icon,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_MUTED),
-                        )
-                        .flex_none(),
-                    )
-                    .when(!compact, |pill| pill.child(label))
-            }
+        let (mode_icon, mode_label, ink) = if assistant_mode {
+            (
+                Icon::Terminal,
+                strings.mode_assistant,
+                palette::ACCENT_ON_TINT,
+            )
+        } else {
+            (
+                Icon::Sparkle,
+                strings.mode_pure_chat,
+                palette::TEXT_SECONDARY,
+            )
         };
+        let mode_button = div()
+            .id("ai.mode.toggle")
+            .debug_selector(|| "ai.mode.toggle".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .h(metrics.compact_control_height())
+            .when(compact, |b| b.w(metrics.compact_control_height()))
+            .when(!compact, |b| b.px(metrics.space(spacing::NARROW)))
+            .rounded(metrics.radius_small())
+            .text_size(metrics.caption_size())
+            .font_weight(metrics.medium_weight())
+            .text_color(theme::swatch(ink))
+            .bg(theme::swatch(if assistant_mode {
+                palette::ACCENT_TINT
+            } else {
+                palette::SURFACE_SELECTED
+            }))
+            .cursor_pointer()
+            .tab_stop(true)
+            .focusable()
+            .focus(|s| s.bg(theme::swatch(palette::SURFACE_PRESSED)))
+            .hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
+            .tooltip(components::tooltip(self.ai_mode_tooltip(assistant_mode)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.ai_set_assistant_mode(!assistant_mode, cx);
+            }))
+            .child(
+                icons::icon(mode_icon, metrics.small_icon_size(), theme::swatch(ink)).flex_none(),
+            )
+            .when(!compact, |b| {
+                b.child(div().whitespace_nowrap().child(mode_label))
+            });
 
         let mut bar = div()
             .flex()
@@ -10418,7 +9283,12 @@ impl ShelluneView {
             .debug_selector(|| "ai.toolbar".to_owned())
             .child(self.ai_attach_button(cx))
             .child(mode_button)
-            .children(self.ai_ext_mcp_status_pill(conversation, compact, cx));
+            .children(self.ai_ext_mcp_status_button(
+                conversation,
+                !mode.is_fullscreen()
+                    || matches!(mode, AiSurfaceMode::Fullscreen { narrow: true, .. }),
+                cx,
+            ));
 
         if self.ai_providers.providers().is_empty() {
             bar = bar.child(
@@ -10546,82 +9416,9 @@ impl ShelluneView {
                     )),
             );
         }
-        // Unified usage + live context-window budget meter at the far end beside Send (R5, R10).
-        // Always displays live context-window occupancy (never cumulative multi-round sums) and
-        // lets the user click directly to summarize & compact when idle with compactable history.
-        let usage_indicator = usage_indicator.filter(|_| !compact);
-        let compact_busy = self.ai_compact_busy.contains(conversation);
-        let streaming_conv = self.ai_panel.is_streaming_conversation(conversation);
-        let can_compact_now = !compact_busy
-            && !streaming_conv
-            && self
-                .ai_history
-                .get(conversation)
-                .is_some_and(|c| ai_compact_split_index(&c.messages).is_some());
-        let show_meter =
-            !compact && (compact_busy || usage_indicator.is_some() || budget.used_tokens > 0);
-        if show_meter {
-            let context_text = if compact_busy {
-                wb.ai_summarize_compact_busy.to_owned()
-            } else if mode.is_fullscreen() {
-                budget_label
-            } else if budget.used_tokens > 0 {
-                format!(
-                    "{} ({}%)",
-                    format_compact_tokens(budget.used_tokens, !streaming_conv),
-                    budget.percent
-                )
-            } else if let Some((count, _)) = usage_indicator.as_ref() {
-                count.clone()
-            } else {
-                String::new()
-            };
-            let mut tooltip_parts = vec![budget_tooltip];
-            if let Some((_, detail)) = usage_indicator.as_ref() {
-                tooltip_parts.push(detail.clone());
-            }
-            if can_compact_now {
-                tooltip_parts.push(wb.ai_context_click_compact.to_owned());
-            }
-            let tooltip_text = tooltip_parts.join(" · ");
-            let has_thread_usage = usage_indicator.is_some();
-            let conv_for_compact = conversation.to_owned();
-            bar = bar.child(
-                div()
-                    .id("ai.context.budget")
-                    .debug_selector(|| "ai.context.budget".to_owned())
-                    .flex_none()
-                    .ml_auto()
-                    .px(metrics.scale(spacing::HAIRLINE))
-                    .rounded(metrics.radius_small())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(budget_color))
-                    .when(can_compact_now, |el| {
-                        let hover_bg = theme::swatch(palette::SURFACE_HOVER);
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.ai_summarize_and_compact(conv_for_compact.clone(), cx);
-                            }))
-                    })
-                    .tooltip(components::tooltip(tooltip_text))
-                    .child(
-                        div()
-                            .when(has_thread_usage, |el| {
-                                el.debug_selector(|| "ai.thread.usage".to_owned())
-                            })
-                            .child(SharedString::from(context_text)),
-                    ),
-            );
-        }
-        bar.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .when(!show_meter, |send| send.ml_auto())
-                .child(action_button),
-        )
+        bar.child(div().flex_1().min_w_0())
+            .children(meter)
+            .child(div().flex().flex_none().items_center().child(action_button))
     }
 
     /// Computes live context-window budget against the selected provider/model window capacity (R5).
@@ -10643,7 +9440,7 @@ impl ShelluneView {
                 &stream.wire_messages,
                 tool_count,
             )
-            .saturating_add(estimate_tokens(&stream.partial));
+            .saturating_add(estimate_tokens(&stream.round_partial));
             let used_tokens = stream
                 .last_round_usage
                 .map_or(est_tokens, |u| est_tokens.max(u.total_tokens));
@@ -10750,8 +9547,8 @@ impl ShelluneView {
     /// count would push Send out of the row (R4).
     fn ai_composer_compact(&self, mode: AiSurfaceMode) -> bool {
         mode == AiSurfaceMode::SidePanel
-            && self.side_panel_dock_capable()
-            && self.side_panel_width() < self.metrics().scale(AI_COMPOSER_COMPACT_WIDTH)
+            && self.right_dock_tool_width(crate::app::workbench::DockTool::Ai)
+                < self.metrics().scale(AI_COMPOSER_COMPACT_WIDTH)
     }
 
     /// Whether the transcript is scrolled down from its top, so the text above its top
@@ -10770,288 +9567,6 @@ impl ShelluneView {
             strings.mode_pure_chat
         };
         copy::fill(copy::ai_ux::ai_ux_for(locale).mode_hint, &[("mode", mode)])
-    }
-
-    /// The question before the conversation is cleared.
-    fn ai_clear_confirm_bar(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        components::callout_frame(Tone::Danger, "ai.clear_confirm_bar", metrics)
-            .flex_wrap()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(metrics.caption_size())
-                    .whitespace_normal()
-                    .child(strings.clear_prompt),
-            )
-            .child(
-                components::compact_button(strings.clear_confirm, Variant::Danger, metrics)
-                    .id("ai.clear.confirm")
-                    .debug_selector(|| "ai.clear.confirm".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_clear_current_conversation(cx);
-                    })),
-            )
-            .child(
-                components::compact_button(strings.cancel, Variant::Ghost, metrics)
-                    .id("ai.clear.cancel")
-                    .debug_selector(|| "ai.clear.cancel".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_panel.pending_clear = false;
-                        cx.notify();
-                    })),
-            )
-    }
-
-    /// What an empty conversation shows: the shared empty state with a concise privacy
-    /// reassurance, then, beside a terminal, a card that attaches its latest failed
-    /// command (only when one failed) and one that attaches its recent output, and
-    /// three starter prompt cards with comfortable 8px gaps. Every card only prepares
-    /// the composer; none sends (R4, R6, R11).
-    fn ai_empty_state(&self, mode: AiSurfaceMode, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let fullscreen = mode.is_fullscreen();
-        let mut prompts = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .max_w(metrics.scale(if fullscreen {
-                AI_EMPTY_PROMPTS_FULL_WIDTH
-            } else {
-                AI_EMPTY_PROMPTS_MAX_WIDTH
-            }))
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .mt(metrics.scale(spacing::SNUG));
-
-        // Beside a terminal, suggestions about it come first. Each only attaches its
-        // context and prepares a question; nothing is sent until the user does (R11).
-        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
-        if let Some((block_id, exit_code, cmd_preview, cwd)) = self.ai_latest_failed_block(cx) {
-            let title = copy::fill(
-                strings.diagnose_failed_title,
-                &[("code", &exit_code.to_string())],
-            );
-            // A neutral card that says its tone with the icon, the title and the edge -
-            // not a block flooded with the danger tint (ADR-9).
-            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
-            prompts = prompts.child(
-                div()
-                    .id("ai.empty.diagnose_failed")
-                    .debug_selector(|| "ai.empty.diagnose_failed".to_owned())
-                    .flex()
-                    .items_start()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(spacing::SNUG))
-                    .rounded(px(radius::LARGE))
-                    .border_1()
-                    .border_color(theme::faded(theme::swatch(palette::DANGER), 0.45))
-                    .bg(theme::swatch(palette::CARD))
-                    .cursor_pointer()
-                    .hover(move |style| {
-                        style
-                            .bg(hover_bg)
-                            .border_color(theme::swatch(palette::DANGER))
-                    })
-                    .tooltip(components::tooltip(ux.empty_attach_hint))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.ai_prepare_diagnosis(block_id, cwd.clone(), window, cx);
-                    }))
-                    .child(
-                        icons::icon(
-                            Icon::AlertCircle,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::DANGER),
-                        )
-                        .flex_none()
-                        .mt(metrics.scale(spacing::HAIRLINE)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::swatch(palette::DANGER))
-                                    .whitespace_normal()
-                                    .debug_selector(|| "ai.empty.diagnose_failed.title".to_owned())
-                                    .child(SharedString::from(title)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .font_family(crate::app::terminal::monospace_family())
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .truncate()
-                                    .child(SharedString::from(cmd_preview)),
-                            ),
-                    ),
-            );
-        }
-        if self.ai_empty_terminal_pane().is_some() {
-            let name = self
-                .active
-                .map(|id| self.tab_trusted_title(id))
-                .unwrap_or_default();
-            let detail = copy::fill(ux.empty_recent_output_detail, &[("name", &name)]);
-            let card_group = SharedString::from("ai-recent-output-card");
-            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
-            let hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.45);
-            let icon_hover = theme::swatch(palette::ACCENT);
-            prompts = prompts.child(
-                div()
-                    .id("ai.empty.recent_output")
-                    .debug_selector(|| "ai.empty.recent_output".to_owned())
-                    .group(card_group.clone())
-                    .flex()
-                    .items_start()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(spacing::SNUG))
-                    .rounded(px(radius::LARGE))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CARD))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg).border_color(hover_border))
-                    .tooltip(components::tooltip(ux.empty_attach_hint))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.ai_prepare_recent_output(window, cx);
-                    }))
-                    .child(
-                        icons::icon(
-                            Icon::Terminal,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_MUTED),
-                        )
-                        .flex_none()
-                        .mt(metrics.scale(spacing::HAIRLINE))
-                        .group_hover(card_group, move |style| style.text_color(icon_hover)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .whitespace_normal()
-                                    .debug_selector(|| "ai.empty.recent_output.title".to_owned())
-                                    .child(ux.empty_recent_output),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .whitespace_normal()
-                                    .child(SharedString::from(detail)),
-                            ),
-                    ),
-            );
-        }
-        for (idx, example) in [
-            strings.example_one,
-            strings.example_two,
-            strings.example_three,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let card_group = SharedString::from(format!("ai-example-card-{idx}"));
-            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
-            let hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.45);
-            let arrow_hover = theme::swatch(palette::ACCENT);
-            prompts = prompts.child(
-                div()
-                    .id(("ai.example", idx))
-                    .debug_selector(move || format!("ai.example.{idx}"))
-                    .group(card_group.clone())
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(if fullscreen {
-                        spacing::SNUG
-                    } else {
-                        spacing::TIGHT
-                    }))
-                    .rounded(px(radius::LARGE))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CARD))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover_bg).border_color(hover_border))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.ai_use_example(example, window, cx);
-                    }))
-                    .child(
-                        icons::icon(
-                            Icon::Sparkle,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_MUTED),
-                        )
-                        .flex_none()
-                        .group_hover(card_group.clone(), move |style| {
-                            style.text_color(arrow_hover)
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(if fullscreen {
-                                metrics.label_size()
-                            } else {
-                                metrics.caption_size()
-                            })
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .whitespace_normal()
-                            .child(example),
-                    )
-                    .child(
-                        icons::icon(
-                            Icon::ArrowRight,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_MUTED),
-                        )
-                        .flex_none()
-                        .group_hover(card_group, move |style| style.text_color(arrow_hover)),
-                    ),
-            );
-        }
-
-        components::empty_state(
-            Icon::Sparkle,
-            strings.empty_title,
-            Some(strings.empty_chat.into()),
-            None,
-            metrics,
-        )
-        .gap(metrics.scale(spacing::TIGHT))
-        .px(metrics.scale(spacing::TIGHT))
-        .py(metrics.scale(spacing::LOOSE))
-        .debug_selector(|| "ai.empty_chat".to_owned())
-        .child(prompts)
     }
 
     /// The active terminal the empty page may suggest about: only while the AI sits
@@ -11098,44 +9613,7 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The empty page's failed-command suggestion: attaches the block (with its real
-    /// recorded directory) and prepares the diagnosis question without sending it (R11).
-    fn ai_prepare_diagnosis(
-        &mut self,
-        block_id: CommandBlockId,
-        cwd: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.ai_enabled {
-            return;
-        }
-        let Some(block) = self
-            .active_pane()
-            .and_then(|pane| pane.read(cx).command_block(block_id))
-        else {
-            return;
-        };
-        let exit_code = match block.status {
-            BlockStatus::Exited(code) => Some(code),
-            BlockStatus::Running | BlockStatus::Unknown => None,
-        };
-        self.ai_attach_command_block(
-            CommandBlockContext {
-                command: block.command,
-                output: block.output,
-                exit_code,
-                cwd: block.cwd.or(cwd),
-                unredacted: false,
-            },
-            cx,
-        );
-        let prompt = copy::ai_for(self.workspace.locale()).diagnose_failed_prompt;
-        self.ai_prefill_prompt(prompt, window, cx);
-    }
-
-    /// The empty page's recent-output suggestion: attaches the active terminal's recent
-    /// output and, once it is attached, prepares a question about it without sending (R11).
+    /// Prepare a question only after output was explicitly attached.
     fn ai_prepare_recent_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ai_attach_recent_terminal_output(cx);
         let attached = self
@@ -11148,161 +9626,6 @@ impl ShelluneView {
             let prompt = copy::ai_ux::ai_ux_for(self.workspace.locale()).recent_output_prompt;
             self.ai_prefill_prompt(prompt, window, cx);
         }
-    }
-
-    /// Renders one collapsible redacted internal tool call card (shared by live streams and history, R3).
-    fn ai_render_tool_card(
-        &self,
-        id_prefix: String,
-        record: &AiStoredToolRecord,
-        expanded: bool,
-        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let chevron = if expanded {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-        let words = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
-        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
-        let (status_label, status_tone) = match record.status.as_str() {
-            "submitted" => (words.submitted, Tone::Info),
-            "command_unknown" => (words.command_unknown, Tone::Warning),
-            "command_timed_out" => (words.command_timed_out, Tone::Warning),
-            "command_wait_cancelled" => (words.command_wait_cancelled, Tone::Warning),
-            "ok" => (strings.tool_status_ok, Tone::Positive),
-            "denied" => (strings.tool_status_denied, Tone::Warning),
-            "cancelled" => (strings.tool_status_cancelled, Tone::Warning),
-            AI_TOOL_STATUS_POLICY_DENIED => (
-                copy::tool_policy_ux::tool_policy_for(self.workspace.locale())
-                    .tool_status_policy_denied,
-                Tone::Danger,
-            ),
-            _ => (strings.tool_status_error, Tone::Danger),
-        };
-        // A call the tool policy refused says why without being opened (R4).
-        let policy_reason = (record.status == AI_TOOL_STATUS_POLICY_DENIED)
-            .then(|| record.result_summary.clone())
-            .flatten();
-        let heading = copy::fill(
-            strings.tool_card_title,
-            &[("tool", record.tool_name.as_str())],
-        );
-        let toggle_id = SharedString::from(format!("{id_prefix}.toggle"));
-        let toggle_sel = toggle_id.clone();
-        let card_sel = id_prefix.clone();
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            // A call inside a reply is set apart by a thin rule on its left, not a
-            // framed card, so its input and result are the only surface it draws (R4).
-            .pl(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HALF))
-            .border_l_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.75))
-            .debug_selector(move || card_sel.clone())
-            .child(
-                div()
-                    .id(toggle_id)
-                    .debug_selector(move || toggle_sel.to_string())
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        on_toggle(this, cx);
-                    }))
-                    .child(icons::icon(
-                        chevron,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    ))
-                    .child(
-                        div()
-                            .font_family(crate::app::terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(heading)),
-                    )
-                    .when_some(record.target.as_ref(), |row, target| {
-                        row.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(SharedString::from(target.clone())),
-                        )
-                    })
-                    .child(components::chip(status_label, status_tone, metrics))
-                    .when(record.redacted, |row| {
-                        row.child(components::chip(
-                            strings.tool_redacted_badge,
-                            Tone::Info,
-                            metrics,
-                        ))
-                    })
-                    .when_some(record.duration_ms, |row, ms| {
-                        row.child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(SharedString::from(block_duration(Duration::from_millis(
-                                    ms,
-                                )))),
-                        )
-                    }),
-            );
-
-        if let Some(reason) = policy_reason.as_ref() {
-            let reason_sel = format!("{id_prefix}.policy_reason");
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .whitespace_normal()
-                    .debug_selector(move || reason_sel.clone())
-                    .child(SharedString::from(reason.clone())),
-            );
-        }
-
-        if expanded {
-            if let Some(input) = record.input_summary.as_ref() {
-                card = card.child(self.ai_tool_io_section(
-                    &id_prefix,
-                    "input",
-                    strings.tool_input_label,
-                    ux.tool_copy_input,
-                    input,
-                    cx,
-                ));
-            }
-            if let Some(result) = record
-                .result_summary
-                .as_ref()
-                .filter(|_| policy_reason.is_none())
-            {
-                card = card.child(self.ai_tool_io_section(
-                    &id_prefix,
-                    "result",
-                    strings.tool_result_label,
-                    ux.tool_copy_result,
-                    result,
-                    cx,
-                ));
-            }
-        }
-        card
     }
 
     /// One side of an opened tool call, its input or its result: a caption with a Copy
@@ -11381,7 +9704,7 @@ impl ShelluneView {
                     .min_w_0()
                     .max_h(metrics.scale(AI_TOOL_SUMMARY_MAX_HEIGHT))
                     .overflow_y_scroll()
-                    .p(metrics.scale(spacing::HALF))
+                    .p(metrics.scale(spacing::TIGHT))
                     .rounded(px(radius::SMALL))
                     .bg(theme::swatch(palette::CANVAS))
                     .font_family(crate::app::terminal::monospace_family())
@@ -11392,520 +9715,6 @@ impl ShelluneView {
             )
     }
 
-    /// Sticky approval card pinned directly above the composer when Troubleshooting
-    /// Assistant pauses before executing a write/exec/SFTP/connect tool (R3, R8, R11).
-    ///
-    /// Uses a 3-part layout: fixed header + bounded scrollable payload body + fixed
-    /// bottom action bar so Approve/Deny buttons can never be scrolled or pushed out of view.
-    fn ai_approval_card(
-        &self,
-        conv_id: &str,
-        pending: &AiPendingToolApproval,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let strings = copy::ai_for(locale);
-        let shared = copy::mcp_for(locale);
-        let words = copy::tool_policy_ux::tool_policy_for(locale);
-        let id = pending.deny_reason.entity_id();
-        let high = pending.risk.is_high();
-        let capability = Capability::for_tool(pending.operation.tool_name());
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let action_owned;
-        let action: &str = match &pending.operation {
-            AiPendingOperation::Read { .. } => words.capability_read_terminal,
-            AiPendingOperation::Write(op) => super::mcp::mcp_operation_label(shared, op),
-            AiPendingOperation::ExternalMcp {
-                server_name,
-                raw_tool_name,
-                ..
-            } => {
-                action_owned = format!(
-                    "{} · {raw_tool_name}",
-                    copy::fill(wb.ext_mcp_source_server, &[("server", server_name)])
-                );
-                &action_owned
-            }
-        };
-        let target = self.ai_review_target(pending, cx);
-        let target = copy::fill(strings.approval_target, &[("target", &target)]);
-        let payload = match &pending.operation {
-            AiPendingOperation::Read { .. }
-            | AiPendingOperation::Write(ApprovalOperation::ConnectHost { .. }) => None,
-            AiPendingOperation::Write(operation) => Some(match &pending.payload_editor {
-                Some(editor) => editor.read(cx).text().to_owned(),
-                None => ai_operation_payload_preview(operation),
-            }),
-            AiPendingOperation::ExternalMcp { redacted_args, .. } => Some(redacted_args.clone()),
-        };
-        let risk_text = if high {
-            pending
-                .risk
-                .reasons
-                .iter()
-                .map(|reason| super::mcp::mcp_risk_reason_label(shared, *reason))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        } else {
-            words.approval_standard.to_owned()
-        };
-        let caption = |text: String| {
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_none()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .child(SharedString::from(text))
-        };
-        let button = |key: &'static str, button: Div| {
-            button
-                .id(SharedString::from(format!("{key}.{id}")))
-                .debug_selector(move || key.to_owned())
-                .tab_stop(true)
-                .focusable()
-                .focus(|s| s.border_color(theme::swatch(palette::ACCENT)))
-        };
-        let accent = if high {
-            palette::DANGER
-        } else {
-            palette::ACCENT
-        };
-        let mut header = div()
-            .flex()
-            .items_center()
-            .flex_none()
-            .min_w_0()
-            .w_full()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(icons::icon(
-                if high {
-                    Icon::AlertTriangle
-                } else {
-                    Icon::Sparkle
-                },
-                metrics.small_icon_size(),
-                theme::swatch(accent),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "ai.approval.title".to_owned())
-                    .child(SharedString::from(format!(
-                        "{} · {action}",
-                        words.source_ai
-                    ))),
-            );
-        if high {
-            header = header.child(
-                components::chip(shared.approval_high_risk, Tone::Danger, metrics)
-                    .id("ai.approval.high_risk")
-                    .tooltip(components::tooltip(strings.approval_high_risk))
-                    .debug_selector(|| "ai.approval.high_risk".to_owned()),
-            );
-        }
-        if let Some(editor) = &pending.payload_editor {
-            let editor = editor.clone();
-            let conv = conv_id.to_owned();
-            let icon = if pending.editing {
-                Icon::Check
-            } else {
-                Icon::Pencil
-            };
-            header = header.child(
-                button(
-                    "ai.approval.edit",
-                    components::icon_only_button(icon, metrics),
-                )
-                .tooltip(components::tooltip(if pending.editing {
-                    shared.approval_edit_done
-                } else {
-                    strings.approval_edit_label
-                }))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if let Some(card) = view.ai_pending_card_mut(&conv, id) {
-                        card.editing = !card.editing;
-                        card.expanded = true;
-                        card.options_open = false;
-                        if card.editing {
-                            window.focus(editor.read(cx).focus_handle());
-                        }
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        let long = super::mcp::approval_has_long_preview(
-            payload.as_deref().unwrap_or(""),
-            pending.sftp_write_diff.as_ref(),
-            pending.editing,
-        );
-        if long && !pending.editing {
-            let conv = conv_id.to_owned();
-            let (icon, label) = if pending.expanded {
-                (Icon::ChevronUp, shared.approval_collapse)
-            } else {
-                (Icon::ChevronDown, shared.approval_expand)
-            };
-            header = header.child(
-                button(
-                    "ai.approval.expand",
-                    components::icon_only_button(icon, metrics),
-                )
-                .tooltip(components::tooltip(label))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if let Some(card) = view.ai_pending_card_mut(&conv, id) {
-                        card.expanded = !card.expanded;
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        if let Some(text) = payload.clone() {
-            let key = format!("ai.approval.copy.{id}");
-            let (icon, hint) = if self.is_copied_feedback(&key) {
-                (Icon::Check, shared.toast_approval_content_copied)
-            } else {
-                (Icon::Copy, shared.approval_copy)
-            };
-            header = header.child(
-                button(
-                    "ai.approval.copy",
-                    components::icon_only_button(icon, metrics),
-                )
-                .tooltip(components::tooltip(hint))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.copy_approval_content(&key, text.clone(), cx);
-                })),
-            );
-        }
-        let mut body = div()
-            .id(SharedString::from(format!(
-                "ai.approval.body.{id}.{}",
-                pending.options_open
-            )))
-            .debug_selector(|| "ai.approval.body".to_owned())
-            .flex()
-            .flex_col()
-            .flex_shrink()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .max_h(
-                (self.viewport_height - metrics.scale(AI_APPROVAL_CHROME_HEIGHT)).clamp(
-                    metrics.scale(AI_APPROVAL_BODY_MIN_HEIGHT),
-                    metrics.scale(AI_APPROVAL_BODY_MAX_HEIGHT),
-                ),
-            )
-            .overflow_y_scroll()
-            .gap(metrics.scale(spacing::HALF));
-        body = body.child(
-            caption(target)
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .debug_selector(|| "ai.approval.target".to_owned()),
-        );
-        if let AiPendingOperation::Write(op) = &pending.operation
-            && let Some(detail) = super::mcp::approval_scope_detail(op, words, shared)
-        {
-            body = body.child(caption(detail).debug_selector(|| "ai.approval.scope".to_owned()));
-        }
-        if pending.options_open {
-            let conv = conv_id.to_owned();
-            body =
-                body.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_wrap()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .child(
-                            button(
-                                "ai.approval.reason",
-                                components::compact_button(
-                                    words.approval_reason,
-                                    Variant::Ghost,
-                                    metrics,
-                                ),
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    if let Some(card) = view.ai_pending_card_mut(&conv, id) {
-                                        card.reason_open = true;
-                                        card.options_open = false;
-                                        window.focus(card.deny_reason.read(cx).focus_handle());
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            button(
-                                "ai.approval.manage",
-                                components::compact_button(
-                                    words.approval_manage,
-                                    Variant::Ghost,
-                                    metrics,
-                                ),
-                            )
-                            .on_click(cx.listener(
-                                |view, _, window, cx| view.open_tool_permissions(window, cx),
-                            )),
-                        ),
-                );
-            if !high && let Some(capability) = capability {
-                let conv = conv_id.to_owned();
-                let permanent = conv_id.to_owned();
-                let chat = copy::fill(words.approval_grant_chat, &[("tool", action)]);
-                let all = copy::fill(
-                    words.approval_grant_all,
-                    &[(
-                        "capability",
-                        super::tool_policy::capability_label(words, capability),
-                    )],
-                );
-                body = body
-                    .child(caption(chat))
-                    .child(
-                        button(
-                            "ai.approval.allow_session",
-                            components::compact_button(
-                                words.approval_chat,
-                                Variant::Secondary,
-                                metrics,
-                            ),
-                        )
-                        .flex_none()
-                        .tooltip(components::tooltip(strings.approval_allow_session))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.ai_approve_pending_tool(&conv, id, ApprovalScope::Chat, cx)
-                        })),
-                    )
-                    .child(caption(all))
-                    .child(
-                        button(
-                            "ai.approval.always_allow",
-                            components::compact_button(
-                                words.approval_always_allow,
-                                Variant::Secondary,
-                                metrics,
-                            ),
-                        )
-                        .flex_none()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.ai_approve_pending_tool(&permanent, id, ApprovalScope::Always, cx)
-                        })),
-                    );
-            }
-        }
-        if pending.reason_open {
-            body = body.child(
-                div()
-                    .flex_none()
-                    .min_w_0()
-                    .w_full()
-                    .debug_selector(|| "ai.approval.deny_reason".to_owned())
-                    .child(pending.deny_reason.clone()),
-            );
-        }
-        if pending.recheck.is_some() {
-            body = body.child(
-                caption(words.approval_changed.to_owned())
-                    .text_color(theme::swatch(palette::DANGER))
-                    .debug_selector(|| "ai.approval.recheck".to_owned()),
-            );
-        }
-        if pending.context.is_alternate_screen {
-            body = body.child(
-                caption(strings.approval_tui_warning.to_owned())
-                    .text_color(theme::swatch(palette::DANGER))
-                    .debug_selector(|| "ai.approval.tui_warning".to_owned()),
-            );
-        }
-        body = body.child(
-            caption(risk_text)
-                .when(high, |line| line.text_color(theme::swatch(palette::DANGER)))
-                .debug_selector(|| "ai.approval.risk".to_owned()),
-        );
-        let diff_replaces_raw = !pending.editing
-            && pending
-                .sftp_write_diff
-                .as_ref()
-                .is_some_and(super::mcp::sftp_write_diff_replaces_raw_well);
-        if pending.editing
-            && let Some(editor) = &pending.payload_editor
-        {
-            body = body.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
-                    .debug_selector(|| "ai.approval.payload_editor".to_owned())
-                    .child(editor.clone()),
-            );
-            if let Some(diff) = pending.sftp_write_diff.as_ref() {
-                body = body.child(super::mcp::render_sftp_write_diff_preview(
-                    "ai.approval",
-                    diff,
-                    pending.expanded,
-                    true,
-                    metrics,
-                    locale,
-                ));
-            }
-        } else {
-            if let Some(diff) = pending.sftp_write_diff.as_ref() {
-                body = body.child(super::mcp::render_sftp_write_diff_preview(
-                    "ai.approval",
-                    diff,
-                    pending.expanded,
-                    false,
-                    metrics,
-                    locale,
-                ));
-            }
-            if !diff_replaces_raw {
-                if let Some(text) = payload {
-                    let visible = if long && !pending.expanded {
-                        super::mcp::folded_approval_content(&text)
-                    } else {
-                        text
-                    };
-                    body = body.child(
-                        caption(visible)
-                            .font_family(crate::app::terminal::monospace_family())
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .bg(theme::swatch(palette::CANVAS))
-                            .p(metrics.scale(spacing::HALF))
-                            .rounded(px(radius::SMALL))
-                            .debug_selector(|| "ai.approval.payload".to_owned()),
-                    );
-                } else {
-                    body = body.child(
-                        caption(words.approval_read_note.to_owned())
-                            .debug_selector(|| "ai.approval.read_note".to_owned()),
-                    );
-                }
-            }
-        }
-        let conv_options = conv_id.to_owned();
-        let conv_deny = conv_id.to_owned();
-        let conv_approve = conv_id.to_owned();
-        let label = match &pending.operation {
-            AiPendingOperation::Read { .. } => words.approval_read_once,
-            AiPendingOperation::Write(op)
-                if high
-                    && pending.recheck.is_none()
-                    && pending
-                        .payload_editor
-                        .as_ref()
-                        .is_some_and(|editor| editor.read(cx).text() != op.full_content()) =>
-            {
-                words.approval_review
-            }
-            AiPendingOperation::Write(ApprovalOperation::ExecuteTerminalCommand { .. }) => {
-                words.approval_execute_once
-            }
-            _ => words.approval_allow_once,
-        };
-        let actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                button(
-                    "ai.approval.grants",
-                    components::icon_only_button(
-                        if pending.options_open {
-                            Icon::ChevronUp
-                        } else {
-                            Icon::More
-                        },
-                        metrics,
-                    ),
-                )
-                .tooltip(components::tooltip(words.approval_more))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if let Some(card) = view.ai_pending_card_mut(&conv_options, id) {
-                        card.options_open = !card.options_open;
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(div().flex_1())
-            .child(
-                button(
-                    "ai.approval.deny",
-                    components::compact_button(strings.approval_deny, Variant::Secondary, metrics),
-                )
-                .track_focus(&pending.deny_focus)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.ai_reject_pending_tool(&conv_deny, id, None, cx)
-                })),
-            )
-            .child(
-                button(
-                    "ai.approval.approve",
-                    components::compact_button(
-                        label,
-                        if high {
-                            Variant::Danger
-                        } else {
-                            Variant::Primary
-                        },
-                        metrics,
-                    ),
-                )
-                .tooltip(components::tooltip(strings.approval_approve))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.ai_approve_pending_tool(&conv_approve, id, ApprovalScope::Once, cx)
-                })),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::faded(theme::swatch(accent), 0.45))
-            .bg(theme::swatch(palette::RAISED))
-            .overflow_hidden()
-            .tab_group()
-            .track_focus(&pending.review_focus)
-            .capture_key_down(cx.listener(|_view, event: &KeyDownEvent, window, cx| {
-                let m = &event.keystroke.modifiers;
-                if m.control || m.alt || m.platform {
-                    return;
-                }
-                if event.keystroke.key == "tab" {
-                    cx.stop_propagation();
-                    if m.shift {
-                        window.focus_prev();
-                    } else {
-                        window.focus_next();
-                    }
-                }
-            }))
-            .debug_selector(|| "ai.approval.card".to_owned())
-            .child(header)
-            .child(body)
-            .child(actions)
-    }
-
     /// The reply still arriving, drawn as the assistant's message is drawn (with fixed
     /// thinking toggle/scroll, live collapsible tool cards, and inline approval card, R3, R4).
     fn ai_streaming_bubble(&self, stream: &AiStreamState, cx: &mut Context<Self>) -> Div {
@@ -11914,16 +9723,25 @@ impl ShelluneView {
         let strings = copy::ai_for(locale);
         let ux = copy::ai_ux::ai_ux_for(locale);
         let thinking_only = !stream.thinking.trim().is_empty() && stream.partial.trim().is_empty();
-        let status_label = if let Some(ref tool) = stream.running_tool {
-            copy::fill(strings.tool_running, &[("tool", tool.as_str())])
-        } else if stream.current_approval.is_some() || stream.current_multi_file_approval.is_some()
-        {
+        // A pending decision blocks the tool. A previous running label may
+        // still be present when the approval or a subsequent file arrives.
+        let awaiting =
+            stream.current_approval.is_some() || stream.current_multi_file_approval.is_some();
+        let status_label = if awaiting {
             strings.approval_title.to_owned()
+        } else if let Some(ref tool) = stream.running_tool {
+            copy::fill(
+                strings.tool_running,
+                &[("tool", activity::tool_label(tool, locale))],
+            )
         } else if let Some(ref tool) = stream.streaming_tool_name {
             let size = crate::app::monitor::format_bytes(stream.streaming_tool_bytes as u64);
             copy::fill(
                 ux.tool_preparing,
-                &[("tool", tool.as_str()), ("size", &size)],
+                &[
+                    ("tool", activity::tool_label(tool, locale)),
+                    ("size", &size),
+                ],
             )
         } else if thinking_only {
             strings.thinking_progress.to_owned()
@@ -11934,10 +9752,20 @@ impl ShelluneView {
             copy::fill(
                 ux.tool_step_badge,
                 &[
-                    ("step", &(stream.step_count + 1).to_string()),
+                    (
+                        "step",
+                        &stream.step_count.min(AI_MAX_TOOL_STEPS).to_string(),
+                    ),
                     ("max", &AI_MAX_TOOL_STEPS.to_string()),
                 ],
             )
+        });
+        // Keep the metadata in the same order and scale as a finished answer.
+        // A long model identifier must never push the live status off screen.
+        let status_color = theme::swatch(if awaiting {
+            palette::WARNING
+        } else {
+            palette::ACCENT_ON_TINT
         });
         let mut bubble = ai_bubble(true, metrics)
             .debug_selector(|| "ai.streaming".to_owned())
@@ -11946,26 +9774,56 @@ impl ShelluneView {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .w_full()
+                    .min_w_0()
+                    .min_h(metrics.compact_control_height())
+                    .gap(metrics.space(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .child(
                         div()
-                            .text_size(metrics.caption_size())
+                            .id("ai.streaming.status")
+                            .debug_selector(|| "ai.streaming.status".to_owned())
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .max_w_full()
+                            .gap(metrics.space(spacing::NARROW))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::ACCENT))
-                            .child(SharedString::from(status_label)),
+                            .text_color(status_color)
+                            .tooltip(components::tooltip(status_label.clone()))
+                            .child(
+                                icons::icon(Icon::Sparkle, metrics.icon_size(), status_color)
+                                    .flex_none(),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(components::line_text(status_label)),
+                            ),
                     )
-                    .child(components::tag(stream.model_name.clone(), metrics))
+                    .child(
+                        div()
+                            .id("ai.streaming.model")
+                            .min_w_0()
+                            .max_w(relative(0.45))
+                            .truncate()
+                            .tooltip(components::tooltip(stream.model_name.clone()))
+                            .child(components::line_text(stream.model_name.clone())),
+                    )
                     .when_some(step_tag, |row, tag| {
                         row.child(
-                            components::tag(tag, metrics)
-                                .debug_selector(|| "ai.streaming.step".to_owned()),
+                            div()
+                                .whitespace_nowrap()
+                                .flex_none()
+                                .debug_selector(|| "ai.streaming.step".to_owned())
+                                .child(tag),
                         )
                     })
-                    .when(
-                        stream.current_approval.is_none()
-                            && stream.current_multi_file_approval.is_none(),
-                        |row| row.child(components::loading_indicator(metrics)),
-                    ),
+                    .when(!awaiting, |row| {
+                        row.child(components::loading_indicator(metrics))
+                    }),
             );
         if !stream.thinking.trim().is_empty() {
             let expanded = stream.is_thinking_expanded();
@@ -12028,61 +9886,22 @@ impl ShelluneView {
             }
             bubble = bubble.child(disclosure);
         }
-        // Live collapsible Execution Plan & Progress Card when >= 2 steps exist (R6).
-        if let Some(plan) = stream.plan.as_ref().filter(|p| p.steps.len() >= 2) {
-            let conv_toggle = stream.conversation_id.clone();
-            let conv_cancel = stream.conversation_id.clone();
-            let has_unexecuted = !stream.cancel_remaining_requested
-                && plan.steps.iter().any(|s| {
-                    matches!(
-                        s.status,
-                        AiPlanStepStatus::Pending | AiPlanStepStatus::AwaitingApproval
-                    )
-                });
-            bubble = bubble.child(self.ai_render_execution_plan_card(
-                "ai.plan".to_owned(),
-                plan,
-                stream.plan_expanded,
-                has_unexecuted,
-                move |this, cx| {
-                    if let Some(active) = this.ai_panel.streams.get_mut(&conv_toggle) {
-                        active.plan_expanded = !active.plan_expanded;
-                        cx.notify();
-                    }
-                },
-                move |this, cx| {
-                    this.ai_cancel_remaining_plan(&conv_cancel, cx);
-                },
-                cx,
-            ));
-        }
-
-        // Live collapsible internal tool call cards executed so far in this turn (R3).
-        for (tidx, record) in stream.tool_records.iter().enumerate() {
-            let expanded = stream.tool_cards_expanded.contains(&tidx);
-            let conv_for_tool = stream.conversation_id.clone();
-            bubble = bubble.child(self.ai_render_tool_card(
-                format!("ai.stream.tool.{tidx}"),
-                record,
-                expanded,
-                move |this, cx| {
-                    if let Some(active) = this.ai_panel.streams.get_mut(&conv_for_tool) {
-                        if !active.tool_cards_expanded.remove(&tidx) {
-                            active.tool_cards_expanded.insert(tidx);
-                        }
-                        cx.notify();
-                    }
-                },
-                cx,
-            ));
-        }
+        bubble = bubble.children(self.ai_live_activity(stream, cx));
         // Approval UI is rendered sticky in `ai_panel_body` above the composer (R11).
         if !stream.partial.trim().is_empty() {
             let blocks = stream.parsed_partial();
             // Code written so far can be copied at once; Insert and Run wait for the
             // finished reply, whose blocks carry them (R4).
             let options = self.markdown_options("ai.stream", cx).with_copy_only_code();
-            bubble = bubble.child(render_markdown(&blocks, &options, metrics));
+            let body = render_markdown(&blocks, &options, metrics).flex_none();
+            #[cfg(feature = "ui-capture")]
+            let body = {
+                let tail = self.ai_panel.capture_tail.clone();
+                body.on_children_prepainted(move |bounds, _, _| {
+                    tail.text.set(bounds.last().copied())
+                })
+            };
+            bubble = bubble.child(body);
         }
         ai_bubble_row(true).child(bubble)
     }
@@ -12145,6 +9964,43 @@ impl ShelluneView {
                                     this.open_ai_provider_settings(cx);
                                 })),
                         ),
+                ),
+        )
+    }
+
+    fn history_storage_banner(&self, settings: bool, cx: &mut Context<Self>) -> Option<Div> {
+        let locale = self.workspace.locale();
+        let ux = copy::ai_ux::ai_ux_for(locale);
+        let (id, message, action, reason) = if let Some(problem) = self.ai_history.read_problem() {
+            (
+                if settings {
+                    "settings.ai.history_read_error"
+                } else {
+                    "ai.history_read_error"
+                },
+                copy::ai_for(locale).history_read_error,
+                AiStorageRetry::HistoryRead,
+                problem,
+            )
+        } else {
+            (
+                if settings {
+                    "settings.ai.history_write_error"
+                } else {
+                    "ai.history_write_error"
+                },
+                ux.history_unsaved,
+                AiStorageRetry::HistoryWrite,
+                self.ai_history.write_problem()?,
+            )
+        };
+        Some(
+            self.ai_storage_banner(Tone::Warning, id, message.to_owned(), action, false, ux, cx)
+                .child(
+                    components::icon_only_button(Icon::Info, self.metrics())
+                        .id(SharedString::from(format!("{id}.reason")))
+                        .cursor_default()
+                        .tooltip(components::tooltip(reason.to_owned())),
                 ),
         )
     }
@@ -12214,7 +10070,26 @@ impl ShelluneView {
     pub(super) fn ai_retry_storage(&mut self, retry: AiStorageRetry, cx: &mut Context<Self>) {
         let fixed = match retry {
             AiStorageRetry::ProvidersRead => self.ai_providers.reload_after_read_problem(),
-            AiStorageRetry::HistoryRead => self.ai_history.reload_after_read_problem(),
+            AiStorageRetry::HistoryRead => {
+                let current = self.ai_conversation_id();
+                let scope = self.ai_scope_for_conversation(&current);
+                let keep_current = self.ai_history.get(&current).is_some()
+                    || (self.ai_panel.draft_conversation.as_deref() == Some(current.as_str())
+                        && (!self.ai_panel.context.is_empty()
+                            || self
+                                .ai_panel
+                                .prompt
+                                .as_ref()
+                                .is_some_and(|area| !area.read(cx).text().is_empty())));
+                let fixed = self.ai_history.reload_after_read_problem();
+                if fixed && keep_current {
+                    if self.ai_history.get(&current).is_none() {
+                        self.ai_panel.draft_threads.insert(current.clone());
+                    }
+                    self.ai_panel.active_threads.insert(scope, current);
+                }
+                fixed
+            }
             AiStorageRetry::HistoryWrite => self.ai_history.retry_write(),
         };
         if fixed && retry == AiStorageRetry::ProvidersRead {
@@ -12412,672 +10287,6 @@ impl ShelluneView {
         }
     }
 
-    /// The composer's attach button - a `+` named by its tooltip - with its grouped
-    /// context popover (R5).
-    fn ai_attach_button(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let items = if self.picker_is_open(PickerKind::AiAttach) {
-            self.ai_attach_items(cx).0
-        } else {
-            Vec::new()
-        };
-        div()
-            .relative()
-            .flex()
-            .flex_none()
-            .child(
-                components::icon_only_button(Icon::Plus, metrics)
-                    .id("ai.attach.trigger")
-                    .debug_selector(|| "ai.attach.trigger".to_owned())
-                    .tooltip(components::tooltip(strings.attach_hint))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        cx.stop_propagation();
-                        let count = this.ai_attach_items(cx).0.len();
-                        this.toggle_picker(PickerKind::AiAttach, count, window, cx);
-                    })),
-            )
-            .children(self.picker_popover(
-                PickerKind::AiAttach,
-                items,
-                |this, index, _window, cx| this.ai_attach_pick(index, cx),
-                cx,
-            ))
-    }
-
-    /// The preview card's redaction line for one terminal chip (R5): how many secrets
-    /// are replaced and a switch to send this one chip as it is - or, once lifted,
-    /// that it goes as it is and a way back. `None` while redaction is off, for chips
-    /// that are never redacted, and when the chip holds nothing to replace.
-    fn ai_chip_redaction_row(
-        &self,
-        index: usize,
-        chip: &ContextChip,
-        redact: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if !self.ai_enabled || !redact || !chip.is_redactable() {
-            return None;
-        }
-        let count = chip.redaction_count();
-        if count == 0 {
-            return None;
-        }
-        let metrics = self.metrics();
-        let linkage = copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
-        let lifted = chip.is_unredacted();
-        let words = copy::fill(
-            if lifted {
-                linkage.chip_unredacted_note
-            } else {
-                linkage.chip_redacted_count
-            },
-            &[("count", &count.to_string())],
-        );
-        let (button_label, tone) = if lifted {
-            (linkage.chip_redact_again, palette::WARNING)
-        } else {
-            (linkage.chip_send_original, palette::TEXT_MUTED)
-        };
-        Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
-                .debug_selector(|| "ai.chip.preview.redaction".to_owned())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(tone))
-                        .debug_selector(|| "ai.chip.preview.redacted".to_owned())
-                        .child(SharedString::from(words)),
-                )
-                .child(
-                    components::compact_button(button_label, Variant::Ghost, metrics)
-                        .flex_none()
-                        .id("ai.chip.preview.unredact")
-                        .debug_selector(|| "ai.chip.preview.unredact".to_owned())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.ai_set_chip_unredacted(index, !lifted, cx);
-                        })),
-                ),
-        )
-    }
-
-    /// Clickable attached context chips (with inline content/size preview) and
-    /// removable controls, rendered inside the top of the composer card when non-empty.
-    fn ai_context_chips_section(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.ai_panel.context.is_empty() {
-            return None;
-        }
-        let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "ai.context.chips".to_owned());
-        for (idx, chip) in self.ai_panel.context.chips().iter().enumerate() {
-            let selected = self.ai_panel.preview_chip == Some(idx);
-            let border = if selected {
-                palette::ACCENT
-            } else {
-                palette::BORDER
-            };
-            let bg = if selected {
-                palette::ACCENT_TINT
-            } else {
-                palette::RAISED
-            };
-            let image_thumb = match chip {
-                ContextChip::Image(img) => {
-                    use base64::Engine as _;
-                    let fmt = match img.media_type.as_str() {
-                        "image/jpeg" => gpui::ImageFormat::Jpeg,
-                        "image/webp" => gpui::ImageFormat::Webp,
-                        "image/gif" => gpui::ImageFormat::Gif,
-                        _ => gpui::ImageFormat::Png,
-                    };
-                    base64::engine::general_purpose::STANDARD
-                        .decode(&img.base64_data)
-                        .ok()
-                        .map(|bytes| Arc::new(gpui::Image::from_bytes(fmt, bytes)))
-                }
-                _ => None,
-            };
-            row = row.child(
-                div()
-                    .id(("ai.chip.body", idx))
-                    .flex()
-                    .items_center()
-                    .min_w_0()
-                    .max_w_full()
-                    .h(metrics.hit_target())
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .pl(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::SMALL))
-                    .border_1()
-                    .border_color(theme::swatch(border))
-                    .bg(theme::swatch(bg))
-                    .cursor_pointer()
-                    .tooltip(components::tooltip(strings.chip_preview_hint))
-                    .debug_selector(move || format!("ai.chip.{idx}"))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.ai_panel.preview_chip = if this.ai_panel.preview_chip == Some(idx) {
-                            None
-                        } else {
-                            Some(idx)
-                        };
-                        cx.notify();
-                    }))
-                    .children(image_thumb.map(|img| {
-                        gpui::img(img)
-                            .w(metrics.small_icon_size())
-                            .h(metrics.small_icon_size())
-                            .rounded(metrics.radius_small())
-                            .object_fit(gpui::ObjectFit::Cover)
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(chip.summary_label())),
-                    )
-                    // A square of the full hit target that names the chip it removes.
-                    .child(
-                        components::icon_only_button(Icon::Close, metrics)
-                            .flex_none()
-                            .id(("ai.chip.remove", idx))
-                            .debug_selector(move || format!("ai.chip.remove.{idx}"))
-                            .tooltip(components::tooltip(copy::fill(
-                                ux.chip_remove,
-                                &[("name", &chip.summary_label())],
-                            )))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.ai_remove_context_chip(idx, cx);
-                            })),
-                    ),
-            );
-        }
-
-        let mut container = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .px(metrics.scale(spacing::SNUG))
-            .pt(metrics.scale(spacing::TIGHT))
-            .pb(metrics.scale(spacing::HALF))
-            .border_b_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-            .child(row);
-
-        if let Some(preview_idx) = self.ai_panel.preview_chip
-            && let Some(chip) = self.ai_panel.context.chips().get(preview_idx)
-        {
-            // The preview shows what the model will read: with redaction on, the
-            // placeholders stand where the secrets were (R5).
-            let redact = self.ai_redact_context();
-            let rendered = chip.render_block_with(redact);
-            let redaction = self.ai_chip_redaction_row(preview_idx, chip, redact, cx);
-            let preview_image = match chip {
-                ContextChip::Image(img) => {
-                    use base64::Engine as _;
-                    let fmt = match img.media_type.as_str() {
-                        "image/jpeg" => gpui::ImageFormat::Jpeg,
-                        "image/webp" => gpui::ImageFormat::Webp,
-                        "image/gif" => gpui::ImageFormat::Gif,
-                        _ => gpui::ImageFormat::Png,
-                    };
-                    base64::engine::general_purpose::STANDARD
-                        .decode(&img.base64_data)
-                        .ok()
-                        .map(|bytes| Arc::new(gpui::Image::from_bytes(fmt, bytes)))
-                }
-                _ => None,
-            };
-            let char_count = rendered.chars().count();
-            let line_count = rendered.lines().count().max(1);
-            let excerpt = if char_count > AI_CHIP_PREVIEW_MAX_CHARS {
-                let mut taken: String = rendered.chars().take(AI_CHIP_PREVIEW_MAX_CHARS).collect();
-                taken.push('…');
-                taken
-            } else {
-                rendered
-            };
-            let size_label = match chip {
-                ContextChip::Image(img) => {
-                    let kb = img.byte_len.div_ceil(1024);
-                    format!("~{kb} KiB")
-                }
-                _ => copy::fill(
-                    strings.chip_preview_size,
-                    &[
-                        ("chars", &char_count.to_string()),
-                        ("lines", &line_count.to_string()),
-                    ],
-                ),
-            };
-            container = container.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    // Inside the composer's own frame the preview is a tinted block,
-                    // not a second bordered card (R4).
-                    .p(metrics.scale(spacing::HALF))
-                    .rounded(px(radius::SMALL))
-                    .bg(theme::swatch(palette::RAISED))
-                    .debug_selector(|| "ai.chip.preview_card".to_owned())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .w_full()
-                            .min_w_0()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(SharedString::from(chip.summary_label())),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .debug_selector(|| "ai.chip.preview.size".to_owned())
-                                    .child(SharedString::from(size_label)),
-                            )
-                            .child(
-                                components::icon_only_button(Icon::Close, metrics)
-                                    .flex_none()
-                                    .id("ai.chip.preview.close")
-                                    .debug_selector(|| "ai.chip.preview.close".to_owned())
-                                    .tooltip(components::tooltip(ux.chip_preview_close))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.ai_panel.preview_chip = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .children(redaction)
-                    .child(if let Some(img) = preview_image {
-                        div()
-                            .id("ai.chip.preview.body")
-                            .flex()
-                            .justify_center()
-                            .w_full()
-                            .max_h(metrics.scale(AI_CHIP_PREVIEW_MAX_HEIGHT))
-                            .overflow_hidden()
-                            .child(
-                                gpui::img(img)
-                                    .max_w_full()
-                                    .max_h(metrics.scale(AI_CHIP_PREVIEW_MAX_HEIGHT))
-                                    .object_fit(gpui::ObjectFit::Contain)
-                                    .rounded(px(radius::SMALL)),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("ai.chip.preview.body")
-                            .w_full()
-                            .min_w_0()
-                            .max_h(metrics.scale(AI_CHIP_PREVIEW_MAX_HEIGHT))
-                            .overflow_y_scroll()
-                            .font_family(crate::app::terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .whitespace_normal()
-                            .child(SharedString::from(excerpt))
-                            .into_any_element()
-                    }),
-            );
-        }
-
-        container = container.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .debug_selector(|| "ai.privacy_hint".to_owned())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(
-                    icons::icon(
-                        Icon::Info,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    )
-                    .flex_none(),
-                )
-                .child(
-                    div()
-                        .id("ai.privacy_hint.text")
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .tooltip(components::tooltip(strings.context_privacy_hint))
-                        .child(strings.context_privacy_hint),
-                ),
-        );
-
-        Some(container)
-    }
-
-    /// Grouped choices of the `+ Attach` menu: Terminal, Recent commands, and
-    /// Runbook notes (R5). Terminal entries are disabled with a clear tooltip in
-    /// standalone modal mode / when no active terminal session exists.
-    fn ai_attach_items(&self, cx: &App) -> (Vec<PickerItem>, Vec<AiAttachAction>) {
-        let strings = copy::ai_for(self.workspace.locale());
-        let has_active_terminal =
-            self.active_pane().is_some() && self.shows_terminal(self.workspace.destination());
-        let has_active_host = has_active_terminal
-            && self
-                .active_session_host_and_group()
-                .0
-                .and_then(|id| self.book.connection(id))
-                .is_some();
-
-        let mut items = Vec::new();
-        let mut actions = Vec::new();
-
-        // Group 1: Terminal
-        let mut sel_item = PickerItem::new("ai.attach.selection", strings.attach_menu_selection)
-            .group(strings.attach_group_terminal)
-            .icon(Icon::Terminal)
-            .enabled(has_active_terminal);
-        sel_item = if has_active_terminal {
-            sel_item.detail(strings.attach_menu_selection_detail)
-        } else {
-            sel_item.tooltip(strings.attach_requires_terminal)
-        };
-        items.push(sel_item);
-        actions.push(if has_active_terminal {
-            AiAttachAction::Selection
-        } else {
-            AiAttachAction::Disabled
-        });
-
-        let mut recent_item =
-            PickerItem::new("ai.attach.recent_output", strings.attach_menu_recent_output)
-                .group(strings.attach_group_terminal)
-                .icon(Icon::Rows)
-                .enabled(has_active_terminal);
-        recent_item = if has_active_terminal {
-            recent_item.detail(strings.attach_menu_recent_output_detail)
-        } else {
-            recent_item.tooltip(strings.attach_requires_terminal)
-        };
-        items.push(recent_item);
-        actions.push(if has_active_terminal {
-            AiAttachAction::RecentOutput
-        } else {
-            AiAttachAction::Disabled
-        });
-
-        // A terminal without a saved host is this row's own reason, so the row says it, on
-        // a second line where it has to; without a terminal the row under the group says
-        // it for all three.
-        let hostless = has_active_terminal && !has_active_host;
-        let host_label = if hostless {
-            format!("{} · {}", strings.attach_menu_host, strings.no_host_toast)
-        } else {
-            strings.attach_menu_host.to_owned()
-        };
-        let mut host_item = PickerItem::new("ai.attach.host", host_label)
-            .group(strings.attach_group_terminal)
-            .icon(Icon::Server)
-            .enabled(has_active_host);
-        host_item = if has_active_host {
-            host_item.detail(strings.attach_menu_host_detail)
-        } else if !has_active_terminal {
-            host_item.tooltip(strings.attach_requires_terminal)
-        } else {
-            host_item.wrapping()
-        };
-        items.push(host_item);
-        actions.push(if has_active_host {
-            AiAttachAction::HostMetadata
-        } else {
-            AiAttachAction::Disabled
-        });
-
-        // Group 2: Recent commands
-        if let Some(pane) = self.active_pane().filter(|_| has_active_terminal) {
-            let (_, blocks) = pane.read(cx).recent_command_blocks(AI_ATTACH_BLOCKS);
-            let mut added_blocks = 0usize;
-            for (idx, block) in blocks.rev().enumerate() {
-                let (status, tone) = match block.status {
-                    BlockStatus::Running => (strings.block_running.to_owned(), Tone::Accent),
-                    BlockStatus::Unknown => (strings.block_ended.to_owned(), Tone::Neutral),
-                    BlockStatus::Exited(code) => (
-                        copy::fill(strings.block_exit, &[("code", &code.to_string())]),
-                        if code == 0 {
-                            Tone::Positive
-                        } else {
-                            Tone::Danger
-                        },
-                    ),
-                };
-                let label = block
-                    .command
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .map_or_else(|| format!("#{}", idx + 1), str::to_owned);
-                let mut item = PickerItem::new(format!("ai.block.pick.{idx}"), label)
-                    .group(strings.attach_group_commands)
-                    .icon(Icon::Play)
-                    .badge(status, tone);
-                if let Some(duration) = block.duration {
-                    item = item.detail(block_duration(duration));
-                }
-                items.push(item);
-                actions.push(AiAttachAction::CommandBlock(block.id));
-                added_blocks += 1;
-            }
-            if added_blocks == 0 {
-                items.push(
-                    PickerItem::new("ai.block_picker.empty", strings.no_command_blocks)
-                        .group(strings.attach_group_commands)
-                        .wrapping()
-                        .icon(Icon::Info)
-                        .enabled(false),
-                );
-                actions.push(AiAttachAction::Disabled);
-            }
-        } else {
-            items.push(
-                PickerItem::new(
-                    "ai.block_picker.no_terminal",
-                    strings.attach_requires_terminal,
-                )
-                .group(strings.attach_group_commands)
-                .icon(Icon::Info)
-                .wrapping()
-                .enabled(false),
-            );
-            actions.push(AiAttachAction::Disabled);
-        }
-
-        // Group 3: Runbook notes (only when Notes module is enabled — R1, R5)
-        if self.notes_enabled {
-            let mut notes: Vec<(usize, &shellune_core::Note)> =
-                self.notes.notes().iter().enumerate().collect();
-            notes.sort_by_key(|(_, note)| std::cmp::Reverse(note.updated_unix()));
-            if notes.is_empty() {
-                items.push(
-                    PickerItem::new("ai.attach.notes.empty", strings.no_notes_to_attach)
-                        .group(strings.attach_group_notes)
-                        .icon(Icon::File)
-                        .enabled(false),
-                );
-                actions.push(AiAttachAction::Disabled);
-            } else {
-                for (n, note) in notes {
-                    let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
-                    let detail = if note.tags().is_empty() {
-                        None
-                    } else {
-                        Some(
-                            note.tags()
-                                .iter()
-                                .map(|tag| format!("#{tag}"))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        )
-                    };
-                    let mut item =
-                        PickerItem::new(format!("ai.attach.note.{n}"), note.title().to_owned())
-                            .group(strings.attach_group_notes)
-                            .icon(Icon::File)
-                            .badge(scope_label, scope_tone);
-                    if let Some(detail) = detail {
-                        item = item.detail(detail);
-                    }
-                    items.push(item);
-                    actions.push(AiAttachAction::Note(note.id()));
-                }
-            }
-        }
-
-        // Group 4: System Monitor snapshot (when active session supports monitor, R5)
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let has_monitor = self
-            .active
-            .is_some_and(|sid| self.monitor_available_for(sid));
-        let mut monitor_item = PickerItem::new("ai.attach.monitor", wb.ai_mention_monitor)
-            .group(wb.ai_mention_monitor)
-            .icon(Icon::Monitor)
-            .enabled(has_monitor);
-        if !has_monitor {
-            monitor_item = monitor_item.tooltip(wb.ai_monitor_unavailable);
-        }
-        items.push(monitor_item);
-        actions.push(if has_monitor {
-            AiAttachAction::Monitor(MonitorContextKind::Overview)
-        } else {
-            AiAttachAction::Disabled
-        });
-
-        // Group 5: Saved Snippets (R5)
-        if !self.snippets.snippets().is_empty() {
-            for (s_idx, snippet) in self.snippets.snippets().iter().take(8).enumerate() {
-                let mut item = PickerItem::new(
-                    format!("ai.attach.snippet.{s_idx}"),
-                    snippet.name().to_owned(),
-                )
-                .group(wb.ai_mention_snippet)
-                .icon(Icon::Terminal);
-                if let Some(folder) = snippet.folder() {
-                    item = item.badge(folder.to_string(), Tone::Neutral);
-                }
-                items.push(item);
-                actions.push(AiAttachAction::Snippet(snippet.id()));
-            }
-        }
-
-        // Group 6: Active SFTP / local files (R5)
-        if let Some(active_sid) = self.active
-            && let Some(browser) = self.files.browser_in(active_sid, FileSource::Remote)
-            && let Some(dir_path) = browser.path().map(str::to_owned)
-        {
-            for (f_idx, entry) in self
-                .files
-                .rows(active_sid, FileSource::Remote)
-                .into_iter()
-                .filter(|e| e.kind() == FileKind::File)
-                .take(6)
-                .enumerate()
-            {
-                let name = entry.name().to_owned();
-                let remote_path = join_path(&dir_path, &name);
-                let item = PickerItem::new(format!("ai.attach.file.{f_idx}"), name)
-                    .group(wb.ai_mention_file)
-                    .icon(Icon::File)
-                    .detail(remote_path.clone());
-                items.push(item);
-                actions.push(AiAttachAction::File(AiMentionFileTarget::Sftp {
-                    session_id: active_sid,
-                    remote_path,
-                }));
-            }
-        }
-
-        (items, actions)
-    }
-
-    /// Takes the attach menu's row `index`.
-    fn ai_attach_pick(&mut self, index: usize, cx: &mut Context<Self>) {
-        let (_, mut actions) = self.ai_attach_items(cx);
-        if index >= actions.len() {
-            return;
-        }
-        match actions.swap_remove(index) {
-            AiAttachAction::Selection => self.ai_attach_active_selection(cx),
-            AiAttachAction::RecentOutput => self.ai_attach_recent_terminal_output(cx),
-            AiAttachAction::HostMetadata => self.ai_attach_active_host_metadata(cx),
-            AiAttachAction::CommandBlock(id) => {
-                if let Some((block, cwd)) = self.active_pane().and_then(|pane| {
-                    let pane_ref = pane.read(cx);
-                    let cwd = pane_ref.directory();
-                    pane_ref.command_block(id).map(|b| (b, cwd))
-                }) {
-                    let exit_code = match block.status {
-                        BlockStatus::Exited(code) => Some(code),
-                        BlockStatus::Running | BlockStatus::Unknown => None,
-                    };
-                    self.ai_attach_command_block(
-                        CommandBlockContext {
-                            command: block.command,
-                            output: block.output,
-                            exit_code,
-                            cwd: block.cwd.or(cwd),
-                            unredacted: false,
-                        },
-                        cx,
-                    );
-                }
-            }
-            AiAttachAction::Note(note_id) => self.ai_attach_note_inline(note_id, cx),
-            AiAttachAction::File(target) => self.ai_attach_file_target(target, cx),
-            AiAttachAction::Monitor(scope) => {
-                let sid = self.active;
-                self.ai_attach_monitor_snapshot(sid, scope, cx);
-            }
-            AiAttachAction::Snippet(snippet_id) => self.ai_attach_snippet(snippet_id, cx),
-            AiAttachAction::Disabled => {}
-        }
-    }
-
     /// The prompt, `/` slash command popover, Send or Stop, and the live send-key
     /// hints. Stop belongs to the conversation the reply streams into; elsewhere
     /// Send says it waits (R2, R4, R6).
@@ -13086,6 +10295,7 @@ impl ShelluneView {
         conversation: &str,
         has_provider: bool,
         mode: AiSurfaceMode,
+        hide_quick_attach: bool,
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -13102,252 +10312,15 @@ impl ShelluneView {
                 .as_ref()
                 .is_some_and(|area| area.read(cx).focus_handle().is_focused(w))
         });
-        let slash_matches = self.ai_slash_matches(cx);
-        let slash_open = !slash_matches.is_empty() && self.open_picker_kind().is_none();
-        let slash_marked = self
-            .ai_panel
-            .slash_highlight
-            .min(slash_matches.len().saturating_sub(1));
-
-        let mention_matches = if slash_open {
-            Vec::new()
-        } else {
-            self.ai_mention_matches(cx)
-        };
-        let mention_open = !mention_matches.is_empty() && self.open_picker_kind().is_none();
-        let mention_marked = self
-            .ai_panel
-            .mention_highlight
-            .min(mention_matches.len().saturating_sub(1));
-
-        let mention_popover = mention_open.then(|| {
-            const AI_MENTION_MENU_VIEWPORT_MARGIN: f32 = 220.0;
-            const AI_MENTION_MENU_MIN_HEIGHT: f32 = 112.0;
-            const AI_MENTION_HEADER_BOTTOM_PAD: f32 = 2.0;
-            let locale = self.workspace.locale();
-            let mention_strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
-            let max_menu_h =
-                (self.viewport_height - metrics.scale(AI_MENTION_MENU_VIEWPORT_MARGIN)).clamp(
-                    metrics.scale(AI_MENTION_MENU_MIN_HEIGHT),
-                    metrics.scale(AI_MENTION_MENU_MAX_HEIGHT),
-                );
-            let mut list = div()
-                .id("ai.mention_menu.list")
-                .debug_selector(|| "ai.mention_menu.list".to_owned())
-                .track_scroll(&self.ai_panel.mention_scroll)
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .max_h(max_menu_h)
-                .overflow_y_scroll()
-                .gap(px(components::HAIRLINE_WIDTH));
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            let mut last_cat: Option<AiMentionCategory> = None;
-            for (idx, item) in mention_matches.iter().cloned().enumerate() {
-                if last_cat != Some(item.category) {
-                    last_cat = Some(item.category);
-                    list = list.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .px(metrics.scale(spacing::TIGHT))
-                            .pt(metrics.scale(if idx == 0 {
-                                spacing::HAIRLINE
-                            } else {
-                                spacing::HALF
-                            }))
-                            .pb(px(AI_MENTION_HEADER_BOTTOM_PAD))
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(item.category.heading(locale)),
-                    );
-                }
-                let selected = idx == mention_marked;
-                let selector = item.selector.clone();
-                let title = item.title.clone();
-                let badge = item.badge.clone();
-                let detail = item.detail.clone();
-                let icon = item.icon;
-                list = list.child(
-                    div()
-                        .id(("ai.mention.item", idx))
-                        .debug_selector(move || selector.clone())
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HALF))
-                        .rounded(px(radius::SMALL))
-                        .cursor_pointer()
-                        .when(selected, |row| {
-                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
-                        })
-                        .when(!selected, |row| row.hover(move |style| style.bg(hover)))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                            window.prevent_default();
-                        })
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.ai_apply_mention_item(item.clone(), window, cx);
-                        }))
-                        .child(icons::icon(
-                            icon,
-                            metrics.small_icon_size(),
-                            if selected {
-                                theme::swatch(palette::ACCENT)
-                            } else {
-                                theme::swatch(palette::TEXT_MUTED)
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(metrics.caption_size())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                        .child(SharedString::from(title)),
-                                )
-                                .when_some(detail, |row, text| {
-                                    row.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(metrics.caption_size())
-                                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                                            .child(SharedString::from(text)),
-                                    )
-                                }),
-                        )
-                        .when_some(badge, |row, (label, tone)| {
-                            row.child(components::chip(label, tone, metrics).flex_none())
-                        }),
-                );
-            }
-            // Anchor upward above the bottom composer card so the popover never
-            // covers the input field or shifts the transcript layout (R7, R9).
-            div()
-                .absolute()
-                .bottom_full()
-                .left_0()
-                .right_0()
-                .mb(metrics.scale(spacing::HALF))
-                .occlude()
-                .child(
-                    div()
-                        .id("ai.mention_menu")
-                        .debug_selector(|| "ai.mention_menu".to_owned())
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(components::HAIRLINE_WIDTH))
-                        .p(metrics.scale(spacing::HALF))
-                        .rounded(px(radius::MEDIUM))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .bg(theme::swatch(palette::OVERLAY))
-                        .elevation(Elevation::Overlay)
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .px(metrics.scale(spacing::TIGHT))
-                                .pb(px(AI_MENTION_HEADER_BOTTOM_PAD))
-                                .border_b_1()
-                                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .debug_selector(|| "ai.mention_menu.hint".to_owned())
-                                .child(mention_strings.mention_menu_hint),
-                        )
-                        .child(list),
-                )
-        });
-
-        let slash_popover = slash_open.then(|| {
-            let mut menu = div()
-                .id("ai.slash_menu")
-                .debug_selector(|| "ai.slash_menu".to_owned())
-                .track_scroll(&self.ai_panel.slash_scroll)
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .max_h(metrics.scale(AI_SLASH_MENU_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .gap(px(components::HAIRLINE_WIDTH))
-                .p(metrics.scale(spacing::HALF))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .bg(theme::swatch(palette::OVERLAY));
-            let hover = theme::swatch(palette::SURFACE_HOVER);
-            for (idx, cmd) in slash_matches.iter().cloned().enumerate() {
-                let selected = idx == slash_marked;
-                let selector = format!("ai.slash.{}", cmd.name);
-                let cmd_name = cmd.name.clone();
-                let cmd_desc = cmd.desc.clone();
-                menu = menu.child(
-                    div()
-                        .id(("ai.slash.item", idx))
-                        .debug_selector(move || selector.clone())
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HALF))
-                        .rounded(px(radius::SMALL))
-                        .cursor_pointer()
-                        .when(selected, |row| {
-                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
-                        })
-                        .when(!selected, |row| row.hover(move |style| style.bg(hover)))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.ai_apply_slash_command(cmd.clone(), window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family(crate::app::terminal::monospace_family())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::ACCENT))
-                                .child(format!("/{cmd_name}")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .debug_selector(move || format!("ai.slash.{idx}.desc"))
-                                .child(SharedString::from(cmd_desc)),
-                        ),
-                );
-            }
-            div()
-                .absolute()
-                .bottom_full()
-                .left_0()
-                .right_0()
-                .mb(metrics.scale(spacing::HALF))
-                .child(menu)
-        });
+        let can_overlay = self.palette.is_none()
+            && if mode == AiSurfaceMode::Modal {
+                !self.dialog_over_pickers_open(cx)
+            } else {
+                !self.has_blocking_modal(cx)
+            };
+        let suggestions = (can_overlay && (prompt_focused || window.is_none()))
+            .then(|| self.ai_suggestions(cx))
+            .flatten();
 
         let streaming_here = self.ai_panel.is_streaming_conversation(conversation);
         let action_button = if streaming_here {
@@ -13409,10 +10382,13 @@ impl ShelluneView {
                 card.hover(move |style| style.border_color(hover_border))
             })
             .children(self.ai_context_chips_section(cx))
-            .children(self.ai_quick_attach_strip(cx));
+            .when(!hide_quick_attach, |card| {
+                card.children(self.ai_quick_attach_strip(cx))
+            });
         if let Some(area) = self.ai_panel.prompt.as_ref() {
             card = card.child(
                 div()
+                    .debug_selector(|| "ai.composer.input".to_owned())
                     .flex_shrink()
                     .min_h(metrics.scale(if mode.is_fullscreen() {
                         AI_COMPOSER_FULL_MIN_HEIGHT
@@ -13434,6 +10410,25 @@ impl ShelluneView {
                         }),
                     )
                     .child(area.clone()),
+            );
+        }
+        if streaming_here && (has_text || !self.ai_panel.context.is_empty()) {
+            let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
+            card = card.child(
+                div()
+                    .debug_selector(|| "ai.draft.pending".to_owned())
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .px(metrics.scale(spacing::SNUG))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .whitespace_normal()
+                    .child(if mode.is_fullscreen() {
+                        ux.drafting
+                    } else {
+                        ux.drafting_compact
+                    }),
             );
         }
         card = card.child(
@@ -13461,107 +10456,20 @@ impl ShelluneView {
                 {
                     return;
                 }
-                let modifiers = &event.keystroke.modifiers;
-                let matches = this.ai_slash_matches(cx);
-                if !matches.is_empty() && modifiers.number_of_modifiers() == 0 {
-                    match event.keystroke.key.as_str() {
-                        "down" => {
-                            let last = matches.len().saturating_sub(1);
-                            this.ai_panel.slash_highlight =
-                                (this.ai_panel.slash_highlight + 1).min(last);
-                            this.ai_panel
-                                .slash_scroll
-                                .scroll_to_item(this.ai_panel.slash_highlight);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "up" => {
-                            this.ai_panel.slash_highlight =
-                                this.ai_panel.slash_highlight.saturating_sub(1);
-                            this.ai_panel
-                                .slash_scroll
-                                .scroll_to_item(this.ai_panel.slash_highlight);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "enter" | "tab" => {
-                            let idx = this
-                                .ai_panel
-                                .slash_highlight
-                                .min(matches.len().saturating_sub(1));
-                            this.ai_apply_slash_command(matches[idx].clone(), window, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        "escape" => {
-                            if let Some(area) = this.ai_panel.prompt.as_ref() {
-                                this.ai_panel.slash_dismissed_text =
-                                    Some(area.read(cx).text().to_owned());
-                            }
-                            this.ai_panel.slash_highlight = 0;
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        _ => {}
-                    }
+                if this
+                    .ai_panel
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|area| area.read(cx).is_composing())
+                {
+                    return;
                 }
-                let mention_matches = this.ai_mention_matches(cx);
-                if !mention_matches.is_empty() && modifiers.number_of_modifiers() == 0 {
-                    match event.keystroke.key.as_str() {
-                        "down" => {
-                            let last = mention_matches.len().saturating_sub(1);
-                            this.ai_panel.mention_highlight =
-                                (this.ai_panel.mention_highlight + 1).min(last);
-                            let child_idx = ai_mention_child_index(
-                                &mention_matches,
-                                this.ai_panel.mention_highlight,
-                            );
-                            this.ai_panel.mention_scroll.scroll_to_item(child_idx);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "up" => {
-                            let last = mention_matches.len().saturating_sub(1);
-                            this.ai_panel.mention_highlight =
-                                this.ai_panel.mention_highlight.min(last).saturating_sub(1);
-                            let child_idx = if this.ai_panel.mention_highlight == 0 {
-                                0
-                            } else {
-                                ai_mention_child_index(
-                                    &mention_matches,
-                                    this.ai_panel.mention_highlight,
-                                )
-                            };
-                            this.ai_panel.mention_scroll.scroll_to_item(child_idx);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        "enter" | "tab" => {
-                            let idx = this
-                                .ai_panel
-                                .mention_highlight
-                                .min(mention_matches.len().saturating_sub(1));
-                            this.ai_apply_mention_item(mention_matches[idx].clone(), window, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        "escape" => {
-                            if let Some(area) = this.ai_panel.prompt.as_ref() {
-                                this.ai_panel.mention_dismissed_text =
-                                    Some(area.read(cx).text().to_owned());
-                            }
-                            this.ai_panel.reset_mention_navigation();
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
-                        _ => {}
-                    }
+                let modifiers = &event.keystroke.modifiers;
+                if modifiers.number_of_modifiers() == 0
+                    && this.ai_suggestion_key(&event.keystroke.key, window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
                 }
                 if (event.keystroke.key == "tab" && modifiers.number_of_modifiers() == 0)
                     || (event.keystroke.key == "down"
@@ -13589,368 +10497,16 @@ impl ShelluneView {
                     }
                 }
             }))
-            .children(self.ai_ext_mcp_popover(conversation, cx))
-            .children(mention_popover)
-            .children(slash_popover)
+            .when(
+                can_overlay
+                    && suggestions.is_none()
+                    && self.open_picker_kind().is_none()
+                    && self.ai_panel.inspector.is_none(),
+                |dock| dock.children(self.ai_chip_preview(cx)),
+            )
+            .children(self.ai_composer_inspector(conversation, cx))
+            .children(suggestions)
             .child(card)
-    }
-
-    /// Live External MCP server/tool status pill in the AI composer bar (R8).
-    fn ai_ext_mcp_status_pill(
-        &self,
-        conversation: &str,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let servers = self.ext_mcp.library.servers();
-        if servers.is_empty() {
-            return None;
-        }
-        let metrics = self.metrics();
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let session_off = self.ai_ext_mcp_session_disabled.contains(conversation);
-        let muted = self.ai_ext_mcp_muted_servers.get(conversation);
-        let mut connected_servers = 0usize;
-        let mut active_tools = 0usize;
-        let mut error_servers = 0usize;
-        for srv in servers.iter().filter(|s| s.enabled) {
-            let status = self.ext_mcp.runtime(srv.id).map(|rt| &rt.status);
-            match status {
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected {
-                    tools, ..
-                }) => {
-                    if !session_off && !muted.is_some_and(|m| m.contains(&srv.id)) {
-                        connected_servers += 1;
-                        active_tools += tools.len();
-                    }
-                }
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Error { .. }) => {
-                    error_servers += 1;
-                }
-                _ => {}
-            }
-        }
-        let (label, tone) = if session_off {
-            (wb.ai_ext_mcp_pill_off.to_owned(), Tone::Neutral)
-        } else if error_servers > 0 {
-            (
-                copy::fill(
-                    wb.ai_ext_mcp_pill_error,
-                    &[("errors", &error_servers.to_string())],
-                ),
-                Tone::Danger,
-            )
-        } else if connected_servers > 0 {
-            (
-                copy::fill(
-                    wb.ai_ext_mcp_pill_connected,
-                    &[
-                        ("servers", &connected_servers.to_string()),
-                        ("tools", &active_tools.to_string()),
-                    ],
-                ),
-                Tone::Positive,
-            )
-        } else {
-            (wb.ai_ext_mcp_pill_none.to_owned(), Tone::Neutral)
-        };
-        let short_label = if compact {
-            if error_servers > 0 {
-                format!("MCP !{error_servers}")
-            } else if session_off {
-                "MCP".to_owned()
-            } else {
-                format!("MCP {active_tools}")
-            }
-        } else {
-            label.clone()
-        };
-        let open = self.ai_ext_mcp_popover_open;
-        let icon_color = match tone {
-            Tone::Danger => theme::swatch(palette::DANGER),
-            Tone::Positive => theme::swatch(palette::ACCENT_ON_TINT),
-            _ => theme::swatch(palette::TEXT_MUTED),
-        };
-        Some(
-            div()
-                .id("ai.ext_mcp.pill")
-                .debug_selector(|| "ai.ext_mcp.pill".to_owned())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::HALF))
-                .min_h(metrics.hit_target())
-                .px(metrics.space(spacing::TIGHT))
-                .rounded_full()
-                .border_1()
-                .border_color(theme::swatch(if tone == Tone::Danger {
-                    palette::DANGER
-                } else if open || tone == Tone::Positive {
-                    palette::ACCENT
-                } else {
-                    palette::BORDER
-                }))
-                .bg(theme::swatch(if tone == Tone::Danger {
-                    palette::DANGER_TINT
-                } else if tone == Tone::Positive || open {
-                    palette::ACCENT_TINT
-                } else {
-                    palette::SURFACE_SELECTED
-                }))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(if tone == Tone::Danger {
-                    palette::TEXT_PRIMARY
-                } else if tone == Tone::Positive || open {
-                    palette::ACCENT_ON_TINT
-                } else {
-                    palette::TEXT_SECONDARY
-                }))
-                .cursor_pointer()
-                .tooltip(components::tooltip(SharedString::from(label)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ai_ext_mcp_popover_open = !this.ai_ext_mcp_popover_open;
-                    cx.notify();
-                }))
-                .child(icons::icon(
-                    if tone == Tone::Danger {
-                        Icon::AlertTriangle
-                    } else {
-                        Icon::Plug
-                    },
-                    metrics.small_icon_size(),
-                    icon_color,
-                ))
-                .child(SharedString::from(short_label)),
-        )
-    }
-
-    /// Popover anchored above the AI composer showing live External MCP servers, per-session
-    /// quick toggle, and 1-click Reconnect for crashed/disconnected servers (R8).
-    fn ai_ext_mcp_popover(&self, conversation: &str, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.ai_ext_mcp_popover_open {
-            return None;
-        }
-        let metrics = self.metrics();
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let session_off = self.ai_ext_mcp_session_disabled.contains(conversation);
-        let conv_for_master = conversation.to_owned();
-        let servers = self.ext_mcp.library.servers();
-
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .p(metrics.space(spacing::SNUG))
-            .gap(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_medium())
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER_STRONG))
-            .bg(theme::swatch(palette::OVERLAY))
-            .elevation(Elevation::Overlay)
-            .debug_selector(|| "ai.ext_mcp.popover".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.label_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(wb.ai_ext_mcp_popover_title),
-                    )
-                    .child(
-                        components::compact_button(
-                            if session_off {
-                                wb.ext_mcp_enable
-                            } else {
-                                wb.ext_mcp_disable
-                            },
-                            if session_off {
-                                Variant::Primary
-                            } else {
-                                Variant::Secondary
-                            },
-                            metrics,
-                        )
-                        .id("ai.ext_mcp.session_toggle")
-                        .debug_selector(|| "ai.ext_mcp.session_toggle".to_owned())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.ai_ext_mcp_session_disabled.contains(&conv_for_master) {
-                                this.ai_ext_mcp_session_disabled.remove(&conv_for_master);
-                            } else {
-                                this.ai_ext_mcp_session_disabled
-                                    .insert(conv_for_master.clone());
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            );
-
-        if servers.is_empty() {
-            panel = panel.child(
-                div()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(wb.ai_ext_mcp_no_servers),
-            );
-            return Some(panel);
-        }
-
-        for (idx, srv) in servers.iter().enumerate() {
-            let sid = srv.id;
-            let status = self.ext_mcp.runtime(sid).map(|rt| &rt.status);
-            let (status_text, status_tone, error_detail, can_reconnect) = match status {
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connected {
-                    tools, ..
-                }) => (
-                    format!(
-                        "{} · {}",
-                        wb.ext_mcp_status_connected,
-                        copy::fill(
-                            wb.ext_mcp_tools_count,
-                            &[("count", &tools.len().to_string())]
-                        )
-                    ),
-                    Tone::Positive,
-                    None,
-                    false,
-                ),
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Connecting) => (
-                    wb.ext_mcp_status_connecting.to_owned(),
-                    Tone::Accent,
-                    None,
-                    false,
-                ),
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::VaultLocked) => (
-                    wb.ext_mcp_status_vault_locked.to_owned(),
-                    Tone::Warning,
-                    Some(wb.ext_mcp_vault_locked_detail.to_owned()),
-                    true,
-                ),
-                Some(crate::app::mcp_client::ExternalMcpServerStatus::Error {
-                    message, ..
-                }) => (
-                    wb.ext_mcp_status_error.to_owned(),
-                    Tone::Danger,
-                    Some(message.clone()),
-                    true,
-                ),
-                _ => (
-                    wb.ext_mcp_status_disconnected.to_owned(),
-                    Tone::Neutral,
-                    None,
-                    srv.enabled,
-                ),
-            };
-            let is_muted = self
-                .ai_ext_mcp_muted_servers
-                .get(conversation)
-                .is_some_and(|set| set.contains(&sid));
-            let conv_for_srv = conversation.to_owned();
-            let mut row_actions = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE));
-            if srv.enabled && !can_reconnect {
-                row_actions = row_actions.child(
-                    components::compact_button(
-                        if is_muted {
-                            wb.ai_ext_mcp_server_toggle_off
-                        } else {
-                            wb.ai_ext_mcp_server_toggle_on
-                        },
-                        if is_muted {
-                            Variant::Ghost
-                        } else {
-                            Variant::Secondary
-                        },
-                        metrics,
-                    )
-                    .id(SharedString::from(format!(
-                        "ai.ext_mcp.server.toggle.{idx}"
-                    )))
-                    .debug_selector(move || format!("ai.ext_mcp.server.toggle.{idx}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let entry = this
-                            .ai_ext_mcp_muted_servers
-                            .entry(conv_for_srv.clone())
-                            .or_default();
-                        if !entry.remove(&sid) {
-                            entry.insert(sid);
-                        }
-                        cx.notify();
-                    })),
-                );
-            }
-            if can_reconnect {
-                row_actions = row_actions.child(
-                    components::compact_button(wb.ext_mcp_reconnect, Variant::Primary, metrics)
-                        .id(SharedString::from(format!(
-                            "ai.ext_mcp.server.reconnect.{idx}"
-                        )))
-                        .debug_selector(move || format!("ai.ext_mcp.server.reconnect.{idx}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ext_mcp_connect_server(sid, true, cx);
-                        })),
-                );
-            }
-            panel = panel.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.space(spacing::HALF))
-                    .p(metrics.space(spacing::TIGHT))
-                    .rounded(metrics.radius_small())
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::SURFACE))
-                    .debug_selector(move || format!("ai.ext_mcp.server.{idx}"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .gap(metrics.space(spacing::HAIRLINE))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(metrics.caption_size())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(srv.name.clone())),
-                                    )
-                                    .child(components::chip(status_text, status_tone, metrics)),
-                            )
-                            .child(row_actions),
-                    )
-                    .when_some(error_detail, |card, detail| {
-                        card.child(
-                            div()
-                                .whitespace_normal()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::DANGER))
-                                .child(SharedString::from(detail)),
-                        )
-                    }),
-            );
-        }
-        Some(panel)
     }
 
     /// Explicit user-clicked `+ Terminal` and `+ Last error` quick-attach chips in the AI
@@ -14017,6 +10573,8 @@ impl ShelluneView {
                 copy::workbench_ux::workbench_ux_for(self.workspace.locale())
                     .ai_summarize_compact_busy,
             )
+        } else if !self.ai_panel.incoming_files.is_empty() {
+            Some(copy::ai_ux::ai_ux_for(self.workspace.locale()).wait_files)
         } else if !has_provider {
             Some(strings.send_needs_provider)
         } else if !has_text && self.ai_panel.context.is_empty() {
@@ -14062,6 +10620,8 @@ impl ShelluneView {
         show_time: bool,
         find_query: Option<&str>,
         active_find_match: Option<usize>,
+        reveal_match: bool,
+        window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -14089,32 +10649,53 @@ impl ShelluneView {
             .flatten()
             .filter(|m| !m.trim().is_empty());
         let usage_tag = is_assistant.then_some(msg.usage).flatten().map(|u| {
-            copy::fill(
-                strings.usage_badge,
-                &[
-                    ("total", &u.total_units.to_string()),
-                    ("input", &u.input_units.to_string()),
-                    ("output", &u.output_units.to_string()),
-                ],
+            (
+                format!("{} tokens", format_compact_tokens(u.total_units, false)),
+                copy::fill(
+                    strings.usage_badge,
+                    &[
+                        ("total", &u.total_units.to_string()),
+                        ("input", &u.input_units.to_string()),
+                        ("output", &u.output_units.to_string()),
+                    ],
+                ),
             )
         });
 
         let header = div()
             .flex()
+            .flex_none()
             .flex_wrap()
             .items_center()
-            .w_full()
+            .when(is_assistant, |row| row.w_full())
             .min_w_0()
             .min_h(metrics.compact_control_height())
             .gap(metrics.scale(spacing::TIGHT))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .when(!is_assistant, |row| row.justify_end())
             .child(
                 div()
                     .id(("ai.msg.role", idx))
                     .debug_selector(move || format!("ai.msg.{idx}.role"))
                     .flex_none()
-                    .text_size(metrics.caption_size())
+                    .flex()
+                    .items_center()
+                    .gap(metrics.scale(spacing::NARROW))
+                    .whitespace_nowrap()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .when(is_assistant, |role| {
+                        role.child(icons::icon(
+                            Icon::Sparkle,
+                            metrics.icon_size(),
+                            theme::swatch(palette::ACCENT),
+                        ))
+                    })
+                    .when(!is_assistant && !always_show_actions, |role| {
+                        role.opacity(0.0)
+                            .group_hover(group.clone(), |style| style.opacity(1.0))
+                    })
                     .when_some(stamp.clone(), |role, stamp| {
                         role.tooltip(components::tooltip(stamp))
                     })
@@ -14122,32 +10703,25 @@ impl ShelluneView {
             )
             .when_some(model_tag, |row, model| {
                 row.child(
-                    components::tag(model, metrics)
-                        .debug_selector(move || format!("ai.msg.{idx}.model")),
+                    div()
+                        .id(("ai.msg.model", idx))
+                        .min_w_0()
+                        .max_w(relative(0.46))
+                        .truncate()
+                        .tooltip(components::tooltip(model.clone()))
+                        .debug_selector(move || format!("ai.msg.{idx}.model"))
+                        .child(components::line_text(model)),
                 )
             })
-            .when_some(timestamp, |row, ts| {
+            .when_some(usage_tag, |row, (label, detail)| {
                 row.child(
                     div()
-                        .id(("ai.msg.time", idx))
+                        .id(("ai.msg.usage", idx))
                         .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(move || format!("ai.msg.{idx}.time"))
-                        .when_some(stamp.clone(), |time, stamp| {
-                            time.tooltip(components::tooltip(stamp))
-                        })
-                        .child(SharedString::from(ts)),
-                )
-            })
-            .when_some(usage_tag, |row, u| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .whitespace_nowrap()
+                        .tooltip(components::tooltip(detail))
                         .debug_selector(move || format!("ai.msg.{idx}.usage"))
-                        .child(SharedString::from(u)),
+                        .child(SharedString::from(label)),
                 )
             })
             .when(msg.cancelled, |row| {
@@ -14157,7 +10731,6 @@ impl ShelluneView {
                     metrics,
                 ))
             })
-            .child(div().flex_1())
             .when(!is_assistant, |row| {
                 let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
                 let is_copied = self.is_copied_feedback(copy_key.as_ref());
@@ -14231,14 +10804,32 @@ impl ShelluneView {
                             )),
                         ),
                 )
+            })
+            .when_some(timestamp, |row, ts| {
+                row.child(
+                    div()
+                        .id(("ai.msg.time", idx))
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(move || format!("ai.msg.{idx}.time"))
+                        .when_some(stamp.clone(), |time, stamp| {
+                            time.tooltip(components::tooltip(stamp))
+                        })
+                        .child(SharedString::from(ts)),
+                )
             });
 
-        let mut bubble = ai_bubble(is_assistant, metrics)
-            .group(group.clone())
-            .debug_selector(move || format!("ai.msg.{idx}"))
-            .child(header);
+        let mut bubble =
+            ai_bubble(is_assistant, metrics).debug_selector(move || format!("ai.msg.{idx}"));
 
         if !is_assistant {
+            if let Some(window) = window
+                && msg.context_labels.is_empty()
+                && let Some(width) = question_width(window, &content, metrics)
+            {
+                bubble = bubble.max_w(width);
+            }
             if !msg.context_labels.is_empty() {
                 let mut pills = div()
                     .flex()
@@ -14261,9 +10852,12 @@ impl ShelluneView {
                     user_md_opts = user_md_opts
                         .with_find_query(Some(SharedString::from(q.to_owned())), active_find_match);
                 }
+                if reveal_match {
+                    user_md_opts = user_md_opts.with_find_scroll(self.ai_panel.scroll.clone());
+                }
                 bubble = bubble.child(
                     div()
-                        .w_full()
+                        .flex_none()
                         .min_w_0()
                         .whitespace_normal()
                         .text_size(metrics.body_size())
@@ -14280,8 +10874,40 @@ impl ShelluneView {
                     .border_color(theme::swatch(palette::FOCUS_RING))
                     .child(ai_keyboard_mark(idx))
             });
-            return ai_bubble_row(false).child(bubble.relative());
+            // Place the question controls in the free space beside a short
+            // question. For longer text the toolbar gets its own line so it
+            // never covers a selection or steals width from the bubble.
+            return ai_bubble_row(false)
+                .group(group)
+                .flex_wrap()
+                .items_center()
+                .gap_x(metrics.space(spacing::TIGHT))
+                .child(header)
+                .child(bubble.relative());
         }
+        // Keep the latest actions beside the end of the answer. Earlier answers
+        // share their metadata row with their actions so a hidden toolbar leaves
+        // no extra blank line between two short exchanges.
+        let actions = self.ai_reply_actions(
+            idx,
+            content.clone(),
+            !msg.cancelled && !streaming_here && !self.ai_compact_busy.contains(&conv_id),
+            always_show_actions,
+            cx,
+        );
+        let (header, footer) = if is_last_reply {
+            #[cfg(feature = "ui-capture")]
+            let actions = {
+                let tail = self.ai_panel.capture_tail.clone();
+                actions.on_children_prepainted(move |bounds, _, _| {
+                    tail.actions.set(bounds.first().copied())
+                })
+            };
+            (header, Some(actions.mt(metrics.space(spacing::HALF))))
+        } else {
+            (header.child(actions.ml_auto()), None)
+        };
+        bubble = bubble.group(group).child(header);
 
         // Collapsible scrollable thought process block keyed by stable (conv_id, msg_id) (R4).
         if let Some(thinking_text) = self
@@ -14363,61 +10989,7 @@ impl ShelluneView {
             bubble = bubble.child(disclosure);
         }
 
-        // Persisted collapsible Execution Plan & Progress Card when >= 2 steps exist (R6).
-        if let Some(plan) = msg.plan.as_ref().filter(|p| p.steps.len() >= 2) {
-            let expanded = self
-                .ai_panel
-                .plan_cards_expanded
-                .get(&(conv_id.clone(), msg_id))
-                .copied()
-                .unwrap_or(false);
-            let toggle_conv = conv_id.clone();
-            bubble = bubble.child(self.ai_render_execution_plan_card(
-                format!("ai.msg.{idx}.plan"),
-                plan,
-                expanded,
-                false,
-                move |this, cx| {
-                    let key = (toggle_conv.clone(), msg_id);
-                    let entry = this
-                        .ai_panel
-                        .plan_cards_expanded
-                        .entry(key)
-                        .or_insert(false);
-                    *entry = !*entry;
-                    cx.notify();
-                },
-                |_this, _cx| {},
-                cx,
-            ));
-        }
-
-        // Persisted collapsible redacted tool call cards executed during this reply (R3, R4).
-        for (tidx, record) in msg.tool_records.iter().enumerate() {
-            let expanded = self
-                .ai_panel
-                .tool_cards_expanded
-                .get(&(conv_id.clone(), msg_id, tidx))
-                .copied()
-                .unwrap_or(false);
-            let toggle_conv = conv_id.clone();
-            bubble = bubble.child(self.ai_render_tool_card(
-                format!("ai.msg.{idx}.tool.{tidx}"),
-                record,
-                expanded,
-                move |this, cx| {
-                    let key = (toggle_conv.clone(), msg_id, tidx);
-                    let entry = this
-                        .ai_panel
-                        .tool_cards_expanded
-                        .entry(key)
-                        .or_insert(false);
-                    *entry = !*entry;
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
+        bubble = bubble.children(self.ai_saved_activity(&conv_id, idx, msg_id, msg, cx));
 
         // The reply as Markdown with Copy, Insert, Run, Save-to-Snippet, and Save-to-Note (R4, R6).
         let blocks = parse_markdown_cached(&content);
@@ -14428,13 +11000,23 @@ impl ShelluneView {
         let toolbar = self.ai_code_toolbar(idx, cx);
         let mut options = self
             .markdown_options(format!("ai.msg.{idx}"), cx)
+            .with_table_actions(Self::table_handler(cx))
             .with_actions(actions)
             .with_labeled_code_toolbar(toolbar);
         if let Some(q) = find_query {
             options =
                 options.with_find_query(Some(SharedString::from(q.to_owned())), active_find_match);
         }
-        bubble = bubble.child(render_markdown(&blocks, &options, metrics));
+        if reveal_match {
+            options = options.with_find_scroll(self.ai_panel.scroll.clone());
+        }
+        let body = render_markdown(&blocks, &options, metrics).flex_none();
+        #[cfg(feature = "ui-capture")]
+        let body = body.when(is_last_reply && !streaming_here, |body| {
+            let tail = self.ai_panel.capture_tail.clone();
+            body.on_children_prepainted(move |bounds, _, _| tail.text.set(bounds.last().copied()))
+        });
+        bubble = bubble.child(body);
 
         // Truncation banner + one-click Continue generating action when finish_reason was non-normal (R2).
         if let Some(trunc_text) = match msg.finish_reason.as_deref() {
@@ -14478,33 +11060,28 @@ impl ShelluneView {
             );
         }
 
-        let can_regenerate = !msg.cancelled && !streaming_here;
-        bubble = bubble.child(self.ai_reply_actions(
-            idx,
-            content,
-            can_regenerate,
-            always_show_actions,
-            cx,
-        ));
-        let edge = if keyboard_on {
-            theme::swatch(palette::FOCUS_RING)
-        } else {
-            theme::faded(theme::swatch(palette::BORDER), 0.7)
-        };
-        let bubble = bubble
-            .border_l_2()
-            .border_color(edge)
-            .pl(metrics.scale(spacing::TIGHT));
-        ai_bubble_row(true)
-            .child(bubble.when(keyboard_on, |bubble| bubble.child(ai_keyboard_mark(idx))))
+        bubble = bubble.children(footer);
+        ai_bubble_row(true).child(bubble.relative().when(keyboard_on, |bubble| {
+            bubble.child(
+                ai_keyboard_mark(idx)
+                    .w(metrics.scale(spacing::HALF))
+                    .h_full()
+                    .left(-metrics.scale(spacing::NARROW))
+                    .rounded_full()
+                    .bg(theme::swatch(palette::FOCUS_RING)),
+            )
+        }))
     }
 
-    /// Whether the actions under message `idx` are shown without the pointer on it:
-    /// while the keyboard is on it or while one of its menus is open. No message keeps
-    /// them shown otherwise, not even the last reply, so a resting transcript is
-    /// free of icons (R7).
-    fn ai_reply_actions_pinned(&self, idx: usize, keyboard: Option<usize>) -> bool {
-        keyboard == Some(idx)
+    /// Show the current answer's toolbar, plus any message in keyboard or menu use.
+    fn ai_reply_actions_pinned(
+        &self,
+        idx: usize,
+        keyboard: Option<usize>,
+        latest_reply: Option<usize>,
+    ) -> bool {
+        latest_reply == Some(idx)
+            || keyboard == Some(idx)
             || self.picker_is_open(PickerKind::AiSaveNote(idx))
             || self.picker_is_open(PickerKind::AiReplyActions(idx))
             || self.picker_is_open(PickerKind::AiUserMessage(idx))
@@ -14608,6 +11185,8 @@ impl ShelluneView {
                 // The transcript's children are its messages, in order, on the side
                 // panel and the full page alike; the message reached starts at the
                 // top of the view, so its start is always read first (R4).
+                self.ai_panel.follow_bottom = false;
+                self.ai_panel.place_anchor = None;
                 self.ai_panel.scroll.scroll_to_top_of_item(target);
                 cx.notify();
                 true
@@ -14655,8 +11234,7 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .gap(metrics.scale(spacing::HALF))
-            .mt(metrics.scale(spacing::HAIRLINE))
-            .h(metrics.compact_control_height())
+            .h(metrics.hit_target())
             .debug_selector(move || format!("ai.msg.{idx}.actions"))
             .when(!pinned, |row| {
                 row.opacity(0.0)
@@ -14685,10 +11263,12 @@ impl ShelluneView {
                     components::icon_only_button(Icon::Refresh, metrics)
                         .id(("ai.msg.regenerate", idx))
                         .debug_selector(move || format!("ai.msg.{idx}.regenerate"))
-                        .tooltip(components::tooltip(strings.regenerate))
+                        .tooltip(components::tooltip(
+                            self.regenerate_label(&self.ai_conversation_id(), idx),
+                        ))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
-                            this.ai_regenerate_message(idx, cx);
+                            this.request_regeneration(idx, cx);
                         })),
                 )
             });
@@ -14865,17 +11445,20 @@ impl ShelluneView {
             actions.push(AiReplyAction::AppendMenu);
         }
         let conv_id = self.ai_conversation_id();
-        let streaming = self.ai_panel.is_streaming_conversation(&conv_id);
+        let busy = self.history_change_busy(&conv_id);
         let cancelled = self
             .ai_history
             .get(&conv_id)
             .and_then(|conv| conv.messages.get(idx))
             .is_some_and(|msg| msg.cancelled);
-        if !streaming && !cancelled {
+        if !busy && !cancelled {
             items.push(
-                PickerItem::new(format!("ai.msg.{idx}.menu.regenerate"), strings.regenerate)
-                    .icon(Icon::Refresh)
-                    .group(reply),
+                PickerItem::new(
+                    format!("ai.msg.{idx}.menu.regenerate"),
+                    self.regenerate_label(&conv_id, idx),
+                )
+                .icon(Icon::Refresh)
+                .group(reply),
             );
             actions.push(AiReplyAction::Regenerate);
         }
@@ -14979,7 +11562,7 @@ impl ShelluneView {
                 let count = self.ai_save_items(idx, &content).0.len();
                 self.toggle_picker(PickerKind::AiSaveNote(idx), count, window, cx);
             }
-            AiReplyAction::Regenerate => self.ai_regenerate_message(idx, cx),
+            AiReplyAction::Regenerate => self.request_regeneration(idx, cx),
             AiReplyAction::Code(code_action, block) => {
                 let blocks = parse_markdown_cached(&content);
                 let Some(code) = blocks.iter().find_map(|candidate| match candidate {
@@ -15181,7 +11764,6 @@ impl ShelluneView {
                 self.settings_pending_reveal.set(false);
                 self.settings_pending_reveal_item.set(None);
                 self.ai_inline_focus_pending = Some(self.ai_leave_actions[0].clone());
-                self.ai_leave_reveal.set(true);
             }
             cx.notify();
             return false;
@@ -15246,6 +11828,9 @@ impl ShelluneView {
             &editor.base_url,
             &editor.model,
             &editor.api_key,
+            &editor.model_filter,
+            &editor.custom_model_input,
+            &editor.max_output_limit,
         ] {
             let field = field.read(cx);
             if field.focus_handle().is_focused(window) {
@@ -15258,7 +11843,7 @@ impl ShelluneView {
     fn close_ai_provider_editor(&mut self, cx: &mut Context<Self>) {
         self.reset_ai_provider_reveal(cx);
         if let Some(editor) = self.ai_provider_editor.as_mut() {
-            editor.cancel_test();
+            editor.cancel_requests();
         }
         self.ai_provider_editor = None;
         self.ai_provider_leave = None;
@@ -15354,9 +11939,9 @@ impl ShelluneView {
         let scroll = self.chat_models.as_ref()?;
         let zh = self.workspace.locale() == copy::Locale::Chinese;
         let title = match (zh, self.ai_provider_editor.as_ref().map(|e| e.id.is_some())) {
-            (true, Some(false)) => "添加供应商",
-            (true, Some(true)) => "编辑供应商与模型",
-            (true, None) => "供应商与模型",
+            (true, Some(false)) => "添加提供商",
+            (true, Some(true)) => "编辑提供商与模型",
+            (true, None) => "提供商与模型",
             (false, Some(false)) => "Add provider",
             (false, Some(true)) => "Edit provider and models",
             (false, None) => "Providers and models",
@@ -15371,6 +11956,8 @@ impl ShelluneView {
         );
         let body = self
             .settings_ai_providers_page(cx)
+            .px(self.metrics().space(spacing::LOOSE))
+            .pb(self.metrics().space(spacing::BASE))
             .flex_none()
             .into_any_element();
         Some(self.modal_with(
@@ -15381,7 +11968,10 @@ impl ShelluneView {
                 header,
                 subtitle,
                 body,
-                footer: None,
+                footer: self.ai_provider_editor.as_ref().map(|ed| {
+                    self.ai_provider_footer(ed, cx)
+                        .px(self.metrics().space(spacing::LOOSE))
+                }),
             },
             components::ModalBehaviour {
                 scroll: Some(scroll.clone()),
@@ -15390,21 +11980,44 @@ impl ShelluneView {
         ))
     }
 
-    /// Navigates directly to Settings -> Workspace -> AI Providers.
+    /// Reveal the chosen section even if the last settings visit was elsewhere.
     pub fn open_ai_provider_settings(&mut self, cx: &mut Context<Self>) {
+        self.open_ai_settings_item(super::settings::Item::AiProviders, cx);
+    }
+
+    fn open_ai_settings_item(&mut self, item: super::settings::Item, cx: &mut Context<Self>) {
         self.tool = None;
-        self.settings_nav
-            .select_item(super::settings::Item::AiProviders);
-        self.settings_reveal_item(
-            super::settings::Category::Workspace,
-            super::settings::Item::AiProviders,
-        );
+        self.settings_nav.select_item(item);
+        self.settings_reveal_item(item.category(), item);
         self.workspace.select(Destination::Settings);
         self.stop_inactive_line_senders(cx);
         cx.notify();
     }
 
     /// Opens the new AI provider form in Settings (R2, R5).
+    fn observe_ai_provider_inputs(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.ai_provider_editor.as_mut() else {
+            return;
+        };
+        editor.sync_inputs(cx);
+        for field in [
+            &editor.name,
+            &editor.base_url,
+            &editor.api_key,
+            &editor.model,
+            &editor.max_output_limit,
+        ] {
+            cx.observe(field, |view, _, cx| {
+                if let Some(editor) = view.ai_provider_editor.as_mut()
+                    && editor.sync_inputs(cx)
+                {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+    }
+
     pub fn open_new_ai_provider(&mut self, cx: &mut Context<Self>) {
         if !self.request_ai_provider_editor_leave(AiProviderLeaveIntent::Add, cx) {
             return;
@@ -15436,14 +12049,24 @@ impl ShelluneView {
             field.set_revealable(true, cx);
             field
         });
-        cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&model_filter, |_, _, cx| cx.notify()).detach();
         self.ai_provider_delete = None;
         self.ai_provider_leave = None;
         self.ai_inline_focus_pending = Some(name.read(cx).focus_handle().clone());
+        self.chat_models
+            .as_ref()
+            .unwrap_or(&self.settings_scroll)
+            .set_offset(Default::default());
         self.next_ai_provider_generation = self.next_ai_provider_generation.wrapping_add(1);
         self.ai_provider_editor = Some(AiProviderEditor {
+            revisions: None,
+            http_focus: cx.focus_handle(),
+            clear_focus: cx.focus_handle(),
+            reuse_focus: cx.focus_handle(),
+            reuse_key_from: None,
+            fetch_focus: cx.focus_handle(),
+            catalog_focus: cx.focus_handle(),
+            advanced_focus: cx.focus_handle(),
             action_focus: std::array::from_fn(|_| cx.focus_handle()),
             id: None,
             generation: self.next_ai_provider_generation.wrapping_sub(1),
@@ -15456,6 +12079,7 @@ impl ShelluneView {
             custom_model_input,
             model_filter,
             model_dropdown_open: false,
+            catalog: Default::default(),
             max_output_limit,
             reasoning_effort: None,
             api_key,
@@ -15481,6 +12105,7 @@ impl ShelluneView {
             test_state: None,
             models_state: None,
         });
+        self.observe_ai_provider_inputs(cx);
         cx.notify();
     }
 
@@ -15527,15 +12152,25 @@ impl ShelluneView {
             field.set_revealable(true, cx);
             field
         });
-        cx.observe(&base_url, |_, _, cx| cx.notify()).detach();
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&model_filter, |_, _, cx| cx.notify()).detach();
         let existing_models = provider.models().to_vec();
         self.ai_provider_delete = None;
         self.ai_provider_leave = None;
         self.ai_inline_focus_pending = Some(name.read(cx).focus_handle().clone());
+        self.chat_models
+            .as_ref()
+            .unwrap_or(&self.settings_scroll)
+            .set_offset(Default::default());
         self.next_ai_provider_generation = self.next_ai_provider_generation.wrapping_add(1);
         self.ai_provider_editor = Some(AiProviderEditor {
+            revisions: None,
+            http_focus: cx.focus_handle(),
+            clear_focus: cx.focus_handle(),
+            reuse_focus: cx.focus_handle(),
+            reuse_key_from: None,
+            fetch_focus: cx.focus_handle(),
+            catalog_focus: cx.focus_handle(),
+            advanced_focus: cx.focus_handle(),
             action_focus: std::array::from_fn(|_| cx.focus_handle()),
             id: Some(id),
             generation: self.next_ai_provider_generation.wrapping_sub(1),
@@ -15548,6 +12183,7 @@ impl ShelluneView {
             custom_model_input,
             model_filter,
             model_dropdown_open: false,
+            catalog: Default::default(),
             max_output_limit,
             reasoning_effort: provider.reasoning_effort(),
             api_key,
@@ -15573,6 +12209,7 @@ impl ShelluneView {
             test_state: None,
             models_state: None,
         });
+        self.observe_ai_provider_inputs(cx);
         cx.notify();
     }
 
@@ -15585,9 +12222,7 @@ impl ShelluneView {
         let Some(editor) = self.ai_provider_editor.as_mut() else {
             return;
         };
-        editor.cancel_test();
-        editor.test_state = None;
-        editor.models_state = None;
+        editor.cancel_requests();
         editor.preset = preset;
         if preset != AiProviderPreset::Custom {
             editor.protocol = preset.protocol();
@@ -15620,8 +12255,7 @@ impl ShelluneView {
         let Some(editor) = self.ai_provider_editor.as_mut() else {
             return;
         };
-        editor.cancel_test();
-        editor.test_state = None;
+        editor.cancel_requests();
         editor.protocol = protocol;
         let current_url = editor.base_url.read(cx).text().to_owned();
         let next_url = if is_protocol_default_base_url(&current_url) {
@@ -15645,6 +12279,9 @@ impl ShelluneView {
         let Some(editor) = self.ai_provider_editor.as_mut() else {
             return;
         };
+        editor.sync_inputs(cx);
+        editor.catalog.reset();
+        editor.model_dropdown_open = false;
         if let Some(AiModelsFetchState::Running { cancel, .. }) = editor.models_state.take() {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -15676,6 +12313,9 @@ impl ShelluneView {
             return;
         }
 
+        if !self.ai_allow_provider_key_use(cx) {
+            return;
+        }
         let existing_has_key = id
             .and_then(|existing| self.ai_providers.get(existing))
             .is_some_and(AiProviderConfig::has_api_key);
@@ -15759,6 +12399,7 @@ impl ShelluneView {
         let Some(editor) = self.ai_provider_editor.as_mut() else {
             return;
         };
+        editor.sync_inputs(cx);
         if editor.generation != editor_gen {
             return;
         }
@@ -15771,8 +12412,10 @@ impl ShelluneView {
         }
         match result {
             Ok(models) => {
-                editor.model_dropdown_open = !models.is_empty();
+                let opened = !models.is_empty();
+                editor.catalog.reset();
                 editor.models_state = Some(AiModelsFetchState::Loaded { models });
+                editor.catalog.reveal_on_fetch = opened && self.ai_provider_leave.is_none();
             }
             Err(AiError::Cancelled) => {
                 editor.models_state = None;
@@ -15793,7 +12436,8 @@ impl ShelluneView {
             return;
         }
         if let Some(editor) = self.ai_provider_editor.as_mut() {
-            editor.cancel_test();
+            editor.sync_inputs(cx);
+            editor.cancel_connection_test();
             editor.name_problem = None;
             editor.base_url_problem = None;
             editor.model_problem = None;
@@ -15850,6 +12494,9 @@ impl ShelluneView {
             }
         };
 
+        if !self.ai_allow_provider_key_use(cx) {
+            return;
+        }
         // Resolve API key: typed key takes precedence; existing stored key respects Vault lock.
         let api_key: Option<SecretString> = if !raw_key.is_empty() {
             Some(SecretString::new(raw_key))
@@ -15919,7 +12566,7 @@ impl ShelluneView {
     /// Cancels any in-flight AI provider connection probe (R5).
     pub fn cancel_ai_provider_connection_test(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.ai_provider_editor.as_mut() {
-            editor.cancel_test();
+            editor.cancel_connection_test();
             cx.notify();
         }
     }
@@ -15934,6 +12581,7 @@ impl ShelluneView {
         let Some(editor) = self.ai_provider_editor.as_mut() else {
             return;
         };
+        editor.sync_inputs(cx);
         if editor.generation != editor_gen {
             return;
         }
@@ -15991,6 +12639,8 @@ impl ShelluneView {
                 }
             };
             field.update(cx, |field, cx| field.set_invalid(true, cx));
+            self.ai_inline_focus_pending = Some(field.read(cx).focus_handle().clone());
+            self.ai_provider_reveal_field.set(true);
         }
         cx.notify();
     }
@@ -16002,7 +12652,14 @@ impl ShelluneView {
             return;
         }
         if let Some(editor) = self.ai_provider_editor.as_mut() {
-            editor.accept_model_input(cx);
+            if !editor.accept_model_input(cx) {
+                self.ai_inline_focus_pending =
+                    Some(editor.custom_model_input.read(cx).focus_handle().clone());
+                self.ai_provider_reveal_field.set(true);
+                cx.notify();
+                return;
+            }
+            editor.sync_inputs(cx);
             editor.name_problem = None;
             editor.base_url_problem = None;
             editor.model_problem = None;
@@ -16045,6 +12702,8 @@ impl ShelluneView {
                     ed.max_output_problem = Some(msg);
                     let f = ed.max_output_limit.clone();
                     f.update(cx, |field, cx| field.set_invalid(true, cx));
+                    self.ai_inline_focus_pending = Some(f.read(cx).focus_handle().clone());
+                    self.ai_provider_reveal_field.set(true);
                 }
                 cx.notify();
                 return;
@@ -16093,6 +12752,9 @@ impl ShelluneView {
                 return;
             }
         };
+        if !self.ai_allow_provider_key_use(cx) {
+            return;
+        }
         if let Err(problem) = next.set_provider_models(saved_id, models) {
             self.report_ai_provider_form_error(copy::ai_book_problem_text(&problem, locale), cx);
             return;
@@ -16335,9 +12997,38 @@ impl ShelluneView {
             }
             row
         });
-        page = page.child(self.ai_page_header(super::settings::Item::AiProviders, actions));
+        if !editing {
+            if self.chat_models.is_some() {
+                page = page.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .child(if zh {
+                                    "编辑连接或选择默认提供商。"
+                                } else {
+                                    "Edit a connection or choose the default provider."
+                                }),
+                        )
+                        .children(actions),
+                );
+            } else {
+                page = page.child(self.ai_page_header(super::settings::Item::AiProviders, actions));
+            }
+        }
+        if self.chat_models.is_none() && !editing {
+            page = page.children(self.history_storage_banner(true, cx));
+        }
 
-        if self.ai_panel.pending_clear_all && !self.ai_history.is_empty() {
+        if !editing && self.ai_panel.pending_clear_all && !self.ai_history.is_empty() {
             page = page.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "settings.ai.clear_history.confirm_bar".to_owned())
@@ -16425,11 +13116,7 @@ impl ShelluneView {
                         .child(components::empty_state(
                             Icon::Plug,
                             strings.no_providers,
-                            Some(SharedString::from(if zh {
-                                "添加一个提供商，测试连接后选择默认模型；密钥加密保存在密码库中。"
-                            } else {
-                                "Add a provider, test the connection, then pick a default model. Keys stay encrypted in the vault."
-                            })),
+                            Some(SharedString::from(strings.settings_providers_hint)),
                             None,
                             metrics,
                         )),
@@ -16521,7 +13208,11 @@ impl ShelluneView {
             let models_label = if zh {
                 format!("{model_count} 个模型")
             } else {
-                format!("{model_count} models")
+                if model_count == 1 {
+                    "1 model".to_owned()
+                } else {
+                    format!("{model_count} models")
+                }
             };
             let base_url = SharedString::from(provider.base_url().to_owned());
 
@@ -17832,1588 +14523,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    fn render_ai_provider_editor(&self, editor: &AiProviderEditor, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = copy::ai_for(self.workspace.locale());
-        let current_url = editor.base_url.read(cx).text().to_owned();
-        let needs_http_confirm = ai_requires_insecure_http_confirmation(&current_url).is_some();
-        let save_pending = self.ai_provider_form_save_pending();
-        let is_editing_with_key = editor
-            .id
-            .and_then(|id| self.ai_providers.get(id))
-            .is_some_and(AiProviderConfig::has_api_key);
-
-        let test_running = matches!(
-            editor.test_state,
-            Some(AiConnectionTestState::Running { .. })
-        );
-
-        let mut preset_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "settings.ai.presets".to_owned());
-        for preset in AiProviderPreset::ALL {
-            let selector = preset.selector();
-            preset_row = preset_row.child(
-                components::compact_button(
-                    ai_preset_label(preset, self.workspace.locale()),
-                    if editor.preset == preset {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id(selector)
-                .debug_selector(move || selector.to_owned())
-                .when(!save_pending, |button| {
-                    button.on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.ai_provider_apply_preset(preset, cx);
-                    }))
-                }),
-            );
-        }
-
-        let protocol_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .child(
-                components::compact_button(
-                    strings.protocol_openai,
-                    if editor.protocol == AiProtocol::OpenAiCompatible {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("settings.ai.protocol.openai")
-                .debug_selector(|| "settings.ai.protocol.openai".to_owned())
-                .when(!save_pending, |button| {
-                    button.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_provider_select_protocol(AiProtocol::OpenAiCompatible, cx);
-                    }))
-                }),
-            )
-            .child(
-                components::compact_button(
-                    strings.protocol_openai_responses,
-                    if editor.protocol == AiProtocol::OpenAiResponses {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("settings.ai.protocol.responses")
-                .debug_selector(|| "settings.ai.protocol.responses".to_owned())
-                .when(!save_pending, |button| {
-                    button.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_provider_select_protocol(AiProtocol::OpenAiResponses, cx);
-                    }))
-                }),
-            )
-            .child(
-                components::compact_button(
-                    strings.protocol_anthropic,
-                    if editor.protocol == AiProtocol::Anthropic {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id("settings.ai.protocol.anthropic")
-                .debug_selector(|| "settings.ai.protocol.anthropic".to_owned())
-                .when(!save_pending, |button| {
-                    button.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_provider_select_protocol(AiProtocol::Anthropic, cx);
-                    }))
-                }),
-            );
-
-        let name_control = if save_pending {
-            ai_read_only_field(
-                editor.name.read(cx).text().to_owned(),
-                "settings.ai.editor.name.disabled",
-                metrics,
-            )
-            .into_any_element()
-        } else {
-            editor.name.clone().into_any_element()
-        };
-        let base_url_control = if save_pending {
-            ai_read_only_field(
-                editor.base_url.read(cx).text().to_owned(),
-                "settings.ai.editor.base_url.disabled",
-                metrics,
-            )
-            .into_any_element()
-        } else {
-            editor.base_url.clone().into_any_element()
-        };
-        let model_control = if save_pending {
-            ai_read_only_field(
-                editor.model.read(cx).text().to_owned(),
-                "settings.ai.editor.model.disabled",
-                metrics,
-            )
-            .into_any_element()
-        } else {
-            editor.model.clone().into_any_element()
-        };
-        let api_key_control = if save_pending {
-            let key = editor.api_key.read(cx).text();
-            let masked = if key.is_empty() {
-                String::new()
-            } else {
-                "•".repeat(key.chars().count())
-            };
-            ai_read_only_field(masked, "settings.ai.editor.api_key.disabled", metrics)
-                .into_any_element()
-        } else {
-            editor.api_key.clone().into_any_element()
-        };
-
-        let fetching_models = matches!(
-            editor.models_state,
-            Some(AiModelsFetchState::Running { .. })
-        );
-        let model_row = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .child(div().flex_1().min_w_0().child(model_control))
-            .when(!save_pending, |row| {
-                row.child(
-                    components::compact_button_with_state(
-                        if fetching_models {
-                            strings.fetching_models
-                        } else {
-                            strings.fetch_models
-                        },
-                        Variant::Secondary,
-                        if fetching_models {
-                            ControlState::Disabled
-                        } else {
-                            ControlState::Resting
-                        },
-                        metrics,
-                    )
-                    .flex_none()
-                    .id("settings.ai.editor.fetch_models")
-                    .debug_selector(|| "settings.ai.editor.fetch_models".to_owned())
-                    .when(!fetching_models, |btn| {
-                        btn.on_click(cx.listener(|this, _event, _window, cx| {
-                            this.fetch_ai_provider_models(cx);
-                        }))
-                    }),
-                )
-            });
-
-        let zh = self.workspace.locale() == copy::Locale::Chinese;
-        let current_default = editor.model.read(cx).text().trim().to_owned();
-        let mut selected: std::collections::HashSet<_> = editor.models.iter().cloned().collect();
-        if !current_default.is_empty() {
-            selected.insert(current_default.clone());
-        }
-        let mut models = match &editor.models_state {
-            Some(AiModelsFetchState::Loaded { models }) => models.clone(),
-            _ => Vec::new(),
-        };
-        if !editor.models.is_empty() || !editor.original.models.is_empty() || !models.is_empty() {
-            let mut seen: std::collections::HashSet<_> = models.iter().cloned().collect();
-            models.extend(
-                editor
-                    .models
-                    .iter()
-                    .chain(&editor.original.models)
-                    .chain([&current_default])
-                    .filter(|m| !m.is_empty() && seen.insert((*m).clone()))
-                    .cloned(),
-            );
-        }
-        let model_catalog = (!models.is_empty()).then(|| {
-            let dropdown_open = editor.model_dropdown_open;
-            let filter_text = editor.model_filter.read(cx).text().trim().to_owned();
-            let filtered: Vec<String> = filter_model_candidates(&models, &filter_text)
-                .into_iter()
-                .cloned()
-                .collect();
-            let shown_count = filtered.len();
-            let total_count = models.len();
-            let summary_label = copy::fill(
-                strings.models_dropdown_title,
-                &[
-                    ("shown", &shown_count.to_string()),
-                    ("total", &total_count.to_string()),
-                ],
-            );
-            let summary_label = if zh {
-                format!("{summary_label} · 已选 {}", selected.len())
-            } else {
-                format!("{summary_label} · {} selected", selected.len())
-            };
-            let hover_bg = theme::swatch(palette::SURFACE_HOVER);
-
-            let toggle_header = div()
-                .id("settings.ai.models.toggle")
-                .debug_selector(|| "settings.ai.models.toggle".to_owned())
-                .flex()
-                .items_center()
-                .gap(metrics.scale(spacing::HALF))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _ev, _w, cx| {
-                    if let Some(editor) = this.ai_provider_editor.as_mut() {
-                        editor.model_dropdown_open = !editor.model_dropdown_open;
-                    }
-                    cx.notify();
-                }))
-                .child(icons::icon(
-                    if dropdown_open {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronRight
-                    },
-                    metrics.icon_size(),
-                    theme::swatch(palette::TEXT_MUTED),
-                ))
-                .child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(summary_label)),
-                );
-
-            let rows = dropdown_open.then(|| {
-                if filtered.is_empty() {
-                    return div().text_size(metrics.caption_size()).child(copy::fill(
-                        strings.models_dropdown_empty_match,
-                        &[("query", filter_text.as_str())],
-                    ));
-                }
-                let weak = cx.entity().downgrade();
-                let filtered = Rc::new(filtered);
-                let all = filtered.clone();
-                let all_selected = all.iter().all(|model| selected.contains(model));
-                let row_height = metrics.scale(AI_MODEL_ROW_HEIGHT);
-                let list = gpui::uniform_list(
-                    "settings.ai.models.scroll",
-                    shown_count,
-                    move |range, _, _| {
-                        range
-                            .map(|midx| {
-                                let model = &filtered[midx];
-                                let is_default = current_default == *model;
-                                let checked = selected.contains(model);
-                                let chosen = model.clone();
-                                let toggle = model.clone();
-                                let weak_toggle = weak.clone();
-                                let weak_primary = weak.clone();
-                                div()
-                                    .id(("settings.ai.model.pick", midx))
-                                    .debug_selector(move || {
-                                        format!("settings.ai.model.pick.{midx}")
-                                    })
-                                    .flex()
-                                    .h(row_height)
-                                    .items_center()
-                                    .gap(metrics.scale(spacing::TIGHT))
-                                    .px(metrics.scale(spacing::TIGHT))
-                                    .rounded(px(radius::SMALL))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak_primary.update(cx, |this, cx| {
-                                            if this.ai_provider_form_save_pending() {
-                                                return;
-                                            }
-                                            if let Some(ed) = this.ai_provider_editor.as_mut() {
-                                                let previous =
-                                                    ed.model.read(cx).text().trim().to_owned();
-                                                ed.model
-                                                    .update(cx, |f, cx| f.set_text(&chosen, cx));
-                                                ed.models.retain(|m| m != &chosen);
-                                                ed.add_models([previous], cx);
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                                    .child(
-                                        div()
-                                            .id(("settings.ai.model.toggle", midx))
-                                            .debug_selector(move || {
-                                                format!("settings.ai.model.toggle.{midx}")
-                                            })
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                let _ = weak_toggle.update(cx, |this, cx| {
-                                                    if is_default
-                                                        || this.ai_provider_form_save_pending()
-                                                    {
-                                                        return;
-                                                    }
-                                                    if let Some(ed) =
-                                                        this.ai_provider_editor.as_mut()
-                                                    {
-                                                        if checked {
-                                                            ed.models.retain(|m| m != &toggle)
-                                                        } else {
-                                                            ed.add_models([toggle.clone()], cx)
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .child(components::checkbox_box(checked, metrics)),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(metrics.caption_size())
-                                            .child(model.clone()),
-                                    )
-                                    .when(is_default, |r| {
-                                        r.child(components::chip(
-                                            strings.default_badge,
-                                            Tone::Positive,
-                                            metrics,
-                                        ))
-                                    })
-                            })
-                            .collect()
-                    },
-                )
-                .w_full()
-                .h((row_height * shown_count as f32)
-                    .min(metrics.scale(AI_MODEL_DROPDOWN_MAX_HEIGHT)));
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(if zh {
-                                        "勾选启用，点名称设为默认"
-                                    } else {
-                                        "Check to enable · Click name for default"
-                                    }),
-                            )
-                            .child(
-                                components::compact_button(
-                                    match (zh, all_selected) {
-                                        (true, false) => "选中全部结果",
-                                        (false, false) => "Select results",
-                                        (true, true) => "取消勾选（保留默认）",
-                                        (false, true) => "Clear except default",
-                                    },
-                                    Variant::Ghost,
-                                    metrics,
-                                )
-                                .id("settings.ai.models.all")
-                                .debug_selector(|| "settings.ai.models.all".into())
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if !this.ai_provider_form_save_pending()
-                                            && let Some(ed) = this.ai_provider_editor.as_mut()
-                                        {
-                                            if all_selected {
-                                                let matches: std::collections::HashSet<_> =
-                                                    all.iter().collect();
-                                                ed.models.retain(|m| !matches.contains(m));
-                                            } else {
-                                                ed.add_models(all.iter().cloned(), cx);
-                                            }
-                                            cx.notify();
-                                        }
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(list)
-            });
-
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::HALF))
-                .debug_selector(|| "settings.ai.models.list".to_owned())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .child(toggle_header)
-                        .when(dropdown_open, |row| {
-                            row.child(
-                                div()
-                                    .w(metrics.scale(AI_OPTION_FIELD_WIDTH))
-                                    .debug_selector(|| "settings.ai.models.filter".to_owned())
-                                    .child(editor.model_filter.clone()),
-                            )
-                        }),
-                )
-                .children(rows)
-        });
-        let fetch_status = match &editor.models_state {
-            Some(AiModelsFetchState::Loaded { models }) if models.is_empty() => Some(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(strings.models_empty),
-            ),
-            Some(AiModelsFetchState::Failed { message }) => Some(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "settings.ai.models.err".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(SharedString::from(message.clone())),
-                    ),
-            ),
-            Some(AiModelsFetchState::VaultLocked) => Some(
-                components::banner(Tone::Warning, metrics)
-                    .debug_selector(|| "settings.ai.models.locked".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(strings.vault_locked_body),
-                    ),
-            ),
-            _ => None,
-        };
-
-        // Multi-model chips + manual custom model ID addition (R2).
-        let mut extra_models_section = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .debug_selector(|| "settings.ai.editor.models".to_owned());
-        if !editor.models.is_empty() && editor.models.len() <= 4 && !editor.model_dropdown_open {
-            let mut chips = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE));
-            for (cidx, extra_model) in editor.models.iter().enumerate() {
-                let model_label = extra_model.clone();
-                chips = chips.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .px(metrics.scale(spacing::HALF))
-                        .py(metrics.scale(spacing::HAIRLINE))
-                        .rounded(px(radius::SMALL))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .bg(theme::swatch(palette::CARD))
-                        .child(
-                            div()
-                                .font_family(crate::app::terminal::monospace_family())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(model_label)),
-                        )
-                        .when(!save_pending, |pill| {
-                            pill.child(
-                                components::icon_only_button(Icon::Close, metrics)
-                                    .id(("settings.ai.editor.model.remove", cidx))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        if let Some(ed) = this.ai_provider_editor.as_mut()
-                                            && cidx < ed.models.len()
-                                        {
-                                            ed.models.remove(cidx);
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                        }),
-                );
-            }
-            extra_models_section = extra_models_section.child(chips);
-        }
-        if !save_pending {
-            extra_models_section = extra_models_section.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .debug_selector(|| "settings.ai.editor.extra_input".into())
-                            .child(editor.custom_model_input.clone()),
-                    )
-                    .child(
-                        components::compact_button(
-                            strings.add_model_btn,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .flex_none()
-                        .id("settings.ai.editor.add_model")
-                        .debug_selector(|| "settings.ai.editor.add_model".to_owned())
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            if let Some(ed) = this.ai_provider_editor.as_mut() {
-                                ed.accept_model_input(cx);
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            );
-        }
-
-        // Generation options: max_output_limit, reasoning_effort (R2, R10).
-        let mut effort_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "settings.ai.editor.reasoning".to_owned());
-        for (opt, label, sel) in [
-            (
-                None,
-                strings.reasoning_default,
-                "settings.ai.effort.default",
-            ),
-            (
-                Some(AiReasoningEffort::Low),
-                strings.reasoning_low,
-                "settings.ai.effort.low",
-            ),
-            (
-                Some(AiReasoningEffort::Medium),
-                strings.reasoning_medium,
-                "settings.ai.effort.medium",
-            ),
-            (
-                Some(AiReasoningEffort::High),
-                strings.reasoning_high,
-                "settings.ai.effort.high",
-            ),
-        ] {
-            let active = editor.reasoning_effort == opt;
-            effort_row = effort_row.child(
-                components::compact_button(
-                    label,
-                    if active {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id(sel)
-                .debug_selector(move || sel.to_owned())
-                .when(!save_pending, |btn| {
-                    btn.on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if let Some(ed) = this.ai_provider_editor.as_mut() {
-                            ed.reasoning_effort = opt;
-                        }
-                        cx.notify();
-                    }))
-                }),
-            );
-        }
-
-        let expanded = editor.advanced || editor.max_output_problem.is_some();
-        let order = [
-            editor.name.read(cx).focus_handle().clone(),
-            editor.base_url.read(cx).focus_handle().clone(),
-            editor.model.read(cx).focus_handle().clone(),
-            editor.api_key.read(cx).focus_handle().clone(),
-            editor.action_focus[0].clone(),
-            editor.action_focus[1].clone(),
-            editor.action_focus[2].clone(),
-        ];
-        let scroll = self
-            .chat_models
-            .as_ref()
-            .unwrap_or(&self.settings_scroll)
-            .clone();
-        // Measure the rendered rows, including wrapped labels. Only keyboard
-        // navigation should move the viewport; manual scrolling stays free.
-        let rows: [Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 5] =
-            std::array::from_fn(|_| Rc::default());
-        let measure = rows.clone();
-        let field_order = order.clone();
-        let field = |label, index: usize| {
-            let row = measure[index].clone();
-            let focus = field_order[index].clone();
-            let reveal = self.ai_provider_reveal_field.clone();
-            let scroll = self
-                .chat_models
-                .as_ref()
-                .unwrap_or(&self.settings_scroll)
-                .clone();
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .debug_selector(move || format!("settings.ai.editor.row.{index}"))
-                .on_children_prepainted(move |bounds, window, _| {
-                    row.set(bounds.last().copied());
-                    if focus.is_focused(window)
-                        && reveal.replace(false)
-                        && let Some(target) = row.get()
-                    {
-                        reveal_settings_row(&scroll, target);
-                        window.request_animation_frame();
-                    }
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_size(metrics.label_size())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(label),
-                )
-        };
-        let action_bounds = measure[4].clone();
-        let confirming = self.ai_provider_leave.is_some();
-
-        // A labelled field with no keyboard slot of its own: the name above the
-        // control, so a long choice gets the whole width.
-        let labelled = |label: &'static str, control: Div| {
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_size(metrics.label_size())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(label),
-                )
-                .child(control)
-        };
-        let zh = self.workspace.locale() == copy::Locale::Chinese;
-
-        // The form reads as three groups - what the provider is, where it is reached,
-        // and what it answers with - instead of one long column of fields.
-        let mut basics = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::SNUG));
-        if editor.id.is_none() || expanded {
-            basics = basics.child(labelled(strings.field_preset, preset_row));
-        }
-        basics = basics
-            .child(field(strings.field_name, 0).child(name_control))
-            .children(ai_inline_problem(
-                "settings.ai.editor.name.problem",
-                editor.name_problem.as_deref(),
-                metrics,
-            ));
-        if editor.preset == AiProviderPreset::Custom || expanded {
-            basics = basics.child(labelled(strings.field_protocol, protocol_row));
-        }
-
-        let connection = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .child(field(strings.field_base_url, 1).child(base_url_control))
-            .children(ai_inline_problem(
-                "settings.ai.editor.base_url.problem",
-                editor.base_url_problem.as_deref(),
-                metrics,
-            ))
-            .child(field(strings.field_api_key, 3).child(api_key_control))
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .whitespace_normal()
-                    .debug_selector(|| "settings.ai.key.help".to_owned())
-                    .child(strings.api_key_help),
-            )
-            .when(editor.protocol == AiProtocol::OpenAiResponses, |group| {
-                group.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .whitespace_normal()
-                        .debug_selector(|| "settings.ai.responses.help".to_owned())
-                        .child(strings.protocol_responses_hint),
-                )
-            });
-
-        let models_group = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .child(field(strings.field_model, 2).child(model_row))
-            .children(fetch_status)
-            .children(model_catalog)
-            .children(ai_inline_problem(
-                "settings.ai.editor.model.problem",
-                editor.model_problem.as_deref(),
-                metrics,
-            ))
-            .child(labelled(strings.field_models_extra, extra_models_section));
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let m = event.keystroke.modifiers;
-                if event.keystroke.key != "tab" || m.alt || m.control || m.platform || save_pending
-                {
-                    return;
-                }
-                if confirming {
-                    let next = usize::from(this.ai_leave_actions[0].is_focused(window));
-                    window.focus(&this.ai_leave_actions[next]);
-                    this.ai_leave_reveal.set(true);
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-                if let Some(index) = order.iter().position(|focus| focus.is_focused(window)) {
-                    let delta = if m.shift { order.len() - 1 } else { 1 };
-                    let next = (index + delta) % order.len();
-                    this.settings_pending_reveal.set(false);
-                    this.settings_pending_reveal_item.set(None);
-                    window.focus(&order[next]);
-                    if let Some(row) = rows[next.min(4)].get() {
-                        reveal_settings_row(&scroll, row);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .debug_selector(|| "settings.ai.editor".to_owned())
-            .child(
-                components::form_group(Icon::Settings, if zh { "基础" } else { "Basics" }, metrics)
-                    .child(basics),
-            )
-            .child(
-                components::form_group(Icon::Plug, if zh { "连接" } else { "Connection" }, metrics)
-                    .child(connection),
-            )
-            .child(
-                components::form_group(Icon::Sparkle, if zh { "模型" } else { "Models" }, metrics)
-                    .child(models_group),
-            );
-
-        // The generation options stay folded behind one disclosure: few providers
-        // need them, and a folded part must not read as a second card.
-        form = form.child(
-            components::disclosure(
-                expanded,
-                if zh {
-                    "高级选项"
-                } else {
-                    "Advanced options"
-                },
-                if zh {
-                    "最大输出上限与推理强度"
-                } else {
-                    "Max output limit and reasoning effort"
-                },
-                metrics,
-            )
-            .id("settings.ai.advanced")
-            .debug_selector(|| "settings.ai.advanced".to_owned())
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(editor) = this.ai_provider_editor.as_mut() {
-                    editor.advanced = !editor.advanced;
-                    cx.notify();
-                }
-            })),
-        );
-        if expanded {
-            let advanced = div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::SNUG))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(metrics.label_size())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .child(strings.field_max_output),
-                        )
-                        .child(editor.max_output_limit.clone()),
-                )
-                .children(ai_inline_problem(
-                    "settings.ai.editor.max_output.problem",
-                    editor.max_output_problem.as_deref(),
-                    metrics,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(metrics.label_size())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .child(strings.field_reasoning_effort),
-                        )
-                        .child(effort_row),
-                );
-            form = form.child(
-                components::form_group(
-                    Icon::Settings,
-                    if zh { "生成参数" } else { "Generation" },
-                    metrics,
-                )
-                .child(advanced),
-            );
-        }
-        if is_editing_with_key {
-            let checked = editor.clear_api_key;
-            form = form.child(
-                div()
-                    .id("settings.ai.clear_key")
-                    .debug_selector(|| "settings.ai.clear_key".to_owned())
-                    .flex()
-                    .items_start()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .when(!save_pending, |row| {
-                        row.on_click(cx.listener(|this, _event, _window, cx| {
-                            if let Some(editor) = this.ai_provider_editor.as_mut() {
-                                editor.clear_api_key = !editor.clear_api_key;
-                                cx.notify();
-                            }
-                        }))
-                    })
-                    .child(components::checkbox_box(checked, metrics))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(strings.clear_api_key),
-                    ),
-            );
-        }
-
-        // R5: Non-loopback plaintext http:// risk warning + explicit confirmation checkbox.
-        if needs_http_confirm {
-            let checked = editor.allow_insecure_http;
-            form = form.child(
-                components::banner(Tone::Warning, metrics)
-                    .debug_selector(|| "settings.ai.insecure_http_banner".to_owned())
-                    .child(
-                        div()
-                            .id("settings.ai.insecure_http_confirm")
-                            .debug_selector(|| "settings.ai.insecure_http_confirm".to_owned())
-                            .flex()
-                            .items_start()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .w_full()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .when(!save_pending, |row| {
-                                row.on_click(cx.listener(|this, _event, _window, cx| {
-                                    if let Some(editor) = this.ai_provider_editor.as_mut() {
-                                        editor.allow_insecure_http = !editor.allow_insecure_http;
-                                        cx.notify();
-                                    }
-                                }))
-                            })
-                            .child(components::checkbox_box(checked, metrics))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(strings.insecure_http_confirm),
-                            ),
-                    ),
-            );
-        }
-
-        if self.ai_provider_leave.is_some() {
-            let reveal = self.ai_leave_reveal.clone();
-            let scroll = self
-                .chat_models
-                .as_ref()
-                .unwrap_or(&self.settings_scroll)
-                .clone();
-            form = form.child(
-                components::banner(Tone::Warning, metrics)
-                    .on_children_prepainted(move |bounds, window, _| {
-                        if reveal.replace(false)
-                            && let (Some(first), Some(last)) = (bounds.first(), bounds.last())
-                        {
-                            reveal_settings_row(&scroll, first.union(last));
-                            window.request_animation_frame();
-                        }
-                    })
-                    .debug_selector(|| "settings.ai.editor.discard_guard".to_owned())
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(strings.provider_discard_prompt),
-                    )
-                    .child(
-                        components::compact_button(
-                            strings.provider_keep_editing,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id("settings.ai.editor.keep")
-                        .track_focus(&self.ai_leave_actions[0])
-                        .focus(super::files_focus_ring)
-                        .debug_selector(|| "settings.ai.editor.keep".to_owned())
-                        .on_click(cx.listener(
-                            |this, _event, window, cx| {
-                                this.keep_ai_provider_editor(window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        components::compact_button(
-                            strings.provider_discard_confirm,
-                            Variant::Danger,
-                            metrics,
-                        )
-                        .id("settings.ai.editor.discard")
-                        .track_focus(&self.ai_leave_actions[1])
-                        .focus(super::files_focus_ring)
-                        .debug_selector(|| "settings.ai.editor.discard".to_owned())
-                        .on_click(cx.listener(
-                            |this, _event, window, cx| {
-                                this.discard_ai_provider_editor(window, cx);
-                            },
-                        )),
-                    ),
-            );
-        }
-
-        if let Some(problem) = editor.problem.as_ref() {
-            form = form.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "settings.ai.editor.problem".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .whitespace_normal()
-                            .child(SharedString::from(problem.clone())),
-                    ),
-            );
-        }
-
-        match editor.test_state.as_ref() {
-            Some(AiConnectionTestState::Succeeded { elapsed_ms }) => {
-                let ms = elapsed_ms.to_string();
-                let label = copy::fill(strings.test_connection_ok, &[("ms", &ms)]);
-                form = form.child(
-                    components::banner(Tone::Positive, metrics)
-                        .debug_selector(|| "settings.ai.editor.test.ok".to_owned())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .whitespace_normal()
-                                .child(SharedString::from(label)),
-                        ),
-                );
-            }
-            Some(AiConnectionTestState::Failed { message }) => {
-                form = form.child(
-                    components::banner(Tone::Danger, metrics)
-                        .debug_selector(|| "settings.ai.editor.test.err".to_owned())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .whitespace_normal()
-                                .child(SharedString::from(message.clone())),
-                        ),
-                );
-            }
-            Some(AiConnectionTestState::VaultLocked) => {
-                form = form.child(
-                    components::banner(Tone::Warning, metrics)
-                        .debug_selector(|| "settings.ai.editor.test.vault_locked".to_owned())
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .whitespace_normal()
-                                .child(strings.vault_locked_body),
-                        )
-                        .child(
-                            components::compact_button(
-                                strings.unlock_vault,
-                                Variant::Primary,
-                                metrics,
-                            )
-                            .flex_none()
-                            .id("settings.ai.editor.test.unlock")
-                            .debug_selector(|| "settings.ai.editor.test.unlock".to_owned())
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.security_begin(Vec::new(), cx);
-                                },
-                            )),
-                        ),
-                );
-            }
-            Some(AiConnectionTestState::Running { .. }) | None => {}
-        }
-
-        let footer = div()
-            .on_children_prepainted(move |bounds, _, _| {
-                action_bounds.set(
-                    bounds
-                        .first()
-                        .zip(bounds.last())
-                        .map(|(first, last)| first.union(last)),
-                );
-            })
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .child(if test_running {
-                        components::compact_button(strings.cancel_test, Variant::Secondary, metrics)
-                            .id("settings.ai.editor.test.cancel")
-                            .track_focus(&editor.action_focus[0])
-                            .focus(super::files_focus_ring)
-                            .debug_selector(|| "settings.ai.editor.test.cancel".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.cancel_ai_provider_connection_test(cx);
-                            }))
-                            .into_any_element()
-                    } else {
-                        components::compact_button_with_state(
-                            strings.test_connection,
-                            Variant::Secondary,
-                            if save_pending {
-                                ControlState::Disabled
-                            } else {
-                                ControlState::Resting
-                            },
-                            metrics,
-                        )
-                        .id("settings.ai.editor.test")
-                        .track_focus(&editor.action_focus[0])
-                        .focus(super::files_focus_ring)
-                        .debug_selector(|| "settings.ai.editor.test".to_owned())
-                        .when(!save_pending, |button| {
-                            button.on_click(cx.listener(|this, _event, window, cx| {
-                                this.remember_ai_provider_editor_focus(window, cx);
-                                this.test_ai_provider_connection(cx);
-                            }))
-                        })
-                        .into_any_element()
-                    })
-                    .when(test_running, |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(metrics.scale(spacing::HALF))
-                                .debug_selector(|| "settings.ai.editor.test.running".to_owned())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(components::loading_indicator(metrics))
-                                .child(strings.testing_connection),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        components::compact_button_with_state(
-                            strings.cancel,
-                            Variant::Ghost,
-                            if save_pending {
-                                ControlState::Disabled
-                            } else {
-                                ControlState::Resting
-                            },
-                            metrics,
-                        )
-                        .id("settings.ai.editor.cancel")
-                        .track_focus(&editor.action_focus[1])
-                        .focus(super::files_focus_ring)
-                        .debug_selector(|| "settings.ai.editor.cancel".to_owned())
-                        .when(!save_pending, |button| {
-                            button.on_click(cx.listener(|this, _event, window, cx| {
-                                this.remember_ai_provider_editor_focus(window, cx);
-                                if this.request_ai_provider_editor_leave(
-                                    AiProviderLeaveIntent::Cancel,
-                                    cx,
-                                ) {
-                                    this.close_ai_provider_editor(cx);
-                                    this.return_from_chat_models(cx);
-                                }
-                            }))
-                        }),
-                    )
-                    .child(
-                        components::compact_button_with_state(
-                            if save_pending {
-                                strings.saving_provider
-                            } else {
-                                strings.save_provider
-                            },
-                            Variant::Primary,
-                            if save_pending {
-                                ControlState::Disabled
-                            } else {
-                                ControlState::Resting
-                            },
-                            metrics,
-                        )
-                        .id("settings.ai.editor.save")
-                        .track_focus(&editor.action_focus[2])
-                        .focus(super::files_focus_ring)
-                        .debug_selector(|| "settings.ai.editor.save".to_owned())
-                        .when(!save_pending, |button| {
-                            button.on_click(cx.listener(|this, _event, window, cx| {
-                                this.remember_ai_provider_editor_focus(window, cx);
-                                this.save_ai_provider_editor(cx);
-                            }))
-                        }),
-                    )
-                    .when(save_pending, |row| {
-                        row.child(
-                            div()
-                                .debug_selector(|| "settings.ai.editor.saving".to_owned())
-                                .child(components::loading_indicator(metrics)),
-                        )
-                    }),
-            );
-
-        // The editor's own head: what it edits, and the way back to the list.
-        let typed_name = editor.name.read(cx).text().trim().to_owned();
-        let head_name = if typed_name.is_empty() {
-            ai_preset_label(editor.preset, self.workspace.locale()).to_owned()
-        } else {
-            typed_name
-        };
-        let head = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .w_full()
-            .min_w_0()
-            .child(
-                components::icon_label_button(
-                    Icon::ChevronLeft,
-                    if zh { "返回列表" } else { "Back to list" },
-                    Variant::Ghost,
-                    metrics,
-                )
-                .id("settings.ai.editor.back")
-                .debug_selector(|| "settings.ai.editor.back".to_owned())
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.remember_ai_provider_editor_focus(window, cx);
-                    if this.request_ai_provider_editor_leave(AiProviderLeaveIntent::Cancel, cx) {
-                        this.close_ai_provider_editor(cx);
-                        this.return_from_chat_models(cx);
-                    }
-                })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .min_w_0()
-                    .text_size(metrics.title_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(if editor.id.is_some() {
-                        if zh {
-                            "编辑提供商"
-                        } else {
-                            "Edit provider"
-                        }
-                    } else if zh {
-                        "新增提供商"
-                    } else {
-                        "Add provider"
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(head_name)),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .child(head)
-            .child(form.child(footer))
-    }
-
-    /// Opens the provider editor for a static capture without contacting a provider.
-    #[cfg(feature = "ui-capture")]
-    pub fn capture_ai_provider_editor(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.capture_settings_page(crate::app::view::settings::Item::AiProviders, cx);
-        let id = self
-            .ai_providers
-            .default_provider()
-            .map(AiProviderConfig::id)
-            .ok_or_else(|| "the AI provider fixture is empty".to_owned())?;
-        self.open_edit_ai_provider(id, cx);
-        Ok(())
-    }
-
-    /// Opens the AI on one static conversation state without contacting a provider.
-    ///
-    /// The surface is the one a person gets here: the dialog away from a session, the
-    /// side panel beside one. A side panel's conversation is its session's, so the
-    /// stored global turn is copied into it in memory. The scrolled-up state holds a
-    /// frozen partial reply with no request behind it, read from the transcript's top.
-    #[cfg(feature = "ui-capture")]
-    pub fn capture_ai_state(
-        &mut self,
-        state: crate::app::ai::AiCaptureState,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        use crate::app::ai::AiCaptureState as State;
-
-        self.open_ai_panel(cx);
-        let conversation = self.ai_conversation_id();
-        if conversation != "global" && self.ai_history.get(&conversation).is_none() {
-            let messages = self
-                .ai_history
-                .get("global")
-                .map(|stored| stored.messages.clone())
-                .unwrap_or_default();
-            for message in messages {
-                self.ai_history
-                    .push_message(conversation.clone(), None, message);
-            }
-        }
-        let last_question = self
-            .ai_history
-            .get(&conversation)
-            .and_then(|stored| {
-                stored
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|message| message.role == AiMessageRole::User)
-                    .map(|message| message.content.clone())
-            })
-            .ok_or_else(|| "the AI fixture has no question".to_owned())?;
-        match state {
-            State::Conversation => {}
-            State::Failure => {
-                self.ai_panel.last_requests.insert(
-                    conversation.clone(),
-                    AiLastRequest {
-                        conversation_id: conversation,
-                        prompt: last_question,
-                        chips: ExplicitContext::new(),
-                        failure: Some(
-                            "fixture: the provider answered HTTP 503 (service unavailable); \
-                             no request was sent"
-                                .to_owned(),
-                        ),
-                        retryable: true,
-                        unsupported_tools: false,
-                        failure_kind: Some(AiFailureKind::ServiceUnavailable { status: 503 }),
-                    },
-                );
-            }
-            State::ScrolledUp => {
-                let provider = self
-                    .ai_providers
-                    .default_provider()
-                    .cloned()
-                    .ok_or_else(|| "the AI provider fixture is empty".to_owned())?;
-                let model_name = provider.model().to_owned();
-                let scope = self.ai_scope_key();
-                let mut stream = AiStreamState::new(
-                    0,
-                    Arc::new(AtomicBool::new(false)),
-                    conversation.clone(),
-                    scope,
-                    self.active,
-                    provider,
-                    model_name,
-                    None,
-                    false,
-                    String::new(),
-                    Vec::new(),
-                );
-                stream.partial = "Static fixture text standing for a reply that is still \
-                              arriving: compare the upstream timeout with the gateway's \
-                              before changing the retry policy, then"
-                    .to_owned();
-                self.ai_panel.streams.insert(conversation, stream);
-                self.ai_panel.scroll = gpui::ScrollHandle::new();
-                self.ai_panel.last_scroll_offset = px(0.0);
-                self.ai_panel.follow_bottom = false;
-                self.ai_panel.unread_while_scrolled = true;
-            }
-        }
-        cx.notify();
-        Ok(())
-    }
-
-    /// Whether the requested static AI conversation state is what the surface draws.
-    #[cfg(feature = "ui-capture")]
-    pub fn capture_ai_state_ready(
-        &self,
-        state: crate::app::ai::AiCaptureState,
-        side_panel: bool,
-        min_messages: usize,
-    ) -> Result<(), String> {
-        use crate::app::ai::AiCaptureState as State;
-
-        if side_panel {
-            if self.session_side_panel != Some(super::SessionSidePanel::Ai) {
-                return Err("the AI side panel is not open".to_owned());
-            }
-        } else if self.workspace.destination() != Destination::Ai
-            && self.capture_overlay() != Some("ai")
-        {
-            return Err("the AI workspace is not open".to_owned());
-        }
-        let conversation = self.ai_conversation_id();
-        let stored = self
-            .ai_history
-            .get(&conversation)
-            .map_or(0, |stored| stored.messages.len());
-        if stored < min_messages {
-            return Err(format!(
-                "the AI conversation holds {stored} messages, not {min_messages}"
-            ));
-        }
-        let slack = self.metrics().scale(AI_FOLLOW_SLACK);
-        match state {
-            State::Conversation => {
-                if self.ai_panel.is_streaming() {
-                    return Err("the static AI fixture unexpectedly has a reply".to_owned());
-                }
-                if self.ai_panel.way_down(&conversation, slack).is_some() {
-                    return Err("the transcript has not reached its end".to_owned());
-                }
-            }
-            State::Failure => {
-                if self.ai_panel.retry_for(&conversation).is_none() {
-                    return Err("the failed turn does not offer Retry".to_owned());
-                }
-            }
-            State::ScrolledUp => {
-                if self.ai_panel.partial_for(&conversation).is_none() {
-                    return Err("the frozen partial reply is not shown".to_owned());
-                }
-                if self.ai_panel.scroll.max_offset().height <= px(0.0) {
-                    return Err("the transcript does not overflow".to_owned());
-                }
-                if self.ai_panel.scroll.offset().y != px(0.0) {
-                    return Err("the transcript is not at its top yet".to_owned());
-                }
-                if self.ai_panel.way_down(&conversation, slack) != Some(true) {
-                    return Err("the way back down does not mark unseen text".to_owned());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether the requested AI fixture is the state the panel or editor renders.
-    #[cfg(feature = "ui-capture")]
-    pub fn capture_ai_ready(&self, messages: Option<usize>, cx: &App) -> Result<(), String> {
-        if let Some(expected) = messages {
-            if self.workspace.destination() != Destination::Ai
-                && self.capture_overlay() != Some("ai")
-            {
-                return Err("the AI workspace is not open".to_owned());
-            }
-            let actual = self
-                .ai_history
-                .get("global")
-                .map_or(0, |conversation| conversation.messages.len());
-            if actual != expected {
-                return Err(format!(
-                    "the AI conversation holds {actual} messages, not {expected}"
-                ));
-            }
-            if self.ai_panel.is_streaming() {
-                return Err("the static AI fixture unexpectedly has a live stream".to_owned());
-            }
-            return Ok(());
-        }
-        if self.settings_page_id() != ("workspace", "ai-providers") {
-            return Err("the AI provider settings page is not open".to_owned());
-        }
-        let editor = self
-            .ai_provider_editor
-            .as_ref()
-            .ok_or_else(|| "no AI provider editor is open".to_owned())?;
-        if editor.name.read(cx).text().is_empty() {
-            return Err("the AI provider editor did not load its fixture".to_owned());
-        }
-        Ok(())
-    }
-
-    /// Whether the empty page beside a terminal offers both contextual suggestions:
-    /// the AI side panel is open on an empty conversation and the terminal holds a
-    /// failed command (R11).
-    #[cfg(feature = "ui-capture")]
-    pub fn capture_ai_suggestions_ready(&self, cx: &App) -> Result<(), String> {
-        if self.session_side_panel != Some(super::SessionSidePanel::Ai) {
-            return Err("the AI side panel is not open".to_owned());
-        }
-        let conversation = self.ai_conversation_id();
-        if self
-            .ai_history
-            .get(&conversation)
-            .is_some_and(|stored| !stored.messages.is_empty())
-        {
-            return Err("the AI conversation is not empty".to_owned());
-        }
-        if self.ai_panel.is_streaming() {
-            return Err("the static AI fixture unexpectedly has a live stream".to_owned());
-        }
-        if self.ai_empty_terminal_pane().is_none() {
-            return Err("no terminal is beside the AI".to_owned());
-        }
-        if self.ai_latest_failed_block(cx).is_none() {
-            return Err("the terminal holds no failed command to suggest".to_owned());
-        }
-        Ok(())
-    }
-
-    /// Whether the full-screen conversation list holds conversations of every date
-    /// section, newest first (R12).
-    #[cfg(feature = "ui-capture")]
-    pub fn capture_ai_history_grouped_ready(
-        &self,
-        messages: usize,
-        cx: &App,
-    ) -> Result<(), String> {
-        self.capture_ai_ready(Some(messages), cx)?;
-        let mut updated: Vec<u64> = self
-            .ai_history
-            .conversations()
-            .iter()
-            .map(|conv| conv.updated_unix)
-            .collect();
-        updated.sort_by_key(|unix| std::cmp::Reverse(*unix));
-        let today = copy::ai_ux::local_day_number(now_unix());
-        let sections = ai_history_sections(&updated, today, copy::ai_ux::local_day_number);
-        if sections.len() != 4 {
-            return Err(format!(
-                "the conversation list falls into {} date sections, not 4",
-                sections.len()
-            ));
-        }
-        Ok(())
-    }
-
     /// The date sections the conversation list draws now, under its search and
     /// filter: each section's key and its rows, for a test.
     #[cfg(test)]
@@ -19459,7 +14568,11 @@ impl ShelluneView {
     /// Whether the actions under message `idx` show without the pointer, for tests.
     #[cfg(test)]
     pub(crate) fn ai_reply_actions_pinned_for_test(&self, idx: usize) -> bool {
-        self.ai_reply_actions_pinned(idx, self.ai_keyboard_reply())
+        let latest_reply = self
+            .ai_history
+            .get(&self.ai_conversation_id())
+            .and_then(|thread| latest_assistant_index(&thread.messages));
+        self.ai_reply_actions_pinned(idx, self.ai_keyboard_reply(), latest_reply)
     }
 
     /// The reply the keyboard is on while the transcript has the keys, for tests.
@@ -19643,593 +14756,16 @@ impl ShelluneView {
     /// Whether "Clear chat" is waiting for its confirmation, for a test.
     #[cfg(test)]
     pub(crate) fn ai_pending_clear_for_test(&self) -> bool {
-        self.ai_panel.pending_clear
+        self.ai_panel
+            .history_question
+            .as_ref()
+            .is_some_and(|question| question.action == AiHistoryAction::Clear)
     }
 
     /// Number of explicitly attached AI context chips, for a test.
     #[cfg(test)]
     pub(crate) fn ai_context_len_for_test(&self) -> usize {
         self.ai_panel.context.chips().len()
-    }
-
-    /// Renders the collapsible Execution Plan & Progress Card for multi-step assistant turns (R6).
-    #[allow(clippy::too_many_arguments)]
-    fn ai_render_execution_plan_card(
-        &self,
-        id_prefix: String,
-        plan: &AiExecutionPlan,
-        expanded: bool,
-        can_cancel_remaining: bool,
-        on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        on_cancel_remaining: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let done = plan
-            .steps
-            .iter()
-            .filter(|s| s.status == AiPlanStepStatus::Completed)
-            .count();
-        let total = plan.steps.len();
-        let progress = copy::fill(
-            wb.ai_plan_progress,
-            &[("done", &done.to_string()), ("total", &total.to_string())],
-        );
-        let chevron = if expanded {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronRight
-        };
-        let toggle_id = format!("{id_prefix}.toggle");
-        let card_sel = format!("{id_prefix}.card");
-
-        let mut header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .id(SharedString::from(toggle_id.clone()))
-                    .debug_selector(move || toggle_id.clone())
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
-                    .child(
-                        icons::icon(
-                            chevron,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_MUTED),
-                        )
-                        .flex_none(),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(
-                                plan.title
-                                    .clone()
-                                    .unwrap_or_else(|| wb.ai_plan_title.to_owned()),
-                            ),
-                    )
-                    .child(components::chip(progress, Tone::Neutral, metrics)),
-            );
-
-        if can_cancel_remaining {
-            let cancel_sel = format!("{id_prefix}.cancel_remaining");
-            header = header.child(
-                components::compact_button(
-                    wb.ai_plan_cancel_remaining,
-                    Variant::Secondary,
-                    metrics,
-                )
-                .flex_none()
-                .id(SharedString::from(cancel_sel.clone()))
-                .debug_selector(move || cancel_sel.clone())
-                .on_click(cx.listener(move |this, _, _, cx| on_cancel_remaining(this, cx))),
-            );
-        }
-
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .p(metrics.scale(spacing::HALF))
-            .rounded(px(radius::SMALL))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::RAISED))
-            .debug_selector(move || card_sel.clone())
-            .child(header);
-
-        if expanded {
-            let mut list = div()
-                .id(SharedString::from(format!("{id_prefix}.steps")))
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .max_h(metrics.scale(AI_PLAN_STEPS_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .gap(metrics.scale(spacing::HAIRLINE));
-            for (sidx, step) in plan.steps.iter().enumerate() {
-                let (st_label, st_tone) = match step.status {
-                    AiPlanStepStatus::Pending => (wb.ai_plan_step_pending, Tone::Neutral),
-                    AiPlanStepStatus::Running => (wb.ai_plan_step_running, Tone::Accent),
-                    AiPlanStepStatus::AwaitingApproval => (wb.ai_plan_step_awaiting, Tone::Warning),
-                    AiPlanStepStatus::Completed => (wb.ai_plan_step_completed, Tone::Positive),
-                    AiPlanStepStatus::Denied => (wb.ai_plan_step_failed, Tone::Danger),
-                    AiPlanStepStatus::Failed => (wb.ai_plan_step_failed, Tone::Danger),
-                    AiPlanStepStatus::Skipped => (wb.ai_plan_step_skipped, Tone::Neutral),
-                };
-                let step_sel = format!("{id_prefix}.step.{sidx}");
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_wrap()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .debug_selector(move || step_sel.clone())
-                        .child(components::status_dot(st_tone, metrics))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(format!("{}. {}", sidx + 1, step.title))),
-                        )
-                        .child(components::chip(st_label, st_tone, metrics)),
-                );
-            }
-            card = card.child(list);
-        }
-        card
-    }
-
-    /// Sticky Multi-File Diff Review approval card pinned above the composer (R6).
-    fn ai_multi_file_approval_card(
-        &self,
-        conv_id: &str,
-        batch: &AiMultiFileApprovalBatch,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let shared = copy::mcp_for(locale);
-        let strings = copy::ai_for(locale);
-        let words = copy::tool_policy_ux::tool_policy_for(locale);
-        let approved_count = batch.approved_count();
-        let total_files = batch.items.len();
-        let files_badge = copy::fill(
-            wb.ai_diff_files_count,
-            &[("count", &total_files.to_string())],
-        );
-        let any_high_risk = batch.items.iter().any(|i| i.risk.is_high());
-
-        let conv_edit = conv_id.to_owned();
-        let conv_expand = conv_id.to_owned();
-        let header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(icons::icon(
-                if any_high_risk {
-                    Icon::AlertTriangle
-                } else {
-                    Icon::File
-                },
-                metrics.small_icon_size(),
-                theme::swatch(if any_high_risk {
-                    palette::DANGER
-                } else {
-                    palette::ACCENT
-                }),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "ai.diff_review.title".to_owned())
-                    .child(wb.ai_diff_review_title),
-            )
-            .child(components::chip(files_badge, Tone::Accent, metrics))
-            .child(
-                components::icon_only_button(
-                    if batch.editing {
-                        Icon::Check
-                    } else {
-                        Icon::Pencil
-                    },
-                    metrics,
-                )
-                .id("ai.diff_review.edit")
-                .debug_selector(|| "ai.diff_review.edit".to_owned())
-                .tooltip(components::tooltip(wb.ai_diff_edit_content))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(b) = this
-                        .ai_panel
-                        .streams
-                        .get_mut(&conv_edit)
-                        .and_then(|s| s.current_multi_file_approval.as_mut())
-                    {
-                        b.editing = !b.editing;
-                        b.expanded = true;
-                        if b.editing
-                            && let Some(item) = b.selected()
-                        {
-                            window.focus(item.payload_editor.read(cx).focus_handle());
-                        }
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                components::icon_only_button(
-                    if batch.expanded {
-                        Icon::ChevronUp
-                    } else {
-                        Icon::ChevronDown
-                    },
-                    metrics,
-                )
-                .id("ai.diff_review.expand")
-                .debug_selector(|| "ai.diff_review.expand".to_owned())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(b) = this
-                        .ai_panel
-                        .streams
-                        .get_mut(&conv_expand)
-                        .and_then(|s| s.current_multi_file_approval.as_mut())
-                    {
-                        b.expanded = !b.expanded;
-                        cx.notify();
-                    }
-                })),
-            );
-
-        // File selector list with per-file Approve/Reject toggle + diff stats + high-risk badge
-        let mut file_list = div()
-            .id("ai.diff_review.files")
-            .debug_selector(|| "ai.diff_review.files".to_owned())
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .when(batch.items.len() > 4, |el| {
-                el.max_h(metrics.scale(AI_DIFF_REVIEW_FILE_LIST_MAX_HEIGHT))
-                    .overflow_y_scroll()
-            })
-            .gap(metrics.scale(spacing::HAIRLINE));
-        for (idx, item) in batch.items.iter().enumerate() {
-            let selected = batch.selected_index == idx;
-            let path = match &item.operation {
-                ApprovalOperation::SftpWriteFile { remote_path, .. } => remote_path.clone(),
-                _ => ai_operation_target_label(&item.operation),
-            };
-            let stat_text = match &item.sftp_write_diff {
-                shellune_mcp::SftpWriteDiff::Modified(diff) => {
-                    format!("+{} -{}", diff.added, diff.removed)
-                }
-                shellune_mcp::SftpWriteDiff::NewFile { lines, .. } => format!("+{lines} (new)"),
-                shellune_mcp::SftpWriteDiff::BinaryOrTooLarge { .. } => "binary/large".to_owned(),
-                shellune_mcp::SftpWriteDiff::ReadFailed { .. } => "diff unavailable".to_owned(),
-            };
-            let conv_sel = conv_id.to_owned();
-            let conv_tog = conv_id.to_owned();
-            let approved = item.approved;
-            file_list = file_list.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .px(metrics.scale(spacing::HALF))
-                    .py(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
-                    .bg(theme::swatch(if selected {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::RAISED
-                    }))
-                    .child(
-                        div()
-                            .id(("ai.diff_review.file", idx))
-                            .debug_selector(move || format!("ai.diff_review.file.{idx}"))
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(b) = this
-                                    .ai_panel
-                                    .streams
-                                    .get_mut(&conv_sel)
-                                    .and_then(|s| s.current_multi_file_approval.as_mut())
-                                {
-                                    b.selected_index = idx;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(crate::app::terminal::monospace_family())
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(SharedString::from(path)),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(SharedString::from(stat_text)),
-                            )
-                            .when(item.risk.is_high(), |el| {
-                                el.child(components::chip(
-                                    shared.approval_high_risk,
-                                    Tone::Danger,
-                                    metrics,
-                                ))
-                            }),
-                    )
-                    .child(
-                        components::compact_button(
-                            if approved {
-                                wb.ai_diff_approve_file
-                            } else {
-                                wb.ai_diff_reject_file
-                            },
-                            if approved {
-                                Variant::Secondary
-                            } else {
-                                Variant::Ghost
-                            },
-                            metrics,
-                        )
-                        .flex_none()
-                        .id(("ai.diff_review.toggle", idx))
-                        .debug_selector(move || format!("ai.diff_review.toggle.{idx}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(b) = this
-                                .ai_panel
-                                .streams
-                                .get_mut(&conv_tog)
-                                .and_then(|s| s.current_multi_file_approval.as_mut())
-                                && let Some(entry) = b.items.get_mut(idx)
-                            {
-                                entry.approved = !entry.approved;
-                                cx.notify();
-                            }
-                        })),
-                    ),
-            );
-        }
-
-        // Selected file preview / inline editor body
-        let mut body = div()
-            .id("ai.diff_review.body")
-            .debug_selector(|| "ai.diff_review.body".to_owned())
-            .flex()
-            .flex_col()
-            .flex_shrink()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .max_h(
-                (self.viewport_height - metrics.scale(AI_APPROVAL_CHROME_HEIGHT)).clamp(
-                    metrics.scale(AI_APPROVAL_BODY_MIN_HEIGHT),
-                    metrics.scale(AI_APPROVAL_BODY_MAX_HEIGHT),
-                ),
-            )
-            .overflow_y_scroll()
-            .gap(metrics.scale(spacing::HALF));
-
-        if let Some(item) = batch.selected() {
-            if item.recheck.is_some() {
-                body = body.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::DANGER))
-                        .whitespace_normal()
-                        .debug_selector(|| "ai.diff_review.recheck".to_owned())
-                        .child(words.approval_changed),
-                );
-            }
-            if item.risk.is_high() {
-                let risk_text = item
-                    .risk
-                    .reasons
-                    .iter()
-                    .map(|reason| super::mcp::mcp_risk_reason_label(shared, *reason))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                body = body.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::DANGER))
-                        .whitespace_normal()
-                        .debug_selector(|| "ai.diff_review.risk".to_owned())
-                        .child(SharedString::from(risk_text)),
-                );
-            }
-            if batch.editing {
-                body = body.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .debug_selector(|| "ai.diff_review.editor".to_owned())
-                        .child(item.payload_editor.clone()),
-                );
-            }
-            body = body.child(super::mcp::render_sftp_write_diff_preview(
-                "ai.diff_review",
-                &item.sftp_write_diff,
-                batch.expanded,
-                batch.editing,
-                metrics,
-                locale,
-            ));
-        }
-
-        // Bottom actions bar
-        let conv_all_ok = conv_id.to_owned();
-        let conv_all_no = conv_id.to_owned();
-        let conv_deny = conv_id.to_owned();
-        let conv_apply = conv_id.to_owned();
-        let apply_label = copy::fill(
-            wb.ai_diff_apply_selected,
-            &[("count", &approved_count.to_string())],
-        );
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .flex_none()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .child(
-                components::compact_button(wb.ai_diff_approve_all, Variant::Ghost, metrics)
-                    .id("ai.diff_review.approve_all")
-                    .debug_selector(|| "ai.diff_review.approve_all".to_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(b) = this
-                            .ai_panel
-                            .streams
-                            .get_mut(&conv_all_ok)
-                            .and_then(|s| s.current_multi_file_approval.as_mut())
-                        {
-                            for item in &mut b.items {
-                                item.approved = true;
-                            }
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                components::compact_button(wb.ai_diff_reject_all, Variant::Ghost, metrics)
-                    .id("ai.diff_review.reject_all")
-                    .debug_selector(|| "ai.diff_review.reject_all".to_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(b) = this
-                            .ai_panel
-                            .streams
-                            .get_mut(&conv_all_no)
-                            .and_then(|s| s.current_multi_file_approval.as_mut())
-                        {
-                            for item in &mut b.items {
-                                item.approved = false;
-                            }
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                components::compact_button(strings.approval_deny, Variant::Secondary, metrics)
-                    .id("ai.diff_review.deny_all")
-                    .debug_selector(|| "ai.diff_review.deny_all".to_owned())
-                    .track_focus(&batch.deny_focus)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ai_deny_multi_file_batch(&conv_deny, cx);
-                    })),
-            )
-            .child(
-                components::compact_button(
-                    apply_label,
-                    if any_high_risk {
-                        Variant::Danger
-                    } else {
-                        Variant::Primary
-                    },
-                    metrics,
-                )
-                .id("ai.diff_review.apply_selected")
-                .debug_selector(|| "ai.diff_review.apply_selected".to_owned())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ai_apply_multi_file_batch(&conv_apply, cx);
-                })),
-            );
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(if any_high_risk {
-                palette::DANGER
-            } else {
-                palette::ACCENT
-            }))
-            .bg(theme::swatch(palette::SURFACE))
-            .track_focus(&batch.review_focus)
-            .debug_selector(|| "ai.diff_review.card".to_owned())
-            .child(header)
-            .child(file_list)
-            .child(body)
-            .child(actions)
-    }
-
-    fn ai_review_target(&self, pending: &AiPendingToolApproval, cx: &gpui::App) -> String {
-        match &pending.operation {
-            AiPendingOperation::Write(op) => {
-                self.approval_display_target(op, pending.session_tag, cx)
-            }
-            AiPendingOperation::Read {
-                session_label,
-                session_id,
-                ..
-            } => {
-                let endpoint = self.approval_endpoint(pending.session_tag, cx);
-                let label = endpoint.as_deref().unwrap_or(session_label);
-                format!("{label} · {session_id}")
-            }
-            AiPendingOperation::ExternalMcp {
-                server_name,
-                transport_label,
-                raw_tool_name,
-                ..
-            } => format!("{server_name} ({transport_label}) · {raw_tool_name}"),
-        }
     }
 
     #[cfg(test)]
@@ -20248,8 +14784,16 @@ impl ShelluneView {
         self.ai_panel
             .streams
             .get(&self.ai_conversation_id())
-            .and_then(|stream| stream.current_approval.as_ref())
-            .is_some_and(|pending| pending.deny_focus.is_focused(window))
+            .is_some_and(|stream| {
+                stream
+                    .current_approval
+                    .as_ref()
+                    .is_some_and(|p| p.deny_focus.is_focused(window))
+                    || stream
+                        .current_multi_file_approval
+                        .as_ref()
+                        .is_some_and(|b| b.deny_focus.is_focused(window))
+            })
     }
 
     /// Name of the tool currently paused for inline human approval in `conv_id`, for a test.
@@ -20636,171 +15180,6 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn ai_present_sftp_write_approval_for_test(
-        &mut self,
-        session_id: SessionId,
-        remote_path: impl Into<String>,
-        content: impl Into<String>,
-        preview: SftpWritePreview,
-        cx: &mut Context<Self>,
-    ) {
-        let conv_id = self.ai_conversation_id();
-        let scope = self.ai_scope_key();
-        let provider = self
-            .ai_providers
-            .default_provider()
-            .cloned()
-            .unwrap_or_else(|| {
-                AiProviderConfig::new(
-                    "Test",
-                    AiProtocol::OpenAiCompatible,
-                    "http://127.0.0.1:1/v1",
-                    "test-model",
-                    false,
-                    true,
-                )
-                .expect("test provider")
-            });
-        let model = provider.model().to_owned();
-        if !self.ai_panel.streams.contains_key(&conv_id) {
-            let request_id = self.ai_panel.next_request_id;
-            self.ai_panel.next_request_id += 1;
-            self.ai_panel.streams.insert(
-                conv_id.clone(),
-                AiStreamState::new(
-                    request_id,
-                    Arc::new(AtomicBool::new(false)),
-                    conv_id.clone(),
-                    scope,
-                    Some(session_id),
-                    provider,
-                    model,
-                    None,
-                    true,
-                    String::new(),
-                    Vec::new(),
-                ),
-            );
-        }
-        let session_label = self.tab_trusted_title(session_id);
-        let remote_path = remote_path.into();
-        let content = content.into();
-        let operation = ApprovalOperation::SftpWriteFile {
-            session_id: session_id.to_string(),
-            session_label,
-            remote_path: remote_path.clone(),
-            content: content.clone(),
-        };
-        let risk = assess_approval_risk_with_context(&operation, ApprovalContext::default());
-        let call = AiToolCall::new(
-            "call_sftp_write_test",
-            "sftp_write_file",
-            serde_json::json!({
-                "session_id": session_id.to_string(),
-                "path": remote_path,
-                "content": content,
-            })
-            .to_string(),
-        );
-        self.ai_present_write_approval(
-            &conv_id,
-            call,
-            operation,
-            ApprovalContext::default(),
-            risk,
-            None,
-            Some(preview),
-            cx,
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ai_present_multi_file_approval_for_test(
-        &mut self,
-        session_id: SessionId,
-        files: Vec<(String, String, SftpWritePreview)>,
-        cx: &mut Context<Self>,
-    ) {
-        let conv_id = self.ai_conversation_id();
-        let scope = self.ai_scope_key();
-        let provider = self
-            .ai_providers
-            .default_provider()
-            .cloned()
-            .unwrap_or_else(|| {
-                AiProviderConfig::new(
-                    "Test",
-                    AiProtocol::OpenAiCompatible,
-                    "http://127.0.0.1:1/v1",
-                    "test-model",
-                    false,
-                    true,
-                )
-                .expect("test provider")
-            });
-        let model = provider.model().to_owned();
-        if !self.ai_panel.streams.contains_key(&conv_id) {
-            let request_id = self.ai_panel.next_request_id;
-            self.ai_panel.next_request_id += 1;
-            self.ai_panel.streams.insert(
-                conv_id.clone(),
-                AiStreamState::new(
-                    request_id,
-                    Arc::new(AtomicBool::new(false)),
-                    conv_id.clone(),
-                    scope,
-                    Some(session_id),
-                    provider,
-                    model,
-                    None,
-                    true,
-                    String::new(),
-                    Vec::new(),
-                ),
-            );
-        }
-        let session_label = self.tab_trusted_title(session_id);
-        let session_tag = self
-            .internal_tool_preflight_terminal(&session_id.to_string(), cx)
-            .ok()
-            .and_then(|info| info.session_tag);
-        let mut calls = Vec::with_capacity(files.len());
-        let mut entries = Vec::with_capacity(files.len());
-        for (idx, (remote_path, content, preview)) in files.into_iter().enumerate() {
-            let op = ApprovalOperation::SftpWriteFile {
-                session_id: session_id.to_string(),
-                session_label: session_label.clone(),
-                remote_path: remote_path.clone(),
-                content: content.clone(),
-            };
-            let risk = assess_approval_risk_with_context(&op, ApprovalContext::default());
-            let call = AiToolCall::new(
-                format!("call_multi_sftp_{idx}"),
-                "sftp_write_file",
-                serde_json::json!({
-                    "session_id": session_id.to_string(),
-                    "path": remote_path,
-                    "content": content,
-                })
-                .to_string(),
-            );
-            calls.push(call.clone());
-            entries.push((
-                call,
-                op,
-                ApprovalContext::default(),
-                risk,
-                session_tag,
-                preview,
-            ));
-        }
-        if let Some(stream) = self.ai_panel.streams.get_mut(&conv_id) {
-            stream.record_plan_calls(&calls);
-        }
-        self.ai_present_multi_file_batch(&conv_id, entries, cx);
-    }
-
-    #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn ai_multi_file_batch_summary_for_test(
         &self,
@@ -20938,9 +15317,10 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn ai_run_cancelled_multi_file_queue_for_test(
+    pub(crate) fn ai_run_interrupted_multi_file_queue_for_test(
         &mut self,
         session_id: SessionId,
+        cancelled: bool,
         cx: &mut Context<Self>,
     ) {
         let conv_id = self.ai_conversation_id();
@@ -21021,11 +15401,20 @@ impl ShelluneView {
             redacted: false,
             duration_ms: Some(12),
         });
-        // Simulate clicking `Cancel remaining` while file 0 was finishing before file 1 starts.
-        stream.cancel_remaining_requested = true;
+        // The first file completed before cancellation or a session replacement.
+        stream.cancel_remaining_requested = cancelled;
         self.ai_panel.streams.insert(conv_id.clone(), stream);
-
         let session_label = self.tab_trusted_title(session_id);
+        let session_tag = self
+            .internal_tool_preflight_terminal(&session_id.to_string(), cx)
+            .ok()
+            .and_then(|info| info.session_tag)
+            .map(|mut tag| {
+                if !cancelled {
+                    tag.generation = tag.generation.wrapping_add(1);
+                }
+                tag
+            });
         let queue: VecDeque<_> = [
             ("/tmp/f1.conf", "b=1\n", call1),
             ("/tmp/f2.conf", "c=1\n", call2),
@@ -21038,7 +15427,12 @@ impl ShelluneView {
                 remote_path: path.to_owned(),
                 content: content.to_owned(),
             };
-            (call, op, None)
+            ApprovedFile {
+                call,
+                operation: op,
+                input_summary: None,
+                session_tag,
+            }
         })
         .collect();
         self.ai_execute_multi_file_queue(conv_id, queue, cx);
@@ -21646,6 +16040,17 @@ impl ShelluneView {
             Some("model")
         } else if editor.api_key.read(cx).focus_handle().is_focused(window) {
             Some("api_key")
+        } else if editor.fetch_focus.is_focused(window) {
+            Some("fetch")
+        } else if editor
+            .custom_model_input
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+        {
+            Some("extra")
+        } else if editor.advanced_focus.is_focused(window) {
+            Some("advanced")
         } else {
             editor
                 .action_focus
@@ -22101,6 +16506,13 @@ fn ai_history_sections(
     sections
 }
 
+/// A failed follow-up ends in a user turn. The previous reply is then history,
+/// even though it is still the last assistant entry.
+fn latest_assistant_index(messages: &[AiHistoryMessage]) -> Option<usize> {
+    let (last, earlier) = messages.split_last()?;
+    (last.role == AiMessageRole::Assistant).then_some(earlier.len())
+}
+
 /// Which messages show their relative time: the first does, and each later one only
 /// when it reads differently from the one before, so a burst of messages is not a
 /// column of "just now" (R7).
@@ -22120,6 +16532,16 @@ fn ai_times_shown(messages: &[AiHistoryMessage], now: u64, locale: copy::Locale)
         .collect()
 }
 
+/// Questions display verbatim text, including Markdown syntax. Count only the
+/// text the reader can select on each side of the exchange.
+fn ai_find_count(message: &AiHistoryMessage, query: &str) -> usize {
+    if message.role == AiMessageRole::User {
+        find_matches_in_text(&message.content, query).len()
+    } else {
+        count_markdown_find_matches(&parse_markdown_cached(&message.content), query)
+    }
+}
+
 /// The row a message sits in: a reply on the left, the user's words on the right.
 fn ai_bubble_row(is_assistant: bool) -> Div {
     div()
@@ -22131,12 +16553,32 @@ fn ai_bubble_row(is_assistant: bool) -> Div {
         .when(!is_assistant, |row| row.justify_end())
 }
 
-/// A message in the transcript: a reply takes the whole width on the panel's own
-/// canvas with no card of its own, so its Markdown and code blocks get every pixel;
-/// the user's own words keep a definite-width bubble on the right so Taffy measures
-/// wrapped text at its real width instead of inflating its height. The bubble is a
-/// neutral surface, not the accent: the accent is kept for what can be acted on (R7).
-/// Its edge is clear until the keyboard is on it.
+/// Give Taffy a definite width for wrapping. Pure intrinsic sizing collapses
+/// some CJK questions to a character per line. The window caches shaped lines;
+/// large pasted transcripts can use the full available width without a second
+/// layout pass over their contents.
+fn question_width(window: &Window, text: &str, metrics: Metrics) -> Option<gpui::Pixels> {
+    if text.is_empty() || text.len() > 384 {
+        return None;
+    }
+    let style = window.text_style();
+    let width = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let run = style.to_run(line.len());
+            window
+                .text_system()
+                .layout_line(line, metrics.body_size(), &[run], None)
+                .width
+        })
+        .max()?;
+    let inset = metrics.scale(spacing::SNUG) + px(AI_FRAME_BORDER);
+    Some(width.ceil() + inset * 2.0 + px(AI_TEXT_ROUNDING))
+}
+
+/// A reply can use the whole reading column. Let short questions take their
+/// natural width, with a cap to keep long prompts distinct from answers.
 fn ai_bubble(is_assistant: bool, metrics: Metrics) -> Div {
     let bubble = div()
         .flex()
@@ -22145,14 +16587,15 @@ fn ai_bubble(is_assistant: bool, metrics: Metrics) -> Div {
         .min_w_0()
         .gap(metrics.scale(spacing::HAIRLINE));
     if is_assistant {
-        bubble.w_full().py(metrics.scale(spacing::HALF))
+        bubble.w_full()
     } else {
         bubble
             .w(relative(AI_BUBBLE_SHARE))
             .px(metrics.scale(spacing::SNUG))
             .py(metrics.scale(spacing::TIGHT))
             .rounded(px(radius::LARGE))
-            .bg(theme::swatch(palette::SURFACE_SELECTED))
+            .rounded_br(px(radius::SMALL))
+            .bg(theme::faded(theme::swatch(palette::ACCENT_TINT), 0.8))
             .border_1()
             .border_color(gpui::transparent_black())
     }

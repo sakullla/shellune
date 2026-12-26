@@ -74,9 +74,3 @@ pub(super) fn client_size(handle: Handle) -> Result<(i32, i32), String> {
     }
     Ok((rect.right - rect.left, rect.bottom - rect.top))
 }
-
-pub(super) struct Image {
-    pub width: u32,
-    pub height: u32,
-    pub rgb: Vec<u8>,
-}

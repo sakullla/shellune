@@ -42,6 +42,7 @@ use crate::app::files::FileSource;
 use crate::app::hosts::{ConnectionChoice, ConnectionFormField};
 use crate::app::keymap::Problem;
 use crate::app::nav::{Destination, Platform};
+use crate::app::remote::{MethodChoice, RemoteFailure, RemoteStatus};
 use crate::app::serial::PortScan;
 use crate::app::terminal::PaneState;
 use crate::app::theme::{self, Motion, Zoom};
@@ -215,46 +216,17 @@ impl Scenario {
         matches!(self.id, "home-hosts" | "terminal-local" | "desktop-rdp")
     }
 
-    /// The narrow home and side-by-side file views need a particular layout.
+    /// Choose a desktop layout for each fixture. Explicit CLI dimensions take precedence.
     pub fn variant(&self, mut variant: Variant) -> Variant {
         (variant.width, variant.height) = match self.id {
-            "home-no-match-narrow" | "transfers-failed-details" | "settings-item-search" => {
-                variant.zoom = Zoom::Comfortable;
-                (720.0, 480.0)
-            }
-            // The AI, MCP, Runbook and Settings narrow states at the smallest window and
-            // the largest text; the language comes from the run (ADR-6, R13).
-            id if id.ends_with("-narrow")
-                && (id.starts_with("ai-")
-                    || id.starts_with("monitor-")
-                    || id.starts_with("mcp-")
-                    || id.starts_with("notes-")
-                    || id.starts_with("settings-")) =>
-            {
-                variant.zoom = Zoom::Comfortable;
-                (720.0, 480.0)
-            }
-            "home-narrow" => (860.0, 640.0),
+            id if id.starts_with("ai-diagnostics") => (1120.0, 734.0),
             "terminal-overlay-busy-compact" => {
                 variant.zoom = Zoom::Compact;
                 crate::app::DEFAULT_WINDOW_SIZE
             }
-            "terminal-overlay-busy-comfortable" => {
-                variant.zoom = Zoom::Comfortable;
-                crate::app::DEFAULT_WINDOW_SIZE
-            }
-            "terminal-overlay-busy-minimum"
-            | "terminal-broadcast-picker-narrow"
-            | "terminal-broadcast-narrow" => {
-                variant.zoom = Zoom::Comfortable;
-                (720.0, 480.0)
-            }
-            // Narrower than the fitted picture, so the shot proves the toolbar
-            // stays inside the window instead of overflowing it.
-            "desktop-toolbar-narrow" => (720.0, 480.0),
             "files-split" => (1680.0, 940.0),
             // Multi-density IDE workbench verification matrix (R1-R10):
-            // 1920x1080@100%, 1536x864 (1080p@125%), 2560x1440, and 720x480 narrow.
+            // 1920x1080@100%, 1536x864 (1080p@125%), 2560x1440.
             "workbench-home-1080p" | "workbench-terminal-1080p" => (1920.0, 1080.0),
             "workbench-home-compact-1080p" => {
                 variant.density = theme::UiDensity::Compact;
@@ -265,10 +237,6 @@ impl Scenario {
             }
             "workbench-home-2560" | "workbench-terminal-2560" | "workbench-settings-2560" => {
                 (2560.0, 1440.0)
-            }
-            "workbench-home-narrow" | "workbench-terminal-narrow" => {
-                variant.zoom = Zoom::Comfortable;
-                (720.0, 480.0)
             }
             _ => crate::app::DEFAULT_WINDOW_SIZE,
         };
@@ -474,6 +442,85 @@ fn seed_snippets(root: &Path) -> Result<(), String> {
 /// Writes a saved key map in which two actions answer the same combination, the way a
 /// hand-edited preferences file does: the shot shows what the page says about it, and the
 /// defaults that are in force instead.
+fn seed_command_library(root: &Path) -> Result<(), String> {
+    use shellune_core::{GroupPath, SnippetSendMode};
+    let mut book = SnippetBook::new();
+    let checks = book.create(
+        "Service health check",
+        "systemctl status {{service}} --no-pager\njournalctl -u {{service}} -n {{lines:50}} --since '{{since:1 hour ago}}'\ncurl -I {{endpoint}}",
+    ).map_err(|e| e.to_string())?;
+    book.set_labels(
+        checks,
+        ["linux", "services", "health"],
+        Some(GroupPath::parse("Operations/Health").map_err(|e| e.to_string())?),
+    )
+    .map_err(|e| e.to_string())?;
+    book.set_send_options(checks, SnippetSendMode::LineByLine, Some(300))
+        .map_err(|e| e.to_string())?;
+    for (name, body, tag, folder) in [
+        (
+            "Inspect network listeners",
+            "ss -tulpn",
+            "network",
+            "Operations",
+        ),
+        ("Build & test", PASTE_BLOCK, "release", "Development/Rust"),
+        (
+            "Find active containers",
+            "docker ps --format '{{.Names}} {{.Status}}'",
+            "docker",
+            "Operations/Containers",
+        ),
+        (
+            "Show branch summary",
+            "git status --short --branch",
+            "git",
+            "Development",
+        ),
+        (
+            "Check disk usage",
+            "df -h\ndu -sh .",
+            "linux",
+            "Operations/Health",
+        ),
+        (
+            "Follow app logs",
+            "journalctl -f -u {{service}}",
+            "logs",
+            "Operations/Logs",
+        ),
+        (
+            "Review software versions",
+            "cargo --version\nrustc --version\nrustup show",
+            "rust",
+            "Development/Rust",
+        ),
+        (
+            "List environment files",
+            "ls -lah .env*",
+            "files",
+            "Development",
+        ),
+        (
+            "Inspect a service across multiple environments",
+            "printf '%s\\n' '{{team}}' '{{service}}' '{{cluster}}' '{{region}}' '{{env:staging}}' '{{namespace}}' '{{replica}}' '{{port:8000}}' '{{version}}' '{{owner}}' '{{zone}}' '{{component}}'",
+            "services",
+            "Operations/Health",
+        ),
+    ] {
+        let id = book.create(name, body).map_err(|e| e.to_string())?;
+        book.set_labels(
+            id,
+            [tag],
+            Some(GroupPath::parse(folder).map_err(|e| e.to_string())?),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let store = SnippetStore::at(root);
+    store.save(&book).map_err(|e| e.to_string())?;
+    crate::app::snippets::SnippetLibrary::load(store).toggle_favorite(checks)
+}
+
 fn seed_conflicting_keymap(root: &Path) -> Result<(), String> {
     let mut saved = KeymapPreferences::default();
     saved.set_for_platform(
@@ -661,6 +708,135 @@ fn seed_ai_table(root: &Path) -> Result<(), String> {
     )
 }
 
+/// Long wrapped conclusions immediately after a table used to disappear below
+/// the composer or overlap the next user message. Nothing in this fixture runs.
+fn seed_diagnostics(root: &Path, follow_up: bool) -> Result<(), String> {
+    use shellune_storage::{
+        AiExecutionPlan, AiPlanStep, AiPlanStepStatus, AiStoredToolRecord, AiStoredUsage,
+    };
+
+    seed_ai_providers(root)?;
+    let provider = AiProviderStore::at(root)
+        .load()
+        .map_err(|e| e.to_string())?
+        .default_provider_id();
+    let mut book = AiHistoryBook::new();
+    let time = 1_794_816_000;
+    let mut add = |message| book.push_message("global", provider, message);
+    add(AiHistoryMessage::user(
+        "请分析以下系统资源指标与高占用进程，指出可能的瓶颈并给出排查建议。",
+        time,
+    ));
+    let mut reply = AiHistoryMessage::new(
+        AiMessageRole::Assistant,
+        r#"### 资源概况
+
+CPU 负载平稳。先检查内存压力与当前分页速率，再看磁盘空间变化。
+
+```sh
+# 查看分页与交换空间
+vm_stat
+sysctl vm.swapusage
+```
+
+### 建议处理顺序
+
+| 优先级 | 操作 | 预期结果 |
+| --- | --- | --- |
+| P0 🔴 | 检查实时内存压力和换页频率 | 确认内存瓶颈 |
+| P0 🔴 | 定位内存占用最高的 20 个进程 | 找出资源消耗来源 |
+| P0 🔴 | 查看磁盘空间和增长速度 | 确认交换空间余量 |
+| P1 🟠 | 关闭闲置应用和后台服务 | 降低物理内存占用 |
+| P1 🟠 | 检查 Docker、虚拟机和本地服务 | 减少持续资源消耗 |
+| P1 🟠 | 保存工作后重启并对比 | 排查内存泄漏 |
+| P2 🟢 | 优化开机启动项 | 降低日常资源占用 |
+| P2 🟢 | 持续监控资源变化 | 判断问题是否复发 |
+
+**结论**　目前交换空间占用了 10.2 GiB，磁盘只剩 19 GiB。需要结合换页频率和磁盘写入量，判断它们是否影响了系统响应速度。
+
+建议先执行上面的诊断命令，把输出作为上下文附加到对话中。我可以逐个分析占用较高的进程，判断哪些属于正常占用、哪些可能存在内存泄漏，以及哪些可以安全关闭或优化。"#,
+        time + 8,
+    );
+    reply.model = Some("gpt-fixture".into());
+    reply.usage = Some(AiStoredUsage {
+        input_units: 3102,
+        output_units: 1163,
+        total_units: 4265,
+    });
+    add(reply);
+    if follow_up {
+        add(AiHistoryMessage::user(
+            "帮我检查一下，只查看当前状态。",
+            time + 53,
+        ));
+        let mut reply = AiHistoryMessage::new(
+            AiMessageRole::Assistant,
+            "当前内存压力正常。单个进程最高占用 611 MiB。终端还未返回最后一条命令的退出状态，暂时无法确认磁盘使用量。",
+            time + 81,
+        );
+        reply.model = Some("gpt-fixture".into());
+        reply.usage = Some(AiStoredUsage {
+            input_units: 12482,
+            output_units: 294,
+            total_units: 12776,
+        });
+        let mut plan = AiExecutionPlan::default();
+        for (index, (name, status, summary, duration)) in [
+            ("read_monitor_metrics", "ok", "CPU、内存与网络", 21),
+            ("list_monitor_processes", "ok", "按内存占用排序", 42),
+            ("list_monitor_processes", "ok", "按 CPU 占用排序", 38),
+            ("execute_terminal_command", "ok", "vm_stat", 1530),
+            ("execute_terminal_command", "ok", "sysctl vm.swapusage", 844),
+            ("execute_terminal_command", "command_unknown", "df -h", 1600),
+            ("read_command_blocks", "ok", "读取最近的命令", 7),
+            ("read_terminal_output", "ok", "读取最近的输出", 12),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            plan.steps.push(AiPlanStep {
+                call_id: Some(format!("diagnostic-{index}")),
+                tool_name: name.into(),
+                title: format!("{name} · {summary}"),
+                status: if status == "ok" {
+                    AiPlanStepStatus::Completed
+                } else {
+                    AiPlanStepStatus::Failed
+                },
+                summary: None,
+            });
+            reply.tool_records.push(AiStoredToolRecord {
+                tool_name: name.into(),
+                target: Some(
+                    if name == "execute_terminal_command" {
+                        "Zsh"
+                    } else {
+                        "2668f1c2-d008-4904-89c9-fb83f6c071d2"
+                    }
+                    .into(),
+                ),
+                status: status.into(),
+                input_summary: Some(summary.into()),
+                result_summary: Some(
+                    if status == "ok" {
+                        "已读取"
+                    } else {
+                        "退出状态未知"
+                    }
+                    .into(),
+                ),
+                redacted: false,
+                duration_ms: Some(duration),
+            });
+        }
+        reply.plan = Some(plan);
+        add(reply);
+    }
+    AiHistoryStore::at(root)
+        .save(&book)
+        .map_err(|e| e.to_string())
+}
+
 /// Adds a question whose answer failed after the fixed first turn; the failure itself
 /// is installed in memory by the scenario.
 fn seed_ai_failure(root: &Path) -> Result<(), String> {
@@ -750,7 +926,7 @@ fn seed_notes(root: &Path) -> Result<(), String> {
             "Release checklist",
             vec!["release".to_owned(), "ops".to_owned()],
             NoteScope::Global,
-            "# Release checklist\n\n1. Run the workspace tests.\n2. Review the changelog.\n3. Record the release candidate.\n\n```sh\ncargo test --workspace --all-features\n```",
+            "## Verify the workspace\n\n- [x] Review the changelog.\n- [ ] Run the workspace tests.\n\n```sh\ncargo test --workspace --all-features\n```\n\n## Record the release candidate\n\nSave the commit and build number in the release notes.\n\n```sh\ngit rev-parse --short HEAD\n```",
             1_794_816_000,
         ),
         (
@@ -773,7 +949,7 @@ fn seed_notes(root: &Path) -> Result<(), String> {
             NoteScope::Host {
                 host_id: missing_host,
             },
-            "This note belongs to a deliberately absent fixture host. Rebinding is never automatic.",
+            "The old host was retired. Check the replacement host and update the connection before resuming recovery.",
             1_794_816_300,
         ),
     ] {
@@ -783,6 +959,48 @@ fn seed_notes(root: &Path) -> Result<(), String> {
     NoteStore::at(root)
         .save(&book)
         .map_err(|error| format!("the note fixture could not be written: {error}"))
+}
+
+/// A long inventory with mixed text, inline code and aligned numeric values.
+fn inventory_note() -> String {
+    let mut body = String::from(
+        "## Release 26.12\n\n| Host | Region | Build | CPU | Memory | Disk | Last check | Status |\n\
+         | :--- | :--- | :--- | ---: | ---: | ---: | :---: | :--- |",
+    );
+    for index in 0..36 {
+        let name = ["api", "worker", "gateway", "cache"][index % 4];
+        let region = ["east-1", "west-2", "central-1"][index % 3];
+        let disk = 42 + (index * 19) % 51;
+        let status = if disk >= 85 {
+            "**Review disk**"
+        } else {
+            "Ready"
+        };
+        body.push_str(&format!(
+            "\n| {name}-{:02} | {region} | `26.12.{}` | {}% | {} GiB | {disk}% | 08:{:02} | {status} |",
+            index + 1,
+            20 + index % 3,
+            6 + (index * 13) % 69,
+            4 << (index % 4),
+            index + 10,
+        ));
+    }
+    body
+}
+
+fn seed_inventory_note(root: &Path) -> Result<(), String> {
+    let mut book = NoteBook::new();
+    book.create(
+        "Release inventory",
+        vec!["release".to_owned(), "ops".to_owned()],
+        NoteScope::Global,
+        inventory_note(),
+        1_794_816_000,
+    )
+    .map_err(|error| format!("the inventory note is invalid: {error}"))?;
+    NoteStore::at(root)
+        .save(&book)
+        .map_err(|error| format!("the inventory note could not be written: {error}"))
 }
 
 /// Nothing to install: the destination is the whole state.
@@ -1350,6 +1568,38 @@ fn show_desktop_certificate(
     Ok(())
 }
 
+fn show_changed_certificate(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_desktop_certificate(view, window, cx)?;
+    let pane = view
+        .open_sessions()
+        .into_iter()
+        .find_map(|id| view.desktop_of(id).cloned())
+        .ok_or("missing RDP pane")?;
+    pane.update(cx, |pane, cx| {
+        pane.capture_prior_certificate("BE:04:91:8B:C9:E8:A0:77:27:DC:A1:C5:1E:2D:80:F0:19:21:44:30:21:DC:1A:72:02:2B:78:84:0B:B0:03:94".to_owned(), cx);
+    });
+    Ok(())
+}
+
+fn show_desktop_credentials(
+    view: &mut ShelluneView,
+    _: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let event = LinkEvent::State {
+        state: LinkState::Failed(LinkFailure::CredentialsRequired),
+        failure: LinkFailure::CredentialsRequired,
+        detail: 0,
+        reason: String::new(),
+    };
+    mount_desktop(view, &capture_rdp_record(), vec![event], cx)?;
+    Ok(())
+}
+
 /// A live RDP session whose last send did not reach the remote side: the strip over the
 /// picture, which is the only place that sentence can be read.
 fn show_desktop_send_problem(
@@ -1592,6 +1842,23 @@ fn seed_connections(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("the connection fixture could not be written: {error}"))
 }
 
+fn show_connections_as_rows(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.set_host_layout(crate::app::view::home::HostLayout::List, cx);
+    Ok(())
+}
+
+fn connections_as_rows_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    connections_listed_ready(view, cx)?;
+    if view.hosts_grid_columns().is_some() {
+        return Err("the saved connections have not switched to rows".into());
+    }
+    Ok(())
+}
+
 /// Where the mixed-list shot has arrived: the list holds the saved connections too.
 fn connections_listed_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
     let saved = view.book().connections().len();
@@ -1795,26 +2062,23 @@ fn show_terminal_block_details(
     window: &mut Window,
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
-    let id = add_integrated_session(view, window, cx, &capture_blocks_content(true))?;
+    show_terminal_block_at(0, view, window, cx)
+}
+
+fn show_terminal_block_at(
+    index: usize,
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let id = add_integrated_session(view, window, cx, &capture_blocks_content(index == 0))?;
     let pane = view
         .pane_of(id)
         .cloned()
         .ok_or_else(|| "the integrated session has no terminal".to_owned())?;
-    if !pane.update(cx, |pane, cx| pane.capture_open_first_block_details(cx)) {
+    if !pane.update(cx, |pane, cx| pane.capture_open_block_details(index, cx)) {
         return Err("the block fixture produced no details to open".to_owned());
     }
-    // The install runs before the first frame, when the panel's scroll handle has no
-    // measured bounds yet. GPUI invokes a frame callback before painting that frame,
-    // so the second callback is the first point where the measured children exist.
-    let reseat = pane.clone();
-    window.on_next_frame(move |window, _cx| {
-        let reseat = reseat.clone();
-        window.on_next_frame(move |_window, cx| {
-            reseat.update(cx, |pane, cx| {
-                pane.capture_reveal_block_details_evidence(cx);
-            });
-        });
-    });
     Ok(())
 }
 
@@ -2116,6 +2380,18 @@ fn show_palette(
     Ok(())
 }
 
+/// Type into the ordinary field without activating a result.
+fn show_palette_query(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+    query: &'static str,
+) -> Result<(), String> {
+    show_palette(view, window, cx)?;
+    view.set_palette_search(query.to_owned(), window, cx);
+    Ok(())
+}
+
 /// The block the paste confirmation in a capture holds: long enough that the dialog has
 /// to scroll it, and made of the commands this project really runs (R17).
 const PASTE_BLOCK: &str = "cargo fmt --all -- --check\n\
@@ -2125,17 +2401,53 @@ git status -sb\n\
 git diff --check\n";
 
 /// Shows the terminal, with a paste waiting for its answer as a dialog over it (R17).
+#[derive(Clone, Copy)]
+enum PasteFixture {
+    Text,
+    Controls,
+    LineByLine,
+    Long,
+    Group,
+    Bracketed,
+}
+
 fn show_paste(
     view: &mut ShelluneView,
     window: &mut Window,
     cx: &mut Context<ShelluneView>,
+    fixture: PasteFixture,
 ) -> Result<(), String> {
-    show_terminal(view, window, cx)?;
+    match fixture {
+        PasteFixture::Group => show_terminal_broadcast(view, window, cx)?,
+        _ => show_terminal(view, window, cx)?,
+    }
     let pane = view
         .pane()
         .ok_or_else(|| "the terminal destination has no pane on screen".to_owned())?
         .clone();
-    pane.update(cx, |pane, cx| pane.stage_paste(PASTE_BLOCK, cx));
+    pane.update(cx, |pane, cx| match fixture {
+        PasteFixture::Text | PasteFixture::Group => pane.stage_paste(PASTE_BLOCK, cx),
+        PasteFixture::Bracketed => {
+            pane.feed_for_test(b"\x1b[?2004h", cx);
+            pane.stage_paste(PASTE_BLOCK, cx);
+        }
+        PasteFixture::Controls => pane.stage_paste("echo preview\x07\npwd\n", cx),
+        PasteFixture::Long => {
+            let text = (1..=100)
+                .map(|line| format!("echo 'Build report · task {line:03}'\n"))
+                .collect::<String>();
+            pane.stage_paste(&text, cx);
+        }
+        PasteFixture::LineByLine => {
+            let _ = pane.stage_snippet_with_options(
+                PASTE_BLOCK,
+                true,
+                shellune_core::SnippetSendMode::LineByLine,
+                350,
+                cx,
+            );
+        }
+    });
     Ok(())
 }
 
@@ -2153,6 +2465,39 @@ fn show_connection(
     Ok(())
 }
 
+fn show_connection_stage(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+    status: impl FnOnce(&HostConfig) -> RemoteStatus,
+) -> Result<(), String> {
+    show_connection(view, window, cx)?;
+    let stage = status(view.remote_state().ok_or("no connection panel")?.host());
+    view.capture_remote_stage(stage, cx);
+    Ok(())
+}
+
+/// Display-only test identity. No private key or login is involved.
+fn identity_changed(host: &HostConfig) -> RemoteStatus {
+    RemoteStatus::Failed(RemoteFailure::from_server_error(
+        host.address(),
+        host.port().get(),
+        &shellune_ssh::ConnectError::HostKeyChanged {
+            stored: shellune_core::sha256_fingerprint(&[7; 32]).expect("fixture fingerprint"),
+            presented: example_host_key(),
+        },
+    ))
+}
+
+fn example_host_key() -> shellune_ssh::PresentedKey {
+    shellune_ssh::PresentedKey {
+        algorithm: "ssh-ed25519".to_owned(),
+        fingerprint: shellune_core::sha256_fingerprint(&[17; 32]).expect("fixture fingerprint"),
+        public_key: "AAAAC3NzaC1lZDI1NTE5AAAAIK6Lk1FqcnKXBppTRsW38vMVUrRnrLv6rQbxs6aDboAs"
+            .to_owned(),
+    }
+}
+
 /// The local terminal with its find bar open on a query (R5).
 fn show_terminal_search(
     view: &mut ShelluneView,
@@ -2162,6 +2507,39 @@ fn show_terminal_search(
     show_terminal(view, window, cx)?;
     view.capture_open_search("deploy", window, cx);
     Ok(())
+}
+
+fn show_terminal_window_search(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.attach_capture_session(
+        LocalShell::new("build-01", "zsh"),
+        b"$ release --check\r\n[ok] deploy manifest validated\r\n",
+        Some(window),
+        cx,
+    );
+    show_terminal_search(view, window, cx)?;
+    let pane = view
+        .active_session()
+        .and_then(|id| view.pane_of(id))
+        .ok_or_else(|| "no terminal to search from".to_owned())?;
+    pane.update(cx, |pane, cx| pane.capture_window_search(window, cx));
+    Ok(())
+}
+
+fn terminal_window_search_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    terminal_search_ready(view, cx)?;
+    if view
+        .active_session()
+        .and_then(|id| view.pane_of(id))
+        .is_some_and(|pane| pane.read(cx).captured_search_sources() == 2)
+    {
+        Ok(())
+    } else {
+        Err("waiting for matches from both terminal tabs".to_owned())
+    }
 }
 
 /// The local terminal with a selection that starts on the left half of a character and
@@ -2419,14 +2797,6 @@ fn settings_terminal_fonts_ready(view: &ShelluneView, _cx: &App) -> Result<(), S
     Ok(())
 }
 
-fn settings_narrow_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    settings_page_is_on(view, ("appearance", "theme"))?;
-    if !view.capture_settings_folded() {
-        return Err("the narrow settings layout did not fold to the single-row bar".to_owned());
-    }
-    Ok(())
-}
-
 fn terminal_search_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     if !view.capture_search_open(cx) {
         return Err("the find bar is not open with a query".to_owned());
@@ -2590,7 +2960,6 @@ fn show_settings_security(
     Ok(())
 }
 
-/// Opens the shortcut page.
 /// Opens the host-trust page with fixture accepted identities in the page's
 /// in-memory vault: the shot shows the searchable list, not a vault that
 /// exists (R7).
@@ -2602,6 +2971,24 @@ fn show_settings_trust(
     show_settings_item(view, window, cx, Item::HostTrust)?;
     view.capture_trust_entries(3);
     Ok(())
+}
+
+const fn trust_preview(
+    id: &'static str,
+    title: &'static str,
+    install: fn(&mut ShelluneView, &mut Window, &mut Context<ShelluneView>) -> Result<(), String>,
+) -> Scenario {
+    Scenario {
+        id,
+        title,
+        category: Category::Settings,
+        fixture: "Isolated host identities in memory, no server contacted or key persisted",
+        evidence: "Shows the effective identity, local differences and the exact scope of a review",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install,
+        ready: settings_trust_ready,
+    }
 }
 
 /// Opens the lock page with the biometric protection on: the shot shows the
@@ -3076,8 +3463,7 @@ fn show_mcp_approval_long(
     install_mcp_approval(
         view,
         shellune_mcp::ApprovalOperation::CreateNote {
-            title: "Fixture runbook with a long title that has to wrap in a narrow window"
-                .to_owned(),
+            title: "Fixture runbook with a long title that wraps over several lines".to_owned(),
             tags: vec![
                 "nginx".to_owned(),
                 "rollback".to_owned(),
@@ -3263,7 +3649,7 @@ fn files_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
 fn files_question_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     files_ready(view, cx)?;
     if !view.capture_files_question_open() {
-        return Err("the upload question is not open".to_owned());
+        return Err("the file question is not open".to_owned());
     }
     Ok(())
 }
@@ -3555,18 +3941,16 @@ fn hold_startup_interface(
     Ok(())
 }
 
-/// The reason the failed-start shot shows: the words the storage layer gives for a
-/// host file that is not a host document, at a typical Windows path.
-const STARTUP_FAILURE_REASON: &str = "the saved hosts at \
-     C:\\Users\\ana\\AppData\\Roaming\\Shellune\\hosts.json are not valid: expected value at \
-     line 1 column 1";
-
 fn hold_startup_failed(
     view: &mut ShelluneView,
     _window: &mut Window,
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
-    view.capture_hold_startup(1, Some(STARTUP_FAILURE_REASON), cx);
+    let error = shellune_storage::StorageError::Corrupt {
+        path: "Shellune/hosts.json".into(),
+        reason: "expected value at line 1 column 1".into(),
+    };
+    view.capture_hold_startup_failure(&error, cx);
     Ok(())
 }
 
@@ -3598,6 +3982,32 @@ fn palette_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
         return Err("the command palette is not open".to_owned());
     }
     Ok(())
+}
+
+fn capture_fill(
+    view: &mut ShelluneView,
+    many: bool,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let commands = view.snippets().snippets();
+    let command = if many {
+        commands.last()
+    } else {
+        commands.first()
+    }
+    .ok_or_else(|| "no command".to_string())?;
+    if command.variables().is_empty() {
+        return Err("expected a template".into());
+    }
+    view.use_snippet(command.id(), true, cx);
+    Ok(())
+}
+
+fn snippet_fill_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    if view.capture_overlay() != Some("snippet-fill") {
+        return Err("no template fields".into());
+    }
+    terminal_ready(view, cx)
 }
 
 fn snippets_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
@@ -3756,6 +4166,14 @@ fn paste_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
         Ok(())
     } else {
         Err("the paste confirmation is not open".to_owned())
+    }
+}
+
+fn quick_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    if view.capture_overlay() == Some("quick") {
+        Ok(())
+    } else {
+        Err("the quick connect form is not open".into())
     }
 }
 
@@ -4106,6 +4524,15 @@ fn show_backup_import_preview(
     let path = view.capture_data_root().join(BACKUP_FIXTURE);
     view.capture_backup_import(&path, cx);
     Ok(())
+}
+
+fn show_backup_replace(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_backup_import_preview(view, window, cx)?;
+    view.capture_backup_replace(cx)
 }
 
 fn backup_import_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
@@ -4587,22 +5014,14 @@ fn shell_menu_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     menu_is(view, "shell.picker")
 }
 
-/// Where the session more-menu scenario presses: on the ⋯ at the right end of the
-/// session's head in the default window.
-const SESSION_MORE_AT: (f32, f32) = (1080.0, 84.0);
-
-/// The local terminal with its head's "more" menu open (ADR-6).
+/// Local terminal with its session menu open at the end of the bottom bar.
 fn show_session_more(
     view: &mut ShelluneView,
     window: &mut Window,
     cx: &mut Context<ShelluneView>,
 ) -> Result<(), String> {
     show_terminal(view, window, cx)?;
-    view.capture_open_session_more(
-        gpui::point(gpui::px(SESSION_MORE_AT.0), gpui::px(SESSION_MORE_AT.1)),
-        window,
-        cx,
-    )
+    view.capture_open_session_more(false, window, cx)
 }
 
 /// Writes a few recorded commands: succeeded, failed, without a result, by hand and by
@@ -4747,6 +5166,188 @@ fn menu_is(view: &ShelluneView, wanted: &str) -> Result<(), String> {
     }
 }
 
+macro_rules! chat_overlay {
+    ($id:literal, $title:literal, $scene:ident, $side:literal) => {
+        Scenario {
+            id: concat!("ai-", $id),
+            title: concat!("AI · ", $title),
+            category: Category::Overlay,
+            fixture: "isolated chat, notes and host records, optional display-only SSH pane",
+            evidence: "the requested menu or decision is open. No request, command or file change",
+            start: || {
+                page(if $side {
+                    Destination::LocalShells
+                } else {
+                    Destination::Hosts
+                })
+            },
+            prepare: |root| {
+                use crate::app::ai::ChatOverlay as Overlay;
+                seed_hosts(root)?;
+                seed_snippets(root)?;
+                seed_notes(root)?;
+                seed_ai_history(root)?;
+                match Overlay::$scene {
+                    Overlay::Regenerate => push_ai_turns(
+                        root,
+                        &[
+                            (
+                                AiMessageRole::User,
+                                "请检查日志里的连接超时。",
+                                1_794_816_070,
+                            ),
+                            (
+                                AiMessageRole::Assistant,
+                                "上游网关连接超时，建议先检查最近一次部署。",
+                                1_794_816_075,
+                            ),
+                        ],
+                    ),
+                    Overlay::Command | Overlay::File | Overlay::Files | Overlay::Sessions => {
+                        push_ai_turns(
+                            root,
+                            &[(
+                                AiMessageRole::User,
+                                "检查最近的错误，配置修改需要我确认。",
+                                1_794_816_070,
+                            )],
+                        )
+                    }
+                    _ => Ok(()),
+                }
+            },
+            install: |view, window, cx| {
+                if $side {
+                    use crate::app::ai::ChatOverlay as Overlay;
+                    let sessions = if Overlay::$scene == Overlay::Sessions {
+                        2
+                    } else {
+                        1
+                    };
+                    for host in saved_hosts()?.iter().take(sessions) {
+                        view.attach_capture_remote_session(
+                            host,
+                            TRANSCRIPT.as_bytes(),
+                            Some(window),
+                            cx,
+                        );
+                    }
+                    if Overlay::$scene == Overlay::MonitorSamples {
+                        view.capture_monitor_state(
+                            crate::app::monitor::MonitorTab::Ports,
+                            false,
+                            cx,
+                        )?;
+                    }
+                }
+                view.capture_chat_overlay(crate::app::ai::ChatOverlay::$scene, window, cx)
+            },
+            ready: |view, cx| {
+                view.capture_chat_overlay_ready(crate::app::ai::ChatOverlay::$scene, cx)
+            },
+        }
+    };
+}
+
+macro_rules! ai_diagnostics {
+    ($id:literal, $title:literal, $state:ident, $count:literal) => {
+        Scenario {
+            id: concat!("ai-diagnostics-", $id),
+            title: concat!("AI · ", $title),
+            category: Category::Overlay,
+            fixture: "static diagnostics, eight calls with one unknown exit status",
+            evidence: "checks tool disclosure and composer geometry. No actions, models or connections",
+            start: || page(Destination::Hosts),
+            prepare: |root| seed_diagnostics(root, true),
+            install: |view, window, cx| view.capture_ai_state(crate::app::ai::AiCaptureState::$state, window, cx),
+            ready: |view, _| view.capture_ai_state_ready(crate::app::ai::AiCaptureState::$state, false, $count),
+        }
+    };
+}
+
+macro_rules! monitor_list {
+    ($id:literal, $label:literal, $tab:ident, $full:literal) => {
+        Scenario {
+            id: concat!("monitor-", $id),
+            title: concat!("监控 · ", $label),
+            category: Category::Terminal,
+            fixture: "display-only terminal with synthetic telemetry",
+            evidence: "checks list columns and actions. No live operations or sampling",
+            start: || page(Destination::LocalShells),
+            prepare: nothing,
+            install: |view, window, cx| {
+                show_terminal(view, window, cx)?;
+                view.capture_monitor_state(crate::app::monitor::MonitorTab::$tab, $full, cx)
+            },
+            ready: |view, _| {
+                view.capture_monitor_ready(crate::app::monitor::MonitorTab::$tab, $full)
+            },
+        }
+    };
+}
+
+macro_rules! external_mcp {
+    ($id:literal, $label:literal, $mode:literal) => {
+        Scenario {
+            id: concat!("mcp-external-", $id),
+            title: concat!("外部 MCP · ", $label),
+            category: Category::Settings,
+            fixture: "offline in-memory server library and simulated tool metadata",
+            evidence: "verifies settings presentation only. No process, credentials or connection",
+            start: || page(Destination::Settings),
+            prepare: nothing,
+            install: |view, _, cx| view.capture_external_mcp_settings($mode, cx),
+            ready: |view, _| view.capture_external_mcp_ready($mode),
+        }
+    };
+}
+
+use crate::app::view::security::{SecurityAction, SecurityRecord};
+
+fn show_vault(
+    view: &mut ShelluneView,
+    cx: &mut Context<ShelluneView>,
+    keys: usize,
+    passwords: usize,
+) {
+    view.capture_home_section(crate::app::hosts::HomeSection::Vault, cx);
+    view.capture_security_records(keys, passwords);
+    view.capture_vault_bindings();
+}
+
+const fn vault(
+    id: &'static str,
+    title: &'static str,
+    install: fn(&mut ShelluneView, &mut Window, &mut Context<ShelluneView>) -> Result<(), String>,
+) -> Scenario {
+    Scenario {
+        id,
+        title,
+        category: Category::Home,
+        fixture: "in-memory vault metadata and empty secrets in an isolated profile",
+        evidence: "shows vault navigation, record details or dialogs without creating a key or saving any passwords",
+        start: || page(Destination::Hosts),
+        prepare: seed_hosts,
+        install,
+        ready: |view, _| {
+            (view.workspace().destination() == Destination::Hosts)
+                .then_some(())
+                .ok_or("vault home is hidden".into())
+        },
+    }
+}
+
+fn vault_key(
+    view: &mut ShelluneView,
+    cx: &mut Context<ShelluneView>,
+) -> Result<shellune_core::KeyId, String> {
+    show_vault(view, cx, 8, 10);
+    match view.security_visible_records(cx).first() {
+        Some(SecurityRecord::Key(key)) => Ok(*key),
+        _ => Err("missing fixture key".into()),
+    }
+}
+
 /// Every scenario, in the order the gallery lists them.
 ///
 /// A later task adds its own entry here (the merged header, the host list, the batch
@@ -4807,18 +5408,6 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_home,
         install: show_direct,
         ready: direct_ready,
-    },
-    Scenario {
-        id: "home-narrow",
-        title: "首页 · 窄窗口：侧栏收成图标",
-        category: Category::Home,
-        fixture: "the same 24 hosts, drawn narrower than the 900 threshold where the sidebar \
-                  starts folded",
-        evidence: "shows the sidebar as an icon rail and the host list at 860x640",
-        start: || page(Destination::Hosts),
-        prepare: seed_home,
-        install: no_state,
-        ready: home_hosts_ready,
     },
     Scenario {
         id: "home-collapsed",
@@ -4941,11 +5530,22 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "主机 · 桌面与串口记录及其连接动作",
         category: Category::Home,
         fixture: "six saved hosts plus one RDP, one VNC and one serial record, written before the view starts",
-        evidence: "shows that the records of other protocols are listed beside the hosts with the same labelled connect button and no selection box; nothing was dialled and no session exists",
+        evidence: "saved records share connection, selection and management actions across protocols. The fixture never opens a connection",
         start: || page(Destination::Hosts),
         prepare: seed_connections,
         install: no_state,
         ready: connections_listed_ready,
+    },
+    Scenario {
+        id: "hosts-connections-list",
+        title: "主机 · 多协议列表",
+        category: Category::Home,
+        fixture: "the same saved connections in list view",
+        evidence: "protocol, authentication prompts, groups and actions line up across SSH, RDP, VNC and serial rows",
+        start: || page(Destination::Hosts),
+        prepare: seed_connections,
+        install: show_connections_as_rows,
+        ready: connections_as_rows_ready,
     },
     Scenario {
         id: "home-no-match",
@@ -4959,10 +5559,10 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: no_match_ready,
     },
     Scenario {
-        id: "home-no-match-narrow",
-        title: "主机 · 窄窗清除搜索条件",
+        id: "home-no-match-filters",
+        title: "主机 · 清除组合筛选",
         category: Category::Home,
-        fixture: "Prod sorted by name, with SSH, previously reached and an unmatched search, at 115% text size",
+        fixture: "Prod sorted by name, with SSH, previously reached and an unmatched search,",
         evidence: "shows the group, sort, individual filters and clear action while no host matches",
         start: || page(Destination::Hosts),
         prepare: seed_home,
@@ -4971,10 +5571,10 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "hosts-read-failed",
-        title: "主机 · 主机文件读不出来",
+        title: "主机 · 读取失败与恢复",
         category: Category::Home,
         fixture: "a hosts file holding text that is not a host book, written before the view starts",
-        evidence: "shows that an unreadable store is not drawn as an empty list, and which reason and retry it offers; proves nothing about a real disk failure",
+        evidence: "shows the save guard, retry, copy path and disclosure controls for an unreadable host file",
         start: || page(Destination::Hosts),
         prepare: damage_hosts,
         install: no_state,
@@ -5006,19 +5606,6 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: desktop_toolbar_cursor_ready,
     },
     Scenario {
-        id: "desktop-toolbar-narrow",
-        title: "远程桌面 · 窄窗口中的工具栏",
-        category: Category::Desktop,
-        fixture: "the same display-only RDP surface and toolbar cursor, drawn in a window narrower than the \
-                  picture it fits; no server was dialled",
-        evidence: "shows the whole toolbar inside a narrow window with its zoom readout legible; proves \
-                   nothing about resizing a live session",
-        start: || page(Destination::LocalShells),
-        prepare: nothing,
-        install: show_desktop_toolbar_cursor,
-        ready: desktop_toolbar_cursor_ready,
-    },
-    Scenario {
         id: "desktop-vnc-failed",
         title: "远程桌面 · VNC 认证失败",
         category: Category::Desktop,
@@ -5043,6 +5630,37 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_desktop_certificate,
         ready: desktop_certificate_ready,
+    },
+    Scenario {
+        id: "desktop-certificate-changed",
+        title: "远程桌面 · 证书变更",
+        category: Category::Desktop,
+        fixture: "a scripted RDP certificate with a different prior fingerprint in memory",
+        evidence: "checks the two fingerprint blocks and trust actions without writing a trust decision",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_changed_certificate,
+        ready: desktop_certificate_ready,
+    },
+    Scenario {
+        id: "desktop-sign-in",
+        title: "远程桌面 · 输入凭据",
+        category: Category::Desktop,
+        fixture: "a scripted link requesting credentials on a saved RDP record",
+        evidence: "checks the empty password field and available decisions without submitting credentials",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_desktop_credentials,
+        ready: |view, cx| {
+            view.open_sessions()
+                .into_iter()
+                .any(|id| {
+                    view.desktop_of(id)
+                        .is_some_and(|pane| pane.read(cx).capture_credentials_visible())
+                })
+                .then_some(())
+                .ok_or_else(|| "desktop credentials are missing".to_owned())
+        },
     },
     Scenario {
         id: "desktop-send-problem",
@@ -5093,6 +5711,17 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: terminal_search_ready,
     },
     Scenario {
+        id: "terminal-search-window",
+        title: "终端 · 跨标签查找",
+        category: Category::Terminal,
+        fixture: "two display-only terminal transcripts with matches in both tabs",
+        evidence: "shows the scope switch, selected row, source labels and exact highlighted hits",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_terminal_window_search,
+        ready: terminal_window_search_ready,
+    },
+    Scenario {
         id: "terminal-blocks",
         title: "终端 · 命令块列表",
         category: Category::Terminal,
@@ -5119,6 +5748,28 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_terminal_block_details,
         ready: terminal_block_details_ready,
+    },
+    Scenario {
+        id: "terminal-block-failed",
+        title: "终端 · 命令失败与排查",
+        category: Category::Terminal,
+        fixture: "second command ended with a non-zero exit in a display transcript",
+        evidence: "shows a failed command, its output and available review actions",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| show_terminal_block_at(1, view, window, cx),
+        ready: terminal_blocks_ready,
+    },
+    Scenario {
+        id: "terminal-block-running",
+        title: "终端 · 运行中命令",
+        category: Category::Terminal,
+        fixture: "third command has no completion marker in a display transcript",
+        evidence: "shows the disabled actions while a command is still running",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| show_terminal_block_at(2, view, window, cx),
+        ready: terminal_blocks_ready,
     },
     Scenario {
         id: "terminal-blocks-empty",
@@ -5210,30 +5861,6 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: terminal_overlay_busy_ready,
     },
     Scenario {
-        id: "terminal-overlay-busy-comfortable",
-        title: "终端 · 浮动控件边界 · 115%",
-        category: Category::Terminal,
-        fixture: "the terminal-overlay-busy fixture drawn at 115% text size",
-        evidence: "shows the same floating controls at large text; it is a layout boundary \
-                   shot, not evidence of a user's chosen text size",
-        start: || page(Destination::LocalShells),
-        prepare: nothing,
-        install: show_terminal_overlay_busy,
-        ready: terminal_overlay_busy_ready,
-    },
-    Scenario {
-        id: "terminal-overlay-busy-minimum",
-        title: "终端 · 浮动控件边界 · 720×480",
-        category: Category::Terminal,
-        fixture: "the terminal-overlay-busy fixture in the minimum 720x480 window at 115% text",
-        evidence: "shows whether scaled floating controls remain inside the smallest window; \
-                   the underlying session remains display-only",
-        start: || page(Destination::LocalShells),
-        prepare: nothing,
-        install: show_terminal_overlay_busy,
-        ready: terminal_overlay_busy_ready,
-    },
-    Scenario {
         id: "terminal-split-vertical",
         title: "终端 · 上下分屏",
         category: Category::Terminal,
@@ -5261,19 +5888,6 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: broadcast_ready,
     },
     Scenario {
-        id: "terminal-broadcast-narrow",
-        title: "终端 · 广播输入 · 720×480",
-        category: Category::Terminal,
-        fixture: "the terminal-broadcast fixture in the minimum 720x480 window at 115% text",
-        evidence: "shows whether the count on the pane with the keys and the marks of the \
-                   other members stay whole on narrow pane heads, the name and the Active \
-                   chip giving way first",
-        start: || page(Destination::LocalShells),
-        prepare: nothing,
-        install: show_terminal_broadcast,
-        ready: broadcast_ready,
-    },
-    Scenario {
         id: "terminal-broadcast-focus",
         title: "终端 · 广播输入 · 专注模式",
         category: Category::Terminal,
@@ -5286,13 +5900,11 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: broadcast_focus_ready,
     },
     Scenario {
-        id: "terminal-broadcast-picker-narrow",
-        title: "终端 · 广播窗格选择 · 720×480",
+        id: "terminal-broadcast-picker",
+        title: "终端 · 选择广播窗格",
         category: Category::Terminal,
-        fixture: "the terminal-broadcast fixture with its member picker open, in the minimum \
-                  720x480 window at 115% text",
-        evidence: "shows whether the picker's rows, reasons and buttons stay whole in the \
-                   smallest window; the rows are ticked by the capture, not by a person",
+        fixture: "the terminal-broadcast fixture with its member picker open",
+        evidence: "shows selected panes, unavailable targets and confirmation controls",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_terminal_broadcast_picker,
@@ -5385,6 +5997,26 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: delete_question_ready,
     },
     Scenario {
+        id: "confirm-delete-selection",
+        title: "确认 · 核对批量删除的连接",
+        category: Category::Home,
+        fixture: "250 selected entries in a group of the five thousand saved host sample",
+        evidence: "the full selection can be reviewed before deletion. The fixture is not changed",
+        start: || page(Destination::Hosts),
+        prepare: seed_scaled_hosts,
+        install: |view, window, cx| {
+            show_selection(view, window, cx)?;
+            view.ask_batch_delete_hosts(cx);
+            Ok(())
+        },
+        ready: |view, cx| {
+            selection_ready(view, cx)?;
+            view.question_open()
+                .then_some(())
+                .ok_or_else(|| "no deletion review".to_owned())
+        },
+    },
+    Scenario {
         id: "host-new",
         title: "对话框 · 新建主机",
         category: Category::Overlay,
@@ -5394,6 +6026,34 @@ pub const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::Hosts),
         prepare: seed_hosts,
         install: show_new_host,
+        ready: new_host_ready,
+    },
+    Scenario {
+        id: "host-auth-password",
+        title: "新建 SSH 主机 · 密码认证",
+        category: Category::Overlay,
+        fixture: "empty SSH form on the password tab, without credentials",
+        evidence: "shows the password and storage choices without reading or saving a password",
+        start: || page(Destination::Hosts),
+        prepare: seed_hosts,
+        install: |view, _, cx| {
+            view.capture_host_auth_editor(shellune_core::AuthMethodKind::Password, cx);
+            Ok(())
+        },
+        ready: new_host_ready,
+    },
+    Scenario {
+        id: "host-auth-key",
+        title: "新建 SSH 主机 · 本地密钥",
+        category: Category::Overlay,
+        fixture: "empty SSH form on the local key tab",
+        evidence: "shows the key file controls without opening a file chooser or reading a key",
+        start: || page(Destination::Hosts),
+        prepare: seed_hosts,
+        install: |view, _, cx| {
+            view.capture_host_auth_editor(shellune_core::AuthMethodKind::KeyFile, cx);
+            Ok(())
+        },
         ready: new_host_ready,
     },
     Scenario {
@@ -5447,6 +6107,35 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_hosts,
         install: show_close_question,
         ready: close_question_ready,
+    },
+    Scenario {
+        id: "app-close-review",
+        title: "关闭窗口 · 未保存笔记、文件传输和转发",
+        category: Category::Overlay,
+        fixture: "a draft note, a simulated upload and a listening rule with no bound socket",
+        evidence: "shows the affected work before closing a window. Nothing was discarded or stopped",
+        start: || page(Destination::LocalShells),
+        prepare: |root| {
+            seed_hosts(root)?;
+            seed_notes(root)
+        },
+        install: |view, window, cx| {
+            show_running_transfer(view, window, cx)?;
+            show_forwards_running(view, window, cx)?;
+            show_notes_dirty(view, window, cx)?;
+            // Exercise the real close guard, even where the last window normally hides.
+            if view.on_window_should_close(Platform::Windows, cx) {
+                return Err("the window did not protect its active work".to_owned());
+            }
+            Ok(())
+        },
+        ready: |view, _| {
+            view.capture_close_review_ready()
+                .then_some(())
+                .ok_or_else(|| {
+                    "the window review needs a draft, an upload and a listening rule".to_owned()
+                })
+        },
     },
     Scenario {
         id: "notification",
@@ -5590,11 +6279,10 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "files-dual",
-        title: "文件 · 本机与服务器双栏",
+        title: "文件 · 远程目录与来源切换",
         category: Category::Terminal,
         fixture: "both file sources answered from fixture listings; nothing was read from disk or a server",
-        evidence: "shows the two columns, their own paths, the actions each row offers and the direction \
-                   between them; no directory was really listed, so no permission or server behaviour is shown",
+        evidence: "shows a remote folder in a dock beside the terminal with the file source controls",
         start: || page(Destination::LocalShells),
         prepare: seed_hosts,
         install: show_files,
@@ -5613,6 +6301,65 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_hosts,
         install: show_files_question,
         ready: files_question_ready,
+    },
+    Scenario {
+        id: "files-download",
+        title: "文件 · 下载路径与目标确认",
+        category: Category::Terminal,
+        fixture: "scripted directory and server replies in an isolated session",
+        evidence: "shows the open form only. No operations or transfers were submitted.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            let id = view
+                .active_session()
+                .ok_or_else(|| "no session".to_owned())?;
+            view.capture_download_question(id, Some("发布 说明.md"), cx);
+            Ok(())
+        },
+        ready: files_question_ready,
+    },
+    Scenario {
+        id: "files-delete",
+        title: "文件 · 批量删除确认",
+        category: Category::Terminal,
+        fixture: "scripted directory and server replies in an isolated session",
+        evidence: "shows the open form only. No operations or transfers were submitted.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            let id = view
+                .active_session()
+                .ok_or_else(|| "no session".to_owned())?;
+            view.capture_files_delete_question(id, cx);
+            Ok(())
+        },
+        ready: files_question_ready,
+    },
+    Scenario {
+        id: "files-scp",
+        title: "文件 · 无 SFTP 时的手动下载",
+        category: Category::Terminal,
+        fixture: "scripted directory and server replies in an isolated session",
+        evidence: "shows the open form only. No operations or transfers were submitted.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_isolated_failure(view, window, cx)?;
+            let id = view
+                .active_session()
+                .ok_or_else(|| "no session".to_owned())?;
+            view.capture_download_question(id, None, cx);
+            Ok(())
+        },
+        ready: |view, cx| {
+            isolated_failure_ready(view, cx)?;
+            view.capture_files_question_open()
+                .then_some(())
+                .ok_or_else(|| "missing download question".to_string())
+        },
     },
     Scenario {
         id: "files-marked",
@@ -5666,6 +6413,145 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: empty_files_ready,
     },
     Scenario {
+        id: "files-drawer",
+        title: "文件 · 底部目录",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with in-memory file or transfer events",
+        evidence: "shows the rendered workspace without accessing a server or transferring any bytes",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Files, cx);
+            Ok(())
+        },
+        ready: files_ready,
+    },
+    Scenario {
+        id: "files-drawer-transfers",
+        title: "文件 · 双栏目录与会话传输",
+        category: Category::Terminal,
+        fixture: "one simulated remote session and a mixed queue of file transfers",
+        evidence: "shows browsing during a transfer without accessing a server or sending files",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            let id = view.active_session().ok_or("missing file session")?;
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Files, cx);
+            view.capture_transfer_queue(id, false, cx);
+            Ok(())
+        },
+        ready: |view, cx| {
+            files_ready(view, cx)?;
+            (view.capture_transfer_count() == 26)
+                .then_some(())
+                .ok_or("missing transfers".into())
+        },
+    },
+    Scenario {
+        id: "files-drawer-upload",
+        title: "文件 · 底部上传",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with in-memory file or transfer events",
+        evidence: "shows the rendered workspace without accessing a server or transferring any bytes",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            let id = view.active_session().ok_or("missing file session")?;
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Files, cx);
+            view.capture_files_question(id, cx);
+            Ok(())
+        },
+        ready: files_ready,
+    },
+    Scenario {
+        id: "transfers-conflict",
+        title: "传输 · 同名文件",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with in-memory file or transfer events",
+        evidence: "shows the rendered workspace without accessing a server or transferring any bytes",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            let id = view.active_session().ok_or("missing file session")?;
+            view.capture_transfer_queue(id, true, cx);
+            Ok(())
+        },
+        ready: files_ready,
+    },
+    Scenario {
+        id: "transfers-center",
+        title: "传输 · 底部队列",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with in-memory file or transfer events",
+        evidence: "shows the rendered workspace without accessing a server or transferring any bytes",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            let host = saved_hosts()?.into_iter().next().ok_or("missing host")?;
+            let id =
+                view.attach_capture_remote_session(&host, TRANSCRIPT.as_bytes(), Some(window), cx);
+            view.capture_transfer_queue(id, false, cx);
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Transfers, cx);
+            Ok(())
+        },
+        ready: |view, _cx| {
+            (view.capture_transfer_count() == 26)
+                .then_some(())
+                .ok_or("missing transfers".into())
+        },
+    },
+    Scenario {
+        id: "transfers-center-details",
+        title: "传输 · 任务详情",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with in-memory file or transfer events",
+        evidence: "shows the rendered workspace without accessing a server or transferring any bytes",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            let host = saved_hosts()?.into_iter().next().ok_or("missing host")?;
+            let id =
+                view.attach_capture_remote_session(&host, TRANSCRIPT.as_bytes(), Some(window), cx);
+            view.capture_transfer_queue(id, false, cx);
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Transfers, cx);
+            if !view.capture_failed_transfer_details(id, window, cx) {
+                return Err("failed transfer details did not open".into());
+            }
+            Ok(())
+        },
+        ready: |view, _cx| {
+            (view.capture_transfer_count() == 26)
+                .then_some(())
+                .ok_or("missing transfers".into())
+        },
+    },
+    Scenario {
+        id: "transfers-center-conflict",
+        title: "传输 · 底部冲突处理",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with in-memory file or transfer events",
+        evidence: "shows the rendered workspace without accessing a server or transferring any bytes",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            let host = saved_hosts()?.into_iter().next().ok_or("missing host")?;
+            let id =
+                view.attach_capture_remote_session(&host, TRANSCRIPT.as_bytes(), Some(window), cx);
+            view.capture_transfer_queue(id, true, cx);
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Transfers, cx);
+            Ok(())
+        },
+        ready: |view, _cx| {
+            (view.capture_transfer_count() == 27)
+                .then_some(())
+                .ok_or("missing conflict".into())
+        },
+    },
+    Scenario {
         id: "transfers-running",
         title: "传输 · 进行中与速率",
         category: Category::Overlay,
@@ -5694,7 +6580,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "传输 · 失败任务详情",
         category: Category::Overlay,
         fixture: "one disconnected transfer with a saved checkpoint and full paths",
-        evidence: "shows the expanded failed task in the session strip at 115% text size",
+        evidence: "shows the expanded failed task in the session strip",
         start: || page(Destination::LocalShells),
         prepare: seed_hosts,
         install: |view, window, cx| {
@@ -5733,6 +6619,44 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: forwards_running_ready,
     },
     Scenario {
+        id: "forwards-list",
+        title: "转发 · 多主机规则列表",
+        category: Category::Overlay,
+        fixture: "local, remote and dynamic forwarding rules from six simulated hosts",
+        evidence: "shows the rendered rule list or confirmation without binding, connecting or deleting",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_forwards_running(view, window, cx)?;
+            view.capture_rule_list(false, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            (view.capture_forward_counts().0 == 63)
+                .then_some(())
+                .ok_or("incomplete rule list".into())
+        },
+    },
+    Scenario {
+        id: "forwards-delete",
+        title: "转发 · 移除运行中的规则",
+        category: Category::Overlay,
+        fixture: "local, remote and dynamic forwarding rules from six simulated hosts",
+        evidence: "shows the rendered rule list or confirmation without binding, connecting or deleting",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_forwards_running(view, window, cx)?;
+            view.capture_rule_list(true, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            (view.capture_forward_counts().0 == 63)
+                .then_some(())
+                .ok_or("incomplete rule list".into())
+        },
+    },
+    Scenario {
         id: "forwards-form",
         title: "转发 · 新建隧道表单",
         category: Category::Overlay,
@@ -5744,6 +6668,36 @@ pub const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::LocalShells),
         prepare: seed_hosts,
         install: show_forward_form,
+        ready: forward_form_ready,
+    },
+    Scenario {
+        id: "forwards-preview",
+        title: "转发 · 预览本机转发路径",
+        category: Category::Overlay,
+        fixture: "a draft of a local tunnel with a simulated destination",
+        evidence: "shows the route or validation in the form without saving a rule or opening any sockets",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_forward_form(view, window, cx)?;
+            view.capture_forward_draft(false, cx);
+            Ok(())
+        },
+        ready: forward_form_ready,
+    },
+    Scenario {
+        id: "forwards-invalid",
+        title: "转发 · 监听端口无效",
+        category: Category::Overlay,
+        fixture: "a draft of a local tunnel with a simulated destination",
+        evidence: "shows the route or validation in the form without saving a rule or opening any sockets",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_forward_form(view, window, cx)?;
+            view.capture_forward_draft(true, cx);
+            Ok(())
+        },
         ready: forward_form_ready,
     },
     Scenario {
@@ -5813,6 +6767,20 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: |view, cx| view.capture_ai_history_grouped_ready(2, cx),
     },
     Scenario {
+        id: "ai-history-search",
+        title: "AI · 跨会话查找正文",
+        category: Category::Overlay,
+        fixture: "the local history searched for text in stored replies",
+        evidence: "the sidebar shows matching message locations beside the active conversation",
+        start: || page(Destination::Hosts),
+        prepare: seed_ai_history_grouped,
+        install: |view, _, cx| {
+            view.open_ai_panel(cx);
+            view.capture_history_results("process", cx)
+        },
+        ready: |view, cx| view.capture_ai_history_grouped_ready(2, cx),
+    },
+    Scenario {
         id: "ai-provider",
         title: "AI · 提供商配置",
         category: Category::Settings,
@@ -5866,6 +6834,40 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_ai_terminal_linkage,
         ready: settings_ai_terminal_linkage_ready,
+    },
+    external_mcp!("empty", "空列表", "empty"),
+    external_mcp!("list", "服务列表", "list"),
+    external_mcp!("tools", "工具权限", "tools"),
+    external_mcp!("edit", "编辑服务", "edit"),
+    external_mcp!("add", "添加服务", "add"),
+    external_mcp!("remove", "移除确认", "remove"),
+    Scenario {
+        id: "mcp-audit",
+        title: "MCP · 清空筛选后的记录",
+        category: Category::Settings,
+        fixture: "four synthetic records with one filtered out",
+        evidence: "checks confirmation of audit log clearing. No live server or disk writes",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: |view, _, cx| {
+            view.capture_mcp_audit(cx);
+            Ok(())
+        },
+        ready: |view, _| view.capture_mcp_audit_ready(),
+    },
+    Scenario {
+        id: "mcp-preview",
+        title: "MCP · 连接信息",
+        category: Category::Settings,
+        fixture: "local connection instructions with fixture-only metadata",
+        evidence: "verifies static connection guidance without starting a server",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: |view, _, cx| {
+            view.capture_mcp_preview(cx);
+            Ok(())
+        },
+        ready: |view, _| view.capture_mcp_preview_ready(),
     },
     Scenario {
         id: "mcp-configuration",
@@ -5922,6 +6924,24 @@ pub const SCENARIOS: &[Scenario] = &[
         install: show_notes_browse,
         ready: |view, cx| {
             view.capture_notes_ready(crate::app::notes::NotesCaptureState::Browse, cx)
+        },
+    },
+    Scenario {
+        id: "notes-table-reader",
+        title: "笔记 · 资产清单与固定表头",
+        category: Category::Overlay,
+        fixture: "a static release inventory note with 36 sample rows and eight columns",
+        evidence: "shows the expanded note table, aligned numbers and independent scrolling over the notes workspace",
+        start: || page(Destination::Hosts),
+        prepare: seed_inventory_note,
+        install: |view, window, cx| {
+            show_notes_browse(view, window, cx)?;
+            view.capture_table_reader(&inventory_note(), window, cx)
+        },
+        ready: |view, _| {
+            (view.capture_overlay() == Some("table-reader"))
+                .then_some(())
+                .ok_or("no expanded inventory table".to_owned())
         },
     },
     Scenario {
@@ -6049,32 +7069,6 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
-        id: "ai-long-reply-narrow",
-        title: "AI · 全屏长回复（窄窗口大字号）",
-        category: Category::Overlay,
-        fixture: "the ai-long-reply fixture in full-screen Destination::Ai at 720×480 and 115% text",
-        evidence: "shows the narrow full-screen Chat workspace with collapsible sidebar drawer closed and composer reachable; static text only",
-        start: || page(Destination::Hosts),
-        prepare: seed_ai_long,
-        install: show_ai_conversation,
-        ready: |view, _cx| {
-            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, false, 4)
-        },
-    },
-    Scenario {
-        id: "ai-side-narrow",
-        title: "AI · 会话侧栏（窄窗口大字号）",
-        category: Category::Terminal,
-        fixture: "one display-only terminal session with the AI side panel holding the long conversation copied in memory, at 720×480 and 115% text",
-        evidence: "shows the side panel's thread bar with its conversation menu, the transcript and the one-card composer beside the terminal; no PTY, model or request ran",
-        start: || page(Destination::LocalShells),
-        prepare: seed_ai_long,
-        install: show_ai_side,
-        ready: |view, _cx| {
-            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, true, 4)
-        },
-    },
-    Scenario {
         id: "monitor-side",
         title: "监控 · 终端侧栏（资源）",
         category: Category::Terminal,
@@ -6098,6 +7092,44 @@ pub const SCENARIOS: &[Scenario] = &[
         install: show_monitor_local,
         ready: |view, _cx| {
             view.capture_monitor_ready(crate::app::monitor::MonitorTab::Processes, false)
+        },
+    },
+    monitor_list!("ports", "端口", Ports, true),
+    monitor_list!("ports-side", "侧栏端口", Ports, false),
+    monitor_list!("services", "系统服务", Services, true),
+    monitor_list!("services-side", "侧栏系统服务", Services, false),
+    monitor_list!("containers", "容器", Containers, true),
+    monitor_list!("containers-side", "侧栏容器", Containers, false),
+    Scenario {
+        id: "monitor-trends-side",
+        title: "监控 · 侧栏趋势",
+        category: Category::Terminal,
+        fixture: "a display-only terminal with synthetic resource samples",
+        evidence: "checks layout and graph rendering with polling frozen",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_terminal(view, window, cx)?;
+            view.capture_monitor_trends(crate::app::monitor::MonitorTab::Resources, false, cx)
+        },
+        ready: |view, _| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, false)
+        },
+    },
+    Scenario {
+        id: "monitor-trends-fullscreen",
+        title: "监控 · 全屏趋势",
+        category: Category::Terminal,
+        fixture: "a display-only terminal with synthetic resource samples",
+        evidence: "checks layout and graph rendering with polling frozen",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_terminal(view, window, cx)?;
+            view.capture_monitor_trends(crate::app::monitor::MonitorTab::Resources, true, cx)
+        },
+        ready: |view, _| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, true)
         },
     },
     Scenario {
@@ -6127,93 +7159,6 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
-        id: "monitor-fullscreen-narrow",
-        title: "监控 · 全屏（窄窗口大字号）",
-        category: Category::Terminal,
-        fixture: "the monitor-fullscreen fixture at 720×480 and 115% text",
-        evidence: "shows the full-screen Monitor in one column inside the smallest window; polling frozen",
-        start: || page(Destination::LocalShells),
-        prepare: nothing,
-        install: show_monitor_fullscreen,
-        ready: |view, _cx| {
-            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, true)
-        },
-    },
-    Scenario {
-        id: "monitor-side-narrow",
-        title: "监控 · 终端侧栏（窄窗口大字号）",
-        category: Category::Terminal,
-        fixture: "the monitor-side fixture at 720×480 and 115% text",
-        evidence: "shows the Monitor replacing the terminal in the smallest window with its header and sub-tabs inside the window; polling frozen",
-        start: || page(Destination::LocalShells),
-        prepare: nothing,
-        install: show_monitor_side,
-        ready: |view, _cx| {
-            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, false)
-        },
-    },
-    Scenario {
-        id: "mcp-configuration-narrow",
-        title: "MCP · 设置（窄窗口大字号）",
-        category: Category::Settings,
-        fixture: "the mcp-configuration fixture at 720×480 and 115% text",
-        evidence: "shows the settings card's head, client section and unfolded advanced section in the smallest window; no listener",
-        start: || page(Destination::Settings),
-        prepare: nothing,
-        install: show_mcp_settings,
-        ready: |view, _cx| view.capture_mcp_ready(false, false),
-    },
-    Scenario {
-        id: "mcp-approval-long-narrow",
-        title: "MCP · 长笔记审批（窄窗口大字号）",
-        category: Category::Overlay,
-        fixture: "the mcp-approval-long fixture at 720×480 and 115% text",
-        evidence: "shows the unfolded long details scrolling inside the banner with Reject and Approve on screen; nothing is decided",
-        start: || page(Destination::Hosts),
-        prepare: nothing,
-        install: show_mcp_approval_long,
-        ready: |view, _cx| view.capture_mcp_ready(true, false),
-    },
-    Scenario {
-        id: "notes-master-detail-narrow",
-        title: "Runbook · 主从列表（窄窗口大字号）",
-        category: Category::Overlay,
-        fixture: "the notes-master-detail fixture at 720×480 and 115% text",
-        evidence: "shows the stacked list and detail in the smallest window; no note was edited",
-        start: || page(Destination::Hosts),
-        prepare: seed_notes,
-        install: show_notes_browse,
-        ready: |view, cx| {
-            view.capture_notes_ready(crate::app::notes::NotesCaptureState::Browse, cx)
-        },
-    },
-    Scenario {
-        id: "notes-long-edit-narrow",
-        title: "Runbook · 长正文编辑（窄窗口大字号）",
-        category: Category::Overlay,
-        fixture: "the notes-long-edit fixture at 720×480 and 115% text",
-        evidence: "shows the body scrolling inside the editor with Save and Cancel reachable in the smallest window; no save",
-        start: || page(Destination::Hosts),
-        prepare: seed_notes_long,
-        install: show_notes_long_edit,
-        ready: |view, cx| {
-            view.capture_notes_ready(crate::app::notes::NotesCaptureState::LongEdit, cx)
-        },
-    },
-    Scenario {
-        id: "notes-side-narrow",
-        title: "Runbook · 会话侧栏长正文（窄窗口大字号）",
-        category: Category::Terminal,
-        fixture: "one display-only terminal session with the long note open unchanged in the Runbook side panel, at 720×480 and 115% text",
-        evidence: "shows the side panel editor and its footer beside the terminal; no PTY ran and no save was attempted",
-        start: || page(Destination::LocalShells),
-        prepare: seed_ai_long_and_notes_long,
-        install: show_notes_side_long_edit,
-        ready: |view, cx| {
-            view.capture_notes_ready(crate::app::notes::NotesCaptureState::SideLongEdit, cx)
-        },
-    },
-    Scenario {
         id: "settings",
         title: "设置 · 一级分类导航与外观",
         category: Category::Settings,
@@ -6224,17 +7169,6 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: no_state,
         ready: settings_ready,
-    },
-    Scenario {
-        id: "settings-narrow",
-        title: "设置 · 窄屏单行分类栏（720×480 @ 115%）",
-        category: Category::Settings,
-        fixture: "default preferences at 720×480 and 115% text; nothing is saved",
-        evidence: "shows the folded single-row horizontally scrollable category bar and compact search button without double-stacked pickers",
-        start: || page(Destination::Settings),
-        prepare: nothing,
-        install: no_state,
-        ready: settings_narrow_ready,
     },
     Scenario {
         id: "settings-terminal-fonts",
@@ -6251,7 +7185,7 @@ pub const SCENARIOS: &[Scenario] = &[
         id: "settings-item-search",
         title: "设置 · 跨分类查找字号",
         category: Category::Settings,
-        fixture: "a font query in the current interface language at 115% text size",
+        fixture: "a font query in the current interface language",
         evidence: "shows both interface and terminal font settings in the live results",
         start: || page(Destination::Settings),
         prepare: nothing,
@@ -6284,6 +7218,17 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: settings_typography_ligatures_ready,
     },
     Scenario {
+        id: "settings-monitor",
+        title: "设置 · 监控采集与显示",
+        category: Category::Settings,
+        fixture: "default monitor preferences, no live samples",
+        evidence: "checks the monitor settings page under connection options",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: |view, window, cx| show_settings_item(view, window, cx, Item::Monitor),
+        ready: |view, _| settings_page_is_on(view, ("monitor", "monitor")),
+    },
+    Scenario {
         id: "settings-connection",
         title: "设置 · 连接分类的保活与超时",
         category: Category::Settings,
@@ -6309,18 +7254,6 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: settings_workspace_ready,
     },
     Scenario {
-        id: "settings-workspace-narrow",
-        title: "设置 · 工作区（720×480 @ 115%）",
-        category: Category::Settings,
-        fixture: "the settings-workspace fixture at 720×480 and 115% text",
-        evidence: "shows the one-line subtitles and flat groups staying inside the narrow \
-                   window at the largest text",
-        start: || page(Destination::Settings),
-        prepare: nothing,
-        install: show_settings_workspace,
-        ready: settings_workspace_ready,
-    },
-    Scenario {
         id: "settings-connection-custom",
         title: "设置 · 保存过的保活默认值",
         category: Category::Settings,
@@ -6333,6 +7266,100 @@ pub const SCENARIOS: &[Scenario] = &[
         install: show_settings_connection,
         ready: settings_connection_custom_ready,
     },
+    vault("vault-empty", "密码库 · 初次使用", |view, _, cx| {
+        show_vault(view, cx, 0, 0);
+        Ok(())
+    }),
+    vault(
+        "vault-populated",
+        "密码库 · 密钥与凭据",
+        |view, _, cx| {
+            show_vault(view, cx, 2, 4);
+            Ok(())
+        },
+    ),
+    vault("vault-key", "密码库 · 密钥详情", |view, _, cx| {
+        vault_key(view, cx)?;
+        view.capture_vault_detail(false, cx)
+    }),
+    vault(
+        "vault-password",
+        "密码库 · 密码详情",
+        |view, _, cx| {
+            show_vault(view, cx, 2, 7);
+            view.capture_vault_detail(true, cx)
+        },
+    ),
+    vault("vault-many", "密码库 · 大量记录", |view, _, cx| {
+        show_vault(view, cx, 140, 160);
+        Ok(())
+    }),
+    vault(
+        "vault-import",
+        "密码库 · 导入密钥",
+        |view, _, cx| {
+            show_vault(view, cx, 2, 2);
+            view.security_start(SecurityAction::Import, cx);
+            view.security_dialog_open()
+                .then_some(())
+                .ok_or("vault dialog not opened".into())
+        },
+    ),
+    vault(
+        "vault-generate",
+        "密码库 · 生成密钥",
+        |view, _, cx| {
+            show_vault(view, cx, 2, 2);
+            view.security_start(SecurityAction::Generate, cx);
+            view.security_dialog_open()
+                .then_some(())
+                .ok_or("vault dialog not opened".into())
+        },
+    ),
+    vault(
+        "vault-new-password",
+        "密码库 · 新建密码",
+        |view, _, cx| {
+            show_vault(view, cx, 2, 2);
+            view.security_start(SecurityAction::NewCredential, cx);
+            view.security_dialog_open()
+                .then_some(())
+                .ok_or("vault dialog not opened".into())
+        },
+    ),
+    vault(
+        "vault-export",
+        "密码库 · 导出密钥",
+        |view, _, cx| {
+            let id = vault_key(view, cx)?;
+            view.security_start(SecurityAction::ExportKey(id), cx);
+            view.security_dialog_open()
+                .then_some(())
+                .ok_or("vault dialog not opened".into())
+        },
+    ),
+    vault(
+        "vault-rotate",
+        "密码库 · 轮换密钥",
+        |view, _, cx| {
+            let id = vault_key(view, cx)?;
+            view.security_start(SecurityAction::RotateKey(id), cx);
+            view.security_dialog_open()
+                .then_some(())
+                .ok_or("vault dialog not opened".into())
+        },
+    ),
+    vault(
+        "vault-delete",
+        "密码库 · 删除密钥",
+        |view, _, cx| {
+            let id = vault_key(view, cx)?;
+            view.security_start(SecurityAction::DeleteKey(id), cx);
+            view.security_dialog_open()
+                .then_some(())
+                .ok_or("vault dialog not opened".into())
+        },
+    ),
     Scenario {
         id: "settings-security",
         title: "设置 · 安全：密钥与密码",
@@ -6363,6 +7390,62 @@ pub const SCENARIOS: &[Scenario] = &[
         install: show_settings_trust,
         ready: settings_trust_ready,
     },
+    trust_preview(
+        "settings-security-trust-details",
+        "设置 · 主机信任 · 指纹对照",
+        |view, window, cx| {
+            show_settings_item(view, window, cx, Item::HostTrust)?;
+            view.capture_trust_review("details", cx)
+        },
+    ),
+    trust_preview(
+        "settings-security-trust-conflict",
+        "设置 · 主机信任 · 双来源移除",
+        |view, window, cx| {
+            show_settings_item(view, window, cx, Item::HostTrust)?;
+            view.capture_trust_review("conflict", cx)
+        },
+    ),
+    trust_preview(
+        "settings-security-trust-batch",
+        "设置 · 主机信任 · 批量复核",
+        |view, window, cx| {
+            show_settings_item(view, window, cx, Item::HostTrust)?;
+            view.capture_trust_review("batch", cx)
+        },
+    ),
+    trust_preview(
+        "settings-security-trust-filtered",
+        "设置 · 主机信任 · 跨筛选选择",
+        |view, window, cx| {
+            show_settings_item(view, window, cx, Item::HostTrust)?;
+            view.capture_trust_review("filtered", cx)
+        },
+    ),
+    trust_preview(
+        "settings-security-trust-import-new",
+        "设置 · 导入主机密钥 · 新增",
+        |view, window, cx| {
+            show_settings_item(view, window, cx, Item::HostTrust)?;
+            view.capture_trust_import("new", cx)
+        },
+    ),
+    trust_preview(
+        "settings-security-trust-import-conflict",
+        "设置 · 导入主机密钥 · 冲突",
+        |view, window, cx| {
+            show_settings_item(view, window, cx, Item::HostTrust)?;
+            view.capture_trust_import("conflict", cx)
+        },
+    ),
+    trust_preview(
+        "settings-security-trust-import-skipped",
+        "设置 · 导入主机密钥 · 跳过项",
+        |view, window, cx| {
+            show_settings_item(view, window, cx, Item::HostTrust)?;
+            view.capture_trust_import("skipped", cx)
+        },
+    ),
     Scenario {
         id: "settings-security-lock",
         title: "设置 · 安全：锁定与生物识别",
@@ -6415,12 +7498,40 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: settings_keys_conflict_ready,
     },
     Scenario {
+        id: "settings-keys-capture",
+        title: "设置 · 快捷键 · 录入组合键时发生冲突",
+        category: Category::Settings,
+        fixture: "An isolated in-memory shortcut map with a conflicting key",
+        evidence: "Shows the capture dialog without saving any preference.",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_settings_keys(view, window, cx)?;
+            view.capture_shortcut_review(true, cx)
+        },
+        ready: settings_keys_ready,
+    },
+    Scenario {
+        id: "settings-keys-reset",
+        title: "设置 · 快捷键 · 恢复默认前核对改动",
+        category: Category::Settings,
+        fixture: "An isolated in-memory shortcut map with three changed bindings",
+        evidence: "Shows the reset dialog without saving any preference.",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_settings_keys(view, window, cx)?;
+            view.capture_shortcut_review(false, cx)
+        },
+        ready: settings_keys_ready,
+    },
+    Scenario {
         id: "settings-backup-export",
         title: "设置 · 数据：导出备份（含密码与口令）",
         category: Category::Settings,
         fixture: "default data; the export dialog opened with the passwords ticked and one \
                   passphrase typed into both fields",
-        evidence: "shows the checkbox, the two masked passphrase fields and the export button \
+        evidence: "shows the scope choice, two masked passphrase fields and the export button \
                    this build draws; nothing was exported, and the passphrase checks and the \
                    file written are proved by the GPUI tests, not by this frame",
         start: || page(Destination::Settings),
@@ -6441,6 +7552,17 @@ pub const SCENARIOS: &[Scenario] = &[
         start: || page(Destination::Settings),
         prepare: seed_backup_import,
         install: show_backup_import_preview,
+        ready: backup_import_ready,
+    },
+    Scenario {
+        id: "settings-backup-replace",
+        title: "设置 · 数据 · 覆盖本机数据前的核对",
+        category: Category::Settings,
+        fixture: "The import preview in Replace mode, with missing key paths and removed hosts",
+        evidence: "Shows the fixed warning and second confirmation. The fixture does not apply the backup.",
+        start: || page(Destination::Settings),
+        prepare: seed_backup_import,
+        install: show_backup_replace,
         ready: backup_import_ready,
     },
     Scenario {
@@ -6515,6 +7637,42 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: palette_ready,
     },
     Scenario {
+        id: "overlay-palette-hosts",
+        title: "命令面板 · 主机搜索",
+        category: Category::Overlay,
+        fixture: "120 deterministic records matching a scoped host search",
+        evidence: "checks truncation, match count and keyboard hints in a large result set",
+        start: || page(Destination::Hosts),
+        prepare: |root| write_hosts(root, scale_hosts(120)?),
+        install: |v, w, cx| show_palette_query(v, w, cx, "@ node"),
+        ready: palette_ready,
+    },
+    Scenario {
+        id: "overlay-palette-library",
+        title: "命令面板 · 搜索片段",
+        category: Category::Overlay,
+        fixture: "three snippets, two matching a command body",
+        evidence: "shows how inserting a snippet differs from explicitly running it",
+        start: || page(Destination::LocalShells),
+        prepare: seed_snippets,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            show_palette_query(v, w, cx, "# cargo")
+        },
+        ready: palette_ready,
+    },
+    Scenario {
+        id: "overlay-palette-empty",
+        title: "命令面板 · 当前分类没有结果",
+        category: Category::Overlay,
+        fixture: "a known host searched from the commands scope",
+        evidence: "shows the path back to a wider search without losing the query",
+        start: || page(Destination::Hosts),
+        prepare: seed_hosts,
+        install: |v, w, cx| show_palette_query(v, w, cx, "> build-01"),
+        ready: palette_ready,
+    },
+    Scenario {
         id: "overlay-snippets",
         title: "浮层 · 快捷命令",
         category: Category::Overlay,
@@ -6528,16 +7686,422 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: snippets_ready,
     },
     Scenario {
-        id: "overlay-connect",
-        title: "浮层 · 连接中的目标与阶段",
+        id: "overlay-snippets-template",
+        title: "快捷命令 · 多行模板与广播",
         category: Category::Overlay,
-        fixture: "a saved host whose connection dialog reports the connecting stage; nothing \
-                  was dialled",
-        evidence: "shows the stage, the target, the wait and the two ways out the dialog \
-                   draws; no transport, DNS lookup or authentication is part of it",
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_terminal_broadcast(v, w, cx)?;
+            v.open_snippets(false, cx);
+            Ok(())
+        },
+        ready: |v, cx| {
+            if v.capture_overlay() != Some("snippets") {
+                return Err("no commands".into());
+            }
+            broadcast_ready(v, cx)
+        },
+    },
+    Scenario {
+        id: "overlay-snippets-labels",
+        title: "快捷命令 · 多标签与长脚本",
+        category: Category::Overlay,
+        fixture: "One script with a long folder and sixteen tags",
+        evidence: "The labels and the preview scroll separately above the actions.",
+        start: || page(Destination::LocalShells),
+        prepare: |root| {
+            let mut book = SnippetBook::new();
+            let id = book
+                .create("Release preparation", "echo {{service}}\n".repeat(20))
+                .map_err(|e| e.to_string())?;
+            book.set_labels(
+                id, (0..16).map(|i| format!("工作空间服务诊断工具与执行记录验证检查-{i:02}")),
+                Some(shellune_core::GroupPath::parse("Engineering/Service operations/Production environment/Applications/Deployment").map_err(|e|e.to_string())?)
+            ).map_err(|e| e.to_string())?;
+            SnippetStore::at(root)
+                .save(&book)
+                .map_err(|e| e.to_string())
+        },
+        install: show_snippets,
+        ready: snippets_ready,
+    },
+    Scenario {
+        id: "overlay-snippets-editor",
+        title: "快捷命令 · 编辑模板与发送策略",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_snippets(v, w, cx)?;
+            v.capture_edit_command(false, cx)?;
+            Ok(())
+        },
+        ready: snippets_ready,
+    },
+    Scenario {
+        id: "overlay-snippets-delete",
+        title: "快捷命令 · 删除确认",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_snippets(v, w, cx)?;
+            v.capture_edit_command(true, cx)?;
+            Ok(())
+        },
+        ready: snippets_ready,
+    },
+    Scenario {
+        id: "overlay-snippets-fill",
+        title: "快捷命令 · 参数和预览",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_snippets(v, w, cx)?;
+            capture_fill(v, false, cx)?;
+            Ok(())
+        },
+        ready: snippet_fill_ready,
+    },
+    Scenario {
+        id: "overlay-snippets-fill-many",
+        title: "快捷命令 · 填写多项参数",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            capture_fill(v, true, cx)?;
+            Ok(())
+        },
+        ready: snippet_fill_ready,
+    },
+    Scenario {
+        id: "overlay-snippets-picker",
+        title: "快捷命令 · 快捷选择",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            v.open_snippet_picker(cx);
+            Ok(())
+        },
+        ready: |v, cx| {
+            if v.capture_overlay() != Some("snippet-picker") {
+                return Err("no picker".into());
+            }
+            terminal_ready(v, cx)
+        },
+    },
+    Scenario {
+        id: "overlay-snippets-picker-filter",
+        title: "快捷命令 · 搜索命中行",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            v.open_snippet_picker(cx);
+            v.snippet_picker_search()
+                .ok_or_else(|| "missing command query".to_owned())?
+                .update(cx, |field, cx| field.set_text("journalctl", cx));
+            Ok(())
+        },
+        ready: |v, cx| {
+            if v.capture_overlay() != Some("snippet-picker") {
+                return Err("no picker".into());
+            }
+            terminal_ready(v, cx)
+        },
+    },
+    Scenario {
+        id: "overlay-snippets-picker-none",
+        title: "快捷命令 · 搜索无结果",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            v.open_snippet_picker(cx);
+            v.snippet_picker_search()
+                .ok_or_else(|| "missing command query".to_owned())?
+                .update(cx, |field, cx| field.set_text("unsupported service", cx));
+            Ok(())
+        },
+        ready: |v, cx| {
+            if v.capture_overlay() != Some("snippet-picker") {
+                return Err("no picker".into());
+            }
+            terminal_ready(v, cx)
+        },
+    },
+    Scenario {
+        id: "overlay-snippets-picker-empty",
+        title: "快捷命令 · 空库新建",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            v.open_snippet_picker(cx);
+            Ok(())
+        },
+        ready: |v, cx| {
+            if v.capture_overlay() != Some("snippet-picker") {
+                return Err("no picker".into());
+            }
+            terminal_ready(v, cx)
+        },
+    },
+    Scenario {
+        id: "overlay-snippets-empty",
+        title: "快捷命令 · 开始保存命令",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| {
+            show_snippets(v, w, cx)?;
+            Ok(())
+        },
+        ready: snippets_ready,
+    },
+    Scenario {
+        id: "overlay-snippets-offline",
+        title: "快捷命令 · 没有可用终端",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_library,
+        install: |v, _, cx| {
+            v.open_snippets(false, cx);
+            Ok(())
+        },
+        ready: |v, _| {
+            (v.capture_overlay() == Some("snippets"))
+                .then_some(())
+                .ok_or_else(|| "no commands".into())
+        },
+    },
+    Scenario {
+        id: "overlay-snippets-unreadable",
+        title: "快捷命令 · 读取失败",
+        category: Category::Overlay,
+        fixture: "Isolated saved commands and display-only terminals",
+        evidence: "Command library state and active controls. No command is sent.",
+        start: || page(Destination::LocalShells),
+        prepare: |root| {
+            std::fs::write(SnippetStore::at(root).path(), "{").map_err(|e| e.to_string())
+        },
+        install: |v, w, cx| {
+            show_snippets(v, w, cx)?;
+            Ok(())
+        },
+        ready: snippets_ready,
+    },
+    Scenario {
+        id: "overlay-quick",
+        title: "快速连接 · 临时 SSH",
+        category: Category::Overlay,
+        fixture: "Temporary SSH target in the quick connect form",
+        evidence: "Form fields and validation only, no network or shell process.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            v.capture_quick_connect(MethodChoice::Password, false, w, cx);
+            Ok(())
+        },
+        ready: quick_ready,
+    },
+    Scenario {
+        id: "overlay-quick-key",
+        title: "快速连接 · 带口令的私钥",
+        category: Category::Overlay,
+        fixture: "Temporary SSH target in the quick connect form",
+        evidence: "Form fields and validation only, no network or shell process.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            v.capture_quick_connect(MethodChoice::EncryptedKeyFile, false, w, cx);
+            Ok(())
+        },
+        ready: quick_ready,
+    },
+    Scenario {
+        id: "overlay-quick-error",
+        title: "快速连接 · 修正端口",
+        category: Category::Overlay,
+        fixture: "Temporary SSH target in the quick connect form",
+        evidence: "Form fields and validation only, no network or shell process.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| {
+            show_terminal(v, w, cx)?;
+            v.capture_quick_connect(MethodChoice::Password, true, w, cx);
+            Ok(())
+        },
+        ready: quick_ready,
+    },
+    Scenario {
+        id: "overlay-connect-start",
+        title: "SSH · 连接开始时的快速反馈",
+        category: Category::Overlay,
+        fixture: "First frame before the detailed progress panel",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
         start: || page(Destination::LocalShells),
         prepare: seed_hosts,
         install: show_connection,
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect",
+        title: "SSH · 连接中的目标与阶段",
+        category: Category::Overlay,
+        fixture: "Detailed progress after the initial delay",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| show_connection_stage(v, w, cx, |_| RemoteStatus::Connecting),
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect-form",
+        title: "SSH · 选择登录方式",
+        category: Category::Overlay,
+        fixture: "SSH authentication method and credentials",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| show_connection_stage(v, w, cx, |_| RemoteStatus::Idle),
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect-trust",
+        title: "SSH · 核对主机身份",
+        category: Category::Overlay,
+        fixture: "First connection with a synthetic server identity",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_connection_stage(v, w, cx, |host| {
+                RemoteStatus::VerifyingHost(shellune_ssh::HostKeyPrompt {
+                    host: host.address().to_owned(),
+                    port: host.port().get(),
+                    presented: example_host_key(),
+                })
+            })
+        },
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect-changed",
+        title: "SSH · 主机身份发生变化",
+        category: Category::Overlay,
+        fixture: "Stored and presented fingerprints differ",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| show_connection_stage(v, w, cx, identity_changed),
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect-review",
+        title: "SSH · 核对移除的密钥范围",
+        category: Category::Overlay,
+        fixture: "Second confirmation with the original key retained",
+        evidence: "Shows the review state. No connection or change to the trust store.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_connection_stage(v, w, cx, identity_changed)?;
+            v.capture_identity_review(cx);
+            Ok(())
+        },
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect-challenge",
+        title: "SSH · 交互认证",
+        category: Category::Overlay,
+        fixture: "A server challenge with two masked, empty fields",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_connection_stage(v, w, cx, |host| RemoteStatus::ChallengingAuth {
+                host_id: Some(host.id()),
+                label: Some(host.name().to_owned()),
+                challenge: shellune_ssh::AuthChallenge {
+                    name: "Two-factor authentication".into(),
+                    instructions:
+                        "Enter your password and the current code from your authenticator.".into(),
+                    prompts: ["Password", "Verification code"]
+                        .map(|label| shellune_ssh::AuthChallengePrompt {
+                            prompt: label.into(),
+                            echo: false,
+                        })
+                        .into(),
+                },
+            })
+        },
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect-proxy",
+        title: "SSH · 代理命令确认",
+        category: Category::Overlay,
+        fixture: "Review of a saved proxy command",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_connection_stage(v, w, cx, |host| RemoteStatus::ConfirmingProxy {
+                host_id: host.id(),
+                label: host.name().to_owned(),
+                command: "ssh -W %h:%p gateway.example.com".into(),
+            })
+        },
+        ready: connection_ready,
+    },
+    Scenario {
+        id: "overlay-connect-x11",
+        title: "SSH · 转发信任确认",
+        category: Category::Overlay,
+        fixture: "Question for trusted X11 forwarding",
+        evidence: "Shows the display-only state. No connection, trust change or command execution takes place.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_connection_stage(v, w, cx, |_| RemoteStatus::ConfirmingX11 {
+                mode: shellune_core::X11Forwarding::Trusted,
+            })
+        },
         ready: connection_ready,
     },
     Scenario {
@@ -6549,7 +8113,62 @@ pub const SCENARIOS: &[Scenario] = &[
                    preview; nothing was pasted into a process, because there is none",
         start: || page(Destination::LocalShells),
         prepare: nothing,
-        install: show_paste,
+        install: |v, w, cx| show_paste(v, w, cx, PasteFixture::Text),
+        ready: paste_ready,
+    },
+    Scenario {
+        id: "overlay-paste-run",
+        title: "浮层 · 逐行执行片段",
+        category: Category::Overlay,
+        fixture: "Paste review for a staged script with a per-line delay",
+        evidence: "Staged on display-only terminals. No command is run or sent.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| show_paste(v, w, cx, PasteFixture::LineByLine),
+        ready: paste_ready,
+    },
+    Scenario {
+        id: "overlay-paste-long",
+        title: "浮层 · 百行预览",
+        category: Category::Overlay,
+        fixture: "Paste review for a long editable block with a trailing break",
+        evidence: "Staged on display-only terminals. No command is run or sent.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| show_paste(v, w, cx, PasteFixture::Long),
+        ready: paste_ready,
+    },
+    Scenario {
+        id: "overlay-paste-controls",
+        title: "浮层 · 移除隐藏控制字符",
+        category: Category::Overlay,
+        fixture: "Paste review for a block with a bell character",
+        evidence: "Staged on display-only terminals. No command is run or sent.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| show_paste(v, w, cx, PasteFixture::Controls),
+        ready: paste_ready,
+    },
+    Scenario {
+        id: "overlay-paste-broadcast",
+        title: "浮层 · 广播粘贴",
+        category: Category::Overlay,
+        fixture: "Paste review for a group of three panes",
+        evidence: "Staged on display-only terminals. No command is run or sent.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| show_paste(v, w, cx, PasteFixture::Group),
+        ready: paste_ready,
+    },
+    Scenario {
+        id: "overlay-paste-bracketed",
+        title: "浮层 · 括号粘贴",
+        category: Category::Overlay,
+        fixture: "Paste review for a program with bracketed paste enabled",
+        evidence: "Staged on display-only terminals. No command is run or sent.",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |v, w, cx| show_paste(v, w, cx, PasteFixture::Bracketed),
         ready: paste_ready,
     },
     Scenario {
@@ -6563,6 +8182,87 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_hosts,
         install: show_tab_list,
         ready: tab_list_ready,
+    },
+    Scenario {
+        id: "overlay-tabs-many",
+        title: "浮层 · 切换多个标签",
+        category: Category::Overlay,
+        fixture: "Display-only sessions with local and saved targets",
+        evidence: "Tab management and keyboard focus. No terminals are started.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_tabs_overflow(v, w, cx)?;
+            let shell = LocalShell::new("fish", "fish");
+            v.capture_split_with_session(
+                SplitAxis::LeftRight,
+                shell,
+                SPLIT_TRANSCRIPT.as_bytes(),
+                w,
+                cx,
+            )
+            .ok_or_else(|| "no active split".to_owned())?;
+            v.capture_open_tab_list(w, cx);
+            Ok(())
+        },
+        ready: tab_list_ready,
+    },
+    Scenario {
+        id: "overlay-tabs-empty",
+        title: "浮层 · 搜索无结果",
+        category: Category::Overlay,
+        fixture: "Display-only sessions with local and saved targets",
+        evidence: "Tab management and keyboard focus. No terminals are started.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_tab_list(v, w, cx)?;
+            v.capture_tab_filter("missing.example", cx);
+            Ok(())
+        },
+        ready: tab_list_ready,
+    },
+    Scenario {
+        id: "overlay-tabs-filter",
+        title: "浮层 · 按服务器地址定位",
+        category: Category::Overlay,
+        fixture: "Display-only sessions with local and saved targets",
+        evidence: "Tab management and keyboard focus. No terminals are started.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_tab_list(v, w, cx)?;
+            v.capture_tab_filter("build", cx);
+            Ok(())
+        },
+        ready: tab_list_ready,
+    },
+    Scenario {
+        id: "overlay-tab-rename",
+        title: "浮层 · 命名与区分标签",
+        category: Category::Overlay,
+        fixture: "Display-only sessions with local and saved targets",
+        evidence: "Tab management and keyboard focus. No terminals are started.",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |v, w, cx| {
+            show_tabs(v, w, cx)?;
+            let id = v
+                .workspace()
+                .tab_anchors()
+                .last()
+                .copied()
+                .ok_or_else(|| "no active tab".to_owned())?;
+            v.activate(id, cx);
+            v.capture_name_tab(id, "Build pipeline");
+            v.capture_rename_active(w, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            view.tab_rename_open()
+                .then_some(())
+                .ok_or_else(|| "the rename panel did not open".to_owned())
+        },
     },
     Scenario {
         id: "batch-preview",
@@ -6792,8 +8492,7 @@ pub const SCENARIOS: &[Scenario] = &[
         id: "menu-session-more",
         title: "菜单 · 会话更多菜单（分层）",
         category: Category::Overlay,
-        fixture: "the local terminal fed with the transcript fixture, with its head's more \
-                  menu opened by the build at a fixed point",
+        fixture: "local transcript and the session menu at the bottom of the workspace",
         evidence: "shows the snippets, session log, transfers and display submenus with \
                    command history and batch tasks between them, then the font size and \
                    Close session. No submenu is open",
@@ -6803,18 +8502,120 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: session_more_ready,
     },
     Scenario {
+        id: "menu-session-split",
+        title: "菜单 · 分屏会话的操作对象",
+        category: Category::Overlay,
+        fixture: "two transcript panes with the split commands of the second pane open",
+        evidence: "shows the session identity and the split submenu beside its parent",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_split(view, window, cx)?;
+            view.capture_open_session_more(true, window, cx)
+        },
+        ready: |view, cx| {
+            split_ready(view, cx)?;
+            if !view.session_more_open() {
+                return Err("waiting for the session menu".to_owned());
+            }
+            Ok(())
+        },
+    },
+    Scenario {
+        id: "drawer-blocks",
+        title: "工作区 · 命令块与执行结果",
+        category: Category::Terminal,
+        fixture: "a display-only transcript with seven complete commands and a multi-line failure",
+        evidence: "shows the selected failure, filters and command actions without starting any processes",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            let mut content = Vec::new();
+            for (command, output) in [
+                ("git status --short", " M Cargo.toml"),
+                ("git diff --stat", "1 file changed"),
+                ("cargo fmt --check", ""),
+                ("cargo check --locked", "Finished in 3.6s"),
+                ("cargo build --locked", "Finished in 10.3s"),
+                ("cargo test -p shellune-core", "test result: ok. 84 passed"),
+            ] {
+                content.extend(capture_block_bytes(command, output, "133;D;0"));
+            }
+            content.extend(capture_block_bytes("cargo test --workspace --all-features",
+                "running 7 tests\r\ntest display::time ... ok\r\ntest display::column ... FAILED\r\n\r\n  left: 8\r\n right: 10\r\n\r\ntest result: FAILED. 6 passed; 1 failed", "133;D;1"));
+            add_session(view, window, cx, SHOT_SHELL, &content)?;
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Blocks, cx);
+            Ok(())
+        },
+        ready: |view, cx| {
+            capture_terminal_present(view, cx)?;
+            if view
+                .pane()
+                .is_some_and(|pane| pane.read(cx).recent_command_blocks(7).0 >= 7)
+            {
+                Ok(())
+            } else {
+                Err("waiting for the seven command blocks".to_owned())
+            }
+        },
+    },
+    Scenario {
+        id: "drawer-blocks-empty",
+        title: "工作区 · 未报告命令块",
+        category: Category::Terminal,
+        fixture: "a terminal transcript with no shell integration markers",
+        evidence: "shows how to recognize a session without a command report",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_terminal(view, window, cx)?;
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Blocks, cx);
+            Ok(())
+        },
+        ready: terminal_ready,
+    },
+    Scenario {
         id: "command-history",
-        title: "弹窗 · 命令历史",
+        title: "工作区 · 命令历史",
         category: Category::Overlay,
         fixture: "the local terminal under the command history, five commands written to an \
                   isolated command-history.json with fixed results and ages",
-        evidence: "shows one line per command with its result, host and age, no mark where \
-                   the result is unknown, and the chosen failed command's details; no \
-                   command was run",
+        evidence: "shows each command with its host and age, a selected failure, the \
+                   preview and the destination of a possible insert. No command ran",
         start: || page(Destination::LocalShells),
         prepare: seed_command_history,
         install: show_command_history,
         ready: |view, cx| dialog_rows_ready(view, cx, 5),
+    },
+    Scenario {
+        id: "command-history-empty",
+        title: "工作区 · 命令历史无匹配",
+        category: Category::Overlay,
+        fixture: "isolated history with a filter that excludes all five commands",
+        evidence: "shows the empty list and the action that resets search and both filters",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_history,
+        install: |view, window, cx| {
+            show_command_history(view, window, cx)?;
+            view.capture_history_filter("no matching host", false, cx);
+            Ok(())
+        },
+        ready: |view, cx| dialog_rows_ready(view, cx, 0),
+    },
+    Scenario {
+        id: "command-history-clear",
+        title: "工作区 · 确认清空全部历史",
+        category: Category::Overlay,
+        fixture: "five commands in an isolated store with only one matching the active query",
+        evidence: "shows the scope of clearing and the default cancel action. No deletion occurred",
+        start: || page(Destination::LocalShells),
+        prepare: seed_command_history,
+        install: |view, window, cx| {
+            show_command_history(view, window, cx)?;
+            view.capture_history_filter("restart", true, cx);
+            Ok(())
+        },
+        ready: |view, cx| dialog_rows_ready(view, cx, 1),
     },
     Scenario {
         id: "keyword-highlights",
@@ -6841,6 +8642,48 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: |view, cx| dialog_rows_ready(view, cx, 4),
     },
     Scenario {
+        id: "ai-diagnostics",
+        title: "AI · 长表格与结语",
+        category: Category::Overlay,
+        fixture: "a static diagnostic reply with code, a table and two wrapped conclusions",
+        evidence: "checks the final lines and the gap above the composer at laptop width",
+        start: || page(Destination::Hosts),
+        prepare: |root| seed_diagnostics(root, false),
+        install: show_ai_conversation,
+        ready: |view, _cx| {
+            view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, false, 2)
+        },
+    },
+    chat_overlay!("models", "模型列表", Models, false),
+    chat_overlay!("models-manage", "从聊天管理模型", Providers, false),
+    chat_overlay!("models-add", "从聊天添加提供商", AddProvider, false),
+    chat_overlay!("models-catalog", "检索提供商模型", ProviderCatalog, false),
+    chat_overlay!("models-leave", "未保存的提供商", LeaveProvider, false),
+    chat_overlay!("models-failure", "测试连接失败", ProbeFailed, false),
+    chat_overlay!("attach", "添加上下文", Attach, false),
+    chat_overlay!("attach-side", "终端附加上下文", Attach, true),
+    chat_overlay!("preview", "发送前预览", Preview, false),
+    chat_overlay!("preview-file", "远程文件发送前预览", PreviewFile, true),
+    chat_overlay!("preview-loading", "多附件与读取中", Loading, false),
+    chat_overlay!("slash", "斜杠命令", Slash, false),
+    chat_overlay!("mention", "引用上下文", Mention, false),
+    chat_overlay!("mention-side", "终端引用上下文", Mention, true),
+    chat_overlay!("monitor-samples", "选择监控快照", MonitorSamples, true),
+    chat_overlay!("reply-menu", "回复操作", Reply, false),
+    chat_overlay!("question-menu", "问题操作", Question, false),
+    chat_overlay!("code-menu", "代码操作", Code, false),
+    chat_overlay!("delete", "删除对话", Delete, false),
+    chat_overlay!("regenerate", "重试较早回复", Regenerate, false),
+    chat_overlay!("review-command", "终端命令审批", Command, true),
+    chat_overlay!("review-file", "单个文件审批", File, true),
+    chat_overlay!("review-files", "多文件审批", Files, true),
+    chat_overlay!("review-sessions", "跨会话写入审批", Sessions, true),
+    ai_diagnostics!("tools", "追问与工具记录", Conversation, 4),
+    ai_diagnostics!("expanded", "展开工具记录", Activity, 4),
+    ai_diagnostics!("live", "生成时继续输入", Drafting, 3),
+    ai_diagnostics!("usage", "上下文与用量", Usage, 4),
+    ai_diagnostics!("mcp", "对话可用的外部工具", ExternalMcp, 4),
+    Scenario {
         id: "ai-table",
         title: "AI · 中文表格回复（3 列与 4 列）",
         category: Category::Overlay,
@@ -6855,6 +8698,24 @@ pub const SCENARIOS: &[Scenario] = &[
         install: show_ai_conversation,
         ready: |view, _cx| {
             view.capture_ai_state_ready(crate::app::ai::AiCaptureState::Conversation, false, 4)
+        },
+    },
+    Scenario {
+        id: "ai-table-reader",
+        title: "AI · 放大查看回复中的表格",
+        category: Category::Overlay,
+        fixture: "the last table from the static AI reply in the side panel",
+        evidence: "shows an expanded four-column table over the terminal and the original conversation",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_table,
+        install: |view, window, cx| {
+            show_ai_side(view, window, cx)?;
+            view.capture_table_reader(AI_TABLE_REPLY, window, cx)
+        },
+        ready: |view, _| {
+            (view.capture_overlay() == Some("table-reader"))
+                .then_some(())
+                .ok_or("no expanded table".to_owned())
         },
     },
     Scenario {
@@ -6997,24 +8858,6 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: home_hosts_ready,
     },
     Scenario {
-        id: "workbench-home-narrow",
-        title: "工作台 · 首页（720×480 窄窗大字号）",
-        category: Category::Home,
-        fixture: "24 saved hosts at 720x480 and 115% text; left sidebar auto-collapses to 48px icon rail",
-        evidence: "shows narrow Home auto-collapsed to Rail without clipping or overlapping host rows",
-        start: || page(Destination::Hosts),
-        prepare: seed_home,
-        install: no_state,
-        ready: |view, cx| {
-            home_hosts_ready(view, cx)?;
-            view.capture_workbench_ready(
-                Some(crate::app::workbench::WorkbenchLeftMode::Rail),
-                0,
-                false,
-            )
-        },
-    },
-    Scenario {
         id: "workbench-terminal-1080p",
         title: "工作台 · 终端多面板并存与底部抽屉（1920×1080）",
         category: Category::Terminal,
@@ -7068,24 +8911,6 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
-        id: "workbench-terminal-narrow",
-        title: "工作台 · 终端（720×480 窄窗大字号）",
-        category: Category::Terminal,
-        fixture: "display-only terminal at 720x480 and 115% text with left sidebar auto-hidden and folded unified bottom bar",
-        evidence: "shows usable terminal grid and non-clipping bottom bar at minimum narrow viewport; no PTY ran",
-        start: || page(Destination::LocalShells),
-        prepare: nothing,
-        install: show_terminal,
-        ready: |view, cx| {
-            terminal_ready(view, cx)?;
-            view.capture_workbench_ready(
-                Some(crate::app::workbench::WorkbenchLeftMode::Hidden),
-                0,
-                false,
-            )
-        },
-    },
-    Scenario {
         id: "workbench-settings-1536",
         title: "工作台 · 设置外观与密度（1536×864）",
         category: Category::Settings,
@@ -7124,7 +8949,9 @@ pub fn install(
     view.set_capture_density(variant.density, cx);
     view.set_capture_zoom(variant.zoom, cx);
     view.set_capture_motion(Motion::Reduced, cx);
-    (scenario.install)(view, window, cx)
+    (scenario.install)(view, window, cx)?;
+    view.capture_session_metrics();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -7186,7 +9013,7 @@ fn show_batch_preview(
 }
 
 fn batch_preview_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    on_page(view, Destination::Hosts, SectionState::Populated)?;
+    on_page(view, Destination::Batch, SectionState::Populated)?;
     if view.capture_overlay() != Some("batch-preview") {
         return Err(format!(
             "the batch preview is not the surface on screen: {:?}",
@@ -7328,6 +9155,13 @@ fn batch_failed_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
     }
     if page.state() != shellune_core::RunState::Failed {
         return Err(format!("the run ended {:?}, not failed", page.state()));
+    }
+    if !page
+        .selected()
+        .and_then(|id| page.run().host(id))
+        .is_some_and(|host| host.state() == shellune_core::HostState::Failed)
+    {
+        return Err("the result must open on a failed host".to_owned());
     }
     if !page.can_retry() {
         return Err("the page offers no retry for a run with a failure".to_owned());
@@ -7487,6 +9321,7 @@ fn seed_batch_history(root: &Path) -> Result<(), String> {
                     },
                     step_at,
                 )?;
+                let failure = failed && index == 1 && step == 1;
                 append_run_event(
                     &store,
                     &mut run,
@@ -7494,8 +9329,12 @@ fn seed_batch_history(root: &Path) -> Result<(), String> {
                     shellune_core::BatchEventKind::Output {
                         host: id,
                         step: step as u32,
-                        stream: shellune_core::OutputStream::Stdout,
-                        chunk: match (*command, failed && index == 1 && step == 1) {
+                        stream: if failure {
+                            shellune_core::OutputStream::Stderr
+                        } else {
+                            shellune_core::OutputStream::Stdout
+                        },
+                        chunk: match (*command, failure) {
                             ("uptime", _) => {
                                 " 09:20:11 up 12 days,  load average: 0.08\n".to_owned()
                             }
@@ -7508,7 +9347,6 @@ fn seed_batch_history(root: &Path) -> Result<(), String> {
                     },
                     step_at + 1,
                 )?;
-                let failure = failed && index == 1 && step == 1;
                 append_run_event(
                     &store,
                     &mut run,
@@ -7522,7 +9360,7 @@ fn seed_batch_history(root: &Path) -> Result<(), String> {
                             shellune_core::StepState::Succeeded
                         },
                         exit: Some(if failure { 3 } else { 0 }),
-                        detail: failure.then(|| "deploy: no such release: 0.4.1".to_owned()),
+                        detail: failure.then(|| "the command exited with status 3".to_owned()),
                     },
                     step_at + 2,
                 )?;
@@ -7539,7 +9377,7 @@ fn seed_batch_history(root: &Path) -> Result<(), String> {
                     } else {
                         shellune_core::HostState::Succeeded
                     },
-                    detail: host_failed.then(|| "step 2 exited 3".to_owned()),
+                    detail: host_failed.then(|| "the command exited with status 3".to_owned()),
                 },
                 at + 5,
             )?;
@@ -7652,7 +9490,7 @@ fn show_batch_library(
 }
 
 fn batch_library_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    on_page(view, Destination::Hosts, SectionState::Populated)?;
+    on_page(view, Destination::Batch, SectionState::Populated)?;
     if view.capture_overlay() != Some("batch-library") {
         return Err(format!(
             "the saved tasks are not the surface on screen: {:?}",
@@ -7699,7 +9537,7 @@ fn show_batch_history(
 }
 
 fn batch_history_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    on_page(view, Destination::Hosts, SectionState::Populated)?;
+    on_page(view, Destination::Batch, SectionState::Populated)?;
     if view.capture_overlay() != Some("batch-history") {
         return Err(format!(
             "the history is not the surface on screen: {:?}",
@@ -7905,6 +9743,7 @@ mod ai_mcp_notes_registry_tests {
             "mcp-error",
             "notes-empty",
             "notes-master-detail",
+            "notes-table-reader",
             "notes-side",
             "notes-edit",
             "notes-dirty",
@@ -7930,31 +9769,6 @@ mod ai_mcp_notes_registry_tests {
             assert_eq!(variant.zoom, Zoom::Regular, "{id}");
             assert!(!scenario.fixture.is_empty(), "{id}");
             assert!(!scenario.evidence.is_empty(), "{id}");
-        }
-    }
-
-    #[test]
-    fn the_narrow_ai_mcp_and_notes_states_take_the_smallest_window_at_large_text() {
-        let narrow = [
-            "ai-long-reply-narrow",
-            "ai-side-narrow",
-            "mcp-configuration-narrow",
-            "mcp-approval-long-narrow",
-            "notes-master-detail-narrow",
-            "notes-long-edit-narrow",
-            "notes-side-narrow",
-            "settings-narrow",
-            "monitor-side-narrow",
-            "monitor-fullscreen-narrow",
-        ];
-        for id in narrow {
-            let scenario = SCENARIOS
-                .iter()
-                .find(|scenario| scenario.id == id)
-                .unwrap_or_else(|| panic!("missing capture scenario {id}"));
-            let variant = scenario.variant(Variant::dark());
-            assert_eq!((variant.width, variant.height), (720.0, 480.0), "{id}");
-            assert_eq!(variant.zoom, Zoom::Comfortable, "{id}");
         }
     }
 
@@ -7987,23 +9801,21 @@ mod ai_mcp_notes_registry_tests {
     /// more menu, the launcher, the disconnect banner and a settings page.
     #[test]
     fn the_redesigned_surfaces_are_registered_for_capture() {
-        for (id, category, narrow) in [
-            ("mcp-configuration", Category::Settings, false),
-            ("mcp-configuration-narrow", Category::Settings, true),
-            ("mcp-approval", Category::Overlay, false),
-            ("mcp-approval-long", Category::Overlay, false),
-            ("ai-table", Category::Overlay, false),
-            ("ai-table-side", Category::Terminal, false),
-            ("menu-session-more", Category::Overlay, false),
-            ("menu-terminal", Category::Overlay, false),
-            ("menu-shell", Category::Overlay, false),
-            ("command-history", Category::Overlay, false),
-            ("keyword-highlights", Category::Overlay, false),
-            ("keyword-highlight-edit", Category::Overlay, false),
-            ("terminal-disconnected", Category::Terminal, false),
-            ("terminal-banner-details", Category::Terminal, false),
-            ("settings-workspace", Category::Settings, false),
-            ("settings-workspace-narrow", Category::Settings, true),
+        for (id, category) in [
+            ("mcp-configuration", Category::Settings),
+            ("mcp-approval", Category::Overlay),
+            ("mcp-approval-long", Category::Overlay),
+            ("ai-table", Category::Overlay),
+            ("ai-table-side", Category::Terminal),
+            ("menu-session-more", Category::Overlay),
+            ("menu-terminal", Category::Overlay),
+            ("menu-shell", Category::Overlay),
+            ("command-history", Category::Overlay),
+            ("keyword-highlights", Category::Overlay),
+            ("keyword-highlight-edit", Category::Overlay),
+            ("terminal-disconnected", Category::Terminal),
+            ("terminal-banner-details", Category::Terminal),
+            ("settings-workspace", Category::Settings),
         ] {
             let scenario = SCENARIOS
                 .iter()
@@ -8011,16 +9823,12 @@ mod ai_mcp_notes_registry_tests {
                 .unwrap_or_else(|| panic!("missing capture scenario {id}"));
             assert_eq!(scenario.category, category, "{id}");
             let variant = scenario.variant(Variant::dark());
-            if narrow {
-                assert_eq!((variant.width, variant.height), (720.0, 480.0), "{id}");
-                assert_eq!(variant.zoom, Zoom::Comfortable, "{id}");
-            } else {
-                assert_eq!(
-                    (variant.width, variant.height),
-                    crate::app::DEFAULT_WINDOW_SIZE,
-                    "{id}"
-                );
-            }
+            assert_eq!(
+                (variant.width, variant.height),
+                crate::app::DEFAULT_WINDOW_SIZE,
+                "{id}"
+            );
+            assert_eq!(variant.zoom, Zoom::Regular, "{id}");
             assert!(!scenario.fixture.is_empty(), "{id}");
             assert!(!scenario.evidence.is_empty(), "{id}");
         }
@@ -8088,13 +9896,6 @@ mod ai_mcp_notes_registry_tests {
                 Zoom::Regular,
             ),
             (
-                "workbench-home-narrow",
-                Category::Home,
-                (720.0, 480.0),
-                theme::UiDensity::Auto,
-                Zoom::Comfortable,
-            ),
-            (
                 "workbench-terminal-1080p",
                 Category::Terminal,
                 (1920.0, 1080.0),
@@ -8114,13 +9915,6 @@ mod ai_mcp_notes_registry_tests {
                 (2560.0, 1440.0),
                 theme::UiDensity::Auto,
                 Zoom::Regular,
-            ),
-            (
-                "workbench-terminal-narrow",
-                Category::Terminal,
-                (720.0, 480.0),
-                theme::UiDensity::Auto,
-                Zoom::Comfortable,
             ),
             (
                 "workbench-settings-1536",

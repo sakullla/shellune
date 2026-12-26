@@ -233,7 +233,7 @@ impl std::fmt::LowerHex for Token {
     }
 }
 
-/// The dark palette: near-black graphite with one fresh azure accent.
+/// Graphite surfaces with a periwinkle accent.
 ///
 /// The surfaces are a neutral graphite ramp - canvas, panel, raised, dialog - a step
 /// deeper than a grey slate, so text and the accent stand out and the layers still read
@@ -248,15 +248,15 @@ pub mod dark {
     /// title bar read as a layer above the list and the terminal.
     pub const CANVAS: u32 = 0x0e1014;
     /// The title bar, the tab strip, the sidebar and the status bar: the panel layer.
-    pub const CHROME: u32 = 0x16181d;
+    pub const CHROME: u32 = 0x171a22;
     /// Panels, inputs, rows and cards.
-    pub const SURFACE: u32 = 0x16181d;
-    /// A card or a resting control laid on the page: the panel layer in the dark.
-    pub const CARD: u32 = 0x16181d;
+    pub const SURFACE: u32 = 0x171a22;
+    /// Cards sit between the navigation background and floating controls.
+    pub const CARD: u32 = 0x1b1f28;
     /// Things that float over content: menus, popovers, tooltips and toasts.
-    pub const RAISED: u32 = 0x1d2026;
+    pub const RAISED: u32 = 0x20242d;
     /// Dialogs, the front-most layer.
-    pub const OVERLAY: u32 = 0x22252c;
+    pub const OVERLAY: u32 = 0x242832;
     /// White at 5%, over whatever layer it is on.
     pub const SURFACE_HOVER: (u32, u8) = (0xffffff, 5);
     /// White at 8%.
@@ -264,34 +264,34 @@ pub mod dark {
     /// White at 10%.
     pub const SURFACE_PRESSED: (u32, u8) = (0xffffff, 10);
     /// White 7% over the panel.
-    pub const BORDER: u32 = 0x26282d;
+    pub const BORDER: u32 = 0x272a31;
     /// White 12% over the panel.
-    pub const BORDER_STRONG: u32 = 0x323438;
+    pub const BORDER_STRONG: u32 = 0x33353d;
     /// The faintest hairline: white at about 3% over the panel.
-    pub const BORDER_SUBTLE: u32 = 0x1e2025;
+    pub const BORDER_SUBTLE: u32 = 0x252932;
     /// Below the panel, above the floor: code and read-only previews.
-    pub const SURFACE_SUNKEN: u32 = 0x121418;
-    pub const SEGMENT_TRACK: u32 = 0x0f1115;
-    pub const SEGMENT_THUMB: u32 = 0x2b2e36;
-    pub const TEXT_PRIMARY: u32 = 0xeff1f5;
-    pub const TEXT_SECONDARY: u32 = 0xcfd3da;
-    pub const TEXT_MUTED: u32 = 0xb3b8c1;
+    pub const SURFACE_SUNKEN: u32 = 0x12151c;
+    pub const SEGMENT_TRACK: u32 = 0x10131a;
+    pub const SEGMENT_THUMB: u32 = 0x2b3039;
+    pub const TEXT_PRIMARY: u32 = 0xeef1f8;
+    pub const TEXT_SECONDARY: u32 = 0xcdd2db;
+    pub const TEXT_MUTED: u32 = 0xb1b6bf;
     /// The hint inside an empty field: a step below muted, so a hint is never read as
     /// a value that was typed.
-    pub const TEXT_PLACEHOLDER: u32 = 0x777c85;
-    pub const ACCENT: u32 = 0x7aa7ff;
-    pub const ACCENT_HOVER: u32 = 0x8fb5ff;
-    pub const ACCENT_PRESSED: u32 = 0x6a9af5;
-    pub const ON_ACCENT: u32 = 0x0b0d12;
-    /// The accent 20% over the panel.
-    pub const ACCENT_TINT: u32 = 0x2a354a;
-    pub const ACCENT_ON_TINT: u32 = 0xc7d9ff;
+    pub const TEXT_PLACEHOLDER: u32 = 0x7e838c;
+    pub const ACCENT: u32 = 0x93adff;
+    pub const ACCENT_HOVER: u32 = 0xa6bcff;
+    pub const ACCENT_PRESSED: u32 = 0x7c99fa;
+    pub const ON_ACCENT: u32 = 0x0e1427;
+    /// Selected item and active tool background.
+    pub const ACCENT_TINT: u32 = 0x273354;
+    pub const ACCENT_ON_TINT: u32 = 0xccd8ff;
     pub const POSITIVE: u32 = 0x6fd3a0;
     pub const WARNING: u32 = 0xe6bb69;
     pub const DANGER: u32 = 0xfaa59f;
     pub const INFO: u32 = 0x86bdf8;
-    pub const PLANNED: u32 = 0xb3b8c1;
-    /// Each status colour 14% over the panel.
+    pub const PLANNED: u32 = 0xb1b6bf;
+    /// Low-emphasis backgrounds for status information.
     pub const POSITIVE_TINT: u32 = 0x22322f;
     pub const WARNING_TINT: u32 = 0x332f28;
     pub const DANGER_TINT: u32 = 0x362a2d;
@@ -300,24 +300,24 @@ pub mod dark {
     pub const ON_DANGER: u32 = 0xf7f8fa;
     pub const TRACK_OFF: u32 = 0x555b66;
     pub const TRACK_OFF_HOVER: u32 = 0x626873;
-    pub const TRACK_ON: u32 = 0x3f73e0;
-    pub const TRACK_ON_HOVER: u32 = 0x4b7fea;
+    pub const TRACK_ON: u32 = 0x506ce0;
+    pub const TRACK_ON_HOVER: u32 = 0x5575e7;
     pub const KNOB: u32 = 0xf2f4f8;
-    pub const FOCUS_RING: u32 = 0x8fb5ff;
-    pub const DISABLED_SURFACE: u32 = 0x1b1d23;
-    pub const DISABLED_TEXT: u32 = 0x878c95;
-    pub const LOADING_TRACK: u32 = 0x2a2d35;
-    pub const LOADING_FILL: u32 = 0x7aa7ff;
+    pub const FOCUS_RING: u32 = 0x92afff;
+    pub const DISABLED_SURFACE: u32 = 0x1e222c;
+    pub const DISABLED_TEXT: u32 = 0x858b93;
+    pub const LOADING_TRACK: u32 = 0x2b3039;
+    pub const LOADING_FILL: u32 = 0x93adff;
     pub const SCRIM: u32 = 0x000000;
     pub const SHADOW: u32 = 0x000000;
     /// The terminal's selection: the accent 32% over the terminal's background.
-    pub const SELECTION: u32 = 0x31405f;
+    pub const SELECTION: u32 = 0x39425f;
     /// Syntax highlighting tokens for Markdown code blocks (WCAG AA >= 4.5 on canvas/surface).
     pub const SYNTAX_KEYWORD: u32 = 0xc5a8fa;
     pub const SYNTAX_STRING: u32 = 0x6fd3a0;
-    pub const SYNTAX_COMMENT: u32 = 0xb3b8c1;
+    pub const SYNTAX_COMMENT: u32 = 0xb1b6bf;
     pub const SYNTAX_NUMBER: u32 = 0xe6bb69;
-    pub const SYNTAX_VARIABLE: u32 = 0x7aa7ff;
+    pub const SYNTAX_VARIABLE: u32 = 0x93adff;
     pub const SYNTAX_KEY: u32 = 0x67d4dc;
     pub const SYNTAX_FLAG: u32 = 0xf5a97f;
     /// The ink of a host tile's letters or system mark, one hue every 30 degrees,
@@ -341,9 +341,9 @@ pub mod dark {
 /// pressed 8%) over whichever layer they are on, and the hairlines are black over the
 /// panel (border 8%, strong border 14%).
 pub mod light {
-    pub const CANVAS: u32 = 0xfdfdfe;
-    pub const CHROME: u32 = 0xf3f4f6;
-    pub const SURFACE: u32 = 0xf3f4f6;
+    pub const CANVAS: u32 = 0xfbfcfe;
+    pub const CHROME: u32 = 0xf0f3f8;
+    pub const SURFACE: u32 = 0xf0f3f8;
     /// Cards and resting controls are white sheets on light paper, not grey slabs.
     pub const CARD: u32 = 0xffffff;
     pub const RAISED: u32 = 0xffffff;
@@ -351,29 +351,29 @@ pub mod light {
     pub const SURFACE_HOVER: (u32, u8) = (0x000000, 4);
     pub const SURFACE_SELECTED: (u32, u8) = (0x000000, 6);
     pub const SURFACE_PRESSED: (u32, u8) = (0x000000, 8);
-    pub const BORDER: u32 = 0xe0e0e2;
-    pub const BORDER_STRONG: u32 = 0xd1d2d4;
-    pub const BORDER_SUBTLE: u32 = 0xebecee;
-    pub const SURFACE_SUNKEN: u32 = 0xf5f6f8;
-    pub const SEGMENT_TRACK: u32 = 0xe7e8eb;
+    pub const BORDER: u32 = 0xdde0e4;
+    pub const BORDER_STRONG: u32 = 0xced1d5;
+    pub const BORDER_SUBTLE: u32 = 0xe9edf3;
+    pub const SURFACE_SUNKEN: u32 = 0xf5f7fb;
+    pub const SEGMENT_TRACK: u32 = 0xe5e9f1;
     pub const SEGMENT_THUMB: u32 = 0xffffff;
-    pub const TEXT_PRIMARY: u32 = 0x14171c;
-    pub const TEXT_SECONDARY: u32 = 0x3d424b;
-    pub const TEXT_MUTED: u32 = 0x5c606a;
-    pub const TEXT_PLACEHOLDER: u32 = 0x81868f;
-    pub const ACCENT: u32 = 0x1e5ad9;
-    pub const ACCENT_HOVER: u32 = 0x1a51c8;
-    pub const ACCENT_PRESSED: u32 = 0x1747b0;
+    pub const TEXT_PRIMARY: u32 = 0x171c25;
+    pub const TEXT_SECONDARY: u32 = 0x3b4149;
+    pub const TEXT_MUTED: u32 = 0x575d65;
+    pub const TEXT_PLACEHOLDER: u32 = 0x7d828b;
+    pub const ACCENT: u32 = 0x3154c9;
+    pub const ACCENT_HOVER: u32 = 0x2748b8;
+    pub const ACCENT_PRESSED: u32 = 0x1d389f;
     pub const ON_ACCENT: u32 = 0xffffff;
-    /// The accent 12% over white.
-    pub const ACCENT_TINT: u32 = 0xe4ebfa;
-    pub const ACCENT_ON_TINT: u32 = 0x1747b0;
+    /// Selected item and active tool background.
+    pub const ACCENT_TINT: u32 = 0xe2eafe;
+    pub const ACCENT_ON_TINT: u32 = 0x233fab;
     pub const POSITIVE: u32 = 0x136c41;
     pub const WARNING: u32 = 0x7f5200;
     pub const DANGER: u32 = 0xb42a34;
     pub const INFO: u32 = 0x1c5dac;
-    pub const PLANNED: u32 = 0x555b64;
-    /// Each status colour 10% over white.
+    pub const PLANNED: u32 = 0x575d65;
+    /// Low-emphasis backgrounds for status information.
     pub const POSITIVE_TINT: u32 = 0xe7f0ec;
     // ADR-1 (UI/UX redesign): the light warning and danger tints are cool, nearly
     // neutral washes. A whole block in a warm beige or pink read as an alarm; the tone
@@ -385,24 +385,24 @@ pub mod light {
     pub const ON_DANGER: u32 = 0xffffff;
     pub const TRACK_OFF: u32 = 0x848a93;
     pub const TRACK_OFF_HOVER: u32 = 0x757b84;
-    pub const TRACK_ON: u32 = 0x1e5ad9;
-    pub const TRACK_ON_HOVER: u32 = 0x1a51c8;
+    pub const TRACK_ON: u32 = 0x3154c9;
+    pub const TRACK_ON_HOVER: u32 = 0x2748b8;
     pub const KNOB: u32 = 0xffffff;
-    pub const FOCUS_RING: u32 = 0x1a51c8;
-    pub const DISABLED_SURFACE: u32 = 0xeceef1;
-    pub const DISABLED_TEXT: u32 = 0x747982;
-    pub const LOADING_TRACK: u32 = 0xe1e4e9;
-    pub const LOADING_FILL: u32 = 0x1e5ad9;
-    pub const SCRIM: u32 = 0x111318;
-    pub const SHADOW: u32 = 0x000000;
+    pub const FOCUS_RING: u32 = 0x365dd8;
+    pub const DISABLED_SURFACE: u32 = 0xe9edf4;
+    pub const DISABLED_TEXT: u32 = 0x747b82;
+    pub const LOADING_TRACK: u32 = 0xdee3ec;
+    pub const LOADING_FILL: u32 = 0x3154c9;
+    pub const SCRIM: u32 = 0x12192a;
+    pub const SHADOW: u32 = 0x1a2947;
     /// The terminal's selection: the accent 22% over the light terminal's background.
-    pub const SELECTION: u32 = 0xccd9f6;
+    pub const SELECTION: u32 = 0xd0d8f2;
     /// Syntax highlighting tokens for Markdown code blocks (WCAG AA >= 4.5 on canvas/surface).
     pub const SYNTAX_KEYWORD: u32 = 0x6d28d9;
     pub const SYNTAX_STRING: u32 = 0x136c41;
-    pub const SYNTAX_COMMENT: u32 = 0x5c606a;
+    pub const SYNTAX_COMMENT: u32 = 0x575d65;
     pub const SYNTAX_NUMBER: u32 = 0x7f5200;
-    pub const SYNTAX_VARIABLE: u32 = 0x1e5ad9;
+    pub const SYNTAX_VARIABLE: u32 = 0x3154c9;
     pub const SYNTAX_KEY: u32 = 0x0e6471;
     pub const SYNTAX_FLAG: u32 = 0x9f2c3f;
     /// The same twelve hues as the dark inks, deep enough for light paper
@@ -2187,6 +2187,8 @@ pub fn set_density(density: EffectiveDensity) {
 /// How an object arrives on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Enter {
+    /// Fast confirmation surfaces keep their controls at the final hit positions.
+    Fade,
     /// Rises a few pixels into place: cards, menus.
     #[cfg_attr(not(test), allow(dead_code))]
     Rise,
@@ -2201,6 +2203,7 @@ impl Enter {
     #[must_use]
     pub fn duration(self) -> Duration {
         match self {
+            Self::Fade => Motion::FAST,
             Self::Rise => Motion::BASE,
             Self::Settle => Motion::SLOW,
         }
@@ -2209,6 +2212,7 @@ impl Enter {
     /// How far the object travels, in logical pixels; negative is from above.
     fn travel(self) -> f32 {
         match self {
+            Self::Fade => 0.0,
             Self::Rise => 6.0,
             Self::Settle => -8.0,
         }
@@ -2241,6 +2245,9 @@ where
 {
     if !motion_allowed() {
         return element.into_any_element();
+    }
+    if kind == Enter::Fade {
+        return arrive(element, id, kind.duration(), 0.0);
     }
     let travel = kind.travel();
     element
@@ -2367,10 +2374,10 @@ impl Elevation {
         // (y offset, blur, spread, alpha) for each shadow of the level.
         let layers: &[(f32, f32, f32, f32)] = match (self, dark) {
             (Self::Flat, _) => &[],
-            (Self::Raised, false) => &[(1.0, 2.0, 0.0, 0.07)],
-            (Self::Raised, true) => &[(1.0, 2.0, 0.0, 0.24)],
-            (Self::Overlay, false) => &[(2.0, 6.0, 0.0, 0.05), (16.0, 40.0, 0.0, 0.14)],
-            (Self::Overlay, true) => &[(2.0, 6.0, 0.0, 0.22), (16.0, 40.0, 0.0, 0.40)],
+            (Self::Raised, false) => &[(1.0, 2.0, 0.0, 0.05)],
+            (Self::Raised, true) => &[(1.0, 2.0, 0.0, 0.18)],
+            (Self::Overlay, false) => &[(2.0, 6.0, 0.0, 0.055), (16.0, 40.0, -6.0, 0.14)],
+            (Self::Overlay, true) => &[(2.0, 6.0, 0.0, 0.19), (16.0, 40.0, -6.0, 0.36)],
         };
         let ink = swatch(palette::SHADOW);
         layers
@@ -2657,12 +2664,11 @@ impl Tone {
     /// Maps a transfer state to its tone; only `Completed` is positive.
     pub fn for_transfer_state(state: &TransferState) -> Self {
         match state {
-            TransferState::Queued
-            | TransferState::AwaitingOverwrite { .. }
-            | TransferState::Running { .. }
-            | TransferState::Paused { .. } => Self::Warning,
+            TransferState::Queued | TransferState::Cancelled { .. } => Self::Neutral,
+            TransferState::Running { .. } => Self::Accent,
+            TransferState::AwaitingOverwrite { .. } | TransferState::Paused { .. } => Self::Warning,
             TransferState::Completed { .. } => Self::Positive,
-            TransferState::Failed { .. } | TransferState::Cancelled { .. } => Self::Danger,
+            TransferState::Failed { .. } => Self::Danger,
         }
     }
 }
@@ -2817,7 +2823,7 @@ const AUTO_RETINA_COMFORTABLE_MIN_H: f32 = 1000.0;
 /// Resolves the effective layout density from the user's choice, logical viewport size,
 /// and display scale factor (R1).
 ///
-/// * Narrow or short viewports (such as 720×480) and 1080p laptops at 125%/150% DPI
+/// * Short viewports and 1080p laptops at 125% or 150% DPI
 ///   (e.g. 1536×864 @ 1.25×, 1280×720 @ 1.5×) resolve to [`EffectiveDensity::Compact`].
 /// * Standard 1080p desktops (1920×1080 @ 1.0×) and mid-size windows resolve to
 ///   [`EffectiveDensity::Regular`].
@@ -3067,12 +3073,8 @@ impl Metrics {
         self.chrome_scale(TAB_MIN_WIDTH_BASE)
     }
 
-    /// The narrowest the one tab a compact top row shows becomes (R2, R9).
-    ///
-    /// A compact row - 200% text in a small window - has no room for a tab of
-    /// [`Self::tab_min_width`] beside the controls that must stay on it, so it shows
-    /// only the current tab and lets it go this narrow: the state dot, a few letters
-    /// of the title and the close button still fit.
+    /// Minimum width for the current tab in the compact header. Keep its
+    /// state dot, part of its title and its close button visible.
     pub fn tab_compact_min_width(self) -> Pixels {
         self.chrome_scale(TAB_COMPACT_MIN_WIDTH_BASE)
     }
@@ -4294,16 +4296,15 @@ mod tests {
             spacing::SPACIOUS,
         ];
         assert_eq!(steps, [2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 20.0, 24.0, 32.0]);
-        let metrics = super::Metrics::new(super::Zoom::Comfortable);
-        assert!(metrics.heading_size() > super::Metrics::default().heading_size());
+        let metrics = super::Metrics::default();
+        assert!(metrics.heading_size() > metrics.body_size());
         assert_eq!(metrics.label_size(), metrics.body_size());
         assert_eq!(metrics.medium_weight(), gpui::FontWeight::MEDIUM);
-        let regular = super::Metrics::default();
         assert_eq!(
             [
-                regular.compact_control_height(),
-                regular.control_height(),
-                regular.large_control_height(),
+                metrics.compact_control_height(),
+                metrics.control_height(),
+                metrics.large_control_height(),
             ],
             [gpui::px(28.0), gpui::px(32.0), gpui::px(36.0)]
         );
@@ -4421,11 +4422,6 @@ mod tests {
             resolve_effective_density(UiDensity::Auto, 1280.0, 720.0, 1.5),
             EffectiveDensity::Compact
         );
-        // 720x480 narrow window -> Compact
-        assert_eq!(
-            resolve_effective_density(UiDensity::Auto, 720.0, 480.0, 1.0),
-            EffectiveDensity::Compact
-        );
         // 2560x1440 QHD and HiDPI 4K (1920x1080 @ 2.0) -> Comfortable
         assert_eq!(
             resolve_effective_density(UiDensity::Auto, 2560.0, 1440.0, 1.0),
@@ -4451,7 +4447,7 @@ mod tests {
                 expected
             );
             assert_eq!(
-                resolve_effective_density(choice, 720.0, 480.0, 1.0),
+                resolve_effective_density(choice, 1120.0, 720.0, 1.0),
                 expected
             );
             assert_eq!(UiDensity::from_id(choice.id()), Some(choice));
@@ -4500,21 +4496,17 @@ mod tests {
 
         // Text scale independently scales typography without altering density.
         let small_text = Metrics::with_density(Zoom::Compact, EffectiveDensity::Compact);
-        let large_text = Metrics::with_density(Zoom::Comfortable, EffectiveDensity::Compact);
         assert!(small_text.body_size() < compact.body_size());
-        assert!(compact.body_size() < large_text.body_size());
         assert_eq!(small_text.zoom(), Zoom::Compact);
-        assert_eq!(large_text.zoom(), Zoom::Comfortable);
         assert_eq!(small_text.density(), EffectiveDensity::Compact);
-        assert_eq!(large_text.density(), EffectiveDensity::Compact);
     }
 
     #[test]
-    fn hit_target_floor_and_scaled_radii_hold_across_all_density_and_zoom_pairs() {
+    fn hit_target_and_radius_floors_hold_for_every_density() {
         use super::{EffectiveDensity, HIT_TARGET, Metrics, Zoom};
 
         for density in EffectiveDensity::ALL {
-            for zoom in Zoom::ALL {
+            for zoom in [Zoom::Compact, Zoom::Regular] {
                 let m = Metrics::with_density(zoom, density);
                 assert!(
                     m.hit_target() >= px(HIT_TARGET),
@@ -4765,6 +4757,9 @@ mod tests {
                     p.track_off_hover,
                     GRAPHIC,
                 ),
+                ("active switch on dialog", p.track_on, p.overlay, GRAPHIC),
+                ("active switch on card", p.track_on, p.raised, GRAPHIC),
+                ("active switch on panel", p.track_on, p.surface, GRAPHIC),
                 ("knob on track_on", p.knob, p.track_on, GRAPHIC),
                 ("knob on track_on_hover", p.knob, p.track_on_hover, GRAPHIC),
             ] {

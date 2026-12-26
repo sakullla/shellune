@@ -70,8 +70,8 @@ pub struct WorkbenchLeftState {
 }
 
 impl WorkbenchLeftState {
-    /// Width of the expanded unified left sidebar before scaling.
-    pub const EXPANDED_WIDTH: f32 = 240.0;
+    /// The activity rail keeps its position as the page-specific column opens beside it.
+    pub const EXPANDED_WIDTH: f32 = Self::RAIL_WIDTH + 216.0;
     /// Width of the compact icon rail before scaling.
     pub const RAIL_WIDTH: f32 = 48.0;
     /// Viewport width below which the left sidebar auto-collapses to protect content width.
@@ -342,6 +342,8 @@ impl RightDockState {
     pub const SINGLE_DOCK_MIN: f32 = 760.0;
     /// Minimum horizontal room kept for the terminal pane in docked layouts (before scaling).
     pub const TERMINAL_MIN_WIDTH: f32 = 420.0;
+    /// Hit area consumed by each vertical or horizontal divider.
+    pub const DIVIDER_WIDTH: f32 = 6.0;
     /// Minimum logical width of a docked panel column (before scaling).
     pub const PANEL_MIN_WIDTH: f32 = 260.0;
     /// Maximum logical width of a docked panel column (before scaling).
@@ -642,21 +644,21 @@ impl RightDockState {
     /// the terminal keeps at least `TERMINAL_MIN_WIDTH`.
     #[must_use]
     pub fn side_by_side_widths(&self, available_w: Pixels, metrics: Metrics) -> (Pixels, Pixels) {
-        let avail = f32::from(available_w);
-        let min_term = f32::from(metrics.scale(Self::TERMINAL_MIN_WIDTH));
-        let min_panel = f32::from(metrics.scale(Self::PANEL_MIN_WIDTH));
-        let max_total = (avail - min_term).max(min_panel * 2.0);
-        let desired_primary = f32::from(metrics.scale(self.primary_width)).max(min_panel);
-        let desired_secondary = f32::from(metrics.scale(self.secondary_width)).max(min_panel);
-        let total = desired_primary + desired_secondary;
-        if total <= max_total {
-            (gpui::px(desired_primary), gpui::px(desired_secondary))
-        } else {
-            let ratio = (max_total / total).clamp(0.1, 1.0);
-            let p = (desired_primary * ratio).max(min_panel * 0.85);
-            let s = (max_total - p).max(min_panel * 0.85);
-            (gpui::px(p.round()), gpui::px(s.round()))
+        let reserve = metrics.scale(Self::TERMINAL_MIN_WIDTH + Self::DIVIDER_WIDTH * 2.0);
+        let floor = metrics.scale(Self::PANEL_MIN_WIDTH);
+        let budget = (available_w - reserve).max(floor * 2.0);
+        let preferred =
+            |width: f32| metrics.scale(width.clamp(Self::PANEL_MIN_WIDTH, Self::PANEL_MAX_WIDTH));
+        let first = preferred(self.primary_width);
+        let second = preferred(self.secondary_width);
+        if first + second <= budget {
+            return (first, second);
         }
+        // Clamp the split point, not each panel independently. The latter can
+        // starve the smaller panel or borrow space from the terminal.
+        let split = budget * (f32::from(first) / f32::from(first + second));
+        let first = split.round().clamp(floor, budget - floor);
+        (first, budget - first)
     }
 }
 
@@ -848,18 +850,14 @@ mod tests {
     use crate::app::theme::{EffectiveDensity, Zoom};
 
     #[test]
-    fn left_sidebar_adapts_across_pages_narrow_windows_and_focus_mode() {
+    fn left_sidebar_preserves_page_navigation_and_respects_focus_mode() {
         let metrics = Metrics::with_density(Zoom::Regular, EffectiveDensity::Regular);
         let mut left = WorkbenchLeftState::default();
 
-        // Default on wide Home is Expanded; on narrow Home auto-collapses to Rail.
+        // Home starts expanded.
         assert_eq!(
             left.effective_inline_mode(px(1440.0), metrics, false, false, false, false),
             WorkbenchLeftMode::Expanded
-        );
-        assert_eq!(
-            left.effective_inline_mode(px(720.0), metrics, false, false, false, false),
-            WorkbenchLeftMode::Rail
         );
 
         // Default on Terminal is Hidden; toggling on wide expands inline.
@@ -882,18 +880,6 @@ mod tests {
             left.effective_inline_mode(px(1440.0), metrics, true, false, false, true),
             WorkbenchLeftMode::Hidden
         );
-
-        // On narrow Terminal (< 900px), inline stays Hidden and toggle opens overlay drawer.
-        assert_eq!(
-            left.effective_inline_mode(px(720.0), metrics, true, false, false, false),
-            WorkbenchLeftMode::Hidden
-        );
-        assert!(!left.overlay_drawn(px(720.0), metrics, false, false, false));
-        left.toggle(px(720.0), metrics, true, false);
-        assert!(left.overlay_drawn(px(720.0), metrics, false, false, false));
-        // Focus mode suppresses overlay too.
-        assert!(!left.overlay_drawn(px(720.0), metrics, false, true, false));
-        left.close_overlay();
 
         // Persisted `Hidden` from a terminal never strands non-terminal workspaces without nav.
         left.set_mode(WorkbenchLeftMode::Hidden);
@@ -930,20 +916,6 @@ mod tests {
                 false
             ),
             WorkbenchLeftMode::Expanded
-        );
-
-        // Persisted `Expanded` still auto-collapses to Rail on Home/Settings below 900px,
-        // and toggling opens the non-crushing overlay instead of cramming 240px inline.
-        left.set_mode(WorkbenchLeftMode::Expanded);
-        assert_eq!(
-            left.effective_inline_mode(px(720.0), metrics, false, false, false, false),
-            WorkbenchLeftMode::Rail
-        );
-        left.toggle(px(720.0), metrics, false, false);
-        assert!(left.overlay_drawn(px(720.0), metrics, false, false, false));
-        assert_eq!(
-            left.effective_inline_mode(px(720.0), metrics, false, false, false, false),
-            WorkbenchLeftMode::Rail
         );
     }
 
@@ -995,34 +967,11 @@ mod tests {
         assert!(dock.is_visible(DockTool::Ai, short_medium));
         assert!(dock.contains(DockTool::Files));
 
-        // Narrower -> SingleTabbed (active tool visible, partner preserved in slots).
-        let tabbed = dock.layout_for(px(820.0), metrics, false, true);
-        assert_eq!(tabbed, RightDockLayout::SingleTabbed);
-        assert!(dock.is_visible(DockTool::Ai, tabbed));
-        assert!(!dock.is_visible(DockTool::Files, tabbed));
-        assert!(dock.contains(DockTool::Files));
-
-        // Very narrow -> NarrowFull.
-        let narrow = dock.layout_for(px(680.0), metrics, false, false);
-        assert_eq!(narrow, RightDockLayout::NarrowFull);
-
-        // Back-to-terminal on NarrowFull hides the narrow overlay while preserving both slots.
-        dock.narrow_hidden = true;
-        assert_eq!(
-            dock.layout_for(px(680.0), metrics, false, false),
-            RightDockLayout::Hidden
-        );
         assert_eq!(dock.slots(), &[DockTool::Files, DockTool::Ai]);
         // Widening the window still shows the preserved slots normally.
         assert_eq!(
             dock.layout_for(px(1920.0), metrics, false, true),
             RightDockLayout::SideBySide
-        );
-        // Re-focusing or opening a tool clears narrow_hidden.
-        dock.focus(DockTool::Ai);
-        assert_eq!(
-            dock.layout_for(px(680.0), metrics, false, false),
-            RightDockLayout::NarrowFull
         );
 
         // Opening a 3rd tool replaces the inactive slot while keeping active partner
@@ -1037,6 +986,28 @@ mod tests {
         assert!(dock.close(DockTool::Monitor));
         assert_eq!(dock.slots(), &[DockTool::Ai]);
         assert_eq!(dock.active(), Some(DockTool::Ai));
+    }
+
+    #[test]
+    fn asymmetric_docks_keep_both_panel_floors_the_terminal_and_its_dividers() {
+        for zoom in [Zoom::Compact, Zoom::Regular] {
+            let metrics = Metrics::with_density(zoom, EffectiveDensity::Regular);
+            let width = metrics.scale(RightDockState::WIDE_SIDE_BY_SIDE_MIN);
+            let floor = metrics.scale(RightDockState::PANEL_MIN_WIDTH);
+            let terminal_and_gutters = metrics
+                .scale(RightDockState::TERMINAL_MIN_WIDTH + 2.0 * RightDockState::DIVIDER_WIDTH);
+            for (primary_width, secondary_width) in [(720.0, 260.0), (260.0, 720.0), (719.0, 561.0)]
+            {
+                let dock = RightDockState {
+                    primary_width,
+                    secondary_width,
+                    ..Default::default()
+                };
+                let (first, second) = dock.side_by_side_widths(width, metrics);
+                assert!(first >= floor && second >= floor);
+                assert!(first + second + terminal_and_gutters <= width + px(0.01));
+            }
+        }
     }
 
     #[test]

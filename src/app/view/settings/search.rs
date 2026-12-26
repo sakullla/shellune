@@ -26,157 +26,65 @@ fn title(locale: Locale) -> &'static str {
     }
 }
 
-fn matches(locale: Locale, query: &str) -> Vec<Item> {
-    let query = query.trim().to_lowercase();
-    Category::ALL
-        .into_iter()
-        .flat_map(Category::items)
-        .copied()
-        .filter(|item| {
-            let aliases = match (item, locale) {
-                (Item::Theme, Locale::Chinese) => {
-                    "主题 外观 深色 浅色 联动 预设 曜石黑 暖纸白 东京夜 摩卡 拿铁"
-                }
-                (Item::Theme, Locale::English) => {
-                    "theme appearance dark light preset obsidian warm paper tokyo night catppuccin mocha latte"
-                }
-                (Item::UiDensity, Locale::Chinese) => {
-                    "密度 界面密度 紧凑 标准 宽松 自动 缩放 dpi 适配 布局"
-                }
-                (Item::UiDensity, Locale::English) => {
-                    "density interface density compact regular comfortable auto dpi adaptive layout"
-                }
-                (Item::TextSize | Item::FontSize, Locale::Chinese) => "字号 字体 字体大小",
-                (Item::TextSize | Item::FontSize, Locale::English) => "font size text size",
-                (Item::TerminalPadding, Locale::Chinese) => {
-                    "终端 内边距 边距 留白 紧凑 标准 宽松 网格"
-                }
-                (Item::TerminalPadding, Locale::English) => {
-                    "terminal padding margin spacing compact regular relaxed grid"
-                }
-                (Item::FontFamily, Locale::Chinese) => {
-                    "字体 等宽 编程字体 本机字体 系统字体 nerd font cjk 回退"
-                }
-                (Item::FontFamily, Locale::English) => {
-                    "font family monospace nerd font cjk fallback installed system font"
-                }
-                (Item::FontLigatures, Locale::Chinese) => "连字 字体连字 排版 字体",
-                (Item::FontLigatures, Locale::English) => {
-                    "ligatures font ligatures typography -> != =>"
-                }
-                (Item::LineHeight, Locale::Chinese) => "行高 行距",
-                (Item::LineHeight, Locale::English) => "line height row spacing",
-                (Item::Cursor, Locale::Chinese) => "光标 闪烁 块状 竖线 下划线",
-                (Item::Cursor, Locale::English) => "cursor block beam underline blink",
-                (Item::Scrollback, Locale::Chinese) => "回滚 缓冲 历史 行数",
-                (Item::Scrollback, Locale::English) => "scrollback history buffer lines",
-                (Item::Clipboard, Locale::Chinese) => "划词 复制 剪贴板 右键 粘贴",
-                (Item::Clipboard, Locale::English) => "copy on select clipboard right click paste",
-                (Item::Highlight, Locale::Chinese) => {
-                    "高亮 自定义 关键词 正则 规则 颜色 导入 导出 语义色"
-                }
-                (Item::Highlight, Locale::English) => {
-                    "highlight custom keyword regex rules color import export"
-                }
-                (Item::ShellIntegration, Locale::Chinese) => {
-                    "集成 命令块 钩子 zsh bash fish powershell"
-                }
-                (Item::ShellIntegration, Locale::English) => {
-                    "integration command blocks hooks osc 133 zsh bash fish powershell"
-                }
-                (Item::ExternalEditor, Locale::Chinese) => {
-                    "编辑器 外部编辑器 打开 路径 文件 链接 vscode code"
-                }
-                (Item::ExternalEditor, Locale::English) => {
-                    "editor external editor open path file link vscode code"
-                }
-                (Item::CommandHistory, Locale::Chinese) => {
-                    "跨会话 命令历史 历史记录 浮层 面板 开关"
-                }
-                (Item::CommandHistory, Locale::English) => {
-                    "cross-session command history modal overlay browser toggle"
-                }
-                (Item::InlineHistorySuggestions, Locale::Chinese) => {
-                    "行内 幽灵 历史建议 历史补全 提示 长度 范围 最小 最大"
-                }
-                (Item::InlineHistorySuggestions, Locale::English) => {
-                    "inline ghost history suggestion suggestions completion hint length min max bounds"
-                }
-                (Item::PathCompletion, Locale::Chinese) => {
-                    "异步 路径补全 自动补全 弹窗 提示 目录 文件 sftp"
-                }
-                (Item::PathCompletion, Locale::English) => {
-                    "async path completion popup ghost folder file sftp"
-                }
-                (Item::SessionLogs, Locale::Chinese) => {
-                    "会话日志 日志 录制 目录 存储 路径 格式 纯文本 原始 ansi"
-                }
-                (Item::SessionLogs, Locale::English) => {
-                    "session log logs recording directory folder path format plain raw ansi"
-                }
-                (Item::Scheme, Locale::Chinese) => {
-                    "主题 配色 catppuccin tokyo night dracula nord solarized gruvbox"
-                }
-                (Item::Scheme, Locale::English) => {
-                    "theme palette catppuccin tokyo night dracula nord solarized gruvbox"
-                }
-                (Item::Policy, Locale::Chinese) => "保活 超时 自动重连 ssh 安全策略",
-                (Item::Policy, Locale::English) => {
-                    "keepalive timeout reconnect ssh security profile"
-                }
-                (Item::Monitor, Locale::Chinese) => {
-                    "监控 系统监控 远程监控 本地监控 资源 进程 端口 监听 容器 docker podman 服务 systemd 刷新间隔 采样 底栏 遥测 胶囊"
-                }
-                (Item::Monitor, Locale::English) => {
-                    "monitor system remote local monitoring resources cpu memory disk network processes ports listening containers docker podman services systemd refresh interval telemetry status bar pill"
-                }
-                (Item::Modules, Locale::Chinese) => "模块 运维手册 笔记 runbook ai 助手",
-                (Item::Modules, Locale::English) => "modules runbook runbooks notes ai assistant",
-                (Item::AiProviders, Locale::Chinese) => "ai 模型 提供方 api key",
-                (Item::AiRules, Locale::Chinese) => "ai 规则 提示词 快捷指令 斜杠",
-                (Item::AiProviders, Locale::English) => "ai model provider api key",
-                (Item::AiRules, Locale::English) => "ai rules prompt slash shortcuts",
-                (Item::ToolPermissions, Locale::Chinese) => {
-                    "权限 授权 审批 允许 拒绝 命令 列表 ai mcp 工具"
-                }
-                (Item::ToolPermissions, Locale::English) => {
-                    "permissions authorization approval allow deny list command ai mcp tool policy"
-                }
-                (Item::TerminalLinkage, Locale::Chinese) => {
-                    "终端 联动 失败 命令 解释 修复 遮蔽 脱敏 密钥 隐私 ai"
-                }
-                (Item::TerminalLinkage, Locale::English) => {
-                    "terminal linkage failed command explain fix redact secrets privacy ai"
-                }
-                (Item::McpServer, Locale::Chinese) => {
-                    "本地 mcp 服务器 回环 令牌 端口 stdio http 审计 claude cursor zed codex"
-                }
-                (Item::McpServer, Locale::English) => {
-                    "local mcp server loopback token port stdio http audit claude cursor zed codex"
-                }
-                (Item::ExternalMcp, Locale::Chinese) => {
-                    "外部 mcp 客户端 第三方 工具 服务 stdio streamable http 保险库"
-                }
-                (Item::ExternalMcp, Locale::English) => {
-                    "external mcp client clients servers third-party tools stdio streamable http vault"
-                }
-                (Item::Sync, Locale::Chinese) => "同步 webdav 云同步",
-                (Item::Sync, Locale::English) => "sync webdav cloud",
-                _ => "",
-            };
-            [
-                item.label(locale),
-                item.hint(locale),
-                item.category().label(locale),
-                aliases,
-            ]
-            .iter()
-            .any(|value| value.to_lowercase().contains(&query))
-        })
-        .collect()
+mod aliases;
+mod index;
+
+pub(super) use index::Hit;
+use index::Target;
+
+#[cfg(any(test, feature = "ui-capture"))]
+fn matches(_locale: Locale, query: &str) -> Vec<Item> {
+    index::find(query).into_iter().map(|hit| hit.item).collect()
 }
 
 impl ShelluneView {
+    fn settings_results_shown(ai_enabled: bool, query: &str) -> Vec<Hit> {
+        let mut results = index::find(query);
+        results.retain(|hit| !Self::settings_item_hidden_with(ai_enabled, hit.item));
+        results
+    }
+
+    /// Target an actual row, including a row far below the first item on a page.
+    /// Read the final content position first, then scroll on the next frame so
+    /// all anchors in this frame see the same offset.
+    pub(super) fn settings_search_row<E: Styled + ParentElement>(
+        &self,
+        row: E,
+        id: &'static str,
+    ) -> E {
+        if self.settings_nav.reveal_row.get() != Some(id) {
+            return row;
+        }
+        let pending = self.settings_nav.reveal_row.clone();
+        let scroll = self.settings_scroll.clone();
+        let pad = self.metrics().space(spacing::BASE);
+        row.relative().child(
+            gpui::canvas(
+                move |bounds, window, cx| {
+                    let viewport = scroll.bounds();
+                    if viewport.size.height <= px(0.0) {
+                        return;
+                    }
+                    let top = bounds.top() - viewport.top() - scroll.offset().y;
+                    let view = window.current_view();
+                    cx.defer(move |cx| {
+                        if pending.get() == Some(id) {
+                            pending.set(None);
+                            let offset = (top - pad).max(px(0.0));
+                            scroll.set_offset(gpui::point(px(0.0), -offset));
+                            cx.notify(view);
+                        }
+                    });
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(0.0)),
+        )
+    }
+
     pub(in crate::app::view) fn settings_target_focus(&self, id: &str) -> Option<FocusHandle> {
         self.settings_nav
             .control_focus
@@ -258,6 +166,7 @@ impl ShelluneView {
             window.focus(search.field.read(cx).focus_handle());
             return;
         }
+        self.settings_nav.search_target = None;
         let label = title(self.workspace.locale());
         let field = cx.new(|cx| {
             let mut field = TextField::new(label, cx);
@@ -314,7 +223,9 @@ impl ShelluneView {
         }
     }
 
-    fn choose_settings_result(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_settings_result(&mut self, hit: Hit, window: &mut Window, cx: &mut Context<Self>) {
+        let item = hit.item;
+        self.settings_nav.search_target = Some(hit);
         self.remember_ai_provider_editor_focus(window, cx);
         if self
             .ai_provider_editor
@@ -349,6 +260,22 @@ impl ShelluneView {
             .unwrap();
         self.settings_select_item(category, index, cx);
         self.settings_nav.highlighted_item = Some(item);
+        let detail = self
+            .settings_nav
+            .search_target
+            .take()
+            .filter(|hit| hit.item == item)
+            .and_then(|hit| hit.detail)
+            .filter(|_| match item {
+                Item::Monitor => self.monitor_prefs.is_enabled(),
+                Item::InlineHistorySuggestions => self.inline_history_suggestions_enabled(),
+                _ => true,
+            });
+        if let Some(row) = detail.and_then(|d| d.row) {
+            self.settings_pending_reveal.set(false);
+            self.settings_pending_reveal_item.set(None);
+            self.settings_nav.reveal_row.set(Some(row));
+        }
         // Text fields already own a focus handle. Buttons, steppers and segmented
         // choices attach this handle to their actual control when the page redraws.
         let control = |view: &mut Self, id| {
@@ -356,66 +283,97 @@ impl ShelluneView {
             view.settings_nav.control_focus = Some((id, handle.clone()));
             handle
         };
-        let handle = match item {
-            Item::Shortcuts => self.keys_search.read(cx).focus_handle().clone(),
-            Item::HostTrust => self.settings_trust_field_focus(cx),
-            Item::KeysAndPassword if !self.vault_locked() => self.security_search_focus(cx),
-            Item::Sync => self.settings_sync_url_focus(cx),
-            Item::Theme => control(self, "settings.theme"),
-            Item::Language => control(self, "settings.language"),
-            Item::UiDensity => control(self, "settings.density"),
-            Item::TextSize => control(self, "settings.zoom"),
-            Item::Motion => control(self, "settings.motion"),
-            Item::OsIcons => control(self, "settings.os_icons"),
-            Item::Scheme => control(self, "settings.scheme"),
-            Item::TerminalPadding => control(self, "settings.terminal.padding"),
-            Item::FontFamily => self.terminal_font_picker.primary_trigger_focus.clone(),
-            Item::FontLigatures => self.terminal_ligatures_focus.clone(),
-            Item::FontSize => control(self, "settings.font.more"),
-            Item::LineHeight => control(self, "settings.line_height.more"),
-            Item::Cursor => control(self, "settings.cursor.shape"),
-            Item::Scrollback => self
-                .terminal_scrollback_field
+        let handle = match detail.map(|detail| detail.target) {
+            Some(Target::Button(id)) => control(self, id),
+            Some(Target::Connection(field)) => self
+                .connection_fields
+                .get(field)
                 .read(cx)
                 .focus_handle()
                 .clone(),
-            Item::Clipboard => control(self, "settings.clipboard.copy_on_select"),
-            Item::DefaultShell => control(self, "settings.shell"),
-            Item::Highlight => control(self, "settings.highlight"),
-            Item::ShellIntegration => control(self, "settings.shell_integration"),
-            Item::ExternalEditor => self.external_editor_field.read(cx).focus_handle().clone(),
-            Item::CommandHistory => control(self, "settings.command_history"),
-            Item::InlineHistorySuggestions => control(self, "settings.inline_history_suggestions"),
-            Item::PathCompletion => control(self, "settings.path_completion"),
-            Item::SessionLogs => control(self, "settings.session_logs.format"),
-            Item::Triggers => self.automation_ui.global_focus(),
-            Item::Policy => control(self, "settings.keepalive"),
-            Item::Monitor => control(self, "settings.module.monitor"),
-            Item::KeysAndPassword => control(self, "security.locked.unlock"),
-            Item::Lock => control(self, "security.lock.biometric"),
-            Item::BellNotice => control(self, "settings.notice.bell"),
-            Item::FinishedNotice => control(self, "settings.notice.finished"),
-            Item::DesktopNotify => control(self, "settings.notify.program"),
-            Item::HostsFile => control(self, "settings.paths"),
-            Item::Import => control(self, "settings.import"),
-            Item::ExportBackup => control(self, "settings.backup.export"),
-            Item::ImportBackup => control(self, "settings.backup.import"),
-            Item::Modules => control(self, "settings.module.notes"),
-            Item::AiProviders => control(self, "settings.ai.add"),
-            Item::AiRules => self
-                .ai_panel
-                .settings_global_rule
-                .as_ref()
-                .map(|area| area.read(cx).focus_handle().clone())
-                .unwrap_or_else(|| self.ai_rule_entry_focus(0, cx)),
-            Item::ToolPermissions => {
-                control(self, super::super::tool_policy::TOOL_POLICY_FIRST_CONTROL)
-            }
-            Item::TerminalLinkage => control(self, "settings.ai.failure_hint"),
-            Item::McpServer => control(self, "settings.mcp.enabled"),
-            Item::ExternalMcp => control(self, "settings.ext_mcp.add"),
-            Item::Version => control(self, "status.version"),
-            Item::Update => control(self, "settings.update.auto"),
+            Some(Target::CjkFont) => self.terminal_font_picker.cjk_trigger_focus.clone(),
+            Some(Target::HistoryMin) => self
+                .history_bounds_min_field
+                .read(cx)
+                .focus_handle()
+                .clone(),
+            Some(Target::HistoryMax) => self
+                .history_bounds_max_field
+                .read(cx)
+                .focus_handle()
+                .clone(),
+            None => match item {
+                Item::Shortcuts => self.keys_search.read(cx).focus_handle().clone(),
+                Item::HostTrust => self.settings_trust_field_focus(cx),
+                Item::KeysAndPassword if !self.vault_locked() => self.security_search_focus(cx),
+                Item::Sync => self.settings_sync_url_focus(cx),
+                Item::Theme => control(self, "settings.theme"),
+                Item::Language => control(self, "settings.language"),
+                Item::UiDensity => control(self, "settings.density"),
+                Item::TextSize => control(self, "settings.zoom"),
+                Item::Motion => control(self, "settings.motion"),
+                Item::OsIcons => control(self, "settings.os_icons"),
+                Item::Scheme => control(self, "settings.scheme"),
+                Item::TerminalPadding => control(self, "settings.terminal.padding"),
+                Item::FontFamily => self.terminal_font_picker.primary_trigger_focus.clone(),
+                Item::FontLigatures => self.terminal_ligatures_focus.clone(),
+                Item::FontSize => control(self, "settings.font.more"),
+                Item::LineHeight => control(self, "settings.line_height.more"),
+                Item::Cursor => control(self, "settings.cursor.shape"),
+                Item::Scrollback => self
+                    .terminal_scrollback_field
+                    .read(cx)
+                    .focus_handle()
+                    .clone(),
+                Item::Clipboard => control(self, "settings.clipboard.copy_on_select"),
+                Item::DefaultShell => control(self, "settings.shell"),
+                Item::Highlight => control(self, "settings.highlight"),
+                Item::ShellIntegration => control(self, "settings.shell_integration"),
+                Item::ExternalEditor => self.external_editor_field.read(cx).focus_handle().clone(),
+                Item::CommandHistory => control(self, "settings.command_history"),
+                Item::InlineHistorySuggestions => {
+                    control(self, "settings.inline_history_suggestions")
+                }
+                Item::PathCompletion => control(self, "settings.path_completion"),
+                Item::SessionLogs => control(self, "settings.session_logs.format"),
+                Item::Triggers => self.automation_ui.global_focus(),
+                Item::Policy => {
+                    self.settings_nav.reveal_row.set(Some("keepalive"));
+                    control(self, "settings.keepalive")
+                }
+                Item::Monitor => control(self, "settings.module.monitor"),
+                Item::KeysAndPassword => control(self, "security.locked.unlock"),
+                Item::Lock => control(self, "security.lock.biometric"),
+                Item::BellNotice => control(self, "settings.notice.bell"),
+                Item::FinishedNotice => control(self, "settings.notice.finished"),
+                Item::DesktopNotify => control(self, "settings.notify.program"),
+                Item::HostsFile => control(self, "settings.paths"),
+                Item::Import => control(self, "settings.import"),
+                Item::ExportBackup => control(self, "settings.backup.export"),
+                Item::ImportBackup => control(self, "settings.backup.import"),
+                Item::Modules => control(self, "settings.module.notes"),
+                Item::AiProviders => control(self, "settings.ai.add"),
+                Item::AiRules => self
+                    .ai_panel
+                    .settings_global_rule
+                    .as_ref()
+                    .map(|area| area.read(cx).focus_handle().clone())
+                    .unwrap_or_else(|| self.ai_rule_entry_focus(0, cx)),
+                Item::ToolPermissions => {
+                    control(self, super::super::tool_policy::TOOL_POLICY_FIRST_CONTROL)
+                }
+                Item::TerminalLinkage => control(self, "settings.ai.failure_hint"),
+                Item::McpServer => control(self, "settings.mcp.enabled"),
+                Item::ExternalMcp => {
+                    if let Some(editor) = &self.ext_mcp.editor {
+                        editor.name.read(cx).focus_handle().clone()
+                    } else {
+                        control(self, "settings.ext_mcp.add")
+                    }
+                }
+                Item::Version => control(self, "status.version"),
+                Item::Update => control(self, "settings.update.auto"),
+            },
         };
         window.focus(&handle);
         cx.notify();
@@ -467,20 +425,34 @@ impl ShelluneView {
         if modifiers.modified() {
             return;
         }
-        let results = Self::settings_results_shown(
-            self.ai_enabled,
-            matches(self.workspace.locale(), search.field.read(cx).text()),
-        );
+        if !matches!(
+            stroke.key.as_str(),
+            "escape" | "up" | "down" | "pageup" | "pagedown" | "enter"
+        ) {
+            return;
+        }
+        let results = Self::settings_results_shown(self.ai_enabled, search.field.read(cx).text());
         let selected = search.selected.min(results.len().saturating_sub(1));
         match stroke.key.as_str() {
             "escape" => self.dismiss_settings_search(window, cx),
-            "up" | "down" => {
-                search.selected = if stroke.key == "up" {
-                    selected.saturating_sub(1)
+            "up" | "down" | "pageup" | "pagedown" => {
+                let distance = if matches!(stroke.key.as_str(), "pageup" | "pagedown") {
+                    search
+                        .scroll
+                        .bottom_item()
+                        .saturating_sub(search.scroll.top_item())
+                        .max(1)
                 } else {
-                    (selected + 1).min(results.len().saturating_sub(1))
+                    1
                 };
-                search.scroll.scroll_to_item(search.selected);
+                search.selected = if matches!(stroke.key.as_str(), "up" | "pageup") {
+                    selected.saturating_sub(distance)
+                } else {
+                    (selected + distance).min(results.len().saturating_sub(1))
+                };
+                if !results.is_empty() {
+                    search.scroll.scroll_to_item(search.selected);
+                }
                 cx.notify();
             }
             "enter" => {
@@ -505,13 +477,22 @@ impl ShelluneView {
         search
             .field
             .update(cx, |field, cx| field.set_placeholder(title(locale), cx));
-        let results = Self::settings_results_shown(
-            self.ai_enabled,
-            matches(locale, search.field.read(cx).text()),
-        );
-        let marked = search.selected.min(results.len().saturating_sub(1));
+        let results = Self::settings_results_shown(self.ai_enabled, search.field.read(cx).text());
+        let count = results.len();
+        let marked = search.selected.min(count.saturating_sub(1));
+        let summary = match locale {
+            Locale::Chinese => format!("共 {count} 项"),
+            Locale::English if count == 1 => "1 result".to_owned(),
+            Locale::English => format!("{count} results"),
+        };
+        let keys = match locale {
+            Locale::Chinese => "↑ ↓ 选择     Enter 定位     Esc 返回",
+            Locale::English => "↑ ↓ Choose     Enter Open     Esc Return",
+        };
+        let (_, width) = settings_container_widths(f32::from(self.viewport_width), metrics);
         let mut list = div()
             .id("settings.search.results")
+            .debug_selector(|| "settings.search.results".to_owned())
             .track_scroll(&search.scroll)
             .flex()
             .flex_col()
@@ -521,18 +502,57 @@ impl ShelluneView {
             .overflow_y_scroll()
             .gap(metrics.scale(spacing::HALF));
         if results.is_empty() {
+            let suggestion = match locale {
+                Locale::Chinese => "试试更短的中英文关键词，例如“终端 字体”或“SSH timeout”。",
+                Locale::English => {
+                    "Try a shorter name, such as “terminal font” or “SSH timeout”. Search works in English and Chinese."
+                }
+            };
             list = list.child(
-                components::form_hint(copy::ux_for(locale).picker_no_match, metrics)
-                    .debug_selector(|| "settings.search.empty".to_owned()),
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .py(metrics.space(spacing::LOOSE))
+                    .gap(metrics.space(spacing::TIGHT))
+                    .debug_selector(|| "settings.search.empty".to_owned())
+                    .child(components::form_label(
+                        copy::ux_for(locale).picker_no_match,
+                        metrics,
+                    ))
+                    .child(components::form_hint(suggestion, metrics)),
             );
         }
-        for (index, item) in results.into_iter().enumerate() {
+        for (index, hit) in results.into_iter().enumerate() {
+            let item = hit.item;
             let selected = index == marked;
-            let hint = item.hint(locale);
+            let label = hit
+                .detail
+                .map_or_else(|| item.label(locale), |detail| detail.label(locale));
+            let hint = match (item, hit.detail) {
+                (Item::Monitor, Some(_)) if !self.monitor_prefs.is_enabled() => match locale {
+                    Locale::Chinese => "监控已关闭。打开监控后可以调整此设置。",
+                    Locale::English => "Monitor is off. Turn it on to change this setting.",
+                },
+                (Item::InlineHistorySuggestions, Some(_))
+                    if !self.inline_history_suggestions_enabled() =>
+                {
+                    match locale {
+                        Locale::Chinese => "行内历史建议已关闭。开启后可以调整长度范围。",
+                        Locale::English => {
+                            "Inline suggestions are off. Turn them on to adjust the length range."
+                        }
+                    }
+                }
+                (_, Some(detail)) => detail.hint(item, locale),
+                _ => item.hint(locale),
+            };
             let hover_fill = theme::swatch(palette::SURFACE_HOVER);
             let row = div()
                 .id(("settings.search.result", index))
                 .debug_selector(move || format!("settings.search.result.{}", item.id()))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -542,12 +562,6 @@ impl ShelluneView {
                 .px(metrics.space(spacing::SNUG))
                 .py(metrics.space(spacing::TIGHT))
                 .rounded(metrics.radius_medium())
-                .border_1()
-                .border_color(if selected {
-                    theme::swatch(palette::ACCENT)
-                } else {
-                    theme::clear()
-                })
                 .bg(if selected {
                     theme::swatch(palette::ACCENT_TINT)
                 } else {
@@ -556,36 +570,36 @@ impl ShelluneView {
                 .cursor_pointer()
                 .when(!selected, |row| row.hover(move |s| s.bg(hover_fill)))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.choose_settings_result(item, window, cx)
+                    view.choose_settings_result(hit, window, cx)
                 }))
+                .child(crate::app::icons::icon(
+                    item.category().icon(),
+                    metrics.icon_size(),
+                    theme::swatch(if selected {
+                        palette::ACCENT_ON_TINT
+                    } else {
+                        palette::TEXT_MUTED
+                    }),
+                ))
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .flex_1()
                         .min_w_0()
-                        .gap(metrics.scale(spacing::SNUG))
-                        .child(crate::app::icons::icon(
-                            item.category().icon(),
-                            metrics.icon_size(),
-                            theme::swatch(if selected {
-                                palette::ACCENT_ON_TINT
-                            } else {
-                                palette::TEXT_MUTED
-                            }),
-                        ))
+                        .gap(metrics.space(spacing::HALF))
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .flex_1()
+                                .items_center()
+                                .justify_between()
+                                .gap(metrics.space(spacing::SNUG))
                                 .min_w_0()
-                                .gap(metrics.scale(spacing::HAIRLINE))
                                 .child(
                                     div()
-                                        .w_full()
+                                        .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .whitespace_normal()
                                         .text_size(metrics.label_size())
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::swatch(if selected {
@@ -593,26 +607,30 @@ impl ShelluneView {
                                         } else {
                                             palette::TEXT_PRIMARY
                                         }))
-                                        .child(item.label(locale)),
+                                        .child(label),
                                 )
-                                .when(!hint.is_empty(), |col| {
-                                    col.child(
+                                .when(label != item.category().label(locale), |row| {
+                                    row.child(
                                         div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .truncate()
+                                            .flex_none()
                                             .text_size(metrics.caption_size())
-                                            .text_color(theme::swatch(if selected {
-                                                palette::ACCENT_ON_TINT
-                                            } else {
-                                                palette::TEXT_MUTED
-                                            }))
-                                            .child(hint),
+                                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                            .child(item.category().label(locale)),
                                     )
                                 }),
-                        ),
-                )
-                .child(components::tag(item.category().label(locale), metrics));
+                        )
+                        .when(!hint.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                    .child(hint),
+                            )
+                        }),
+                );
             list = list.child(row);
         }
         Some(
@@ -630,22 +648,23 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CANVAS))
-                .px(metrics.scale(spacing::LOOSE))
-                .py(metrics.scale(spacing::LOOSE))
+                .px(metrics.space(spacing::LOOSE))
+                .py(metrics.space(spacing::BASE))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .w_full()
-                        .max_w(metrics.scale(SECTIONS_MAX_WIDTH))
+                        .max_w(width)
                         .mx_auto()
                         .min_w_0()
                         .min_h_0()
-                        .gap(metrics.scale(spacing::BASE))
+                        .gap(metrics.space(spacing::TIGHT))
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .gap(metrics.scale(spacing::TIGHT))
                                 .child(
@@ -672,7 +691,27 @@ impl ShelluneView {
                                     )),
                                 ),
                         )
-                        .child(list),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .px(metrics.space(spacing::HAIRLINE))
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .debug_selector(|| "settings.search.summary".to_owned())
+                                .child(summary)
+                                .child(keys),
+                        )
+                        .child(div().flex().flex_1().min_h_0().min_w_0().child(list).child(
+                            crate::app::scrollbar::bar(
+                                "settings.search.scrollbar",
+                                search.scroll.clone(),
+                            ),
+                        )),
                 ),
         )
     }
@@ -752,6 +791,259 @@ mod tests {
         assert!(matches(Locale::Chinese, "密度").contains(&Item::UiDensity));
         assert!(matches(Locale::English, "padding").contains(&Item::TerminalPadding));
         assert!(matches(Locale::Chinese, "内边距").contains(&Item::TerminalPadding));
+    }
+
+    #[test]
+    fn bilingual_search_combines_words_within_a_setting_and_prefers_titles() {
+        for (query, expected) in [
+            ("  SSH   保活  ", Item::Policy),
+            ("ssh 连接超时", Item::Policy),
+            ("Monitor · 容器", Item::Monitor),
+            ("mcp 外部", Item::ExternalMcp),
+            ("MCP 本地", Item::McpServer),
+            ("font 连字", Item::FontLigatures),
+            ("terminal 字体 cjk", Item::FontFamily),
+            ("line-height", Item::LineHeight),
+            ("SSH known_hosts", Item::HostTrust),
+            ("backup 还原", Item::ImportBackup),
+            ("hotkey", Item::Shortcuts),
+            ("webDAV 同步", Item::Sync),
+            ("服务", Item::Monitor),
+            ("主题", Item::Theme),
+        ] {
+            let hits = index::find(query);
+            assert_eq!(
+                hits.first().map(|h| h.item),
+                Some(expected),
+                "{query:?}: {hits:?}"
+            );
+            assert_eq!(hits.iter().filter(|h| h.item == expected).count(), 1);
+        }
+        assert!(index::find("podman catppuccin").is_empty());
+        assert_eq!(
+            matches(Locale::Chinese, "  "),
+            Category::ALL
+                .into_iter()
+                .flat_map(Category::items)
+                .copied()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn specific_controls_win_over_general_switches_in_either_word_order() {
+        for (query, target) in [
+            ("SSH 保活", Target::Button("settings.keepalive")),
+            (
+                "keepalive interval",
+                Target::Connection(ConnectionField::KeepaliveInterval),
+            ),
+            (
+                "保活 misses",
+                Target::Connection(ConnectionField::KeepaliveMisses),
+            ),
+            (
+                "misses 保活",
+                Target::Connection(ConnectionField::KeepaliveMisses),
+            ),
+            (
+                "reconnect delay",
+                Target::Button("settings.policy.auto_reconnect.delay"),
+            ),
+            (
+                "attempts reconnect",
+                Target::Button("settings.policy.auto_reconnect.attempts"),
+            ),
+            ("SSH profile", Target::Button("settings.policy.ssh_profile")),
+            (
+                "monitor refresh",
+                Target::Button("settings.module.monitor.interval.more"),
+            ),
+            (
+                "session log 文件夹",
+                Target::Button("settings.session_logs.choose"),
+            ),
+            ("terminal cjk", Target::CjkFont),
+        ] {
+            let hits = index::find(query);
+            assert_eq!(
+                hits.first().and_then(|hit| hit.detail).map(|d| d.target),
+                Some(target),
+                "{query:?}: {hits:?}"
+            );
+        }
+        let font = index::find("字体")
+            .into_iter()
+            .find(|hit| hit.item == Item::FontFamily)
+            .unwrap();
+        assert!(font.detail.is_none());
+    }
+
+    #[gpui::test]
+    async fn a_theme_search_focuses_the_preset_without_changing_appearance(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::appearance::preset_selector;
+        use crate::app::theme::UiThemePreset;
+
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(720.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let grid = cx.debug_bounds("settings.theme.presets").unwrap();
+        let tiles = UiThemePreset::ALL.map(|preset| {
+            let bounds = cx.debug_bounds(preset_selector(preset)).unwrap();
+            assert!(bounds.left() >= grid.left() && bounds.right() <= grid.right() + px(0.5));
+            assert!(bounds.top() >= grid.top() && bounds.bottom() <= grid.bottom() + px(0.5));
+            bounds
+        });
+        let (rows, remainder) = tiles.as_chunks::<3>();
+        assert!(remainder.is_empty());
+        for row in rows {
+            assert!(row.iter().all(|tile| tile.top() == row[0].top()));
+            assert!(row.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+        }
+        assert!(tiles[2].bottom() < tiles[3].top());
+
+        click(cx, "settings.search.open");
+        cx.simulate_input("曜石黑");
+        cx.run_until_parked();
+        for (key, preset) in [
+            ("enter", UiThemePreset::Obsidian),
+            ("right", UiThemePreset::WarmPaper),
+            ("left", UiThemePreset::Obsidian),
+        ] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                let v = view.read(app);
+                assert!(
+                    v.settings_target_focus(preset_selector(preset))
+                        .unwrap()
+                        .is_focused(window)
+                );
+                assert_eq!(v.ui_theme_preset, UiThemePreset::Default);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn a_search_reveals_the_matching_setting_inside_its_page(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(720.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::English);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        for (query, selector) in [
+            ("SSH 超时", "settings.policy.connect-timeout"),
+            ("monitor 服务", "settings.module.monitor.services"),
+            ("监控 interval", "settings.module.monitor.interval.more"),
+            ("right click 粘贴", "settings.clipboard.right_click"),
+        ] {
+            click(cx, "settings.search.open");
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            cx.update(|window, app| {
+                let v = view.read(app);
+                let focus = if selector == "settings.policy.connect-timeout" {
+                    v.connection_fields.timeout.read(app).focus_handle().clone()
+                } else {
+                    v.settings_target_focus(selector)
+                        .unwrap_or_else(|| panic!("{query} did not focus {selector}"))
+                };
+                assert!(focus.is_focused(window), "{query}: {selector}");
+            });
+            let control = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing {selector}"));
+            let clip = cx.debug_bounds("settings.scroll").unwrap();
+            assert!(
+                control.top() >= clip.top() && control.bottom() <= clip.bottom(),
+                "{query}: {selector} must be visible: {control:?} in {clip:?}"
+            );
+            if query == "监控 interval" {
+                let before = cx.update(|_, app| view.read(app).monitor_prefs.interval_secs());
+                cx.simulate_keystrokes("right");
+                cx.run_until_parked();
+                assert_eq!(
+                    cx.update(|_, app| view.read(app).monitor_prefs.interval_secs()),
+                    before + 1
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn search_pages_keep_selection_visible_and_inactive_modules_off(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+        cx.simulate_resize(size(px(1120.), px(720.)));
+        cx.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.workspace.set_locale(Locale::Chinese);
+                v.set_monitor_enabled_for_test(false, cx);
+                v.select(Destination::Settings, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        click(cx, "settings.search.open");
+        for key in ["pagedown", "pagedown", "down", "up", "pageup"] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            let (index, item) = cx.update(|_, app| {
+                let view = view.read(app);
+                let search = view.settings_nav.search.as_ref().unwrap();
+                let item =
+                    ShelluneView::settings_results_shown(view.ai_enabled, "")[search.selected].item;
+                (search.selected, item)
+            });
+            assert!(index > 0, "{key}: selection should have advanced");
+            let viewport = cx.debug_bounds("settings.search.results").unwrap();
+            let selector =
+                Box::leak(format!("settings.search.result.{}", item.id()).into_boxed_str());
+            let row = cx.debug_bounds(selector).unwrap();
+            assert!(
+                row.top() >= viewport.top() - px(0.5)
+                    && row.bottom() <= viewport.bottom() + px(0.5),
+                "{key}: {item:?} must remain visible: {row:?} in {viewport:?}"
+            );
+        }
+
+        cx.simulate_input("monitor docker");
+        cx.run_until_parked();
+        let selected = cx.debug_bounds("settings.search.result.monitor").unwrap();
+        let viewport = cx.debug_bounds("settings.search.results").unwrap();
+        assert!(selected.top() >= viewport.top() && selected.bottom() <= viewport.bottom());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            let view = view.read(app);
+            assert!(view.settings_nav.search.is_none());
+            assert!(!view.monitor_prefs.is_enabled());
+            assert!(
+                view.settings_target_focus("settings.module.monitor")
+                    .unwrap()
+                    .is_focused(window)
+            );
+        });
+        assert!(
+            cx.debug_bounds("settings.module.monitor.containers")
+                .is_none()
+        );
     }
 
     #[gpui::test]
@@ -872,29 +1164,20 @@ mod tests {
         cx.simulate_input("font");
         cx.run_until_parked();
         click(cx, "settings.search.result.text-size");
-        let zoom = cx.update(|window, app| {
+        cx.update(|window, app| {
             let v = view.read(app);
             assert!(
                 v.settings_target_focus("settings.zoom")
                     .unwrap()
                     .is_focused(window)
             );
-            v.workspace.zoom()
+            assert_eq!(v.workspace.zoom(), Zoom::Regular);
         });
-        cx.simulate_keystrokes(if zoom == Zoom::Comfortable {
-            "left"
-        } else {
-            "right"
-        });
-        cx.run_until_parked();
-        assert_ne!(cx.update(|_, app| view.read(app).workspace.zoom()), zoom);
 
-        // Resize to narrow Chinese + Comfortable and navigate via keyboard to the real font stepper.
-        cx.simulate_resize(size(px(720.), px(480.)));
+        // Navigate to the terminal font stepper using the Chinese search terms.
         cx.update(|_window, app| {
             view.update(app, |v, cx| {
                 v.workspace.set_locale(Locale::Chinese);
-                v.workspace.set_zoom(Zoom::Comfortable);
                 cx.notify();
             })
         });
@@ -911,7 +1194,21 @@ mod tests {
             cx.debug_bounds("settings.search.result.font-size")
                 .is_some()
         );
-        cx.simulate_keystrokes("down enter");
+        let results = matches(Locale::Chinese, "字体");
+        let font_size = results
+            .iter()
+            .position(|item| *item == Item::FontSize)
+            .unwrap();
+        assert_eq!(
+            results[0],
+            Item::FontFamily,
+            "an actual font title ranks before aliases"
+        );
+        assert!(font_size > 0);
+        for _ in 0..font_size {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),

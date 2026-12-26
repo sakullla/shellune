@@ -7,6 +7,12 @@ locale_table! {
     MenusRedesignUxStrings, ENGLISH_MENUS_REDESIGN_UX, CHINESE_MENUS_REDESIGN_UX {
         /// Tooltip of the launcher's less frequent ways to open something.
         launcher_more: "More", "更多";
+        pane_number: "Pane {index}", "窗格 {index}";
+        copy_disabled: "Select terminal text to copy.", "选中终端里的文字后可复制。";
+        paste_disabled: "No supported text or image is available to paste here.", "剪贴板里没有可在此粘贴的文本或图片。";
+        clear_screen_hint: "Clears this pane’s screen, scrollback and command blocks.", "清空此窗格的屏幕内容、回滚记录和命令块。";
+        clear_screen_disabled: "Return to the main terminal screen to clear it.", "返回终端主屏幕后可清空。";
+        transfer_disabled: "Upload requires an active session with no transfer in progress.", "上传需要已连接的会话，且没有正在进行的终端传输。";
         /// The submenu of the right-click menu with the ways to split the pane.
         split_submenu: "Split", "拆分";
         /// The submenu of the session menu about saved commands.

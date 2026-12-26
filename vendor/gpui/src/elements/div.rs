@@ -1369,6 +1369,9 @@ impl Element for Div {
             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
         }
         let content_size = if request_layout.child_layout_ids.is_empty() {
+            if let Some(handle) = self.interactivity.tracked_scroll_handle.as_ref() {
+                handle.0.borrow_mut().child_bounds.clear();
+            }
             bounds.size
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut state = scroll_handle.0.borrow_mut();
@@ -1392,10 +1395,6 @@ impl Element for Div {
             }
             (child_max - child_min).into()
         };
-
-        if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
-            scroll_handle.scroll_to_active_item();
-        }
 
         self.interactivity.prepaint(
             global_id,
@@ -1732,8 +1731,12 @@ impl Interactivity {
                 .tracked_scroll_handle
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
-            if let Some(mut scroll_handle_state) = tracked_scroll_handle.as_deref_mut() {
+            if let Some(scroll_handle_state) = tracked_scroll_handle.as_deref_mut() {
+                // Child bounds and viewport must belong to the same frame. In particular,
+                // the previous frame has no overflow axes on the first render.
+                scroll_handle_state.bounds = bounds;
                 scroll_handle_state.overflow = style.overflow;
+                ScrollHandle::scroll_to_active_item(scroll_handle_state);
                 scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
             }
 
@@ -1763,7 +1766,6 @@ impl Interactivity {
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
-                scroll_handle_state.bounds = bounds;
             }
             self.scroll_max.set(scroll_max);
 
@@ -1819,7 +1821,7 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
                 if let Some(focus_handle) = &self.tracked_focus_handle {
-                    window.next_frame.tab_stops.insert(focus_handle);
+                    window.next_frame.tab_stops.insert_at(focus_handle, bounds);
                 }
 
                 window.with_element_opacity(style.opacity, |window| {
@@ -3177,9 +3179,7 @@ impl ScrollHandle {
     /// Scrolls the minimal amount to either ensure that the child is
     /// fully visible or the top element of the view depends on the
     /// scroll strategy
-    fn scroll_to_active_item(&self) {
-        let mut state = self.0.borrow_mut();
-
+    fn scroll_to_active_item(state: &mut ScrollHandleState) {
         let Some(active_item) = state.active_item else {
             return;
         };

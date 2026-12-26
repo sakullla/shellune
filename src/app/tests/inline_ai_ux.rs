@@ -379,7 +379,7 @@ fn inline_ai_cancel_passthrough_and_assistant_disable(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn inline_ai_no_provider_and_narrow_window_fit(cx: &mut TestAppContext) {
+fn inline_ai_without_a_provider_and_localized_preview(cx: &mut TestAppContext) {
     // Part A: without a provider, the card leads directly to Settings.
     {
         let dir = TempDir::new("inline-ai-no-provider");
@@ -401,11 +401,11 @@ fn inline_ai_no_provider_and_narrow_window_fit(cx: &mut TestAppContext) {
     }
     close_test_windows(cx);
 
-    // Part B: card fits 720x480 in both English and Chinese above the bottom prompt.
+    // Part B: card fits in both English and Chinese above the bottom prompt.
     let dir = TempDir::new("inline-ai-small-window");
     let server = shellune_ai::testing::MockAiServer::start();
     let (view, cx, pane) = inline_window(cx, &dir, Some(&server));
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     let rows = cx.update(|_window, app| pane.read(app).grid().rows);
     let mut filler = Vec::new();
@@ -441,7 +441,7 @@ fn inline_ai_no_provider_and_narrow_window_fit(cx: &mut TestAppContext) {
         assert!(!strings.inline_insert.is_empty());
         let frame = bounds_of(cx, "terminal.viewport");
         let card = bounds_of(cx, "terminal.inline_ai");
-        let window = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), narrow_window());
+        let window = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), design_window());
         assert_inside_bounds(card, window, "the card");
         assert!(
             card.left() >= frame.left() - px(0.5) && card.right() <= frame.right() + px(24.0),

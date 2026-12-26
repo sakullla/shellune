@@ -1374,13 +1374,31 @@ impl Workspace {
         &self.transfers
     }
 
-    /// Replaces the transfer list with what the transfer view really holds.
-    ///
-    /// The items come from the same queue the panel reads, so the page cannot show a
-    /// task the panel does not have, and a completed transfer is listed as completed on
-    /// both.
-    pub fn replace_transfers(&mut self, items: Vec<Transfer>) {
-        self.transfers.replace(SectionStatus::Ready, items);
+    /// Mirrors the worker queue newest first. Progress ticks usually change a single
+    /// row, so retain the paths and checkpoints of every unchanged history item.
+    pub fn sync_transfers(&mut self, oldest_first: &[Transfer]) {
+        let section = &mut self.transfers;
+        section.status = SectionStatus::Ready;
+        let rows = &mut section.items;
+        if let Some(added) = oldest_first.len().checked_sub(rows.len())
+            && rows
+                .iter()
+                .rev()
+                .zip(oldest_first)
+                .all(|(old, new)| old.id() == new.id())
+        {
+            for (old, new) in rows.iter_mut().rev().zip(oldest_first) {
+                if old != new {
+                    old.clone_from(new);
+                }
+            }
+            if added > 0 {
+                rows.splice(0..0, oldest_first.iter().rev().take(added).cloned());
+            }
+        } else {
+            rows.clear();
+            rows.extend(oldest_first.iter().rev().cloned());
+        }
     }
 
     /// Saved forwarding rules. Replacing the list does not start a listener.

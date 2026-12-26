@@ -41,6 +41,7 @@ use crate::app::copy;
 use crate::app::hosts::{
     IMPORT_ROW_LIMIT, ImportSource, client_import_message, import_credential_missing,
 };
+use crate::app::icons::{self, Icon};
 use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::workspace::SectionStatus;
@@ -62,9 +63,8 @@ pub(super) struct ImportControls {
     row_cursor: Option<usize>,
     /// The footer button the arrows point at, by its place among the buttons.
     action_cursor: Option<usize>,
-    /// Set when the arrows moved to a row, so the frame that draws it scrolls it into
-    /// view.
-    reveal: Rc<Cell<bool>>,
+    /// Reveal each new keyboard target once, without fighting manual scrolling.
+    revealed: Rc<Cell<Option<ImportFocus>>>,
     /// The dialog's scrolling body.
     scroll: ScrollHandle,
     /// A failure the next commit reports instead of writing, for the tests.
@@ -82,7 +82,7 @@ impl ImportControls {
             source_cursor: None,
             row_cursor: None,
             action_cursor: None,
-            reveal: Rc::new(Cell::new(false)),
+            revealed: Rc::new(Cell::new(None)),
             scroll: ScrollHandle::new(),
             #[cfg(test)]
             commit_fault: None,
@@ -94,6 +94,7 @@ impl ImportControls {
         self.source_cursor = None;
         self.row_cursor = None;
         self.action_cursor = None;
+        self.revealed.set(None);
     }
 
     /// Whether `handle` is one of the stops.
@@ -115,6 +116,15 @@ impl ImportControls {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportFocus {
+    Sources,
+    Path,
+    Template,
+    Search,
+    Row(usize),
+}
+
 /// One button of the import dialog's footer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImportAction {
@@ -127,9 +137,11 @@ enum ImportAction {
 /// How many skipped sessions the review names before it only counts the rest.
 const SKIPPED_SHOWN: usize = 12;
 
-/// The narrowest the review's search field gets before the row wraps its buttons
-/// under it, in logical pixels before zoom.
-pub(super) const SEARCH_MIN_WIDTH: f32 = 160.0;
+/// Reserve enough room to read the filter alongside the result count.
+const SEARCH_MIN_WIDTH: f32 = 160.0;
+
+type ImportRowRenderer<T> =
+    fn(&ShelluneView, usize, usize, &T, bool, &mut Context<ShelluneView>) -> Div;
 
 impl ShelluneView {
     /// The placeholder of the import's path field, for the panel's source.
@@ -194,8 +206,10 @@ impl ShelluneView {
         {
             return;
         }
-        self.import_controls.row_cursor = None;
-        self.import_controls.action_cursor = None;
+        self.import_controls.reset();
+        self.import_controls
+            .scroll
+            .set_offset(gpui::Point::default());
         self.rebuild_import_path_field(cx);
         let placeholder = self.import_search_placeholder();
         if let Some(search) = self.import_search.clone() {
@@ -432,6 +446,7 @@ impl ShelluneView {
         let keyed = self.import_controls.source.is_focused(window);
         let pointed = self.import_source_pointed();
         let mut track = components::segmented(metrics)
+            .flex_1()
             .track_focus(&self.import_controls.source)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 view.import_source_key(event, window, cx);
@@ -445,6 +460,9 @@ impl ShelluneView {
             let id = SharedString::from(selector.clone());
             track = track.child(
                 components::segment(label, source == current, metrics)
+                    .flex_grow()
+                    .justify_center()
+                    .px(metrics.space(spacing::NARROW))
                     .when(keyed && index == pointed, |segment| {
                         segment.border_color(theme::swatch(palette::ACCENT))
                     })
@@ -457,21 +475,13 @@ impl ShelluneView {
                     })),
             );
         }
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+        components::field_row(words.source_label, metrics)
+            .relative()
+            .when(keyed, |row| {
+                row.child(self.import_focus_anchor(ImportFocus::Sources))
+            })
             .w_full()
-            .min_w_0()
             .debug_selector(|| "hosts.import.sources".to_owned())
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(words.source_label),
-            )
             .child(track)
     }
 
@@ -487,6 +497,10 @@ impl ShelluneView {
             cx,
             |view, cx| view.copy_csv_template(cx),
         )
+        .relative()
+        .when(keyed, |button| {
+            button.child(self.import_focus_anchor(ImportFocus::Template))
+        })
         .track_focus(&self.import_controls.template)
         .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
             view.import_template_key(event, window, cx);
@@ -513,7 +527,6 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        let strings = self.strings();
         let words = copy::import_for(self.workspace.locale());
 
         if self.import.source() == ImportSource::Client(ImportClient::Csv) {
@@ -546,59 +559,11 @@ impl ShelluneView {
             );
         }
 
-        if let Some(error) = self.import.error() {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.scale(IMPORT_LINE_GAP))
-                    .debug_selector(|| "hosts.import.error".to_owned())
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(Tone::Danger.text())
-                            .child(strings.import_error_title),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(error.to_owned())),
-                    ),
-            );
-            if !self.import.keeps_preview() {
-                return card;
-            }
-        }
-
+        card = card.children(self.import_error_banner());
         let Some(review) = self.import.review() else {
             return card;
         };
         let preview = review.preview();
-
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT))
-                .debug_selector(|| "hosts.import.source".to_owned())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(strings.import_source_label),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(SharedString::from(preview.origin().to_owned())),
-                ),
-        );
 
         // What the source holds, before anything is chosen: the counts, the sessions
         // of a kind that is not imported, and the settings that do not come along.
@@ -621,11 +586,7 @@ impl ShelluneView {
             .gap(metrics.scale(IMPORT_LINE_GAP))
             .w_full()
             .debug_selector(|| "hosts.import.limits".to_owned())
-            .child(
-                div()
-                    .debug_selector(|| "hosts.import.counts".to_owned())
-                    .child(caption_line(counts, metrics)),
-            );
+            .child(self.import_summary(preview.origin().to_owned(), caption_line(counts, metrics)));
         if !preview.skipped().is_empty() {
             let mut skipped = div()
                 .flex()
@@ -674,65 +635,254 @@ impl ShelluneView {
         }
         card = card.child(summary);
 
-        // The search, the count, and the choice of every row at once.
-        let rows = self.import.matching_rows();
-        let mut search_row = div()
+        self.import_review_rows(
+            card,
+            self.import.matching_rows(),
+            review.rows().len(),
+            Self::client_import_row,
+            window,
+            cx,
+        )
+    }
+
+    /// A parse error has no preview. A failed write keeps the selections and
+    /// explains the transaction's actual outcome, including partial restores.
+    pub(super) fn import_error_banner(&self) -> Option<Div> {
+        let error = self.import.error()?;
+        let metrics = self.metrics();
+        Some(
+            components::banner(Tone::Danger, metrics)
+                .debug_selector(|| "hosts.import.error".to_owned())
+                .min_w_0()
+                .when(!self.import.keeps_preview(), |banner| {
+                    banner.child(
+                        div()
+                            .font_weight(metrics.title_weight())
+                            .text_color(Tone::Danger.text())
+                            .child(self.strings().import_error_title),
+                    )
+                })
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(SharedString::from(error.to_owned())),
+                ),
+        )
+    }
+
+    /// Name the actual source returned by the reader. The full origin remains
+    /// available even when the preview came from a registry or a folder.
+    pub(super) fn import_summary(&self, origin: String, counts: impl IntoElement) -> Div {
+        let metrics = self.metrics();
+        let name = std::path::Path::new(&origin)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&origin)
+            .to_owned();
+        div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(
+                div()
+                    .id("hosts.import.source")
+                    .debug_selector(|| "hosts.import.source".to_owned())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .tooltip(components::tooltip(origin))
+                    .child(
+                        icons::icon(
+                            if self.import.source().reads_folders() {
+                                Icon::FolderOpen
+                            } else {
+                                Icon::File
+                            },
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        )
+                        .flex_none(),
+                    )
+                    .child(div().flex_none().child(self.strings().import_source_label))
+                    .child(div().min_w_0().truncate().child(SharedString::from(name))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "hosts.import.counts".to_owned())
+                    .child(counts),
+            )
+    }
+
+    /// Both preview kinds retain file indices through filtering. Count only
+    /// rows the user can see, and offer to restore a filtered-out list.
+    pub(super) fn import_review_rows<T>(
+        &self,
+        mut card: Div,
+        rows: Vec<(usize, &T)>,
+        source_count: usize,
+        render_row: ImportRowRenderer<T>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let ux = copy::ux_for(self.workspace.locale());
+        let total = rows.len();
+        let drawn = total.min(IMPORT_ROW_LIMIT);
+        let mut search = div()
+            .flex()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .w_full()
+            .min_w_0()
             .debug_selector(|| "hosts.import.search".to_owned());
         if let Some(field) = &self.import_search {
-            search_row = search_row.child(
+            search = search.child(
                 div()
                     .flex_1()
                     .min_w(metrics.scale(SEARCH_MIN_WIDTH))
+                    .relative()
+                    .when(field.read(cx).focus_handle().is_focused(window), |row| {
+                        row.child(self.import_focus_anchor(ImportFocus::Search))
+                    })
                     .debug_selector(|| "hosts.import.search.field".to_owned())
                     .child(field.clone()),
             );
         }
-        search_row = search_row.child(
+        search = search.child(
             div()
                 .flex_none()
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
                 .debug_selector(|| "hosts.import.count".to_owned())
                 .child(SharedString::from(copy::fill(
-                    copy::ux_for(self.workspace.locale()).import_count,
+                    ux.import_count,
                     &[
-                        ("shown", &rows.len().to_string()),
-                        ("total", &review.rows().len().to_string()),
+                        ("shown", &drawn.to_string()),
+                        ("total", &source_count.to_string()),
                     ],
                 ))),
         );
-        card = card.child(self.import_choice_buttons(search_row, cx));
+        if total == 0 {
+            if source_count == 0 {
+                return card;
+            }
+            return card.child(search).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::SNUG))
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "hosts.import.search.empty".to_owned())
+                    .child(ux.picker_no_match)
+                    .child(
+                        components::compact_button(ux.clear_filter, Variant::Secondary, metrics)
+                            .id("hosts.import.search.clear")
+                            .debug_selector(|| "hosts.import.search.clear".to_owned())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(field) = &this.import_search {
+                                    field.update(cx, |field, cx| field.set_text("", cx));
+                                    window.focus(field.read(cx).focus_handle());
+                                }
+                                this.import_controls.row_cursor = None;
+                                this.import_controls
+                                    .scroll
+                                    .set_offset(gpui::Point::default());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
 
-        // The rows are one keyboard stop: the arrows point at a row, which is ringed,
-        // and Enter or Space chooses it or leaves it out (R4).
-        let total = rows.len();
-        let mut drawn = 0usize;
-        let (mut list, pointed, keyed) = self.import_row_list(total, window, cx);
-        for (position, (index, row)) in rows.into_iter().take(IMPORT_ROW_LIMIT).enumerate() {
-            let ringed = keyed && position == pointed;
-            list = list.child(self.client_import_row(index, position, row, ringed, cx));
-            drawn += 1;
-        }
-        if drawn > 0 {
-            card = card.child(list);
-        }
+        card = card.child(self.import_choice_buttons(search, cx));
         if total > drawn {
             card = card.child(
                 div()
                     .debug_selector(|| "hosts.import.limited".to_owned())
                     .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .text_color(theme::swatch(palette::WARNING))
                     .child(SharedString::from(copy::fill(
-                        copy::ux_for(self.workspace.locale()).import_row_limit,
+                        ux.import_row_limit,
                         &[("shown", &drawn.to_string()), ("total", &total.to_string())],
                     ))),
             );
         }
-        card
+        let (mut list, pointed, keyed) = self.import_row_list(total, window, cx);
+        for (position, (index, row)) in rows.into_iter().take(drawn).enumerate() {
+            list = list.child(render_row(
+                self,
+                index,
+                position,
+                row,
+                keyed && position == pointed,
+                cx,
+            ));
+        }
+        card.child(list)
+    }
+
+    /// Show the full host name and target on hover when a long address,
+    /// group, or identity path cannot fit beside the status indicators.
+    pub(super) fn import_row_target(
+        &self,
+        index: usize,
+        name: &str,
+        target: String,
+    ) -> gpui::Stateful<Div> {
+        let hint = format!("{name} · {target}");
+        components::stacked(name.to_owned(), target, self.metrics())
+            .flex_1()
+            .id(("hosts.import.target", index))
+            .debug_selector(move || format!("hosts.import.target.{index}"))
+            .tooltip(components::tooltip(hint))
+    }
+
+    /// These options affect the next connection and must stay readable even
+    /// if a path or target was too long for the row.
+    pub(super) fn import_ssh_options(&self, host: &shellune_storage::ImportedHost) -> Option<Div> {
+        use shellune_core::{SshSecurityProfile, X11Forwarding};
+        let strings = self.strings();
+        let mut details = Vec::new();
+        if let Some(mode) = host.x11() {
+            let value = match mode {
+                X11Forwarding::Off => strings.x11_off_label,
+                X11Forwarding::Restricted => strings.x11_restricted_label,
+                X11Forwarding::Trusted => strings.x11_trusted_label,
+            };
+            details.push(format!("{} · {value}", strings.x11_label));
+        }
+        if let Some(forward) = host.forward_agent() {
+            let value = if forward {
+                strings.agent_forward_on_label
+            } else {
+                strings.agent_forward_off_label
+            };
+            details.push(format!("{} · {value}", strings.agent_forward_label));
+        }
+        if let Some(profile) = host.security_profile() {
+            let security = copy::security_for(self.workspace.locale());
+            let label = match profile {
+                SshSecurityProfile::Modern => security.ssh_profile_modern,
+                SshSecurityProfile::StrictPostQuantum => security.ssh_profile_strict_pq,
+                SshSecurityProfile::LegacyCompat => security.ssh_profile_legacy,
+            };
+            details.push(format!("{} · {label}", security.ssh_profile_title));
+        }
+        (!details.is_empty()).then(|| {
+            caption_line(details.join("    "), self.metrics())
+                .debug_selector(|| "hosts.import.ssh_options".to_owned())
+        })
     }
 
     /// One session of another client: its checkbox, what it is, and every reason a
@@ -810,11 +960,7 @@ impl ShelluneView {
                     .items_center()
                     .justify_between()
                     .gap(metrics.scale(spacing::TIGHT))
-                    .child(div().min_w_0().child(components::stacked(
-                        candidate.name().to_owned(),
-                        detail,
-                        metrics,
-                    )))
+                    .child(self.import_row_target(index, candidate.name(), detail))
                     .child(chips),
             );
         if let Some(duplicate) = row.duplicate() {
@@ -861,7 +1007,7 @@ impl ShelluneView {
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(move || format!("hosts.import.row.{index}"));
-        self.ring_import_row(line, ringed, cx)
+        self.ring_import_row(line, ringed, position)
             .child(check)
             .child(body)
     }
@@ -870,26 +1016,32 @@ impl ShelluneView {
     pub(super) fn import_choice_buttons(&self, search_row: Div, cx: &mut Context<Self>) -> Div {
         let words = copy::import_for(self.workspace.locale());
         search_row
-            .child(self.text_button(
-                SharedString::from("hosts.import.select_all"),
-                words.select_all,
-                Variant::Ghost,
-                cx,
-                |view, cx| {
-                    view.import.select_all_rows(true);
-                    cx.notify();
-                },
-            ))
-            .child(self.text_button(
-                SharedString::from("hosts.import.select_none"),
-                words.select_none,
-                Variant::Ghost,
-                cx,
-                |view, cx| {
-                    view.import.select_all_rows(false);
-                    cx.notify();
-                },
-            ))
+            .child(
+                self.text_button(
+                    SharedString::from("hosts.import.select_all"),
+                    words.select_all,
+                    Variant::Ghost,
+                    cx,
+                    |view, cx| {
+                        view.import.select_all_rows(true);
+                        cx.notify();
+                    },
+                )
+                .tooltip(components::tooltip(words.all_rows_hint)),
+            )
+            .child(
+                self.text_button(
+                    SharedString::from("hosts.import.select_none"),
+                    words.select_none,
+                    Variant::Ghost,
+                    cx,
+                    |view, cx| {
+                        view.import.select_all_rows(false);
+                        cx.notify();
+                    },
+                )
+                .tooltip(components::tooltip(words.all_rows_hint)),
+            )
     }
 
     /// The list the rows are drawn into, which is the rows' keyboard stop, with the
@@ -964,54 +1116,100 @@ impl ShelluneView {
         }
     }
 
-    /// Marks a row the arrows point at while the rows hold the keys, and scrolls it into
-    /// view; any other row is returned as it is.
-    pub(super) fn ring_import_row(&self, line: Div, ringed: bool, cx: &mut Context<Self>) -> Div {
-        if !ringed {
-            return line;
-        }
-        let metrics = self.metrics();
-        // The row the arrows moved to is scrolled into view by the frame that draws it,
-        // so a long list can be walked without a pointer.
-        let reveal = self.import_controls.reveal.clone();
+    /// The keyboard can leave the bottom of a long file for the filter,
+    /// path or chooser. Reveal that control once, just like a newly focused row.
+    fn import_focus_anchor(&self, target: ImportFocus) -> impl IntoElement + use<> {
+        let revealed = self.import_controls.revealed.clone();
         let scroll = self.import_controls.scroll.clone();
-        let shell = cx.entity_id();
-        let margin = metrics.scale(spacing::TIGHT);
-        let reveal = canvas(
-            move |bounds, _window, cx| {
-                if !reveal.replace(false) {
+        let margin = self.metrics().space(spacing::TIGHT);
+        canvas(
+            move |bounds, window, _| {
+                let view = scroll.bounds();
+                if view.size.height <= px(0.) || revealed.replace(Some(target)) == Some(target) {
                     return;
                 }
-                let view = scroll.bounds();
-                let below = bounds.bottom() + margin - view.bottom();
-                let above = view.top() - (bounds.top() - margin);
                 let mut offset = scroll.offset();
-                if above > px(0.0) {
+                let above = view.top() - bounds.top() + margin;
+                let below = bounds.bottom() + margin - view.bottom();
+                if target == ImportFocus::Sources {
+                    offset.y = px(0.);
+                } else if above > px(0.) {
                     offset.y += above;
-                } else if below > px(0.0) {
-                    offset.y -= below.min(bounds.top() - margin - view.top());
+                } else if below > px(0.) {
+                    offset.y -= below.min(-above);
                 } else {
                     return;
                 }
-                scroll.set_offset(offset);
-                // The new offset is drawn by the next frame.
-                cx.defer(move |cx| cx.notify(shell));
+                offset.y = offset
+                    .y
+                    .clamp(-scroll.max_offset().height.max(px(0.)), px(0.));
+                if scroll.offset() != offset {
+                    scroll.set_offset(offset);
+                    window.refresh();
+                }
             },
-            |_bounds, (), _window, _cx| {},
+            |_, (), _, _| {},
         )
         .absolute()
-        .inset_0();
-        line.bg(theme::swatch(palette::SURFACE_SELECTED))
-            .border_l_2()
-            .border_color(theme::swatch(palette::ACCENT))
-            .child(reveal)
+        .inset_0()
     }
 
-    /// The footer of the dialog for another client: the way out, and the import of the
-    /// chosen rows with their count.
-    pub(super) fn client_import_actions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn import_path_anchor(&self) -> impl IntoElement + use<> {
+        self.import_focus_anchor(ImportFocus::Path)
+    }
+
+    /// Distinguish the keyboard cursor from checked rows.
+    pub(super) fn ring_import_row(&self, line: Div, ringed: bool, position: usize) -> Div {
+        line.when(ringed, |row| {
+            row.bg(theme::swatch(palette::SURFACE_SELECTED))
+                .border_l_2()
+                .border_color(theme::swatch(palette::ACCENT))
+                .child(self.import_focus_anchor(ImportFocus::Row(position)))
+        })
+    }
+
+    /// Keep the total selection explicit when filtering or the preview limit
+    /// hides selected rows. The transaction still uses the complete selection.
+    fn hidden_import_selection(&self, chosen: usize) -> usize {
+        let source_count = self.import.review().map_or_else(
+            || self.import.ssh_rows().len(),
+            |review| review.rows().len(),
+        );
+        if self.import.search().trim().is_empty() && source_count <= IMPORT_ROW_LIMIT {
+            return 0;
+        }
+        let drawn = self.import_drawn_rows();
+        let visible = if let Some(review) = self.import.review() {
+            drawn
+                .into_iter()
+                .filter(|&idx| review.rows()[idx].is_selected())
+                .count()
+        } else {
+            drawn
+                .into_iter()
+                .filter(|&idx| self.import.ssh_rows()[idx].is_chosen())
+                .count()
+        };
+        chosen.saturating_sub(visible)
+    }
+
+    fn submit_import_review(&mut self, cx: &mut Context<Self>) {
+        self.apply_import(cx);
+        if self.import.error().is_some() {
+            // A failed write leaves the preview in place. Make the error
+            // visible even if the last review row was at the bottom.
+            self.import_controls
+                .scroll
+                .set_offset(gpui::Point::default());
+        }
+    }
+
+    /// Keep the file result, retry selection and cancel action independent of
+    /// the scroll position. The keyboard and pointer use the same actions.
+    pub(super) fn import_actions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
+        let words = copy::import_for(self.workspace.locale());
         let cancel = self.ring_import_action(
             self.text_button(
                 SharedString::from("hosts.import.close"),
@@ -1024,40 +1222,77 @@ impl ShelluneView {
             window,
         );
         let mut actions = self.import_footer_stop(components::modal_footer(metrics), cx);
-        let review = self
-            .import
-            .review()
-            .filter(|_| self.import.error().is_none() || self.import.keeps_preview());
-        let Some(review) = review else {
+        if !self.import.keeps_preview() {
             return actions.child(cancel);
-        };
-        let chosen = review.selected_count();
+        }
+        let chosen = self.import.selected_count();
         if chosen > 0 {
+            let hidden = self.hidden_import_selection(chosen);
+            if hidden > 0 {
+                actions = actions.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .debug_selector(|| "hosts.import.hidden".to_owned())
+                        .text_size(metrics.caption_size())
+                        .text_color(Tone::Warning.text())
+                        .child(SharedString::from(copy::fill(
+                            words.hidden_chosen,
+                            &[("count", &hidden.to_string())],
+                        ))),
+                );
+            }
             return actions.child(cancel).child(self.ring_import_action(
                 self.text_button(
                     SharedString::from("hosts.import.apply"),
                     SharedString::from(format!("{} · {chosen}", strings.import_apply)),
                     Variant::Primary,
                     cx,
-                    |view, cx| view.apply_import(cx),
+                    |view, cx| view.submit_import_review(cx),
                 ),
                 true,
                 window,
             ));
         }
-        let reason = if review.preview().importable_count() > 0 {
-            copy::import_for(self.workspace.locale()).nothing_chosen
+        let reason = if let Some(preview) = self.import.preview() {
+            let all_saved = preview
+                .hosts()
+                .iter()
+                .zip(self.import.ssh_rows())
+                .filter(|(host, _)| host.is_importable())
+                .all(|(_, row)| {
+                    matches!(
+                        row.duplicate(),
+                        Some(Duplicate::Name { .. } | Duplicate::Endpoint { .. })
+                    )
+                });
+            if preview.importable_count() == 0 {
+                strings.import_nothing
+            } else if all_saved {
+                strings.import_all_saved
+            } else {
+                words.nothing_chosen
+            }
+        } else if self
+            .import
+            .review()
+            .is_some_and(|review| review.preview().importable_count() > 0)
+        {
+            words.nothing_chosen
         } else {
             strings.import_nothing
         };
-        actions = actions.child(
-            div()
-                .debug_selector(|| "hosts.import.nothing".to_owned())
-                .text_size(metrics.label_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(reason),
-        );
-        actions.child(cancel)
+        actions
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .debug_selector(|| "hosts.import.nothing".to_owned())
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(reason),
+            )
+            .child(cancel)
     }
 }
 
@@ -1143,7 +1378,9 @@ impl ShelluneView {
         if self.import.source() == ImportSource::Client(ImportClient::Csv) {
             stops.push(TabStop::Control(self.import_controls.template.clone()));
         }
-        if self.import.keeps_preview() {
+        if !self.import.ssh_rows().is_empty()
+            || self.import.review().is_some_and(|r| !r.rows().is_empty())
+        {
             if let Some(search) = &self.import_search {
                 stops.push(TabStop::Field(search.clone()));
             }
@@ -1248,6 +1485,7 @@ impl ShelluneView {
                 let handle = self.import_controls.source.clone();
                 self.leave_import_stop(&handle, back, window, cx);
             }
+            StopKey::Choose if event.is_held => {}
             StopKey::Choose => {
                 self.import_controls.source_cursor = None;
                 self.select_import_source(ImportSource::ALL[at], cx);
@@ -1276,7 +1514,9 @@ impl ShelluneView {
             }
             Some(StopKey::Choose) => {
                 cx.stop_propagation();
-                self.copy_csv_template(cx);
+                if !event.is_held {
+                    self.copy_csv_template(cx);
+                }
             }
             // A lone button has nothing for the arrows to point at.
             _ => {}
@@ -1295,6 +1535,9 @@ impl ShelluneView {
         if event.keystroke.key == "a" && modifiers.secondary() && !modifiers.alt && !modifiers.shift
         {
             cx.stop_propagation();
+            if event.is_held {
+                return;
+            }
             let every = self.import.every_row_chosen();
             self.import.select_all_rows(!every);
             cx.notify();
@@ -1315,6 +1558,7 @@ impl ShelluneView {
                 let handle = self.import_controls.rows.clone();
                 self.leave_import_stop(&handle, back, window, cx);
             }
+            StopKey::Choose if event.is_held => {}
             StopKey::Choose => {
                 if let Some(row) = rows.get(at) {
                     self.import.toggle_row(*row);
@@ -1324,7 +1568,6 @@ impl ShelluneView {
             }
             moving => {
                 self.import_controls.row_cursor = Some(moving.moved(at, rows.len()));
-                self.import_controls.reveal.set(true);
                 cx.notify();
             }
         }
@@ -1349,10 +1592,11 @@ impl ShelluneView {
                 let handle = self.import_controls.actions.clone();
                 self.leave_import_stop(&handle, back, window, cx);
             }
+            StopKey::Choose if event.is_held => {}
             StopKey::Choose => {
                 self.import_controls.action_cursor = None;
                 match actions.get(at) {
-                    Some(ImportAction::Apply) => self.apply_import(cx),
+                    Some(ImportAction::Apply) => self.submit_import_review(cx),
                     Some(ImportAction::Cancel) => self.close_import(cx),
                     None => {}
                 }

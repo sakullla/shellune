@@ -14,6 +14,8 @@ impl ShelluneView {
     }
 
     pub(super) fn reset_target_browser(&mut self, cx: &mut Context<Self>) {
+        self.batch.ui.invalid = None;
+        self.batch.ui.queue_after = None;
         self.batch_editor_scroll = gpui::ScrollHandle::new();
         self.batch_editor_reveal.take();
         self.batch_target_search
@@ -89,8 +91,7 @@ impl ShelluneView {
             "enter" if !reviewing => 0,
             _ => return false,
         };
-        let compact = !self.batch_targets_expanded
-            && window.viewport_size().width < self.metrics().scale(TWO_COLUMN_MIN_WIDTH);
+        let compact = !self.batch_targets_expanded && !self.batch_has_columns();
         let visible = self
             .batch
             .visible_targets(if compact { "" } else { field.text() });
@@ -144,7 +145,7 @@ impl ShelluneView {
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .debug_selector(|| "batch.targets".into())
                 .child(components::section_label(ux.batch_targets_section, metrics))
                 .child(
@@ -167,7 +168,7 @@ impl ShelluneView {
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .min_w_0()
             .debug_selector(|| "batch.targets".to_owned())
             .child(
@@ -179,7 +180,7 @@ impl ShelluneView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .child(components::section_label(ux.batch_targets_section, metrics))
                             .child(
                                 components::badge(count, Tone::Accent, metrics)
@@ -336,8 +337,8 @@ impl ShelluneView {
                                 .cursor_pointer()
                                 .debug_selector(move || format!("batch.targets.row.{index}"))
                                 .h(row_height)
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .px(metrics.scale(spacing::TIGHT))
+                                .gap(metrics.space(spacing::TIGHT))
+                                .px(metrics.space(spacing::TIGHT))
                                 .rounded(px(radius::SMALL))
                                 .when(cursor == Some(index), |el| {
                                     el.bg(theme::swatch(palette::ACCENT_TINT))

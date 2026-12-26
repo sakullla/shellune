@@ -6,6 +6,10 @@ use super::Locale;
 locale_table! {
     /// Strings of the tab strip and the split pane heads.
     TabsPanesUxStrings, ENGLISH_TABS_PANES_UX, CHINESE_TABS_PANES_UX {
+        clear_filter: "Clear search", "清空搜索";
+        no_tabs: "No open tabs", "暂无打开的标签";
+        switch: "Switch", "切换";
+        rename: "Rename", "重命名";
         /// What hovering a background tab's bell dot says.
         tab_mark_bell_tip:
             "A bell rang in this tab. Open the tab to clear the mark.",
@@ -21,6 +25,7 @@ locale_table! {
         tab_panes_separator: ", ", "、";
         /// How many panes a split tab holds, beside its name in the list of every tab:
         /// `{count}` is the number of panes.
+        matched_pane: "Pane {slot} of {count}", "窗格 {slot} / {count}";
         tab_list_panes: "{count} panes", "{count} 个窗格";
     }
 }

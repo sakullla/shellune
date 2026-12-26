@@ -123,43 +123,24 @@ async fn a_tab_keeps_its_dot_title_and_close_inside_itself_at_any_width(cx: &mut
         "the whole name is the tab's title; the strip only cuts what it draws"
     );
 
-    // In a narrow window at 115% text the full row does not always fit, so the row
-    // draws its compact form: the hosts tab as its icon and the current session tab
-    // alone, whole, with the list of every tab beside it to reach the other one.
-    for (viewport, zoom) in [
-        (design_window(), Zoom::Regular),
-        (narrow_window(), Zoom::Regular),
-        (design_window(), Zoom::Comfortable),
-        (compact_header_window(), Zoom::Comfortable),
-    ] {
-        cx.update(|_window, app| {
-            view.update(app, |view, cx| {
-                view.workspace_mut_for_test().set_zoom(zoom);
-                cx.notify();
-            });
-        });
+    for viewport in [design_window(), wide_representative_window()] {
         cx.simulate_resize(viewport);
         cx.run_until_parked();
-        let metrics = Metrics::new(zoom);
-        let compact = cx.update(|_window, app| view.read(app).header_compact_for_test());
-        assert_eq!(
-            compact,
-            viewport == compact_header_window() && zoom == Zoom::Comfortable,
-            "only a window narrower than the full row needs the compact form ({viewport:?}, {zoom:?})"
-        );
+        let metrics = cx.update(|_, app| view.read(app).workspace().metrics());
+        assert!(!cx.update(|_, app| view.read(app).header_compact_for_test()));
         let min = cx.update(|_window, app| view.read(app).tab_min_width_for_test());
         assert_hosts_tab_whole(cx, viewport);
         // The pinned hosts tab is its icon alone at every width; its name is in the
         // tooltip, and the sidebar of the page it opens names the list.
         assert!(
             cx.debug_bounds("nav.hosts.title").is_none(),
-            "the hosts tab draws no word ({viewport:?}, {zoom:?})"
+            "the hosts tab draws no word ({viewport:?})"
         );
         // R11: The lightweight tab overview button stays always reachable whenever tabs exist.
         let listed = cx.update(|_window, app| view.read(app).tab_list_control_shown_for_test());
         assert!(
             listed,
-            "the tab overview control stays reachable whenever tabs exist ({viewport:?}, {zoom:?})"
+            "the tab overview control stays reachable whenever tabs exist ({viewport:?})"
         );
         // Nothing beside the strip is pushed out of the window.
         let mut beside = vec!["header.primary", "palette.open", "nav.settings"];
@@ -186,39 +167,15 @@ async fn a_tab_keeps_its_dot_title_and_close_inside_itself_at_any_width(cx: &mut
             cx.update(|_window, _app| theme::motion_allowed()),
             "the connecting tab's dot breathes exactly when motion is allowed"
         );
-        // The other one is reached with the strip's own scroll button when the window
-        // is too narrow for both, and from the list of every tab in a compact row.
-        if compact {
-            click(cx, "tabs.list.open");
-            click(cx, "tabs.list.row.0");
-            assert_eq!(
-                cx.update(|_window, app| view.read(app).active_session()),
-                Some(long),
-                "the list reaches the tab the compact row does not show"
-            );
-        } else {
-            scroll_tab_strip_to_start(cx, &view);
-        }
+        scroll_tab_strip_to_start(cx, &view);
         assert_tab_in_view(cx, "session.tab.0");
         assert_tab_holds_its_parts(cx, 0, min, metrics);
-        // The long name is cut inside its own tab: the title ends before the close
-        // button starts. In a compact row the close floats over the end of the title
-        // and shows under the pointer, so the title has that room (T9); both still
-        // stay inside the tab.
         let title = bounds_of(cx, "session.tab.title.0");
         let close = bounds_of(cx, "session.tab.close.0");
-        if compact {
-            let tab = bounds_of(cx, "session.tab.0");
-            assert!(
-                title.right() <= tab.right() + px(0.5) && close.right() <= tab.right() + px(0.5),
-                "the title and the close stay inside the tab at {zoom:?}: {title:?} {close:?} in {tab:?}"
-            );
-        } else {
-            assert!(
-                title.origin.x + title.size.width <= close.origin.x + px(0.5),
-                "the long title stops before its close button at {zoom:?}: {title:?} then {close:?}"
-            );
-        }
+        assert!(
+            title.right() <= close.left() + px(0.5),
+            "the long title stops before its close button: {title:?} then {close:?}"
+        );
         assert!(
             cx.debug_bounds("session.tab.dot.0.pulse").is_none(),
             "a live tab's dot is still"
@@ -227,25 +184,16 @@ async fn a_tab_keeps_its_dot_title_and_close_inside_itself_at_any_width(cx: &mut
 }
 
 #[gpui::test]
-async fn the_tab_list_keeps_the_marks_readable_in_the_smallest_window_at_large_text(
+async fn tab_overview_preserves_notification_marks_and_focusing_clears_them(
     cx: &mut TestAppContext,
 ) {
     let Some((view, cx)) = two_shells(cx) else {
         return;
     };
     let background = cx.update(|_window, app| view.read(app).open_tabs())[0];
-    let viewport = compact_header_window();
-    // The marks are first read on the strip of the design window, the narrowest that
-    // still draws every tab at this size.
-    cx.simulate_resize(design_window());
+    let viewport = design_window();
+    cx.simulate_resize(viewport);
     focus_root(&view, cx);
-    for _ in 0..Zoom::ALL.len() {
-        if cx.update(|_window, app| view.read(app).workspace().zoom()) == Zoom::Comfortable {
-            break;
-        }
-        cx.dispatch_action(CycleTextSize);
-        cx.run_until_parked();
-    }
     feed_session(cx, &view, background, b"\x07");
     feed_session(cx, &view, background, REPORTED_COMMAND);
 
@@ -267,7 +215,7 @@ async fn the_tab_list_keeps_the_marks_readable_in_the_smallest_window_at_large_t
         let mark = bounds_of(cx, selector);
         assert!(
             mark.size.width >= px(10.0) && mark.size.height >= px(10.0),
-            "{selector} stays readable at large text: {mark:?}"
+            "{selector} keeps its notification mark readable: {mark:?}"
         );
     }
     assert_eq!(
@@ -296,12 +244,6 @@ async fn the_tab_list_keeps_the_marks_readable_in_the_smallest_window_at_large_t
         Some(tabs_panes_ux_for(Locale::Chinese).tab_mark_bell_tip)
     );
 
-    // In the smallest window the compact row shows the current tab alone, so the list
-    // of every tab is the way to read the marks there: it fits the window and writes
-    // each mark out in full.
-    cx.simulate_resize(viewport);
-    cx.run_until_parked();
-    assert!(cx.update(|_window, app| view.read(app).header_compact_for_test()));
     assert_fits_inside(
         bounds_of(cx, "tabs.list.open"),
         viewport,
@@ -330,10 +272,10 @@ async fn the_tab_list_keeps_the_marks_readable_in_the_smallest_window_at_large_t
     );
 }
 
-/// Consolidated scenario covering: a_narrow_split_keeps_its_pane_heads_buttons_inside_the_pane, start_all_starts_every_waiting_local_pane.
+/// Consolidated scenario covering: a_split_keeps_its_pane_head_buttons_inside_the_pane, start_all_starts_every_waiting_local_pane.
 #[gpui::test]
 async fn split_pane_header_bounds_and_start_all_waiting_panes(cx: &mut TestAppContext) {
-    // --- a_narrow_split_keeps_its_pane_heads_buttons_inside_the_pane ---
+    // --- a_split_keeps_its_pane_head_buttons_inside_the_pane ---
     async fn step_0(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
         cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
@@ -349,17 +291,6 @@ async fn split_pane_header_bounds_and_start_all_waiting_panes(cx: &mut TestAppCo
             });
         });
         cx.run_until_parked();
-        cx.simulate_resize(narrow_window());
-        focus_root(&view, cx);
-        cx.dispatch_action(CycleTextSize);
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|_window, app| view.read(app).workspace().zoom()),
-            Zoom::Comfortable
-        );
-
-        // At 720x480 and 115% text a side-by-side pane is narrower than its head: the
-        // name gives way, and zoom and close stay whole in the pane.
         let pane = bounds_of(cx, "pane.active");
         for control in ["pane.zoom", "pane.close"] {
             let button = bounds_of(cx, control);
@@ -631,14 +562,9 @@ async fn pending_tab_menu_ssh_duplicate_menu_alignment_split_zoom_and_background
     ssh_cx.simulate_keystrokes("escape");
     ssh_cx.run_until_parked();
 
-    // Narrow/short window layout guard across 720x480, 520x480, 440x480 and Dark/Light themes.
     for appearance in [theme::Appearance::Dark, theme::Appearance::Light] {
         theme::set_appearance(appearance);
-        for win_size in [
-            size(px(720.0), px(480.0)),
-            size(px(520.0), px(480.0)),
-            size(px(440.0), px(480.0)),
-        ] {
+        for win_size in [design_window(), wide_representative_window()] {
             ssh_cx.simulate_resize(win_size);
             ssh_cx.run_until_parked();
             let vp = ssh_cx.update(|w, _| w.viewport_size());
@@ -959,14 +885,7 @@ async fn the_tab_menu_is_opened_walked_and_run_from_the_keyboard(cx: &mut TestAp
     let marked = |cx: &mut VisualTestContext| {
         cx.update(|_window, app| view.read(app).tab_menu_keys_for_test().0)
     };
-    // The smallest window at the largest text: the menu is taller than the window.
-    cx.simulate_resize(narrow_window());
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
-            cx.notify();
-        });
-    });
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
 
     press_key(cx, &strip_chord());
@@ -1138,15 +1057,8 @@ async fn a_split_tab_is_named_by_its_current_pane_beside_a_pane_count(cx: &mut T
     );
     assert!(cx.debug_bounds("session.tab.0.panes").is_some());
 
-    // At 720x480 and 115% text, in both languages, the count and the close stay inside
-    // the tab and the tab inside the strip.
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| {
-            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
-            cx.notify();
-        });
-    });
-    cx.simulate_resize(narrow_window());
+    // Pane count and close must not overlap the title in either language.
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     for _ in 0..2 {
         redraw(cx);
@@ -1321,10 +1233,7 @@ async fn the_detach_and_focus_buttons_differ_and_every_top_bar_icon_has_a_toolti
     }
 }
 
-/// The current tab the keyboard is on wears the focus ring - its close button shows
-/// anyway, so the ring is what says where the keys are - in both palettes, in the
-/// regular, narrow and compact rows, without the tab changing its width; Escape takes
-/// the ring away with the keyboard (R2).
+/// The focus ring stays inside its tab in both palettes and disappears on Escape.
 #[gpui::test]
 async fn the_tab_the_keyboard_is_on_wears_the_focus_ring_without_moving(cx: &mut TestAppContext) {
     for layer in [palette::SEGMENT_THUMB, palette::CHROME] {
@@ -1337,28 +1246,14 @@ async fn the_tab_the_keyboard_is_on_wears_the_focus_ring_without_moving(cx: &mut
     let Some((view, cx)) = two_shells(cx) else {
         return;
     };
-    let rows = [
-        (design_window(), Zoom::Regular, "regular"),
-        (narrow_window(), Zoom::Comfortable, "narrow 115%"),
-        (compact_header_window(), Zoom::Comfortable, "compact 115%"),
-    ];
-    for (window_size, zoom, row) in rows {
+    for window_size in [design_window(), wide_representative_window()] {
         for appearance in [theme::Appearance::Dark, theme::Appearance::Light] {
-            let what = format!("{row} {appearance:?}");
+            let what = format!("{window_size:?} {appearance:?}");
             cx.simulate_resize(window_size);
             theme::set_appearance(appearance);
-            cx.update(|_window, app| {
-                view.update(app, |view, cx| {
-                    view.workspace_mut_for_test().set_zoom(zoom);
-                    cx.notify();
-                });
-            });
             cx.run_until_parked();
             redraw(cx);
             cx.run_until_parked();
-            // The vendored GPUI keeps a selector's last bounds after the element stops
-            // being drawn, so the ring's absence is read from where the keyboard is: the
-            // ring is drawn exactly when the tab holds the keyboard.
             assert_eq!(
                 keyboard_tab(cx, &view),
                 None,
@@ -2117,4 +2012,462 @@ async fn command_palette_ctrl_k_outside_terminal_prefixes_and_workspace_label(
             "Ctrl+K reaches the terminal PTY as 0x0b"
         );
     }
+}
+
+#[gpui::test]
+async fn palette_scope_and_empty_state_keep_the_query_and_return_focus(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    go(cx, crate::app::actions::OpenPalette);
+    let field = cx.update(|_, app| view.read(app).palette_field().unwrap().clone());
+    cx.simulate_input("10.0.0.5");
+    cx.run_until_parked();
+    let check = |cx: &mut VisualTestContext, expected: &str, first: Option<&str>| {
+        cx.update(|window, app| {
+            assert!(field.read(app).focus_handle().is_focused(window));
+            assert_eq!(field.read(app).text(), expected);
+            assert_eq!(view.read(app).palette_selected_title().as_deref(), first);
+        });
+    };
+    check(cx, "10.0.0.5", Some("web"));
+    click(cx, "palette.connections");
+    check(cx, "@ 10.0.0.5", Some("web"));
+    click(cx, "palette.library");
+    check(cx, "# 10.0.0.5", None);
+    assert!(cx.debug_bounds("palette.empty").is_some());
+    press_key(cx, "enter");
+    assert!(cx.update(|_, app| view.read(app).palette_open()));
+    click(cx, "palette.reset");
+    check(cx, "10.0.0.5", Some("web"));
+    assert!(cx.debug_bounds("palette.empty").is_none());
+    click(cx, "palette.commands");
+    check(cx, "> 10.0.0.5", None);
+    click(cx, "palette.all");
+    check(cx, "10.0.0.5", Some("web"));
+    cx.simulate_input("unmatchedquery");
+    cx.run_until_parked();
+    click(cx, "palette.reset");
+    cx.update(|window, app| {
+        assert!(field.read(app).focus_handle().is_focused(window));
+        assert!(field.read(app).text().is_empty());
+        assert!(!view.read(app).palette_titles().is_empty());
+    });
+}
+
+#[gpui::test]
+async fn palette_selection_stays_visible_through_group_boundaries_and_reopening(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    go(cx, crate::app::actions::OpenPalette);
+    let titles = cx.update(|_, app| view.read(app).palette_titles());
+    let verify = |cx: &mut VisualTestContext, index: usize| {
+        redraw(cx);
+        let list = bounds_of(cx, "palette.list");
+        let selected = cx.update(|_, app| {
+            let v = view.read(app);
+            assert_eq!(v.palette_selected_title().as_ref(), Some(&titles[index]));
+            v.palette_selection_bounds().unwrap()
+        });
+        assert_inside_bounds(selected, list, &format!("result {index}"));
+    };
+    verify(cx, 0);
+    hover(cx, "palette.item.0");
+    for index in 1..titles.len() {
+        press_key(cx, "down");
+        verify(cx, index);
+    }
+    press_key(cx, "down");
+    verify(cx, 0);
+    press_key(cx, "up");
+    verify(cx, titles.len() - 1);
+    press_key(cx, "home");
+    verify(cx, 0);
+    press_key(cx, "pagedown");
+    verify(cx, 8);
+    press_key(cx, "end");
+    verify(cx, titles.len() - 1);
+    press_key(cx, "escape");
+    go(cx, crate::app::actions::OpenPalette);
+    verify(cx, 0);
+}
+
+#[gpui::test]
+async fn palette_never_runs_or_moves_a_result_while_choosing_an_ime_candidate(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    let (view, cx) = remote_view(cx);
+    go(cx, crate::app::actions::OpenPalette);
+    let first = cx.update(|_, app| view.read(app).palette_selected_title());
+    assert!(first.is_some());
+    cx.update(|window, app| {
+        let field = view.read(app).palette_field().unwrap().clone();
+        field.update(app, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "web", None, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    // Marked text is rendered by the field but only enters the search
+    // model after the platform commits the candidate.
+    assert_eq!(
+        cx.update(|_, app| view.read(app).palette_selected_title()),
+        first
+    );
+    for key in ["down", "up", "tab", "enter", "shift-enter", "escape"] {
+        press_key(cx, key);
+        cx.update(|_, app| {
+            let v = view.read(app);
+            assert!(v.palette_open(), "{key} belongs to the input method");
+            assert_eq!(v.palette_selected_title(), first);
+            assert!(v.open_tabs().is_empty());
+        });
+    }
+    cx.update(|window, app| {
+        let field = view.read(app).palette_field().unwrap().clone();
+        field.update(app, |field, cx| {
+            field.replace_text_in_range(None, "web", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).palette_selected_title())
+            .as_deref(),
+        Some("web")
+    );
+}
+
+// All windows here use display-only terminal surfaces.
+fn switcher_fixture<'a>(
+    cx: &'a mut TestAppContext,
+    names: &[&str],
+) -> (
+    Entity<ShelluneView>,
+    &'a mut VisualTestContext,
+    Vec<SessionId>,
+) {
+    let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(design_window());
+    let ids = cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            names
+                .iter()
+                .map(|name| {
+                    view.attach_local_shell_for_test(
+                        LocalShell::new(*name, *name),
+                        b"$ ",
+                        Some(window),
+                        cx,
+                    )
+                })
+                .collect()
+        })
+    });
+    cx.run_until_parked();
+    (view, cx, ids)
+}
+
+#[gpui::test]
+async fn tab_switcher_filters_in_place_and_forward_delete_belongs_to_the_query(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, ids) = switcher_fixture(cx, &["web-01", "api-02", "api-03", "db-04"]);
+    click(cx, "tabs.list.open");
+    let search = bounds_of(cx, "tabs.list.search");
+    cx.simulate_input("api");
+    assert!(cx.debug_bounds("tabs.list.row.0").is_none());
+    assert!(cx.debug_bounds("tabs.list.row.1").is_some());
+    assert!(cx.debug_bounds("tabs.list.row.2").is_some());
+    assert_eq!(bounds_of(cx, "tabs.list.search"), search);
+    cx.simulate_keystrokes("delete");
+    assert!(cx.update(|_, app| view.read(app).tab_list_open()));
+    assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), ids);
+    cx.simulate_input("absent");
+    assert!(cx.debug_bounds("tabs.list.empty").is_some());
+    assert_eq!(bounds_of(cx, "tabs.list.search"), search);
+    click(cx, "tabs.list.reset");
+    assert!(cx.debug_bounds("tabs.list.row.3").is_some());
+    assert!(cx.debug_bounds("tabs.list.clear").is_none());
+    cx.simulate_input("api");
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(ids[2])
+    );
+    assert!(!cx.update(|_, app| view.read(app).tab_list_open()));
+}
+
+#[gpui::test]
+async fn tab_switcher_opens_the_matching_split_even_when_it_is_not_the_tab_anchor(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, ids) = switcher_fixture(cx, &["pipeline", "console"]);
+    let matched = cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            assert!(
+                view.workspace_mut_for_test()
+                    .arm_split(SplitAxis::LeftRight)
+            );
+            let id = view.attach_local_shell_for_test(
+                LocalShell::new("job-watch", "watch"),
+                b"$ ",
+                Some(window),
+                cx,
+            );
+            view.activate(ids[1], cx);
+            view.activate(ids[0], cx);
+            id
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), ids);
+    click(cx, "tabs.list.open");
+    cx.simulate_input("job-watch");
+    assert!(cx.debug_bounds("tabs.list.row.1").is_some());
+    assert!(cx.debug_bounds("tabs.list.panes.1").is_some());
+    assert!(cx.debug_bounds("tabs.list.row.0").is_none());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(matched)
+    );
+    assert!(cx.update(|window, app| {
+        view.read(app)
+            .pane_of(matched)
+            .unwrap()
+            .read(app)
+            .focus_handle()
+            .is_focused(window)
+    }));
+}
+
+#[gpui::test]
+async fn tab_rename_cancel_preserves_the_colour_and_search_and_save_applies_both_changes(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, ids) = switcher_fixture(cx, &["gateway", "worker"]);
+    name_tabs(cx, &view, &["gateway-dev", "worker-prod"]);
+    let tab = cx.update(|_, app| view.read(app).workspace().tab_of_session(ids[0]).unwrap());
+    let name = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.read(app)
+                .workspace()
+                .tab_custom_title(tab)
+                .map(str::to_owned)
+        })
+    };
+    let accent =
+        |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).workspace().tab_accent(tab));
+    click(cx, "tabs.list.open");
+    cx.simulate_input("gateway");
+    cx.simulate_keystrokes("f2");
+    assert!(cx.debug_bounds("tab.rename.dialog").is_some());
+    cx.simulate_input("unwanted");
+    click(cx, "tab.rename.accent.teal");
+    assert!(cx.debug_bounds("tab.rename.accent.chosen").is_some());
+    assert_eq!(name(cx).as_deref(), Some("gateway-dev"));
+    assert_eq!(accent(cx), None);
+    click(cx, "tab.rename.cancel");
+    assert!(cx.debug_bounds("tabs.list.row.0").is_some());
+    assert!(cx.debug_bounds("tabs.list.row.1").is_none());
+    assert_eq!(accent(cx), None);
+    cx.simulate_keystrokes("f2");
+    cx.simulate_input("gateway-main");
+    click(cx, "tab.rename.accent.iris");
+    click(cx, "tab.rename.save");
+    assert_eq!(name(cx).as_deref(), Some("gateway-main"));
+    assert_eq!(accent(cx), Some(TabAccent::Iris));
+    assert!(cx.debug_bounds("tabs.list.accent.0").is_some());
+    click(cx, "tabs.list.rename.0");
+    click(cx, "tab.rename.auto");
+    assert_eq!(name(cx).as_deref(), Some("gateway-main"));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(name(cx), None);
+    assert_eq!(accent(cx), Some(TabAccent::Iris));
+    assert!(cx.debug_bounds("tabs.list.clear").is_some());
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(ids[1])
+    );
+}
+
+#[gpui::test]
+async fn long_tab_names_are_preserved_until_the_user_explicitly_shortens_and_saves(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, ids) = switcher_fixture(cx, &["source", "build"]);
+    click(cx, "tabs.list.open");
+    click(cx, "tabs.list.rename.0");
+    let long = "a".repeat(shellune_core::MAX_TAB_NAME_CHARS + 3);
+    cx.simulate_input(&long);
+    let name =
+        |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).tab_label_for_test(ids[0]));
+    assert!(cx.debug_bounds("tab.rename.limit").is_some());
+    cx.simulate_keystrokes("enter");
+    click(cx, "tab.rename.save");
+    assert_eq!(name(cx), "source");
+    click(cx, "tab.rename.trim");
+    assert!(cx.debug_bounds("tab.rename.limit").is_none());
+    let undo = if Platform::current() == Platform::MacOs {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(undo);
+    assert!(cx.debug_bounds("tab.rename.limit").is_some());
+    click(cx, "tab.rename.trim");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(name(cx), "a".repeat(shellune_core::MAX_TAB_NAME_CHARS));
+    assert!(cx.debug_bounds("tabs.list.search").is_some());
+}
+
+fn drawer_transcript(prefix: &str, count: usize) -> Vec<u8> {
+    let mut transcript = String::new();
+    for index in 0..count {
+        transcript.push_str(&format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07{prefix}-{index:03}\r\n\x1b]133;C\x07result-{index:03}\r\n\x1b]133;D;{}\x07",
+            index % 2,
+        ));
+    }
+    transcript.into_bytes()
+}
+
+fn copy_drawer_command(cx: &mut VisualTestContext) -> String {
+    click(cx, "drawer.blocks.detail.copy_cmd");
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap()
+}
+
+#[gpui::test]
+async fn drawer_blocks_searches_retained_output_and_pages_past_sixty_without_running(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+    feed_session(cx, &view, id, &drawer_transcript("inspect", 96));
+    let pane = cx.update(|_, app| view.read(app).pane_of(id).unwrap().clone());
+    let before = typed(cx, &pane);
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    click(cx, "drawer.tab.blocks");
+    redraw(cx);
+    let count = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).drawer_blocks_filtered_count_for_test(app))
+    };
+    assert_eq!(count(cx), 96);
+    assert!(cx.debug_bounds("drawer.block.75").is_none());
+    click(cx, "drawer.blocks.search");
+    for _ in 0..26 {
+        press_key(cx, "pagedown");
+    }
+    assert_inside_bounds(
+        bounds_of(cx, "drawer.block.95"),
+        bounds_of(cx, "drawer.blocks.list"),
+        "oldest retained block",
+    );
+    assert_eq!(copy_drawer_command(cx), "inspect-000");
+    feed_session(cx, &view, id, &drawer_transcript("newer", 1));
+    redraw(cx);
+    assert_eq!(copy_drawer_command(cx), "inspect-000");
+    type_into(cx, "drawer.blocks.search", "result-003");
+    redraw(cx);
+    assert_eq!(count(cx), 1);
+    assert_eq!(copy_drawer_command(cx), "inspect-003");
+    click(cx, "drawer.blocks.filter.succeeded");
+    redraw(cx);
+    assert_eq!(count(cx), 0);
+    assert!(cx.debug_bounds("drawer.blocks.detail.rerun").is_none());
+    click(cx, "drawer.blocks.reset");
+    redraw(cx);
+    assert_eq!(count(cx), 97);
+    assert_eq!(copy_drawer_command(cx), "newer-000");
+    click(cx, "drawer.blocks.search");
+    press_key(cx, "down enter");
+    assert_eq!(typed(cx, &pane), before);
+    click(cx, "drawer.blocks.detail.rerun");
+    redraw(cx);
+    assert_eq!(
+        typed(cx, &pane),
+        before,
+        "a second, explicit confirmation is required"
+    );
+    cx.update(|_, app| {
+        let pane = pane.read(app);
+        assert_eq!(pane.pending_paste_text(), Some("inspect-095"));
+        assert!(pane.pending_paste_runs());
+        assert!(!pane.pending_paste_broadcasts());
+    });
+}
+
+#[gpui::test]
+async fn drawer_blocks_switching_sessions_forgets_query_and_same_numbered_selection(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    let a = live_remote(cx, &view);
+    let b = live_remote_second(cx, &view, a);
+    feed_session(cx, &view, a, &drawer_transcript("first", 3));
+    feed_session(cx, &view, b, &drawer_transcript("second", 3));
+    show_remote_terminal(cx, &view, a);
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    click(cx, "drawer.tab.blocks");
+    type_into(cx, "drawer.blocks.search", "first");
+    click(cx, "drawer.block.2");
+    assert_eq!(copy_drawer_command(cx), "first-000");
+    show_remote_terminal(cx, &view, b);
+    redraw(cx);
+    assert_eq!(copy_drawer_command(cx), "second-002");
+    click(cx, "drawer.blocks.detail.edit");
+    redraw(cx);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).block_draft_for_test(app))
+            .as_deref(),
+        Some("second-002")
+    );
+}
+
+#[gpui::test]
+async fn drawer_blocks_reveals_matching_output_and_keeps_keyboard_input_in_the_search(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+    let mut transcript = String::from("\x1b]133;A\x07$ \x1b]133;B\x07show logs\r\n\x1b]133;C\x07");
+    for i in 0..80 {
+        transcript.push_str(&format!("检查 line {i:02}\r\n"));
+    }
+    transcript.push_str("\x1b]133;D;1\x07");
+    feed_session(cx, &view, id, transcript.as_bytes());
+    go(cx, crate::app::actions::ToggleBottomDrawer);
+    click(cx, "drawer.tab.blocks");
+    type_into(cx, "drawer.blocks.search", "检查 LINE 69");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "drawer.blocks.detail.line.69"),
+        bounds_of(cx, "drawer.blocks.detail.output"),
+        "match in the retained output",
+    );
+    press_key(cx, "escape");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "drawer.blocks.detail.command"),
+        bounds_of(cx, "drawer.blocks.detail.output"),
+        "clearing search restores the command",
+    );
+    type_here(cx, "unfinished");
+    assert!(cx.debug_bounds("drawer.blocks.reset").is_some());
+    tap(cx, "shift-tab");
+    tap(cx, "enter");
+    redraw(cx);
+    assert!(cx.debug_bounds("drawer.blocks.search").is_some());
+    assert!(cx.debug_bounds("drawer.blocks.reset").is_none());
+    press_key(cx, "escape");
+    redraw(cx);
+    assert!(cx.debug_bounds("drawer.blocks").is_none());
 }

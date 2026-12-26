@@ -51,6 +51,7 @@ macos-blade = [
     "objc2",
     "objc2-metal",
 ]
+offscreen = []
 runtime_shaders = []
 screen-capture = ["scap"]
 test-support = [

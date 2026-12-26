@@ -41,6 +41,11 @@ use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
 // A checkbox with its label is the shared component.
 use crate::app::components::checkbox;
 
+mod chrome;
+mod controls;
+use controls::HOST_METHODS;
+pub(super) use controls::{HostEditorControls, HostSwitch};
+
 /// The modal both forms of the host editor are drawn in.
 ///
 /// One dialog asks for a host, whichever protocol that host speaks: changing the
@@ -531,11 +536,43 @@ impl ShelluneView {
         ))
     }
 
+    /// Shows the authentication fields of an empty host in an off-screen capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_host_auth_editor(&mut self, method: AuthMethodKind, cx: &mut Context<Self>) {
+        self.open_create_host(cx);
+        self.host_editor_tab = HostEditorTab::AuthSecurity;
+        self.set_host_auth(method, cx);
+        self.focus_host_dialog = false;
+        if let Some(fields) = &self.host_fields {
+            let field = if method.needs_key_path() {
+                &fields.identity
+            } else {
+                &fields.secret
+            };
+            self.field_focus_pending = Some(field.read(cx).focus_handle().clone());
+        }
+        cx.notify();
+    }
+
     /// Chooses how the host in the dialog signs in.
     fn set_host_auth(&mut self, kind: AuthMethodKind, cx: &mut Context<Self>) {
         if let Some(draft) = self.hosts.draft_mut()
             && draft.set_auth(kind)
         {
+            let saved = draft.has_saved_secret();
+            let strings = self.strings();
+            let placeholder = if saved {
+                strings.host_secret_saved_placeholder
+            } else if kind.needs_passphrase() {
+                strings.host_secret_passphrase
+            } else {
+                strings.auth_password
+            };
+            if let Some(fields) = &self.host_fields {
+                fields
+                    .secret
+                    .update(cx, |field, cx| field.set_placeholder(placeholder, cx));
+            }
             self.mark_host_draft_dirty();
             self.clear_resolved_host_validation(cx);
             cx.notify();
@@ -1022,10 +1059,8 @@ impl ShelluneView {
 
     /// "Add jump host" and, while it is open, the picker under it (R3).
     ///
-    /// The picker sits in the form's flow rather than floating over it: the form is a
-    /// scrolling dialog body, where a floating list would be cut at the body's edge at
-    /// 720×480 and 200% text, while a list in the flow scrolls into view with the rest of
-    /// the form. Its own list is capped at a few rows and scrolls, so a book of a hundred
+    /// The picker scrolls with the form so its edge remains reachable in a short
+    /// dialog. Its own list is capped at a few rows and scrolls, so a book of a hundred
     /// hosts makes it no taller than a book of six. A press anywhere outside the button
     /// and the picker closes it.
     ///
@@ -1193,10 +1228,7 @@ impl ShelluneView {
                 .text_color(theme::swatch(palette::TEXT_MUTED))
                 .child(note)
         });
-        // The first time the picker is laid out, the dialog body scrolls just enough to
-        // show all of it, or its top when it is taller than the body: at 720×480 and 200%
-        // text the button is near the body's bottom edge, and a list that opened below
-        // the fold would look like nothing happened.
+        // Reveal the picker on opening. A short dialog still shows the search box.
         let reveal = picker.reveal.clone();
         let body = self.host_body_scroll.clone();
         let shell = cx.entity_id();
@@ -1341,6 +1373,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .debug_selector(move || field.debug_selector().to_owned())
+                    .child(self.host_field_anchor(fields.get(field)))
                     .child(fields.get(field).clone())
                     .children(attached),
             );
@@ -1369,15 +1402,27 @@ impl ShelluneView {
         cell
     }
 
-    /// The fields the chosen sign-in method asks for.
-    ///
-    /// Four choices, not five: a key with a passphrase is a key file whose box says it
-    /// has one, which is how people think of it. "Automatic" is first and the default;
-    /// its password is optional, the last thing tried after what the computer has.
+    /// This form can store a credential. The connection prompt's one-time
+    /// password hint is only accurate when the user turned remembering off.
+    fn host_auth_hint(&self, draft: &HostDraft, method: MethodChoice) -> &'static str {
+        let strings = self.strings();
+        match method {
+            MethodChoice::Password if draft.credential_id().is_some() => {
+                copy::security_for(self.workspace.locale()).host_credential_pick
+            }
+            MethodChoice::Password | MethodChoice::EncryptedKeyFile if draft.remember() => {
+                strings.host_remember_note
+            }
+            _ => method.hint(strings),
+        }
+    }
+
+    /// A passphrase is an option on the key-file method.
     fn sign_in_fields(
         &self,
         fields: &HostFields,
         draft: &HostDraft,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -1386,42 +1431,32 @@ impl ShelluneView {
         let auth = draft.auth();
         let mut column = div().flex().flex_col().gap(metrics.scale(spacing::SNUG));
 
-        let mut methods = components::segmented(metrics).debug_selector(|| "hosts.auth".to_owned());
-        for choice in MethodChoice::ALL
-            .into_iter()
-            .filter(|choice| *choice != MethodChoice::EncryptedKeyFile)
-        {
-            let kind = choice.kind();
-            let chosen = kind == auth
-                || (choice == MethodChoice::KeyFile && auth == AuthMethodKind::EncryptedKeyFile);
+        let keyboard = &self.host_editor_controls;
+        let focused = keyboard.methods.is_focused(window);
+        if !focused {
+            keyboard.method_cursor.set(None);
+        }
+        let selected = controls::method_index(auth);
+        let pointed = keyboard.method_cursor.get().unwrap_or(selected);
+        let mut methods = components::segmented(metrics)
+            .w_full()
+            .track_focus(&keyboard.methods)
+            .debug_selector(|| "hosts.auth".to_owned());
+        for (idx, choice) in HOST_METHODS.into_iter().enumerate() {
             methods = methods.child(
-                components::segment(choice.label(strings), chosen, metrics)
+                components::segment(choice.label(strings), idx == selected, metrics)
+                    .flex_grow()
+                    .justify_center()
+                    .px(metrics.space(spacing::NARROW))
                     .id(choice.debug_selector())
                     .debug_selector(move || format!("hosts.auth.{}", choice.debug_selector()))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        // Choosing "key file" again keeps a passphrase that was ticked.
-                        let already_key = this
-                            .hosts
-                            .draft()
-                            .is_some_and(|draft| draft.auth().needs_key_path());
-                        if !(kind == AuthMethodKind::KeyFile && already_key) {
-                            this.set_host_auth(kind, cx);
-                            // The vault's method starts on a key the host can
-                            // really sign in with, not on a nameless choice that
-                            // could never dial (R1, ADR-7).
-                            if kind == AuthMethodKind::ManagedKey
-                                && let Some(draft) = this.hosts.draft_mut()
-                                && draft.managed_key_id().is_none()
-                                && let Some(first) = this.security.content().and_then(|vault| {
-                                    vault
-                                        .keys()
-                                        .find(|record| record.meta().is_live())
-                                        .map(|record| record.meta().id())
-                                })
-                            {
-                                draft.set_managed_key(Some(first));
-                            }
-                        }
+                    .when(focused && pointed == idx, |option| {
+                        option.border_color(theme::swatch(palette::ACCENT))
+                    })
+                    .tooltip(components::tooltip(self.host_auth_hint(draft, choice)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.host_editor_controls.methods);
+                        this.choose_host_method(choice, cx);
                     })),
             );
         }
@@ -1436,7 +1471,7 @@ impl ShelluneView {
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .debug_selector(|| "hosts.auth.hint".to_owned())
-                        .child(MethodChoice::from_kind(auth).hint(strings)),
+                        .child(self.host_auth_hint(draft, MethodChoice::from_kind(auth))),
                 ),
         );
 
@@ -1716,9 +1751,11 @@ impl ShelluneView {
         // A password sign-in may name a shared credential of the vault instead
         // of a password of its own: the record's password is the one every host
         // that names it uses, and it is edited in one place (R1).
+        let mut new_password = None;
         if auth == AuthMethodKind::Password {
             let security = copy::security_for(self.workspace.locale());
             let chosen = draft.credential_id();
+            let mut show_picker = self.vault_locked() || chosen.is_some();
             let mut picker = div()
                 .flex()
                 .flex_col()
@@ -1788,6 +1825,7 @@ impl ShelluneView {
                     .unwrap_or_default();
                 shared.sort_by(|a, b| a.name().cmp(b.name()));
                 if !shared.is_empty() {
+                    show_picker = true;
                     let ux = copy::ux();
                     let query = self.host_cred_search.read(cx).text().trim().to_lowercase();
                     picker = picker
@@ -1940,26 +1978,22 @@ impl ShelluneView {
                         ));
                     }
                 }
-                picker = picker.child(
-                    div().flex().items_center().child(
-                        components::compact_button(
-                            security.new_password,
-                            components::Variant::Secondary,
-                            metrics,
-                        )
+                let create =
+                    components::compact_button(security.new_password, Variant::Ghost, metrics)
                         .id("hosts.auth.credential.new")
                         .debug_selector(|| "hosts.auth.credential.new".to_owned())
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.security_open_inline(
-                                    super::security::SecurityAction::NewCredential,
-                                    super::security::PendingVaultBind::SshSharedCredential,
-                                    cx,
-                                );
-                            },
-                        )),
-                    ),
-                );
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.security_open_inline(
+                                super::security::SecurityAction::NewCredential,
+                                super::security::PendingVaultBind::SshSharedCredential,
+                                cx,
+                            );
+                        }));
+                if chosen.is_some() {
+                    picker = picker.child(div().flex().child(create));
+                } else {
+                    new_password = Some(create);
+                }
             }
             if chosen.is_some() {
                 picker = picker.child(
@@ -1981,7 +2015,9 @@ impl ShelluneView {
                     })),
                 );
             }
-            column = column.child(picker);
+            if show_picker {
+                column = column.child(picker);
+            }
         }
 
         if auth.needs_key_path() {
@@ -2057,46 +2093,51 @@ impl ShelluneView {
                     },
                 )
                 .child(
-                    checkbox(
-                        "hosts.key.passphrase",
-                        ux.host_key_has_passphrase,
-                        has_passphrase,
-                        metrics,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_host_auth(
-                            if has_passphrase {
-                                AuthMethodKind::KeyFile
-                            } else {
-                                AuthMethodKind::EncryptedKeyFile
-                            },
-                            cx,
-                        );
-                    })),
-                )
-                .when(!self.vault_locked(), |col| {
-                    let security = copy::security_for(self.workspace.locale());
-                    col.child(
-                        div().flex().items_center().child(
-                            components::compact_button(
-                                security.generate_key,
-                                components::Variant::Secondary,
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .child(
+                            checkbox(
+                                "hosts.key.passphrase",
+                                ux.host_key_has_passphrase,
+                                has_passphrase,
                                 metrics,
                             )
-                            .id("hosts.key.generate")
-                            .debug_selector(|| "hosts.key.generate".to_owned())
+                            .track_focus(&keyboard.passphrase)
+                            .when(keyboard.passphrase.is_focused(window), |control| {
+                                control.text_color(theme::swatch(palette::ACCENT))
+                            })
                             .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.security_open_inline(
-                                        super::security::SecurityAction::Generate,
-                                        super::security::PendingVaultBind::SshManagedKey,
-                                        cx,
-                                    );
+                                |this, _, window, cx| {
+                                    window.focus(&this.host_editor_controls.passphrase);
+                                    this.toggle_key_passphrase(cx)
                                 },
                             )),
-                        ),
-                    )
-                });
+                        )
+                        .when(!self.vault_locked(), |row| {
+                            let security = copy::security_for(self.workspace.locale());
+                            row.child(
+                                components::compact_button(
+                                    security.generate_key,
+                                    Variant::Ghost,
+                                    metrics,
+                                )
+                                .id("hosts.key.generate")
+                                .debug_selector(|| "hosts.key.generate".to_owned())
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.security_open_inline(
+                                            super::security::SecurityAction::Generate,
+                                            super::security::PendingVaultBind::SshManagedKey,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        }),
+                );
         }
         if draft.needs_secret() {
             let (label, remember_label) = if auth.needs_passphrase() {
@@ -2112,11 +2153,24 @@ impl ShelluneView {
             column = column
                 .child(self.dialog_field(fields, HostField::Secret, Some(label), 1.0))
                 .child(
-                    checkbox("hosts.remember", remember_label, draft.remember(), metrics)
-                        .tooltip(components::tooltip(strings.host_remember_note))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.toggle_remember(cx);
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .child(
+                            checkbox("hosts.remember", remember_label, draft.remember(), metrics)
+                                .track_focus(&keyboard.remember)
+                                .when(keyboard.remember.is_focused(window), |control| {
+                                    control.text_color(theme::swatch(palette::ACCENT))
+                                })
+                                .tooltip(components::tooltip(strings.host_remember_note))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    window.focus(&this.host_editor_controls.remember);
+                                    this.toggle_remember(cx);
+                                })),
+                        )
+                        .children(new_password),
                 );
         }
         column
@@ -2336,15 +2390,15 @@ impl ShelluneView {
                     .pl(metrics.space(spacing::TIGHT))
                     .pr(metrics.space(spacing::HALF))
                     .rounded(metrics.radius_small())
-                    .bg(theme::swatch(palette::ACCENT_TINT))
-                    .border_1()
-                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.3))
+                    .max_w_full()
+                    .bg(theme::swatch(palette::SURFACE_HOVER))
                     .debug_selector(move || chip_selector.clone())
                     .child(
                         div()
                             .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::ACCENT))
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(tag_label),
                     )
                     .child(
@@ -2396,6 +2450,8 @@ impl ShelluneView {
                 div()
                     .w_full()
                     .debug_selector(move || input_selector.to_owned())
+                    .relative()
+                    .child(self.host_field_anchor(&entity))
                     .when(invalid, |wrap| {
                         wrap.rounded(metrics.radius_small())
                             .border_1()
@@ -2448,75 +2504,6 @@ impl ShelluneView {
             );
         }
         container
-    }
-
-    /// Segmented tab bar shared by SSH and non-SSH Host Editors (R3).
-    fn editor_tab_bar<T: Copy + Eq + 'static>(
-        &self,
-        bar_selector: &'static str,
-        tabs: Vec<(T, &'static str, &'static str, usize)>,
-        active: T,
-        on_select: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .w_full()
-            .p(metrics.space(spacing::HALF))
-            .rounded(metrics.radius_medium())
-            .bg(theme::swatch(palette::CANVAS))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(move || bar_selector.to_owned());
-
-        for (tab, selector, label, badge_count) in tabs {
-            let selected = tab == active;
-            let text = if badge_count > 0 {
-                SharedString::from(format!("{label} ({badge_count})"))
-            } else {
-                SharedString::from(label)
-            };
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(selector))
-                    .debug_selector(move || selector.to_owned())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .min_h(metrics.hit_target())
-                    .px(metrics.space(spacing::SNUG))
-                    .rounded(metrics.radius_small())
-                    .cursor_pointer()
-                    .text_size(metrics.label_size())
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .when(selected, |pill| {
-                        pill.bg(theme::swatch(palette::CARD))
-                            .border_1()
-                            .border_color(theme::swatch(palette::BORDER))
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    })
-                    .when(!selected, |pill| {
-                        pill.text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .hover(|s| {
-                                s.bg(theme::swatch(palette::SURFACE_HOVER))
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            })
-                    })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        on_select(this, tab, cx);
-                    }))
-                    .child(text),
-            );
-        }
-        bar
     }
 
     // -----------------------------------------------------------------------
@@ -2607,6 +2594,16 @@ impl ShelluneView {
                     if let Some(which) = located {
                         self.host_editor_tab = HostEditorTab::for_problem(which);
                         self.set_host_field_invalid(which, true, cx);
+                        self.field_focus_pending = match which {
+                            Ok(field) => self
+                                .host_fields
+                                .as_ref()
+                                .map(|f| f.get(field).read(cx).focus_handle().clone()),
+                            Err(field) => self
+                                .host_connection_fields
+                                .as_ref()
+                                .map(|f| f.get(field).read(cx).focus_handle().clone()),
+                        };
                     }
                     self.hosts.set_message(banner_reason, true);
                     cx.notify();
@@ -2645,6 +2642,11 @@ impl ShelluneView {
                 self.clear_all_protocol_field_invalids(cx);
                 self.last_invalid_protocol_field = Some(bad_field);
                 self.set_protocol_field_invalid(bad_field, true, cx);
+                self.field_focus_pending = self
+                    .protocol_fields
+                    .as_ref()
+                    .and_then(|f| f.get(bad_field))
+                    .map(|f| f.read(cx).focus_handle().clone());
                 let label = bad_field.label(self.strings());
                 self.hosts.set_message(format!("{label}: {problem}"), true);
                 cx.notify();
@@ -3804,13 +3806,7 @@ impl ShelluneView {
         .h(metrics.control_height())
         .min_h(metrics.hit_target())
         .tooltip(components::tooltip(wb.host_test_non_destructive_note))
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            if running {
-                this.cancel_host_connection_test_with_status(cx);
-            } else {
-                this.start_host_connection_test(for_ssh, cx);
-            }
-        }))
+        .on_click(cx.listener(move |this, _, _, cx| this.host_editor_action(for_ssh, 0, cx)))
     }
 
     /// The choice of the protocol this host's transfers start with (R10).
@@ -3821,51 +3817,46 @@ impl ShelluneView {
     fn copy_protocol_section(
         &self,
         draft: &HostDraft,
-        metrics: Metrics,
+        window: &Window,
         strings: &'static crate::app::copy::Strings,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = self.metrics();
         let chosen = draft.protocol();
-        let mut row =
-            components::segmented(metrics).debug_selector(|| "hosts.editor.protocol".to_owned());
-        for (protocol, label, selector) in [
-            (
-                TransferProtocol::Sftp,
-                strings.transfers_protocol_sftp,
-                "hosts.editor.protocol.sftp",
-            ),
-            (
-                TransferProtocol::Scp,
-                strings.transfers_protocol_scp,
-                "hosts.editor.protocol.scp",
-            ),
-        ] {
-            row = row.child(
-                components::segment(label, protocol == chosen, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        if let Some(draft) = view.hosts.draft_mut()
-                            && draft.protocol() != protocol
-                        {
-                            draft.set_protocol(protocol);
-                            view.mark_host_draft_dirty();
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::NARROW))
-            .child(row)
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(strings.transfers_protocol_note),
-            )
+        let row = self.host_switch(
+            HostSwitch::Transfer,
+            chosen,
+            [
+                (
+                    TransferProtocol::Sftp,
+                    "sftp",
+                    strings.transfers_protocol_sftp,
+                ),
+                (TransferProtocol::Scp, "scp", strings.transfers_protocol_scp),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.protocol() != value
+                {
+                    draft.set_protocol(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        self.host_switch_section(
+            Icon::Transfer,
+            copy::ux_for(self.workspace.locale()).host_group_transfer,
+            row,
+        )
+        .debug_selector(|| "hosts.group.transfer".to_owned())
+        .child(
+            div()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(strings.transfers_protocol_note),
+        )
     }
 
     /// The host's default X11 forwarding mode (R11).
@@ -3878,50 +3869,37 @@ impl ShelluneView {
     fn x11_section(
         &self,
         draft: &HostDraft,
-        metrics: Metrics,
+        window: &Window,
         strings: &'static crate::app::copy::Strings,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = self.metrics();
         let chosen = draft.x11();
-        let mut row =
-            components::segmented(metrics).debug_selector(|| "hosts.editor.x11".to_owned());
-        for (mode, label, selector) in [
-            (
-                X11Forwarding::Off,
-                strings.x11_off_label,
-                "hosts.editor.x11.off",
-            ),
-            (
-                X11Forwarding::Restricted,
-                strings.x11_restricted_label,
-                "hosts.editor.x11.restricted",
-            ),
-            (
-                X11Forwarding::Trusted,
-                strings.x11_trusted_label,
-                "hosts.editor.x11.trusted",
-            ),
-        ] {
-            row = row.child(
-                components::segment(label, mode == chosen, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        if let Some(draft) = view.hosts.draft_mut()
-                            && draft.x11() != mode
-                        {
-                            draft.set_x11(mode);
-                            view.mark_host_draft_dirty();
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::NARROW))
-            .child(row)
+        let row = self.host_switch(
+            HostSwitch::X11,
+            chosen,
+            [
+                (X11Forwarding::Off, "off", strings.x11_off_label),
+                (
+                    X11Forwarding::Restricted,
+                    "restricted",
+                    strings.x11_restricted_label,
+                ),
+                (X11Forwarding::Trusted, "trusted", strings.x11_trusted_label),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.x11() != value
+                {
+                    draft.set_x11(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        self.host_switch_section(Icon::Monitor, strings.x11_label, row)
+            .debug_selector(|| "hosts.group.x11".to_owned())
             .child(
                 div()
                     .text_size(metrics.caption_size())
@@ -3943,45 +3921,32 @@ impl ShelluneView {
     fn agent_forward_section(
         &self,
         draft: &HostDraft,
-        metrics: Metrics,
+        window: &Window,
         strings: &'static crate::app::copy::Strings,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = self.metrics();
         let enabled = draft.forward_agent();
-        let mut row = components::segmented(metrics)
-            .debug_selector(|| "hosts.editor.agent_forward".to_owned());
-        for (value, label, selector) in [
-            (
-                false,
-                strings.agent_forward_off_label,
-                "hosts.editor.agent_forward.off",
-            ),
-            (
-                true,
-                strings.agent_forward_on_label,
-                "hosts.editor.agent_forward.on",
-            ),
-        ] {
-            row = row.child(
-                components::segment(label, value == enabled, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        if let Some(draft) = view.hosts.draft_mut()
-                            && draft.forward_agent() != value
-                        {
-                            draft.set_forward_agent(value);
-                            view.mark_host_draft_dirty();
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::NARROW))
-            .child(row)
+        let row = self.host_switch(
+            HostSwitch::Agent,
+            enabled,
+            [
+                (false, "off", strings.agent_forward_off_label),
+                (true, "on", strings.agent_forward_on_label),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.forward_agent() != value
+                {
+                    draft.set_forward_agent(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        self.host_switch_section(Icon::Key, strings.agent_forward_label, row)
+            .debug_selector(|| "hosts.group.agent_forward".to_owned())
             .child(
                 div()
                     .text_size(metrics.caption_size())
@@ -4003,45 +3968,32 @@ impl ShelluneView {
     fn shell_integration_section(
         &self,
         draft: &HostDraft,
-        metrics: Metrics,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = self.metrics();
         let strings = copy::terminal_linkage_ux::terminal_linkage_for(self.workspace.locale());
         let enabled = draft.shell_integration();
-        let mut row = components::segmented(metrics)
-            .debug_selector(|| "hosts.editor.shell_integration".to_owned());
-        for (value, label, selector) in [
-            (
-                false,
-                strings.host_shell_integration_off,
-                "hosts.editor.shell_integration.off",
-            ),
-            (
-                true,
-                strings.host_shell_integration_on,
-                "hosts.editor.shell_integration.on",
-            ),
-        ] {
-            row = row.child(
-                components::segment(label, value == enabled, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        if let Some(draft) = view.hosts.draft_mut()
-                            && draft.shell_integration() != value
-                        {
-                            draft.set_shell_integration(value);
-                            view.mark_host_draft_dirty();
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::NARROW))
-            .child(row)
+        let row = self.host_switch(
+            HostSwitch::Integration,
+            enabled,
+            [
+                (false, "off", strings.host_shell_integration_off),
+                (true, "on", strings.host_shell_integration_on),
+            ],
+            window,
+            cx,
+            |view, value, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.shell_integration() != value
+                {
+                    draft.set_shell_integration(value);
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
+        self.host_switch_section(Icon::Terminal, strings.host_shell_integration_label, row)
+            .debug_selector(|| "hosts.group.shell_integration".to_owned())
             .child(
                 div()
                     .text_size(metrics.caption_size())
@@ -4054,9 +4006,10 @@ impl ShelluneView {
     fn ssh_auto_reconnect_section(
         &self,
         draft: &HostDraft,
-        metrics: Metrics,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = self.metrics();
         let zh = self.workspace.locale() == copy::Locale::Chinese;
         let global = self.auto_reconnect_config();
         let current = draft.auto_reconnect();
@@ -4085,35 +4038,24 @@ impl ShelluneView {
                 if zh { "关闭" } else { "Disabled" }.to_owned(),
             ),
         ];
-        let mut row = components::segmented(metrics)
-            .debug_selector(|| "hosts.editor.auto_reconnect".to_owned());
-        for (idx, id, label) in choices {
-            let selector = format!("hosts.editor.auto_reconnect.{id}");
-            row = row.child(
-                components::segment(SharedString::from(label), current_mode == idx, metrics)
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        let next = match idx {
-                            1 => Some(shellune_core::AutoReconnectConfig {
-                                enabled: true,
-                                ..global
-                            }),
-                            2 => Some(shellune_core::AutoReconnectConfig {
-                                enabled: false,
-                                ..global
-                            }),
-                            _ => None,
-                        };
-                        if let Some(draft) = view.hosts.draft_mut()
-                            && draft.set_auto_reconnect(next)
-                        {
-                            view.mark_host_draft_dirty();
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+        let row = self.host_switch(
+            HostSwitch::Reconnect,
+            current_mode,
+            choices,
+            window,
+            cx,
+            move |view, idx, _| {
+                let next = (idx != 0).then_some(shellune_core::AutoReconnectConfig {
+                    enabled: idx == 1,
+                    ..global
+                });
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.set_auto_reconnect(next)
+                {
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
         let hint = if zh {
             "网络闪断时按指数退避自动重连；主机密钥变更、认证拒绝或 Vault 锁定时绝不重试。"
         } else {
@@ -4131,7 +4073,7 @@ impl ShelluneView {
                 },
                 metrics,
             ))
-            .child(row)
+            .child(div().flex().child(row))
             .child(
                 div()
                     .text_size(metrics.caption_size())
@@ -4145,9 +4087,10 @@ impl ShelluneView {
     fn ssh_security_profile_section(
         &self,
         draft: &HostDraft,
-        metrics: Metrics,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = self.metrics();
         let sec_strings = self.security_strings();
         let global = self.ssh_security_profile();
         let global_label = match global {
@@ -4182,24 +4125,20 @@ impl ShelluneView {
                 sec_strings.ssh_profile_legacy.to_owned(),
             ),
         ];
-        let mut row = components::segmented(metrics)
-            .debug_selector(|| "hosts.editor.security_profile".to_owned());
-        for (candidate, id, label) in choices {
-            let selector = format!("hosts.editor.security_profile.{id}");
-            row = row.child(
-                components::segment(SharedString::from(label), current == candidate, metrics)
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        if let Some(draft) = view.hosts.draft_mut()
-                            && draft.set_security_profile(candidate)
-                        {
-                            view.mark_host_draft_dirty();
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
+        let row = self.host_switch(
+            HostSwitch::Profile,
+            current,
+            choices,
+            window,
+            cx,
+            |view, candidate, _| {
+                if let Some(draft) = view.hosts.draft_mut()
+                    && draft.set_security_profile(candidate)
+                {
+                    view.mark_host_draft_dirty();
+                }
+            },
+        );
         let effective = current.unwrap_or(global);
         let note = match effective {
             shellune_core::SshSecurityProfile::Modern => sec_strings.ssh_profile_modern_hint,
@@ -4231,26 +4170,22 @@ impl ShelluneView {
     fn connection_section(
         &self,
         draft: &HostDraft,
-        metrics: Metrics,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let metrics = self.metrics();
         let ux = copy::ux();
         let connection = draft.connection();
         let choice = connection.choice();
         let defaults = self.connection_defaults();
-        let mut row =
-            components::segmented(metrics).debug_selector(|| "hosts.editor.connection".to_owned());
-        for candidate in ConnectionChoice::ALL {
-            let selector = format!("hosts.editor.connection.{}", candidate.id());
-            row = row.child(
-                components::segment(candidate.label(ux), candidate == choice, metrics)
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.set_host_connection_choice(candidate, cx);
-                    })),
-            );
-        }
+        let row = self.host_switch(
+            HostSwitch::Keepalive,
+            choice,
+            ConnectionChoice::ALL.map(|mode| (mode, mode.id(), mode.label(ux))),
+            window,
+            cx,
+            Self::set_host_connection_choice,
+        );
         let inherited = copy::fill(
             ux.connection_summary,
             &[
@@ -4372,6 +4307,8 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .debug_selector(move || format!("hosts.connection.{}", field.id()))
+                    .relative()
+                    .child(self.host_field_anchor(fields.get(field)))
                     .child(fields.get(field).clone()),
             );
         if let Some((refused, problem)) = draft.connection().error()
@@ -4779,7 +4716,7 @@ impl ShelluneView {
 
         let ux = copy::ux();
         let wb = workbench_ux_for(self.workspace.locale());
-        let group = |icon: Icon, title: &'static str| components::form_group(icon, title, metrics);
+        let group = |icon: Icon, title: &'static str| self.host_section(icon, title);
 
         // Count configured non-default options per tab to show subtle badge counts.
         let auth_count = usize::from(draft.auth() != AuthMethodKind::Auto)
@@ -4794,7 +4731,7 @@ impl ShelluneView {
             + usize::from(draft.protocol() != TransferProtocol::Sftp);
         let automation_count =
             usize::from(!draft.text(HostField::StartupCommand).trim().is_empty())
-                + usize::from(!draft.shell_integration())
+                + usize::from(draft.shell_integration())
                 + draft.login_script().len()
                 + draft.triggers().len();
 
@@ -4813,15 +4750,8 @@ impl ShelluneView {
                 })
                 .collect(),
             self.host_editor_tab,
-            |this, tab, cx| {
-                if this.host_editor_tab != tab {
-                    this.host_editor_tab = tab;
-                    this.jump_picker = None;
-                    this.host_body_scroll
-                        .set_offset(gpui::point(px(0.0), px(0.0)));
-                    cx.notify();
-                }
-            },
+            Self::choose_host_section,
+            window,
             cx,
         );
 
@@ -4832,14 +4762,6 @@ impl ShelluneView {
             .px(metrics.space(spacing::LOOSE))
             .py(metrics.space(spacing::BASE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter"
-                    && event.keystroke.modifiers.number_of_modifiers() == 1
-                    && event.keystroke.modifiers.secondary()
-                {
-                    cx.stop_propagation();
-                    this.save_and_connect(cx);
-                    return;
-                }
                 if this.handle_tag_chip_backspace(true, event, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -4848,10 +4770,6 @@ impl ShelluneView {
                     cx.stop_propagation();
                 }
             }));
-        if !editing {
-            body = body.child(self.protocol_chooser(ProtocolKind::Ssh, cx));
-        }
-        body = body.child(tabs_bar);
 
         let tags_invalid = self.invalid_host_fields.contains(&Ok(HostField::Tags));
         let tags_problem = (self.last_invalid_host_field == Some(Ok(HostField::Tags)))
@@ -4866,7 +4784,7 @@ impl ShelluneView {
         match self.host_editor_tab {
             HostEditorTab::General => {
                 body = body.child(
-                    group(Icon::Server, ux.host_group_basic)
+                    self.host_basic_fields()
                         .debug_selector(|| "hosts.group.basic".to_owned())
                         .child(
                             components::form_row(metrics)
@@ -4898,7 +4816,8 @@ impl ShelluneView {
                             tags_problem,
                             window,
                             cx,
-                        )),
+                        ))
+                        .child(self.host_auth_summary(&draft, cx)),
                 );
             }
             HostEditorTab::AuthSecurity => {
@@ -4906,23 +4825,15 @@ impl ShelluneView {
                     .child(
                         group(Icon::Key, strings.host_auth_title)
                             .debug_selector(|| "hosts.group.auth".to_owned())
-                            .child(self.sign_in_fields(fields, &draft, cx)),
+                            .child(self.sign_in_fields(fields, &draft, window, cx)),
                     )
                     .child(
                         group(Icon::Lock, self.security_strings().ssh_profile_title)
                             .debug_selector(|| "hosts.group.security_profile".to_owned())
-                            .child(self.ssh_security_profile_section(&draft, metrics, cx)),
+                            .child(self.ssh_security_profile_section(&draft, window, cx)),
                     )
-                    .child(
-                        group(Icon::Key, strings.agent_forward_label)
-                            .debug_selector(|| "hosts.group.agent_forward".to_owned())
-                            .child(self.agent_forward_section(&draft, metrics, strings, cx)),
-                    )
-                    .child(
-                        group(Icon::Monitor, strings.x11_label)
-                            .debug_selector(|| "hosts.group.x11".to_owned())
-                            .child(self.x11_section(&draft, metrics, strings, cx)),
-                    );
+                    .child(self.agent_forward_section(&draft, window, strings, cx))
+                    .child(self.x11_section(&draft, window, strings, cx));
             }
             HostEditorTab::NetworkJump => {
                 body = body
@@ -4934,14 +4845,10 @@ impl ShelluneView {
                     .child(
                         group(Icon::Clock, ux.host_connection_title)
                             .debug_selector(|| "hosts.group.keepalive".to_owned())
-                            .child(self.connection_section(&draft, metrics, cx))
-                            .child(self.ssh_auto_reconnect_section(&draft, metrics, cx)),
+                            .child(self.connection_section(&draft, window, cx))
+                            .child(self.ssh_auto_reconnect_section(&draft, window, cx)),
                     )
-                    .child(
-                        group(Icon::Transfer, ux.host_group_transfer)
-                            .debug_selector(|| "hosts.group.transfer".to_owned())
-                            .child(self.copy_protocol_section(&draft, metrics, strings, cx)),
-                    );
+                    .child(self.copy_protocol_section(&draft, window, strings, cx));
             }
             HostEditorTab::Automation => {
                 body = body
@@ -4955,221 +4862,24 @@ impl ShelluneView {
                                     .debug_selector(|| {
                                         HostField::StartupCommand.debug_selector().to_owned()
                                     })
+                                    .relative()
+                                    .child(self.host_field_anchor(&fields.startup))
                                     .child(fields.startup.clone()),
                             )
                             .child(components::form_hint(strings.host_startup_note, metrics)),
                     )
-                    .child(
-                        group(
-                            Icon::Terminal,
-                            copy::terminal_linkage_ux::terminal_linkage_for(
-                                self.workspace.locale(),
-                            )
-                            .host_shell_integration_label,
-                        )
-                        .debug_selector(|| "hosts.group.shell_integration".to_owned())
-                        .child(self.shell_integration_section(&draft, metrics, cx)),
-                    )
+                    .child(self.shell_integration_section(&draft, window, cx))
                     .child(self.login_script_section(super::automation::Scope::Host, cx))
                     .child(self.triggers_section(super::automation::Scope::Host, cx));
             }
         }
 
-        let refusal = self
-            .hosts
-            .message()
-            .filter(|message| message.failed())
-            .map(|message| {
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "hosts.message".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(message.text().to_owned()))
-            });
-
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Server),
-            if editing {
-                strings.host_editor_edit
-            } else {
-                strings.host_editor_new
-            }
-            .to_owned(),
-            Some(ux.host_dialog_intro.to_owned()),
-            "hosts.editor.close",
-            cx,
-            |this, cx| this.request_close_host_editor(cx),
-        );
-
-        // The refusal takes a line of its own above the actions; the actions stay on
-        // the right, the one that connects last and filled.
-        let save_connect_shortcut =
-            if crate::app::Platform::current() == crate::app::Platform::MacOs {
-                "⌘↵"
-            } else {
-                "Ctrl+Enter"
-            };
-        let discard_banner = self.host_confirm_discard.then(|| {
-            components::banner(Tone::Warning, metrics)
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(metrics.scale(spacing::TIGHT))
-                .debug_selector(|| "hosts.discard.confirm".to_owned())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(ux.host_discard_prompt),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .child(
-                            components::compact_button(
-                                ux.host_discard_keep,
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id("hosts.discard.keep")
-                            .debug_selector(|| "hosts.discard.keep".to_owned())
-                            .on_click(cx.listener(
-                                |view, _event, _window, cx| {
-                                    view.host_confirm_discard = false;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            components::compact_button(
-                                ux.host_discard_confirm,
-                                Variant::Danger,
-                                metrics,
-                            )
-                            .id("hosts.discard.ok")
-                            .debug_selector(|| "hosts.discard.ok".to_owned())
-                            .on_click(cx.listener(
-                                |view, _event, _window, cx| {
-                                    view.close_host_editor(cx);
-                                },
-                            )),
-                        ),
-                )
-        });
-        // A file that could not be read holds saving back: the form says so above
-        // its buttons and offers to read it again (R7).
-        let guard = self.data_guard_banner("hosts.guard.form", cx);
-        let test_card = self.host_test_result_card("hosts", cx);
-        let footer = components::modal_footer(metrics)
-            .children(discard_banner)
-            .children(guard)
-            .children(test_card)
-            .children(refusal.map(|refusal| refusal.w_full()))
-            .child(self.host_test_footer_button("hosts", true, cx))
-            .child(div().flex_1())
-            .child(
-                self.text_button(
-                    SharedString::from("hosts.cancel"),
-                    strings.host_cancel,
-                    Variant::Ghost,
-                    cx,
-                    |view, cx| view.request_close_host_editor(cx),
-                )
-                .h(metrics.control_height()),
-            )
-            .child(
-                self.text_button(
-                    SharedString::from("hosts.save"),
-                    strings.host_save,
-                    Variant::Secondary,
-                    cx,
-                    |view, cx| {
-                        let _ = view.save_host(cx);
-                    },
-                )
-                .h(metrics.control_height())
-                .tooltip(components::tooltip(SharedString::from(format!(
-                    "{} (Enter)",
-                    strings.host_save
-                )))),
-            )
-            .child(
-                self.icon_text_button(
-                    SharedString::from("hosts.save_connect"),
-                    Icon::Plug,
-                    strings.host_save_connect,
-                    Variant::Primary,
-                    cx,
-                    |view, cx| view.save_and_connect(cx),
-                )
-                .h(metrics.control_height())
-                .tooltip(components::tooltip(SharedString::from(format!(
-                    "{} ({save_connect_shortcut})",
-                    strings.host_save_connect
-                )))),
-            );
-
-        Some(self.modal_with(
-            window,
-            HOST_EDITOR_ID,
-            640.0,
-            ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-            ModalBehaviour {
-                scroll: Some(self.host_body_scroll.clone()),
-                dismiss: None,
-                ..Default::default()
-            },
-        ))
+        Some(self.host_form_dialog(window, ProtocolKind::Ssh, editing, tabs_bar, body, cx))
     }
 
     // -----------------------------------------------------------------------
     // The form of a connection that is not an SSH host (R2, R18)
     // -----------------------------------------------------------------------
-
-    /// The protocol of a new connection.
-    ///
-    /// Shown only while creating: a saved connection keeps the protocol it was saved
-    /// with, because changing it would be a different record rather than an edit.
-    fn protocol_chooser(&self, current: ProtocolKind, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let mut choices = components::segmented(metrics);
-        for protocol in ProtocolKind::ALL {
-            // The track spans the form, so its choices share it equally rather than
-            // bunching at its left end beside an empty groove.
-            choices = choices.child(
-                components::segment(protocol.label(), protocol == current, metrics)
-                    .flex_1()
-                    .justify_center()
-                    .id(SharedString::from(format!(
-                        "connection.protocol.{}",
-                        protocol.wire_name()
-                    )))
-                    .debug_selector(move || format!("connection.protocol.{}", protocol.wire_name()))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.switch_form_protocol(protocol, cx);
-                    })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::NARROW))
-            .child(components::form_label(
-                strings.connection_field_protocol,
-                metrics,
-            ))
-            .child(choices)
-    }
 
     /// The SSH jump hosts of a Telnet connection, in the order they are visited, and
     /// the button that opens the picker of the saved SSH hosts that can be added (R6).
@@ -5265,6 +4975,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .debug_selector(move || field.debug_selector().to_owned())
+                    .child(self.host_field_anchor(&entity))
                     .child(entity)
                     .children(attached),
             );
@@ -5356,15 +5067,8 @@ impl ShelluneView {
                 })
                 .collect(),
             active_tab,
-            |this, tab, cx| {
-                if this.connection_editor_tab != tab {
-                    this.connection_editor_tab = tab;
-                    this.jump_picker = None;
-                    this.host_body_scroll
-                        .set_offset(gpui::point(px(0.0), px(0.0)));
-                    cx.notify();
-                }
-            },
+            Self::choose_connection_section,
+            window,
             cx,
         );
 
@@ -5378,14 +5082,6 @@ impl ShelluneView {
             .px(metrics.space(spacing::LOOSE))
             .py(metrics.space(spacing::BASE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter"
-                    && event.keystroke.modifiers.number_of_modifiers() == 1
-                    && event.keystroke.modifiers.secondary()
-                {
-                    cx.stop_propagation();
-                    this.save_and_connect_connection(cx);
-                    return;
-                }
                 if this.handle_tag_chip_backspace(false, event, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -5395,10 +5091,6 @@ impl ShelluneView {
                 }
             }));
 
-        if !editing {
-            body = body.child(self.protocol_chooser(draft.protocol(), cx));
-        }
-        body = body.child(tabs_bar);
         // Telnet says what it is before anything is typed into it: everything a
         // session sends crosses the network as plain text (R6).
         if draft.protocol() == ProtocolKind::Telnet && active_tab == ConnectionEditorTab::General {
@@ -5418,9 +5110,11 @@ impl ShelluneView {
         // user choose. Only the fields this protocol has: no identity file, no secret, no jump chain
         // and no forwarding appears for a connection that cannot use them.
         let ux = copy::ux();
-        let mut basic = components::form_group(Icon::Server, ux.host_group_basic, metrics)
+        let mut basic = self
+            .host_basic_fields()
             .debug_selector(|| "connection.group.basic".to_owned());
-        let mut options = components::form_group(Icon::Settings, ux.host_group_options, metrics)
+        let mut options = self
+            .host_section(Icon::Settings, ux.host_group_options)
             .debug_selector(|| "connection.group.options".to_owned());
         let mut has_options = false;
         let mut proxy_group: Option<Div> = None;
@@ -5482,18 +5176,18 @@ impl ShelluneView {
                                         remembered,
                                         metrics,
                                     )
+                                    .track_focus(&self.host_editor_controls.remember)
+                                    .when(
+                                        self.host_editor_controls.remember.is_focused(window),
+                                        |control| {
+                                            control.text_color(theme::swatch(palette::ACCENT))
+                                        },
+                                    )
                                     .tooltip(components::tooltip(strings.host_remember_note))
                                     .on_click(cx.listener(
-                                        move |this, _event, _window, cx| {
-                                            let next = this
-                                                .hosts
-                                                .protocol_draft()
-                                                .is_some_and(|draft| !draft.remember());
-                                            if let Some(draft) = this.hosts.protocol_draft_mut() {
-                                                draft.set_remember(next);
-                                                this.mark_host_draft_dirty();
-                                            }
-                                            cx.notify();
+                                        |this, _, window, cx| {
+                                            window.focus(&this.host_editor_controls.remember);
+                                            this.toggle_connection_remember(cx)
                                         },
                                     )),
                                 ),
@@ -6144,10 +5838,9 @@ impl ShelluneView {
                 // own, after the protocol's options (R5).
                 ConnectionFormField::ProxyHost => {
                     proxy_group = Some(
-                        components::form_group(
+                        self.host_section(
                             Icon::Forward,
                             copy::proxy_for(self.workspace.locale()).section,
-                            metrics,
                         )
                         .debug_selector(|| "connection.group.proxy".to_owned())
                         .child(self.proxy_section(
@@ -6213,159 +5906,7 @@ impl ShelluneView {
                 .child(strings.connection_not_started_note),
         );
 
-        let refusal = self
-            .hosts
-            .message()
-            .filter(|message| message.failed())
-            .map(|message| {
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "connection.message".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(message.text().to_owned()))
-            });
-
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Plug),
-            if editing {
-                strings.connection_editor_edit
-            } else {
-                strings.connection_editor_new
-            }
-            .to_owned(),
-            Some(draft.protocol().label().to_owned()),
-            "connection.editor.close",
-            cx,
-            |this, cx| this.request_close_connection_editor(cx),
-        );
-
-        let save_connect_shortcut =
-            if crate::app::Platform::current() == crate::app::Platform::MacOs {
-                "⌘↵"
-            } else {
-                "Ctrl+Enter"
-            };
-        let ux = copy::ux();
-        let discard_banner = self.host_confirm_discard.then(|| {
-            components::banner(Tone::Warning, metrics)
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(metrics.scale(spacing::TIGHT))
-                .debug_selector(|| "connection.discard.confirm".to_owned())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(ux.host_discard_prompt),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .child(
-                            components::compact_button(
-                                ux.host_discard_keep,
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id("connection.discard.keep")
-                            .debug_selector(|| "connection.discard.keep".to_owned())
-                            .on_click(cx.listener(
-                                |view, _event, _window, cx| {
-                                    view.host_confirm_discard = false;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            components::compact_button(
-                                ux.host_discard_confirm,
-                                Variant::Danger,
-                                metrics,
-                            )
-                            .id("connection.discard.ok")
-                            .debug_selector(|| "connection.discard.ok".to_owned())
-                            .on_click(cx.listener(
-                                |view, _event, _window, cx| {
-                                    view.close_connection_editor(cx);
-                                },
-                            )),
-                        ),
-                )
-        });
-        // A file that could not be read holds saving back: the form says so above
-        // its buttons and offers to read it again (R7).
-        let guard = self.data_guard_banner("connection.guard.form", cx);
-        let test_card = self.host_test_result_card("connection", cx);
-        let footer = components::modal_footer(metrics)
-            .children(discard_banner)
-            .children(guard)
-            .children(test_card)
-            .children(refusal.map(|refusal| refusal.w_full()))
-            .child(self.host_test_footer_button("connection", false, cx))
-            .child(div().flex_1())
-            .child(
-                self.text_button(
-                    SharedString::from("connection.cancel"),
-                    strings.host_cancel,
-                    Variant::Ghost,
-                    cx,
-                    |view, cx| view.request_close_connection_editor(cx),
-                )
-                .h(metrics.control_height()),
-            )
-            .child(
-                self.text_button(
-                    SharedString::from("connection.save"),
-                    strings.host_save,
-                    Variant::Secondary,
-                    cx,
-                    |view, cx| {
-                        let _ = view.save_connection(cx);
-                    },
-                )
-                .h(metrics.control_height())
-                .tooltip(components::tooltip(SharedString::from(format!(
-                    "{} (Enter)",
-                    strings.host_save
-                )))),
-            )
-            .child(
-                self.icon_text_button(
-                    SharedString::from("connection.save_connect"),
-                    Icon::Plug,
-                    strings.host_save_connect,
-                    Variant::Primary,
-                    cx,
-                    |view, cx| view.save_and_connect_connection(cx),
-                )
-                .h(metrics.control_height())
-                .tooltip(components::tooltip(SharedString::from(format!(
-                    "{} ({save_connect_shortcut})",
-                    strings.host_save_connect
-                )))),
-            );
-
-        Some(self.modal_with(
-            window,
-            HOST_EDITOR_ID,
-            640.0,
-            ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-            ModalBehaviour {
-                scroll: Some(self.host_body_scroll.clone()),
-                dismiss: None,
-                ..Default::default()
-            },
-        ))
+        Some(self.host_form_dialog(window, protocol, editing, tabs_bar, body, cx))
     }
 }
 

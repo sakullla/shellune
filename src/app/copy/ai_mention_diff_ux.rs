@@ -9,6 +9,10 @@ locale_table! {
         /// Compact footer/header hint in the `@` mention popover.
         mention_menu_hint: "@ Context · ↑↓ select · ↵ attach · Esc close",
             "@ 引用上下文 · ↑↓ 选择 · ↵ 附加 · Esc 关闭";
+        slash_menu_hint: "/ Commands · ↑↓ select · ↵ use · Esc close", "/ 快捷指令 · ↑↓ 选择 · ↵ 使用 · Esc 关闭";
+        scope_overview: "Overview", "概览";
+        scope_services: "Services", "服务";
+        scope_ports: "Ports", "端口";
         /// Group heading for open terminal sessions' recent output.
         mention_group_sessions: "Terminal sessions", "终端会话";
         /// Group heading for current terminal command blocks.

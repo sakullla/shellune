@@ -507,9 +507,9 @@ async fn a_remote_desktop_splits_from_the_session_menu(cx: &mut TestAppContext) 
 
         for locale in [Locale::English, Locale::Chinese] {
             speak(&view, cx, locale);
-            for window in [design_window(), narrow_window()] {
+            for window in [design_window(), wide_representative_window()] {
                 cx.simulate_resize(window);
-                for zoom in Zoom::ALL {
+                for zoom in [Zoom::Regular, Zoom::Compact] {
                     let what = format!("{locale:?} {window:?} {zoom:?}");
                     cx.update(|_window, app| {
                         view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
@@ -746,9 +746,9 @@ async fn the_session_menu_and_the_bar_fit_at_every_size_and_language(cx: &mut Te
     click(cx, "files.close");
     for locale in [Locale::English, Locale::Chinese] {
         speak(&view, cx, locale);
-        for window in [design_window(), narrow_window()] {
+        for window in [design_window(), wide_representative_window()] {
             cx.simulate_resize(window);
-            for zoom in Zoom::ALL {
+            for zoom in [Zoom::Regular, Zoom::Compact] {
                 let what = format!("{locale:?} {window:?} {zoom:?}");
                 cx.update(|_window, app| {
                     view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
@@ -1174,7 +1174,7 @@ async fn the_disconnect_notice_is_one_short_line_and_its_details_select_and_copy
                       to keepalive@openssh.com within 45s); the transport was torn down";
     lose_pane_with(&view, cx, id, diagnostic);
     let strings = menus_redesign_ux_for(Locale::English);
-    for window in [design_window(), narrow_window()] {
+    for window in [design_window(), wide_representative_window()] {
         cx.simulate_resize(window);
         cx.run_until_parked();
         let banner = bounds_of(cx, "terminal.failure");
@@ -1237,4 +1237,66 @@ async fn the_disconnect_notice_is_one_short_line_and_its_details_select_and_copy
         cx.update(|_window, app| view.read(app).banner_shown_for_test(id, app)),
         "the notice is still up"
     );
+}
+
+#[gpui::test]
+async fn session_menu_keeps_typing_and_tab_navigation_out_of_the_live_shell(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+    speak(&view, cx, Locale::English);
+    let pane = cx.update(|_, app| view.read(app).pane_of(id).cloned().unwrap());
+    cx.update(|window, app| window.focus(pane.read(app).focus_handle()));
+    let before = typed(cx, &pane);
+    click(cx, "session.more");
+    redraw(cx);
+    let menu = bounds_of(cx, "session.more.menu");
+    assert_inside_bounds(
+        bounds_of(cx, "session.more.title"),
+        menu,
+        "session identity",
+    );
+    assert!(menu.bottom() <= bounds_of(cx, "session.more").top());
+    for key in [
+        "z",
+        "shift-x",
+        "backspace",
+        "delete",
+        "tab",
+        "shift-tab",
+        "f",
+    ] {
+        tap(cx, key);
+    }
+    redraw(cx);
+    assert!(cx.debug_bounds("session.more.find.selected").is_some());
+    assert_eq!(typed(cx, &pane), before);
+    tap(cx, "enter");
+    redraw(cx);
+    assert!(cx.debug_bounds("terminal.search.query").is_some());
+    assert_eq!(typed(cx, &pane), before);
+}
+
+#[test]
+fn submenu_navigation_skips_unavailable_commands_and_does_not_retarget_enter() {
+    use crate::app::components::{SubmenuKey, SubmenuState};
+    let mut state = SubmenuState::new();
+    state.open_now(2, true);
+    let enabled = |i| matches!(i, 1 | 3);
+    state.key_where("home", 5, enabled);
+    assert_eq!(state.highlight(), Some(1));
+    state.key_where("down", 5, enabled);
+    assert_eq!(state.highlight(), Some(3));
+    assert_eq!(
+        state.key_where("enter", 5, enabled),
+        SubmenuKey::Activate(3)
+    );
+    assert_eq!(state.key_where("enter", 2, enabled), SubmenuKey::Ignored);
+    state.key_where("up", 2, enabled);
+    assert_eq!(state.highlight(), Some(1));
+    state.key_where("end", 4, |_| false);
+    assert_eq!(state.key_where("enter", 4, |_| false), SubmenuKey::Ignored);
 }

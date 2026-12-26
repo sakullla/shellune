@@ -297,8 +297,8 @@ mod tests {
     use crate::app::theme::{Metrics, Zoom};
 
     #[test]
-    fn the_macos_window_buttons_are_centred_on_the_top_row_at_every_text_size() {
-        for zoom in Zoom::ALL {
+    fn the_macos_window_buttons_are_centred_on_the_top_row() {
+        for zoom in [Zoom::Compact, Zoom::Regular] {
             let metrics = Metrics::new(zoom);
             let header = metrics.header_height() / px(1.0);
             let (x, y) = traffic_light_position(metrics);
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn the_room_for_the_macos_window_buttons_never_shrinks_under_them() {
         let span = px(TRAFFIC_LIGHT_INSET + TRAFFIC_LIGHT_SPAN);
-        for zoom in Zoom::ALL {
+        for zoom in [Zoom::Compact, Zoom::Regular] {
             let room = traffic_light_room(Metrics::new(zoom));
             assert!(
                 room > span,

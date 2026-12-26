@@ -22,18 +22,18 @@ use std::rc::Rc;
 
 use shellune_core::X11Forwarding;
 use shellune_core::{
-    BrowseFailure, BrowseState, ConnectionRecord, EventTag, FileKind, ForwardId, ForwardRule,
-    GroupBook, GroupPath, HostConfig, HostId, HostValidationError, LocalShell, ProtocolKind,
-    Session, SessionFailure, SessionId, SessionKind, SessionState, SplitAxis, TabAccent, TabId,
-    Transfer, TransferDirection, TransferProtocol, join_path,
+    BrowseFailure, BrowseState, ConnectionRecord, EventTag, FileKind, ForwardRule, GroupBook,
+    GroupPath, HostConfig, HostId, HostValidationError, LocalShell, ProtocolKind, Session,
+    SessionFailure, SessionId, SessionKind, SessionState, SplitAxis, TabAccent, TabId, Transfer,
+    TransferDirection, TransferProtocol, join_path,
 };
 #[cfg(test)]
 use shellune_ssh::RemoteEvent;
 use shellune_ssh::{AgentForwardStatus, PtySize, X11Status};
 use shellune_storage::{
-    AiHistoryStore, AiProviderStore, BookError, GroupService, HostBook, HostKey, HostStore,
-    HostTrust, ImportOutcome, ImportPreview, ImportedHost, McpSettingsStore, NoteStore,
-    PreferencesProblem, PreferencesStore, SecretStore, SnippetStore, StorageError, TrustStore,
+    AiHistoryStore, AiProviderStore, BookError, GroupService, HostBook, HostStore, HostTrust,
+    ImportOutcome, ImportPreview, ImportedHost, McpSettingsStore, NoteStore, PreferencesProblem,
+    PreferencesStore, SecretStore, SnippetStore, StorageError, TrustStore,
 };
 use shellune_terminal::GridSize;
 
@@ -58,7 +58,7 @@ use crate::app::files::{
     SortKey, browse_failure_text, display_path, kind_label, local_protocol_to_os, path_crumbs,
     path_problem_text, problem_text, transfer_problem_text,
 };
-use crate::app::forwarding::{ForwardCenter, ForwardConfirm};
+use crate::app::forwarding::ForwardCenter;
 use crate::app::hosts::{
     ConnectionChoice, ConnectionDraft, ConnectionField, ConnectionFormField, GroupAction,
     HostDraft, HostField, HostProtocolFilter, HostStatusFilter, HostsPanel, ImportPanel,
@@ -112,10 +112,14 @@ pub(crate) mod banner;
 pub(crate) mod batch;
 mod block_draft;
 pub(crate) mod broadcast;
+mod close;
+mod confirmation;
+mod connection;
 mod data_guard;
 mod desktop;
 mod drawer;
 mod file_bookmarks;
+mod file_browser;
 mod file_search;
 mod files_menu;
 mod forwarding;
@@ -129,7 +133,10 @@ mod monitor;
 mod notes;
 mod overlays;
 mod panes;
+mod paste;
+use paste::PasteEditor;
 mod proxy_form;
+mod quick;
 pub(crate) mod security;
 mod session_logs;
 mod sessions;
@@ -139,6 +146,7 @@ mod shell_profiles;
 mod snippet_use;
 mod startup;
 mod sync;
+mod table_reader;
 mod telnet;
 mod titlebar;
 mod toasts;
@@ -341,7 +349,7 @@ struct LiveSessionBox {
     files_filter_fields: Vec<(FileSource, Entity<TextField>)>,
     files_search_input: Option<Entity<TextField>>,
     transfers: Option<crate::app::transfers::DetachedSessionTransfers>,
-    forward_carrier_link: Option<shellune_ssh::ForwardLink>,
+    forward_carrier_link: Option<crate::app::forwarding::MovingForwards>,
     forward_carrier_attempt: Option<ForwardCarrier>,
     session_security: Option<Vec<shellune_ssh::NegotiatedSecurity>>,
     x11: Option<X11Status>,
@@ -426,9 +434,14 @@ struct SnippetNote {
 /// those entries and not whatever now occupies the same rows.
 #[derive(Clone)]
 struct FileDrag {
+    origin: FileDragOrigin,
+    names: crate::app::files::FileMarks,
+}
+
+#[derive(Clone)]
+struct FileDragOrigin {
     session: SessionId,
     source: FileSource,
-    names: Vec<String>,
     directory: String,
 }
 
@@ -571,7 +584,7 @@ enum PendingRemoteEditKind {
     },
     /// Bounded remote SFTP download destined for AI `@file` attachment (R4, R5).
     AttachToAi {
-        remote_path: String,
+        ticket: uuid::Uuid,
     },
 }
 
@@ -700,12 +713,13 @@ impl Render for FileDragLabel {
     }
 }
 
-/// Width of a file row's action column: one square per action that source offers,
-/// plus the gaps between them.
-///
-/// The column used to be a fixed 96 wide, which no longer holds four 24×24 targets:
-/// the row's buttons would spill out of it and cover the size next to them (R4). The
-/// header uses the same width, so the size column lines up down the list.
+/// Uniform lists measure the first row. Both the parent and ordinary
+/// entries need one hit target plus the two borders of the row frame.
+fn files_entry_height(metrics: Metrics) -> gpui::Pixels {
+    metrics.hit_target() + px(components::HAIRLINE_WIDTH) * 2.0
+}
+
+/// Width of the file actions shown over a hovered row.
 fn files_actions_width(metrics: Metrics, source: FileSource) -> gpui::Pixels {
     // A remote file shows download, send back, rename and delete; a local file shows
     // send, rename and delete. A folder shows only the last two, and keeps the slots
@@ -791,7 +805,7 @@ struct Attempt {
     /// This dial must not open a shell channel.
     forward_only: bool,
     /// Rules to start once this dial authenticates.
-    pending_rules: Vec<ForwardId>,
+    pending_rules: Vec<ForwardRule>,
 }
 
 /// The facts a connected attempt still needs after its transport has been taken.
@@ -801,7 +815,7 @@ struct ConnectedSession {
     ephemeral: bool,
     show: bool,
     forward_only: bool,
-    pending_rules: Vec<ForwardId>,
+    pending_rules: Vec<ForwardRule>,
 }
 
 /// An accepted chain identity that has not been written yet.
@@ -850,7 +864,7 @@ pub const SIDE_PANEL_MIN_TERMINAL_WIDTH: f32 = 420.0;
 /// Narrowest window that docks the AI/Notes side panel beside the terminal (R1).
 pub const SIDE_PANEL_DOCK_MIN_WIDTH: f32 = 760.0;
 /// Hit target width of the draggable side-panel splitter in logical pixels.
-const SIDE_PANEL_DIVIDER_HIT_WIDTH: f32 = 6.0;
+const SIDE_PANEL_DIVIDER_HIT_WIDTH: f32 = RightDockState::DIVIDER_WIDTH;
 /// Duration transient "Copied" micro-feedback stays visible on copy controls (R1).
 const COPY_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -892,10 +906,6 @@ const FILES_PERMISSIONS_MIN_COLUMN: f32 = 520.0;
 /// modified time beside the names, before text scale.
 const FILES_MODIFIED_MIN_COLUMN: f32 = 560.0;
 
-/// The narrowest the words of a column's batch bar get before its actions wrap under
-/// them, before text scale.
-const FILES_SELECTION_WORDS_MIN: f32 = 180.0;
-
 /// How often the shell looks for answers from a file view.
 ///
 /// Short enough that a directory appears as soon as the server answers, long enough
@@ -910,13 +920,8 @@ pub const FILES_REPORT_STEPS: usize = 12;
 
 /// The share of the window a failed bridge's explanation may take.
 ///
-/// The reason and the next step sit under the session bar, above the terminal that keeps
-/// working. At 720×480 with 200% text a 0.35 cap cut the short reason through the glyphs,
-/// and a 0.46 cap left the terminal with no height once the bar wrapped. The notice text
-/// uses a tighter line height so the short reason still fits this share on the first
-/// screen, and a longer failure scrolls with Page Up/Down once the box has the keyboard
-/// (R4, R11). Token v2's 13 px controls and 12 px captions take 0.40 of the window for
-/// the same two lines.
+/// Leave the terminal usable beneath the notice. Longer explanations
+/// scroll with Page Up and Page Down when the notice has focus.
 const X11_NOTICE_SHARE: f32 = 0.40;
 
 /// Ends a menu entry that asks for more input before it acts.
@@ -953,17 +958,6 @@ pub(crate) fn close_intent(platform: Platform, app_close_confirmed: bool) -> Clo
 
 /// The tallest the paste dialog's editor grows before it scrolls, in logical pixels.
 const PASTE_EDITOR_MAX_HEIGHT: f32 = 220.0;
-
-/// The paste dialog's editable copy of one waiting paste.
-pub(super) struct PasteEditor {
-    /// The session whose pane holds the paste.
-    session: SessionId,
-    /// The text as the pane holds it, to tell a new paste from this one.
-    original: String,
-    area: Entity<TextArea>,
-    /// Redraws the dialog as the text changes: its line count and its warning follow it.
-    _watch: gpui::Subscription,
-}
 
 /// Active right-side session context panel (Runbook notes, Built-in AI assistant, or SSH remote monitor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1105,6 +1099,7 @@ pub struct ShelluneView {
     note_mode_focus_pending: bool,
     /// Shared partial text selection state across rendered Markdown blocks (R3).
     markdown_selection: crate::app::markdown::MarkdownSelectionHandle,
+    table_reader: Option<table_reader::TableReader>,
     /// Set when a read-only block was painted into the shared selection's surface;
     /// cleared at the start of each frame, so it says whether the last frame drew one
     /// (UI/UX redesign R4).
@@ -1160,6 +1155,8 @@ pub struct ShelluneView {
     book: HostBook,
     /// The host list views, the open form and the last message.
     hosts: HostsPanel,
+    /// Whether the user expanded the current host file diagnostic.
+    host_read_details: bool,
     /// The batch task panel: its preview, its fields and the run on screen (R19, R21).
     batch: crate::app::batch::BatchPanel,
     /// Whether the batch page is already asking the runner what happened.
@@ -1336,7 +1333,8 @@ pub struct ShelluneView {
     /// The quick-connection form is open.
     quick_open: bool,
     /// Why the quick-connection form refused to start.
-    quick_error: Option<String>,
+    quick_error: Option<quick::QuickIssue>,
+    quick_controls: connection::ConnectionControls,
     /// The sign-in method the quick-connection form is set to.
     quick_method: MethodChoice,
     /// Address, port, user and the secret the chosen method still needs.
@@ -1359,6 +1357,8 @@ pub struct ShelluneView {
     reconnect: Option<SessionId>,
     /// The credentials fields, created once and reused per attempt.
     remote_fields: RemoteFields,
+    /// Focus and scrolling belong to the visible form, independently of the transport.
+    remote_controls: connection::ConnectionControls,
     /// The accepted server identities.
     trust: TrustStore,
     /// What that file really held the last time it was read or written.
@@ -1413,8 +1413,6 @@ pub struct ShelluneView {
     notes_filters_open: bool,
     /// Device-local preference: send AI prompt on Enter (Shift+Enter inserts newline) (R4).
     ai_send_on_enter: bool,
-    /// Whether the AI composer External MCP status/reconnect popover is open (R8).
-    ai_ext_mcp_popover_open: bool,
     /// Conversations with External MCP tools temporarily muted for the session (R8).
     ai_ext_mcp_session_disabled: std::collections::HashSet<String>,
     /// Per-conversation muted External MCP server IDs (R8).
@@ -1512,11 +1510,8 @@ pub struct ShelluneView {
     bottom_drawer: BottomDrawerState,
     /// Active pointer drag resizing the bottom drawer vertically (R3).
     bottom_drawer_drag: Option<drawer::BottomDrawerDrag>,
-    /// Scroll handle for the Command Blocks list inside the bottom drawer (R3).
-    bottom_drawer_blocks_scroll: gpui::ScrollHandle,
-    drawer_blocks_filter: drawer::DrawerBlockFilter,
-    drawer_blocks_selected: Option<shellune_terminal::CommandBlockId>,
-    drawer_blocks_detail_scroll: gpui::ScrollHandle,
+    /// Search results and reading position for the active terminal.
+    drawer_blocks: drawer::DrawerBlocks,
     /// Focus handle for keyboard navigation inside the bottom drawer (R3).
     bottom_drawer_focus: FocusHandle,
     /// Container focus handle for the expanded unified left workbench sidebar (R3).
@@ -1579,7 +1574,6 @@ pub struct ShelluneView {
     ai_host_rule_actions: [FocusHandle; 2],
     ai_slash_actions: [FocusHandle; 2],
     ai_leave_actions: [FocusHandle; 2],
-    ai_leave_reveal: std::rc::Rc<std::cell::Cell<bool>>,
     /// WebDAV sync: its settings, the job running in the background, the conflict
     /// question and the marker (R7, R8, R10).
     sync: sync::SyncCenter,
@@ -1597,6 +1591,7 @@ pub struct ShelluneView {
     snippet_folder_focus: FocusHandle,
     forward_label: Entity<TextField>,
     forward_search: Entity<TextField>,
+    forward_rules: forwarding::Rules,
     forward_listen_host: Entity<TextField>,
     forward_listen_port: Entity<TextField>,
     forward_target_host: Entity<TextField>,
@@ -1604,9 +1599,11 @@ pub struct ShelluneView {
     /// Whether forward events are being polled.
     forwards_polling: bool,
     /// Host-scoped forward-only dial metadata before the `Attempt` is created (R10).
-    active_forward_dial: Option<(HostId, Vec<ForwardId>)>,
+    active_forward_dial: Option<(HostId, Vec<ForwardRule>)>,
     /// Active tab of the SSH Host Editor dialog (R3).
     host_editor_tab: host_dialog::HostEditorTab,
+    /// Shared keyboard stops for the two forms of the host dialog.
+    host_editor_controls: host_dialog::HostEditorControls,
     /// Active tab of the non-SSH Connection Editor dialog (R3).
     connection_editor_tab: host_dialog::ConnectionEditorTab,
     /// Cancellable non-destructive Test Connection state in the Host Editor (R3).
@@ -1637,13 +1634,13 @@ pub struct ShelluneView {
     /// The form reconnects once the vault job that forgets a changed server identity
     /// is done, so the next attempt asks about the new identity instead of failing on
     /// the old record again.
-    pub(super) trust_replace_retry: bool,
+    trust_replace_retry: Option<connection::IdentityReview>,
     /// A non-loopback listen waiting for confirmation. Nothing is bound.
-    pending_exposure: Option<ForwardId>,
+    pending_exposure: Option<forwarding::StartReview>,
     /// A stop or a delete the user has been asked about and not answered yet.
-    forward_confirm: Option<(ForwardId, ForwardConfirm)>,
+    forward_confirm: Option<forwarding::DeleteRequest>,
     /// Confirmation pending before stopping all active tunnels of one host (R8).
-    forward_stop_all_confirm: Option<HostId>,
+    forward_stop_all_confirm: Option<forwarding::StopRequest>,
     /// Last safe local browser URL opened from an active local forward, for tests.
     #[cfg(test)]
     last_opened_forward_url: Option<String>,
@@ -1673,8 +1670,9 @@ pub struct ShelluneView {
     /// The application close is waiting because transfers, forwards, or an unsaved note draft
     /// are still active.
     closing_app: bool,
-    /// Title of an unsaved Runbook note draft that caused `closing_app` to ask before closing.
-    closing_app_note_title: Option<String>,
+    /// A non-secret summary of the editors a window close would discard.
+    closing_edits: close::ExitDrafts,
+    confirmation: confirmation::Controls,
     /// The user confirmed that those transfers may stop, so the window may close.
     app_close_confirmed: bool,
     /// The system asked to terminate and this shell refused to let it (R9).
@@ -1740,6 +1738,7 @@ pub struct ShelluneView {
     files_remote_scroll: gpui::ScrollHandle,
     files_local_list_scroll: UniformListScrollHandle,
     files_remote_list_scroll: UniformListScrollHandle,
+    files_delete_scroll: UniformListScrollHandle,
     files_search_scroll: UniformListScrollHandle,
     /// Focus of the file view's keyboard stops (R4), in the order [`files_stops`] gives.
     ///
@@ -1780,11 +1779,8 @@ pub struct ShelluneView {
     files_panel_focus_pending: Option<FileSource>,
     /// Where each control of a file column was when that column last drew it (R4).
     ///
-    /// A control the keyboard stops on has to be seen, and at 200% text in the minimum
-    /// window a question is taller than the slice the column shows. The rows are recorded
-    /// by the frame that drew them, so the column is turned to one before the frame that
-    /// has to show it: the ring is never drawn under an edge. The boxes are the column's
-    /// own content, so a turn is the difference between a box and the column's viewport.
+    /// Use the last frame's row bounds to scroll a newly focused control
+    /// into view before painting its focus ring.
     files_rows: Rc<RefCell<Vec<FilesRow>>>,
     /// Last viewport width, which chooses two columns or one.
     viewport_width: gpui::Pixels,
@@ -1808,6 +1804,8 @@ pub struct ShelluneView {
     palette_query: String,
     /// Cached base palette entries built when opening the palette to avoid per-frame rebuilds.
     palette_cache: Vec<crate::app::palette::Entry>,
+    /// The same ranked rows drive painting, pointer input and keyboard selection.
+    palette_matches: crate::app::palette::Matches,
     /// Device-local command palette frecency rankings (R11, R12).
     palette_frecency: crate::app::palette::FrecencyStore,
     /// Active mouse drag-to-reorder state on the session tab strip (R11).
@@ -1846,9 +1844,6 @@ pub struct ShelluneView {
     auto_reconnect_generation: u64,
     /// Sessions manually disconnected or whose auto-reconnect was explicitly cancelled (R10).
     manual_disconnects: std::collections::HashSet<SessionId>,
-    /// True after keyboard navigation until the pointer physically moves, preventing stationary
-    /// hover from stealing the keyboard selection.
-    palette_pointer_locked: bool,
     /// Last observed pointer position inside the palette list.
     palette_last_mouse: Option<gpui::Point<gpui::Pixels>>,
     /// Whether the last input was the pointer. A focus ring answers "where are the
@@ -1888,10 +1883,8 @@ pub struct ShelluneView {
     home_scroll: gpui::ScrollHandle,
     /// The session tabs, which scroll sideways once they no longer fit (R2).
     tab_scroll: gpui::ScrollHandle,
-    /// The tab the strip last brought into view and the strip's width then, so a newly
-    /// current tab - or the current tab of a strip that changed width - is scrolled to
-    /// once, and the user's own scrolling is left alone afterwards (R2).
-    tab_revealed: std::cell::Cell<Option<(shellune_core::TabId, gpui::Pixels)>>,
+    /// Last active or keyboard-focused tab, in unscrolled coordinates.
+    tab_revealed: Rc<std::cell::Cell<Option<TabReveal>>>,
     /// A category the navigation scrolled to and the page has not drawn there yet.
     settings_pending_reveal: std::cell::Cell<bool>,
     /// The specific settings item to scroll to when `settings_pending_reveal` is active.
@@ -1946,19 +1939,10 @@ pub struct ShelluneView {
     snippet_picker: Option<snippet_use::SnippetPicker>,
     /// The form that fills in a shortcut command's variables before it is used (R2).
     snippet_fill: Option<snippet_use::SnippetFill>,
-    /// Whether the list of every open tab is open.
-    tab_list_open: bool,
-    /// Search input inside the all-tabs overlay, present while the overlay is open.
-    tab_list_search: Option<Entity<TextField>>,
-    /// Current filter text inside the all-tabs overlay.
-    tab_list_query: String,
-    /// The row the keyboard is on in that list.
-    tab_list_selected: usize,
-    /// The keyboard target of that list, so it answers Up, Down, Enter and Escape
-    /// while it is open instead of passing them to the terminal behind it (R17).
-    tab_list_focus: FocusHandle,
-    tab_list_scroll: gpui::ScrollHandle,
-    tab_list_reveal: std::rc::Rc<std::cell::Cell<bool>>,
+    /// A single search and selection snapshot per opening of the tab switcher.
+    tab_list: Option<overlays::tabs::Switcher>,
+    split_picker_focus: FocusHandle,
+    split_picker_scroll: gpui::ScrollHandle,
     /// The keyboard target of the paste dialog, so the answer is given with the keys
     /// and nothing behind the dialog receives them (R17).
     paste_focus: FocusHandle,
@@ -1968,16 +1952,11 @@ pub struct ShelluneView {
     /// Ctrl+L would switch the language and Ctrl+W would close the tab behind a dialog
     /// that is waiting for an answer. It exists only while the dialog is up.
     paste_watch: Option<gpui::Subscription>,
-    /// Where the paste dialog's preview is scrolled to.
-    ///
-    /// The preview holds the whole block, so a long paste is read by scrolling it in
-    /// the dialog rather than by truncating it (R17).
-    paste_scroll: gpui::ScrollHandle,
     /// The editable copy of the waiting paste, so it can be corrected before it is sent.
     ///
     /// It belongs to one pane's one paste: a new paste, or the paste of another pane,
     /// gets a fresh editor holding its own text.
-    pub(super) paste_editor: Option<PasteEditor>,
+    paste_editor: Option<PasteEditor>,
     /// Whether this draw laid a dialog over the page. [`shell`]'s `modal` sets it, and
     /// the end of the draw reads and clears it.
     modal_drawn: std::cell::Cell<bool>,
@@ -2146,6 +2125,8 @@ pub struct ShelluneView {
     /// The keystroke interceptor that reads a captured shortcut before anything else
     /// resolves it. Dropped when the layer closes.
     capture_watch: Option<gpui::Subscription>,
+    /// A confirmation is valid only for the exact shortcut revision reviewed.
+    reset_keys_revision: Option<u64>,
     /// Why the last shortcut change could not be written to the preferences file. The
     /// change still holds for this run; the settings page says it may not survive a
     /// restart rather than pretending it was saved.
@@ -2342,13 +2323,11 @@ struct TabRename {
     session: Option<SessionId>,
     /// The name the user typed, on its way to the tab.
     field: Entity<TextField>,
-    /// Why the entered name could not be used, when it could not.
-    problem: Option<String>,
-    /// Whether the last save cut the name to the length a tab can hold.
-    ///
-    /// The dialog stays open in that case, holding the name that was kept, so the
-    /// shortening is read rather than missed between a keystroke and a closed window.
-    shortened: bool,
+    /// The colour is a draft until the user saves the name.
+    accent: Option<TabAccent>,
+    focus: FocusHandle,
+    return_to: Option<overlays::tabs::Switcher>,
+    _watch: gpui::Subscription,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2379,18 +2358,6 @@ impl AccentRow {
             Self::Rename => "tab.rename",
         }
     }
-}
-
-/// Which line the tab-name dialog carries about the length a tab can hold.
-///
-/// A name past the limit is cut rather than refused, so the dialog says so: while the
-/// field holds too much, and again when a save kept only the first characters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TabRenameLimit {
-    /// The field holds a name longer than a tab keeps.
-    Typing,
-    /// The last save kept only the first characters of the name.
-    Saved,
 }
 
 /// One control of a shortcut row.
@@ -2659,14 +2626,18 @@ impl ShelluneView {
         workspace: Workspace,
         root: &std::path::Path,
     ) -> Self {
-        Self::with_stores_online(
+        let mut view = Self::with_stores_online(
             cx,
             workspace,
             HostStore::at(root.to_path_buf()),
             TrustStore::at(root.to_path_buf()),
             std::sync::Arc::new(shellune_storage::MemorySecrets::new()),
             false,
-        )
+        );
+        // The status bar would otherwise collect real local readings even
+        // in scenarios which never open the monitor.
+        view.monitor.frozen = true;
+        view
     }
 
     /// Builds the shell over `store` with a credential store the test holds, so a sync
@@ -2792,8 +2763,20 @@ impl ShelluneView {
     /// because a command returned (ADR-2).
     #[cfg(feature = "ui-capture")]
     pub fn capture_overlay(&self) -> Option<&'static str> {
+        if self.snippet_fill_open() {
+            return Some("snippet-fill");
+        }
+        if self.snippet_picker_open() {
+            return Some("snippet-picker");
+        }
         if self.palette.is_some() {
             return Some("palette");
+        }
+        if self.quick_open {
+            return Some("quick");
+        }
+        if self.table_reader.is_some() {
+            return Some("table-reader");
         }
         if self.showing_connection_form && self.remote.is_some() {
             return Some("connect");
@@ -3060,6 +3043,7 @@ impl ShelluneView {
                 locale,
                 pane_cx,
             );
+            pane.capture_remote_target(host.target());
             pane.apply_presentation(mode);
             if !content.is_empty() {
                 pane.feed_for_test(content, pane_cx);
@@ -3167,6 +3151,34 @@ impl ShelluneView {
         self.workspace.note_attention(id, kind);
     }
 
+    /// Renders the same questions and stages as a real attempt without a
+    /// socket, credentials, or a timer dependency in the capture.
+    #[cfg(feature = "ui-capture")]
+    pub(crate) fn capture_remote_stage(&mut self, status: RemoteStatus, cx: &mut Context<Self>) {
+        if let Some(wait) = self
+            .form_session
+            .and_then(|id| self.workspace.connection_wait(id))
+        {
+            wait.expired.set(true);
+        }
+        if let (Some(id), RemoteStatus::Failed(failure)) = (self.form_session, &status) {
+            let reason = failure.identity_change().map_or(
+                shellune_core::SessionFailure::AuthenticationFailed,
+                |change| shellune_core::SessionFailure::HostIdentityChanged {
+                    stored: change.stored.clone(),
+                    algorithm: change.algorithm.clone(),
+                    presented: change.presented.clone(),
+                },
+            );
+            self.workspace.session_failed(id, reason);
+        }
+        if let Some(panel) = self.remote.as_mut() {
+            panel.set_status(status);
+        }
+        self.sync_remote_fields(cx);
+        cx.notify();
+    }
+
     /// Opens the connection dialog at one stage, for a capture (R2, R17).
     ///
     /// Nothing is dialled: the panel reports the stage a real attempt would report, and
@@ -3234,12 +3246,18 @@ impl ShelluneView {
     #[cfg(feature = "ui-capture")]
     pub fn capture_fail_connection(&mut self, host: &HostConfig, cx: &mut Context<Self>) {
         self.capture_connection(host, cx);
+        self.capture_remote_stage(
+            RemoteStatus::Failed(RemoteFailure::from_error(
+                &shellune_ssh::ConnectError::AuthRejected,
+            )),
+            cx,
+        );
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub(crate) fn capture_identity_review(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.remote.as_mut() {
-            panel.fail(RemoteFailure::new(
-                "authentication failed",
-                "check the user name and the key",
-                true,
-            ));
+            panel.review_identity_change(true);
         }
         cx.notify();
     }
@@ -3434,6 +3452,23 @@ impl ShelluneView {
     }
 
     /// Opens the list of every tab, for a capture (R17).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_tab_filter(&mut self, query: &str, cx: &mut Context<Self>) {
+        if let Some(switcher) = &self.tab_list {
+            switcher
+                .field
+                .update(cx, |field, cx| field.set_text(query.to_owned(), cx));
+        }
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_rename_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.workspace.layout().active_tab_id() {
+            self.workspace.recolor_tab(tab, Some(TabAccent::Teal));
+            self.open_tab_rename(tab, window, cx);
+        }
+    }
+
     #[cfg(feature = "ui-capture")]
     pub fn capture_open_tab_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_tab_list(window, cx);
@@ -3785,7 +3820,20 @@ impl ShelluneView {
                 }),
             );
         }
+        self.sync_transfer_section();
         cx.notify();
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_transfer_queue(
+        &mut self,
+        id: SessionId,
+        conflict: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.transfers.seed_history_for_capture(id, conflict);
+        self.capture_transfer(id, false, cx);
+        self.capture_transfer(id, true, cx);
     }
 
     /// Opens the forwarding page of a capture host with its saved rules (R2, R6).
@@ -3916,6 +3964,27 @@ impl ShelluneView {
         cx.notify();
     }
 
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_download_question(
+        &mut self,
+        id: SessionId,
+        name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = if cfg!(windows) {
+            r"C:\Users\demo\Downloads"
+        } else {
+            "/Users/demo/Downloads"
+        };
+        self.files_ask_download_into(id, name, Some(folder.to_owned()), cx);
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_files_delete_question(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.files.mark_all(id, FileSource::Remote, true);
+        self.files_ask_delete_marked(id, FileSource::Remote, cx);
+    }
+
     /// Whether a file question is open in the session on screen, for a capture.
     #[cfg(feature = "ui-capture")]
     #[must_use]
@@ -4043,9 +4112,7 @@ impl ShelluneView {
     /// How many groups the tree drawing a shot holds (R18).
     #[cfg(feature = "ui-capture")]
     pub fn capture_group_tree_len(&self) -> usize {
-        self.hosts
-            .group_tree(&self.book, &self.groups, &|id| self.host_is_open(id))
-            .len()
+        self.sidebar_group_rows().len()
     }
 
     /// Opens the import panel on a file and reads it, so a shot shows what the file
@@ -4308,7 +4375,7 @@ impl ShelluneView {
             field
         });
         let passphrase = cx.new(|cx| {
-            let mut field = TextField::new(strings.auth_key_passphrase, cx);
+            let mut field = TextField::new(strings.host_secret_passphrase, cx);
             field.set_masked(true, cx);
             field.set_revealable(true, cx);
             field
@@ -4337,7 +4404,7 @@ impl ShelluneView {
             field
         });
         let quick_passphrase = cx.new(|cx| {
-            let mut field = TextField::new(strings.auth_key_passphrase, cx);
+            let mut field = TextField::new(strings.host_secret_passphrase, cx);
             field.set_masked(true, cx);
             field.set_revealable(true, cx);
             field
@@ -4348,6 +4415,8 @@ impl ShelluneView {
         let forward_label = cx.new(|cx| TextField::new(ux_init.fwd_label_placeholder, cx));
         let forward_search = cx.new(|cx| {
             let mut field = TextField::new(ux_init.fwd_search_placeholder, cx);
+            field.set_bubbles_vertical_arrows(true);
+            field.set_clearable(true, cx);
             field.set_leading_icon(Icon::Search, cx);
             field
         });
@@ -4497,6 +4566,7 @@ impl ShelluneView {
             notes_preview_focus: cx.focus_handle(),
             note_mode_focus_pending: false,
             markdown_selection: crate::app::markdown::MarkdownSelectionHandle::new(),
+            table_reader: None,
             readonly_drawn: Rc::new(std::cell::Cell::new(false)),
             toasts: Vec::new(),
             next_toast: 0,
@@ -4523,6 +4593,7 @@ impl ShelluneView {
             store,
             book: HostBook::new(),
             hosts: HostsPanel::new(),
+            host_read_details: false,
             batch: crate::app::batch::BatchPanel::new(),
             batch_polling: false,
             batch_actions: std::array::from_fn(|_| cx.focus_handle()),
@@ -4596,6 +4667,7 @@ impl ShelluneView {
             form_session: None,
             quick_open: false,
             quick_error: None,
+            quick_controls: connection::ConnectionControls::new(cx),
             quick_method: MethodChoice::Password,
             quick_address,
             quick_port,
@@ -4623,6 +4695,7 @@ impl ShelluneView {
             reconnect_screens: HashMap::new(),
             showing_connection_form: false,
             reconnect: None,
+            remote_controls: connection::ConnectionControls::new(cx),
             remote_fields: RemoteFields {
                 password,
                 key_path,
@@ -4705,10 +4778,7 @@ impl ShelluneView {
             right_dock_drag: None,
             bottom_drawer: BottomDrawerState::new(),
             bottom_drawer_drag: None,
-            bottom_drawer_blocks_scroll: gpui::ScrollHandle::new(),
-            drawer_blocks_filter: drawer::DrawerBlockFilter::All,
-            drawer_blocks_selected: None,
-            drawer_blocks_detail_scroll: gpui::ScrollHandle::new(),
+            drawer_blocks: drawer::DrawerBlocks::default(),
             bottom_drawer_focus: cx.focus_handle().tab_stop(true),
             workbench_left_focus: cx.focus_handle(),
             terminal_slot_focus: cx.focus_handle(),
@@ -4727,7 +4797,6 @@ impl ShelluneView {
             ai_providers: AiProviderLibrary::load(ai_provider_store),
             ai_history: AiHistoryLibrary::load(ai_history_store),
             ai_panel: AiPanelState::new(),
-            ai_ext_mcp_popover_open: false,
             ai_ext_mcp_session_disabled: std::collections::HashSet::new(),
             ai_ext_mcp_muted_servers: HashMap::new(),
             ai_compact_busy: std::collections::HashSet::new(),
@@ -4757,7 +4826,6 @@ impl ShelluneView {
             ai_host_rule_actions: std::array::from_fn(|_| cx.focus_handle()),
             ai_slash_actions: std::array::from_fn(|_| cx.focus_handle()),
             ai_leave_actions: std::array::from_fn(|_| cx.focus_handle()),
-            ai_leave_reveal: Default::default(),
             sync: sync_center,
             // A capture draws offline, so it never has an updater to call.
             update: update::UpdateCenter::new(if online {
@@ -4771,6 +4839,7 @@ impl ShelluneView {
             snippet_folder_focus: cx.focus_handle(),
             forward_label,
             forward_search,
+            forward_rules: forwarding::Rules::default(),
             forward_listen_host,
             forward_listen_port,
             forward_target_host,
@@ -4778,6 +4847,7 @@ impl ShelluneView {
             forwards_polling: false,
             active_forward_dial: None,
             host_editor_tab: host_dialog::HostEditorTab::General,
+            host_editor_controls: host_dialog::HostEditorControls::new(cx),
             connection_editor_tab: host_dialog::ConnectionEditorTab::General,
             host_test_state: None,
             next_host_test_id: 1,
@@ -4793,7 +4863,7 @@ impl ShelluneView {
             forward_host_focus: cx.focus_handle(),
             remote_more: false,
             remote_edit_auth: false,
-            trust_replace_retry: false,
+            trust_replace_retry: None,
             pending_exposure: None,
             forward_confirm: None,
             forward_stop_all_confirm: None,
@@ -4805,7 +4875,8 @@ impl ShelluneView {
             closing: None,
             closing_queue: std::collections::VecDeque::new(),
             closing_app: false,
-            closing_app_note_title: None,
+            closing_edits: Default::default(),
+            confirmation: confirmation::Controls::new(cx),
             app_close_confirmed: false,
             terminate_pending: false,
             exit_after_held_writes: None,
@@ -4828,6 +4899,7 @@ impl ShelluneView {
             files_remote_scroll: gpui::ScrollHandle::new(),
             files_local_list_scroll: UniformListScrollHandle::new(),
             files_remote_list_scroll: UniformListScrollHandle::new(),
+            files_delete_scroll: UniformListScrollHandle::new(),
             files_search_scroll: UniformListScrollHandle::new(),
             files_toolbar_upload_focus: cx.focus_handle(),
             files_toolbar_download_focus: cx.focus_handle(),
@@ -4855,6 +4927,7 @@ impl ShelluneView {
             palette: None,
             palette_query: String::new(),
             palette_cache: Vec::new(),
+            palette_matches: Default::default(),
             palette_frecency: crate::app::palette::FrecencyStore::load_from_dir(&data_root),
             tab_drag: None,
             tab_drag_suppress_click: false,
@@ -4873,7 +4946,6 @@ impl ShelluneView {
             auto_reconnects: HashMap::new(),
             auto_reconnect_generation: 0,
             manual_disconnects: std::collections::HashSet::new(),
-            palette_pointer_locked: false,
             palette_last_mouse: None,
             pointer_input: false,
             tool: None,
@@ -4889,7 +4961,7 @@ impl ShelluneView {
             settings_scroll: gpui::ScrollHandle::new(),
             home_scroll: gpui::ScrollHandle::new(),
             tab_scroll: gpui::ScrollHandle::new(),
-            tab_revealed: std::cell::Cell::new(None),
+            tab_revealed: Rc::default(),
             settings_pending_reveal: std::cell::Cell::new(false),
             settings_pending_reveal_item: std::cell::Cell::new(None),
             settings_item_offsets: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
@@ -4916,16 +4988,11 @@ impl ShelluneView {
             broadcast_focus: cx.focus_handle(),
             snippet_picker: None,
             snippet_fill: None,
-            tab_list_open: false,
-            tab_list_search: None,
-            tab_list_query: String::new(),
-            tab_list_selected: 0,
-            tab_list_focus: cx.focus_handle(),
-            tab_list_scroll: gpui::ScrollHandle::new(),
-            tab_list_reveal: std::rc::Rc::new(std::cell::Cell::new(false)),
+            tab_list: None,
+            split_picker_focus: cx.focus_handle(),
+            split_picker_scroll: gpui::ScrollHandle::new(),
             paste_focus: cx.focus_handle(),
             paste_watch: None,
-            paste_scroll: gpui::ScrollHandle::new(),
             paste_editor: None,
             modal_drawn: std::cell::Cell::new(false),
             question_watch: None,
@@ -5021,6 +5088,7 @@ impl ShelluneView {
             keymap_problem: None,
             key_capture: None,
             capture_watch: None,
+            reset_keys_revision: None,
             keymap_save_error: None,
             keys_search,
             settings_nav: settings::SettingsNav::new(),
@@ -5896,7 +5964,11 @@ impl ShelluneView {
         // Interception, not a key listener: a combination already bound to another
         // action has to be seen here first, otherwise it would run that action and
         // the capture layer would never learn what was pressed.
-        let watch = cx.intercept_keystrokes(move |event, _window, app| {
+        let owner = self.own_window.map(|handle| handle.window_id());
+        let watch = cx.intercept_keystrokes(move |event, window, app| {
+            if owner.is_some_and(|id| id != window.window_handle().window_id()) {
+                return;
+            }
             let keystroke = event.keystroke.clone();
             let taken = view
                 .update(app, |view, cx| view.keys_capture_key(&keystroke, cx))
@@ -5978,7 +6050,13 @@ impl ShelluneView {
 
     /// Returns one action to its default shortcut.
     fn keys_reset(&mut self, action: &'static str, cx: &mut Context<Self>) {
-        self.keymap.reset(action);
+        if let Err(problem) = self.keymap.reset(action) {
+            self.keys_capture_start(action, cx);
+            if let Some(capture) = &mut self.key_capture {
+                capture.problem = Some(problem);
+            }
+            return;
+        }
         self.keymap_revision = self.keymap_revision.wrapping_add(1);
         if let Some(capture) = self.key_capture.as_mut() {
             capture.problem = None;
@@ -5988,6 +6066,8 @@ impl ShelluneView {
 
     /// Returns every action to its default shortcut.
     fn keys_reset_all(&mut self, cx: &mut Context<Self>) {
+        self.reset_keys_revision = None;
+        self.show_all_shortcut_states();
         self.keymap.reset_all();
         self.keymap_revision = self.keymap_revision.wrapping_add(1);
         self.keymap_problem = None;
@@ -6001,6 +6081,10 @@ impl ShelluneView {
     /// saved preference: the change holds for this run, the file on disk does not have
     /// it, and the settings page says so.
     fn keymap_changed(&mut self, cx: &mut Context<Self>) {
+        self.keys_control = 0;
+        self.keys_selected = self
+            .keys_selected
+            .min(self.key_rows(cx).len().saturating_sub(1));
         self.keymap_problem = None;
         crate::app::apply_keymap(cx, &self.keymap);
         // The terminals' own toolbars name the shortcuts, so they follow the change.
@@ -6183,6 +6267,7 @@ impl ShelluneView {
 
     /// Takes the trust file as it was read, here or behind the splash (R7).
     fn adopt_trust(&mut self, read: Result<HostTrust, String>) {
+        self.security.invalidate_trust_index();
         match read {
             Ok(trust) => {
                 self.trust_book = trust;
@@ -6296,7 +6381,7 @@ impl ShelluneView {
         self.hosts.set_status_filter(HostStatusFilter::Any);
         self.hosts.set_protocol_filter(HostProtocolFilter::All);
         self.hosts.set_tag_filter(None);
-        self.hosts_cursor = None;
+        self.reset_host_results();
         self.close_home_menu(cx);
         self.focus_hosts_search(window, cx);
     }
@@ -6312,9 +6397,6 @@ impl ShelluneView {
         let mut out = Vec::new();
         for row in list.rows() {
             match row {
-                crate::app::hosts::HostListRow::Group(_) => {
-                    snapshot_index += 1;
-                }
                 crate::app::hosts::HostListRow::Host(host) => {
                     if self.book.host(host.id).is_some() {
                         out.push((snapshot_index, host.id));
@@ -6458,6 +6540,10 @@ impl ShelluneView {
     /// to it - a new window, on macOS - still runs.
     pub(super) fn hosts_page_new_key(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.hosts_page_holds_keys(window, cx) {
+            if self.hosts_load_blocked() {
+                self.refuse_save_while_unreadable(cx);
+                return;
+            }
             self.hosts_page_new(cx);
         } else {
             cx.propagate();
@@ -6478,7 +6564,7 @@ impl ShelluneView {
         let secondary = modifiers.number_of_modifiers() == 1 && modifiers.secondary();
         let alt_only = modifiers.alt && modifiers.number_of_modifiers() == 1;
         let shift_only = modifiers.shift && modifiers.number_of_modifiers() == 1;
-        if !self.hosts_page_holds_keys(window, cx) {
+        if self.hosts_load_blocked() || !self.hosts_page_holds_keys(window, cx) {
             return false;
         }
         let search_focused = self.hosts_search.read(cx).focus_handle().is_focused(window);
@@ -6518,7 +6604,7 @@ impl ShelluneView {
             || self.batch.template_browser.is_some()
             || self.custom_shell_open
             || self.tab_rename.is_some()
-            || self.tab_list_open
+            || self.tab_list.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -6703,6 +6789,11 @@ impl ShelluneView {
             "f2" => {
                 if let Some(id) = self.active_hosts_cursor() {
                     self.edit_saved_connection(id, cx);
+                    true
+                } else if let Some(target) = self.home_direct_target() {
+                    if !event.is_held {
+                        self.edit_quick_target(&target, window, cx);
+                    }
                     true
                 } else {
                     false
@@ -7006,11 +7097,8 @@ impl ShelluneView {
     ///
     /// A closed group hides its rows, never its hosts: the count in its header and the
     /// result a selection covers are the same before and after.
-    pub(super) fn toggle_group_row(&mut self, path: Option<GroupPath>, cx: &mut Context<Self>) {
-        match path {
-            Some(path) => self.hosts.toggle_group(&path),
-            None => self.hosts.toggle_ungrouped(),
-        }
+    pub(super) fn toggle_group_row(&mut self, path: &GroupPath, cx: &mut Context<Self>) {
+        self.hosts.toggle_group(path);
         cx.notify();
     }
 
@@ -7845,214 +7933,6 @@ impl ShelluneView {
         self.snippet_focus.clone()
     }
 
-    /// Confirms the waiting paste, writing it into the pane that asked for it only.
-    ///
-    /// Returns whether a paste was waiting. Nothing is written when the answer is no.
-    fn confirm_paste_prompt(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.block_draft.is_some() {
-            self.apply_block_draft(false, false, cx);
-            return true;
-        }
-        let Some((id, pane)) = self.paste_prompt(cx) else {
-            return false;
-        };
-        let edited = self
-            .paste_editor
-            .take()
-            .filter(|editor| editor.session == id)
-            .map(|editor| editor.area.read(cx).text().to_owned());
-        let report_submission = self
-            .snippet_note
-            .is_some_and(|note| note.session == id && note.report_submission)
-            && pane.read(cx).pending_paste_runs()
-            && (pane.read(cx).state().accepts_input()
-                || (pane.read(cx).pending_paste_broadcasts()
-                    && self
-                        .broadcast_group_of(id)
-                        .is_some_and(|group| self.broadcast_reach(group, cx).0 > 0)));
-        let wrote = pane.update(cx, |pane, cx| match edited {
-            Some(text) => pane.confirm_edited_paste(&text, cx) && !text.is_empty(),
-            None => pane.confirm_paste(cx),
-        });
-        if wrote {
-            self.notes_on_runbook_paste_confirmed(id, &pane, cx);
-        } else {
-            self.notes_on_runbook_paste_cancelled(id);
-        }
-        self.settle_after_paste_answer(id, cx);
-        if wrote && report_submission {
-            self.toast(Tone::Positive, copy::ux().snippet_sent, None, cx);
-        }
-        true
-    }
-
-    /// Whether the paste dialog's text is being edited: then keys type into it.
-    fn paste_editing(&self, window: &Window, cx: &gpui::App) -> bool {
-        if let Some(draft) = &self.block_draft {
-            return draft.area.read(cx).focus_handle().is_focused(window);
-        }
-        self.paste_editor
-            .as_ref()
-            .is_some_and(|editor| editor.area.read(cx).focus_handle().is_focused(window))
-    }
-
-    /// Keeps the paste dialog's editor on the paste that is waiting now.
-    fn sync_paste_editor(&mut self, cx: &mut Context<Self>) {
-        let waiting = self.paste_prompt(cx).and_then(|(id, pane)| {
-            pane.read(cx)
-                .pending_paste_text()
-                .map(|text| (id, text.to_owned()))
-        });
-        match waiting {
-            Some((id, text)) => {
-                let current = self
-                    .paste_editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.session == id && editor.original == text);
-                if !current {
-                    let height = px(PASTE_EDITOR_MAX_HEIGHT);
-                    let area = cx.new(|cx| TextArea::new(text.clone(), height, cx));
-                    let watch = cx.observe(&area, |_view, _area, cx| cx.notify());
-                    self.paste_editor = Some(PasteEditor {
-                        session: id,
-                        original: text,
-                        area,
-                        _watch: watch,
-                    });
-                }
-            }
-            None => self.paste_editor = None,
-        }
-    }
-
-    /// The text in the paste dialog's editor, for a test.
-    #[cfg(test)]
-    pub fn paste_editor_text_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.paste_editor
-            .as_ref()
-            .map(|editor| editor.area.read(cx).text().to_owned())
-    }
-
-    /// Replaces the text in the paste dialog's editor, for a test.
-    #[cfg(test)]
-    pub fn set_paste_editor_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(editor) = self.paste_editor.as_ref() {
-            editor
-                .area
-                .update(cx, |area, cx| area.set_text_for_test(text, cx));
-        }
-    }
-
-    /// Drops the waiting paste without writing anything.
-    fn cancel_paste_prompt(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.block_draft.is_some() {
-            self.close_block_draft(cx);
-            return true;
-        }
-        let Some((id, pane)) = self.paste_prompt(cx) else {
-            return false;
-        };
-        pane.update(cx, |pane, cx| pane.cancel_paste(cx));
-        self.paste_editor = None;
-        self.notes_on_runbook_paste_cancelled(id);
-        self.settle_after_paste_answer(id, cx);
-        true
-    }
-
-    /// Reads one keystroke while the paste dialog is open.
-    ///
-    /// Escape and Enter are the two answers; every other combination is spent here so
-    /// neither the terminal behind the dialog nor a shortcut of the window acts on a
-    /// key that was pressed at a dialog (R17).
-    fn answer_paste_key(
-        &mut self,
-        keystroke: &gpui::Keystroke,
-        editing: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.paste_prompt_open(cx) {
-            return false;
-        }
-        if editing {
-            let mac = Platform::current() == Platform::MacOs;
-            let modifiers = &keystroke.modifiers;
-            let command = if mac {
-                modifiers.platform
-            } else {
-                modifiers.control
-            };
-            match keystroke.key.as_str() {
-                "escape" if !modifiers.modified() => {
-                    self.cancel_paste_prompt(cx);
-                }
-                "enter" if command => {
-                    self.confirm_paste_prompt(cx);
-                }
-                // The editor's own keys go to it (including Cmd/Ctrl+Z and
-                // Cmd+Shift+Z / Ctrl+Y for Undo/Redo, R8); any other combination with
-                // the command key is spent here, so no shortcut of the window runs
-                // behind the dialog while it is being typed into.
-                key if command
-                    && !(matches!(
-                        key,
-                        "a" | "c"
-                            | "x"
-                            | "v"
-                            | "left"
-                            | "right"
-                            | "up"
-                            | "down"
-                            | "home"
-                            | "end"
-                            | "backspace"
-                            | "delete"
-                    ) || (matches!(key, "z" | "y") && !modifiers.alt)) => {}
-                _ => return false,
-            }
-            self.paste_key_spent = true;
-            return true;
-        }
-        match keystroke.key.as_str() {
-            "escape" => {
-                self.cancel_paste_prompt(cx);
-            }
-            "enter" => {
-                self.confirm_paste_prompt(cx);
-            }
-            "up" | "down" | "pageup" | "pagedown" | "home" | "end"
-                if !keystroke.modifiers.modified() =>
-            {
-                scroll_by_key(&self.paste_scroll, keystroke.key.as_str());
-                cx.notify();
-            }
-            _ => {}
-        }
-        self.paste_key_spent = true;
-        true
-    }
-
-    /// Takes what an answer to the paste dialog implies.
-    ///
-    /// The corner note about a waiting saved command leaves with the prompt it spoke
-    /// about, and the keyboard goes back to the terminal that asked — not to a page
-    /// and not to the dialog, which no longer exists (R17).
-    fn settle_after_paste_answer(&mut self, id: SessionId, cx: &mut Context<Self>) {
-        self.settle_snippet_note_if_answered(cx);
-        // A manager that was on screen before the question is still on screen after it:
-        // the keyboard goes back to it, or to the field being edited, and never to the
-        // terminal behind it, which would take input the person cannot see (R17).
-        if self.tool == Some(shell::Tool::Snippets) {
-            let handle = self.snippet_panel.editor().map_or_else(
-                || self.preferred_snippet_list_focus(cx),
-                |editor| editor.name.read(cx).focus_handle().clone(),
-            );
-            self.snippet_focus_pending = Some(handle);
-        } else {
-            self.pane_focus_pending = Some(id);
-        }
-        cx.notify();
-    }
-
     /// Stops any active segmented line-by-line snippet sender on terminal panes that
     /// are no longer the active foreground session (R6).
     pub(super) fn stop_inactive_line_senders(&self, cx: &mut Context<Self>) {
@@ -8132,7 +8012,10 @@ impl ShelluneView {
             ),
             (&self.remote_fields.password, strings.auth_password),
             (&self.remote_fields.key_path, strings.auth_key),
-            (&self.remote_fields.passphrase, strings.auth_key_passphrase),
+            (
+                &self.remote_fields.passphrase,
+                strings.host_secret_passphrase,
+            ),
             (
                 &self.quick_address,
                 copy::ux_for(self.workspace.locale()).quick_address_placeholder,
@@ -8141,7 +8024,7 @@ impl ShelluneView {
             (&self.quick_user, strings.host_field_user),
             (&self.quick_password, strings.auth_password),
             (&self.quick_key, strings.auth_key),
-            (&self.quick_passphrase, strings.auth_key_passphrase),
+            (&self.quick_passphrase, strings.host_secret_passphrase),
             (
                 &self.host_key_search,
                 copy::ux_for(self.workspace.locale()).picker_search_keys,
@@ -8181,7 +8064,7 @@ impl ShelluneView {
         let notes_strings = copy::notes_for(self.workspace.locale());
         if let Some(search) = self.notes_panel.search.as_ref() {
             search.update(cx, |field, cx| {
-                field.set_placeholder(notes_strings.search_placeholder, cx);
+                field.set_placeholder(notes_strings.search_short, cx);
             });
         }
         if let Some(find_field) = self.notes_panel.find_field.as_ref() {
@@ -8262,6 +8145,7 @@ impl ShelluneView {
         }
         self.relabel_jump_picker(cx);
         self.relabel_sync_fields(cx);
+        self.relabel_security_fields(cx);
     }
 
     /// Puts the keyboard on what the page shows: the active terminal or desktop surface, or the page.
@@ -8332,6 +8216,7 @@ impl ShelluneView {
     }
 
     /// Adds a terminal for a session that just started and shows it.
+    #[cfg(any(test, feature = "ui-capture"))]
     fn push_pane(&mut self, tag: EventTag, pane: Entity<TerminalPane>, cx: &mut Context<Self>) {
         self.attach_pane(tag, pane, true, cx);
     }
@@ -9588,8 +9473,8 @@ impl ShelluneView {
                 }
                 return;
             }
-            terminal::PaneRequest::Broadcast(input) => {
-                self.broadcast_from(id, &input, cx);
+            terminal::PaneRequest::Broadcast { input, reviewed } => {
+                self.broadcast_from(id, &input, reviewed.as_deref(), cx);
                 return;
             }
             terminal::PaneRequest::LoginSecret { step, credential } => {
@@ -10243,6 +10128,16 @@ impl ShelluneView {
         Some(id)
     }
 
+    /// Offer a manual SCP transfer when this server has explicitly rejected
+    /// SFTP. This preselects the visible choice for a new form only.
+    fn files_form_protocol(&self, id: SessionId) -> TransferProtocol {
+        if self.files_failed_for_want_of_sftp(id) {
+            TransferProtocol::Scp
+        } else {
+            self.session_protocol(id)
+        }
+    }
+
     /// Asks for the local file to upload into a remote directory (R10).
     ///
     /// Two things are visible before anything is sent: the remote directory the file
@@ -10256,7 +10151,7 @@ impl ShelluneView {
             .and_then(|browser| browser.current_directory())
             .map(str::to_owned)
             .unwrap_or_else(|| "~".to_owned());
-        let protocol = self.session_protocol(id);
+        let protocol = self.files_form_protocol(id);
         let placeholder = self.strings().transfers_upload_placeholder;
         let field = cx.new(|cx| {
             let mut field = TextField::new(placeholder, cx);
@@ -10307,7 +10202,7 @@ impl ShelluneView {
             Some(directory) => join_path(directory, name),
             None => name.to_owned(),
         };
-        let protocol = self.session_protocol(id);
+        let protocol = self.files_form_protocol(id);
         let placeholder = self.strings().transfers_download_placeholder;
         let suggested = self
             .files
@@ -10360,7 +10255,7 @@ impl ShelluneView {
             (Some(directory), None) => directory.to_owned(),
             // No listing means no directory to start from; `~` is where a session
             // starts, and it is a path the user can see and correct before confirming.
-            (None, _) => "~".to_owned(),
+            (None, _) => "~/".to_owned(),
         };
         self.open_download_dialog(id, remote, folder, cx);
     }
@@ -10385,7 +10280,7 @@ impl ShelluneView {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let protocol = self.session_protocol(id);
+        let protocol = self.files_form_protocol(id);
         let placeholder = self.strings().transfers_download_placeholder;
         let suggested = folder.unwrap_or_else(default_download_directory);
         let field = cx.new(|cx| {
@@ -10610,7 +10505,10 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let inband = self.inband_session_of(id);
-        self.transfers.decide(id, choice);
+        if !self.transfers.decide(id, choice) {
+            self.transfer_action_refused(cx);
+            return;
+        }
         if let Some(session) = inband {
             self.nudge_inband(session, cx);
         }
@@ -10625,7 +10523,10 @@ impl ShelluneView {
         choice: shellune_core::OverwriteChoice,
         cx: &mut Context<Self>,
     ) {
-        self.transfers.decide_all(session, choice);
+        if self.transfers.decide_all(session, choice) == 0 {
+            self.transfer_action_refused(cx);
+            return;
+        }
         self.nudge_inband(session, cx);
         self.sync_transfer_section();
         cx.notify();
@@ -10654,7 +10555,8 @@ impl ShelluneView {
     /// reported is queued on both, and a completed one is never shown as running.
     /// Lists are ordered newest-first, preserving scroll position when viewing history (R4).
     fn sync_transfer_section(&mut self) {
-        let items: Vec<Transfer> = self.transfers.transfers_newest_first().cloned().collect();
+        self.workspace.sync_transfers(self.transfers.transfers());
+        let items = self.workspace.transfers().items();
         let new_center_count = items.len();
         if new_center_count > self.transfer_scroll_tracker.center_count {
             let offset_y = f32::from(self.transfer_inspection.center_scroll.offset().y);
@@ -10676,7 +10578,7 @@ impl ShelluneView {
         self.transfer_scroll_tracker.center_count = new_center_count;
 
         let mut counts_by_session: HashMap<SessionId, usize> = HashMap::new();
-        for task in &items {
+        for task in items {
             *counts_by_session.entry(task.session()).or_insert(0) += 1;
         }
         for (&session, &new_count) in &counts_by_session {
@@ -10708,8 +10610,8 @@ impl ShelluneView {
         }
         self.transfer_scroll_tracker.strip_counts = counts_by_session;
 
-        self.transfer_inspection.sync(&items, &self.workspace);
-        self.workspace.replace_transfers(items);
+        self.transfer_inspection
+            .sync(items, &self.workspace, &self.transfers);
     }
 
     /// Asks before closing a session that is moving files (R10).
@@ -10767,156 +10669,6 @@ impl ShelluneView {
             self.close_session(next, cx);
         }
         cx.notify();
-    }
-
-    /// The question shown before a session with active transfers is closed (R9).
-    fn close_transfer_question(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        let id = self.closing?;
-        let active: Vec<Transfer> = self
-            .transfers
-            .for_session(id)
-            .filter(|task| task.is_active())
-            .cloned()
-            .collect();
-        let rules = self.forwards.active_on(id);
-        if active.is_empty() && rules.is_empty() {
-            return None;
-        }
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let target = self
-            .workspace
-            .session(id)
-            .map_or_else(String::new, |session| session.title().to_owned());
-        let heading = if active.is_empty() {
-            format!("{}: {target}", strings.forward_close_rules)
-        } else {
-            format!(
-                "{}: {target} · {}",
-                strings.transfers_close_question,
-                active.len()
-            )
-        };
-        let mut list = Self::close_question_list("session.close.list", metrics);
-        list = self.interrupted_task_lines(list, "session.close.task", &active, metrics);
-        if !rules.is_empty() {
-            if !active.is_empty() {
-                list = list.child(
-                    div()
-                        .pt(metrics.space(spacing::HAIRLINE))
-                        .text_size(metrics.caption_size())
-                        .font_weight(metrics.medium_weight())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(strings.forward_close_rules),
-                );
-            }
-            list = self.interrupted_forward_lines(list, "session.close.forward", &rules, metrics);
-        }
-        let cancel = self
-            .text_button(
-                SharedString::from("session.close.cancel"),
-                strings.transfers_close_cancel,
-                Variant::Ghost,
-                cx,
-                |view, cx| view.cancel_close_session(cx),
-            )
-            .h(metrics.control_height());
-        let confirm = self
-            .text_button(
-                SharedString::from("session.close.confirm"),
-                strings.transfers_close_confirm,
-                Variant::Danger,
-                cx,
-                move |view, cx| view.confirm_close_session(cx),
-            )
-            .h(metrics.control_height());
-        Some(self.close_question_dialog(
-            window,
-            "session.close.question",
-            heading,
-            list,
-            [cancel, confirm],
-            "session.close.dismiss",
-            cx,
-            |view, cx| view.cancel_close_session(cx),
-        ))
-    }
-
-    /// The box the tasks a close would stop are listed in: a quiet well inside the
-    /// dialog, one line per task.
-    fn close_question_list(selector: &'static str, metrics: Metrics) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .px(metrics.space(spacing::SNUG))
-            .py(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_medium())
-            .bg(theme::swatch(palette::CHROME))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(move || selector.to_owned())
-    }
-
-    /// A question asked before a close stops running work, as a dialog over the window
-    /// (R5, R9).
-    ///
-    /// The danger tile and the question head it, the work that would stop is listed in
-    /// the body, and the footer keeps the way out first and the close last, in the
-    /// danger colour. Nothing behind it can be pressed while it is asked; Escape and
-    /// the close button keep everything running.
-    #[allow(clippy::too_many_arguments)]
-    fn close_question_dialog(
-        &self,
-        window: &Window,
-        id: &'static str,
-        heading: String,
-        list: Div,
-        actions: [Stateful<Div>; 2],
-        close_id: &'static str,
-        cx: &mut Context<Self>,
-        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> Div {
-        let metrics = self.metrics();
-        let (header, subtitle) = self.modal_header_lead(
-            Some(components::modal_icon(
-                Icon::Close,
-                Some(Tone::Danger),
-                metrics,
-            )),
-            heading,
-            None,
-            None,
-            close_id,
-            cx,
-            close,
-        );
-        let body = div()
-            .flex()
-            .flex_col()
-            .px(metrics.space(spacing::LOOSE))
-            .pt(metrics.space(spacing::TIGHT))
-            .pb(metrics.space(spacing::BASE))
-            .child(list)
-            .into_any_element();
-        let [cancel, confirm] = actions;
-        self.modal(
-            window,
-            id,
-            480.0,
-            shell::ModalContent {
-                header,
-                subtitle,
-                body,
-                footer: Some(
-                    components::modal_footer(metrics)
-                        .child(cancel)
-                        .child(confirm),
-                ),
-            },
-        )
     }
 
     /// Attaches `AppHub` window identity and initial observed bounds to this view (R5).
@@ -11099,9 +10851,7 @@ impl ShelluneView {
         self.session_menu = None;
         self.session_more = None;
         self.tab_drag = None;
-        if self.tab_has_connecting_attempt(tab_id) {
-            let message = self.strings().tab_move_blocked_connecting.to_owned();
-            self.toast(theme::Tone::Warning, message, None, cx);
+        if !self.tab_ready_to_move(tab_id, cx) {
             return None;
         }
         // The tab leaves broadcasting nothing: its group stays behind and ends, and its
@@ -11167,6 +10917,7 @@ impl ShelluneView {
                     true
                 }
             });
+            self.ai_cancel_file_reads(Some(id));
             let edit_req_ids: Vec<(SessionId, u64)> = self
                 .pending_remote_edits
                 .keys()
@@ -11423,9 +11174,10 @@ impl ShelluneView {
         drop_position: Option<gpui::Point<gpui::Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(detached) = self.detach_tab(tab_id, cx) else {
+        if !self.tab_ready_to_move(tab_id, cx) {
             return;
-        };
+        }
+        let source = cx.entity();
         let data_root = self.store.root().to_path_buf();
         let secrets = Some(self.secrets.clone());
         let online = self.mcp.online;
@@ -11451,20 +11203,91 @@ impl ShelluneView {
             .ok()
         });
         cx.defer(move |cx| {
-            if let Ok(handle) = crate::app::open_window_with_detached_tab(
-                cx,
-                data_root,
-                secrets,
-                detached,
-                saved_bounds,
-                online,
-            ) {
-                let _ = handle.update(cx, |view, _window, cx| {
-                    view.apply_hub_broadcast(HubBroadcast::Preferences(Box::new(prefs)), cx);
-                    view.checkpoint_layout();
-                });
+            let Ok(handle) =
+                crate::app::open_additional_window(cx, data_root, secrets, saved_bounds, online)
+            else {
+                source.update(cx, |view, cx| view.report_tab_move_failure(cx));
+                return;
+            };
+            if handle
+                .update(cx, |view, window, cx| {
+                    if view.receive_live_tab(&source, tab_id, window, cx) {
+                        view.apply_hub_broadcast(HubBroadcast::Preferences(Box::new(prefs)), cx);
+                        view.checkpoint_layout();
+                    } else {
+                        window.remove_window();
+                    }
+                })
+                .is_err()
+            {
+                source.update(cx, |view, cx| view.report_tab_move_failure(cx));
             }
         });
+    }
+
+    fn report_tab_move_failure(&mut self, cx: &mut Context<Self>) {
+        let words = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        self.toast(theme::Tone::Warning, words.tab_move_failed, None, cx);
+    }
+
+    fn tab_ready_to_move(&mut self, tab_id: TabId, cx: &mut Context<Self>) -> bool {
+        if self.tab_has_connecting_attempt(tab_id) {
+            self.toast(
+                theme::Tone::Warning,
+                self.strings().tab_move_blocked_connecting,
+                None,
+                cx,
+            );
+            return false;
+        }
+        self.workspace
+            .layout()
+            .tabs()
+            .iter()
+            .any(|tab| tab.id() == tab_id)
+    }
+
+    /// Only release live resources once the destination window can take
+    /// ownership immediately. A closed window or conflicting listener leaves
+    /// the tab in place, including its position, focus and running tasks.
+    fn receive_live_tab(
+        &mut self,
+        source: &Entity<Self>,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if source.entity_id() == cx.entity_id() {
+            return false;
+        }
+        let detached = source.update(cx, |from, cx| {
+            let tab = from
+                .workspace
+                .layout()
+                .tabs()
+                .iter()
+                .find(|tab| tab.id() == tab_id)?;
+            if tab
+                .session_ids()
+                .iter()
+                .any(|id| !self.forwards.accepts(&from.forwards, *id))
+            {
+                let words = copy::workbench_ux::workbench_ux_for(from.workspace.locale());
+                from.toast(
+                    theme::Tone::Warning,
+                    words.tab_move_forward_conflict,
+                    None,
+                    cx,
+                );
+                return None;
+            }
+            from.detach_tab(tab_id, cx)
+        });
+        let Some(detached) = detached else {
+            return false;
+        };
+        self.adopt_detached_tab(detached, Some(window), cx);
+        true
     }
 
     /// Detaches `tab_id` from this window and moves it live into an existing sibling
@@ -11479,16 +11302,24 @@ impl ShelluneView {
             return;
         }
         let Some(target_handle) = AppHub::handle_of(target, cx) else {
+            self.report_tab_move_failure(cx);
             return;
         };
-        let Some(detached) = self.detach_tab(tab_id, cx) else {
+        if !self.tab_ready_to_move(tab_id, cx) {
             return;
-        };
+        }
+        let source = cx.entity();
         cx.defer(move |cx| {
-            let _ = target_handle.update(cx, |view, window, cx| {
-                view.adopt_detached_tab(detached, Some(window), cx);
-                window.activate_window();
-            });
+            if target_handle
+                .update(cx, |view, window, cx| {
+                    if view.receive_live_tab(&source, tab_id, window, cx) {
+                        window.activate_window();
+                    }
+                })
+                .is_err()
+            {
+                source.update(cx, |view, cx| view.report_tab_move_failure(cx));
+            }
         });
     }
 
@@ -11844,7 +11675,7 @@ impl ShelluneView {
         self.closing_app
             && (self.transfers.any_active()
                 || self.forwards.any_active()
-                || (self.closing_app_note_title.is_some() && self.notes_panel.editor.is_some()))
+                || !self.closing_edits.is_empty())
     }
 
     /// Refuses to close the window while transfers, forwards, or an unsaved Runbook note
@@ -11856,14 +11687,14 @@ impl ShelluneView {
     /// A close with nothing to ask about still waits while saves are held back during a
     /// sync or an import: the window closes by itself once they are written (R8).
     fn refuse_app_close(&mut self, cx: &mut Context<Self>) -> bool {
-        let dirty_note = self.notes_dirty_draft_title(cx);
+        let drafts = self.exit_drafts(cx);
         if self.app_close_confirmed
-            || (!self.transfers.any_active() && !self.forwards.any_active() && dirty_note.is_none())
+            || (!self.transfers.any_active() && !self.forwards.any_active() && drafts.is_empty())
         {
-            self.closing_app_note_title = None;
+            self.closing_edits = Default::default();
             return !self.defer_exit_for_held_writes(sync::PendingExit::Window, cx);
         }
-        self.closing_app_note_title = dirty_note;
+        self.closing_edits = drafts;
         self.closing_app = true;
         cx.notify();
         false
@@ -11884,11 +11715,11 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let dirty_note = self.notes_dirty_draft_title(cx);
+        let drafts = self.exit_drafts(cx);
         if self.app_close_confirmed
-            || (!self.transfers.any_active() && !self.forwards.any_active() && dirty_note.is_none())
+            || (!self.transfers.any_active() && !self.forwards.any_active() && drafts.is_empty())
         {
-            self.closing_app_note_title = None;
+            self.closing_edits = Default::default();
             return !self.defer_exit_for_held_writes(sync::PendingExit::Quit, cx);
         }
         if self.hidden_for_reopen {
@@ -11903,7 +11734,7 @@ impl ShelluneView {
         if let Some(wid) = self.window_id {
             AppHub::note_window_active(wid, cx);
         }
-        self.closing_app_note_title = dirty_note;
+        self.closing_edits = drafts;
         self.terminate_pending = true;
         self.closing_app = true;
         cx.notify();
@@ -11912,7 +11743,7 @@ impl ShelluneView {
 
     fn cancel_close_app(&mut self, cx: &mut Context<Self>) {
         self.closing_app = false;
-        self.closing_app_note_title = None;
+        self.closing_edits = Default::default();
         self.terminate_pending = false;
         cx.notify();
     }
@@ -11920,7 +11751,7 @@ impl ShelluneView {
     fn confirm_close_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.app_close_confirmed = true;
         self.closing_app = false;
-        self.closing_app_note_title = None;
+        self.closing_edits = Default::default();
         let terminate = std::mem::take(&mut self.terminate_pending);
         self.close_all_sessions(cx);
         let exit = if terminate {
@@ -11938,166 +11769,6 @@ impl ShelluneView {
         } else {
             window.remove_window();
         }
-    }
-
-    /// The question shown before the application closes with transfers, forwards, or an
-    /// unsaved Runbook note draft still active.
-    fn close_app_question(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.closing_app {
-            return None;
-        }
-        let active: Vec<Transfer> = self
-            .transfers
-            .transfers()
-            .iter()
-            .filter(|task| task.is_active())
-            .cloned()
-            .collect();
-        let rules = self.forwards.active_rules();
-        let unsaved_note = self.notes_dirty_draft_title(cx);
-        if active.is_empty() && rules.is_empty() && unsaved_note.is_none() {
-            return None;
-        }
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let shared = copy::shared_for(self.workspace.locale());
-        let heading = if !active.is_empty() {
-            strings.transfers_close_app_question
-        } else if !rules.is_empty() {
-            strings.forward_close_app
-        } else {
-            shared.close_app_unsaved_note_heading
-        };
-        let mut list = Self::close_question_list("app.close.list", metrics);
-        list = self.interrupted_task_lines(list, "app.close.task", &active, metrics);
-        if !rules.is_empty() && !active.is_empty() {
-            list = list.child(
-                div()
-                    .pt(metrics.space(spacing::HAIRLINE))
-                    .text_size(metrics.caption_size())
-                    .font_weight(metrics.medium_weight())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(strings.forward_close_app),
-            );
-        }
-        list = self.interrupted_forward_lines(list, "app.close.forward", &rules, metrics);
-        if let Some(title) = unsaved_note {
-            if !active.is_empty() || !rules.is_empty() {
-                list = list.child(
-                    div()
-                        .pt(metrics.space(spacing::HAIRLINE))
-                        .text_size(metrics.caption_size())
-                        .font_weight(metrics.medium_weight())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(shared.close_app_unsaved_note_heading),
-                );
-            }
-            list = list.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(|| "app.close.note".to_owned())
-                    .child(SharedString::from(copy::fill(
-                        shared.close_app_unsaved_note_item,
-                        &[("title", &title)],
-                    ))),
-            );
-        }
-        let cancel = self
-            .text_button(
-                SharedString::from("app.close.cancel"),
-                strings.transfers_close_app_cancel,
-                Variant::Ghost,
-                cx,
-                |view, cx| view.cancel_close_app(cx),
-            )
-            .h(metrics.control_height());
-        let confirm = components::compact_button(
-            strings.transfers_close_app_confirm,
-            Variant::Danger,
-            metrics,
-        )
-        .h(metrics.control_height())
-        .id("app.close.confirm")
-        .debug_selector(|| "app.close.confirm".to_owned())
-        .on_click(cx.listener(|this, _event: &gpui::ClickEvent, window, cx| {
-            this.confirm_close_app(window, cx);
-        }));
-        Some(self.close_question_dialog(
-            window,
-            "app.close.question",
-            heading.to_owned(),
-            list,
-            [cancel, confirm],
-            "app.close.dismiss",
-            cx,
-            |view, cx| view.cancel_close_app(cx),
-        ))
-    }
-
-    /// Direction, host, source and target of a task a close would interrupt.
-    fn interrupted_forward_lines(
-        &self,
-        mut question: Div,
-        prefix: &'static str,
-        rules: &[ForwardRule],
-        metrics: Metrics,
-    ) -> Div {
-        for (index, rule) in rules.iter().enumerate() {
-            let target = rule
-                .target()
-                .map(|endpoint| endpoint.to_string())
-                .unwrap_or_else(|| "SOCKS".to_owned());
-            question = question.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector({
-                        let prefix = prefix.to_owned();
-                        move || format!("{prefix}.{index}")
-                    })
-                    .child(SharedString::from(format!(
-                        "{} · {} → {target}",
-                        rule.kind().label(),
-                        rule.listen()
-                    ))),
-            );
-        }
-        question
-    }
-
-    fn interrupt_line(&self, task: &Transfer) -> String {
-        format!(
-            "{} · {} · {} → {}",
-            self.direction_label(task.direction()),
-            self.transfer_host_label(task),
-            task.source(),
-            task.destination()
-        )
-    }
-
-    /// One line per task a close would interrupt: direction, host, source and target.
-    fn interrupted_task_lines(
-        &self,
-        mut question: Div,
-        prefix: &'static str,
-        tasks: &[Transfer],
-        metrics: Metrics,
-    ) -> Div {
-        for (index, task) in tasks.iter().enumerate() {
-            let line = self.interrupt_line(task);
-            question = question.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector({
-                        let prefix = prefix.to_owned();
-                        move || format!("{prefix}.{index}")
-                    })
-                    .child(SharedString::from(line)),
-            );
-        }
-        question
     }
 
     /// Closes every session, which is what leaving the application does (R7).
@@ -12662,6 +12333,9 @@ impl ShelluneView {
     /// on screen. A host list that is still loading does not get in the way: the
     /// destination changes either way.
     fn select(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_reader.take().is_some() {
+            self.markdown_selection.clear();
+        }
         self.remember_ai_provider_editor_focus(window, cx);
         if self.workspace.destination() == Destination::Settings
             && destination != Destination::Settings
@@ -12936,7 +12610,7 @@ impl ShelluneView {
             let phrase = field.read(cx).text().to_owned();
             if view.hosts.search() != phrase {
                 view.hosts.set_search(phrase);
-                view.hosts_cursor = None;
+                view.reset_host_results();
                 view.prune_hidden_focused_group();
                 cx.notify();
             }
@@ -12979,79 +12653,6 @@ impl ShelluneView {
     // -----------------------------------------------------------------------
     // The home page's direct connection (ADR-3)
     // -----------------------------------------------------------------------
-
-    /// Starts an unsaved connection to an address typed into the bar (R1).
-    ///
-    /// It is the quick-connection form's own path: the form's fields are filled with the
-    /// address, the method is "automatic" so the agent and the usual keys are tried
-    /// before anything is asked, and no secret typed earlier for another address travels
-    /// with it. Nothing is written to the host file. A refusal opens the form with its
-    /// reason, so the address can be corrected there.
-    fn connect_quick_target(
-        &mut self,
-        target: &crate::app::hosts::QuickTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.connect_quick_target_in(target, None, window, cx);
-    }
-
-    fn connect_quick_target_in(
-        &mut self,
-        target: &crate::app::hosts::QuickTarget,
-        split: Option<SplitAxis>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.security_reset_reveal();
-        let port = target
-            .port
-            .unwrap_or_else(|| shellune_core::Port::DEFAULT.get())
-            .to_string();
-        let fields = [
-            (self.quick_address.clone(), target.host.clone()),
-            (self.quick_port.clone(), port),
-            (self.quick_user.clone(), target.user.clone()),
-            (self.quick_password.clone(), String::new()),
-            (self.quick_key.clone(), String::new()),
-            (self.quick_passphrase.clone(), String::new()),
-        ];
-        for (field, text) in fields {
-            field.update(cx, |field, cx| field.set_text(text, cx));
-        }
-        self.quick_method = MethodChoice::Auto;
-        self.quick_error = None;
-        self.shell_menu_open = false;
-        self.launcher_target = LauncherTarget::NewTab;
-        let split = split.filter(|_| self.workspace.layout().active_pane().is_some());
-        if self.prepare_quick_connection(cx) {
-            self.quick_split_axis = None;
-            if let Some(axis) = split {
-                self.workspace.arm_split(axis);
-            } else {
-                self.workspace.disarm();
-            }
-            self.connect_remote(cx);
-            return;
-        }
-        // The reason is on the form; the form is where the address is corrected.
-        self.quick_split_axis = split;
-        if let Some(axis) = split {
-            self.workspace.arm_split(axis);
-        } else {
-            self.workspace.disarm();
-        }
-        self.quick_open = true;
-        if !matches!(
-            self.workspace.destination(),
-            Destination::LocalShells | Destination::Sessions
-        ) {
-            self.select(Destination::LocalShells, window, cx);
-        }
-        let handle = self.quick_address.read(cx).focus_handle().clone();
-        window.focus(&handle);
-        cx.notify();
-    }
 
     /// Marks a saved record as a favourite, or clears the mark, and writes the book.
     ///
@@ -13131,16 +12732,37 @@ impl ShelluneView {
         self.switch_form_protocol(ProtocolKind::Serial, cx);
     }
 
-    /// Redraws the settings page as the shortcut search is typed into.
-    ///
-    /// The filter is read from the field while the page draws, so nothing has to be
-    /// copied; the subscription exists only to make the page draw again.
+    /// A new search starts with the first matching action and its safe
+    /// change control. Moving the caret alone preserves the current result.
     fn bind_keys_search(&mut self, cx: &mut Context<Self>) {
         let search = self.keys_search.clone();
-        cx.observe(&search, |_view, _field, cx| {
+        let mut revision = search.read(cx).revision();
+        cx.observe(&search, move |view, field, cx| {
+            if revision != field.read(cx).revision() {
+                revision = field.read(cx).revision();
+                view.restart_shortcut_results();
+            }
             cx.notify();
         })
         .detach();
+        let view = cx.entity().downgrade();
+        search.update(cx, |field, _| {
+            field.on_submit(move |_, window, app| {
+                let view = view.clone();
+                window.defer(app, move |window, app| {
+                    let _ = view.update(app, |view, cx| {
+                        if view.keys_search.read(cx).focus_handle().is_focused(window)
+                            && let Some(action) = view.selected_key_row(cx)
+                        {
+                            view.keys_control = 0;
+                            window.focus(view.destination_focus(Destination::Settings));
+                            view.keys_capture_start(action.id, cx);
+                        }
+                    });
+                });
+                false
+            });
+        });
     }
 
     /// Mirrors one form field into the draft and lets Enter save the form.
@@ -13429,6 +13051,7 @@ impl ShelluneView {
     fn adopt_hosts(&mut self, read: Result<HostBook, String>, cx: &mut Context<Self>) {
         match read {
             Ok(book) => {
+                self.host_read_details = false;
                 self.book = book;
                 self.platforms = shellune_storage::PlatformStore::at(self.store.root()).load();
                 self.hosts.clear_message();
@@ -13685,10 +13308,13 @@ impl ShelluneView {
 
     /// The Tab stops of the SSH host dialog that are on screen in the active tab (R3).
     pub(super) fn host_dialog_tab_stops(&self) -> Vec<TabStop> {
+        use host_dialog::HostSwitch;
+
         let (Some(fields), Some(draft)) = (self.host_fields.as_ref(), self.hosts.draft()) else {
             return Vec::new();
         };
-        let mut visible = Vec::new();
+        let controls = &self.host_editor_controls;
+        let mut visible = controls.navigation(draft.editing().is_none());
         match self.host_editor_tab {
             host_dialog::HostEditorTab::General => {
                 visible.push(TabStop::Field(fields.address.clone()));
@@ -13699,12 +13325,18 @@ impl ShelluneView {
                 visible.push(TabStop::Field(fields.tags.clone()));
             }
             host_dialog::HostEditorTab::AuthSecurity => {
+                visible.push(TabStop::Control(controls.methods.clone()));
                 if draft.auth().needs_key_path() {
                     visible.push(TabStop::Field(fields.identity.clone()));
+                    visible.push(TabStop::Control(controls.passphrase.clone()));
                 }
                 if draft.needs_secret() {
                     visible.push(TabStop::Field(fields.secret.clone()));
+                    visible.push(TabStop::Control(controls.remember.clone()));
                 }
+                visible.push(controls.switch_stop(HostSwitch::Profile));
+                visible.push(controls.switch_stop(HostSwitch::Agent));
+                visible.push(controls.switch_stop(HostSwitch::X11));
             }
             host_dialog::HostEditorTab::NetworkJump => {
                 if !draft.jumps().is_empty() {
@@ -13727,6 +13359,7 @@ impl ShelluneView {
                 if !(proxy_set && !command_set) {
                     visible.push(TabStop::Field(fields.proxy.clone()));
                 }
+                visible.push(controls.switch_stop(HostSwitch::Keepalive));
                 if draft.connection().choice() == ConnectionChoice::Override
                     && let Some(conn) = self.host_connection_fields.as_ref()
                 {
@@ -13734,12 +13367,16 @@ impl ShelluneView {
                     visible.push(TabStop::Field(conn.misses.clone()));
                     visible.push(TabStop::Field(conn.timeout.clone()));
                 }
+                visible.push(controls.switch_stop(HostSwitch::Reconnect));
+                visible.push(controls.switch_stop(HostSwitch::Transfer));
             }
             host_dialog::HostEditorTab::Automation => {
                 visible.push(TabStop::Field(fields.startup.clone()));
+                visible.push(controls.switch_stop(HostSwitch::Integration));
                 visible.extend(self.automation_ui.dialog_stops());
             }
         }
+        visible.push(TabStop::Control(controls.actions.clone()));
         visible
     }
 
@@ -13750,7 +13387,8 @@ impl ShelluneView {
         else {
             return Vec::new();
         };
-        let mut visible = Vec::new();
+        let controls = &self.host_editor_controls;
+        let mut visible = controls.navigation(draft.editing().is_none());
         match self.connection_editor_tab {
             host_dialog::ConnectionEditorTab::General => {
                 for field in draft.fields() {
@@ -13760,6 +13398,9 @@ impl ShelluneView {
                         && let Some(entity) = fields.get(*field)
                     {
                         visible.push(TabStop::Field(entity.clone()));
+                        if *field == ConnectionFormField::Secret {
+                            visible.push(TabStop::Control(controls.remember.clone()));
+                        }
                     }
                 }
             }
@@ -13805,6 +13446,7 @@ impl ShelluneView {
                 }
             }
         }
+        visible.push(TabStop::Control(controls.actions.clone()));
         visible
     }
 
@@ -14744,16 +14386,14 @@ impl ShelluneView {
     }
 
     /// Saves the records, and only then adopts them as the current state.
-    fn commit_hosts(&mut self, next: HostBook, message: &str, cx: &mut Context<Self>) {
-        match self.write_hosts_file(&next) {
-            Ok(()) => self.adopt_written_hosts(next, message, true, cx),
-            // The records on disk did not change, so neither does the list: the
-            // message carries the reason the write produced.
-            Err(error) => {
-                self.hosts.set_message(error.to_string(), true);
-                cx.notify();
-            }
+    fn commit_hosts(&mut self, next: HostBook, message: &str, cx: &mut Context<Self>) -> bool {
+        if let Err(error) = self.write_hosts_file(&next) {
+            self.hosts.set_message(error.to_string(), true);
+            cx.notify();
+            return false;
         }
+        self.adopt_written_hosts(next, message, true, cx);
+        true
     }
 
     /// Adopts records already written to disk as the current state; `close` puts the
@@ -14822,41 +14462,48 @@ impl ShelluneView {
         let Some(id) = self.hosts.take_delete() else {
             return;
         };
-        let mut next = self.book.clone();
-        // The question is asked for a host or for a connection of another protocol; the
-        // book knows which list the record is in, and the message says which was removed.
-        let (remembers_secret, message) = if next.host(id).is_some() {
-            match next.remove(id) {
-                Ok(removed) => (removed.remembers_secret(), self.strings().hosts_deleted),
-                Err(error) => {
-                    self.hosts.set_message(error.to_string(), true);
-                    cx.notify();
-                    return;
-                }
-            }
+        let message = if self.book.host(id).is_some() {
+            self.strings().hosts_deleted
         } else {
-            match next.remove_connection(id) {
-                Ok(removed) => (
-                    removed.remembers_secret(),
-                    self.strings().connection_deleted,
-                ),
-                Err(error) => {
-                    self.hosts.set_message(error.to_string(), true);
-                    cx.notify();
-                    return;
-                }
+            self.strings().connection_deleted
+        };
+        self.remove_saved_connections(&[id], message, cx);
+    }
+
+    /// Credentials, recents and selection follow the same successful write.
+    /// Keep the old working set on a storage error so the user can retry.
+    fn remove_saved_connections(
+        &mut self,
+        ids: &[HostId],
+        message: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut next = self.book.clone();
+        let removed = match next.remove_connections(ids) {
+            Ok(removed) => removed,
+            Err(error) => {
+                self.hosts.set_message(error.to_string(), true);
+                cx.notify();
+                return false;
             }
         };
-        // A deleted connection's secret has nobody left to use it, wherever it waits.
-        self.desktop_secrets.remove(&id);
-        self.ephemeral_ssh_secrets.remove(&id);
-        // The file is written at once, whatever the vault's state; the password
-        // leaves the vault in a job of its own, after an unlock when it is
-        // locked (R1, ADR-4).
-        self.commit_hosts(next, message, cx);
-        if remembers_secret && self.book.connection(id).is_none() {
-            self.host_secrets_forget(&[id], cx);
+        if !self.commit_hosts(next, message, cx) {
+            return false;
         }
+        self.hosts.retain_selected(&self.book);
+        let mut remembered = Vec::new();
+        for record in removed {
+            let id = record.id();
+            self.desktop_secrets.remove(&id);
+            self.ephemeral_ssh_secrets.remove(&id);
+            if record.remembers_secret() {
+                remembered.push(id);
+            }
+        }
+        if !remembered.is_empty() {
+            self.host_secrets_forget(&remembered, cx);
+        }
+        true
     }
 
     // -----------------------------------------------------------------------
@@ -15164,22 +14811,23 @@ impl ShelluneView {
         })
         .detach();
 
-        let candidates = [password, key_path, passphrase];
-        let submit_view = cx.entity().downgrade();
-        for field in &candidates {
-            let submit_view = submit_view.clone();
+        for field in [password, key_path, passphrase] {
+            let submit_view = cx.entity().downgrade();
             field.update(cx, |text_field, _cx| {
+                text_field.set_tab_stop(true);
                 text_field.on_submit(move |_text, window, app| {
-                    let submit_view = submit_view.clone();
+                    let Some(view) = submit_view.upgrade() else {
+                        return false;
+                    };
+                    let Some(target) = view.read(app).connection_submit_target(app) else {
+                        return false;
+                    };
                     window.defer(app, move |_window, app| {
-                        let _ = submit_view.update(app, |view, cx| {
-                            let Some(panel) = view.remote.as_ref() else {
-                                return;
-                            };
-                            if panel.status().is_busy() || panel.status().is_asking() {
+                        view.update(app, |view, cx| {
+                            if view.connection_submit_target(cx) != Some(target) {
                                 return;
                             }
-                            if panel.status().failure().is_some() {
+                            if target.retry {
                                 view.retry_remote(cx);
                             } else {
                                 view.connect_remote(cx);
@@ -15190,167 +14838,24 @@ impl ShelluneView {
                 });
             });
         }
-        let tab_view = cx.entity().downgrade();
-        TextField::wire_dynamic_tab_ring(
-            &candidates,
-            move |app| {
-                let Some(view) = tab_view.upgrade() else {
-                    return Vec::new();
-                };
-                let view = view.read(app);
-                let Some(panel) = view.remote.as_ref() else {
-                    return Vec::new();
-                };
-                let method = panel.method();
-                let mut visible = Vec::new();
-                if method.takes_password() {
-                    visible.push(view.remote_fields.password.clone());
-                }
-                if method.needs_key_path() {
-                    visible.push(view.remote_fields.key_path.clone());
-                }
-                if method.needs_passphrase() {
-                    visible.push(view.remote_fields.passphrase.clone());
-                }
-                visible
-            },
-            cx,
-        );
-    }
-
-    /// Wires Enter submission, Tab traversal and `user@host:port` splitting on Quick Connect.
-    fn bind_quick_fields(&mut self, cx: &mut Context<Self>) {
-        let candidates = [
-            self.quick_address.clone(),
-            self.quick_port.clone(),
-            self.quick_user.clone(),
-            self.quick_password.clone(),
-            self.quick_key.clone(),
-            self.quick_passphrase.clone(),
-        ];
-        let submit_view = cx.entity().downgrade();
-        for field in &candidates {
-            let submit_view = submit_view.clone();
-            field.update(cx, |text_field, _cx| {
-                text_field.on_submit(move |_text, window, app| {
-                    let submit_view = submit_view.clone();
-                    window.defer(app, move |_window, app| {
-                        let _ = submit_view.update(app, |view, cx| {
-                            view.start_quick_connect(cx);
-                        });
-                    });
-                    false
-                });
-            });
-        }
-        let tab_view = cx.entity().downgrade();
-        let address_entity = self.quick_address.clone();
-        for field in &candidates {
-            let current = field.downgrade();
-            let tab_view = tab_view.clone();
-            let address_entity = address_entity.clone();
-            field.update(cx, |text_field, _cx| {
-                text_field.on_tab(move |shift, window, app| {
-                    let Some(me) = current.upgrade() else {
-                        return false;
-                    };
-                    if me == address_entity {
-                        let split_view = tab_view.clone();
-                        window.defer(app, move |_window, app| {
-                            let _ = split_view.update(app, |view, cx| {
-                                view.split_quick_address(cx);
-                            });
-                        });
-                    }
-                    let Some(view_entity) = tab_view.upgrade() else {
-                        return false;
-                    };
-                    let active = {
-                        let view = view_entity.read(app);
-                        let method = view.quick_method;
-                        let mut list = vec![
-                            view.quick_address.clone(),
-                            view.quick_port.clone(),
-                            view.quick_user.clone(),
-                        ];
-                        if method.takes_password() {
-                            list.push(view.quick_password.clone());
-                        }
-                        if method.needs_key_path() {
-                            list.push(view.quick_key.clone());
-                        }
-                        if method.needs_passphrase() {
-                            list.push(view.quick_passphrase.clone());
-                        }
-                        list
-                    };
-                    if active.len() < 2 {
-                        return false;
-                    }
-                    let Some(index) = active.iter().position(|entry| *entry == me) else {
-                        return false;
-                    };
-                    let next = if shift {
-                        (index + active.len() - 1) % active.len()
-                    } else {
-                        (index + 1) % active.len()
-                    };
-                    let handle = active[next].read(app).focus_handle().clone();
-                    window.focus(&handle);
-                    true
-                });
-            });
-        }
-    }
-
-    /// Splits `user@host:port` in the Quick Connect address field without overwriting an
-    /// explicit user or non-default port already typed in the form.
-    fn split_quick_address(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = self.quick_address.read(cx).text().trim().to_owned();
-        let (user, rest) = match text.split_once('@') {
-            Some((user, rest)) if !user.is_empty() && !rest.is_empty() => {
-                (Some(user.to_owned()), rest.to_owned())
-            }
-            _ => (None, text),
-        };
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((host, port))
-                if !host.contains(':')
-                    && !host.starts_with('[')
-                    && !host.is_empty()
-                    && !port.is_empty()
-                    && port.chars().all(|ch| ch.is_ascii_digit()) =>
-            {
-                (host.to_owned(), Some(port.to_owned()))
-            }
-            _ => (rest, None),
-        };
-        if user.is_none() && port.is_none() {
-            return false;
-        }
-        let address_field = self.quick_address.clone();
-        address_field.update(cx, |field, cx| field.set_text(host, cx));
-        if let Some(user) = user
-            && self.quick_user.read(cx).text().trim().is_empty()
-        {
-            let user_field = self.quick_user.clone();
-            user_field.update(cx, |field, cx| field.set_text(user, cx));
-        }
-        if let Some(port) = port
-            && self.quick_port.read(cx).text().trim() == shellune_core::Port::DEFAULT.to_string()
-        {
-            let port_field = self.quick_port.clone();
-            port_field.update(cx, |field, cx| field.set_text(port, cx));
-        }
-        true
     }
 
     /// Wires Tab and Shift+Tab across the visible Port Forwarding form fields, with the
     /// through-host control as the stop before the first of them (ADR-7).
     fn bind_forward_fields(&mut self, cx: &mut Context<Self>) {
         self.bind_batch_search(cx);
-        cx.observe(&self.forward_search, |_view, _field, cx| cx.notify())
-            .detach();
+        cx.observe(&self.forward_search, |view, field, cx| {
+            let field = field.read(cx);
+            if !field.is_composing() {
+                let query = field.text().trim().to_lowercase();
+                if query != view.forward_rules.query {
+                    view.forward_rules.query = query;
+                    view.forward_rules.reset();
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
         let candidates = [
             self.forward_label.clone(),
             self.forward_listen_host.clone(),
@@ -15359,6 +14864,27 @@ impl ShelluneView {
             self.forward_target_port.clone(),
         ];
         for field in &candidates {
+            let mut previous = field.read(cx).text().to_owned();
+            cx.observe(field, move |view, field, cx| {
+                let input = field.read(cx);
+                if input.is_composing() || input.text() == previous {
+                    return;
+                }
+                previous = input.text().to_owned();
+                if let Some(editor) = view.forwards.editor() {
+                    let still_invalid = view.forward_route(editor, cx).err().is_some_and(|issue| {
+                        editor.error.as_deref() == Some(issue.message(view.workspace.locale()))
+                    });
+                    if !still_invalid
+                        && let Some(editor) = view.forwards.editor_mut()
+                        && editor.error.take().is_some()
+                    {
+                        view.mark_forward_issue(None, cx);
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
             let me = field.downgrade();
             let tab_view = cx.entity().downgrade();
             field.update(cx, |text_field, _cx| {
@@ -15408,6 +14934,9 @@ impl ShelluneView {
 
     /// Copies the form's values into the fields, for a form that just opened or focused.
     fn sync_remote_fields(&mut self, cx: &mut Context<Self>) {
+        self.remote_controls
+            .scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         let Some(panel) = self.remote.as_ref() else {
             self.clear_auth_challenge_fields(cx);
             return;
@@ -15680,7 +15209,7 @@ impl ShelluneView {
     }
 
     /// Consumes host-scoped forward-only dial metadata when it matches `host`.
-    fn take_active_forward_dial(&mut self, host: HostId) -> Option<Vec<ForwardId>> {
+    fn take_active_forward_dial(&mut self, host: HostId) -> Option<Vec<ForwardRule>> {
         if self
             .active_forward_dial
             .as_ref()
@@ -15760,137 +15289,6 @@ impl ShelluneView {
             self.workspace.select(Destination::LocalShells);
         }
         self.sync_remote_fields(cx);
-        cx.notify();
-    }
-
-    /// Opens the quick-connection form on the workspace the user is already in.
-    fn open_quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_quick_connect_with_split(None, window, cx);
-    }
-
-    fn open_quick_connect_with_split(
-        &mut self,
-        split: Option<SplitAxis>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.security_reset_reveal();
-        if !self.quick_open {
-            self.remember_focus(window, cx);
-        }
-        self.quick_open = true;
-        self.quick_error = None;
-        self.shell_menu_open = false;
-        self.launcher_field = None;
-        self.launcher_target = LauncherTarget::NewTab;
-        let split = split.filter(|_| self.workspace.layout().active_pane().is_some());
-        self.quick_split_axis = split;
-        if let Some(axis) = split {
-            self.workspace.arm_split(axis);
-        } else {
-            self.workspace.disarm();
-        }
-        if !matches!(
-            self.workspace.destination(),
-            Destination::LocalShells | Destination::Sessions
-        ) {
-            self.select(Destination::LocalShells, window, cx);
-        }
-        let handle = self.quick_address.read(cx).focus_handle().clone();
-        window.focus(&handle);
-        cx.notify();
-    }
-
-    /// Builds an unsaved host from the quick-connection form and starts it.
-    fn start_quick_connect(&mut self, cx: &mut Context<Self>) {
-        if self.prepare_quick_connection(cx) {
-            let split = self
-                .quick_split_axis
-                .take()
-                .filter(|_| self.workspace.layout().active_pane().is_some());
-            if let Some(axis) = split {
-                self.workspace.arm_split(axis);
-            } else {
-                self.workspace.disarm();
-            }
-            self.quick_open = false;
-            self.connect_remote(cx);
-        }
-    }
-
-    /// Fills the connection form from the quick-connection fields.
-    ///
-    /// Nothing is written to the host file. Missing fields stay on the form with a
-    /// reason, and what was typed is kept. The chosen method is the only one whose
-    /// secret is collected.
-    pub(crate) fn prepare_quick_connection(&mut self, cx: &mut Context<Self>) -> bool {
-        self.split_quick_address(cx);
-        let strings = self.strings();
-        let address = self.quick_address.read(cx).text().trim().to_owned();
-        let port_text = self.quick_port.read(cx).text().trim().to_owned();
-        let user = self.quick_user.read(cx).text().trim().to_owned();
-        let password = self.quick_password.read(cx).text().to_owned();
-        let key_path = self.quick_key.read(cx).text().trim().to_owned();
-        let passphrase = self.quick_passphrase.read(cx).text().to_owned();
-        let port = match port_text.parse::<u16>() {
-            Ok(port) if port != 0 => port,
-            _ => {
-                self.refuse_quick(quick_port_reason(&port_text, strings), cx);
-                return false;
-            }
-        };
-        let name = if user.is_empty() {
-            address.clone()
-        } else {
-            format!("{user}@{address}")
-        };
-        let mut host = match HostConfig::new(name, address, port, user) {
-            Ok(host) => host,
-            Err(error) => {
-                self.refuse_quick(quick_host_reason(&error, strings), cx);
-                return false;
-            }
-        };
-        let method = self.quick_method;
-        if let Some(reason) = quick_auth_gap(method, &password, &key_path, &passphrase, strings) {
-            self.refuse_quick(reason, cx);
-            return false;
-        }
-        apply_quick_auth(&mut host, method, &key_path);
-        self.park_focused_form();
-        self.reconnect = None;
-        self.form_session = None;
-        let mut panel = RemotePanel::new(&host);
-        match method {
-            MethodChoice::Password | MethodChoice::Auto => panel.set_password(password),
-            MethodChoice::KeyFile => panel.set_key_path(key_path),
-            MethodChoice::EncryptedKeyFile => {
-                panel.set_key_path(key_path);
-                panel.set_passphrase(passphrase);
-            }
-            MethodChoice::Agent => {}
-            // The quick form offers no application key: a host that does not
-            // exist yet cannot name a vault record, so the choice is made in
-            // the host editor or the security page (ADR-7).
-            MethodChoice::ManagedKey => {}
-        }
-        self.chain = Some(ChainDraft::single(host.clone()));
-        self.pending_ephemeral = Some(host);
-        self.remote = Some(panel);
-        self.showing_connection_form = true;
-        self.quick_error = None;
-        self.sync_remote_fields(cx);
-        cx.notify();
-        // The form has done its job: the connection it describes is prepared. Its
-        // fields leave the screen, so the keyboard goes back where it came from.
-        self.quick_open = false;
-        self.restore_focus_pending = true;
-        true
-    }
-
-    /// Keeps a refusal on the quick-connection form.
-    fn refuse_quick(&mut self, reason: String, cx: &mut Context<Self>) {
-        self.quick_error = Some(reason);
         cx.notify();
     }
 
@@ -16135,24 +15533,10 @@ impl ShelluneView {
     /// what keeps a restored vault connecting without asking again (R7, R8,
     /// T5's handoff).
     pub(crate) fn effective_trust(&self) -> HostTrust {
-        let mut trust = self.trust_book.clone();
-        let Some(vault) = self.security.content() else {
-            return trust;
-        };
-        for entry in vault.trust().entries() {
-            trust.forget_algorithm(entry.host(), entry.port(), entry.algorithm());
-            if let Ok(key) = HostKey::new(
-                entry.algorithm().to_owned(),
-                entry.fingerprint().to_owned(),
-                entry.public_key().to_owned(),
-            ) {
-                // The vault entry is already validated; a refusal here would
-                // mean the record contradicts itself, and the honest answer is
-                // to leave the host unknown rather than trust a broken record.
-                let _ = trust.accept(entry.host(), entry.port(), &key, entry.accepted_unix());
-            }
+        match self.security.content() {
+            Some(vault) => self.trust_book.with_authority(vault.trust()),
+            None => self.trust_book.clone(),
         }
-        trust
     }
 
     /// Whether the field one method uses is drawn as bullets.
@@ -17728,29 +17112,36 @@ impl ShelluneView {
             });
             fields.push(field);
         }
-        let submit_view = cx.entity().downgrade();
         for (index, field) in fields.iter().enumerate() {
-            let next = fields.get(index + 1).map(Entity::downgrade);
-            let submit_view = submit_view.clone();
+            let submit_view = cx.entity().downgrade();
+            let source = field.entity_id();
             field.update(cx, |text_field, _cx| {
+                text_field.set_tab_stop(true);
                 text_field.on_submit(move |_text, window, app| {
-                    if let Some(next_field) = next.as_ref().and_then(gpui::WeakEntity::upgrade) {
-                        let handle = next_field.read(app).focus_handle().clone();
-                        window.focus(&handle);
-                        return false;
-                    }
                     let submit_view = submit_view.clone();
-                    window.defer(app, move |_window, app| {
+                    window.defer(app, move |window, app| {
                         let _ = submit_view.update(app, |view, cx| {
-                            view.submit_auth_challenge(cx);
+                            // A new prompt (even from the same host) owns new fields.
+                            if !view.connection_can_interact(cx)
+                                || view
+                                    .auth_challenge_fields
+                                    .get(index)
+                                    .is_none_or(|f| f.entity_id() != source)
+                            {
+                                return;
+                            }
+                            if let Some(next) = view.auth_challenge_fields.get(index + 1) {
+                                let handle = next.read(cx).focus_handle().clone();
+                                window.focus(&handle);
+                                view.remote_controls.reveal_focus(window, cx);
+                            } else {
+                                view.submit_auth_challenge(cx);
+                            }
                         });
                     });
                     false
                 });
             });
-        }
-        if fields.len() > 1 {
-            TextField::wire_tab_ring(&fields, cx);
         }
         self.focus_challenge_field = !fields.is_empty();
         self.auth_challenge_session = self.form_session;
@@ -18234,7 +17625,9 @@ impl ShelluneView {
     /// Why the quick-connection form refused to dial, when it did.
     #[cfg(test)]
     pub(crate) fn quick_refusal(&self) -> Option<&str> {
-        self.quick_error.as_deref()
+        self.quick_error
+            .as_ref()
+            .map(|issue| issue.message.as_str())
     }
 
     /// The address still in the quick-connection form.
@@ -18326,9 +17719,7 @@ impl ShelluneView {
     }
 
     /// Records a jump-chain failure through the same path a hop uses.
-    ///
-    /// The chain text names the hop. A direct [`ConnectError`] does not, and that
-    /// longer line is what a 720×480 window at 200% text used to cut off.
+    /// The diagnostic includes the failing hop as well as the error.
     #[cfg(test)]
     pub(crate) fn fail_chain_for_test(
         &mut self,
@@ -18347,45 +17738,6 @@ impl ShelluneView {
     }
 
     /// Tries again with whatever the form holds now.
-    /// Drops the record of a server identity that changed and connects again (R7).
-    ///
-    /// The user asked for it from the failure card, after seeing both fingerprints.
-    /// Nothing new is trusted here: the next attempt meets the server as a first
-    /// contact and shows its identity for an explicit accept or refuse. The record
-    /// lives in this device's file and in the vault; the vault half is a background
-    /// job, so the retry waits for it rather than failing on the old record again.
-    pub(super) fn replace_changed_identity(
-        &mut self,
-        address: &str,
-        port: u16,
-        algorithm: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.security_forget_trust_algorithm(address, port, algorithm, cx);
-        if self.security_busy() {
-            self.trust_replace_retry = true;
-        } else {
-            self.retry_remote(cx);
-        }
-        cx.notify();
-    }
-
-    /// Connects again after a changed identity was forgotten, once no vault job is
-    /// left that could still restore it.
-    pub(super) fn settle_trust_replace_retry(&mut self, cx: &mut Context<Self>) {
-        if self.trust_replace_retry && !self.security_busy() {
-            self.trust_replace_retry = false;
-            let waiting = self
-                .remote
-                .as_ref()
-                .and_then(|panel| panel.status().failure())
-                .is_some_and(|failure| failure.identity_change().is_some());
-            if waiting {
-                self.retry_remote(cx);
-            }
-        }
-    }
-
     fn retry_remote(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = self.remote.as_mut() {
             panel.set_status(RemoteStatus::Idle);
@@ -19153,1244 +18505,6 @@ impl ShelluneView {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Remote connections: the panel (R4, R6)
-    // -----------------------------------------------------------------------
-
-    /// The quick-connection form. It never writes a host by itself.
-    fn quick_panel(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        // The dialog around the form carries its title, hint and close button.
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(metrics.space(spacing::SNUG + 2.0))
-            .debug_selector(|| "quick.panel".to_owned())
-            .child(self.remote_field(
-                SharedString::from("quick.address"),
-                strings.host_field_address,
-                self.quick_address.clone(),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap(metrics.space(spacing::SNUG))
-                    .child(
-                        div()
-                            .w(metrics.scale(QUICK_PORT_WIDTH))
-                            .child(self.remote_field(
-                                SharedString::from("quick.port"),
-                                strings.host_field_port,
-                                self.quick_port.clone(),
-                            )),
-                    )
-                    .child(div().flex_1().child(self.remote_field(
-                        SharedString::from("quick.user"),
-                        strings.host_field_user,
-                        self.quick_user.clone(),
-                    ))),
-            );
-        let method = self.quick_method;
-        let mut methods = components::segmented(metrics);
-        // The quick form describes a host that does not exist yet, so the vault
-        // has no record for it to name: the application key is chosen in the
-        // host editor or the security page, where a key can be picked (ADR-7).
-        for choice in MethodChoice::ALL
-            .into_iter()
-            .filter(|choice| *choice != MethodChoice::ManagedKey)
-        {
-            let selected = choice == method;
-            let selector = quick_method_selector(choice);
-            methods = methods.child(
-                components::segment(choice.label(strings), selected, metrics)
-                    .id(("quick.method", choice as usize))
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.quick_method = choice;
-                        this.quick_error = None;
-                        cx.notify();
-                    })),
-            );
-        }
-        card = card
-            .child(div().flex().child(methods))
-            .child(caption_line(method.hint(strings).to_owned(), metrics));
-        if method.takes_password() {
-            card = card.child(self.remote_field(
-                SharedString::from("quick.password"),
-                strings.auth_password,
-                self.quick_password.clone(),
-            ));
-        }
-        if method.needs_key_path() {
-            card = card.child(self.remote_field(
-                SharedString::from("quick.key"),
-                strings.auth_key,
-                self.quick_key.clone(),
-            ));
-        }
-        if method.needs_passphrase() {
-            card = card.child(self.remote_field(
-                SharedString::from("quick.passphrase"),
-                strings.auth_key_passphrase,
-                self.quick_passphrase.clone(),
-            ));
-        }
-        if let Some(reason) = &self.quick_error {
-            card = card.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "quick.error".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(reason.clone())),
-            );
-        }
-        card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(metrics.space(spacing::TIGHT))
-                .child(self.text_button(
-                    SharedString::from("quick.cancel"),
-                    strings.host_cancel,
-                    Variant::Ghost,
-                    cx,
-                    |view, cx| {
-                        view.cancel_quick_connect(cx);
-                    },
-                ))
-                .child(
-                    self.icon_text_button(
-                        SharedString::from("quick.connect"),
-                        Icon::Plug,
-                        strings.remote_connect,
-                        Variant::Primary,
-                        cx,
-                        |view, cx| view.start_quick_connect(cx),
-                    )
-                    .debug_selector(|| "quick.connect".to_owned()),
-                ),
-        )
-    }
-
-    /// Attempts that are not the form on screen, each with its own cancel.
-    fn other_attempts(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let others: Vec<(usize, SessionId)> = self
-            .attempts
-            .iter()
-            .enumerate()
-            .filter(|(_, attempt)| self.form_session != Some(attempt.id))
-            .filter(|(_, attempt)| attempt.link.is_some() || attempt.panel.is_some())
-            .map(|(index, attempt)| (index, attempt.id))
-            .collect();
-        if others.is_empty() {
-            return div();
-        }
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
-            .debug_selector(|| "attempt.others".to_owned())
-            .child(components::section_label(strings.attempt_others, metrics));
-        for (index, id) in others {
-            let title = self
-                .panel_for(id)
-                .map(|panel| panel.host().name().to_owned())
-                .or_else(|| {
-                    self.workspace
-                        .session(id)
-                        .map(|session| session.title().to_owned())
-                })
-                .unwrap_or_default();
-            let status = self
-                .workspace
-                .session(id)
-                .map(|session| copy::session_state_label(session.state(), self.workspace.locale()))
-                .unwrap_or_default();
-            column = column.child(
-                components::row(metrics)
-                    .id(("attempt.row", index))
-                    .debug_selector({
-                        let selector = format!("attempt.row.{index}");
-                        move || selector
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.focus_attempt(id, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(components::stacked(title, status, metrics)),
-                    )
-                    .child({
-                        let selector = format!("attempt.cancel.{index}");
-                        components::compact_button(strings.attempt_cancel, Variant::Danger, metrics)
-                            .id(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector)
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                // The row opens the attempt; this button only ends it.
-                                cx.stop_propagation();
-                                this.close_session(id, cx);
-                            }))
-                    }),
-            );
-        }
-        column
-    }
-
-    /// The connection form, the trust question and the remote terminal.
-    ///
-    /// Everything on it is drawn from the state the transport reported: a host that
-    /// has not answered shows the form, an unknown identity shows the fingerprint and
-    /// two answers, and a live session shows the same terminal pane a local shell
-    /// uses. Nothing here can show a terminal for an attempt that failed.
-    fn remote_panel(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let Some(panel) = self.remote.as_ref() else {
-            return div();
-        };
-        let status = panel.status();
-
-        // The dialog around this panel carries the host, its state and the close
-        // button; the panel is the conversation with the server.
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(metrics.space(spacing::SNUG))
-            .debug_selector(|| "remote.panel".to_owned());
-        let forward_only = self
-            .active_forward_dial
-            .as_ref()
-            .is_some_and(|(host, _)| *host == panel.host().id())
-            || self.form_session.is_some_and(|id| {
-                self.attempts
-                    .iter()
-                    .any(|attempt| attempt.id == id && attempt.forward_only)
-            });
-        if forward_only {
-            column = column.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(|| "remote.forward_only".to_owned())
-                    .child(strings.forward_connect_only),
-            );
-        }
-
-        if let Some(prompt) = status.prompt() {
-            let sec_strings = self.security_strings();
-            let algorithm = prompt.algorithm().to_owned();
-            let fingerprint = prompt.fingerprint().to_owned();
-            let public_key_line = format!("{} {}", prompt.algorithm(), prompt.presented.public_key);
-            let randomart = prompt.presented.randomart();
-            let existing_algorithms: Vec<String> = self
-                .effective_trust()
-                .entries_for(&prompt.host, prompt.port)
-                .into_iter()
-                .map(|entry| entry.algorithm().to_owned())
-                .collect();
-            let is_additional = !existing_algorithms.is_empty();
-            let heading = if is_additional {
-                SharedString::from(sec_strings.trust_additional_title)
-            } else {
-                SharedString::from(strings.trust_title)
-            };
-            let body = if is_additional {
-                SharedString::from(copy::fill(
-                    sec_strings.trust_additional_body,
-                    &[("existing", &existing_algorithms.join(", "))],
-                ))
-            } else {
-                SharedString::from(strings.trust_body)
-            };
-            column = column.child(
-                components::banner(Tone::Warning, metrics)
-                    .gap(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::SNUG))
-                    .debug_selector(move || {
-                        if is_additional {
-                            "remote.trust.additional".to_owned()
-                        } else {
-                            "remote.trust".to_owned()
-                        }
-                    })
-                    .child(
-                        div()
-                            .text_size(metrics.body_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "remote.trust.title".to_owned())
-                            .child(heading),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .whitespace_normal()
-                            .debug_selector(|| "remote.trust.body".to_owned())
-                            .child(body),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .w_full()
-                            .gap(metrics.space(spacing::SNUG))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(metrics.space(spacing::TIGHT))
-                                    .child(self.trust_line(
-                                        strings.trust_algorithm,
-                                        "remote.trust.algorithm",
-                                        algorithm,
-                                    ))
-                                    .child(self.trust_line(
-                                        strings.trust_fingerprint,
-                                        "remote.trust.fingerprint",
-                                        fingerprint,
-                                    ))
-                                    .child(self.trust_line(
-                                        sec_strings.trust_public_key_label,
-                                        "remote.trust.public_key",
-                                        public_key_line,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .w_full()
-                                            .justify_end()
-                                            .pt(metrics.space(spacing::HAIRLINE))
-                                            .gap(metrics.space(spacing::TIGHT))
-                                            .child(self.text_button(
-                                                SharedString::from("remote.trust.reject"),
-                                                strings.trust_reject,
-                                                Variant::Danger,
-                                                cx,
-                                                |view, cx| view.answer_trust(false, cx),
-                                            ))
-                                            .child(self.text_button(
-                                                SharedString::from("remote.trust.accept"),
-                                                strings.trust_accept,
-                                                Variant::Primary,
-                                                cx,
-                                                |view, cx| view.answer_trust(true, cx),
-                                            )),
-                                    ),
-                            )
-                            .when_some(randomart, |row, art| {
-                                row.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_none()
-                                        .gap(metrics.space(spacing::HAIRLINE))
-                                        .child(
-                                            div()
-                                                .text_size(metrics.caption_size())
-                                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                                .child(sec_strings.trust_randomart_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .p(metrics.space(spacing::HAIRLINE))
-                                                .rounded(metrics.radius_small())
-                                                .bg(theme::swatch(palette::CANVAS))
-                                                .border_1()
-                                                .border_color(theme::swatch(palette::BORDER))
-                                                .font_family(terminal::monospace_family())
-                                                .text_size(metrics.caption_size())
-                                                .line_height(gpui::relative(1.05))
-                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                                .whitespace_nowrap()
-                                                .debug_selector(|| {
-                                                    "remote.trust.randomart".to_owned()
-                                                })
-                                                .child(SharedString::from(art)),
-                                        ),
-                                )
-                            }),
-                    ),
-            );
-        }
-
-        if let Some((_host_id, label, command)) = status.proxy_question() {
-            let label = label.to_owned();
-            let command = command.to_owned();
-            column = column.child(
-                components::banner(Tone::Warning, metrics)
-                    .gap(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::SNUG))
-                    .debug_selector(|| "remote.proxy".to_owned())
-                    .child(
-                        div()
-                            .text_size(metrics.body_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.remote_proxy_title),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "remote.proxy.hop".to_owned())
-                            .child(SharedString::from(label)),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "remote.proxy.command".to_owned())
-                            .child(SharedString::from(command)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .w_full()
-                            .justify_end()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .child(self.text_button(
-                                SharedString::from("remote.proxy.refuse"),
-                                strings.remote_proxy_refuse,
-                                Variant::Danger,
-                                cx,
-                                move |view, cx| view.answer_proxy(false, cx),
-                            ))
-                            .child(self.text_button(
-                                SharedString::from("remote.proxy.confirm"),
-                                strings.remote_proxy_confirm,
-                                Variant::Primary,
-                                cx,
-                                move |view, cx| view.answer_proxy(true, cx),
-                            )),
-                    ),
-            );
-        }
-
-        if let Some((_host_id, hop_label, challenge)) = status.auth_challenge() {
-            let title = if challenge.name.trim().is_empty() {
-                strings.remote_challenge_title.to_owned()
-            } else {
-                challenge.name.clone()
-            };
-            let hop_label = hop_label.map(str::to_owned);
-            let instructions = challenge.instructions.clone();
-            let prompts = challenge.prompts.clone();
-            let mut card = components::banner(Tone::Warning, metrics)
-                .gap(metrics.space(spacing::TIGHT))
-                .py(metrics.space(spacing::SNUG))
-                .debug_selector(|| "remote.challenge".to_owned())
-                .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
-                    if event.keystroke.key.as_str() == "escape" {
-                        view.cancel_auth_challenge(cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(
-                    div()
-                        .text_size(metrics.body_size())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .debug_selector(|| "remote.challenge.title".to_owned())
-                        .child(SharedString::from(title)),
-                )
-                .child(
-                    div()
-                        .text_size(metrics.label_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(strings.remote_challenge_body),
-                );
-            if let Some(hop_label) = hop_label {
-                card = card.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .debug_selector(|| "remote.challenge.hop".to_owned())
-                        .child(SharedString::from(hop_label)),
-                );
-            }
-            if !instructions.trim().is_empty() {
-                card = card.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .debug_selector(|| "remote.challenge.instructions".to_owned())
-                        .child(SharedString::from(instructions)),
-                );
-            }
-            for (index, item) in prompts.iter().enumerate() {
-                if let Some(field) = self.auth_challenge_fields.get(index) {
-                    let prompt_label = item.prompt.clone();
-                    card = card.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .gap(metrics.space(spacing::HAIRLINE))
-                            .debug_selector(move || format!("remote.challenge.prompt.{index}"))
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                    .child(SharedString::from(prompt_label)),
-                            )
-                            .child(field.clone()),
-                    );
-                }
-            }
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .justify_end()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(self.text_button(
-                        SharedString::from("remote.challenge.cancel"),
-                        strings.remote_challenge_cancel,
-                        Variant::Danger,
-                        cx,
-                        |view, cx| view.cancel_auth_challenge(cx),
-                    ))
-                    .child(self.text_button(
-                        SharedString::from("remote.challenge.submit"),
-                        strings.remote_challenge_submit,
-                        Variant::Primary,
-                        cx,
-                        |view, cx| view.submit_auth_challenge(cx),
-                    )),
-            );
-            column = column.child(card);
-        }
-
-        if let Some(_mode) = status.x11_question() {
-            column = column.child(
-                components::banner(Tone::Warning, metrics)
-                    .gap(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::SNUG))
-                    .debug_selector(|| "remote.x11".to_owned())
-                    .child(
-                        div()
-                            .text_size(metrics.body_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.x11_trusted_title),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "remote.x11.body".to_owned())
-                            .child(strings.x11_trusted_body),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .w_full()
-                            .justify_end()
-                            .flex_wrap()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .child(self.text_button(
-                                SharedString::from("remote.x11.answer.cancel"),
-                                strings.x11_trusted_cancel,
-                                Variant::Ghost,
-                                cx,
-                                |view, cx| view.answer_x11(X11Answer::Cancel, cx),
-                            ))
-                            .child(self.text_button(
-                                SharedString::from("remote.x11.answer.restricted"),
-                                strings.x11_trusted_restricted,
-                                Variant::Primary,
-                                cx,
-                                |view, cx| view.answer_x11(X11Answer::Restricted, cx),
-                            ))
-                            .child(self.text_button(
-                                SharedString::from("remote.x11.answer.trusted"),
-                                strings.x11_trusted_confirm,
-                                Variant::Danger,
-                                cx,
-                                |view, cx| view.answer_x11(X11Answer::Trusted, cx),
-                            )),
-                    ),
-            );
-        }
-
-        if let Some(failure) = status.failure() {
-            let reason = crate::app::workspace::sanitize_diagnostic(failure.reason());
-            let next_step =
-                copy::next_step_text(failure.next_step(), self.workspace.locale()).to_owned();
-            // What to do comes first and in the reader's language; the transport's own
-            // words follow as the detail they are, small and in the monospace face a
-            // person copies into a search or a ticket. The retry is the form's button
-            // below, so the card carries no second primary action.
-            column = column.child(
-                components::banner(Tone::Danger, metrics)
-                    .gap(metrics.space(spacing::HAIRLINE + 2.0))
-                    .py(metrics.space(spacing::TIGHT))
-                    .debug_selector(|| "remote.failure".to_owned())
-                    .child(match failure.phase() {
-                        // A proxied connection says which side failed: the proxy,
-                        // signing in to it, or the host behind it (R5).
-                        Some(phase) => div()
-                            .text_size(metrics.body_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Tone::Danger.text())
-                            .debug_selector(move || phase.debug_selector().to_owned())
-                            .child(phase.title(self.workspace.locale())),
-                        None => div()
-                            .text_size(metrics.body_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Tone::Danger.text())
-                            .child(strings.remote_failure_title),
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "remote.failure.next".to_owned())
-                            .child(SharedString::from(next_step)),
-                    )
-                    .when_some(failure.identity_change().cloned(), |banner, change| {
-                        // Both fingerprints, public keys, and randomart side by side so they
-                        // can be compared with what the administrator says; then the one way
-                        // forward, which drops only the changed algorithm and still ends in
-                        // the normal trust question (R3).
-                        let ux = copy::ux();
-                        let sec_strings = self.security_strings();
-                        let stored_public = self
-                            .effective_trust()
-                            .entry_for(&change.address, change.port, &change.algorithm)
-                            .map(|entry| entry.public_key())
-                            .filter(|body| !body.is_empty())
-                            .map(|body| format!("{} {body}", change.algorithm));
-                        let presented_public = (!change.public_key.is_empty())
-                            .then(|| format!("{} {}", change.algorithm, change.public_key));
-                        let stored_art = shellune_ssh::ssh_randomart_from_fingerprint(
-                            &change.algorithm,
-                            &change.stored,
-                        );
-                        let presented_art = shellune_ssh::ssh_randomart_from_fingerprint(
-                            &change.algorithm,
-                            &change.presented,
-                        );
-                        banner
-                            .child(self.trust_line(
-                                ux.identity_stored,
-                                "remote.identity.stored",
-                                change.stored.clone(),
-                            ))
-                            .child(self.trust_line(
-                                ux.identity_presented,
-                                "remote.identity.presented",
-                                format!("{} {}", change.algorithm, change.presented),
-                            ))
-                            .when_some(stored_public, |banner, key| {
-                                banner.child(self.trust_line(
-                                    sec_strings.trust_stored_randomart,
-                                    "remote.identity.stored.public_key",
-                                    key,
-                                ))
-                            })
-                            .when_some(presented_public, |banner, key| {
-                                banner.child(self.trust_line(
-                                    sec_strings.trust_presented_randomart,
-                                    "remote.identity.presented.public_key",
-                                    key,
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .whitespace_normal()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                    .child(ux.identity_replace_hint),
-                            )
-                            .child(
-                                div().flex().w_full().justify_end().child(
-                                    components::compact_button(
-                                        ux.identity_replace,
-                                        Variant::Danger,
-                                        metrics,
-                                    )
-                                    .id("remote.identity.replace")
-                                    .debug_selector(|| "remote.identity.replace".to_owned())
-                                    .on_click(cx.listener(
-                                        move |view, _event, _window, cx| {
-                                            view.replace_changed_identity(
-                                                &change.address,
-                                                change.port,
-                                                &change.algorithm,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(metrics.space(spacing::SNUG))
-                                    .when_some(stored_art, |row, art| {
-                                        row.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(metrics.space(spacing::HAIRLINE))
-                                                .child(
-                                                    div()
-                                                        .text_size(metrics.caption_size())
-                                                        .text_color(theme::swatch(
-                                                            palette::TEXT_MUTED,
-                                                        ))
-                                                        .child(sec_strings.trust_stored_randomart),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .p(metrics.space(spacing::HAIRLINE))
-                                                        .rounded(metrics.radius_small())
-                                                        .bg(theme::swatch(palette::CANVAS))
-                                                        .border_1()
-                                                        .border_color(theme::swatch(
-                                                            palette::BORDER,
-                                                        ))
-                                                        .font_family(terminal::monospace_family())
-                                                        .text_size(metrics.caption_size())
-                                                        .line_height(gpui::relative(1.05))
-                                                        .text_color(theme::swatch(
-                                                            palette::TEXT_SECONDARY,
-                                                        ))
-                                                        .whitespace_nowrap()
-                                                        .debug_selector(|| {
-                                                            "remote.identity.stored.randomart"
-                                                                .to_owned()
-                                                        })
-                                                        .child(SharedString::from(art)),
-                                                ),
-                                        )
-                                    })
-                                    .when_some(presented_art, |row, art| {
-                                        row.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(metrics.space(spacing::HAIRLINE))
-                                                .child(
-                                                    div()
-                                                        .text_size(metrics.caption_size())
-                                                        .text_color(theme::swatch(
-                                                            palette::TEXT_MUTED,
-                                                        ))
-                                                        .child(
-                                                            sec_strings.trust_presented_randomart,
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .p(metrics.space(spacing::HAIRLINE))
-                                                        .rounded(metrics.radius_small())
-                                                        .bg(theme::swatch(palette::CANVAS))
-                                                        .border_1()
-                                                        .border_color(theme::swatch(
-                                                            palette::BORDER,
-                                                        ))
-                                                        .font_family(terminal::monospace_family())
-                                                        .text_size(metrics.caption_size())
-                                                        .line_height(gpui::relative(1.05))
-                                                        .text_color(theme::swatch(
-                                                            palette::TEXT_PRIMARY,
-                                                        ))
-                                                        .whitespace_nowrap()
-                                                        .debug_selector(|| {
-                                                            "remote.identity.presented.randomart"
-                                                                .to_owned()
-                                                        })
-                                                        .child(SharedString::from(art)),
-                                                ),
-                                        )
-                                    }),
-                            )
-                    })
-                    .child(
-                        components::copy_on_click(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .font_family(crate::app::terminal::monospace_family())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .debug_selector(|| "remote.failure.reason".to_owned()),
-                            reason.clone(),
-                        )
-                        .child(SharedString::from(reason)),
-                    ),
-            );
-        }
-
-        if let Some(pane) = self.form_session.and_then(|id| self.pane_for(id))
-            && matches!(status, RemoteStatus::Live)
-        {
-            // A terminal needs rows: inside a scrolling list it would otherwise be
-            // squeezed to the height of its own border. The sessions destination
-            // gives it the whole panel; here it keeps a usable fixed height.
-            column = column.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w_full()
-                    .h(px(REMOTE_TERMINAL_HEIGHT))
-                    .rounded(metrics.radius_large())
-                    .bg(theme::swatch(palette::CANVAS))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .child(pane.clone()),
-            );
-        }
-
-        // The form is for choosing how to sign in, before an attempt or after one
-        // failed. While an attempt runs or waits for an answer, the progress above says
-        // what it uses; fields shown then could not change it.
-        // A failure that pressing again cannot fix - a changed server identity - offers
-        // no form: its card says what to check instead.
-        let retry_blocked = status.failure().is_some_and(|failure| !failure.retryable());
-        // A server that did not answer is not fixed by another way to sign in: such a
-        // failure offers the retry alone, and the form one press away.
-        let reach_failure = status
-            .failure()
-            .is_some_and(|failure| failure.retryable() && !failure.sign_in());
-        if reach_failure && !self.remote_edit_auth {
-            column = column.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(
-                        components::compact_button(
-                            copy::ux().connect_change_sign_in,
-                            Variant::Ghost,
-                            metrics,
-                        )
-                        .id("remote.edit_auth")
-                        .debug_selector(|| "remote.edit_auth".to_owned())
-                        .on_click(cx.listener(
-                            |view, _event, _window, cx| {
-                                view.remote_edit_auth = true;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        self.icon_text_button(
-                            SharedString::from("remote.retry"),
-                            Icon::Refresh,
-                            strings.recovery_retry,
-                            Variant::Primary,
-                            cx,
-                            |view, cx| view.retry_remote(cx),
-                        )
-                        .h(metrics.control_height())
-                        .px(metrics.space(spacing::BASE)),
-                    ),
-            );
-        } else if !matches!(status, RemoteStatus::Live)
-            && !status.is_asking()
-            && !status.is_busy()
-            && !retry_blocked
-        {
-            column = column.child(self.remote_form(cx));
-        }
-
-        column
-    }
-
-    /// One labelled value under the trust question.
-    fn trust_line(&self, label: &'static str, selector: &'static str, value: String) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .min_w_0()
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(label),
-            )
-            .child(
-                components::copy_on_click(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(terminal::monospace_family())
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .debug_selector(move || selector.to_owned()),
-                    value.clone(),
-                )
-                .child(SharedString::from(value)),
-            )
-    }
-
-    /// The method chooser and the fields the chosen method needs.
-    fn remote_form(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let Some(panel) = self.remote.as_ref() else {
-            return div();
-        };
-        let method = panel.method();
-        let busy = panel.status().is_busy();
-        let hop_label = panel.hop_label().map(str::to_owned);
-
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::SNUG - 2.0))
-            .debug_selector(|| "remote.form".to_owned());
-
-        if let Some(hop_label) = hop_label {
-            form = form.child(
-                div()
-                    .text_size(metrics.label_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "remote.hop".to_owned())
-                    .child(SharedString::from(hop_label)),
-            );
-        }
-
-        let mut methods = components::segmented(metrics);
-        for choice in MethodChoice::ALL {
-            let selected = choice == method;
-            methods = methods.child(
-                components::segment(choice.label(strings), selected, metrics)
-                    .id(("remote.method", choice as usize))
-                    .debug_selector(move || choice.debug_selector().to_owned())
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        if let Some(panel) = this.remote.as_mut() {
-                            panel.select_method(choice);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
-        form = form.child(div().flex().child(methods));
-        form = form.child(caption_line(method.hint(strings).to_owned(), metrics));
-
-        // The vault's method names the key that will sign: the reader checks a
-        // name and a fingerprint, not a path they would have to trust (R1).
-        if method == MethodChoice::ManagedKey {
-            let security = crate::app::copy::security_for(self.workspace.locale());
-            let line = if self.vault_locked() {
-                if panel.host().managed_key_id().is_some() {
-                    security.host_vault_locked_bound_key.to_owned()
-                } else {
-                    security.host_vault_locked_key.to_owned()
-                }
-            } else {
-                let named = panel
-                    .host()
-                    .managed_key_id()
-                    .and_then(|key| self.security.content().and_then(|vault| vault.key(key)))
-                    .map(|entry| {
-                        format!("{} · {}", entry.meta().name(), entry.meta().fingerprint())
-                    });
-                match named {
-                    Some(named) => copy::fill(security.managed_chosen, &[("name", &named)]),
-                    None => security.method_none.to_owned(),
-                }
-            };
-            form = form.child(
-                caption_line(line, metrics).debug_selector(|| "remote.managed.key".to_owned()),
-            );
-        }
-
-        if method.takes_password() {
-            form = form.child(self.remote_field(
-                SharedString::from("remote.password"),
-                if method == MethodChoice::Auto {
-                    copy::ux().host_password_optional
-                } else {
-                    strings.auth_password
-                },
-                self.remote_fields.password.clone(),
-            ));
-        }
-        if method.needs_key_path() {
-            form = form.child(self.remote_field(
-                SharedString::from("remote.key"),
-                strings.auth_key,
-                self.remote_fields.key_path.clone(),
-            ));
-        }
-        if method.needs_passphrase() {
-            form = form.child(self.remote_field(
-                SharedString::from("remote.passphrase"),
-                strings.auth_key_passphrase,
-                self.remote_fields.passphrase.clone(),
-            ));
-        }
-        if matches!(
-            method,
-            remote::MethodChoice::Agent | remote::MethodChoice::Auto
-        ) {
-            form = form.child(
-                caption_line(
-                    format!(
-                        "{}: {}",
-                        strings.auth_agent,
-                        remote::default_agent().label()
-                    ),
-                    metrics,
-                )
-                .debug_selector(|| "remote.agent.hint".to_owned()),
-            );
-        }
-
-        if let Some(reason) = panel.form_error() {
-            form = form.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "remote.form.error".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(reason.to_owned())),
-            );
-        }
-
-        // The X11 mode is part of this attempt, so it is chosen here as well as in the
-        // host dialog: a saved default decides what the form starts with, not what this
-        // connection has to use (R11).
-        let show_more = self.remote_more || panel.x11() != X11Forwarding::Off;
-        if !busy && !show_more {
-            form = form.child(
-                div().flex().child(
-                    components::compact_button(
-                        copy::ux().connect_more_options,
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .id("remote.more")
-                    .debug_selector(|| "remote.more".to_owned())
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.remote_more = true;
-                        cx.notify();
-                    })),
-                ),
-            );
-        }
-        if !busy && show_more {
-            let chosen = panel.x11();
-            let mut modes =
-                components::segmented(metrics).debug_selector(|| "remote.x11.mode".to_owned());
-            for (mode, label, selector) in [
-                (X11Forwarding::Off, strings.x11_off_label, "remote.x11.off"),
-                (
-                    X11Forwarding::Restricted,
-                    strings.x11_restricted_label,
-                    "remote.x11.restricted",
-                ),
-                (
-                    X11Forwarding::Trusted,
-                    strings.x11_trusted_label,
-                    "remote.x11.trusted",
-                ),
-            ] {
-                modes = modes.child(
-                    components::segment(label, mode == chosen, metrics)
-                        .id(selector)
-                        .debug_selector(move || selector.to_owned())
-                        .on_click(cx.listener(move |view, _event, _window, cx| {
-                            if let Some(panel) = view.remote.as_mut() {
-                                panel.set_x11(mode);
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
-            // One compact line: the dialog's body also holds the other attempts, and a
-            // paragraph here would push them out of a small window (R4, R11). What the
-            // three modes mean is in the tooltip; the risk sentence appears only when
-            // the mode that carries the risk is chosen.
-            form = form.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(
-                        div()
-                            .id("remote.x11.label")
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .tooltip(components::tooltip(strings.x11_note))
-                            .debug_selector(|| "remote.x11.label".to_owned())
-                            .child(strings.x11_connect_label),
-                    )
-                    .child(modes),
-            );
-            if chosen.needs_risk_confirmation() {
-                form = form.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(Tone::Warning.text())
-                        .debug_selector(|| "remote.x11.warning".to_owned())
-                        .child(strings.x11_trusted_body),
-                );
-            }
-        }
-
-        let verifying_vault = self.security_verifying_for_chain();
-        if busy {
-            form = form.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(Tone::Warning.text())
-                    .debug_selector(|| "remote.busy".to_owned())
-                    .child(strings.remote_connecting),
-            );
-        } else if verifying_vault {
-            let security = copy::security_for(self.workspace.locale());
-            let failed = panel.status().failure().is_some();
-            let (selector, label) = if failed {
-                ("remote.retry", strings.recovery_retry)
-            } else {
-                ("remote.connect", strings.remote_connect)
-            };
-            form = form
-                .child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(Tone::Warning.text())
-                        .debug_selector(|| "remote.verifying".to_owned())
-                        .child(security.lock_state_verifying),
-                )
-                .child(
-                    div().flex().justify_end().child(
-                        components::button_with_state(
-                            label,
-                            Variant::Primary,
-                            ControlState::Loading,
-                            metrics,
-                        )
-                        .id(SharedString::from(selector))
-                        .debug_selector(move || selector.to_owned())
-                        .h(metrics.control_height())
-                        .px(metrics.space(spacing::BASE)),
-                    ),
-                );
-        } else {
-            // After a failure the same button tries again with whatever the form now
-            // says - one primary action, not a retry in the card and a connect here.
-            let failed = panel.status().failure().is_some();
-            let (selector, label) = if failed {
-                ("remote.retry", strings.recovery_retry)
-            } else {
-                ("remote.connect", strings.remote_connect)
-            };
-            let mut action_row = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_end()
-                .gap(metrics.space(spacing::TIGHT));
-            if self.vault_locked() && self.chain_reads_vault() {
-                let security = copy::security_for(self.workspace.locale());
-                action_row = action_row.child(
-                    self.icon_text_button(
-                        SharedString::from("remote.vault.unlock"),
-                        Icon::Unlock,
-                        security.lock_unlock,
-                        Variant::Secondary,
-                        cx,
-                        |view, cx| {
-                            if let Some(panel) = view.remote.as_mut() {
-                                panel.clear_form_error();
-                            }
-                            view.security_begin(Vec::new(), cx);
-                        },
-                    )
-                    .h(metrics.control_height())
-                    .px(metrics.space(spacing::BASE)),
-                );
-            }
-            action_row = action_row.child(
-                self.icon_text_button(
-                    SharedString::from(selector),
-                    if failed { Icon::Refresh } else { Icon::Plug },
-                    label,
-                    Variant::Primary,
-                    cx,
-                    move |view, cx| {
-                        if failed {
-                            view.retry_remote(cx);
-                        } else {
-                            view.connect_remote(cx);
-                        }
-                    },
-                )
-                .h(metrics.control_height())
-                .px(metrics.space(spacing::BASE)),
-            );
-            form = form.child(action_row);
-        }
-        form
-    }
-
-    /// One labelled credential field.
-    fn remote_field(
-        &self,
-        selector: SharedString,
-        label: &'static str,
-        field: Entity<TextField>,
-    ) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::HAIRLINE + 2.0))
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex()
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(move || selector.to_string())
-                    .child(field),
-            )
-    }
-
     /// The import preview: the file it read, its limits and every host it describes.
     ///
     /// Nothing here is decided by the drawing code: the outcome, the notes and the
@@ -20399,12 +18513,14 @@ impl ShelluneView {
     fn import_panel(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
-        let ux = copy::ux();
-
         let path_field = match &self.import_path {
             Some(field) => div()
                 .flex_1()
                 .min_w_0()
+                .relative()
+                .when(field.read(cx).focus_handle().is_focused(window), |row| {
+                    row.child(self.import_path_anchor())
+                })
                 .debug_selector(|| "hosts.import.path".to_owned())
                 .child(field.clone()),
             None => div().flex_1(),
@@ -20426,7 +18542,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .w_full()
-            .gap(metrics.space(spacing::SNUG + 2.0))
+            .gap(metrics.space(spacing::SNUG))
             .debug_selector(|| "hosts.import.panel".to_owned())
             .children(guard)
             .child(self.import_source_chooser(window, cx))
@@ -20446,213 +18562,18 @@ impl ShelluneView {
             return self.client_import_body(card, window, cx);
         }
 
-        if let Some(error) = self.import.error() {
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.scale(IMPORT_LINE_GAP))
-                    .debug_selector(|| "hosts.import.error".to_owned())
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .text_color(Tone::Danger.text())
-                            .child(strings.import_error_title),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(error.to_owned())),
-                    ),
-            );
-            if !self.import.keeps_preview() {
-                return card;
-            }
-        }
-
+        card = card.children(self.import_error_banner());
         let Some(preview) = self.import.preview() else {
             return card;
         };
-
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::TIGHT))
-                .debug_selector(|| "hosts.import.source".to_owned())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(strings.import_source_label),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(SharedString::from(preview.source().display().to_string())),
-                ),
-        );
-
-        card = card.child(self.import_limits(preview));
-
-        // A file can describe thousands of hosts, so the rows are narrowed by a phrase
-        // rather than listed end to end (R18). The row number is the position in the
-        // file, so a narrowed list does not renumber what it shows.
-        let rows = self.import.matching();
-        let mut search_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .debug_selector(|| "hosts.import.search".to_owned());
-        if let Some(field) = &self.import_search {
-            search_row = search_row.child(
-                div()
-                    .flex_1()
-                    .min_w(metrics.scale(import::SEARCH_MIN_WIDTH))
-                    .debug_selector(|| "hosts.import.search.field".to_owned())
-                    .child(field.clone()),
-            );
-        }
-        search_row = search_row.child(
-            div()
-                .flex_none()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(|| "hosts.import.count".to_owned())
-                .child(SharedString::from(copy::fill(
-                    ux.import_count,
-                    &[
-                        ("shown", &rows.len().to_string()),
-                        ("total", &preview.hosts().len().to_string()),
-                    ],
-                ))),
-        );
-        card = card.child(self.import_choice_buttons(search_row, cx));
-        // The rows are one keyboard stop, as a client's are: the arrows point at a
-        // row, which is ringed, and Enter or Space chooses it or leaves it out (R4).
-        let total = rows.len();
-        let mut drawn = 0usize;
-        let (mut list, pointed, keyed) = self.import_row_list(total, window, cx);
-        for (position, (index, host)) in rows
-            .into_iter()
-            .take(crate::app::hosts::IMPORT_ROW_LIMIT)
-            .enumerate()
-        {
-            let ringed = keyed && position == pointed;
-            list = list.child(self.import_row(index, position, host, ringed, cx));
-            drawn += 1;
-        }
-        if drawn > 0 {
-            card = card.child(list);
-        }
-        if total > drawn {
-            card = card.child(
-                div()
-                    .debug_selector(|| "hosts.import.limited".to_owned())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(SharedString::from(copy::fill(
-                        ux.import_row_limit,
-                        &[("shown", &drawn.to_string()), ("total", &total.to_string())],
-                    ))),
-            );
-        }
-
-        card
-    }
-
-    /// The fixed row of actions under the import preview (R4).
-    ///
-    /// It is the dialog's footer rather than the end of the list: a file with a dozen
-    /// hosts pushed "Import" below the fold, and the one action the preview exists for
-    /// should never need a scroll to be found. Before a preview there is nothing to
-    /// apply, so the row only offers the way out.
-    pub(super) fn import_actions(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        if self.import.source() != crate::app::hosts::ImportSource::SshConfig {
-            return self.client_import_actions(window, cx);
-        }
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let cancel = self.ring_import_action(
-            self.text_button(
-                SharedString::from("hosts.import.close"),
-                strings.host_cancel,
-                Variant::Ghost,
-                cx,
-                |view, cx| view.close_import(cx),
-            ),
-            false,
+        self.import_review_rows(
+            card.child(self.import_limits(preview)),
+            self.import.matching(),
+            preview.hosts().len(),
+            Self::import_row,
             window,
-        );
-        // The buttons are one keyboard stop after the list (R4).
-        let mut actions = self.import_footer_stop(components::modal_footer(metrics), cx);
-        let preview = self
-            .import
-            .preview()
-            .filter(|_| self.import.error().is_none() || self.import.keeps_preview());
-        if let Some(preview) = preview {
-            // The count on the button is the hosts chosen (R4). A host that repeats a
-            // saved one starts unchosen; choosing it anyway writes the rules the saved
-            // host is missing, and the result says the host itself was skipped.
-            let chosen = self.import.selected_count();
-            if chosen > 0 {
-                let label = SharedString::from(format!("{} · {chosen}", strings.import_apply));
-                actions = actions.child(cancel).child(self.ring_import_action(
-                    self.text_button(
-                        SharedString::from("hosts.import.apply"),
-                        label,
-                        Variant::Primary,
-                        cx,
-                        |view, cx| view.apply_import(cx),
-                    ),
-                    true,
-                    window,
-                ));
-            } else {
-                // Every importable host repeats a saved one: the file has nothing new.
-                // Otherwise some host could be chosen and is not.
-                let all_saved = preview
-                    .hosts()
-                    .iter()
-                    .zip(self.import.ssh_rows())
-                    .filter(|(host, _)| host.is_importable())
-                    .all(|(_, row)| {
-                        matches!(
-                            row.duplicate(),
-                            Some(
-                                shellune_storage::Duplicate::Name { .. }
-                                    | shellune_storage::Duplicate::Endpoint { .. }
-                            )
-                        )
-                    });
-                let reason = if preview.importable_count() == 0 {
-                    strings.import_nothing
-                } else if all_saved {
-                    strings.import_all_saved
-                } else {
-                    copy::import_for(self.workspace.locale()).nothing_chosen
-                };
-                actions = actions.child(
-                    div()
-                        .debug_selector(|| "hosts.import.nothing".to_owned())
-                        .text_size(metrics.label_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(reason),
-                );
-                // The reason reads first and the way out stays at the trailing edge,
-                // where every other dialog keeps its buttons.
-                actions = actions.child(cancel);
-            }
-        } else {
-            actions = actions.child(cancel);
-        }
-        actions
+            cx,
+        )
     }
 
     /// What the file could not contribute, stated before anything is applied.
@@ -20660,28 +18581,59 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let limits = preview.limits();
-        let ready = preview
-            .hosts()
-            .iter()
-            .filter(|host| host.outcome() == ImportOutcome::Ready && host.is_importable())
-            .filter(|host| !self.import_already_saved(host))
-            .count();
-        let saved = preview
-            .hosts()
-            .iter()
-            .filter(|host| self.import_already_saved(host))
-            .count();
-        let mut counts = format!(
-            "{} {} · {} {} · {} {}",
-            strings.import_outcome_ready,
-            ready,
-            strings.import_outcome_review,
-            preview.review_count(),
-            strings.import_outcome_blocked,
-            preview.blocked_count()
-        );
-        if saved > 0 {
-            counts.push_str(&format!(" · {} {saved}", strings.import_outcome_saved));
+        let mut ready = 0;
+        let mut review = 0;
+        let mut blocked = 0;
+        let mut saved = 0;
+        for (host, row) in preview.hosts().iter().zip(self.import.ssh_rows()) {
+            if matches!(
+                row.duplicate(),
+                Some(shellune_storage::Duplicate::Name { .. })
+            ) {
+                saved += 1;
+            } else if !host.is_importable() {
+                blocked += 1;
+            } else if host.outcome() == ImportOutcome::NeedsReview {
+                review += 1;
+            } else {
+                ready += 1;
+            }
+        }
+        let mut counts = div()
+            .id("hosts.import.outcomes")
+            .flex()
+            .items_center()
+            .gap(metrics.space(spacing::SNUG))
+            .text_size(metrics.caption_size())
+            .tooltip(components::tooltip(if preview.is_partial() {
+                strings.import_limits_title
+            } else {
+                strings.import_limits_none
+            }));
+        for (selector, label, count, tone) in [
+            ("ready", strings.import_outcome_ready, ready, Tone::Positive),
+            (
+                "review",
+                strings.import_outcome_review,
+                review,
+                Tone::Warning,
+            ),
+            (
+                "blocked",
+                strings.import_outcome_blocked,
+                blocked,
+                Tone::Danger,
+            ),
+            ("saved", strings.import_outcome_saved, saved, Tone::Neutral),
+        ] {
+            if count > 0 {
+                counts = counts.child(
+                    div()
+                        .debug_selector(move || format!("hosts.import.count.{selector}"))
+                        .text_color(tone.text())
+                        .child(SharedString::from(format!("{label} {count}"))),
+                );
+            }
         }
 
         let mut block = div()
@@ -20690,13 +18642,7 @@ impl ShelluneView {
             .gap(metrics.scale(IMPORT_LINE_GAP))
             .w_full()
             .debug_selector(|| "hosts.import.limits".to_owned())
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(strings.import_limits_title),
-            )
-            .child(caption_line(counts, metrics));
+            .child(self.import_summary(preview.source().display().to_string(), counts));
 
         if !limits.ignored().is_empty() {
             let keywords: Vec<String> = limits
@@ -20744,25 +18690,7 @@ impl ShelluneView {
                 metrics,
             ));
         }
-        if !preview.is_partial() {
-            block = block.child(caption_line(strings.import_limits_none.to_owned(), metrics));
-        }
         block
-    }
-
-    /// Whether a host the file could import already has a saved host of its name.
-    ///
-    /// The same case-insensitive comparison the import plan skips by, so the row and
-    /// the apply agree.
-    fn import_already_saved(&self, host: &ImportedHost) -> bool {
-        if !host.is_importable() {
-            return false;
-        }
-        let alias = host.alias().to_lowercase();
-        self.book
-            .hosts()
-            .iter()
-            .any(|saved| saved.name().to_lowercase() == alias)
     }
 
     /// One host the file describes: its checkbox, the outcome and every reason behind
@@ -20799,7 +18727,7 @@ impl ShelluneView {
         };
         // A host the book already has by name is skipped on apply, so the row says
         // so before anything is applied instead of promising an import.
-        let saved = self.import_already_saved(host);
+        let saved = matches!(duplicate, Some(shellune_storage::Duplicate::Name { .. }));
         let (tone, label) = if saved {
             (Tone::Neutral, strings.import_outcome_saved)
         } else {
@@ -20850,8 +18778,13 @@ impl ShelluneView {
                 .child(components::chip(words.jump_chip, Tone::Neutral, metrics))
         });
 
-        // A row is a line of a list, not a card: a file of a dozen hosts drawn as a
-        // dozen framed boxes was a wall of borders around two lines of text each.
+        // Other details already have their own lines below. Keep the target
+        // readable, including when the source has many forwarding rules.
+        let mut target = host.target();
+        if let Some(key) = host.identity_file() {
+            target.push_str(" · ");
+            target.push_str(key);
+        }
         let mut row = div()
             .flex()
             .flex_col()
@@ -20864,18 +18797,7 @@ impl ShelluneView {
                     .items_center()
                     .justify_between()
                     .gap(metrics.space(spacing::TIGHT))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .min_w_0()
-                            .child(components::stacked(
-                                host.alias().to_owned(),
-                                host.summary(),
-                                metrics,
-                            )),
-                    )
+                    .child(self.import_row_target(index, host.alias(), target))
                     .child(
                         div()
                             .flex()
@@ -20914,16 +18836,17 @@ impl ShelluneView {
                 metrics,
             ));
         }
-        // What the file's ServerAliveInterval/ServerAliveCountMax come to (R20). An
-        // interval of zero is OpenSSH's way of switching the probe off, so it is shown as
-        // off rather than as an inheritance; a file that sets only one of the two says so
-        // instead of implying the other.
+        if let Some(options) = self.import_ssh_options(host) {
+            row = row.child(options);
+        }
+        // A timeout can be the only connection setting in a file.
         if let Some(connection) = host.connection() {
-            let ux = copy::ux();
-            let line = match (
+            let ux = copy::ux_for(self.workspace.locale());
+            let mut line = match (
                 connection.keepalive_interval_secs(),
                 connection.keepalive_max_misses(),
             ) {
+                (None, None) => String::new(),
                 (Some(0), _) => ux.import_connection_off.to_owned(),
                 (Some(interval), Some(misses)) => copy::fill(
                     ux.import_connection,
@@ -20934,6 +18857,12 @@ impl ShelluneView {
                 ),
                 _ => ux.import_connection_partial.to_owned(),
             };
+            if let Some(timeout) = connection.connect_timeout_secs() {
+                if !line.is_empty() {
+                    line.push_str(" · ");
+                }
+                line.push_str(&format!("{} {timeout}s", ux.settings_connect_timeout));
+            }
             row = row.child(
                 div()
                     .text_size(metrics.caption_size())
@@ -20953,140 +18882,23 @@ impl ShelluneView {
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(move || format!("hosts.import.row.{index}"));
-        self.ring_import_row(line, ringed, cx)
+        self.ring_import_row(line, ringed, position)
             .child(check)
             .child(row)
     }
 
-    /// The question shown before a host is deleted, as a dialog over the page (R5).
-    ///
-    /// Deleting is the one action on the page that cannot be undone, so it is asked in
-    /// a dialog that holds the page until it is answered: the danger tile and the
-    /// question, the record it names, what is and is not removed, then the way out and
-    /// the removal - the removal last and in the danger colour. Escape keeps the host.
-    /// Counts Runbook notes directly bound to any host in `host_ids` (R6).
-    pub(super) fn bound_notes_count_for_hosts(&self, host_ids: &[HostId]) -> usize {
-        if host_ids.is_empty() {
-            return 0;
-        }
+    /// Counts notes bound to one host or the entire selection under review.
+    fn bound_notes_count_for_hosts(&self, includes: impl Fn(HostId) -> bool) -> usize {
         self.notes
             .notes()
             .iter()
             .filter(|note| {
                 matches!(
                     note.scope(),
-                    shellune_core::NoteScope::Host { host_id } if host_ids.contains(host_id)
+                    shellune_core::NoteScope::Host { host_id } if includes(*host_id)
                 )
             })
             .count()
-    }
-
-    pub(super) fn host_delete_overlay(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if !self.home_shown() {
-            return None;
-        }
-        let id = self.hosts.pending_delete()?;
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let shared = copy::shared_for(self.workspace.locale());
-        let bound_notes = self.bound_notes_count_for_hosts(&[id]);
-        // The question is asked for a host or for a connection of another protocol, so it
-        // names whichever record is really there.
-        let target = self.book.connection(id).map_or_else(String::new, |record| {
-            format!("{} ({})", record.name(), self.record_target(&record))
-        });
-        let question = if self.book.host(id).is_some() {
-            strings.host_delete_question
-        } else {
-            strings.connection_delete_question
-        };
-        let (header, subtitle) = self.modal_header_lead(
-            Some(components::modal_icon(
-                Icon::Trash,
-                Some(Tone::Danger),
-                metrics,
-            )),
-            question.to_owned(),
-            None,
-            None,
-            "hosts.confirm.close",
-            cx,
-            |this, cx| this.cancel_delete_host(cx),
-        );
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
-            .px(metrics.space(spacing::LOOSE))
-            .pt(metrics.space(spacing::TIGHT))
-            .pb(metrics.space(spacing::BASE))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.body_size())
-                    .font_weight(metrics.medium_weight())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "hosts.confirm.target".to_owned())
-                    .child(SharedString::from(target)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(strings.host_delete_note),
-            )
-            .when(bound_notes > 0, |col| {
-                col.child(
-                    components::banner(Tone::Warning, metrics)
-                        .debug_selector(|| "hosts.confirm.bound_notes".to_owned())
-                        .child(SharedString::from(copy::fill_count(
-                            shared.host_delete_bound_notes_warning,
-                            bound_notes,
-                        ))),
-                )
-            })
-            .into_any_element();
-        let footer = components::modal_footer(metrics)
-            .child(
-                self.text_button(
-                    SharedString::from("hosts.confirm.cancel"),
-                    strings.host_cancel,
-                    Variant::Ghost,
-                    cx,
-                    |view, cx| view.cancel_delete_host(cx),
-                )
-                .h(metrics.control_height()),
-            )
-            .child(
-                self.text_button(
-                    SharedString::from("hosts.confirm.delete"),
-                    strings.host_delete_confirm,
-                    Variant::Danger,
-                    cx,
-                    |view, cx| view.confirm_delete_host(cx),
-                )
-                .h(metrics.control_height()),
-            );
-        Some(self.modal(
-            window,
-            "hosts.confirm",
-            440.0,
-            shell::ModalContent {
-                header,
-                subtitle,
-                body,
-                footer: Some(footer),
-            },
-        ))
     }
 
     pub(super) fn ask_batch_delete_hosts(&mut self, cx: &mut Context<Self>) {
@@ -21107,168 +18919,14 @@ impl ShelluneView {
         if ids.is_empty() {
             return;
         }
-        let mut next = self.book.clone();
-        let mut remembered = Vec::new();
-        for id in &ids {
-            if next.host(*id).is_some() {
-                match next.remove(*id) {
-                    Ok(removed) => {
-                        if removed.remembers_secret() {
-                            remembered.push(*id);
-                        }
-                    }
-                    Err(error) => {
-                        self.hosts.set_message(error.to_string(), true);
-                        cx.notify();
-                        return;
-                    }
-                }
-            } else if next.connection(*id).is_some() {
-                match next.remove_connection(*id) {
-                    Ok(removed) => {
-                        if removed.remembers_secret() {
-                            remembered.push(*id);
-                        }
-                    }
-                    Err(error) => {
-                        self.hosts.set_message(error.to_string(), true);
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
-        }
-        for id in &ids {
-            self.desktop_secrets.remove(id);
-            self.ephemeral_ssh_secrets.remove(id);
-        }
-        let count_str = ids.len().to_string();
-        let message = copy::fill(copy::ux().hosts_deleted_many, &[("count", &count_str)]);
-        self.commit_hosts(next, &message, cx);
-        // One vault job takes every deleted host's password out (R1, ADR-4).
-        remembered.retain(|id| self.book.connection(*id).is_none());
-        if !remembered.is_empty() {
-            self.host_secrets_forget(&remembered, cx);
-        }
-    }
-
-    pub(super) fn host_batch_delete_overlay(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if !self.home_shown() || !self.hosts.is_asking_batch_delete() {
-            return None;
-        }
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let selected_ids = self.hosts.selected().ids();
-        let shared = copy::shared_for(self.workspace.locale());
-        let bound_notes = self.bound_notes_count_for_hosts(&selected_ids);
-        let count_str = selected_ids.len().to_string();
-        let question = copy::fill(ux.hosts_delete_selected_title, &[("count", &count_str)]);
-        let (header, subtitle) = self.modal_header_lead(
-            Some(components::modal_icon(
-                Icon::Trash,
-                Some(Tone::Danger),
-                metrics,
-            )),
-            question,
-            None,
-            None,
-            "hosts.batch_confirm.close",
-            cx,
-            |this, cx| this.cancel_batch_delete_hosts(cx),
+        let message = copy::fill(
+            copy::ux().hosts_deleted_many,
+            &[("count", &ids.len().to_string())],
         );
-        const BATCH_DELETE_LIST_MAX_HEIGHT: f32 = 160.0;
-        let mut names_list = Self::close_question_list("hosts.batch_confirm.list", metrics)
-            .id("hosts.batch_confirm.list")
-            .max_h(metrics.scale(BATCH_DELETE_LIST_MAX_HEIGHT))
-            .overflow_y_scroll();
-        for id in selected_ids.iter().take(24) {
-            if let Some(record) = self.book.connection(*id) {
-                names_list = names_list.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .truncate()
-                        .child(SharedString::from(format!(
-                            "{} ({})",
-                            record.name(),
-                            self.record_target(&record)
-                        ))),
-                );
-            }
+        if !self.remove_saved_connections(&ids, &message, cx) {
+            self.hosts.select(ids);
+            self.hosts.retain_selected(&self.book);
         }
-        if selected_ids.len() > 24 {
-            names_list = names_list.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(format!("+{}", selected_ids.len() - 24))),
-            );
-        }
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
-            .px(metrics.space(spacing::LOOSE))
-            .pt(metrics.space(spacing::TIGHT))
-            .pb(metrics.space(spacing::BASE))
-            .child(names_list)
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(ux.hosts_delete_selected_body),
-            )
-            .when(bound_notes > 0, |col| {
-                col.child(
-                    components::banner(Tone::Warning, metrics)
-                        .debug_selector(|| "hosts.batch_confirm.bound_notes".to_owned())
-                        .child(SharedString::from(copy::fill_count(
-                            shared.host_batch_delete_bound_notes_warning,
-                            bound_notes,
-                        ))),
-                )
-            })
-            .into_any_element();
-        let footer = components::modal_footer(metrics)
-            .child(
-                self.text_button(
-                    SharedString::from("hosts.batch_confirm.cancel"),
-                    strings.host_cancel,
-                    Variant::Ghost,
-                    cx,
-                    |view, cx| view.cancel_batch_delete_hosts(cx),
-                )
-                .h(metrics.control_height()),
-            )
-            .child(
-                self.text_button(
-                    SharedString::from("hosts.batch_confirm.delete"),
-                    ux.hosts_delete_selected,
-                    Variant::Danger,
-                    cx,
-                    |view, cx| view.confirm_batch_delete_hosts(cx),
-                )
-                .h(metrics.control_height()),
-            );
-        Some(self.modal(
-            window,
-            "hosts.batch_confirm",
-            460.0,
-            shell::ModalContent {
-                header,
-                subtitle,
-                body,
-                footer: Some(footer),
-            },
-        ))
     }
 
     /// A small command button that runs one action.
@@ -21837,12 +19495,12 @@ impl ShelluneView {
                 .paste_editor
                 .as_ref()
                 .is_some_and(|editor| editor.area.read(cx).focus_handle() == handle)
-            || handle == &self.tab_list_focus
+            || handle == &self.split_picker_focus
             || handle == &self.broadcast_focus
             || self
-                .tab_list_search
+                .tab_list
                 .as_ref()
-                .is_some_and(|field| field.read(cx).focus_handle() == handle)
+                .is_some_and(|list| list.field.read(cx).focus_handle() == handle)
             || handle == &self.forward_host_focus
             || self
                 .snippet_panel
@@ -21880,6 +19538,7 @@ impl ShelluneView {
                 .as_ref()
                 .is_some_and(|field| field.read(cx).focus_handle() == handle)
             || self.import_controls.owns(handle)
+            || self.host_editor_controls.owns(handle)
             || self
                 .host_fields
                 .as_ref()
@@ -21934,6 +19593,8 @@ impl ShelluneView {
             || self.snippet_panel.editor().is_some_and(|editor| {
                 editor.tags.read(cx).focus_handle() == handle
                     || editor.folder.read(cx).focus_handle() == handle
+                    || editor.line_delay.read(cx).focus_handle() == handle
+                    || &editor.mode_focus == handle
             })
     }
 
@@ -21952,7 +19613,16 @@ impl ShelluneView {
 
     /// Whether a modal dialog or tool overlay currently isolates keyboard input over the page.
     pub(super) fn has_blocking_modal(&self, cx: &gpui::App) -> bool {
+        self.has_non_connection_modal(cx)
+            || (self.showing_connection_form
+                && self.remote.is_some()
+                && !self.connection_inline()
+                && !self.connection_behind_screen())
+    }
+
+    fn has_non_connection_modal(&self, cx: &gpui::App) -> bool {
         self.telnet_question_open()
+            || self.table_reader.is_some()
             || self.chat_models.is_some()
             || self.tool.is_some()
             || self.notes_panel.template_fill.is_some()
@@ -21964,13 +19634,9 @@ impl ShelluneView {
             || self.batch.template_browser.is_some()
             || self.import.is_open()
             || self.quick_open
-            || (self.showing_connection_form
-                && self.remote.is_some()
-                && !self.connection_inline()
-                && !self.connection_behind_screen())
             || self.custom_shell_open
             || self.tab_rename.is_some()
-            || self.tab_list_open
+            || self.tab_list.is_some()
             || self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -21994,8 +19660,19 @@ impl ShelluneView {
         if self.paste_prompt_open(cx) {
             return self.paste_focus.clone();
         }
+        if let Some(reader) = &self.table_reader
+            && self.table_reader_on_top(cx)
+        {
+            return reader.focus.clone();
+        }
         if self.key_capture.is_some() {
             return self.root_focus.clone();
+        }
+        if let Some(dialog) = &self.tab_rename {
+            return dialog.field.read(cx).focus_handle().clone();
+        }
+        if let Some(list) = &self.tab_list {
+            return list.field.read(cx).focus_handle().clone();
         }
         if let Some(modal) = self.command_history_modal.as_ref() {
             return modal.search.read(cx).focus_handle().clone();
@@ -22017,6 +19694,11 @@ impl ShelluneView {
         if let Some(handle) = self.snippet_use_focus(cx) {
             return handle;
         }
+        if !self.security_dialog_open()
+            && let Some(focus) = self.backup_focus(cx)
+        {
+            return focus;
+        }
         if self.security_dialog_open()
             || self.backup.is_some()
             || self.update_confirm_open()
@@ -22034,7 +19716,6 @@ impl ShelluneView {
                 && !self.connection_inline()
                 && !self.connection_behind_screen())
             || self.import.is_open()
-            || self.tab_rename.is_some()
         {
             return self.root_focus.clone();
         }
@@ -22058,12 +19739,6 @@ impl ShelluneView {
         }
         if self.tool.is_some() {
             return self.root_focus.clone();
-        }
-        if self.tab_list_open {
-            if let Some(field) = &self.tab_list_search {
-                return field.read(cx).focus_handle().clone();
-            }
-            return self.tab_list_focus.clone();
         }
         self.root_focus.clone()
     }
@@ -22208,9 +19883,7 @@ impl ShelluneView {
         if self.tool.is_some() {
             self.tool = None;
             self.forwards.close_editor();
-            self.pending_exposure = None;
-            self.forward_confirm = None;
-            self.forward_stop_all_confirm = None;
+            self.dismiss_forward_actions();
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
         }
@@ -22371,16 +20044,10 @@ impl ShelluneView {
         // The clear-text question holds the keys only while it is the topmost dialog:
         // a vault or backup dialog drawn above a queued question gets them, or a
         // password typed there would be spent on the question underneath (R6).
-        self.telnet_question_is_topmost()
-            || self.app_close_question_active()
-            || self
-                .closing
-                .is_some_and(|id| self.close_needs_confirmation(id))
-            || (self.home_shown()
-                && (self.hosts.pending_delete().is_some() || self.hosts.is_asking_batch_delete()))
+        self.telnet_question_is_topmost() || self.confirmation_open()
     }
 
-    /// Keeps every shortcut but Escape from running while a question is up.
+    /// A question owns the keyboard. Only its decision and navigation keys pass.
     ///
     /// A bound shortcut runs before any key listener sees the key, so without this
     /// Ctrl+W would close a tab, or Ctrl+L switch the language, behind a question that
@@ -22405,7 +20072,31 @@ impl ShelluneView {
                 return;
             }
             let open = view
-                .read_with(app, |view, _app| view.question_open())
+                .read_with(app, |view, _app| {
+                    let modifiers = keystroke.modifiers;
+                    if view.confirmation_open()
+                        && !modifiers.control
+                        && !modifiers.alt
+                        && !modifiers.platform
+                        && matches!(
+                            keystroke.key.as_str(),
+                            "tab"
+                                | "left"
+                                | "right"
+                                | "up"
+                                | "down"
+                                | "pageup"
+                                | "pagedown"
+                                | "home"
+                                | "end"
+                                | "enter"
+                                | "space"
+                        )
+                    {
+                        return false;
+                    }
+                    view.question_open()
+                })
                 .unwrap_or(false);
             if open {
                 app.stop_propagation();
@@ -22547,6 +20238,10 @@ impl ShelluneView {
     /// the menus - one layer at a time. The banner and the toasts are not here: they
     /// are lower than a pane's overlay, which answers between these and them (ADR-5).
     fn dismiss_window_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.table_reader_on_top(cx) {
+            self.close_table_reader(cx);
+            return true;
+        }
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
         if self.workbench_left.close_overlay() {
@@ -22704,6 +20399,9 @@ impl ShelluneView {
             self.cancel_quick_connect(cx);
             return true;
         }
+        if self.connection_can_interact(cx) && self.cancel_identity_review(cx) {
+            return true;
+        }
         if self.showing_connection_form
             && self.remote.is_some()
             && !self.connection_inline()
@@ -22726,8 +20424,7 @@ impl ShelluneView {
             return true;
         }
         if self.pending_exposure.is_some() {
-            self.pending_exposure = None;
-            cx.notify();
+            self.cancel_forward_exposure(cx);
             return true;
         }
         if self.forward_confirm.is_some() || self.forward_stop_all_confirm.is_some() {
@@ -22779,11 +20476,19 @@ impl ShelluneView {
             return true;
         }
         if self.snippet_panel.pending_delete().is_some() {
-            self.snippet_panel.keep();
+            self.cancel_command_delete(cx);
+            return true;
+        }
+        if self.tool == Some(shell::Tool::Snippets)
+            && self.snippet_panel.expanded_filter.take().is_some()
+        {
             cx.notify();
             return true;
         }
-        if self.transfers_surface_open() && self.close_transfer_detail(None, window, cx) {
+        if self.transfers_surface_open()
+            && (self.close_transfer_detail(None, window, cx)
+                || self.reset_transfer_search(window, cx))
+        {
             return true;
         }
         // Parameter-fill dialog and custom template manager close before the notes surface beneath (R2, R5, R6).
@@ -22820,9 +20525,7 @@ impl ShelluneView {
             self.markdown_selection.clear();
             self.remember_tool_focus_pending = false;
             self.forwards.close_editor();
-            self.pending_exposure = None;
-            self.forward_confirm = None;
-            self.forward_stop_all_confirm = None;
+            self.dismiss_forward_actions();
             self.snippet_panel.keep();
             self.snippet_panel.end_edit();
             self.restore_focus_pending = true;
@@ -22830,7 +20533,7 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
-        if self.tab_list_open {
+        if self.tab_list.is_some() {
             self.close_tab_list(window, cx);
             return true;
         }
@@ -22857,7 +20560,7 @@ impl ShelluneView {
         // Non-blocking bottom workbench drawer answers Escape below modals, expanded
         // transfer details, forward confirmations/editor, and floating menus/popovers,
         // and above full-screen workspace destinations underneath (R2).
-        if self.escape_history_drawer(window, cx) {
+        if self.escape_history_drawer(window, cx) || self.escape_drawer_block_filter(window, cx) {
             return true;
         }
         if self.bottom_drawer_drawn()
@@ -22874,7 +20577,8 @@ impl ShelluneView {
             && self.pending_exposure.is_none()
             && self.forward_confirm.is_none()
             && self.forward_stop_all_confirm.is_none()
-            && self.forwards.editor().is_none()
+            && (self.bottom_drawer.tab != BottomDrawerTab::Forwards
+                || self.forwards.editor().is_none())
         {
             self.close_bottom_drawer(cx);
             return true;
@@ -24065,17 +21769,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Closes the quick-connect dialog without starting a connection, disarming any
-    /// pending split target (R9).
-    pub(super) fn cancel_quick_connect(&mut self, cx: &mut Context<Self>) {
-        self.quick_open = false;
-        self.quick_error = None;
-        self.quick_split_axis = None;
-        self.workspace.disarm();
-        self.restore_focus_pending = true;
-        cx.notify();
-    }
-
     /// Closes the custom shell dialog without starting anything, disarming any pending
     /// split target (R9).
     pub(super) fn cancel_custom_shell(&mut self, cx: &mut Context<Self>) {
@@ -24675,236 +22368,6 @@ impl ShelluneView {
         column.child(frame)
     }
 
-    /// The terminal, with the file view beside it while one is open (R9).
-    /// The terminal column, or - while the file view of this session is open - the
-    /// file manager in its place: this computer and the server side by side, with
-    /// the transfers above the listing. A strip under the listing was drawn past the
-    /// bottom of a 720×480 window at 200% text, so the failure never reached the
-    /// client area (R4). The session bar stays on top either way.
-    fn files_view(&self, id: SessionId, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let wide = self.files_side_by_side();
-        let compact = !wide && window.viewport_size().height <= px(FILES_SHORT_VIEWPORT_HEIGHT);
-        let shown = self.files.shown(id).unwrap_or(FileSource::Remote);
-
-        let mut panes = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            // A removed selector keeps its last bounds, so the mode has to be a
-            // selector that exists only in the frame that drew it.
-            .debug_selector(move || {
-                if wide {
-                    "files.layout.dual".to_owned()
-                } else {
-                    "files.layout.single".to_owned()
-                }
-            });
-        if wide || shown == FileSource::Local {
-            panes = panes.child(self.files_panel(id, FileSource::Local, compact, cx));
-        }
-        if wide {
-            panes = panes.child(components::column_divider());
-        }
-        if wide || shown == FileSource::Remote {
-            panes = panes.child(self.files_panel(id, FileSource::Remote, compact, cx));
-        }
-
-        let switch = (!wide).then(|| {
-            let segment = |selector: &'static str, label: &'static str, source: FileSource| {
-                components::segment(label, shown == source, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_show(id, source, cx);
-                    }))
-            };
-            components::segmented(metrics)
-                .child(segment(
-                    "files.show.local",
-                    ux.files_this_computer,
-                    FileSource::Local,
-                ))
-                .child(segment(
-                    "files.show.remote",
-                    strings.files_show_remote,
-                    FileSource::Remote,
-                ))
-        });
-        // Manual single/dual-pane toggle so users can switch layouts at any docked/focused width (R9).
-        let layout_toggle = {
-            let zh = self.workspace.locale() == Locale::Chinese;
-            let label = if wide {
-                if zh { "单栏" } else { "Single pane" }
-            } else if zh {
-                "双栏"
-            } else {
-                "Dual pane"
-            };
-            components::compact_button(label, Variant::Ghost, metrics)
-                .id("files.layout.toggle")
-                .debug_selector(|| "files.layout.toggle".to_owned())
-                .on_click(cx.listener(|view, _event, _window, cx| {
-                    view.toggle_files_dual_pane(cx);
-                }))
-        };
-        let in_bottom_drawer = self.files_hosted_in_bottom_drawer();
-        let integrated_tabs = (!in_bottom_drawer)
-            .then(|| self.right_dock_integrated_tabs(cx))
-            .flatten();
-        let dock_layout_toggle = (!in_bottom_drawer)
-            .then(|| {
-                self.right_dock_layout_toggle_button(crate::app::workbench::DockTool::Files, cx)
-            })
-            .flatten();
-        let narrow_back = (!in_bottom_drawer)
-            .then(|| self.right_dock_back_to_terminal_button(cx))
-            .flatten();
-        let has_integrated_tabs = integrated_tabs.is_some();
-        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let (dock_toggle_icon, dock_toggle_tip) = if in_bottom_drawer {
-            (Icon::SplitRight, sftp_ux.dock_to_right)
-        } else {
-            (Icon::SplitDown, sftp_ux.dock_to_bottom)
-        };
-        let dock_placement_toggle = components::icon_only_button(dock_toggle_icon, metrics)
-            .size(metrics.hit_target())
-            .id("files.dock.toggle")
-            .debug_selector(|| "files.dock.toggle".to_owned())
-            .tooltip(components::tooltip(dock_toggle_tip))
-            .on_click(cx.listener(|view, _, _, cx| view.toggle_files_dock_placement(cx)));
-        let toolbar = Some(
-            components::toolbar(metrics)
-                .when(compact, |el| {
-                    el.min_h(metrics.compact_control_height())
-                        .py(metrics.space(spacing::HAIRLINE))
-                })
-                .bg(theme::swatch(palette::CHROME))
-                .debug_selector(|| "files.toolbar".to_owned())
-                .children(integrated_tabs)
-                .children(switch)
-                .when(!has_integrated_tabs, |toolbar| {
-                    toolbar.child(div().flex_1())
-                })
-                .child(layout_toggle)
-                .child(dock_placement_toggle)
-                .children(dock_layout_toggle)
-                .children(narrow_back)
-                .when(self.files_dock_capable(), |toolbar| {
-                    let (key, label, icon) = if self.files_focused() {
-                        ("files.mode.dock", strings.files_mode_dock, Icon::Terminal)
-                    } else {
-                        ("files.mode.focus", strings.files_mode_focus, Icon::Maximize)
-                    };
-                    toolbar.child(
-                        components::icon_only_button(icon, metrics)
-                            .size(metrics.hit_target())
-                            .id(key)
-                            .debug_selector(move || key.to_owned())
-                            .tooltip(components::tooltip(label))
-                            .on_click(cx.listener(|view, _, _, cx| view.files_toggle_focus(cx))),
-                    )
-                }),
-        );
-        let remote_edit_bar = self.files_remote_edit_bar(id, cx);
-
-        // The transfer strip takes room only while there is something to show.
-        // Its box is a share of this window, not a length that 200% text turns into
-        // more than the files view has left: the failure and its retry stay inside
-        // the client area, and Page Up/Down reach a row the share cannot show whole.
-        // The title stays above the scroller. A scrollport clips glyphs that paint
-        // above its first line, and at 720×480 with 200% text that cut the title
-        // and the count flat (R4).
-        let transfers = self.transfers_strip_shown(id).then(|| {
-            let cap_share = if self.inspected_transfer(Some(id)).is_some() {
-                FILES_TRANSFER_DETAILS_CAP_SHARE
-            } else if compact {
-                FILES_SHORT_TRANSFER_CAP_SHARE
-            } else {
-                FILES_TRANSFER_CAP_SHARE
-            };
-            let cap = window.viewport_size().height * cap_share;
-            let scroll = self.transfers_scroll.clone();
-            div()
-                .id("files.transfers")
-                .flex()
-                .flex_col()
-                // Shrinks into the files view instead of drawing past the client edge.
-                .flex_shrink()
-                .w_full()
-                .min_h_0()
-                .max_h(cap)
-                .overflow_hidden()
-                .track_focus(&self.files_transfer_focus)
-                .focus(|style| {
-                    style
-                        .border_1()
-                        .border_color(theme::swatch(palette::ACCENT))
-                })
-                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                    if view.files_transfer_key(id, event, window, cx) {
-                        cx.stop_propagation();
-                    }
-                }))
-                .px(metrics.space(spacing::BASE))
-                // Top padding keeps the title's glyphs inside the strip. The bottom
-                // padding is smaller so the failure and its Retry still fit the scroller
-                // at 720×480 and 200% text (R4).
-                .pt(metrics.space(if compact {
-                    spacing::HAIRLINE
-                } else {
-                    spacing::TIGHT
-                }))
-                .pb(metrics.space(spacing::HAIRLINE))
-                .bg(theme::swatch(palette::CHROME))
-                .border_b_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .debug_selector(|| "files.transfers".to_owned())
-                .child(self.transfers_heading(id, cx))
-                .child(
-                    div()
-                        .id("files.transfers.scroll")
-                        .flex()
-                        .flex_col()
-                        .flex_shrink()
-                        .w_full()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .debug_selector(|| "files.transfers.scroll".to_owned())
-                        .child(self.transfers_panel(id, cx)),
-                )
-                .child(crate::app::scrollbar::bar(
-                    "files.transfers.scrollbar",
-                    scroll,
-                ))
-        });
-
-        div()
-            .id("files.panes")
-            .debug_selector(|| "files.panes".to_owned())
-            .track_focus(&self.files_container_focus)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(theme::swatch(palette::CANVAS))
-            .children(toolbar)
-            .children(remote_edit_bar)
-            .children(transfers)
-            .child(panes)
-            .when(self.files_col_drag.is_some(), |el| {
-                el.child(self.files_col_drag_canvas(cx))
-            })
-    }
-
     /// The files and the terminal, arranged the way the window has room for (R14).
     ///
     /// Only a window that can dock reaches this: the focused layout is drawn by the
@@ -25041,12 +22504,19 @@ impl ShelluneView {
     }
 
     fn files_dock_bounds(&self) -> (f32, f32) {
-        let total = f32::from(self.viewport_width);
-        let min_files = f32::from(self.metrics().scale(FILES_PANEL_WIDTH));
+        let total = f32::from(self.viewport_width - self.workbench_left_inline_width());
+        let pane = f32::from(self.metrics().scale(FILES_PANEL_WIDTH));
         let min_terminal = f32::from(self.metrics().scale(FILES_MIN_TERMINAL_WIDTH));
         let divider = 6.0;
-        let max_files = (total - min_terminal - divider).max(min_files);
-        (min_files, max_files)
+        let max_files = (total - min_terminal - divider).max(pane);
+        // A manual split borrows room from the terminal. Clamping the
+        // displayed width leaves the stored single-pane preference intact.
+        let desired = if self.files_layout_override == Some(true) {
+            pane * 2.0
+        } else {
+            pane
+        };
+        (desired.min(max_files), max_files)
     }
 
     fn files_drag_dock(&mut self, pointer_x: gpui::Pixels, cx: &mut Context<Self>) {
@@ -25076,13 +22546,14 @@ impl ShelluneView {
     /// the active terminal (R1). Uses [`SIDE_PANEL_DOCK_MIN_WIDTH`] (760px scaled)
     /// rather than SFTP's dual-column [`DOCK_MIN_WIDTH`] (1640px).
     pub(super) fn side_panel_dock_capable(&self) -> bool {
-        self.viewport_width >= self.metrics().scale(SIDE_PANEL_DOCK_MIN_WIDTH)
+        self.viewport_width - self.workbench_left_inline_width()
+            >= self.metrics().scale(SIDE_PANEL_DOCK_MIN_WIDTH)
     }
 
     /// Min and max scaled pixel widths for the docked AI/Notes side panel, preserving
     /// [`SIDE_PANEL_MIN_TERMINAL_WIDTH`] for the terminal.
     fn side_panel_bounds(&self) -> (f32, f32) {
-        let total = f32::from(self.viewport_width);
+        let total = f32::from(self.viewport_width - self.workbench_left_inline_width());
         let min_panel = f32::from(self.metrics().scale(SIDE_PANEL_MIN_WIDTH));
         let min_terminal = f32::from(self.metrics().scale(SIDE_PANEL_MIN_TERMINAL_WIDTH));
         // The divider is drawn at the scaled width, so the room it takes is scaled too.
@@ -25965,6 +23436,9 @@ impl ShelluneView {
         if self.selectable_surface_obstructed(cx) {
             return false;
         }
+        if self.table_reader.is_some() {
+            return true;
+        }
         #[cfg(test)]
         if self.markdown_probe.is_some() {
             return true;
@@ -26128,6 +23602,15 @@ impl ShelluneView {
 
     /// Whether the file view shows its transfer strip: while the session has a
     /// transfer, or a transfer that could not start.
+    fn files_show_transfer_strip(&self, id: SessionId) -> bool {
+        self.transfers_strip_shown(id)
+            && !(self.files_hosted_in_bottom_drawer()
+                && self
+                    .files_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.session() == id))
+    }
+
     pub(crate) fn transfers_strip_shown(&self, id: SessionId) -> bool {
         self.transfers.for_session(id).next().is_some()
             || self
@@ -26143,9 +23626,7 @@ impl ShelluneView {
     }
 
     /// Whether this computer and the server fit side by side.
-    ///
-    /// The file view takes the terminal's place, so the whole window width is
-    /// available; at 200% text a small window shows one side at a time.
+    /// An explicit pane selection takes precedence over the available width.
     fn files_side_by_side(&self) -> bool {
         if let Some(wide) = self.files_layout_override {
             return wide;
@@ -26181,7 +23662,15 @@ impl ShelluneView {
     }
 
     fn files_show(&mut self, id: SessionId, source: FileSource, cx: &mut Context<Self>) {
-        self.files.show(id, source);
+        if !self.files.show(id, source) {
+            return;
+        }
+        if self.files_side_by_side() {
+            self.files_layout_override = Some(false);
+            self.persist_preferences();
+        }
+        self.files_panel_focus_pending = Some(source);
+        self.files_type_ahead = None;
         cx.notify();
     }
 
@@ -26309,6 +23798,12 @@ impl ShelluneView {
         {
             return true;
         }
+        if let Some((source, FilesStop::Body)) = self.files_keyboard_stop(window, cx)
+            && self.files.clear_marked(id, source)
+        {
+            cx.notify();
+            return true;
+        }
         for source in [FileSource::Remote, FileSource::Local] {
             if let Some(field) = self.files_filter_fields.get(&(id, source)).cloned()
                 && field.read(cx).focus_handle().is_focused(window)
@@ -26411,8 +23906,7 @@ impl ShelluneView {
         sent
     }
 
-    /// The mode the file view is drawn in: docked beside the terminal, focused, or one
-    /// side at a time in a narrow window (R14).
+    /// Whether the user chose to focus the file view.
     fn files_focused(&self) -> bool {
         self.files_focused
     }
@@ -26427,12 +23921,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn workbench_left_mode_for_test(&self) -> crate::app::workbench::WorkbenchLeftMode {
         self.workbench_left_effective_mode()
-    }
-
-    /// Whether the narrow-window floating left sidebar overlay is drawn, for tests (R2).
-    #[cfg(test)]
-    pub fn workbench_left_overlay_drawn_for_test(&self) -> bool {
-        self.workbench_left_overlay_drawn()
     }
 
     /// Opens the collapsible bottom drawer on `tab`, for tests (R4).
@@ -26520,15 +24008,14 @@ impl ShelluneView {
     /// came from is the point of a file workspace, so docking is what a large window
     /// gets, and the focus switch gives the whole width to either side.
     fn files_dock_capable(&self) -> bool {
-        self.viewport_width >= self.metrics().scale(DOCK_MIN_WIDTH)
+        self.viewport_width - self.workbench_left_inline_width()
+            >= self.metrics().scale(DOCK_MIN_WIDTH)
     }
 
     /// Whether the terminal stays on screen beside the files.
     ///
-    /// A window that cannot dock at all - the whole width of a narrow window is not
-    /// enough for the terminal and the files - keeps the files in the terminal's place,
-    /// so the focused layout is not a second arrangement there: switching to it would
-    /// only relabel the button, which is why the switch is not drawn either.
+    /// A terminal and a file pane each need space. Hide the dock switch
+    /// when both choices would use the same arrangement.
     fn files_docked(&self) -> bool {
         !self.files_focused && self.files_dock_capable()
     }
@@ -26537,6 +24024,8 @@ impl ShelluneView {
     pub(super) fn toggle_files_dual_pane(&mut self, cx: &mut Context<Self>) {
         let next = !self.files_side_by_side();
         self.files_layout_override = Some(next);
+        self.files_panel_focus_pending = self.active.and_then(|session| self.files.shown(session));
+        self.files_type_ahead = None;
         self.persist_preferences();
         cx.notify();
     }
@@ -26638,18 +24127,26 @@ impl ShelluneView {
 
     /// Logical width of the docked files workspace rail.
     pub(super) fn files_area_width(&self) -> gpui::Pixels {
-        const ULTRA_WIDE_DUAL_MIN: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
-        const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 460.0;
         if self.files_hosted_in_bottom_drawer() {
             return (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
         }
+        if self.effective_right_dock_tools().len() > 1 {
+            return self.right_dock_tool_width(DockTool::Files);
+        }
+        self.single_files_width()
+    }
+
+    fn single_files_width(&self) -> gpui::Pixels {
+        const ULTRA_WIDE_DUAL_MIN: f32 = (FILES_PANEL_WIDTH * 2.0 + 120.0) * 2.0 + 40.0;
+        const DEFAULT_SINGLE_DOCK_WIDTH: f32 = 460.0;
+        let available = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
         if self.files_docked() {
             let (min_files, max_files) = self.files_dock_bounds();
             let width = match self.files_dock_width {
                 Some(logical) => f32::from(self.metrics().scale(logical)),
                 None => {
-                    if self.viewport_width >= self.metrics().scale(ULTRA_WIDE_DUAL_MIN) {
-                        f32::from(self.viewport_width) * 0.5 - 6.0
+                    if available >= self.metrics().scale(ULTRA_WIDE_DUAL_MIN) {
+                        f32::from(available) * 0.5 - 6.0
                     } else {
                         f32::from(self.metrics().scale(DEFAULT_SINGLE_DOCK_WIDTH))
                     }
@@ -26657,7 +24154,7 @@ impl ShelluneView {
             };
             px(width.clamp(min_files, max_files))
         } else {
-            self.viewport_width
+            available
         }
     }
 
@@ -26729,6 +24226,9 @@ impl ShelluneView {
             cx.observe(&field, move |view, text_field, cx| {
                 let text = text_field.read(cx).text().to_owned();
                 if view.files.set_filter(id, source, text) {
+                    view.files_list_scroll(source)
+                        .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+                    view.files_type_ahead = None;
                     cx.notify();
                 }
             })
@@ -26747,16 +24247,25 @@ impl ShelluneView {
 
     /// The entries a batch action would act on, with what each one is (R14).
     fn files_marked_targets(&self, id: SessionId, source: FileSource) -> Vec<DeleteTarget> {
-        let Some(browser) = self.files.browser_in(id, source) else {
+        let Some(listing) = self
+            .files
+            .browser_in(id, source)
+            .and_then(|browser| browser.state().listing())
+        else {
             return Vec::new();
         };
+        let kinds: HashMap<_, _> = listing
+            .entries()
+            .iter()
+            .map(|entry| (entry.name(), entry.kind()))
+            .collect();
         self.files
             .marked(id, source)
             .iter()
             .filter_map(|name| {
-                browser
-                    .entry(name)
-                    .map(|entry| DeleteTarget::new(entry.name(), entry.kind()))
+                kinds
+                    .get(name.as_str())
+                    .map(|kind| DeleteTarget::new(name, *kind))
             })
             .collect()
     }
@@ -26818,7 +24327,7 @@ impl ShelluneView {
         let mut started = 0;
         let mut folders = 0;
         let mut refused = None;
-        for name in &names {
+        for name in names.iter() {
             if self
                 .files
                 .browser_in(id, source)
@@ -26849,7 +24358,7 @@ impl ShelluneView {
     /// two different answers to the same state.
     fn files_row_in_batch(&self, id: SessionId, source: FileSource, name: &str) -> bool {
         let marked = self.files.marked(id, source);
-        marked.len() > 1 && marked.iter().any(|item| item == name)
+        marked.len() > 1 && marked.contains(name)
     }
 
     /// Asks about deleting every marked entry of one column (R14).
@@ -27027,6 +24536,7 @@ impl ShelluneView {
             self.files_on_close();
         }
         self.cancel_pending_previews_for_session(id, cx);
+        self.ai_detach_file_channel(id);
         self.files.detach(id);
         match mode {
             FilesEndMode::ConnectionLost => {
@@ -27084,9 +24594,12 @@ impl ShelluneView {
         source: FileSource,
         cx: &mut Context<Self>,
     ) {
-        if self.files.browser_in(id, source).is_none() {
+        let Some(browser) = self.files.browser_in(id, source) else {
             return;
-        }
+        };
+        let Some(directory) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
         let placeholder = if self.workspace.locale() == Locale::Chinese {
             "新文件名（例如 notes.txt）"
         } else {
@@ -27097,6 +24610,7 @@ impl ShelluneView {
             FilesDialog::NewFile {
                 session: id,
                 source,
+                directory,
                 text: String::new(),
                 problem: None,
             },
@@ -27545,39 +25059,6 @@ impl ShelluneView {
                     session: id,
                     local_temp_path,
                     kind: PendingRemoteEditKind::ExternalInitial,
-                },
-            );
-            self.watch_files(cx);
-            cx.notify();
-        }
-    }
-
-    /// Downloads a remote SFTP file into a temporary file to attach as an AI `@file` chip (R4, R5).
-    pub(super) fn start_remote_ai_file_attach(
-        &mut self,
-        id: SessionId,
-        remote_path: String,
-        max_bytes: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let leaf = remote_path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("file");
-        let local_temp_path = Self::remote_edit_temp_path(leaf);
-        if let Some(request) = self.files.download_to_temp(
-            id,
-            remote_path.clone(),
-            local_temp_path.clone(),
-            Some(max_bytes),
-        ) {
-            self.pending_remote_edits.insert(
-                (id, request),
-                PendingRemoteEdit {
-                    session: id,
-                    local_temp_path,
-                    kind: PendingRemoteEditKind::AttachToAi { remote_path },
                 },
             );
             self.watch_files(cx);
@@ -29601,33 +27082,14 @@ impl ShelluneView {
                                 cx,
                             );
                         }
-                        PendingRemoteEditKind::AttachToAi {
-                            remote_path: target,
-                        } => {
-                            let bytes = std::fs::read(&local_temp_path);
-                            let _ = std::fs::remove_file(&local_temp_path);
-                            let session_label = self
-                                .workspace
-                                .session(session)
-                                .map(|s| s.title().to_owned());
-                            match bytes {
-                                Ok(raw) => {
-                                    self.attach_file_bytes_to_ai(
-                                        target,
-                                        shellune_ai::FileContextSource::Sftp,
-                                        session_label,
-                                        &raw,
-                                        cx,
-                                    );
-                                }
-                                Err(error) => {
-                                    self.toast(
-                                        Tone::Danger,
-                                        self.strings().failed_title,
-                                        Some(error.to_string()),
-                                        cx,
-                                    );
-                                }
+                        PendingRemoteEditKind::AttachToAi { ticket } => {
+                            if pending.local_temp_path != local_temp_path {
+                                let _ = std::fs::remove_file(&pending.local_temp_path);
+                                let message = copy::ai_ux::ai_ux_for(self.workspace.locale())
+                                    .attachment_stale;
+                                self.ai_attachment_failure(ticket, message.to_owned(), cx);
+                            } else {
+                                self.ai_download_arrived(ticket, &remote_path, local_temp_path, cx);
                             }
                         }
                     }
@@ -29684,7 +27146,7 @@ impl ShelluneView {
                 }
                 shellune_ssh::FileOpResponse::Failed { request, failure } => {
                     let failure_text =
-                        browse_failure_text(&failure, FileSource::Remote, self.strings());
+                        browse_failure_text(&failure, FileSource::Remote, self.workspace.locale());
                     if let Some(pending) = self.pending_remote_edits.remove(&(session, request)) {
                         match pending.kind {
                             PendingRemoteEditKind::Preview { format, generation } => {
@@ -29714,9 +27176,12 @@ impl ShelluneView {
                                     edit.last_error = Some(failure_text);
                                 }
                             }
+                            PendingRemoteEditKind::AttachToAi { ticket } => {
+                                let _ = std::fs::remove_file(&pending.local_temp_path);
+                                self.ai_attachment_failure(ticket, failure_text, cx);
+                            }
                             PendingRemoteEditKind::ExternalInitial
-                            | PendingRemoteEditKind::ExternalOpenReadOnly { .. }
-                            | PendingRemoteEditKind::AttachToAi { .. } => {
+                            | PendingRemoteEditKind::ExternalOpenReadOnly { .. } => {
                                 let _ = std::fs::remove_file(&pending.local_temp_path);
                                 self.toast(
                                     Tone::Danger,
@@ -29759,15 +27224,19 @@ impl ShelluneView {
 
     /// Asks for the name of a new directory, without sending anything yet.
     fn files_new(&mut self, id: SessionId, source: FileSource, cx: &mut Context<Self>) {
-        if self.files.browser_in(id, source).is_none() {
+        let Some(browser) = self.files.browser_in(id, source) else {
             return;
-        }
+        };
+        let Some(directory) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
         let placeholder = self.strings().files_new_placeholder;
         let field = cx.new(|cx| TextField::new(placeholder, cx));
         self.open_files_dialog(
             FilesDialog::NewDirectory {
                 session: id,
                 source,
+                directory,
                 text: String::new(),
                 problem: None,
             },
@@ -29784,15 +27253,23 @@ impl ShelluneView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.files.browser_in(id, source).is_none() {
+        let Some(browser) = self.files.browser_in(id, source) else {
             return;
-        }
+        };
+        let Some(directory) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
+        let Some(kind) = browser.entry(name).map(shellune_core::DirEntry::kind) else {
+            return;
+        };
         let placeholder = self.strings().files_rename_placeholder;
         let field = cx.new(|cx| TextField::with_text(placeholder, name, cx));
         self.open_files_dialog(
             FilesDialog::Rename {
                 session: id,
                 source,
+                directory,
+                kind,
                 from: name.to_owned(),
                 text: name.to_owned(),
                 problem: None,
@@ -29813,6 +27290,12 @@ impl ShelluneView {
         let Some(browser) = self.files.browser_in(id, source) else {
             return;
         };
+        let Some(directory) = browser.current_directory().map(str::to_owned) else {
+            return;
+        };
+        let Some(kind) = browser.entry(name).map(shellune_core::DirEntry::kind) else {
+            return;
+        };
         let initial = browser
             .entry(name)
             .and_then(shellune_core::DirEntry::octal_permissions)
@@ -29823,6 +27306,8 @@ impl ShelluneView {
             FilesDialog::SetPermissions {
                 session: id,
                 source,
+                directory,
+                kind,
                 name: name.to_owned(),
                 text: initial,
                 problem: None,
@@ -29866,17 +27351,29 @@ impl ShelluneView {
         entries: Vec<crate::app::files::DeleteTarget>,
         cx: &mut Context<Self>,
     ) {
-        if entries.is_empty() || self.files.browser_in(id, source).is_none() {
+        if entries.is_empty() {
             return;
         }
+        let Some(directory) = self
+            .files
+            .browser_in(id, source)
+            .and_then(|browser| browser.current_directory())
+            .map(str::to_owned)
+        else {
+            return;
+        };
         self.files.cancel_bookmark(id, source);
+        self.files_delete_scroll = UniformListScrollHandle::new();
         self.files_dialog = Some(FilesDialog::Delete {
             session: id,
             source,
-            entries,
+            directory,
+            entries: entries.into(),
             problem: None,
         });
         self.clear_files_fields();
+        self.files_field_focus = true;
+        self.files_panel_focus_pending = None;
         cx.notify();
     }
 
@@ -29916,52 +27413,51 @@ impl ShelluneView {
         self.files
             .cancel_bookmark(dialog.session(), dialog.source());
         self.files_dialog = Some(dialog);
-        let view = cx.entity().downgrade();
-        field.update(cx, |text_field, _cx| {
-            text_field.on_submit(move |_text, _window, app| {
-                view.update(app, |view, cx| {
-                    view.submit_files_change(cx);
-                    // The field keeps its text: a refused name must stay visible beside
-                    // the reason it was refused.
+        for (remote_path, input) in [(false, Some(&field)), (true, remote.as_ref())] {
+            let Some(input) = input else {
+                continue;
+            };
+            let entity = input.entity_id();
+            let current = move |view: &Self| {
+                let slot = if remote_path {
+                    &view.files_remote_field
+                } else {
+                    &view.files_field
+                };
+                slot.as_ref()
+                    .is_some_and(|field| field.entity_id() == entity)
+            };
+            let view = cx.entity().downgrade();
+            input.update(cx, |field, _cx| {
+                field.on_submit(move |_text, _window, app| {
+                    let _ = view.update(app, |view, cx| {
+                        if current(view) {
+                            view.submit_files_change(cx);
+                        }
+                    });
                     false
-                })
-                .unwrap_or(false)
+                });
             });
-        });
-        cx.observe(&field, move |view, text_field, cx| {
-            let text = text_field.read(cx).text().to_owned();
-            if let Some(dialog) = view.files_dialog.as_mut() {
-                dialog.set_text(text);
-            }
-            cx.notify();
-        })
-        .detach();
-        if let Some(remote) = &remote {
-            // The remote path is bound the same way as the local one: what the user
-            // types is what the task would use, and typing again clears the last reason
-            // an attempt could not start.
-            let remote = remote.clone();
-            cx.observe(&remote, move |view, text_field, cx| {
-                let text = text_field.read(cx).text().to_owned();
-                if let Some(dialog) = view.files_dialog.as_mut() {
-                    dialog.set_remote(text);
+            // A focus or caret update cannot dismiss an error. Ignore
+            // notifications from an input that a new form has replaced.
+            cx.observe(input, move |view, field, cx| {
+                if !current(view) {
+                    return;
+                }
+                let Some(dialog) = view.files_dialog.as_mut() else {
+                    return;
+                };
+                let text = field.read(cx).text();
+                if remote_path && dialog.remote() != Some(text) {
+                    dialog.set_remote(text.to_owned());
+                } else if !remote_path && dialog.text() != Some(text) {
+                    dialog.set_text(text.to_owned());
+                } else {
+                    return;
                 }
                 cx.notify();
             })
             .detach();
-            // Enter in either field submits the question: the remote path is a field the
-            // keyboard can be in, and the one control that ends the question must not be
-            // reachable from only one of the two (R4, R10).
-            let view = cx.entity().downgrade();
-            remote.update(cx, |text_field, _cx| {
-                text_field.on_submit(move |_text, _window, app| {
-                    view.update(app, |view, cx| {
-                        view.submit_files_change(cx);
-                        false
-                    })
-                    .unwrap_or(false)
-                });
-            });
         }
         self.files_field = Some(field);
         self.files_remote_field = remote;
@@ -30040,6 +27536,18 @@ impl ShelluneView {
         };
         // A transfer question is answered by the transfer view, not by the browser: it
         // creates a task that the list below then reports on.
+        if self.active != Some(dialog.session()) {
+            return;
+        }
+        if let Err(problem) =
+            dialog.validate_origin(self.files.browser_in(dialog.session(), dialog.source()))
+        {
+            if let Some(dialog) = self.files_dialog.as_mut() {
+                dialog.fail(problem);
+            }
+            cx.notify();
+            return;
+        }
         match &dialog {
             FilesDialog::Upload { session, text, .. } => {
                 // The question keeps the reason itself when the transfer is refused.
@@ -30131,9 +27639,8 @@ impl ShelluneView {
             } => {
                 // A batch goes through the same queue as a single deletion: the first
                 // request leaves now and the rest follow as each answer lands (R14).
-                let names: Vec<String> = entries.iter().map(|target| target.name.clone()).collect();
                 self.files
-                    .delete_many(*session, *source, &names)
+                    .delete_many(*session, *source, entries)
                     .map(|_| ())
             }
             FilesDialog::SetPermissions {
@@ -30288,7 +27795,7 @@ impl ShelluneView {
         if listed {
             self.sync_file_listings(cx);
             for (source, failure) in self.files.take_bookmark_errors() {
-                let reason = browse_failure_text(&failure, source, self.strings());
+                let reason = browse_failure_text(&failure, source, self.workspace.locale());
                 self.toast(Tone::Warning, reason, None, cx);
             }
             self.announce_file_changes(&outcomes_before, cx);
@@ -30360,56 +27867,78 @@ impl ShelluneView {
     /// The button on a row and a drop onto the other column both arrive here, so a
     /// drag cannot start a transfer the button would not. Folders are transferred
     /// recursively over SCP.
-    fn files_accept_drop(
+    fn files_accept_drop<'a>(
         &mut self,
         id: SessionId,
         onto: FileSource,
-        drag: &FileDrag,
+        drag: &FileDragOrigin,
+        names: impl ExactSizeIterator<Item = &'a str>,
         cx: &mut Context<Self>,
     ) -> Result<(), TransferProblem> {
-        if drag.session != id || drag.source == onto || drag.names.is_empty() {
-            // A drop that belongs to another session, or that would copy a column onto
-            // itself, is not a request this column takes: no task exists afterwards.
+        if drag.session != id || drag.source == onto || names.len() == 0 {
             return Err(TransferProblem::CommandRefused);
         }
-        if drag.names.len() == 1 {
-            let name = &drag.names[0];
-            let is_dir = self
-                .files
-                .browser_in(id, drag.source)
-                .and_then(|browser| browser.entry(name))
-                .is_some_and(|entry| entry.is_directory());
-            return match onto {
-                FileSource::Remote if is_dir => {
-                    self.transfer_folder_to_remote(id, &drag.directory, name, cx)
-                }
-                FileSource::Local if is_dir => {
-                    self.transfer_folder_to_local(id, &drag.directory, name, cx)
-                }
-                FileSource::Remote => self.transfer_to_remote(id, &drag.directory, name, cx),
-                FileSource::Local => self.transfer_to_local(id, &drag.directory, name, cx),
-            };
-        }
+        let Some(listing) = self
+            .files
+            .browser_in(id, drag.source)
+            .and_then(|browser| browser.state().listing())
+            .filter(|listing| listing.path() == drag.directory)
+        else {
+            self.transfer_problem = Some((id, TransferProblem::DirectoryUnknown));
+            cx.notify();
+            return Err(TransferProblem::DirectoryUnknown);
+        };
+        // Keep each transfer request, including repeated paths. Validate
+        // against one listing before a transfer can trigger a refresh.
+        let batch = names.len() > 1;
+        let requests: Vec<_> = if batch {
+            let kinds: HashMap<_, _> = listing
+                .entries()
+                .iter()
+                .map(|entry| (entry.name(), entry.is_directory()))
+                .collect();
+            names.map(|name| (name, kinds.get(name).copied())).collect()
+        } else {
+            names
+                .map(|name| {
+                    (
+                        name,
+                        listing
+                            .entries()
+                            .iter()
+                            .find(|entry| entry.name() == name)
+                            .map(|entry| entry.is_directory()),
+                    )
+                })
+                .collect()
+        };
         self.transfer_problem = None;
         self.transfer_skipped_folders = None;
         let mut started = 0usize;
         let mut refused = None;
-        for name in &drag.names {
-            let is_dir = self
-                .files
-                .browser_in(id, drag.source)
-                .and_then(|browser| browser.entry(name))
-                .is_some_and(|entry| entry.is_directory());
-            let result = match onto {
-                FileSource::Remote if is_dir => {
+        for (name, is_dir) in requests {
+            let result = match (onto, is_dir) {
+                (_, None) => Err(TransferProblem::SourceNamesNoFile),
+                (FileSource::Remote, Some(true)) => {
                     self.transfer_folder_to_remote(id, &drag.directory, name, cx)
                 }
-                FileSource::Local if is_dir => {
+                (FileSource::Local, Some(true)) => {
                     self.transfer_folder_to_local(id, &drag.directory, name, cx)
                 }
-                FileSource::Remote => self.transfer_to_remote(id, &drag.directory, name, cx),
-                FileSource::Local => self.transfer_to_local(id, &drag.directory, name, cx),
+                (FileSource::Remote, Some(false)) => {
+                    self.transfer_to_remote(id, &drag.directory, name, cx)
+                }
+                (FileSource::Local, Some(false)) => {
+                    self.transfer_to_local(id, &drag.directory, name, cx)
+                }
             };
+            if !batch {
+                if let Err(problem) = result {
+                    self.transfer_problem = Some((id, problem));
+                    cx.notify();
+                }
+                return result;
+            }
             match result {
                 Ok(()) => started += 1,
                 Err(problem) => refused = refused.or(Some(problem)),
@@ -30530,12 +28059,12 @@ impl ShelluneView {
                 FileSource::Local => FileSource::Remote,
                 FileSource::Remote => FileSource::Local,
             },
-            &FileDrag {
+            &FileDragOrigin {
                 session: id,
                 source,
-                names: vec![name.to_owned()],
                 directory,
             },
+            std::iter::once(name),
             cx,
         )
     }
@@ -30689,6 +28218,19 @@ impl ShelluneView {
             {
                 scroll_by_key(&self.transfers_scroll, key);
                 cx.notify();
+            } else if self.files_dialog.as_ref().is_some_and(|dialog| {
+                dialog.session() == id && dialog.source() == source && dialog.targets().len() > 1
+            }) && self
+                .files_keyboard_stop(window, cx)
+                .is_some_and(|(_, stop)| {
+                    matches!(stop, FilesStop::QuestionCancel | FilesStop::QuestionConfirm)
+                })
+                && self.files_delete_scroll.is_scrollable()
+            {
+                scroll_by_key(&self.files_delete_scroll.0.borrow().base_handle, key);
+                cx.notify();
+            } else if on_the_listing && !self.files.rows(id, source).is_empty() {
+                self.files_jump(id, source, key, cx);
             } else {
                 self.files_turn(source, key, cx);
             }
@@ -30749,15 +28291,8 @@ impl ShelluneView {
                 true
             }
             "enter" | "right" => {
-                let name = self.files.selected(id, source).map(str::to_owned);
-                let open = name.as_deref().is_some_and(|name| {
-                    self.files
-                        .browser_in(id, source)
-                        .and_then(|browser| browser.entry(name))
-                        .is_some_and(|entry| entry.is_directory())
-                });
-                if open && let Some(name) = name {
-                    self.files_enter(id, source, &name, cx);
+                if let Some(name) = self.files.selected(id, source).map(str::to_owned) {
+                    self.files_open_entry(id, source, &name, key == "enter", cx);
                 }
                 true
             }
@@ -30824,15 +28359,27 @@ impl ShelluneView {
     ///
     /// A column starts at its listing and then offers what its header carries, the
     /// question it is asking and - on a server without an SFTP subsystem - the two
-    /// entries that copy by typed path. A narrow window draws one column, so only that
-    /// column is listed; a wide one walks both, which is how the keyboard crosses from
-    /// this computer to the server.
+    /// entries that copy by typed path. In dual-pane mode Tab continues
+    /// from the local column into the remote column.
     fn files_stops(&self, id: SessionId) -> Vec<(FileSource, FilesStop)> {
         let wide = self.files_side_by_side();
         let shown = self.files.shown(id).unwrap_or(FileSource::Remote);
         let mut stops = Vec::new();
         for source in [FileSource::Local, FileSource::Remote] {
             if (!wide && shown != source) || self.files.browser_in(id, source).is_none() {
+                continue;
+            }
+            if self.files_hosted_in_bottom_drawer()
+                && let Some(dialog) = self
+                    .files_dialog
+                    .as_ref()
+                    .filter(|dialog| dialog.session() == id && dialog.source() == source)
+            {
+                stops.extend(
+                    self.files_question_stops(dialog)
+                        .into_iter()
+                        .map(|stop| (source, stop)),
+                );
                 continue;
             }
             stops.push((source, FilesStop::Body));
@@ -30855,7 +28402,9 @@ impl ShelluneView {
             if source == FileSource::Remote {
                 // The follow switch sits beside the column's refresh, before the
                 // toolbar's upload, and the keyboard reaches it in that order (R4, R15).
-                stops.push((source, FilesStop::Follow));
+                if !self.files_failed_for_want_of_sftp(id) {
+                    stops.push((source, FilesStop::Follow));
+                }
                 stops.push((source, FilesStop::ToolbarUpload));
                 if self.files_without_a_listing(id) {
                     stops.push((source, FilesStop::ToolbarDownload));
@@ -30872,14 +28421,20 @@ impl ShelluneView {
                         .map(|stop| (source, stop)),
                 );
             }
-            if source == FileSource::Remote && self.files_failed_for_want_of_sftp(id) {
+            if source == FileSource::Remote
+                && self.files_failed_for_want_of_sftp(id)
+                && !self
+                    .files_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.session() == id && dialog.source() == source)
+            {
                 stops.push((source, FilesStop::CardUpload));
                 stops.push((source, FilesStop::CardDownload));
             }
         }
         // The failure and its retry sit above the listing. They are a stop of their own
         // so a keyboard user reaches them without a pointer (R4).
-        if self.transfers_strip_shown(id) {
+        if self.files_show_transfer_strip(id) {
             stops.push((FileSource::Remote, FilesStop::Transfers));
         }
         // The way back to the terminal is the last stop of the walk: it belongs to the bar
@@ -30891,14 +28446,22 @@ impl ShelluneView {
     /// The stops a question offers, in the order it draws them.
     fn files_question_stops(&self, dialog: &FilesDialog) -> Vec<FilesStop> {
         let mut stops = Vec::new();
+        let download = matches!(dialog, FilesDialog::Download { .. });
+        if download && self.files_remote_field.is_some() {
+            stops.push(FilesStop::QuestionRemote);
+        }
         if self.files_field.is_some() {
             stops.push(FilesStop::QuestionLocal);
         }
-        if self.files_remote_field.is_some() {
+        if !download && self.files_remote_field.is_some() {
             stops.push(FilesStop::QuestionRemote);
         }
         if let Some(protocol) = dialog.protocol() {
-            stops.push(FilesStop::QuestionSftp);
+            if !self.files_failed_for_want_of_sftp(dialog.session())
+                || protocol == TransferProtocol::Sftp
+            {
+                stops.push(FilesStop::QuestionSftp);
+            }
             stops.push(FilesStop::QuestionScp);
             if protocol.copies_directories() {
                 stops.push(FilesStop::QuestionRecursive);
@@ -30981,9 +28544,7 @@ impl ShelluneView {
             return;
         };
         window.focus(&handle);
-        // The ring is drawn on the control itself, so the control has to be inside the
-        // slice the column shows: at 200% text in the minimum window a question is taller
-        // than that slice (R4).
+        // Reveal the focused control, including its focus ring.
         self.files_reveal(source, stop, window, cx);
         cx.notify();
     }
@@ -31129,22 +28690,7 @@ impl ShelluneView {
             FilesStop::QuestionSftp => self.files_choose_protocol(TransferProtocol::Sftp, cx),
             FilesStop::QuestionScp => self.files_choose_protocol(TransferProtocol::Scp, cx),
             FilesStop::QuestionRecursive => {
-                let next = self
-                    .files_dialog
-                    .as_mut()
-                    .map(|dialog| {
-                        let next = !dialog.recursive();
-                        dialog.set_recursive(next);
-                        next
-                    })
-                    .unwrap_or(false);
-                // The recursive switch only exists while SCP is the chosen protocol, so
-                // turning it off leaves its own stop and the ring returns to the choice.
-                let stop = if next {
-                    FilesStop::QuestionRecursive
-                } else {
-                    FilesStop::QuestionScp
-                };
+                self.files_toggle_recursive(cx);
                 self.files_focus_stop(source, stop, window, cx);
             }
             FilesStop::QuestionConfirm => self.submit_files_change(cx),
@@ -31172,6 +28718,35 @@ impl ShelluneView {
         }
     }
 
+    fn files_toggle_recursive(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.files_dialog.as_mut() else {
+            return;
+        };
+        dialog.set_recursive(!dialog.recursive());
+        if let FilesDialog::Upload { recursive, .. } = dialog
+            && let Some(field) = self.files_field.clone()
+        {
+            let recursive = *recursive;
+            let placeholder = if recursive {
+                self.strings().transfers_download_placeholder
+            } else {
+                self.strings().transfers_upload_placeholder
+            };
+            field.update(cx, |field, cx| {
+                field.set_browse(
+                    if recursive {
+                        Browse::Directory
+                    } else {
+                        Browse::File
+                    },
+                    cx,
+                );
+                field.set_placeholder(placeholder, cx);
+            });
+        }
+        cx.notify();
+    }
+
     /// Chooses the protocol of the open question, as its switch does (R10).
     fn files_choose_protocol(&mut self, protocol: TransferProtocol, cx: &mut Context<Self>) {
         if let Some(dialog) = self.files_dialog.as_mut() {
@@ -31182,9 +28757,8 @@ impl ShelluneView {
 
     /// Turns the pane that holds the keyboard (R4).
     ///
-    /// A listing taller than its own box turns first; the column itself turns when its
-    /// content does not fit, which is what a failed read's card does at 200% text in the
-    /// minimum window. Home and End go to one end or the other.
+    /// Scroll the listing first, then the column containing the dialog or
+    /// error details. Home and End move to the corresponding edge.
     fn files_turn(&mut self, source: FileSource, key: &str, cx: &mut Context<Self>) {
         let listing = self
             .files_list_scroll(source)
@@ -31268,19 +28842,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The names in one listing, in the order the column draws them.
-    fn files_entry_names(&self, id: SessionId, source: FileSource) -> Vec<String> {
-        // The rows on screen, in the order they are read: an arrow key that followed the
-        // server's own order would jump over the column's sort and could land on a row
-        // the filter hides (R14).
-        self.files
-            .rows(id, source)
-            .iter()
-            .map(|entry| entry.name().to_owned())
-            .collect()
-    }
-
-    /// Moves the keyboard selection by one row, staying inside the listing.
     /// Moves the keyboard's row and marks the rows it passes (R14).
     ///
     /// The row it came from is marked too, because that is the row the user was on when
@@ -31306,6 +28867,64 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Only Enter and a double click open a read-only preview. Right arrow
+    /// navigates directories without starting a file read.
+    fn files_open_entry(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        name: &str,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .files
+            .browser_in(id, source)
+            .and_then(|browser| browser.entry(name))
+        else {
+            return;
+        };
+        if entry.is_directory() {
+            self.files.clear_marked(id, source);
+            self.files_enter(id, source, name, cx);
+        } else if preview && entry.kind() == shellune_core::FileKind::File {
+            self.files.select(id, source, Some(name.to_owned()));
+            match source {
+                FileSource::Remote => self.files_open_remote_preview(id, name, cx),
+                FileSource::Local => self.files_open_local_preview(id, name, cx),
+            }
+        }
+    }
+
+    fn files_jump(&mut self, id: SessionId, source: FileSource, key: &str, cx: &mut Context<Self>) {
+        let rows = self.files.rows(id, source);
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let current = self
+            .files
+            .selected(id, source)
+            .and_then(|name| rows.iter().position(|entry| entry.name() == name))
+            .unwrap_or(0);
+        let step = {
+            let scroll = self.files_list_scroll(source).0.borrow();
+            let height = scroll.base_handle.bounds().size.height;
+            let row = files_entry_height(self.metrics());
+            // Leave a row of overlap so readers can keep their place.
+            ((f32::from(height) / f32::from(row).max(1.0)) as usize)
+                .saturating_sub(1)
+                .max(1)
+        };
+        let next = match key {
+            "home" => 0,
+            "end" => last,
+            "pagedown" => current.saturating_add(step).min(last),
+            "pageup" => current.saturating_sub(step),
+            _ => return,
+        };
+        self.files_select_row(id, source, next, cx);
+    }
+
     fn files_move_selection(
         &mut self,
         id: SessionId,
@@ -31313,28 +28932,28 @@ impl ShelluneView {
         delta: isize,
         cx: &mut Context<Self>,
     ) {
-        let names = self.files_entry_names(id, source);
-        if names.is_empty() {
+        let rows = self.files.rows(id, source);
+        if rows.is_empty() {
             return;
         }
         let current = self
             .files
             .selected(id, source)
-            .and_then(|name| names.iter().position(|item| item == name));
+            .and_then(|name| rows.iter().position(|item| item.name() == name));
         let next = match current {
             Some(index) => {
                 let moved = index as isize + delta;
-                moved.clamp(0, names.len() as isize - 1) as usize
+                moved.clamp(0, rows.len() as isize - 1) as usize
             }
             None => {
                 if delta < 0 {
-                    names.len() - 1
+                    rows.len() - 1
                 } else {
                     0
                 }
             }
         };
-        self.files_select_row(id, source, &names, next, cx);
+        self.files_select_row(id, source, next, cx);
     }
 
     /// Selects row `index` of the listing on screen and scrolls it into view.
@@ -31342,14 +28961,18 @@ impl ShelluneView {
         &mut self,
         id: SessionId,
         source: FileSource,
-        names: &[String],
         index: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(name) = names.get(index) else {
+        let Some(name) = self
+            .files
+            .rows(id, source)
+            .get(index)
+            .map(|entry| entry.name().to_owned())
+        else {
             return;
         };
-        self.files.select(id, source, Some(name.clone()));
+        self.files.select(id, source, Some(name));
         let has_parent = self
             .files
             .browser_in(id, source)
@@ -31357,8 +28980,25 @@ impl ShelluneView {
             .is_some_and(|path| path != "/");
         // The rows are the list's children after the parent row; the column header
         // stands above the list and is not one of them.
-        self.files_list_scroll(source)
-            .scroll_to_item(usize::from(has_parent) + index, gpui::ScrollStrategy::Top);
+        let scroll = self.files_list_scroll(source);
+        let target = if index == 0 {
+            0
+        } else {
+            usize::from(has_parent) + index
+        };
+        let below = {
+            let list = scroll.0.borrow();
+            files_entry_height(self.metrics()) * (target + 1) + list.base_handle.offset().y
+                > list.base_handle.bounds().size.height
+        };
+        scroll.scroll_to_item(
+            target,
+            if below {
+                gpui::ScrollStrategy::Bottom
+            } else {
+                gpui::ScrollStrategy::Top
+            },
+        );
         cx.notify();
     }
 
@@ -31384,13 +29024,17 @@ impl ShelluneView {
             _ => String::new(),
         };
         typed.push(letter);
-        let names = self.files_entry_names(id, source);
+        let rows = self.files.rows(id, source);
         let current = self
             .files
             .selected(id, source)
-            .and_then(|name| names.iter().position(|item| item == name));
-        if let Some(index) = crate::app::files::type_ahead_target(&names, current, &typed) {
-            self.files_select_row(id, source, &names, index, cx);
+            .and_then(|name| rows.iter().position(|item| item.name() == name));
+        if let Some(index) =
+            crate::app::files::type_ahead_index(rows.len(), current, &typed, |index| {
+                rows[index].name()
+            })
+        {
+            self.files_select_row(id, source, index, cx);
         }
         self.files_type_ahead = Some(FilesTypeAhead {
             session: id,
@@ -31398,1037 +29042,6 @@ impl ShelluneView {
             typed,
             at: now,
         });
-    }
-
-    /// Why one source could not be read, and the action that source can still take.
-    ///
-    /// Refresh and going up stay on this source. A session reconnect is drawn only
-    /// when that session can actually start again. A file channel that failed while
-    /// the terminal is still connected is retried with Refresh, and neither failure
-    /// closes the terminal.
-    fn files_failure(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        failure: &BrowseFailure,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let reason = browse_failure_text(failure, source, strings);
-        let failure_id = files_element_id(source, "failure");
-        let reason_id = files_element_id(source, "failure.reason");
-        let note_id = files_element_id(source, "failure.note");
-        let refresh_id = files_element_id(source, "failure.refresh");
-        let up_id = files_element_id(source, "failure.up");
-        let reconnect_id = files_element_id(source, "failure.reconnect");
-        let at_root = self
-            .files
-            .browser_in(id, source)
-            .and_then(|browser| browser.path())
-            .is_some_and(|path| match source {
-                FileSource::Local => crate::app::files::local_protocol_to_os(path)
-                    .is_some_and(|os_path| os_path.parent().is_none()),
-                FileSource::Remote => path == "/",
-            });
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .child(self.text_button(
-                refresh_id,
-                strings.files_refresh,
-                Variant::Secondary,
-                cx,
-                move |view, cx| view.files_refresh(id, source, cx),
-            ))
-            .child(if at_root {
-                self.text_button(
-                    files_element_id(source, "failure.home"),
-                    copy::file_search::for_locale(self.workspace.locale()).home,
-                    Variant::Ghost,
-                    cx,
-                    move |view, cx| {
-                        view.close_files_question_for(id, source);
-                        view.files.select(id, source, None);
-                        if source == FileSource::Remote {
-                            view.cancel_pending_previews_for_session(id, cx);
-                        }
-                        view.files.home_in(id, source);
-                        cx.notify();
-                    },
-                )
-            } else {
-                self.text_button(
-                    up_id,
-                    strings.files_up,
-                    Variant::Ghost,
-                    cx,
-                    move |view, cx| view.files_up(id, source, cx),
-                )
-            });
-        let session_can_restart = failure.is_connection_lost()
-            && source == FileSource::Remote
-            && self.workspace.session(id).is_some_and(may_reconnect);
-        if session_can_restart {
-            actions = actions.child(self.text_button(
-                reconnect_id,
-                strings.session_reconnect,
-                Variant::Secondary,
-                cx,
-                move |view, cx| view.reconnect_session(id, cx),
-            ));
-        }
-        // The shared card, headed like a failed state: the tone's tile and the plain
-        // sentence, the reason and the ways on under it (R6).
-        let mut card = components::card(metrics)
-            .flex_none()
-            .gap(metrics.space(spacing::TIGHT))
-            .p(metrics.space(spacing::SNUG))
-            .debug_selector(move || failure_id.to_string())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(components::modal_icon(
-                        Icon::FolderOpen,
-                        Some(Tone::Danger),
-                        metrics,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(metrics.body_size())
-                            .font_weight(metrics.medium_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(strings.files_failed)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(move || reason_id.to_string())
-                    .child(SharedString::from(reason)),
-            )
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(move || note_id.to_string())
-                    .child(SharedString::from(strings.files_terminal_note)),
-            )
-            .child(actions);
-        // A server without an SFTP subsystem cannot be browsed, but its own `scp` can
-        // still copy a file. The reason and the next step are both stated, because "the
-        // directory cannot be listed" is not the same answer as "nothing can be copied",
-        // and only the first one is true. Both directions are offered here as a path the
-        // user types: with no listing there is no row to start an upload or a download
-        // from, and the card is where the missing entry would otherwise be.
-        if source == FileSource::Remote && matches!(failure, BrowseFailure::Unavailable { .. }) {
-            let hint_id = files_element_id(source, "failure.scp.hint");
-            card = card.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(move || hint_id.to_string())
-                    .child(SharedString::from(strings.files_sftp_scp_hint)),
-            );
-            let upload_id = files_element_id(source, "failure.scp.upload");
-            let download_id = files_element_id(source, "failure.scp.download");
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .child(
-                        self.text_button(
-                            upload_id,
-                            strings.transfers_upload,
-                            Variant::Secondary,
-                            cx,
-                            move |view, cx| view.files_ask_upload(id, cx),
-                        )
-                        .track_focus(&self.files_card_upload_focus)
-                        .focus(files_focus_ring),
-                    )
-                    .child(
-                        self.text_button(
-                            download_id,
-                            strings.transfers_download,
-                            Variant::Secondary,
-                            cx,
-                            move |view, cx| view.files_ask_download(id, None, cx),
-                        )
-                        .track_focus(&self.files_card_download_focus)
-                        .focus(files_focus_ring),
-                    ),
-            );
-        }
-        // The terminal still owns the connection, so Refresh is the action that
-        // reads this source again. A session reconnect button would return immediately.
-        if failure.is_connection_lost()
-            && source == FileSource::Remote
-            && !self.workspace.session(id).is_some_and(may_reconnect)
-        {
-            let hint_id = files_element_id(source, "failure.refresh.hint");
-            card = card.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(move || hint_id.to_string())
-                    .child(SharedString::from(strings.files_refresh_source)),
-            );
-        }
-        card
-    }
-
-    /// One file column: the source it is, the path it shows and the entries of that source.
-    /// One side of the file manager: where it is, its toolbar, the path as
-    /// breadcrumbs, and the listing.
-    /// The switch that makes the remote column follow the shell's directory (R15).
-    ///
-    /// It is a small icon beside the column's refresh, on the accent tint while it
-    /// follows. What it is doing right now is in its tooltip, after its state: following
-    /// is on and waiting for the shell, following was turned off by browsing by hand, or
-    /// the directory the shell reported could not be read. Each of them is a state the
-    /// user can act on with this same switch, and none of them takes a row of its own
-    /// under the path.
-    fn files_follow_button(&self, id: SessionId, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let on = self.files.follows(id);
-        let note = self.files.follow_note(id);
-        let unreadable = matches!(note, Some(FollowNote::Unreadable { .. }));
-        let (label, variant) = if unreadable {
-            (sftp_ux.follow_pill_unreadable, Variant::Secondary)
-        } else if on {
-            (sftp_ux.follow_pill_following, Variant::Secondary)
-        } else {
-            (sftp_ux.follow_pill_manual, Variant::Ghost)
-        };
-        let tooltip = self.files_follow_tooltip(id);
-        components::icon_label_button_sized(
-            Icon::Follow,
-            label,
-            variant,
-            components::ButtonSize::Compact,
-            metrics,
-        )
-        .h(metrics.hit_target())
-        .when(unreadable, |btn| {
-            btn.border_1()
-                .border_color(theme::swatch(palette::WARNING))
-                .text_color(Tone::Warning.text())
-        })
-        .when(!unreadable && on, |btn| {
-            btn.border_1()
-                .border_color(theme::swatch(palette::ACCENT))
-                .text_color(theme::swatch(palette::ACCENT))
-        })
-        .id("files.follow")
-        .debug_selector(|| "files.follow".to_owned())
-        // The switch is a keyboard stop of the file view, so it draws the ring when
-        // it holds the keys (R4, R15).
-        .track_focus(&self.files_follow_focus)
-        .focus(files_focus_ring)
-        .tooltip(components::tooltip(SharedString::from(tooltip)))
-        .on_click(cx.listener(move |view, _event, _window, cx| {
-            view.files_set_follow(id, !on, cx);
-        }))
-    }
-
-    /// What the follow switch's tooltip says: its state, then why the column is not
-    /// showing the shell's directory when it is not (R15).
-    fn files_follow_tooltip(&self, id: SessionId) -> String {
-        let strings = self.strings();
-        let state = if self.files.follows(id) {
-            strings.files_follow_on
-        } else {
-            strings.files_follow_off
-        };
-        let reason = match self.files.follow_note(id) {
-            Some(FollowNote::NoReport) => Some(strings.files_follow_no_report.to_owned()),
-            Some(FollowNote::Manual) => Some(strings.files_follow_manual.to_owned()),
-            Some(FollowNote::Unreadable { path }) => {
-                Some(format!("{} {path}", strings.files_follow_unreadable))
-            }
-            Some(FollowNote::Following { .. }) | None => None,
-        };
-        match reason {
-            Some(reason) => format!("{state} \u{b7} {reason}"),
-            None => state.to_owned(),
-        }
-    }
-
-    /// The follow switch's tooltip, for a test (R15).
-    #[cfg(test)]
-    pub fn files_follow_tooltip_for_test(&self, id: SessionId) -> String {
-        self.files_follow_tooltip(id)
-    }
-
-    fn files_panel(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let Some(browser) = self.files.browser_in(id, source) else {
-            return div().id(files_element_id(source, "panel"));
-        };
-        let active_search = if source == FileSource::Remote {
-            self.files.search(id)
-        } else {
-            None
-        };
-        let showing_search_results = active_search
-            .is_some_and(|search| search.phase != crate::app::files::search::Phase::Confirm);
-        let host = browser.host().to_owned();
-        let target = browser.target().to_owned();
-        let path = browser.path().map(str::to_owned);
-        let changing = browser.is_changing();
-        let state = browser.state().clone();
-        let remote = source == FileSource::Remote;
-        // A listing is where a row's own download lives. Without one there is no entry
-        // to click, so both directions are offered as a path the user types: that is the
-        // only way a server without an SFTP subsystem copies a file at all.
-        let manual_remote = remote && !matches!(&state, BrowseState::Ready(_));
-        let (title, subtitle) = match source {
-            FileSource::Remote => (host, target),
-            FileSource::Local => (ux.files_this_computer.to_owned(), host),
-        };
-        let shown_path = path
-            .as_deref()
-            .map(|path| display_path(source, path))
-            .unwrap_or_else(|| strings.files_unknown_path.to_owned());
-
-        let source_id = files_element_id(source, "source");
-        let host_id = files_element_id(source, "host");
-        let header_id = files_element_id(source, "header");
-        let path_id = files_element_id(source, "path");
-
-        let mut tools = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .min_w_0()
-            .max_w_full()
-            .gap(metrics.space(spacing::HALF))
-            .child(self.row_icon_button(
-                files_element_id(source, "up"),
-                Icon::ArrowUp,
-                strings.files_up,
-                false,
-                cx,
-                move |view, cx| view.files_up(id, source, cx),
-            ))
-            .child(self.row_icon_button(
-                files_element_id(source, "refresh"),
-                Icon::Refresh,
-                strings.files_refresh,
-                false,
-                cx,
-                move |view, cx| view.files_refresh(id, source, cx),
-            ));
-        // Following the shell's directory is how the remote column's path changes on
-        // its own, so its switch sits beside the column's own refresh (R15).
-        if remote {
-            tools = tools.child(self.files_follow_button(id, cx));
-        }
-        let show_hidden = self.files.show_hidden(id, source);
-        tools = tools
-            .child(self.row_icon_button(
-                files_element_id(source, "hidden"),
-                if show_hidden { Icon::Eye } else { Icon::EyeOff },
-                if show_hidden {
-                    ux.files_hide_hidden
-                } else {
-                    ux.files_show_hidden
-                },
-                false,
-                cx,
-                move |view, cx| {
-                    view.files.toggle_show_hidden(id, source);
-                    view.persist_preferences();
-                    cx.notify();
-                },
-            ))
-            .child(self.row_icon_button(
-                files_element_id(source, "goto"),
-                Icon::FolderOpen,
-                ux.files_go_to_path,
-                false,
-                cx,
-                move |view, cx| view.files_ask_goto(id, source, cx),
-            ))
-            .child(self.row_icon_button(
-                files_element_id(source, "new_file"),
-                Icon::File,
-                if self.workspace.locale() == Locale::Chinese {
-                    "新建文件"
-                } else {
-                    "New File"
-                },
-                false,
-                cx,
-                move |view, cx| view.files_new_file(id, source, cx),
-            ))
-            .child(self.row_icon_button(
-                files_element_id(source, "new"),
-                Icon::FolderPlus,
-                strings.files_new,
-                false,
-                cx,
-                move |view, cx| view.files_new(id, source, cx),
-            ));
-        if remote {
-            tools = tools.child(self.row_icon_button(
-                files_element_id(source, "cd"),
-                Icon::Terminal,
-                if self.workspace.locale() == Locale::Chinese {
-                    "在终端中 cd 至当前目录"
-                } else {
-                    "cd here in Terminal"
-                },
-                false,
-                cx,
-                move |view, cx| view.files_cd_in_terminal(id, None, cx),
-            ));
-        } else {
-            tools = tools.child(self.row_icon_button(
-                files_element_id(source, "reveal"),
-                Icon::FolderOpen,
-                strings.transfers_reveal,
-                false,
-                cx,
-                move |view, cx| view.files_reveal_local(id, None, cx),
-            ));
-        }
-        if remote {
-            tools = tools.child(
-                self.icon_text_button(
-                    SharedString::from("files.upload"),
-                    Icon::Upload,
-                    strings.transfers_upload,
-                    Variant::Secondary,
-                    cx,
-                    move |view, cx| view.files_ask_upload(id, cx),
-                )
-                .ml(metrics.space(spacing::HAIRLINE))
-                .track_focus(&self.files_toolbar_upload_focus)
-                .focus(files_focus_ring),
-            );
-            // With a listing, a download starts from the entry a row names. Without one
-            // - a server that offers no SFTP subsystem - the remote path is typed, and
-            // then the download has to be reachable from here as well: a copy that only
-            // works in one direction is not the file transfer the server can still do.
-            if manual_remote {
-                tools = tools.child(
-                    self.icon_text_button(
-                        SharedString::from("files.download"),
-                        Icon::Download,
-                        strings.transfers_download,
-                        Variant::Secondary,
-                        cx,
-                        move |view, cx| view.files_ask_download(id, None, cx),
-                    )
-                    .ml(metrics.space(spacing::HAIRLINE))
-                    .track_focus(&self.files_toolbar_download_focus)
-                    .focus(files_focus_ring),
-                );
-            }
-        }
-
-        // The column's head is a toolbar (ADR-7): which source it is, then its tools. It
-        // wraps: when the column is too narrow for the name and every tool (the minimum
-        // window at 200% text), the tools take a line of their own instead of running
-        // past the column's edge (R4).
-        let header = components::toolbar(metrics)
-            .when(compact, |el| {
-                el.min_h(metrics.compact_control_height())
-                    .py(metrics.space(spacing::HAIRLINE))
-            })
-            .flex_wrap()
-            .debug_selector({
-                let header_id = header_id.clone();
-                move || header_id.to_string()
-            })
-            .child(
-                components::leading_icon(
-                    if remote { Icon::Server } else { Icon::Monitor },
-                    if remote { Tone::Accent } else { Tone::Neutral },
-                    metrics,
-                )
-                .size(metrics.compact_control_height())
-                .debug_selector({
-                    let source_id = source_id.clone();
-                    move || source_id.to_string()
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(metrics.name_min_width())
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(metrics.body_size())
-                            .font_weight(metrics.title_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector({
-                                let host_id = host_id.clone();
-                                move || host_id.to_string()
-                            })
-                            .child(SharedString::from(title)),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(subtitle)),
-                    ),
-            )
-            .child(tools);
-
-        // The path, as breadcrumbs that each go back up to that folder: quiet words on
-        // the page rather than a field, the current folder in the primary ink (ADR-7).
-        //
-        // One line, always. A deep path keeps its root and the folders nearest the
-        // current one, and the ancestors between them fold into "…", which opens the
-        // path to edit; every segment is bounded and ends in an ellipsis, and carries
-        // its full path in a tooltip. A path that wrapped - one long folder name broken
-        // over two lines - pushed the listing down and read as two paths (R6, R8).
-        let crumbs = path.as_deref().map(path_crumbs).unwrap_or_default();
-        let mut crumb_row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .min_w_0()
-            .overflow_hidden()
-            .gap(metrics.space(spacing::HALF))
-            .debug_selector({
-                let path_id = path_id.clone();
-                move || path_id.to_string()
-            })
-            .child(self.row_icon_button(
-                files_element_id(source, "bookmarks"),
-                Icon::Star,
-                copy::file_search::for_locale(self.workspace.locale()).bookmarks_hint,
-                false,
-                cx,
-                move |view, cx| view.show_file_bookmarks(id, source, cx),
-            ));
-        let last = crumbs.len().saturating_sub(1);
-        let folded = if crumbs.len() > CRUMBS_SHOWN_WHOLE {
-            1..crumbs.len() - CRUMBS_KEPT_NEAR
-        } else {
-            0..0
-        };
-        for (index, crumb) in crumbs.iter().enumerate() {
-            if folded.contains(&index) {
-                if index == folded.start {
-                    let more_id = files_element_id(source, "crumb.more");
-                    let hidden = crumbs[folded.clone()]
-                        .last()
-                        .map(|crumb| crumb.path.clone())
-                        .unwrap_or_default();
-                    crumb_row = crumb_row.child(components::crumb_separator(metrics)).child(
-                        components::crumb(false, metrics)
-                            .id(more_id.clone())
-                            .debug_selector(move || more_id.to_string())
-                            .tooltip(components::tooltip(SharedString::from(hidden)))
-                            .on_click(cx.listener(move |view, _event, _window, cx| {
-                                view.files_ask_goto(id, source, cx);
-                            }))
-                            .child("…"),
-                    );
-                }
-                continue;
-            }
-            let crumb_path = crumb.path.clone();
-            let label = if index == 0 && source == FileSource::Local {
-                strings.files_local_root.to_owned()
-            } else {
-                crumb.label.clone()
-            };
-            let crumb_id = files_element_id(source, &format!("crumb.{index}"));
-            if index > 0 {
-                crumb_row = crumb_row.child(components::crumb_separator(metrics));
-            }
-            let crumb_tooltip = if index == last {
-                shown_path.clone()
-            } else {
-                crumb.path.clone()
-            };
-            crumb_row = crumb_row.child(
-                components::crumb(index == last, metrics)
-                    .id(crumb_id.clone())
-                    .debug_selector(move || crumb_id.to_string())
-                    .max_w(metrics.scale(CRUMB_ROOM))
-                    // The current folder gives way first when the line is short; the
-                    // ancestors keep their bounded room.
-                    .when(index == last, |crumb| crumb.flex_shrink())
-                    .tooltip(components::tooltip(SharedString::from(crumb_tooltip)))
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_go(id, source, &crumb_path, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(label)),
-                    ),
-            );
-        }
-        if path.is_some() {
-            let copy_path_text = shown_path.clone();
-            crumb_row = crumb_row.child(self.row_icon_button(
-                files_element_id(source, "path.copy"),
-                Icon::Copy,
-                ux.files_copy_path,
-                false,
-                cx,
-                move |view, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path_text.clone()));
-                    view.toast(
-                        Tone::Positive,
-                        copy::ux().toast_path_copied,
-                        Some(copy_path_text.clone()),
-                        cx,
-                    );
-                },
-            ));
-        }
-
-        let body: gpui::AnyElement =
-            if let Some(search) = active_search.filter(|_| showing_search_results) {
-                self.remote_search_results_body(id, search, cx)
-            } else {
-                match &state {
-                    BrowseState::Loading => {
-                        // The rows that are coming stand in their place, so the column does
-                        // not jump when the listing lands (ADR-2); the words say what it is.
-                        let loading_id = files_element_id(source, "loading");
-                        let mut loading = div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .gap(metrics.space(spacing::HALF))
-                            .debug_selector({
-                                let loading_id = loading_id.clone();
-                                move || loading_id.to_string()
-                            })
-                            .child(
-                                div()
-                                    .px(metrics.space(spacing::SNUG))
-                                    .py(metrics.space(spacing::HALF))
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(SharedString::from(strings.files_loading)),
-                            );
-                        for row in 0..FILES_LOADING_ROWS {
-                            loading = loading.child(components::skeleton_row(
-                                SharedString::from(format!("{loading_id}.skeleton.{row}")),
-                                metrics,
-                            ));
-                        }
-                        loading.into_any_element()
-                    }
-                    BrowseState::Failed(failure) => self
-                        .files_failure(id, source, failure, cx)
-                        .into_any_element(),
-                    BrowseState::Ready(listing) => {
-                        let list_id = files_element_id(source, "list");
-                        let list_scroll = self.files_list_scroll(source).clone();
-                        let list_base = list_scroll.0.borrow().base_handle.clone();
-                        let has_parent = path.as_deref().is_some_and(|path| path != "/");
-                        let mut list = div()
-                            .id(list_id.clone())
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            // The listing gives way to the path and the filter, down to two
-                            // rows; a window shorter than that turns the whole column instead
-                            // of squeezing the rows out of sight (R4).
-                            .min_h(metrics.list_row_height() * 2.0)
-                            .overflow_y_scroll()
-                            // Page Up/Down turns the entries themselves while they are taller
-                            // than the box that holds them (R4).
-                            .track_scroll(&list_base)
-                            // The listing lies on the page: its header's hairline and the rows'
-                            // own faces are what set it apart, not a card around it (ADR-1).
-                            .debug_selector({
-                                let list_id = list_id.clone();
-                                move || list_id.to_string()
-                            })
-                            .on_mouse_down(
-                                gpui::MouseButton::Right,
-                                self.files_blank_menu_listener(id, source, cx),
-                            );
-                        if has_parent {
-                            list = list.child(self.files_parent_row(id, source, cx));
-                        }
-                        if listing.is_empty() {
-                            // An empty directory is a state, not a missing list: it says what it
-                            // is and what to do next, the way every other empty section does
-                            // (R6, R8). The icon carries the meaning as well as the words do.
-                            let empty_id = files_element_id(source, "empty");
-                            let empty_hint_id = files_element_id(source, "empty.hint");
-                            // The shared empty look in the list's own size: the folder on the
-                            // accent tint, the state, and the next step under it, centred and
-                            // measured at the width they are painted at (ADR-2).
-                            list = list.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(metrics.space(spacing::TIGHT))
-                                    .px(metrics.space(spacing::BASE))
-                                    .py(metrics.space(spacing::LOOSE))
-                                    .debug_selector(move || empty_id.to_string())
-                                    .child(
-                                        components::leading_icon(
-                                            Icon::FolderOpen,
-                                            Tone::Accent,
-                                            metrics,
-                                        )
-                                        .rounded(metrics.radius_large()),
-                                    )
-                                    .child(components::capped_text(
-                                        metrics.scale(CRUMB_ROOM * 2.0),
-                                        div()
-                                            .whitespace_normal()
-                                            .text_center()
-                                            .text_size(metrics.body_size())
-                                            .font_weight(metrics.medium_weight())
-                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(strings.files_empty)),
-                                    ))
-                                    .child(components::capped_text(
-                                        metrics.scale(CRUMB_ROOM * 2.0),
-                                        div()
-                                            .whitespace_normal()
-                                            .text_center()
-                                            .text_size(metrics.caption_size())
-                                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                            .debug_selector(move || empty_hint_id.to_string())
-                                            .child(SharedString::from(strings.files_empty_hint)),
-                                    )),
-                            );
-                        }
-                        // The rows the column shows: the listing ordered by the column's own
-                        // sort and reduced by its own filter (R14). Nothing here is invented;
-                        // an entry the server sent is only left out when the filter says so.
-                        let rows = self.files.rows(id, source);
-                        if rows.is_empty() && !listing.is_empty() {
-                            // A filter that hides everything is not an empty folder, and saying
-                            // so is what tells the reader their text is why the list is blank.
-                            let none_id = files_element_id(source, "filter.none");
-                            list = list.child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap(metrics.space(spacing::TIGHT))
-                                    .px(metrics.space(spacing::SNUG))
-                                    .py(metrics.space(spacing::BASE))
-                                    .text_size(metrics.label_size())
-                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                    .debug_selector(move || none_id.to_string())
-                                    .child(icons::icon(
-                                        Icon::Search,
-                                        metrics.small_icon_size(),
-                                        theme::swatch(palette::TEXT_MUTED),
-                                    ))
-                                    .child(SharedString::from(strings.files_filter_none)),
-                            );
-                        }
-                        // A folder of hundreds of entries is drawn a screenful at a time: only
-                        // the rows in view are built, so turning the list does not rebuild every
-                        // row of both columns on each step of the wheel. The rows are one
-                        // height (the compact row frame), which is what lets the list place
-                        // them without measuring each one.
-                        let listed: gpui::AnyElement = if rows.is_empty() {
-                            list.into_any_element()
-                        } else {
-                            let count = rows.len() + usize::from(has_parent);
-                            gpui::uniform_list(
-                                list_id.clone(),
-                                count,
-                                cx.processor(
-                                    move |view, range: std::ops::Range<usize>, _window, cx| {
-                                        let rows = view.files.rows(id, source);
-                                        range
-                                            .filter_map(|position| {
-                                                if has_parent && position == 0 {
-                                                    return Some(
-                                                        view.files_parent_row(id, source, cx)
-                                                            .into_any_element(),
-                                                    );
-                                                }
-                                                let index = position - usize::from(has_parent);
-                                                rows.get(index).map(|entry| {
-                                                    view.files_row(id, source, index, entry, cx)
-                                                        .into_any_element()
-                                                })
-                                            })
-                                            .collect()
-                                    },
-                                ),
-                            )
-                            .track_scroll(list_scroll.clone())
-                            .flex_1()
-                            .min_h(metrics.list_row_height() * 2.0)
-                            .debug_selector({
-                                let list_id = list_id.clone();
-                                move || list_id.to_string()
-                            })
-                            .on_mouse_down(
-                                gpui::MouseButton::Right,
-                                self.files_blank_menu_listener(id, source, cx),
-                            )
-                            .into_any_element()
-                        };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(metrics.space(spacing::HAIRLINE))
-                            .child(self.files_filter_row(id, source, cx))
-                            // The column header stays above the rows it sorts while they turn.
-                            .child(self.files_list_header(id, source, cx))
-                            .child(listed)
-                            .into_any_element()
-                    }
-                }
-            };
-
-        let panel_id = files_element_id(source, "panel");
-        let focus = self.files_panel_focus(source).clone();
-        let panel_scroll = self.files_panel_scroll(source).clone();
-        let drop_target_dir = self
-            .files
-            .browser(id)
-            .and_then(|browser| browser.current_directory())
-            .unwrap_or("/")
-            .to_owned();
-        let panel = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .id(panel_id.clone())
-            .when(source == FileSource::Remote, |el| {
-                el.group("files.remote.dropzone")
-            })
-            .debug_selector({
-                let panel_id = panel_id.clone();
-                move || panel_id.to_string()
-            })
-            .h_full()
-            // The pane is one slice tall at 200% text in the minimum window, and a
-            // failed read draws a card that is far taller than that slice. Clipping it
-            // would put the reason and the two typed-path entries below an edge nothing
-            // can reach, so the pane turns instead: the wheel and Page Up/Down both do
-            // it, and Home and End go to either end (R4). A listing fills the slice
-            // itself and scrolls inside its own box, so this one has nothing to turn
-            // until something does not fit.
-            .overflow_y_scroll()
-            .track_scroll(&panel_scroll)
-            .track_focus(&focus)
-            // The column draws the ring while it holds the keys, so the keyboard's place
-            // is visible before Tab has moved it anywhere (R4). The edge is there unlit,
-            // so taking the keys does not move the column's content by a pixel.
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .focus(|style| style.border_color(theme::swatch(palette::FOCUS_RING)))
-            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if view.files_key(id, source, event, window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .when(active_search.is_some(), |el| {
-                el.capture_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                    view.remote_search_key(id, event, window, cx);
-                }))
-            })
-            .can_drop(move |value, _window, _app| {
-                value
-                    .downcast_ref::<FileDrag>()
-                    .is_some_and(|drag| drag.session == id && drag.source != source)
-            })
-            .drag_over::<FileDrag>(|style, _drag, _window, _cx| {
-                style.bg(theme::swatch(palette::ACCENT_TINT))
-            })
-            .on_drop(cx.listener(move |view, drag: &FileDrag, _window, cx| {
-                // The reason a refused drop could not start is already beside the list.
-                let _ = view.files_accept_drop(id, source, drag, cx);
-            }))
-            // Files from the system's file manager upload to the folder the server
-            // side shows.
-            .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
-                if source == FileSource::Remote {
-                    style
-                        .bg(theme::swatch(palette::ACCENT_TINT))
-                        .border_2()
-                        .border_color(theme::swatch(palette::ACCENT))
-                } else {
-                    style
-                }
-            })
-            .on_drop(
-                cx.listener(move |view, paths: &gpui::ExternalPaths, _window, cx| {
-                    if source == FileSource::Remote {
-                        view.files_upload_paths(id, paths.paths(), cx);
-                    }
-                }),
-            )
-            .child(header);
-        // Under the toolbar, the column's content on the page's own padding: the path,
-        // what is asked or marked, and the listing. A failed read keeps the height of
-        // what cannot shrink, so a card taller than the slice makes the column turn
-        // (R4). A listing may shrink: it then fills the rest and scrolls in its own box,
-        // and the path, the filter and the column header stay where they are - without
-        // it, a long folder turned the whole column and its header scrolled away.
-        let listing = matches!(state, BrowseState::Ready(_));
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .when(listing || showing_search_results, |content| {
-                content.min_h_0()
-            })
-            .gap(metrics.space(if compact {
-                spacing::HAIRLINE
-            } else {
-                spacing::TIGHT
-            }))
-            .px(metrics.space(spacing::SNUG))
-            .pt(metrics.space(if compact {
-                spacing::HAIRLINE
-            } else {
-                spacing::TIGHT
-            }))
-            .pb(metrics.space(if compact {
-                spacing::HAIRLINE
-            } else {
-                spacing::SNUG
-            }))
-            .child(crumb_row)
-            .children(self.file_bookmarks_popover(id, source, cx))
-            .children(active_search.map(|search| self.remote_search_inline_bar(id, search, cx)));
-        // The batch of one column sits under its path, where the rows it acts on are:
-        // what it covers is stated once, above the listing it came from (R14).
-        if !self.files.marked(id, source).is_empty() {
-            content = content.child(self.files_selection_bar(id, source, cx));
-        }
-        if let Some(question) = self.files_question(id, source, cx) {
-            content = content.child(question);
-        } else if changing {
-            let pending_id = files_element_id(source, "pending");
-            let pending = match source {
-                FileSource::Local => strings.files_change_pending_local,
-                FileSource::Remote => strings.files_change_pending,
-            };
-            content = content.child(
-                components::inline_banner_frame(Tone::Warning, Icon::Refresh, metrics)
-                    .rounded(metrics.radius_medium())
-                    .border_1()
-                    .debug_selector(move || pending_id.to_string())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(pending)),
-                    ),
-            );
-        }
-        content = content.child(body);
-        // The listing's bar only while a listing is what the box holds: the handle
-        // keeps the last listing's numbers while the next one loads.
-        if listing && !showing_search_results {
-            content = content.child(crate::app::scrollbar::for_list(
-                files_element_id(source, "list.scrollbar"),
-                self.files_list_scroll(source),
-            ));
-        }
-        if let Some(report) = self.files_report(id, source) {
-            content = content.child(report);
-        }
-        let drop_overlay = (source == FileSource::Remote).then(|| {
-            let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-            let title = copy::fill(sftp_ux.drop_overlay_title, &[("dir", &drop_target_dir)]);
-            div()
-                .hidden()
-                .group_drag_over::<gpui::ExternalPaths>("files.remote.dropzone", |style| {
-                    style.flex()
-                })
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .bg(theme::faded(theme::swatch(palette::ACCENT_TINT), 0.88))
-                .debug_selector(|| "files.remote.drop_overlay".to_owned())
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(metrics.space(spacing::HAIRLINE))
-                        .px(metrics.space(spacing::LOOSE))
-                        .py(metrics.space(spacing::BASE))
-                        .rounded(metrics.radius_large())
-                        .bg(theme::swatch(palette::SURFACE))
-                        .border_2()
-                        .border_color(theme::swatch(palette::ACCENT))
-                        .child(icons::icon(
-                            Icon::Upload,
-                            metrics.icon_size(),
-                            theme::swatch(palette::ACCENT),
-                        ))
-                        .child(
-                            div()
-                                .text_size(metrics.label_size())
-                                .font_weight(metrics.medium_weight())
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(title)),
-                        )
-                        .child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .child(sftp_ux.drop_overlay_hint),
-                        ),
-                )
-        });
-        panel
-            .child(content)
-            .children(drop_overlay)
-            .child(crate::app::scrollbar::bar(
-                files_element_id(source, "panel.scrollbar"),
-                self.files_panel_scroll(source).clone(),
-            ))
     }
 
     /// Clears finished transfers across all sessions or for one session, updating the
@@ -32466,348 +29079,10 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Title and count for the transfer strip. They sit above the scroller so its
-    /// clip cannot cut the first line of glyphs (R4).
-    fn transfers_heading(&self, id: SessionId, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let active = self
-            .transfers
-            .for_session(id)
-            .filter(|task| task.is_active())
-            .count();
-        let failed = self.transfers.failed_count_for_session(id);
-        let total = self.transfers.for_session(id).count();
-        let clearable = self.transfers.has_finished_for_session(id)
-            || self
-                .transfer_problem
-                .as_ref()
-                .is_some_and(|(s, _)| *s == id)
-            || self
-                .transfer_skipped_folders
-                .as_ref()
-                .is_some_and(|(s, _)| *s == id);
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .flex_wrap()
-            .gap(metrics.space(spacing::HAIRLINE));
-        if active > 0 {
-            actions = actions.child(self.text_button(
-                SharedString::from("transfers.cancel_all"),
-                ux.transfers_cancel_all,
-                Variant::Ghost,
-                cx,
-                move |view, cx| view.cancel_all_transfers(id, cx),
-            ));
-        }
-        if failed > 0 && self.transfers.can_transfer(id) {
-            actions = actions.child(self.text_button(
-                SharedString::from("transfers.retry_failed"),
-                ux.transfers_retry_failed,
-                Variant::Ghost,
-                cx,
-                move |view, cx| view.retry_failed_transfers(id, cx),
-            ));
-        }
-        if clearable {
-            actions = actions.child(self.text_button(
-                SharedString::from("transfers.clear_finished"),
-                ux.transfers_clear_finished,
-                Variant::Ghost,
-                cx,
-                move |view, cx| view.clear_finished_transfers(Some(id), cx),
-            ));
-        }
-        // The strip's own toolbar line: what it is and how many tasks still run.
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(metrics.space(spacing::NARROW))
-            .debug_selector(|| "transfers.heading".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::NARROW))
-                    .child(icons::icon(
-                        Icon::Transfer,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    ))
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .font_weight(metrics.medium_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(strings.transfers_heading)),
-                    )
-                    .child(
-                        // How many tasks the strip lists; while any runs, the badge is
-                        // the running count in the accent instead.
-                        components::badge(
-                            if active > 0 { active } else { total },
-                            if active > 0 {
-                                Tone::Accent
-                            } else {
-                                Tone::Neutral
-                            },
-                            metrics,
-                        )
-                        .debug_selector(|| "transfers.count".to_owned()),
-                    ),
-            )
-            .when(active > 0 || failed > 0 || clearable, |row| {
-                row.child(actions)
-            })
-    }
-
-    /// The transfers of one session: their state, their progress and the actions left (R10).
-    ///
-    /// Every line here comes from the queue, so nothing is drawn that a worker did not
-    /// report. A task waiting for an overwrite decision is asked about above its own row,
-    /// with the exact target and two buttons, because the answer decides whether a file
-    /// that already exists is replaced. The title is drawn above this list.
-    fn transfers_panel(&self, id: SessionId, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let tasks: Vec<Transfer> = self.transfers.for_session_newest_first(id);
-
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(metrics.space(spacing::HALF))
-            .debug_selector(|| "transfers.panel".to_owned());
-        // A line the strip states about the whole batch: the tone's mark, then the
-        // words, wrapping inside the strip.
-        let strip_note = |tone: Tone, text: String| {
-            div()
-                .flex()
-                .flex_none()
-                .items_start()
-                .gap(metrics.space(spacing::NARROW))
-                .px(metrics.space(spacing::TIGHT))
-                .py(metrics.space(spacing::HAIRLINE))
-                .rounded(metrics.radius_medium())
-                .bg(tone.chip_background())
-                .text_size(metrics.caption_size())
-                .text_color(tone.text())
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .h(metrics.caption_size() * 1.4)
-                        .child(components::status_mark(
-                            tone,
-                            metrics.space(spacing::NARROW),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(SharedString::from(text)),
-                )
-        };
-
-        if let Some((session, problem)) = &self.transfer_problem
-            && *session == id
-        {
-            card = card.child(
-                strip_note(
-                    Tone::Danger,
-                    transfer_problem_text(problem, strings).to_owned(),
-                )
-                .debug_selector(|| "transfers.refused".to_owned()),
-            );
-        }
-        // What a batch left out is said once, in the words of how many: a folder is a
-        // tree this window does not expand on its own, so the line states the folders
-        // that were not started rather than leaving the user to count missing tasks.
-        if let Some((session, folders)) = &self.transfer_skipped_folders
-            && *session == id
-        {
-            card = card.child(
-                strip_note(
-                    Tone::Warning,
-                    copy::fill(
-                        strings.files_batch_folders_skipped,
-                        &[("count", &folders.to_string())],
-                    ),
-                )
-                .debug_selector(|| "transfers.skipped".to_owned()),
-            );
-        }
-
-        if tasks.is_empty() {
-            card = card.child(
-                div()
-                    .flex_none()
-                    .p(metrics.space(spacing::HAIRLINE))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(|| "transfers.empty".to_owned())
-                    .child(SharedString::from(strings.transfers_empty)),
-            );
-            return card;
-        }
-
-        for (index, task) in tasks.iter().enumerate() {
-            if task.state().is_awaiting_overwrite() {
-                card = card.child(self.transfer_overwrite_question(index, task, cx));
-            }
-            card = card.child(self.session_transfer_row(index, task, cx));
-        }
-        card
-    }
-
-    /// The question about a target that already exists (R10).
-    ///
-    /// Nothing has been written into the target while this is shown, so both answers are
-    /// safe: replacing writes the file, keeping it leaves the original exactly as it was.
-    fn transfer_overwrite_question(
-        &self,
-        index: usize,
-        task: &Transfer,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let id = task.id();
-        let session = task.session();
-        let batch = self.transfers.active_count(session) > 1;
-        // The same inline form a file question is, in its danger edge: the answer
-        // decides whether a file that already exists is replaced (ADR-7).
-        components::inline_form(Tone::Danger, metrics)
-            .gap(metrics.space(spacing::NARROW))
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::NARROW))
-            .text_size(metrics.caption_size())
-            .debug_selector(move || format!("transfers.overwrite.{index}"))
-            .child(
-                div()
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(move || format!("transfers.overwrite.text.{index}"))
-                    .child(SharedString::from(format!(
-                        "{}: {}",
-                        strings.transfers_overwrite_question,
-                        task.destination()
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .w_full()
-                    .items_center()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(self.text_button(
-                        SharedString::from(format!("transfers.overwrite.keep.{index}")),
-                        strings.transfers_overwrite_keep,
-                        Variant::Secondary,
-                        cx,
-                        move |view, cx| {
-                            view.transfer_decide(
-                                id,
-                                shellune_core::OverwriteChoice::KeepExisting,
-                                cx,
-                            );
-                        },
-                    ))
-                    .when(batch, |row| {
-                        row.child(self.text_button(
-                            SharedString::from(format!("transfers.overwrite.keep_all.{index}")),
-                            ux.transfers_overwrite_keep_all,
-                            Variant::Secondary,
-                            cx,
-                            move |view, cx| {
-                                view.transfer_decide_all(
-                                    session,
-                                    shellune_core::OverwriteChoice::KeepExisting,
-                                    cx,
-                                );
-                            },
-                        ))
-                    })
-                    .when(task.protocol().is_inband(), |row| {
-                        row.child(self.transfer_rename_button("transfers", index, id, cx))
-                    })
-                    .child(self.text_button(
-                        SharedString::from(format!("transfers.overwrite.replace.{index}")),
-                        strings.transfers_overwrite_replace,
-                        Variant::Danger,
-                        cx,
-                        move |view, cx| {
-                            view.transfer_decide(id, shellune_core::OverwriteChoice::Replace, cx);
-                        },
-                    ))
-                    .when(batch, |row| {
-                        row.child(self.text_button(
-                            SharedString::from(format!("transfers.overwrite.replace_all.{index}")),
-                            ux.transfers_overwrite_replace_all,
-                            Variant::Danger,
-                            cx,
-                            move |view, cx| {
-                                view.transfer_decide_all(
-                                    session,
-                                    shellune_core::OverwriteChoice::Replace,
-                                    cx,
-                                );
-                            },
-                        ))
-                    }),
-            )
-    }
-
-    /// The bar under a running transfer: the share of the whole it has written.
-    ///
-    /// It is drawn only when the worker reported a total, because a bar needs a whole to
-    /// be a share of. Its track and fill are the loading tokens, so the same progress
-    /// reads the same way in both themes (R3, R8).
-    fn transfer_progress_bar(&self, index: usize, task: &Transfer) -> Option<Div> {
-        let (shellune_core::TransferState::Running { total: Some(_), .. }
-        | shellune_core::TransferState::Paused { total: Some(_), .. }) = task.state()
-        else {
-            return None;
-        };
-        let metrics = self.metrics();
-        let permille = task.state().permille().unwrap_or(0).min(1000) as f32;
-        // The shared determinate bar (ADR-2).
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .w_full()
-                .min_w_0()
-                .debug_selector(move || format!("transfers.progress.{index}"))
-                .child(components::progress_bar(
-                    SharedString::from(format!("transfers.progress.bar.{index}")),
-                    components::Progress::Determinate(permille / 1000.0),
-                    metrics,
-                )),
-        )
-    }
-
-    /// One transfer's detail line: what it is doing, why it stopped and what it left.
-    ///
-    /// The session's own list and the transfers page draw the same line. They have to:
-    /// a task whose session ended is closed off the file view, so the page is the only
-    /// place it can still be read - and a partial file it left behind is exactly what
-    /// the user has to be told there.
-    fn transfer_detail(&self, task: &Transfer) -> String {
+    fn transfer_status_text(&self, task: &Transfer) -> String {
         let strings = self.strings();
         let state_label = copy::transfer_state_label(task.state(), self.workspace.locale());
-        let mut detail = match task.state() {
+        match task.state() {
             shellune_core::TransferState::Running {
                 transferred,
                 total: Some(total),
@@ -32873,7 +29148,12 @@ impl ShelluneView {
                 format!("{state_label} · {}", human_size(*bytes))
             }
             _ => state_label.to_owned(),
-        };
+        }
+    }
+
+    fn transfer_detail(&self, task: &Transfer) -> String {
+        let strings = self.strings();
+        let mut detail = self.transfer_status_text(task);
         if let Some(residue) = task.state().residue() {
             detail.push_str(&format!(" · {}: {residue}", strings.transfers_residue));
         }
@@ -32906,11 +29186,27 @@ impl ShelluneView {
             .unwrap_or_else(|| task.session().to_string())
     }
 
+    fn transfer_action_refused(&mut self, cx: &mut Context<Self>) {
+        let title = if self.workspace.locale() == Locale::Chinese {
+            "未能发送传输操作"
+        } else {
+            "Could not send the transfer command"
+        };
+        self.toast(
+            Tone::Danger,
+            title,
+            Some(self.strings().transfers_problem_no_connection.to_owned()),
+            cx,
+        );
+    }
+
     /// Pauses an active resumable SFTP transfer (R9).
     pub(super) fn transfer_pause(&mut self, id: shellune_core::TransferId, cx: &mut Context<Self>) {
         if self.transfers.pause(id) {
             self.sync_transfer_section();
             cx.notify();
+        } else {
+            self.transfer_action_refused(cx);
         }
     }
 
@@ -32924,812 +29220,9 @@ impl ShelluneView {
             self.sync_transfer_section();
             self.watch_files(cx);
             cx.notify();
+        } else {
+            self.transfer_action_refused(cx);
         }
-    }
-
-    /// The overwrite question's "Rename": the received file is saved beside the
-    /// existing one as `name (1).ext` (R8).
-    fn transfer_rename_button(
-        &self,
-        prefix: &'static str,
-        index: usize,
-        id: shellune_core::TransferId,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let strings = copy::inband_for(self.workspace.locale());
-        self.text_button(
-            SharedString::from(format!("{prefix}.overwrite.rename.{index}")),
-            strings.overwrite_rename,
-            Variant::Secondary,
-            cx,
-            move |view, cx| {
-                view.transfer_decide(id, shellune_core::OverwriteChoice::Rename, cx);
-            },
-        )
-    }
-
-    /// Operations available while a task is still active.
-    fn transfer_actions(
-        &self,
-        mut actions: Div,
-        prefix: &'static str,
-        index: usize,
-        task: &Transfer,
-        include_overwrite: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let strings = self.strings();
-        let zh = self.workspace.locale() == Locale::Chinese;
-        let id = task.id();
-        if task.protocol().resumes()
-            && matches!(task.state(), shellune_core::TransferState::Running { .. })
-        {
-            actions = actions.child(self.text_button(
-                SharedString::from(format!("{prefix}.pause.{index}")),
-                if zh { "暂停" } else { "Pause" },
-                Variant::Secondary,
-                cx,
-                move |view, cx| view.transfer_pause(id, cx),
-            ));
-        } else if matches!(task.state(), shellune_core::TransferState::Paused { .. })
-            && self.transfers.can_transfer(task.session())
-        {
-            actions = actions.child(self.text_button(
-                SharedString::from(format!("{prefix}.resume_paused.{index}")),
-                strings.transfers_resume,
-                Variant::Primary,
-                cx,
-                move |view, cx| view.transfer_resume_paused(id, cx),
-            ));
-        }
-        if task.is_active() && !task.state().is_awaiting_overwrite() {
-            let scope = (!include_overwrite).then_some(task.session());
-            actions = actions.child(self.transfer_cancel_button(scope, prefix, index, task, cx));
-        }
-        if include_overwrite && task.state().is_awaiting_overwrite() {
-            let ux = copy::ux();
-            let session = task.session();
-            let batch = self.transfers.active_count(session) > 1;
-            // Keeping the file is the cancelling answer and stands left of the one that
-            // replaces it (ADR-7).
-            actions = actions
-                .child(self.text_button(
-                    SharedString::from(format!("{prefix}.overwrite.keep.{index}")),
-                    strings.transfers_overwrite_keep,
-                    Variant::Secondary,
-                    cx,
-                    move |view, cx| {
-                        view.transfer_decide(id, shellune_core::OverwriteChoice::KeepExisting, cx);
-                    },
-                ))
-                .when(batch, |row| {
-                    row.child(self.text_button(
-                        SharedString::from(format!("{prefix}.overwrite.keep_all.{index}")),
-                        ux.transfers_overwrite_keep_all,
-                        Variant::Secondary,
-                        cx,
-                        move |view, cx| {
-                            view.transfer_decide_all(
-                                session,
-                                shellune_core::OverwriteChoice::KeepExisting,
-                                cx,
-                            );
-                        },
-                    ))
-                })
-                // A file received inside a terminal stream can also be kept beside the
-                // existing one under a free name (R8); SFTP and SCP do not offer it.
-                .when(task.protocol().is_inband(), |row| {
-                    row.child(self.transfer_rename_button(prefix, index, id, cx))
-                })
-                .child(self.text_button(
-                    SharedString::from(format!("{prefix}.overwrite.replace.{index}")),
-                    strings.transfers_overwrite_replace,
-                    Variant::Danger,
-                    cx,
-                    move |view, cx| {
-                        view.transfer_decide(id, shellune_core::OverwriteChoice::Replace, cx);
-                    },
-                ))
-                .when(batch, |row| {
-                    row.child(self.text_button(
-                        SharedString::from(format!("{prefix}.overwrite.replace_all.{index}")),
-                        ux.transfers_overwrite_replace_all,
-                        Variant::Danger,
-                        cx,
-                        move |view, cx| {
-                            view.transfer_decide_all(
-                                session,
-                                shellune_core::OverwriteChoice::Replace,
-                                cx,
-                            );
-                        },
-                    ))
-                });
-        }
-        actions
-    }
-
-    /// One transfer of a session: what it moves, how far it is and what it became.
-    fn session_transfer_row(
-        &self,
-        index: usize,
-        task: &Transfer,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        if transfer_details::inspectable(task) {
-            return self.failed_transfer_row(Some(task.session()), index, task, cx);
-        }
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let tone = Tone::for_transfer_state(task.state());
-        let detail = self.transfer_detail(task);
-        let id = task.id();
-        let finished = task.state().is_finished();
-        let completed = matches!(task.state(), shellune_core::TransferState::Completed { .. });
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .flex_wrap()
-            .gap(metrics.space(spacing::HAIRLINE));
-        actions = self.transfer_actions(actions, "transfers", index, task, false, cx);
-        // A finished download is a file on this computer: one press shows it in the
-        // system's file manager, which is the next thing a person does with it.
-        if completed && task.direction() == shellune_core::TransferDirection::Download {
-            let path = std::path::PathBuf::from(task.destination());
-            actions = actions.child(self.row_icon_button(
-                SharedString::from(format!("transfers.reveal.{index}")),
-                Icon::FolderOpen,
-                strings.transfers_reveal,
-                false,
-                cx,
-                move |_view, cx| cx.reveal_path(&path),
-            ));
-        }
-        // A finished row leaves on its own, without clearing the others.
-        if finished {
-            actions = actions.child(self.row_icon_button(
-                SharedString::from(format!("transfers.remove.{index}")),
-                Icon::Close,
-                strings.transfers_remove,
-                false,
-                cx,
-                move |view, cx| {
-                    if view.transfers.remove_finished(id) {
-                        view.sync_transfer_section();
-                        cx.notify();
-                    }
-                },
-            ));
-        }
-        let (arrow, from, to) = match task.direction() {
-            shellune_core::TransferDirection::Download => (
-                Icon::Download,
-                format!("{}:{}", self.transfer_host_label(task), task.source()),
-                task.destination().to_owned(),
-            ),
-            shellune_core::TransferDirection::Upload => (
-                Icon::Upload,
-                task.source().to_owned(),
-                format!("{}:{}", self.transfer_host_label(task), task.destination()),
-            ),
-        };
-        let name = crate::app::transfers::file_name(task.source())
-            .unwrap_or(task.source())
-            .to_owned();
-        // One task, two lines: what and how far on the first - the direction, the
-        // file's own name, the state and the actions it allows - and where from and
-        // where to on the second, quiet and cut to one line with the whole route in
-        // its tooltip. The protocol is named only when it is not the usual SFTP.
-        div()
-            .id(("transfers.row", index))
-            .debug_selector(move || format!("transfers.row.{index}"))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(metrics.space(spacing::HALF))
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::NARROW))
-            .rounded(metrics.radius_medium())
-            .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-            .text_size(metrics.caption_size())
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .min_w_0()
-                    .child(icons::icon(arrow, metrics.small_icon_size(), tone.text()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(metrics.scale(FILES_SELECTION_WORDS_MIN))
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .font_weight(metrics.medium_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(move || format!("transfers.name.{index}"))
-                            .child(SharedString::from(name)),
-                    )
-                    .when(
-                        task.protocol() != shellune_core::TransferProtocol::Sftp,
-                        |row| {
-                            row.child(
-                                components::tag(task.protocol().label(), metrics)
-                                    .debug_selector(move || format!("transfers.protocol.{index}")),
-                            )
-                        },
-                    )
-                    .child(actions),
-            )
-            // The state has the row's whole width under the name: a failure's reason
-            // wraps there instead of squeezing beside the buttons.
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .pl(metrics.small_icon_size() + metrics.space(spacing::TIGHT))
-                    .text_color(tone.text())
-                    .debug_selector(move || format!("transfers.state.{index}"))
-                    .child(SharedString::from(detail)),
-            )
-            .children(self.transfer_progress_bar(index, task))
-            .child(
-                div()
-                    .id(("transfers.route", index))
-                    .truncate()
-                    .pl(metrics.small_icon_size() + metrics.space(spacing::TIGHT))
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .tooltip(components::tooltip(SharedString::from(format!(
-                        "{from} → {to}"
-                    ))))
-                    .child(SharedString::from(format!("{from} → {to}"))),
-            )
-    }
-
-    /// The switch that chooses this one transfer's protocol (R10).
-    ///
-    /// It starts at the host's own choice and belongs to this task: a failure of the
-    /// chosen protocol is reported as that protocol's failure, so the switch is a
-    /// decision rather than a preference the window may overrule.
-    fn transfer_protocol_choice(
-        &self,
-        chosen: TransferProtocol,
-        metrics: Metrics,
-        strings: &'static Strings,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut row = components::segmented(metrics)
-            .debug_selector(|| "files.question.protocol".to_owned())
-            .child(
-                div()
-                    .flex_none()
-                    .px(metrics.space(spacing::HAIRLINE))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(strings.transfers_protocol)),
-            );
-        for (protocol, label) in [
-            (TransferProtocol::Sftp, strings.transfers_protocol_sftp),
-            (TransferProtocol::Scp, strings.transfers_protocol_scp),
-        ] {
-            // Only the two file-channel protocols are offered here; ZMODEM and trzsz
-            // start from the terminal stream (R8), never from this question.
-            let (selector, focus) = match protocol {
-                TransferProtocol::Scp => (
-                    "files.question.protocol.scp",
-                    &self.files_question_scp_focus,
-                ),
-                TransferProtocol::Sftp | TransferProtocol::Zmodem | TransferProtocol::Trzsz => (
-                    "files.question.protocol.sftp",
-                    &self.files_question_sftp_focus,
-                ),
-            };
-            row = row.child(
-                components::segment(label, protocol == chosen, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    // The switch is a stop of the file view's keyboard order too: the
-                    // protocol belongs to this one task, so choosing it must not need a
-                    // pointer (R4, R10).
-                    .track_focus(focus)
-                    .focus(files_focus_ring)
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_choose_protocol(protocol, cx);
-                    })),
-            );
-        }
-        row
-    }
-
-    /// The question about a change, when one is being asked for this session (R11).
-    ///
-    /// Every variant names the exact object: the full path, and for a deletion also the
-    /// kind and whether its contents go with it. Nothing on it sends anything until the
-    /// confirming button is pressed.
-    fn files_question(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let dialog = self
-            .files_dialog
-            .as_ref()
-            .filter(|dialog| dialog.session() == id && dialog.source() == source)?;
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let directory = self
-            .files
-            .browser_in(id, source)
-            .and_then(|browser| browser.current_directory())
-            .map(str::to_owned);
-        let danger = matches!(dialog, FilesDialog::Delete { .. });
-        let tone = if danger { Tone::Danger } else { Tone::Accent };
-        // The question is an inline form of its column (ADR-7): asked in the flow, where
-        // the keyboard already is, and only this column waits for the answer (R6).
-        let card =
-            components::inline_form(tone, metrics).debug_selector(|| "files.question".to_owned());
-        // Every row of the question, with the controls the keyboard can stop on. The
-        // frame that draws them records where each one landed, so the column can turn a
-        // control the keyboard just reached into its slice (R4).
-        let mut rows: Vec<(Vec<FilesStop>, Div)> = Vec::new();
-
-        let ux = copy::ux();
-        let (heading, icon) = match dialog {
-            FilesDialog::NewDirectory { .. } => (strings.files_new, Icon::FolderPlus),
-            FilesDialog::NewFile { .. } => (
-                if self.workspace.locale() == Locale::Chinese {
-                    "新建文件"
-                } else {
-                    "New File"
-                },
-                Icon::File,
-            ),
-            FilesDialog::Rename { .. } => (strings.files_rename, Icon::Pencil),
-            FilesDialog::Delete { .. } => (strings.files_delete, Icon::Trash),
-            FilesDialog::Upload { .. } => (strings.transfers_upload, Icon::Upload),
-            FilesDialog::Download { .. } => (strings.transfers_download, Icon::Download),
-            FilesDialog::GoTo { .. } => (ux.files_go_to_title, Icon::FolderOpen),
-            FilesDialog::SetPermissions { .. } => (strings.files_chmod, Icon::Lock),
-        };
-        // The question stays in its column, where the keyboard already is, and is headed
-        // the way a dialog is: the action's icon in its tone and the plain words (R6).
-        rows.push((
-            Vec::new(),
-            components::form_heading(tone, icon, heading, metrics)
-                .debug_selector(|| "files.question.heading".to_owned()),
-        ));
-
-        match dialog {
-            FilesDialog::NewDirectory { .. }
-            | FilesDialog::NewFile { .. }
-            | FilesDialog::Rename { .. }
-            | FilesDialog::Upload { .. }
-            | FilesDialog::Download { .. }
-            | FilesDialog::GoTo { .. }
-            | FilesDialog::SetPermissions { .. } => {
-                // Each question names the object it would act on: a new folder goes into
-                // the directory on screen, a rename keeps the entry's full path, an upload
-                // names the directory its file would land in, and a download names the
-                // remote entry it would copy.
-                let target = match dialog {
-                    FilesDialog::Rename { from, .. } => directory
-                        .as_deref()
-                        .map_or_else(|| from.clone(), |directory| join_path(directory, from)),
-                    FilesDialog::SetPermissions { name, .. } => directory
-                        .as_deref()
-                        .map_or_else(|| name.clone(), |directory| join_path(directory, name)),
-                    FilesDialog::Upload {
-                        directory,
-                        text: typed,
-                        ..
-                    } => match file_name(typed) {
-                        Some(name) => join_path(directory, name),
-                        None => directory.clone(),
-                    },
-                    FilesDialog::Download { remote, .. } => remote.clone(),
-                    _ => directory.clone().unwrap_or_default(),
-                };
-                // A transfer question shows the remote side as a field of its own: a
-                // server without an SFTP subsystem has no listing to pick a directory
-                // from, and typing the path is what makes SCP possible there at all.
-                if let (Some(label), Some(field)) = (
-                    match dialog {
-                        FilesDialog::Upload { .. } => Some(strings.transfers_remote_directory),
-                        FilesDialog::Download { .. } => Some(strings.transfers_remote_path),
-                        _ => None,
-                    },
-                    &self.files_remote_field,
-                ) {
-                    rows.push((
-                        vec![FilesStop::QuestionRemote],
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .gap(metrics.space(spacing::HAIRLINE))
-                            .debug_selector(|| "files.question.remote".to_owned())
-                            .child(components::form_label(label, metrics))
-                            .child(div().flex_none().child(field.clone())),
-                    ));
-                }
-                // A transfer question already shows its remote path in the field above, so
-                // the path is not repeated under it. Only an upload whose file name makes
-                // the final path differ from the typed directory says where it lands.
-                match dialog.remote() {
-                    Some(typed) if self.files_remote_field.is_some() => {
-                        if target.trim() != typed.trim() {
-                            rows.push((
-                                Vec::new(),
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .debug_selector(|| "files.question.target".to_owned())
-                                    .child(SharedString::from(copy::fill(
-                                        strings.transfers_lands_at,
-                                        &[("path", &display_path(dialog.source(), &target))],
-                                    ))),
-                            ));
-                        }
-                    }
-                    _ => rows.push((
-                        Vec::new(),
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "files.question.target".to_owned())
-                            .child(SharedString::from(display_path(dialog.source(), &target))),
-                    )),
-                }
-                if let Some(field) = &self.files_field {
-                    rows.push((
-                        vec![FilesStop::QuestionLocal],
-                        div()
-                            .flex_none()
-                            .debug_selector(|| "files.question.input".to_owned())
-                            .child(field.clone()),
-                    ));
-                }
-                if let FilesDialog::SetPermissions { text, .. } = dialog
-                    && let Ok(mode) = shellune_core::DirEntry::parse_permissions_octal(text)
-                {
-                    let preview = format!(
-                        "{} ({})",
-                        shellune_core::DirEntry::format_permissions_symbolic(mode),
-                        shellune_core::DirEntry::format_permissions_octal(mode)
-                    );
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .font_family(terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "files.question.chmod.preview".to_owned())
-                            .child(SharedString::from(preview)),
-                    ));
-                }
-                if let Some(chosen) = dialog.protocol() {
-                    // The switch is as wide as its choices, not the form.
-                    rows.push((
-                        vec![FilesStop::QuestionSftp, FilesStop::QuestionScp],
-                        div()
-                            .flex()
-                            .min_w_0()
-                            .child(self.transfer_protocol_choice(chosen, metrics, strings, cx)),
-                    ));
-                    if chosen == TransferProtocol::Scp {
-                        rows.push((
-                            Vec::new(),
-                            div()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .debug_selector(|| "files.question.protocol.note".to_owned())
-                                .child(SharedString::from(strings.transfers_protocol_note)),
-                        ));
-                    }
-                    if chosen.copies_directories() {
-                        rows.push((
-                            vec![FilesStop::QuestionRecursive],
-                            div().flex_none().child(
-                                components::checkbox(
-                                    "files.question.recursive",
-                                    strings.transfers_recursive,
-                                    dialog.recursive(),
-                                    metrics,
-                                )
-                                .min_h(metrics.hit_target())
-                                .px(metrics.space(spacing::HAIRLINE))
-                                .rounded(metrics.radius_small())
-                                // The ring's edge is there unlit, so focus does not
-                                // move the box by a pixel.
-                                .border_1()
-                                .border_color(gpui::transparent_black())
-                                .debug_selector(|| "files.question.recursive".to_owned())
-                                .track_focus(&self.files_question_recursive_focus)
-                                .focus(files_focus_ring)
-                                .on_click(cx.listener(
-                                    |view, _event, _window, cx| {
-                                        if let Some(dialog) = view.files_dialog.as_mut() {
-                                            let next = !dialog.recursive();
-                                            dialog.set_recursive(next);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                        ));
-                    }
-                }
-                if let Some(problem) = dialog.problem() {
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(Tone::Danger.text())
-                            .debug_selector(|| "files.question.problem".to_owned())
-                            .child(SharedString::from(problem_text(problem, strings))),
-                    ));
-                }
-                if let Some(problem) = dialog.path_problem() {
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(Tone::Danger.text())
-                            .debug_selector(|| "files.question.problem".to_owned())
-                            .child(SharedString::from(path_problem_text(problem, strings))),
-                    ));
-                }
-                let confirm = match dialog {
-                    FilesDialog::Rename { .. } => strings.files_rename_confirm,
-                    FilesDialog::Upload { .. } => strings.transfers_upload_confirm,
-                    FilesDialog::Download { .. } => strings.transfers_download_confirm,
-                    FilesDialog::GoTo { .. } => ux.files_go_to_action,
-                    FilesDialog::SetPermissions { .. } => strings.files_chmod_confirm,
-                    _ => strings.files_create,
-                };
-                rows.push((
-                    vec![FilesStop::QuestionCancel, FilesStop::QuestionConfirm],
-                    div()
-                        .flex()
-                        .w_full()
-                        .items_center()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(metrics.space(spacing::TIGHT))
-                        .child(
-                            self.text_button(
-                                SharedString::from("files.question.cancel"),
-                                strings.files_cancel,
-                                Variant::Secondary,
-                                cx,
-                                |view, cx| view.files_cancel_change(cx),
-                            )
-                            .track_focus(&self.files_question_cancel_focus)
-                            .focus(files_focus_ring),
-                        )
-                        .child(
-                            self.text_button(
-                                SharedString::from("files.question.confirm"),
-                                confirm,
-                                Variant::Primary,
-                                cx,
-                                |view, cx| view.submit_files_change(cx),
-                            )
-                            .track_focus(&self.files_question_confirm_focus)
-                            .focus(files_focus_ring),
-                        ),
-                ));
-            }
-            FilesDialog::Delete { entries, .. } => {
-                if let [only] = entries.as_slice() {
-                    let target = directory
-                        .as_deref()
-                        .map(|directory| join_path(directory, &only.name))
-                        .unwrap_or_else(|| only.name.clone());
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "files.question.target".to_owned())
-                            .child(SharedString::from(format!(
-                                "{}: {}",
-                                strings.files_target_label,
-                                display_path(dialog.source(), &target)
-                            ))),
-                    ));
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "files.question.kind".to_owned())
-                            .child(SharedString::from(format!(
-                                "{}: {}",
-                                strings.files_kind_label,
-                                kind_label(only.kind, strings)
-                            ))),
-                    ));
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "files.question.note".to_owned())
-                            .child(SharedString::from(
-                                match (dialog.source(), only.kind.is_directory()) {
-                                    (FileSource::Local, true) => {
-                                        strings.files_delete_recursive_local
-                                    }
-                                    (FileSource::Local, false) => strings.files_delete_file_local,
-                                    (FileSource::Remote, true) => strings.files_delete_recursive,
-                                    (FileSource::Remote, false) => strings.files_delete_file,
-                                },
-                            )),
-                    ));
-                } else {
-                    // Several entries: every one of them is named with its path, so the
-                    // question can be checked item by item before it is answered (R14).
-                    let folders = dialog.target_folders();
-                    let files = entries.len().saturating_sub(folders);
-                    let count = entries.len().to_string();
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .flex_wrap()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "files.question.target".to_owned())
-                            .child(SharedString::from(format!(
-                                "{} {}",
-                                copy::fill(strings.files_delete_many_target, &[("count", &count)]),
-                                directory
-                                    .as_deref()
-                                    .map(|directory| display_path(dialog.source(), directory))
-                                    .unwrap_or_default()
-                            ))),
-                    ));
-                    for (index, entry) in entries.iter().enumerate() {
-                        let path = directory
-                            .as_deref()
-                            .map(|directory| join_path(directory, &entry.name))
-                            .unwrap_or_else(|| entry.name.clone());
-                        rows.push((
-                            Vec::new(),
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(metrics.space(spacing::TIGHT))
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .debug_selector(move || format!("files.question.item.{index}"))
-                                .child(SharedString::from(format!(
-                                    "[{}]",
-                                    kind_label(entry.kind, strings)
-                                )))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "files.question.item.path.{index}"
-                                        )))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(SharedString::from(display_path(
-                                            dialog.source(),
-                                            &path,
-                                        ))),
-                                ),
-                        ));
-                    }
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "files.question.note".to_owned())
-                            .child(SharedString::from(copy::fill(
-                                strings.files_delete_many_note,
-                                &[
-                                    ("files", &files.to_string()),
-                                    ("folders", &folders.to_string()),
-                                ],
-                            ))),
-                    ));
-                }
-                // A deletion the browser refuses says so here. Without it, confirming a
-                // delete of an entry that is no longer in the directory - removed by
-                // someone else, or gone since the last Refresh - would look like a button
-                // that does nothing at all.
-                if let Some(problem) = dialog.problem() {
-                    rows.push((
-                        Vec::new(),
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(Tone::Danger.text())
-                            .debug_selector(|| "files.question.problem".to_owned())
-                            .child(SharedString::from(problem_text(problem, strings))),
-                    ));
-                }
-                rows.push((
-                    vec![FilesStop::QuestionCancel, FilesStop::QuestionConfirm],
-                    div()
-                        .flex()
-                        .w_full()
-                        .items_center()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(metrics.space(spacing::TIGHT))
-                        .child(
-                            self.text_button(
-                                SharedString::from("files.question.cancel"),
-                                strings.files_cancel,
-                                Variant::Secondary,
-                                cx,
-                                |view, cx| view.files_cancel_change(cx),
-                            )
-                            .track_focus(&self.files_question_cancel_focus)
-                            .focus(files_focus_ring),
-                        )
-                        .child(
-                            self.text_button(
-                                SharedString::from("files.question.confirm"),
-                                strings.files_delete_confirm,
-                                Variant::Danger,
-                                cx,
-                                |view, cx| view.submit_files_change(cx),
-                            )
-                            .track_focus(&self.files_question_confirm_focus)
-                            .focus(files_focus_ring),
-                        ),
-                ));
-            }
-        }
-        // The frame that draws the question is the one that knows where each of its rows
-        // landed: a question's height depends on its text, its problems and its choices.
-        // Recording them here is what lets the keyboard's next stop turn the column to
-        // itself (R4).
-        let stored = self.files_rows.clone();
-        let row_stops: Vec<Vec<FilesStop>> = rows.iter().map(|(stops, _)| stops.clone()).collect();
-        let card = card
-            .children(rows.into_iter().map(|(_, row)| row))
-            .on_children_prepainted(move |bounds, window, _cx| {
-                // The rows were laid out under the window's current offset; the column's
-                // own content is where they sit with nothing scrolled, which is what a
-                // turn is measured in.
-                let offset = window.element_offset();
-                let mut rows = stored.borrow_mut();
-                // The question that was drawn last is the one on screen: an earlier
-                // one's boxes say nothing about it.
-                rows.retain(|(at, _, _)| *at != source);
-                for (index, stops) in row_stops.iter().enumerate() {
-                    let Some(row) = bounds.get(index) else {
-                        break;
-                    };
-                    for stop in stops {
-                        rows.push((
-                            source,
-                            *stop,
-                            gpui::Bounds {
-                                origin: row.origin - offset,
-                                size: row.size,
-                            },
-                        ));
-                    }
-                }
-            });
-        Some(card)
     }
 
     /// What the last change really did, item by item (R11).
@@ -33811,938 +29304,6 @@ impl ShelluneView {
             );
         }
         Some(card)
-    }
-
-    /// The row that leads to the parent directory.
-    fn files_parent_row(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let parent_id = files_element_id(source, "parent");
-        components::compact_row_frame(ControlState::Resting, false, metrics)
-            .id(parent_id.clone())
-            .debug_selector(move || parent_id.to_string())
-            .text_size(metrics.label_size())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _event, _window, cx| {
-                view.files_up(id, source, cx);
-            }))
-            .child(icons::icon(
-                Icon::ArrowUp,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
-            ))
-            .child(SharedString::from(format!(
-                "..  {}",
-                self.strings().files_parent_row
-            )))
-    }
-
-    /// One entry of the listing on one line: icon, name, size, and its actions.
-    ///
-    /// A folder opens on click; a file is selected on click and can be dragged to
-    /// the other side. Rename, copy to the other side and delete are small icons at
-    /// the end of the row, each with its name in a tooltip.
-    /// The header of one column's listing: the two keys it can be sorted by (R14).
-    ///
-    /// The keys are the column's own: pressing this computer's name header leaves the
-    /// server's order alone, and the arrow beside the key says which way it runs.
-    fn files_list_header(&self, id: SessionId, source: FileSource, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let perms_w = self.files_column_widths.permissions;
-        let modified_w = self.files_column_widths.modified;
-        let size_w = self.files_column_widths.size;
-        // The header stands where the rows do: the same inset (the rows' unlit edge
-        // and padding) and the exact same column widths and gaps, with column resize
-        // handles positioned out-of-flow on the left edge of each resizable column (R4).
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .h(metrics.compact_control_height())
-            .px(metrics.space(spacing::SNUG) + px(components::HAIRLINE_WIDTH))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .text_size(metrics.caption_size())
-            .font_weight(metrics.medium_weight())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
-            .child(div().flex_none().w(metrics.hit_target()))
-            .child(self.files_sort_cell(id, source, SortKey::Name, cx))
-            .when(self.files_permissions_shown(source), |header| {
-                header.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .w(metrics.scale(perms_w))
-                        .h_full()
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .debug_selector(|| "files.header.permissions".to_owned())
-                                .child(SharedString::from(self.strings().files_permissions)),
-                        )
-                        .child(self.files_col_resize_handle(
-                            source,
-                            files::columns::ResizableFileColumn::Permissions,
-                            cx,
-                        )),
-                )
-            })
-            .when(self.files_modified_shown(), |header| {
-                header.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .w(metrics.scale(modified_w))
-                        .h_full()
-                        .child(self.files_sort_cell(id, source, SortKey::Modified, cx))
-                        .child(self.files_col_resize_handle(
-                            source,
-                            files::columns::ResizableFileColumn::Modified,
-                            cx,
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .w(metrics.scale(size_w))
-                    .h_full()
-                    .child(self.files_sort_cell(id, source, SortKey::Size, cx))
-                    .child(self.files_col_resize_handle(
-                        source,
-                        files::columns::ResizableFileColumn::Size,
-                        cx,
-                    )),
-            )
-            .child(div().flex_none().w(files_actions_width(metrics, source)))
-    }
-
-    /// Draggable column-width resize handle positioned out-of-flow on the left edge of a
-    /// fixed-width file list column header so header and row cells remain pixel-aligned (R4).
-    fn files_col_resize_handle(
-        &self,
-        source: FileSource,
-        column: files::columns::ResizableFileColumn,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let prefix = match source {
-            FileSource::Remote => "files",
-            FileSource::Local => "files.local",
-        };
-        let col_name = match column {
-            files::columns::ResizableFileColumn::Permissions => "permissions",
-            files::columns::ResizableFileColumn::Modified => "modified",
-            files::columns::ResizableFileColumn::Size => "size",
-        };
-        let selector = format!("{prefix}.col_resize.{col_name}");
-        let active = self
-            .files_col_drag
-            .is_some_and(|drag| drag.column == column);
-        div()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .absolute()
-            .left(px(-spacing::NARROW / 2.0))
-            .top_0()
-            .bottom_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(spacing::NARROW))
-            .cursor(gpui::CursorStyle::ResizeLeftRight)
-            .tooltip(components::tooltip(sftp_ux.col_resize_tip))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, _window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count >= 2 {
-                        view.files_col_drag = None;
-                        if view.files_column_widths.reset(column) {
-                            view.files_column_widths.save_to(view.store.root());
-                        }
-                        cx.notify();
-                    } else {
-                        view.files_col_drag = Some(FilesColumnDrag {
-                            column,
-                            origin_x: f32::from(event.position.x),
-                            origin_width: view.files_column_widths.get(column),
-                        });
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(
-                div()
-                    .w(px(if active { 2.0 } else { 1.0 }))
-                    .h(metrics.space(spacing::SNUG))
-                    .rounded(px(components::HAIRLINE_WIDTH))
-                    .bg(theme::swatch(if active {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    })),
-            )
-    }
-
-    /// Tracks pointer motion while the user drags a file-list column width handle (R4).
-    fn files_col_drag_canvas(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> gpui::Canvas<gpui::Bounds<gpui::Pixels>> {
-        let view = cx.entity().downgrade();
-        gpui::canvas(
-            |bounds, _window, _app| bounds,
-            move |_bounds, _prepaint, window, _app| {
-                let view_move = view.clone();
-                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _window, app| {
-                    if phase != gpui::DispatchPhase::Bubble {
-                        return;
-                    }
-                    let _ = view_move.update(app, |this, cx| {
-                        this.files_drag_column(event.position.x, cx);
-                    });
-                });
-                let view_up = view.clone();
-                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _window, app| {
-                    if phase != gpui::DispatchPhase::Bubble
-                        || event.button != gpui::MouseButton::Left
-                    {
-                        return;
-                    }
-                    let _ = view_up.update(app, |this, cx| {
-                        if this.files_col_drag.take().is_some() {
-                            this.files_column_widths.save_to(this.store.root());
-                            cx.notify();
-                        }
-                    });
-                });
-            },
-        )
-    }
-
-    fn files_drag_column(&mut self, pointer_x: gpui::Pixels, cx: &mut Context<Self>) {
-        let Some(drag) = self.files_col_drag else {
-            return;
-        };
-        let scale = f32::from(self.metrics().scale(SCALE_REFERENCE_PX)) / SCALE_REFERENCE_PX;
-        // Dragging the handle on the column's left edge leftward widens that column.
-        let delta_logical = (drag.origin_x - f32::from(pointer_x)) / scale.max(0.5);
-        let next = drag.origin_width + delta_logical;
-        if self.files_column_widths.set(drag.column, next) {
-            cx.notify();
-        }
-    }
-
-    /// One sortable key of a column's header (R14).
-    fn files_sort_cell(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        key: SortKey,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let sort = self
-            .files
-            .sort_of(id, source)
-            .unwrap_or_else(FileSort::name);
-        let label = match key {
-            SortKey::Name => ux.files_name,
-            SortKey::Size => ux.files_size,
-            SortKey::Modified => ux.files_modified,
-        };
-        let arrow = match (sort.key() == key, sort.descending()) {
-            (true, false) => " ↑",
-            (true, true) => " ↓",
-            _ => "",
-        };
-        let tip = match (key, sort.key() == key && sort.descending()) {
-            (SortKey::Name, true) => strings.files_sort_desc,
-            (SortKey::Name, false) => strings.files_sort_asc,
-            (SortKey::Size, true) => strings.files_sort_size_desc,
-            (SortKey::Size, false) => strings.files_sort_size_asc,
-            // A press on the modified header starts newest first.
-            (SortKey::Modified, true) => strings.files_sort_modified_new,
-            (SortKey::Modified, false) if sort.key() == key => strings.files_sort_modified_old,
-            (SortKey::Modified, false) => strings.files_sort_modified_new,
-        };
-        let prefix = match source {
-            FileSource::Remote => "files",
-            FileSource::Local => "files.local",
-        };
-        let key_name = match key {
-            SortKey::Name => "name",
-            SortKey::Size => "size",
-            SortKey::Modified => "modified",
-        };
-        let cell_id = format!("{prefix}.sort.{key_name}");
-        let arrow_id = format!("{prefix}.sort.arrow.{key_name}");
-        let hover = theme::swatch(palette::SURFACE_HOVER);
-        div()
-            .id(SharedString::from(cell_id.clone()))
-            .debug_selector(move || cell_id.clone())
-            .flex()
-            .items_center()
-            .gap(metrics.space(spacing::HALF))
-            .rounded(metrics.radius_small())
-            .cursor_pointer()
-            .when(key == SortKey::Name, |cell| cell.flex_1().min_w_0())
-            // Numbers line up on their last digit, so the size and its header are
-            // right-aligned; the time reads from the left like a word.
-            .when(key == SortKey::Size, |cell| cell.w_full().justify_end())
-            .when(key == SortKey::Modified, |cell| cell.w_full())
-            .hover(move |style| style.bg(hover))
-            .tooltip(components::tooltip(SharedString::from(tip)))
-            .on_click(cx.listener(move |view, _event, _window, cx| {
-                if view.files.sort_by(id, source, key) {
-                    cx.notify();
-                }
-            }))
-            .child(div().truncate().child(SharedString::from(label)))
-            .child(
-                div()
-                    .flex_none()
-                    .debug_selector(move || arrow_id.clone())
-                    .child(SharedString::from(arrow)),
-            )
-    }
-
-    /// The filter of one column: its field, how many names it lets through, and the
-    /// button that clears it (R14).
-    fn files_filter_row(&self, id: SessionId, source: FileSource, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let prefix = match source {
-            FileSource::Remote => "files",
-            FileSource::Local => "files.local",
-        };
-        let filter = self.files.filter_of(id, source).unwrap_or("").to_owned();
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE));
-        if let Some(field) = self
-            .files_filter_fields
-            .get(&(id, source))
-            .filter(|_| self.files_filter_shown(id, source))
-        {
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .debug_selector(move || format!("{prefix}.filter"))
-                    .child(field.clone()),
-            );
-        }
-        if let Some((shown, total)) = self.files.counts(id, source) {
-            // "24 of 24" says a filter is narrowing nothing; until a filter or hidden
-            // dotfiles toggle hides rows, the count is just how many entries the folder holds.
-            let count = if filter.trim().is_empty() && shown == total {
-                copy::fill(strings.files_item_count, &[("total", &total.to_string())])
-            } else {
-                copy::fill(
-                    strings.files_filter_count,
-                    &[("shown", &shown.to_string()), ("total", &total.to_string())],
-                )
-            };
-            row = row.child(
-                div()
-                    .flex_none()
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(move || format!("{prefix}.filter.count"))
-                    .child(SharedString::from(count)),
-            );
-        }
-        // Search is opt-in. Typing in the filter continues to cost no round trip.
-        if source == FileSource::Remote {
-            let words = copy::file_search::for_locale(self.workspace.locale());
-            row = row.child(
-                components::icon_only_button(Icon::Search, metrics)
-                    .id("files.search")
-                    .debug_selector(|| "files.search".to_owned())
-                    .tooltip(components::tooltip(words.title))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.prepare_file_search(id, window, cx)
-                    })),
-            );
-        }
-        // Every row the filter lets through, in one press: a batch of a whole folder
-        // starts here rather than by clicking each row (R14).
-        row = row.child(
-            self.text_button(
-                SharedString::from(format!("{prefix}.mark.all")),
-                strings.files_mark_all,
-                Variant::Ghost,
-                cx,
-                move |view, cx| {
-                    if view.files.mark_all(id, source, true) {
-                        cx.notify();
-                    }
-                },
-            )
-            .flex_none(),
-        );
-        if !filter.is_empty() {
-            let clear_id = format!("{prefix}.filter.clear");
-            row = row.child(
-                self.text_button(
-                    SharedString::from(clear_id),
-                    strings.files_filter_clear,
-                    Variant::Ghost,
-                    cx,
-                    move |view, cx| {
-                        if let Some(field) = view.files_filter_fields.get(&(id, source)).cloned() {
-                            field.update(cx, |field, cx| field.set_text("", cx));
-                        }
-                        if view.files.set_filter(id, source, "") {
-                            cx.notify();
-                        }
-                    },
-                )
-                .flex_none(),
-            );
-        }
-        row
-    }
-
-    /// What a column does with the entries it has marked (R14).
-    ///
-    /// The bar holds every batch action and says how to add to the marks, so a batch is
-    /// reachable with the keyboard and with the pointer from the same place.
-    fn files_selection_bar(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let prefix = match source {
-            FileSource::Remote => "files",
-            FileSource::Local => "files.local",
-        };
-        let marked = self.files.marked(id, source);
-        let count = marked.len().to_string();
-        // The banner is a row here: what the marks cover on the left, the actions on
-        // the right, and the actions wrap under it when the column is narrow (R6).
-        let bar = components::banner(Tone::Accent, metrics)
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(metrics.space(spacing::TIGHT))
-            .debug_selector(move || format!("{prefix}.selection"))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(metrics.scale(FILES_SELECTION_WORDS_MIN))
-                    .gap(metrics.space(spacing::HALF))
-                    .child(
-                        div()
-                            .text_size(metrics.label_size())
-                            .font_weight(metrics.medium_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(move || format!("{prefix}.selection.count"))
-                            .child(SharedString::from(copy::fill(
-                                strings.files_marked_count,
-                                &[("count", &count)],
-                            ))),
-                    )
-                    // How the marks are made, said once where they are used: a batch
-                    // that can only be built by guessing is a batch nobody finds (R14).
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .id(SharedString::from(format!("{prefix}.selection.hint")))
-                            .child(SharedString::from(strings.files_marked_hint)),
-                    ),
-            );
-        // The group may shrink to the bar's width: a flex_none group keeps its one-line
-        // width and its own wrap never happens, so at the narrow window the last actions
-        // ran past the bar and the window. Shrinking with no minimum lets the buttons
-        // wrap onto further lines inside the bar (R6, R9).
-        //
-        // The spacing is a margin on each button rather than the group's `gap`: the
-        // wrapping group measures its content without the gaps, then wraps a button that
-        // would have fitted once the gap is counted, and the line the buttons did not
-        // use was not added to the bar's height either (a button drawn past its bottom
-        // edge at 720 wide and 115%). The bottom margin is what separates two rows once
-        // they do wrap: a wrapped group has no row gap of its own.
-        let spacing = metrics.space(spacing::HAIRLINE);
-        let mut actions = div()
-            .flex()
-            .flex_shrink()
-            .min_w_0()
-            .max_w_full()
-            .flex_wrap()
-            // Rows start at the same top: the buttons differ by half a pixel and a
-            // centred line would stagger them.
-            .items_start();
-        let is_remote = source == FileSource::Remote;
-        let action_id = |name: &str| SharedString::from(format!("{prefix}.mark.{name}"));
-        if is_remote {
-            actions = actions.child(
-                self.text_button(
-                    action_id("download"),
-                    copy::fill(strings.files_download_selected, &[("count", &count)]),
-                    Variant::Secondary,
-                    cx,
-                    move |view, cx| view.files_download_marked(id, cx),
-                )
-                .mr(spacing)
-                .mb(spacing),
-            );
-        } else {
-            actions = actions.child(
-                self.text_button(
-                    action_id("upload"),
-                    copy::fill(strings.files_upload_selected, &[("count", &count)]),
-                    Variant::Secondary,
-                    cx,
-                    move |view, cx| view.files_upload_marked(id, cx),
-                )
-                .mr(spacing)
-                .mb(spacing),
-            );
-        }
-        actions = actions
-            .child(
-                self.text_button(
-                    action_id("copy"),
-                    copy::fill(strings.files_copy_selected, &[("count", &count)]),
-                    Variant::Secondary,
-                    cx,
-                    move |view, cx| view.files_copy_marked(id, source, cx),
-                )
-                .mr(spacing)
-                .mb(spacing),
-            )
-            .child(
-                self.text_button(
-                    action_id("delete"),
-                    copy::fill(strings.files_delete_selected, &[("count", &count)]),
-                    Variant::Danger,
-                    cx,
-                    move |view, cx| view.files_ask_delete_marked(id, source, cx),
-                )
-                .mr(spacing)
-                .mb(spacing),
-            )
-            .child(self.text_button(
-                action_id("clear"),
-                strings.files_clear_marks,
-                Variant::Ghost,
-                cx,
-                move |view, cx| {
-                    if view.files.clear_marked(id, source) {
-                        cx.notify();
-                    }
-                },
-            ));
-        bar.child(actions)
-    }
-    fn files_row(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        index: usize,
-        entry: &shellune_core::DirEntry,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
-        let name = entry.name();
-        let size = entry.size();
-        let kind = entry.kind();
-        let openable = entry.is_directory();
-        let select_name = name.to_owned();
-        let rename = name.to_owned();
-        let delete = name.to_owned();
-        let download = name.to_owned();
-        let transfer_name = name.to_owned();
-        let prefix = match source {
-            FileSource::Remote => "files",
-            FileSource::Local => "files.local",
-        };
-        let name_selector = format!("{prefix}.name.{index}");
-        let entry_selector = format!("{prefix}.entry.{index}");
-        // A folder's size cell stays empty: the folder icon and the weight already say
-        // what it is, and "Folder" on every such row was a column of the same word.
-        let size_text = match size {
-            Some(bytes) if !openable => human_size(bytes),
-            _ if openable => String::new(),
-            _ => kind_label(kind, strings).to_owned(),
-        };
-        let modified_text = entry
-            .modified()
-            .map(|then| {
-                copy::relative_time(
-                    then,
-                    crate::app::remote::now_unix(),
-                    self.workspace.locale(),
-                )
-            })
-            .unwrap_or_default();
-        let perms_text = entry.symbolic_permissions().unwrap_or_default();
-        let perms_tip = match (entry.symbolic_permissions(), entry.octal_permissions()) {
-            (Some(sym), Some(oct)) => Some(format!("{sym} ({oct})")),
-            _ => None,
-        };
-        let perms_selector = format!("{prefix}.perms.{index}");
-        let link_target = entry.link_target().map(str::to_owned);
-        let link_selector = format!("{prefix}.link.{index}");
-        // A dotfile is listed like any other entry, but quieter: in a home directory
-        // they are most of the rows and rarely what a reader came for.
-        let hidden = name.starts_with('.');
-        let mut entry_row = div()
-            .id(SharedString::from(entry_selector.clone()))
-            .debug_selector(move || entry_selector.clone())
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .h_full()
-            .child(icons::icon(
-                if openable { Icon::Folder } else { Icon::File },
-                metrics.small_icon_size(),
-                theme::swatch(if openable {
-                    palette::ACCENT
-                } else {
-                    palette::TEXT_MUTED
-                }),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme::swatch(if hidden {
-                                palette::TEXT_SECONDARY
-                            } else {
-                                palette::TEXT_PRIMARY
-                            }))
-                            .when(openable, |name| name.font_weight(FontWeight::MEDIUM))
-                            .debug_selector(move || name_selector.clone())
-                            .child(SharedString::from(name.to_owned())),
-                    )
-                    .when_some(link_target, |cell, target| {
-                        cell.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(terminal::monospace_family())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .debug_selector(move || link_selector.clone())
-                                .child(SharedString::from(format!("-> {target}"))),
-                        )
-                    }),
-            )
-            .when(self.files_permissions_shown(source), |row| {
-                let mut cell = div()
-                    .id(SharedString::from(perms_selector.clone()))
-                    .flex_none()
-                    .w(metrics.scale(self.files_column_widths.permissions))
-                    .truncate()
-                    .font_family(terminal::monospace_family())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(move || perms_selector.clone())
-                    .child(SharedString::from(perms_text));
-                if let Some(tip) = perms_tip {
-                    cell = cell.tooltip(components::tooltip(SharedString::from(tip)));
-                }
-                row.child(cell)
-            })
-            .when(self.files_modified_shown(), |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .w(metrics.scale(self.files_column_widths.modified))
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(modified_text)),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_end()
-                    .w(metrics.scale(self.files_column_widths.size))
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(size_text)),
-            );
-        if let Some(directory) = self
-            .files
-            .browser_in(id, source)
-            .and_then(|browser| browser.current_directory())
-            .map(str::to_owned)
-        {
-            let drag_names = if self.files_row_in_batch(id, source, name) {
-                self.files.marked(id, source)
-            } else {
-                vec![name.to_owned()]
-            };
-            let drag_label_template = ux.files_drag_items;
-            entry_row = entry_row.on_drag(
-                FileDrag {
-                    session: id,
-                    source,
-                    names: drag_names,
-                    directory,
-                },
-                move |drag, _offset, _window, cx| {
-                    let label = if drag.names.len() == 1 {
-                        drag.names[0].clone()
-                    } else {
-                        copy::fill(
-                            drag_label_template,
-                            &[("count", &drag.names.len().to_string())],
-                        )
-                    };
-                    cx.new(|_| FileDragLabel {
-                        name: SharedString::from(label),
-                    })
-                },
-            );
-        }
-
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_end()
-            .w(files_actions_width(metrics, source))
-            .gap(metrics.space(spacing::HALF));
-        // Only a file has content to copy; a folder button would promise a transfer
-        // the connection cannot do. Dragging a file does the same.
-        if !openable {
-            if source == FileSource::Remote {
-                actions = actions
-                    .child(self.files_action(
-                        SharedString::from(format!("files.download.{index}")),
-                        Icon::Download,
-                        strings.transfers_download,
-                        false,
-                        cx,
-                        move |view, cx| view.files_ask_download(id, Some(&download), cx),
-                    ))
-                    .child(self.files_action(
-                        SharedString::from(format!("files.to_local.{index}")),
-                        Icon::ChevronLeft,
-                        strings.files_to_local,
-                        false,
-                        cx,
-                        move |view, cx| {
-                            let _ = view.files_transfer_named(
-                                id,
-                                FileSource::Remote,
-                                &transfer_name,
-                                cx,
-                            );
-                        },
-                    ));
-            } else {
-                actions = actions.child(self.files_action(
-                    SharedString::from(format!("files.local.to_remote.{index}")),
-                    Icon::ChevronRight,
-                    strings.files_to_remote,
-                    false,
-                    cx,
-                    move |view, cx| {
-                        let _ =
-                            view.files_transfer_named(id, FileSource::Local, &transfer_name, cx);
-                    },
-                ));
-            }
-        }
-        actions = actions
-            .child(self.files_action(
-                SharedString::from(format!("{prefix}.rename.{index}")),
-                Icon::Pencil,
-                strings.files_rename,
-                false,
-                cx,
-                move |view, cx| view.files_ask_rename(id, source, &rename, cx),
-            ))
-            .child(self.files_action(
-                SharedString::from(format!("{prefix}.delete.{index}")),
-                Icon::Trash,
-                strings.files_delete,
-                true,
-                cx,
-                move |view, cx| view.files_ask_delete(id, source, &delete, kind, cx),
-            ));
-
-        let row_selector = format!("{prefix}.row.{index}");
-        let selected = self.files.selected(id, source) == Some(name);
-        // The mark is what a batch acts on, so it is drawn on the row itself and its box
-        // is a target of its own: a click there changes the mark and nothing else (R14).
-        let marked = self.files.is_marked(id, source, name);
-        let mark_id = format!("{prefix}.mark.{index}");
-        let mark_label = if marked {
-            ux.files_unmark_row
-        } else {
-            ux.files_mark_row
-        };
-        let mark_name = name.to_owned();
-        // The shared checkbox: the mark is a choice like any other box, and its hit
-        // target is the whole square around it (R6, R14).
-        let mark_box = div()
-            .id(SharedString::from(mark_id.clone()))
-            .debug_selector(move || mark_id.clone())
-            .group(components::CHECK_GROUP)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(metrics.hit_target())
-            .cursor_pointer()
-            .tooltip(components::tooltip(SharedString::from(mark_label)))
-            .child(components::checkbox_box(marked, metrics))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(move |view, _event: &gpui::MouseDownEvent, _window, cx| {
-                    // The box answers for itself: the row's own click would otherwise
-                    // select the row and clear the marks in the same press.
-                    cx.stop_propagation();
-                    view.files.toggle_mark(id, source, &mark_name);
-                    view.files.select(id, source, Some(mark_name.clone()));
-                    cx.notify();
-                }),
-            );
-        // The row's buttons show under the pointer and on the selected row; the
-        // rest of the list stays quiet. The same actions are on the right click.
-        let row_group = SharedString::from(format!("{prefix}.group.{index}"));
-        let actions = if selected {
-            actions
-        } else {
-            actions
-                .opacity(0.0)
-                .group_hover(row_group.clone(), |style| style.opacity(1.0))
-        };
-        let menu_entry = files_menu::MenuEntry {
-            name: name.to_owned(),
-            kind,
-            folder: openable,
-        };
-        // A compact row of the shared list (ADR-7): the keyboard's row has the selected
-        // fill and the accent bar, a row a batch covers keeps the accent tint, and the
-        // rest light only under the pointer.
-        let state = if selected {
-            ControlState::Selected
-        } else {
-            ControlState::Resting
-        };
-        let middle_name = name.to_owned();
-        components::compact_row_frame(state, marked && !selected, metrics)
-            .id(SharedString::from(row_selector.clone()))
-            .debug_selector(move || row_selector.clone())
-            .group(row_group)
-            .when(source == FileSource::Remote, |row| {
-                row.on_mouse_down(
-                    gpui::MouseButton::Middle,
-                    cx.listener(move |view, _event: &gpui::MouseDownEvent, _window, cx| {
-                        cx.stop_propagation();
-                        view.files_send_entry_path_to_terminal(id, &middle_name, cx);
-                    }),
-                )
-            })
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, _window, cx| {
-                    cx.stop_propagation();
-                    view.open_files_menu(id, source, Some(menu_entry.clone()), event.position, cx);
-                }),
-            )
-            .text_size(metrics.label_size())
-            .on_click(
-                cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                    // A plain click selects one row and clears the batch; a double-click on
-                    // a folder enters it. Ctrl adds one row to the batch and Shift marks the
-                    // range between the keyboard's row and this one (R14, R6).
-                    let modifiers = event.modifiers();
-                    let name = select_name.clone();
-                    let focus = view.files_panel_focus(source).clone();
-                    window.focus(&focus);
-                    if modifiers.shift {
-                        let anchor = view
-                            .files
-                            .selected(id, source)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| name.clone());
-                        view.files.mark_range(id, source, &anchor, &name);
-                        view.files.select(id, source, Some(name));
-                    } else if modifiers.control || modifiers.platform {
-                        view.files.toggle_mark(id, source, &name);
-                        view.files.select(id, source, Some(name));
-                    } else if openable && event.click_count() >= 2 {
-                        view.files.clear_marked(id, source);
-                        view.files_enter(id, source, &name, cx);
-                        return;
-                    } else {
-                        view.files.select(id, source, Some(name));
-                        view.files.clear_marked(id, source);
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(mark_box)
-            .child(entry_row)
-            .child(actions)
-    }
-
-    /// A small icon action of a file row.
-    fn files_action(
-        &self,
-        id: SharedString,
-        icon: Icon,
-        label: &'static str,
-        danger: bool,
-        cx: &mut Context<Self>,
-        click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        self.row_icon_button(id, icon, label, danger, cx, click)
-            .size(metrics.hit_target())
     }
 
     /// own channel here.
@@ -34877,7 +29438,7 @@ impl ShelluneView {
     /// The entries one column has marked, for a test (R14).
     #[cfg(test)]
     pub fn files_marked_for_test(&self, id: SessionId, source: FileSource) -> Vec<String> {
-        self.files.marked(id, source)
+        self.files.marked(id, source).iter().cloned().collect()
     }
 
     /// The row the keyboard is on in one file column, for a test (R14).
@@ -35091,12 +29652,12 @@ impl ShelluneView {
         let _ = self.files_accept_drop(
             id,
             onto,
-            &FileDrag {
+            &FileDragOrigin {
                 session: id,
                 source: from,
-                names,
                 directory: directory.to_owned(),
             },
+            names.iter().map(String::as_str),
             cx,
         );
     }
@@ -35119,7 +29680,7 @@ impl ShelluneView {
     ) -> Vec<String> {
         self.files
             .rows(id, source)
-            .into_iter()
+            .iter()
             .map(|entry| entry.name().to_owned())
             .collect()
     }
@@ -35454,12 +30015,13 @@ impl ShelluneView {
         let status = SessionStatus::of(session);
         let tone = status.tone();
         let starting = status.phase() == SessionPhase::Starting
+            && !self.session_waiting_for_input(id)
             && self
                 .workspace
                 .connection_wait(id)
                 .is_none_or(|wait| wait.due(cx));
         let unread = self.workspace.session_unread(id);
-        let title = self.tab_label(id).0;
+        let (mut title, source) = self.tab_label(id);
         let tooltip = self.tab_tooltip(id, index);
         // The marks and the pane count cannot shrink, so the tab's own minimum grows by
         // their room: a crowded strip then scrolls rather than letting one tab's marks
@@ -35468,7 +30030,10 @@ impl ShelluneView {
         let mark_room = attention_mark_room(unread, metrics);
         let (panes, panes_room) = self.tab_panes_badge(index, window);
         let title_width = tab_title_width(window, &title, metrics);
-
+        let number = (source == TitleSource::Automatic
+            && title.len() > session.title().len()
+            && title.starts_with(session.title()))
+        .then(|| title.split_off(session.title().len()));
         let accent = self
             .workspace
             .layout()
@@ -35487,6 +30052,12 @@ impl ShelluneView {
         let tearing_off_this = self.tab_drag.is_some_and(|drag| {
             (drag.tear_off_ready || drag.target_window.is_some()) && drag.current_index == index
         });
+        let broadcasting = tab_id_for_drag.is_some_and(|tid| self.tab_in_broadcast(tid));
+        let mut extra = mark_room + panes_room;
+        if broadcasting {
+            extra += metrics.scale(TAB_BROADCAST_ICON + TAB_BODY_GAP)
+                + metrics.space(spacing::HAIRLINE) * 2.0;
+        }
         let focus = tab_id_for_drag.map(|tab| self.tab_focus_handle(tab, cx));
         let keyboard_on = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
         let tab = browser_tab(
@@ -35502,7 +30073,7 @@ impl ShelluneView {
         // minimum when the strip is crowded.
         .max_w(metrics.tab_max_width())
         .flex_shrink()
-        .min_w(self.tab_min_width() + mark_room + panes_room)
+        .min_w((self.tab_min_width(title_width) + extra).min(metrics.tab_max_width()))
         .when_some(focus, |tab, focus| tab.track_focus(&focus))
         // The tab the keyboard is on wears the focus ring, the current tab too: the
         // close button alone does not say where the keys are, since the current tab
@@ -35623,6 +30194,7 @@ impl ShelluneView {
             })
             .child(tab_title_label(
                 title,
+                number,
                 title_width,
                 selected,
                 format!("session.tab.title.{index}"),
@@ -35632,31 +30204,28 @@ impl ShelluneView {
             // holds is a count beside the name, never part of it (R2).
             .children(panes)
             // Participating tabs carry a clear broadcast icon badge (R4).
-            .when(
-                tab_id_for_drag.is_some_and(|tid| self.tab_in_broadcast(tid)),
-                |body| {
-                    let tip = copy::broadcast_for(self.workspace.locale()).tab_badge_tip;
-                    body.child(
-                        div()
-                            .id(SharedString::from(format!("session.tab.broadcast.{index}")))
-                            .debug_selector(move || format!("session.tab.broadcast.{index}"))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .px(metrics.space(spacing::HAIRLINE))
-                            .h(metrics.scale(16.0))
-                            .rounded_full()
-                            .bg(Tone::Warning.chip_background())
-                            .tooltip(components::tooltip(tip))
-                            .child(icons::icon(
-                                Icon::Broadcast,
-                                metrics.scale(10.0),
-                                Tone::Warning.text(),
-                            )),
-                    )
-                },
-            )
+            .when(broadcasting, |body| {
+                let tip = copy::broadcast_for(self.workspace.locale()).tab_badge_tip;
+                body.child(
+                    div()
+                        .id(SharedString::from(format!("session.tab.broadcast.{index}")))
+                        .debug_selector(move || format!("session.tab.broadcast.{index}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .px(metrics.space(spacing::HAIRLINE))
+                        .h(metrics.scale(16.0))
+                        .rounded_full()
+                        .bg(Tone::Warning.chip_background())
+                        .tooltip(components::tooltip(tip))
+                        .child(icons::icon(
+                            Icon::Broadcast,
+                            metrics.scale(TAB_BROADCAST_ICON),
+                            Tone::Warning.text(),
+                        )),
+                )
+            })
             // The background marks sit inside the tab's own target, so choosing the
             // mark is choosing the tab: it shows that tab and its pane, which is also
             // what clears the mark (R7).
@@ -35803,12 +30372,13 @@ impl ShelluneView {
                 cx.stop_propagation();
                 self.select_tab(index, window, cx);
             }
-            "left" | "right" => {
+            "left" | "right" | "home" | "end" => {
                 cx.stop_propagation();
-                let next = if keystroke.key == "left" {
-                    index.checked_sub(1)
-                } else {
-                    Some(index + 1).filter(|next| *next < count)
+                let next = match keystroke.key.as_str() {
+                    "home" => Some(0),
+                    "end" => count.checked_sub(1),
+                    "left" => index.checked_sub(1),
+                    _ => Some(index + 1).filter(|next| *next < count),
                 };
                 let Some((next, tab)) = next.and_then(|next| {
                     self.workspace
@@ -35866,9 +30436,12 @@ impl ShelluneView {
         }
     }
 
-    /// The strip's tab the keyboard is on, if any, for the tests.
     #[cfg(test)]
     pub fn tab_keyboard_index_for_test(&self, window: &Window) -> Option<usize> {
+        self.tab_keyboard_index(window)
+    }
+
+    fn tab_keyboard_index(&self, window: &Window) -> Option<usize> {
         let focuses = self.tab_focuses.borrow();
         self.workspace
             .layout()
@@ -35977,7 +30550,7 @@ impl ShelluneView {
             PaneKind::Serial => strings.session_kind_serial,
             PaneKind::Telnet => "Telnet",
         };
-        let state_label = SessionStatus::of(session).headline(self.workspace.locale());
+        let state_label = self.session_display_state(session, self.workspace.locale());
         let jump = if index < crate::app::TAB_JUMP_COUNT {
             keymap::tab_jump_action(index + 1)
                 .and_then(|spec| self.keymap.label(spec.id))
@@ -36162,11 +30735,12 @@ impl ShelluneView {
         let active = layout
             .active_tab_id()
             .and_then(|current| layout.tabs().iter().position(|tab| tab.id() == current));
-        let current = layout.active_tab_id().map(|id| (id, width));
-        // The tab to bring into view in this frame, if the current tab or the strip's
-        // width changed since the last one was. A compact strip holds only that tab,
-        // from its start.
-        let mut reveal = None;
+        let keyboard = self.tab_keyboard_index(window);
+        let target = keyboard
+            .or(active)
+            .filter(|_| !compact)
+            .and_then(|index| layout.tabs().get(index).map(|tab| (index, tab.id())));
+        let revealed = self.tab_revealed.clone();
         if compact {
             let mut offset = handle.offset();
             if offset.x != px(0.0) {
@@ -36174,9 +30748,6 @@ impl ShelluneView {
                 handle.set_offset(offset);
             }
             self.tab_revealed.set(None);
-        } else if current != self.tab_revealed.get() {
-            reveal = active;
-            self.tab_revealed.set(current);
         }
         let room = strip_button_room(metrics);
         let ends_of = move |handle: &gpui::ScrollHandle| {
@@ -36242,13 +30813,33 @@ impl ShelluneView {
         let watch = gpui::canvas(
             move |_bounds, _window, cx| {
                 let mut moved = false;
-                if let Some(target) = reveal.and_then(|index| revealed_offset(&check, index, fade))
+                if let Some((index, tab)) = target
+                    && let Some(item) = check.bounds_for_item(index)
                 {
-                    let mut offset = check.offset();
-                    if (offset.x - target).abs() > px(SCROLL_SLACK) {
-                        offset.x = target;
-                        check.set_offset(offset);
-                        moved = true;
+                    let strip = check.bounds();
+                    let state = TabReveal {
+                        tab,
+                        keyboard: keyboard.is_some(),
+                        strip: strip.size.width,
+                        left: item.left() - strip.left(),
+                        width: item.size.width,
+                    };
+                    let previous = revealed.replace(Some(state));
+                    // Do not pull the user back when scrolling to a background
+                    // tab, even if its program keeps updating the title.
+                    let reveal = previous.is_none_or(|old| {
+                        old.tab != tab
+                            || old.keyboard != state.keyboard
+                            || old.strip != state.strip
+                            || (old != state && old.in_view(check.offset().x))
+                    });
+                    if reveal && let Some(target) = revealed_offset(&check, index, fade) {
+                        let mut offset = check.offset();
+                        if (offset.x - target).abs() > px(SCROLL_SLACK) {
+                            offset.x = target;
+                            check.set_offset(offset);
+                            moved = true;
+                        }
                     }
                 }
                 // Whether the strip runs on also decides whether the list of every tab is
@@ -36623,9 +31214,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .whitespace_normal()
-                    // Tighter than the default golden-ratio line height so the short
-                    // reason stays whole inside the notice's share of a 720×480 window
-                    // at 200% text, without cutting a glyph (R4).
+                    // Keep the next step together in the session notice.
                     .line_height(gpui::relative(1.25))
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .debug_selector(|| "session.x11.next".to_owned())
@@ -37142,25 +31731,6 @@ impl ShelluneView {
         list
     }
 
-    fn transfer_rows(&self, mut list: Div, cx: &mut Context<Self>) -> Div {
-        for (index, transfer) in self.workspace.transfers().items().iter().enumerate() {
-            list = list.child(
-                div()
-                    .debug_selector(move || format!("row.{index}"))
-                    .child(self.transfer_row(index, transfer, cx)),
-            );
-        }
-        div().child(
-            list.id("transfer-center-list")
-                .track_focus(&self.transfer_inspection.center_focus)
-                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                    if view.transfer_list_key(None, event, window, cx) {
-                        cx.stop_propagation();
-                    }
-                })),
-        )
-    }
-
     /// One session in a list: what it is on the left, its state and `actions` on the
     /// right.
     fn session_row(&self, session: &Session, actions: Div) -> Div {
@@ -37223,197 +31793,12 @@ impl ShelluneView {
                     .items_center()
                     .gap(metrics.space(spacing::TIGHT))
                     .child(components::chip(
-                        copy::session_state_label(session.state(), locale),
+                        self.session_display_state(session, locale),
                         tone,
                         metrics,
                     ))
                     .child(actions),
             )
-    }
-
-    fn transfer_row(&self, index: usize, transfer: &Transfer, cx: &mut Context<Self>) -> Div {
-        if transfer_details::inspectable(transfer) {
-            return div().child(self.failed_transfer_row(None, index, transfer, cx));
-        }
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let locale = self.workspace.locale();
-        let tone = Tone::for_transfer_state(transfer.state());
-        let summary = self.transfer_center_text(transfer);
-        let id = transfer.id();
-        let finished = transfer.state().is_finished();
-        let completed = matches!(
-            transfer.state(),
-            shellune_core::TransferState::Completed { .. }
-        );
-        let mut actions = self.transfer_actions(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(metrics.space(spacing::HAIRLINE)),
-            "transfers.center",
-            index,
-            transfer,
-            true,
-            cx,
-        );
-        if completed && transfer.direction() == TransferDirection::Download {
-            let path = std::path::PathBuf::from(transfer.destination());
-            actions = actions.child(self.row_icon_button(
-                SharedString::from(format!("transfers.center.reveal.{index}")),
-                Icon::FolderOpen,
-                strings.transfers_reveal,
-                false,
-                cx,
-                move |_view, cx| cx.reveal_path(&path),
-            ));
-        }
-        // Global Transfer Center single-item removal for any finished record (R9).
-        if finished {
-            actions = actions.child(self.row_icon_button(
-                SharedString::from(format!("transfers.center.remove.{index}")),
-                Icon::Close,
-                strings.transfers_remove,
-                false,
-                cx,
-                move |view, cx| {
-                    if view.transfers.remove_finished(id) {
-                        view.sync_transfer_section();
-                        cx.notify();
-                    }
-                },
-            ));
-        }
-        let copy_src = transfer.source().to_owned();
-        let copy_dst = transfer.destination().to_owned();
-        actions = actions
-            .child(self.row_icon_button(
-                SharedString::from(format!("transfers.center.copy_source.{index}")),
-                Icon::Copy,
-                strings.transfer_source,
-                false,
-                cx,
-                move |view, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_src.clone()));
-                    view.toast(
-                        Tone::Positive,
-                        copy::ux().toast_path_copied,
-                        Some(copy_src.clone()),
-                        cx,
-                    );
-                },
-            ))
-            .child(self.row_icon_button(
-                SharedString::from(format!("transfers.center.copy_dest.{index}")),
-                Icon::Copy,
-                strings.transfer_destination,
-                false,
-                cx,
-                move |view, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_dst.clone()));
-                    view.toast(
-                        Tone::Positive,
-                        copy::ux().toast_path_copied,
-                        Some(copy_dst.clone()),
-                        cx,
-                    );
-                },
-            ));
-        // A row of the shared list (ADR-7): the direction on its tone's tint, what moves
-        // where, and the state at the end.
-        let direction_icon = match transfer.direction() {
-            TransferDirection::Upload => Icon::Upload,
-            TransferDirection::Download => Icon::Download,
-        };
-        components::list_row_frame(ControlState::Resting, metrics)
-            .items_start()
-            .child(components::leading_icon(direction_icon, tone, metrics))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.space(spacing::SNUG))
-                            .min_w_0()
-                            .child(components::kind_badge(
-                                self.direction_label(transfer.direction()),
-                                false,
-                                metrics,
-                            ))
-                            .child(components::stacked(
-                                transfer.source().to_owned(),
-                                // Host, target, progress and residue, from the same task
-                                // the file view reads. Leaving that view does not change
-                                // the numbers.
-                                format!(
-                                    "{} {} · \u{2192} {} · {}",
-                                    strings.transfers_host,
-                                    self.transfer_host_label(transfer),
-                                    transfer.destination(),
-                                    self.transfer_detail(transfer)
-                                ),
-                                metrics,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || format!("transfers.center.summary.{index}"))
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(summary)),
-                    )
-                    .children(match transfer.state() {
-                        shellune_core::TransferState::Running { total: Some(_), .. }
-                        | shellune_core::TransferState::Paused { total: Some(_), .. } => {
-                            let permille =
-                                transfer.state().permille().unwrap_or(0).min(1000) as f32;
-                            Some(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .w_full()
-                                    .min_w_0()
-                                    .debug_selector(move || {
-                                        format!("transfers.center.progress.{index}")
-                                    })
-                                    .child(components::progress_bar(
-                                        SharedString::from(format!(
-                                            "transfers.center.progress.bar.{index}"
-                                        )),
-                                        components::Progress::Determinate(permille / 1000.0),
-                                        metrics,
-                                    )),
-                            )
-                        }
-                        _ => None,
-                    })
-                    .child(actions),
-            )
-            .child(components::chip(
-                copy::transfer_state_label(transfer.state(), locale),
-                tone,
-                metrics,
-            ))
-    }
-
-    /// Direction, host, source, target and the same detail the file view draws.
-    fn transfer_center_text(&self, transfer: &Transfer) -> String {
-        format!(
-            "{} · {} {} · {} → {} · {}",
-            self.direction_label(transfer.direction()),
-            self.strings().transfers_host,
-            self.transfer_host_label(transfer),
-            transfer.source(),
-            transfer.destination(),
-            self.transfer_detail(transfer)
-        )
     }
 
     /// Switches the interface language, and tells every open terminal about it.
@@ -37686,9 +32071,11 @@ impl Render for ShelluneView {
         if !any_form_modal_open {
             self.modal_focus_captured = false;
         }
-        if std::mem::take(&mut self.focus_challenge_field)
+        if self.focus_challenge_field
+            && self.connection_can_interact(cx)
             && let Some(first) = self.auth_challenge_fields.first()
         {
+            self.focus_challenge_field = false;
             let handle = first.read(cx).focus_handle().clone();
             window.focus(&handle);
         }
@@ -37752,7 +32139,9 @@ impl Render for ShelluneView {
         {
             window.focus(&handle);
         }
+        self.settle_model_discovery(window, cx);
         if let Some(handle) = self.ai_inline_focus_pending.take()
+            && self.table_reader.is_none()
             && self.palette.is_none()
             && !handle.is_focused(window)
         {
@@ -37760,6 +32149,7 @@ impl Render for ShelluneView {
         }
         // Auto-focus the AI prompt composer when opening/docking/expanding AI (R1, R2).
         if std::mem::take(&mut self.focus_ai_prompt_pending)
+            && self.table_reader.is_none()
             && self.palette.is_none()
             && (self.tool == Some(shell::Tool::Ai)
                 || (self.tool.is_none()
@@ -37804,6 +32194,7 @@ impl Render for ShelluneView {
             }
         }
         if std::mem::take(&mut self.notes_panel.list_focus_pending)
+            && self.table_reader.is_none()
             && self.palette.is_none()
             && self.notes_panel.editor.is_none()
             && !self.notes_panel.find_open
@@ -37850,7 +32241,8 @@ impl Render for ShelluneView {
         if let Some(handle) = self.field_focus_pending.take()
             && !handle.is_focused(window)
         {
-            if !self.modal_focus_captured
+            if !self.quick_open
+                && !self.modal_focus_captured
                 && self.host_fields.is_none()
                 && self.protocol_fields.is_none()
             {
@@ -37872,7 +32264,9 @@ impl Render for ShelluneView {
                 if !editor.is_focused(window) {
                     window.focus(editor);
                 }
-            } else if !self.paste_focus.is_focused(window) && !self.paste_editing(window, cx) {
+            } else if !self.paste_focus.contains_focused(window, cx)
+                && !self.paste_editing(window, cx)
+            {
                 window.focus(&self.paste_focus);
             }
             if self.paste_watch.is_none() {
@@ -37885,10 +32279,17 @@ impl Render for ShelluneView {
                         return;
                     }
                     let keystroke = event.keystroke.clone();
+                    if crate::app::text_field::composing_key(window, &keystroke.key) {
+                        app.stop_propagation();
+                        return;
+                    }
                     let answered = view
                         .update(app, |view, cx| {
+                            if view.close_question_visible() {
+                                return false;
+                            }
                             let editing = view.paste_editing(window, cx);
-                            view.answer_paste_key(&keystroke, editing, cx)
+                            view.answer_paste_key(&keystroke, editing, window, cx)
                         })
                         .unwrap_or(false);
                     // Only a key that reached the dialog is spent on it; once the answer
@@ -37902,24 +32303,24 @@ impl Render for ShelluneView {
         } else {
             self.paste_watch = None;
         }
+        self.settle_confirmation(window, cx);
         self.watch_questions(window, cx);
-        // A file view's question takes the keyboard in its first field, and gives it back
-        // to the column it asked about once it is gone, so a copy can be asked for, typed
-        // and confirmed without a pointer (R4). The field is also brought into the column:
-        // at 200% text in the minimum window the question is taller than the slice, and a
-        // caret in a field nobody can see is no keyboard path at all.
-        if std::mem::take(&mut self.files_field_focus) {
-            if let Some(handle) = self
-                .files_field
-                .as_ref()
-                .map(|field| field.read(cx).focus_handle().clone())
-                && !handle.is_focused(window)
-            {
-                window.focus(&handle);
-            }
-            if let Some(source) = self.files_dialog.as_ref().map(FilesDialog::source) {
-                self.files_reveal(source, FilesStop::QuestionLocal, window, cx);
-            }
+        // Focus and reveal the first input of a file operation. On dismissal,
+        // return focus to the column that opened the dialog.
+        if std::mem::take(&mut self.files_field_focus)
+            && let Some(dialog) = self.files_dialog.as_ref()
+        {
+            let source = dialog.source();
+            let stop = match dialog {
+                FilesDialog::Download { remote, .. }
+                    if remote.trim().is_empty() || remote.ends_with('/') =>
+                {
+                    FilesStop::QuestionRemote
+                }
+                FilesDialog::Delete { .. } => FilesStop::QuestionCancel,
+                _ => FilesStop::QuestionLocal,
+            };
+            self.files_focus_stop(source, stop, window, cx);
         }
         if let Some(source) = self.files_panel_focus_pending.take()
             && !self.has_blocking_modal(cx)
@@ -37962,6 +32363,7 @@ impl Render for ShelluneView {
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .key_context("Shellune")
             .track_focus(&self.root_focus)
+            .capture_key_up(cx.listener(Self::confirmation_key_up))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.pointer_input {
                     this.pointer_input = false;
@@ -37970,6 +32372,10 @@ impl Render for ShelluneView {
                 // The dialog's interceptor has already answered this key. Reading it
                 // again here would cancel nothing and then close the panel behind the
                 // dialog, because the paste is no longer waiting (R17).
+                if crate::app::text_field::composing_key(window, &event.keystroke.key) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if std::mem::take(&mut this.paste_key_spent) {
                     cx.stop_propagation();
                     return;
@@ -37998,6 +32404,20 @@ impl Render for ShelluneView {
                     } else {
                         this.mcp_leave_banner(window, cx);
                     }
+                    cx.stop_propagation();
+                    return;
+                }
+                if !mcp_banner_focused && this.confirmation_key(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if !mcp_banner_focused && this.table_reader_key(event, window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if this.quick_key_down(event, window, cx) || this.connection_key(event, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -38045,25 +32465,8 @@ impl Render for ShelluneView {
                 if this.paste_prompt_open(cx) && !mcp_banner_focused {
                     // Typing in the dialog's editor: the interceptor already answered
                     // Escape and the confirm key, and every other key is the editor's.
-                    if this.paste_editing(window, cx) {
-                        return;
-                    }
-                    match event.keystroke.key.as_str() {
-                        "escape" => {
-                            this.cancel_paste_prompt(cx);
-                        }
-                        "enter" => {
-                            this.confirm_paste_prompt(cx);
-                        }
-                        "up" | "down" | "pageup" | "pagedown" | "home" | "end"
-                            if !event.keystroke.modifiers.modified() =>
-                        {
-                            scroll_by_key(&this.paste_scroll, event.keystroke.key.as_str());
-                            cx.notify();
-                        }
-                        _ => {}
-                    }
-                    cx.stop_propagation();
+                    // The interceptor has already consumed dialog shortcuts. Let
+                    // editing keys and focused buttons reach their own handlers.
                     return;
                 }
                 if !mcp_banner_focused
@@ -38169,16 +32572,7 @@ impl Render for ShelluneView {
             }))
             .on_action(
                 cx.listener(|this, _: &crate::app::actions::ShowCopied, _window, cx| {
-                    let copied = cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .unwrap_or_default();
-                    this.toast(
-                        Tone::Positive,
-                        copy::ux().toast_copied,
-                        (!copied.is_empty()).then_some(copied),
-                        cx,
-                    );
+                    this.show_copied(cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &GoToLocalShells, window, cx| {
@@ -38246,6 +32640,10 @@ impl Render for ShelluneView {
                 this.toggle_locale(cx);
             }))
             .on_action(cx.listener(|this, _: &DismissNotice, window, cx| {
+                if crate::app::text_field::composing_key(window, "escape") {
+                    cx.stop_propagation();
+                    return;
+                }
                 // The action answers before any key listener, so it has to walk the
                 // layers in Escape's one order itself: the window's floating layers,
                 // then the pane menus and find bars of the whole tab on screen, then
@@ -38386,7 +32784,7 @@ impl Render for ShelluneView {
                 }
                 if this.tool == Some(shell::Tool::Ai) {
                     this.tool = None;
-                    this.ai_panel.pending_clear = false;
+                    this.ai_panel.history_question = None;
                     this.drop_ai_pickers();
                     this.markdown_selection.clear();
                     this.restore_focus_pending = true;
@@ -38563,6 +32961,7 @@ impl Render for ShelluneView {
         push_layer(self.connection_overlay(window, cx));
         push_layer(self.import_overlay(window, cx));
         push_layer(self.tool_overlay(window, cx));
+        push_layer(self.table_reader_overlay(window, cx));
         push_layer(self.notes_template_fill_overlay(window, cx));
         push_layer(self.notes_template_manager_overlay(window, cx));
         push_layer(self.batch_overlay(window, cx));
@@ -38574,7 +32973,6 @@ impl Render for ShelluneView {
         push_layer(connection_dialog);
         push_layer(self.group_dialog_overlay(window, cx));
         push_layer(self.host_delete_overlay(window, cx));
-        push_layer(self.host_batch_delete_overlay(window, cx));
         push_layer(self.telnet_confirm_overlay(window, cx));
         push_layer(self.chat_models_overlay(window, cx));
         push_layer(self.backup_overlay(window, cx));
@@ -38599,6 +32997,7 @@ impl Render for ShelluneView {
         push_layer(self.mcp_status_popover_overlay(window, cx));
         push_layer(self.palette_overlay(window, cx));
         push_layer(self.key_capture_overlay(window, cx));
+        push_layer(self.reset_keymap_overlay(window, cx));
         if self.block_draft.is_some() {
             push_layer(self.block_draft_overlay(window, cx));
         } else {
@@ -38606,19 +33005,17 @@ impl Render for ShelluneView {
         }
         // A question asked before work is stopped is answered before anything
         // else: it is drawn over every other layer.
-        let close_transfer = self.close_transfer_question(window, cx);
-        let close_app = self.close_app_question(window, cx);
+        let close_question = self.close_question(window, cx);
         // A question asked before work stops stays over the menu as well; only without
         // one is the menu lifted over the toasts.
-        let questions = close_transfer.is_some() || close_app.is_some();
+        let questions = close_question.is_some();
         let (session_more_below, session_more_above) = if questions {
             (session_more, None)
         } else {
             (None, session_more)
         };
         push_layer(session_more_below);
-        push_layer(close_transfer);
-        push_layer(close_app);
+        push_layer(close_question);
         #[cfg(test)]
         self.record_frame(forms_drawn);
         let modal_drawn = self.modal_drawn.replace(false);
@@ -38947,7 +33344,8 @@ fn tab_icon_in(icon: Icon, accent: TabAccent, metrics: Metrics) -> gpui::Svg {
 /// Being pinned, the line adds nothing to the slot's size, which is why the slot is
 /// given the measured width.
 fn tab_title_label(
-    title: impl Into<SharedString>,
+    title: String,
+    number: Option<String>,
     width: gpui::Pixels,
     selected: bool,
     selector: String,
@@ -38969,9 +33367,19 @@ fn tab_title_label(
                 .absolute()
                 .inset_0()
                 .line_height(line)
-                .truncate()
+                .flex()
+                .overflow_hidden()
                 .when(selected, |label| label.font_weight(FontWeight::MEDIUM))
-                .child(title.into()),
+                .child(
+                    div()
+                        .flex_initial()
+                        .min_w_0()
+                        .truncate()
+                        .child(components::line_text(title)),
+                )
+                .when_some(number, |label, number| {
+                    label.child(div().flex_none().child(SharedString::from(number)))
+                }),
         )
 }
 
@@ -39023,6 +33431,22 @@ fn tab_close_button(
 }
 
 /// One end of the tab strip.
+#[derive(Clone, Copy, PartialEq)]
+struct TabReveal {
+    tab: TabId,
+    keyboard: bool,
+    strip: gpui::Pixels,
+    left: gpui::Pixels,
+    width: gpui::Pixels,
+}
+
+impl TabReveal {
+    fn in_view(self, offset: gpui::Pixels) -> bool {
+        let left = self.left + offset;
+        left >= -STRIP_ROUNDING_SLACK && left + self.width <= self.strip + STRIP_ROUNDING_SLACK
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StripEnd {
     /// The left end, towards the first tab.
@@ -39086,6 +33510,7 @@ const STRIP_FADE_WIDTH: f32 = 48.0;
 /// The edge of a tab's icon, in logical pixels before zoom: a step under a row icon,
 /// so the icon stands level with the title's capitals.
 const TAB_ICON_SIZE: f32 = 13.0;
+const TAB_BROADCAST_ICON: f32 = 10.0;
 
 /// The line box a tab's title is laid out in, in logical pixels before zoom.
 const TAB_TITLE_LINE_HEIGHT: f32 = 20.0;
@@ -39212,9 +33637,6 @@ const AVATAR_WASH_DARK: f32 = 0.16;
 /// How far a scroll offset may be from the one wanted, in pixels, before it is set
 /// again: closer than half a pixel draws the same frame.
 const SCROLL_SLACK: f32 = 0.5;
-
-/// The width of the port field beside the quick-connect address, before zoom.
-const QUICK_PORT_WIDTH: f32 = 120.0;
 
 /// The gap between the lines of one import message, before zoom.
 const IMPORT_LINE_GAP: f32 = 1.0;
@@ -39463,77 +33885,6 @@ fn tab_attention_summary(unread: UnreadNotices, strings: &Strings) -> String {
     }
 }
 
-/// Why a port the quick form cannot dial, naming the field to change.
-fn quick_port_reason(entered: &str, strings: &Strings) -> String {
-    let shown = if entered.is_empty() {
-        strings.quick_port_blank
-    } else {
-        entered
-    };
-    format!(
-        "{} ({}). {}",
-        strings.quick_port_invalid, shown, strings.quick_fix_port
-    )
-}
-
-/// Why [`HostConfig::new`] refused the quick form, in the current language.
-///
-/// The domain error's English text is not shown: each variant names the field.
-fn quick_host_reason(error: &HostValidationError, strings: &Strings) -> String {
-    match error {
-        HostValidationError::EmptyName => strings.quick_invalid_name.to_owned(),
-        HostValidationError::EmptyAddress => strings.quick_invalid_address.to_owned(),
-        HostValidationError::AddressContainsWhitespace => {
-            strings.quick_invalid_address_space.to_owned()
-        }
-        HostValidationError::EmptyUser => strings.quick_invalid_user.to_owned(),
-        HostValidationError::PortOutOfRange { value } => {
-            format!(
-                "{} ({}). {}",
-                strings.quick_port_invalid, value, strings.quick_fix_port
-            )
-        }
-        // The quick form sets neither a proxy, tags nor a script, so these cannot come
-        // from it; the domain's own sentence is shown if one ever does.
-        HostValidationError::ProxyConflict
-        | HostValidationError::Automation(_)
-        | HostValidationError::TagTooLong { .. }
-        | HostValidationError::InvalidTag
-        | HostValidationError::TooManyTags { .. } => error.to_string(),
-    }
-}
-
-/// The secret the chosen method still lacks, or nothing when it can dial.
-fn quick_auth_gap(
-    method: MethodChoice,
-    password: &str,
-    key_path: &str,
-    passphrase: &str,
-    strings: &Strings,
-) -> Option<String> {
-    match method {
-        MethodChoice::Password if password.is_empty() => {
-            Some(strings.auth_missing_password.to_owned())
-        }
-        MethodChoice::KeyFile | MethodChoice::EncryptedKeyFile if key_path.is_empty() => {
-            Some(strings.auth_missing_key.to_owned())
-        }
-        MethodChoice::EncryptedKeyFile if passphrase.is_empty() => {
-            Some(strings.auth_missing_passphrase.to_owned())
-        }
-        _ => None,
-    }
-}
-
-/// Records the method on the unsaved host. A key path is not a secret; a password
-/// or passphrase is never written here.
-fn apply_quick_auth(host: &mut HostConfig, method: MethodChoice, key_path: &str) {
-    host.set_auth(Some(method.kind()));
-    if method.needs_key_path() {
-        host.set_identity_file(Some(key_path));
-    }
-}
-
 /// Localized reason and next step when the host book refuses the save.
 fn quick_book_failure(error: &BookError, strings: &Strings) -> (String, String) {
     match error {
@@ -39559,19 +33910,6 @@ fn quick_storage_failure(error: &StorageError, strings: &Strings) -> (String, St
         None => strings.quick_save_write_failed.to_owned(),
     };
     (reason, strings.quick_save_write_next.to_owned())
-}
-
-/// Debug selector of one quick-connection method, distinct from the remote form.
-fn quick_method_selector(choice: MethodChoice) -> &'static str {
-    match choice {
-        MethodChoice::Auto => "quick.method.auto",
-        MethodChoice::Password => "quick.method.password",
-        MethodChoice::KeyFile => "quick.method.key",
-        MethodChoice::EncryptedKeyFile => "quick.method.key-passphrase",
-        MethodChoice::Agent => "quick.method.agent",
-        // Not selectable from the quick form until the vault wiring lands.
-        MethodChoice::ManagedKey => "quick.method.managed-key",
-    }
 }
 
 /// A path with the user's home folder written as `~`, which is how it is read.
@@ -40015,20 +34353,6 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// The words and tone of a connection's state.
-fn remote_status_label(status: &RemoteStatus, strings: &Strings) -> (&'static str, Tone) {
-    match status {
-        RemoteStatus::Idle => (strings.remote_idle, Tone::Neutral),
-        RemoteStatus::Connecting => (strings.remote_connecting, Tone::Warning),
-        RemoteStatus::VerifyingHost(_) => (strings.remote_verifying, Tone::Warning),
-        RemoteStatus::ConfirmingProxy { .. } => (strings.remote_proxy_title, Tone::Warning),
-        RemoteStatus::ConfirmingX11 { .. } => (strings.x11_trusted_title, Tone::Warning),
-        RemoteStatus::ChallengingAuth { .. } => (strings.remote_challenge_title, Tone::Warning),
-        RemoteStatus::Live => (strings.remote_live, Tone::Positive),
-        RemoteStatus::Failed(_) => (strings.remote_failed, Tone::Danger),
-    }
-}
-
 /// The icon a destination is drawn with in the sidebar.
 fn destination_icon(destination: Destination) -> Icon {
     match destination {
@@ -40064,6 +34388,7 @@ fn brand_mark(size: gpui::Pixels, _metrics: Metrics) -> Div {
 /// `stage-01` and `stage-02` read `S1` and `S2` instead of the same `S0`. Names of
 /// words read as their first two initials (`Design workstation` → `DW`), and a
 /// single word as its first letter.
+#[cfg(any(test, feature = "ui-capture"))]
 pub(crate) fn host_initials(name: &str) -> String {
     crate::app::monogram::initials(name)
 }

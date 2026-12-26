@@ -1006,7 +1006,7 @@ def self_test() -> int:
         assert round_key(False, "both", None, None) == "theme-both"
         assert round_key(True, None, None, None) == "quick"
         assert round_key(False, "light", None, None) == "theme-light"
-        assert round_key(False, None, ["720x480"], None) == "size-720x480"
+        assert round_key(False, None, ["1536x864"], None) == "size-1536x864"
         assert round_key(False, "dark", None, ["home-hosts"]) == "theme-dark+only-home-hosts"
         long_key = round_key(False, None, None, ["a" * 40, "b" * 40])
         assert len(long_key) <= 80, long_key

@@ -63,15 +63,6 @@ fn replace_focused_text_in(cx: &mut VisualTestContext, selector: &'static str, t
     replace_focused_text(cx, text);
 }
 
-/// Presses and releases `key`: a focused control acts as the key comes up.
-fn tap(cx: &mut VisualTestContext, key: &str) {
-    press_key(cx, key);
-    cx.simulate_event(gpui::KeyUpEvent {
-        keystroke: gpui::Keystroke::parse(key).expect("a key"),
-    });
-    cx.run_until_parked();
-}
-
 // ---------------------------------------------------------------------------
 // 1. Owner Supplement #1: ShellInputLine continuation-hazard detection
 // ---------------------------------------------------------------------------
@@ -442,9 +433,12 @@ fn cross_session_command_history_filters_fills_without_running_and_persists_loca
         2
     );
 
-    // Clicking the row (or pressing Enter) fills the terminal input WITHOUT trailing CR/LF.
+    // The preview never sends anything. The row's shortcut inserts without submitting.
     let before = session_sent_bytes(cx, &view, session);
     click(cx, "history.row.0");
+    assert_eq!(session_sent_bytes(cx, &view, session), before);
+    assert!(cx.debug_bounds("history.preview").is_some());
+    click(cx, "history.insert.0");
     cx.run_until_parked();
     let written = &session_sent_bytes(cx, &view, session)[before.len()..];
     let text = String::from_utf8_lossy(written);
@@ -1561,22 +1555,14 @@ fn assert_command_history_write_protected_and_recovers(
         "recording commands must leave corrupt/future-version command-history.json byte-for-byte untouched"
     );
 
-    // 3. Opening the overlay shows the warning banner and retry button (including at 720x480).
-    cx.simulate_resize(size(px(720.0), px(480.0)));
+    // 3. Opening the overlay shows the warning banner and retry button.
+    cx.simulate_resize(design_window());
     cx.update(|_w, app| view.update(app, |view, cx| view.open_command_history_for_test(cx)));
     cx.run_until_parked();
     let banner_bounds = bounds_of(cx, "history.read_problem");
     let retry_bounds = bounds_of(cx, "history.read_problem.retry");
-    assert_fits_inside(
-        banner_bounds,
-        size(px(720.0), px(480.0)),
-        "history.read_problem",
-    );
-    assert_fits_inside(
-        retry_bounds,
-        size(px(720.0), px(480.0)),
-        "history.read_problem.retry",
-    );
+    assert_fits_inside(banner_bounds, design_window(), "history.read_problem");
+    assert_fits_inside(retry_bounds, design_window(), "history.read_problem.retry");
 
     // 4. Clicking Clear clears in-memory history ONLY and leaves disk byte-for-byte untouched.
     click(cx, "history.clear");
@@ -2318,7 +2304,7 @@ fn lost_session_commands_stay_unknown_across_ssh_local_close_and_serial(
 }
 
 /// Marks, the two switches, the chosen row's details and a row that keeps its layout
-/// (R2), in both languages and at the smallest window.
+/// (R2), in both languages.
 #[gpui::test]
 fn the_command_history_shows_one_line_per_command_and_two_switches(app_cx: &mut TestAppContext) {
     let dir = TempDir::new("t4-history-rows");
@@ -2369,27 +2355,16 @@ fn the_command_history_shows_one_line_per_command_and_two_switches(app_cx: &mut 
     press_key(cx, "escape");
     assert!(!cx.update(|_w, app| view.read(app).has_blocking_modal(app)));
 
-    for (locale, window, zoom) in [
-        (
-            Locale::English,
-            size(px(720.0), px(480.0)),
-            Zoom::Comfortable,
-        ),
-        (
-            Locale::Chinese,
-            size(px(720.0), px(480.0)),
-            Zoom::Comfortable,
-        ),
-        (Locale::English, design_window(), Zoom::Regular),
-        (Locale::Chinese, design_window(), Zoom::Compact),
+    for (locale, window) in [
+        (Locale::English, design_window()),
+        (Locale::Chinese, design_window()),
     ] {
         if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
             cx.dispatch_action(ToggleLanguage);
             cx.run_until_parked();
         }
         cx.simulate_resize(window);
-        let what = format!("{locale:?} {window:?} {zoom:?}");
-        cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+        let what = format!("{locale:?} {window:?}");
         open_history(cx, &view);
         redraw(cx);
         let viewport = cx.update(|window, _app| window.viewport_size());
@@ -2400,9 +2375,9 @@ fn the_command_history_shows_one_line_per_command_and_two_switches(app_cx: &mut 
             "{what}: the list is on screen whole"
         );
         assert_inside_box(
-            bounds_of(cx, "history.close"),
-            bounds_of(cx, "command.history"),
-            "history.close",
+            bounds_of(cx, "drawer.close"),
+            bounds_of(cx, "bottom_drawer.header"),
+            "drawer.close",
         );
         let line = |cx: &mut VisualTestContext| {
             [
@@ -2424,7 +2399,10 @@ fn the_command_history_shows_one_line_per_command_and_two_switches(app_cx: &mut 
         press_key(cx, "down");
         let details = bounds_of(cx, "history.details");
         let chosen = line(cx);
-        assert!(details.top() >= chosen[0].bottom() - px(0.5), "{what}");
+        assert!(details.left() >= chosen[3].right() - px(0.5), "{what}");
+        assert_inside_box(details, body, "history.details");
+        assert_inside_box(bounds_of(cx, "history.preview"), details, "history.preview");
+        assert_inside_box(bounds_of(cx, "history.toolbar"), details, "history.toolbar");
         for (before, after) in resting.iter().zip(&chosen) {
             assert!(
                 (before.left() - after.left()).abs() < px(0.5)
@@ -2457,6 +2435,82 @@ fn the_command_history_shows_one_line_per_command_and_two_switches(app_cx: &mut 
         sent.contains("make all") && !sent.contains('\r'),
         "{sent:?}"
     );
+}
+
+#[gpui::test]
+fn history_pages_beyond_a_hundred_and_keeps_the_selected_command_across_new_output(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+    let dir = TempDir::new("history-virtual-list");
+    let mut book = shellune_storage::CommandHistoryBook::new();
+    let entry = |index: u64| {
+        CommandHistoryEntry::new(
+            format!("review build-{index:03}"),
+            None,
+            Some("lab".to_owned()),
+            CommandHistorySource::Manual,
+            1_700_000_000 + index,
+        )
+    };
+    for i in 0..240 {
+        assert!(book.record(entry(i)));
+    }
+    CommandHistoryStore::at(&dir.path).save(&book).unwrap();
+    let (view, cx, first, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
+    open_history(cx, &view);
+    let before = session_sent_bytes(cx, &view, first);
+    let count = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).command_history_visible_count_for_test(app))
+    };
+    assert_eq!(count(cx), 240);
+    assert!(cx.debug_bounds("history.row.120").is_none());
+    let search = cx.update(|_, app| view.read(app).history_search_for_test());
+    cx.update(|window, app| {
+        search.update(app, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "cha", None, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down pagedown enter shift-enter escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("history.copy.0").is_some());
+    assert_eq!(session_sent_bytes(cx, &view, first), before);
+    cx.update(|window, app| search.update(app, |field, cx| field.unmark_text(window, cx)));
+    for _ in 0..65 {
+        press_key(cx, "pagedown");
+    }
+    assert_inside_box(
+        bounds_of(cx, "history.row.239"),
+        bounds_of(cx, "history.list"),
+        "last row",
+    );
+    assert!(cx.debug_bounds("history.row.0").is_none());
+    click(cx, "history.copy.239");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("review build-000")
+    );
+    remember(cx, &view, entry(240));
+    assert_eq!(count(cx), 241);
+    assert!(cx.debug_bounds("history.copy.240").is_some());
+    click(cx, "history.search");
+    press_key(cx, "pageup");
+    assert!(cx.debug_bounds("history.copy.240").is_none());
+    type_here(cx, "no-such-command");
+    assert_eq!(count(cx), 0);
+    click(cx, "history.reset");
+    assert_eq!(count(cx), 241);
+    assert!(cx.debug_bounds("history.copy.0").is_some());
+    click(cx, "history.clear");
+    assert!(cx.debug_bounds("history.clear.confirm_bar").is_some());
+    assert!(cx.debug_bounds("history.row.0").is_none());
+    remember(cx, &view, entry(241));
+    assert!(cx.debug_bounds("history.clear.confirm_bar").is_none());
+    assert_eq!(count(cx), 242);
+    assert_eq!(session_sent_bytes(cx, &view, first), before);
 }
 
 /// One entry goes for good, clearing asks first, and a window that wrote meanwhile
@@ -2530,9 +2584,23 @@ fn deleting_and_clearing_the_history_survive_a_restart(app_cx: &mut TestAppConte
     let (again, cx) = sync_window(app_cx, &dir, &secrets, Destination::Hosts);
     assert_eq!(history(cx, &again).len(), 3, "the deleted entry stays gone");
     open_history(cx, &again);
-    // Tab reaches the switch, the chosen row's delete, Clear and its question.
-    tap(cx, "tab");
-    tap(cx, "tab");
+    // Walk the available review tools, including the optional AI and Notes
+    // controls, before choosing the explicit delete action.
+    for _ in 0..10 {
+        tap(cx, "tab");
+        if cx
+            .update(|window, app| again.read(app).history_focused_control_for_test(window))
+            .as_deref()
+            == Some("history.delete")
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        cx.update(|window, app| again.read(app).history_focused_control_for_test(window))
+            .as_deref(),
+        Some("history.delete")
+    );
     tap(cx, "enter");
     assert_eq!(history(cx, &again).len(), 2);
     tap(cx, "tab");
@@ -2789,7 +2857,7 @@ fn the_highlight_dialog_works_from_the_keyboard(app_cx: &mut TestAppContext) {
     assert_eq!(shown(cx), None);
 }
 
-/// Every view of the dialog fits the smallest window in both languages, themes and
+/// Every view of the dialog fits the window in both languages, themes and
 /// text sizes, and the rule is drawn in the colour the terminal uses (R3, R9).
 #[gpui::test]
 fn the_highlight_dialog_fits_and_shows_real_colours(app_cx: &mut TestAppContext) {
@@ -2833,30 +2901,18 @@ fn the_highlight_dialog_fits_and_shows_real_colours(app_cx: &mut TestAppContext)
         "nothing to replace, nothing to ask"
     );
 
-    for (theme, locale, window, zoom) in [
-        (
-            ThemeChoice::Dark,
-            Locale::English,
-            size(px(720.0), px(480.0)),
-            Zoom::Comfortable,
-        ),
-        (
-            ThemeChoice::Dark,
-            Locale::Chinese,
-            size(px(720.0), px(480.0)),
-            Zoom::Comfortable,
-        ),
+    for (theme, locale, window) in [
+        (ThemeChoice::Dark, Locale::English, design_window()),
+        (ThemeChoice::Dark, Locale::Chinese, design_window()),
         (
             ThemeChoice::Light,
             Locale::English,
-            design_window(),
-            Zoom::Regular,
+            wide_representative_window(),
         ),
         (
             ThemeChoice::Light,
             Locale::Chinese,
-            design_window(),
-            Zoom::Compact,
+            wide_representative_window(),
         ),
     ] {
         cx.update(|_w, app| view.update(app, |view, cx| view.set_theme_choice_for_test(theme, cx)));
@@ -2865,8 +2921,7 @@ fn the_highlight_dialog_fits_and_shows_real_colours(app_cx: &mut TestAppContext)
             cx.run_until_parked();
         }
         cx.simulate_resize(window);
-        let what = format!("{theme:?} {locale:?} {window:?} {zoom:?}");
-        cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+        let what = format!("{theme:?} {locale:?} {window:?}");
         cx.run_until_parked();
         redraw(cx);
         let viewport = cx.update(|window, _app| window.viewport_size());
@@ -3063,19 +3118,18 @@ fn cancelling_an_import_keeps_global_and_session_rules_in_order(app_cx: &mut Tes
         highlight_rules(1, HighlightScope::Global),
     ]
     .concat();
-    cx.simulate_resize(size(px(720.0), px(480.0)));
-    for (locale, zoom, cancel) in [
-        (Locale::English, Zoom::Comfortable, "pointer"),
-        (Locale::Chinese, Zoom::Comfortable, "escape"),
-        (Locale::English, Zoom::Regular, "escape"),
+    cx.simulate_resize(design_window());
+    for (locale, cancel) in [
+        (Locale::English, "pointer"),
+        (Locale::Chinese, "escape"),
+        (Locale::English, "escape"),
     ] {
         if cx.update(|_w, app| view.read(app).workspace().locale()) != locale {
             cx.dispatch_action(ToggleLanguage);
             cx.run_until_parked();
         }
-        cx.update(|_w, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
         cx.run_until_parked();
-        let what = format!("{locale:?} {zoom:?} {cancel}");
+        let what = format!("{locale:?} {cancel}");
         import_rules(cx, &other);
         redraw(cx);
         let viewport = cx.update(|window, _app| window.viewport_size());

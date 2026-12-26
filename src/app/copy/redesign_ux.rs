@@ -7,7 +7,9 @@ locale_table! {
     /// Strings of the shared redesign primitives.
     RedesignUxStrings, ENGLISH_REDESIGN_UX, CHINESE_REDESIGN_UX {
         /// Compact host list headings and actions.
-        host_column: "Host", "主机";
+        command_palette: "Command palette", "命令面板";
+        host_ask_when_connecting: "Ask on connect", "连接时验证";
+        host_filter: "Filter", "筛选";
         host_last_column: "Last used", "最近使用";
         host_switch: "Switch", "切回会话";
         host_sessions: "Choose a session", "选择要切回的会话";

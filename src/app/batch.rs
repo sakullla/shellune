@@ -588,7 +588,12 @@ pub struct BatchRunPage {
     pub(crate) upgrade_selection: HashSet<HostId>,
     times: BTreeMap<(HostId, u32), StepTime>,
     questions: BTreeMap<HostId, BatchQuestion>,
+    // A host may ask again during a single run, for example on a jump or
+    // reconnect. Bind each visible confirmation to one occurrence.
+    question_revisions: BTreeMap<HostId, u64>,
     selected: Option<HostId>,
+    /// An explicit choice of a host, filter or output takes precedence at completion.
+    inspected: bool,
     problem: Option<String>,
     finished: bool,
 }
@@ -650,7 +655,9 @@ impl BatchRunPage {
             upgrade_selection: HashSet::new(),
             times: BTreeMap::new(),
             questions: BTreeMap::new(),
+            question_revisions: BTreeMap::new(),
             selected,
+            inspected: false,
             problem: None,
             finished: false,
         }
@@ -804,6 +811,13 @@ impl BatchRunPage {
         self.questions.get(&host)
     }
 
+    pub(crate) fn question_revision(&self, host: HostId) -> u64 {
+        self.question_revisions
+            .get(&host)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Why the page could not do what was asked, when it could not.
     #[must_use]
     pub fn problem(&self) -> Option<&str> {
@@ -876,6 +890,7 @@ impl BatchRunPage {
                 algorithm,
                 fingerprint,
             } => {
+                *self.question_revisions.entry(*host).or_default() += 1;
                 self.questions.insert(
                     *host,
                     BatchQuestion::HostKey {
@@ -887,6 +902,7 @@ impl BatchRunPage {
                 );
             }
             BatchEventKind::ProxyPending { host, command } => {
+                *self.question_revisions.entry(*host).or_default() += 1;
                 self.questions.insert(
                     *host,
                     BatchQuestion::ProxyCommand {
@@ -943,6 +959,8 @@ impl BatchRunPage {
 pub struct BatchCenter {
     /// Which surface is drawn.
     view: BatchCenterView,
+    /// Per-window navigation, confirmation and validation state.
+    pub(crate) ui: crate::app::view::batch::BatchUi,
     before_retry: Option<Box<PausedDraft>>,
     // --- the editor: one definition being written -----------------------------
     /// The identifier this definition keeps, so editing a saved task stays that task.
@@ -1103,6 +1121,7 @@ impl BatchCenter {
     pub fn new() -> Self {
         Self {
             view: BatchCenterView::Closed,
+            ui: Default::default(),
             before_retry: None,
             task_id: BatchTaskId::new(),
             scope: SelectionScope::CurrentResults,
@@ -2053,6 +2072,14 @@ impl BatchCenter {
         }
     }
 
+    /// Drop the old controls immediately after the runner accepts a response.
+    /// A new prompt for the same host will be installed by its own event.
+    pub(crate) fn retire_answered_question(&mut self, host: HostId) {
+        if let Some(page) = self.active.as_mut() {
+            page.questions.remove(&host);
+        }
+    }
+
     pub(crate) fn confirm_changed_key(&self, host: HostId, label: &str, fingerprint: &str) -> bool {
         self.active
             .as_ref()
@@ -2060,10 +2087,19 @@ impl BatchCenter {
             .is_some_and(|runner| runner.confirm_changed_key(host, label, fingerprint))
     }
 
-    /// Shows one host's output in the page.
+    /// A click on the already selected row is a choice too.
     pub fn select_host(&mut self, host: HostId) {
-        if let Some(page) = self.active.as_mut() {
+        if let Some(page) = self.active.as_mut()
+            && page.run.host(host).is_some()
+        {
             page.selected = Some(host);
+            page.inspected = true;
+        }
+    }
+
+    pub(crate) fn keep_run_selection(&mut self) {
+        if let Some(page) = self.active.as_mut() {
+            page.inspected = true;
         }
     }
 
@@ -2073,86 +2109,65 @@ impl BatchCenter {
         self.run_host_filter
     }
 
-    /// Sets the host state filter on the active run page and keeps selection on a visible host.
-    pub fn set_run_host_filter(&mut self, filter: Option<BatchHostFilter>) {
+    /// Apply both constraints together. Keeping two independent selection passes
+    /// could briefly point Copy at a host outside the search.
+    pub(crate) fn filter_run_hosts(
+        &mut self,
+        filter: Option<BatchHostFilter>,
+        query: &str,
+    ) -> Option<usize> {
+        self.keep_run_selection();
         self.run_host_filter = filter;
-        self.align_run_host("");
+        self.align_run_host(query)
     }
 
-    /// When a query or a running host's state changes, details and copy must
-    /// follow a visible host. Empty results have no active output.
-    pub fn align_run_host(&mut self, query: &str) {
-        let Some(page) = self.active.as_mut() else {
-            return;
-        };
-        let visible = page.matching_hosts(self.run_host_filter, query);
-        let current = page.selected;
-        if !visible
-            .iter()
-            .any(|host| Some(host.target().host_id()) == current)
-        {
-            page.selected = visible.first().map(|host| host.target().host_id());
+    /// Return the row to reveal in the virtual list. An empty result has no output.
+    pub(crate) fn align_run_host(&mut self, query: &str) -> Option<usize> {
+        let page = self.active.as_mut()?;
+        if !query.trim().is_empty() {
+            page.inspected = true;
         }
+        let visible = page.matching_hosts(self.run_host_filter, query);
+        if let Some(index) = visible
+            .iter()
+            .position(|host| Some(host.target().host_id()) == page.selected)
+        {
+            return Some(index);
+        }
+        page.selected = visible.first().map(|host| host.target().host_id());
+        page.selected.map(|_| 0)
     }
 
-    /// Switches the active run host filter to pending host-key trust and selects the
-    /// first host waiting for trust, returning its row index when one exists.
-    pub fn jump_to_pending_trust(&mut self) -> Option<usize> {
-        self.set_run_host_filter(Some(BatchHostFilter::PendingTrust));
-        let page = self.active.as_ref()?;
-        let hosts = page.matching_hosts(Some(BatchHostFilter::PendingTrust), "");
-        if hosts.is_empty() { None } else { Some(0) }
-    }
-
-    /// Steps the selected host in the active run up or down across visible hosts.
-    #[allow(dead_code)]
-    pub fn step_run_host(&mut self, delta: isize, limit: usize) -> bool {
-        let filter = self.run_host_filter;
-        let Some(page) = self.active.as_mut() else {
-            return false;
-        };
-        let ids: Vec<HostId> = page
+    /// Show the first failed host in target order once, after the last event.
+    /// Do not move the selection while a command is running or a user is reading.
+    pub(crate) fn show_unattended_failure(&mut self) -> Option<usize> {
+        let page = self.active.as_mut()?;
+        if !page.finished || page.inspected || self.run_host_filter.is_some() {
+            return None;
+        }
+        let index = page
             .run
             .hosts()
             .iter()
-            .filter(|host| {
-                let id = host.target().host_id();
-                filter.is_none_or(|f| f.matches_host(host.state(), page.questions.get(&id)))
-            })
-            .take(limit)
-            .map(|host| host.target().host_id())
-            .collect();
-        if ids.is_empty() {
-            return false;
-        }
-        let at = page
-            .selected
-            .and_then(|sel| ids.iter().position(|id| *id == sel))
-            .unwrap_or(0);
-        let next = crate::app::palette::step(at, delta, ids.len());
-        page.selected = Some(ids[next]);
-        true
+            .position(|host| BatchHostFilter::Failed.matches(host.state()))?;
+        page.selected = Some(page.run.hosts()[index].target().host_id());
+        Some(index)
     }
 
-    /// Steps the selected host across all hosts matching the active filter and search query,
-    /// returning the new index in the filtered list so the virtualized list can scroll to it.
+    /// Steps the selected host across the combined filter and search results.
     pub fn step_run_host_filtered(&mut self, delta: isize, query: &str) -> Option<usize> {
-        let filter = self.run_host_filter;
         let page = self.active.as_mut()?;
-        let ids: Vec<HostId> = page
-            .matching_hosts(filter, query)
-            .into_iter()
-            .map(|host| host.target().host_id())
-            .collect();
-        if ids.is_empty() {
+        let hosts = page.matching_hosts(self.run_host_filter, query);
+        if hosts.is_empty() {
             return None;
         }
-        let at = page
-            .selected
-            .and_then(|sel| ids.iter().position(|id| *id == sel))
-            .unwrap_or(0);
-        let next = crate::app::palette::step(at, delta, ids.len());
-        page.selected = Some(ids[next]);
+        let at = hosts
+            .iter()
+            .position(|host| Some(host.target().host_id()) == page.selected)
+            .unwrap_or_default();
+        let next = crate::app::palette::step(at, delta, hosts.len());
+        page.selected = Some(hosts[next].target().host_id());
+        page.inspected = true;
         Some(next)
     }
 
@@ -2262,6 +2277,10 @@ impl BatchCenter {
     /// Records why an action was refused, for the page to show.
     pub fn set_problem(&mut self, problem: impl Into<String>) {
         self.problem = Some(problem.into());
+    }
+
+    pub(crate) fn clear_problem(&mut self) {
+        self.problem = None;
     }
 }
 
@@ -2849,6 +2868,12 @@ impl BatchCenter {
         let log = store
             .read_events_tail(run, max_bytes)
             .map_err(|error| error.to_string())?;
+        // A truncated final event is recoverable while there are complete
+        // events to show. If it is the only event, offer a fresh read instead
+        // of claiming the run produced no output.
+        if log.tail_ignored() && log.events().is_empty() {
+            return Err(copy::ux().batch_history_incomplete_log.to_owned());
+        }
         let mut detail = StoredDetail {
             partial: log.head_skipped() || log.tail_ignored(),
             ..StoredDetail::default()

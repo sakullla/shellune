@@ -8,6 +8,9 @@
 //! layout, focus, key and pointer events, the status card and the certificate
 //! question.
 
+mod certificate;
+mod status;
+
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 use gpui::prelude::*;
@@ -142,6 +145,7 @@ impl ToolbarControl {
 
     /// The selector the control carries in the element tree, for the tests.
     #[must_use]
+    #[cfg(any(test, feature = "ui-capture"))]
     pub(crate) fn selector(self) -> &'static str {
         match self {
             Self::ZoomOut => "desktop.zoom.out",
@@ -533,6 +537,9 @@ pub struct DesktopPane {
     wait_seconds: Option<u64>,
     /// The step the session stopped on, kept so the reason can name it.
     failed_stage: Option<DesktopStage>,
+    last_failure: Option<LinkFailure>,
+    status_scroll: gpui::ScrollHandle,
+    status_action: FocusHandle,
     /// How the picture is scaled into the pane (R18).
     zoom: DesktopZoom,
     /// How far a picture larger than the pane is panned, in window pixels.
@@ -555,6 +562,7 @@ pub struct DesktopPane {
     /// Fractional wheel steps from a precision touchpad.
     wheel_remainder: [f32; 2],
     certificate: Option<CertificateQuestion>,
+    certificate_scroll: gpui::ScrollHandle,
     certificate_store: shellune_storage::TrustStore,
     previous_pin: Option<String>,
     remember_certificate: bool,
@@ -716,6 +724,9 @@ impl DesktopPane {
             connection_wait: None,
             wait_seconds: None,
             failed_stage: None,
+            last_failure: None,
+            status_scroll: gpui::ScrollHandle::new(),
+            status_action: cx.focus_handle(),
             zoom: DesktopZoom::Fit,
             pan: (0.0, 0.0),
             fullscreen: false,
@@ -727,6 +738,7 @@ impl DesktopPane {
             last_sent: None,
             wheel_remainder: [0.0; 2],
             certificate: None,
+            certificate_scroll: gpui::ScrollHandle::new(),
             certificate_store,
             previous_pin: None,
             remember_certificate: false,
@@ -1372,6 +1384,7 @@ impl DesktopPane {
         if self.link.is_some() {
             return;
         }
+        self.clear_failure();
         if self.availability.is_built() {
             self.phase = DesktopPhase::Connecting;
             self.stage = DesktopStage::Connecting;
@@ -1459,6 +1472,7 @@ impl DesktopPane {
     }
 
     fn attach(&mut self, mut link: Box<dyn DesktopLink>, cx: &mut Context<Self>) {
+        self.clear_failure();
         if let Err(error) = link.connect() {
             self.fail(LinkFailure::Connect, &error.reason(), cx);
             return;
@@ -1468,7 +1482,6 @@ impl DesktopPane {
         self.stage = DesktopStage::Connecting;
         self.connection_wait
             .get_or_insert_with(crate::app::ConnectionWait::new);
-        self.failed_stage = None;
         // Preserve any previously drawn surface/images across a manual reconnect so
         // the last picture stays visible until the new session delivers its first
         // frame and atomically replaces it (R5).
@@ -1517,6 +1530,7 @@ impl DesktopPane {
 
     /// Ends the session with a reason, and stops polling.
     fn fail(&mut self, failure: LinkFailure, reason: &str, cx: &mut Context<Self>) {
+        self.last_failure = Some(failure);
         let proxied = self.proxied_reason(failure, reason);
         let reason = proxied.as_deref().unwrap_or(reason);
         if !reason.trim().is_empty() {
@@ -2084,6 +2098,7 @@ impl DesktopPane {
                 self.release_input();
                 self.remember_certificate = false;
                 self.pin_error = None;
+                self.certificate_scroll = gpui::ScrollHandle::new();
                 self.certificate = Some(question);
                 self.stage = DesktopStage::VerifyingCertificate;
                 cx.notify();
@@ -2339,6 +2354,17 @@ impl DesktopPane {
     #[must_use]
     pub fn certificate_asked(&self) -> bool {
         self.certificate.is_some()
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_prior_certificate(&mut self, fingerprint: String, cx: &mut Context<Self>) {
+        self.previous_pin = Some(fingerprint);
+        cx.notify();
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_credentials_visible(&self) -> bool {
+        self.sign_in.is_some()
     }
 
     /// Answers the certificate question on screen.
@@ -2669,7 +2695,16 @@ impl DesktopPane {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if self.certificate.is_some() {
-            if keystroke.key == "tab"
+            if keystroke.modifiers == Modifiers::default()
+                && crate::app::scrollbar::scroll_by_key(
+                    theme::metrics().control_height(),
+                    &self.certificate_scroll,
+                    &keystroke.key,
+                    window,
+                )
+            {
+                cx.stop_propagation();
+            } else if keystroke.key == "tab"
                 && !keystroke.modifiers.control
                 && !keystroke.modifiers.alt
                 && !keystroke.modifiers.platform
@@ -2716,7 +2751,12 @@ impl DesktopPane {
             && !modifiers.platform
             && !modifiers.shift
             && matches!(self.phase, DesktopPhase::Ended(_))
-            && let Some(focus) = self.banner_focus.borrow().clone()
+            && let Some(focus) = self.banner_focus.borrow().clone().or_else(|| {
+                self.phase
+                    .failure()
+                    .filter(SessionFailure::reconnect_can_help)
+                    .map(|_| self.status_action.clone())
+            })
         {
             window.focus(&focus);
             cx.stop_propagation();
@@ -2922,179 +2962,6 @@ impl DesktopPane {
     }
 
     // ---------------------------------------------------------------- drawing
-
-    /// What the pane says it is doing, in the step it is on (R19).
-    ///
-    /// Every step of a connection the protocol reports has its own sentence, so a
-    /// server that is waiting for a certificate decision and one that is deciding
-    /// on a password do not look the same, and a failure names the step it
-    /// stopped on instead of leaving the user to guess where it went wrong.
-    fn status_card(&self, metrics: Metrics, cx: &mut Context<Self>) -> gpui::Div {
-        let strings = self.locale.strings();
-        let (tone, headline, detail) = match &self.phase {
-            DesktopPhase::NotStarted => (
-                Tone::Neutral,
-                format!("{} {}", self.protocol_label(), self.target.name()),
-                self.availability.report().to_owned(),
-            ),
-            DesktopPhase::Connecting => (
-                Tone::Neutral,
-                if self.reconnecting() {
-                    crate::app::copy::fill(
-                        crate::app::copy::ux_for(self.locale).banner_reconnecting,
-                        &[("target", &self.target.target())],
-                    )
-                } else {
-                    self.stage.headline(strings).to_owned()
-                },
-                match self.wait_seconds {
-                    Some(seconds) => format!(
-                        "{}  ·  {} {}:{:02}",
-                        self.target.target(),
-                        strings.desktop_wait_time,
-                        seconds / 60,
-                        seconds % 60
-                    ),
-                    None => self.target.target(),
-                },
-            ),
-            DesktopPhase::Live => (
-                Tone::Positive,
-                strings.desktop_live.to_owned(),
-                encryption_note(&self.target).to_owned(),
-            ),
-            DesktopPhase::Ended(failure) => (
-                Tone::Danger,
-                strings.desktop_ended.to_owned(),
-                crate::app::workspace::sanitize_diagnostic(&match (
-                    self.failed_stage,
-                    self.layer_reason(),
-                ) {
-                    // The step it stopped on, the fact the record states and the
-                    // layer's own sentence, in that order.
-                    (Some(stage), Some(reason)) => {
-                        format!("{} - {} - {reason}", stage.headline(strings), failure)
-                    }
-                    (Some(stage), None) => format!("{} - {failure}", stage.headline(strings)),
-                    (None, Some(reason)) => format!("{failure} - {reason}"),
-                    (None, None) => failure.to_string(),
-                }),
-            ),
-        };
-        // The status card a terminal's place shows (ADR-7): the place the picture will
-        // be is waiting, live or ended, and says so the way a session without a
-        // terminal does. While the connection is being made the emblem is the loading
-        // mark.
-        let emblem = match self.phase {
-            DesktopPhase::Connecting => components::loading_indicator(metrics),
-            _ => icons::icon(Icon::Monitor, metrics.icon_size(), tone.text()).into_any_element(),
-        };
-        let mut card = components::status_card(
-            tone,
-            emblem,
-            div()
-                .debug_selector(|| "desktop.status.headline".to_owned())
-                .child(SharedString::from(headline)),
-            (!detail.is_empty()).then(|| {
-                div()
-                    .debug_selector(|| "desktop.status.detail".to_owned())
-                    .child(SharedString::from(detail))
-            }),
-            metrics,
-        )
-        .debug_selector(|| "desktop.status".to_owned());
-        let warnings = self
-            .send_problem
-            .iter()
-            .chain(self.notices.iter().map(|(_, text)| text));
-        // A warning is a line of the card in its tone, with the tone's mark, wrapping
-        // inside the card.
-        for problem in warnings {
-            card = card.child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .h(metrics.label_size() * 1.4)
-                            .child(components::status_mark(
-                                Tone::Warning,
-                                metrics.scale(spacing::NARROW),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(metrics.label_size())
-                            .text_color(Tone::Warning.text())
-                            .child(SharedString::from(problem.clone())),
-                    ),
-            );
-        }
-        // Connecting shows a Cancel button; an ended session shows a Reconnect button.
-        match &self.phase {
-            DesktopPhase::Connecting => {
-                card = card.child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .pt(metrics.scale(spacing::TIGHT))
-                        .child(
-                            components::compact_button(
-                                strings.desktop_cancel_connect,
-                                Variant::Secondary,
-                                metrics,
-                            )
-                            .id(SharedString::from("desktop.status.cancel"))
-                            .debug_selector(|| "desktop.status.cancel".to_owned())
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.cancel_connect(cx);
-                                },
-                            )),
-                        ),
-                );
-            }
-            DesktopPhase::Ended(_) => {
-                card = card.child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .pt(metrics.scale(spacing::TIGHT))
-                        .child(
-                            components::icon_label_button(
-                                Icon::Refresh,
-                                strings.desktop_reconnect,
-                                Variant::Primary,
-                                metrics,
-                            )
-                            .h(metrics.compact_control_height())
-                            .px(metrics.scale(spacing::SNUG))
-                            .id(SharedString::from("desktop.status.reconnect"))
-                            .debug_selector(|| "desktop.status.reconnect".to_owned())
-                            .on_click(cx.listener(
-                                |_this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    cx.emit(DesktopPaneRequest::Reconnect);
-                                },
-                            )),
-                        ),
-                );
-            }
-            DesktopPhase::NotStarted | DesktopPhase::Live => {}
-        }
-        // Centred and capped by the shared rule, so it is measured at the width it is
-        // painted at (ADR-2).
-        components::status_card_slot(card, metrics).px(metrics.scale(spacing::LOOSE))
-    }
 
     /// The strip that says a send did not reach the remote side (R18).
     ///
@@ -4006,6 +3873,13 @@ impl DesktopPane {
                     .child(components::status_card_slot(card, metrics)),
             )
             .capture_key_down(cx.listener(move |pane, event: &KeyDownEvent, window, cx| {
+                if crate::app::text_field::composing_key(window, &event.keystroke.key)
+                    || event.keystroke.modifiers.alt
+                    || event.keystroke.modifiers.control
+                    || event.keystroke.modifiers.platform
+                {
+                    return;
+                }
                 match event.keystroke.key.as_str() {
                     "enter" | "space" if cancel_focus.is_focused(window) => {
                         pane.sign_in = None;
@@ -4038,184 +3912,6 @@ impl DesktopPane {
                 }
                 cx.stop_propagation();
             }))
-    }
-
-    fn certificate_card(&self, metrics: Metrics, cx: &mut Context<Self>) -> gpui::Div {
-        let strings = self.locale.strings();
-        let Some(question) = &self.certificate else {
-            return div();
-        };
-        let label = |text| {
-            div()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(text)
-        };
-        let mut details = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT));
-        for (field, value) in [
-            (strings.desktop_certificate_subject, &question.subject),
-            (strings.desktop_certificate_issuer, &question.issuer),
-        ] {
-            if !value.trim().is_empty() {
-                details = details.child(
-                    div()
-                        .child(label(field))
-                        .child(SharedString::from(value.clone())),
-                );
-            }
-        }
-        if !question.fingerprint.is_empty() {
-            let octets: Vec<_> = question.fingerprint.split(':').collect();
-            details = details.child(
-                div().child(label(strings.trust_fingerprint)).child(
-                    components::copy_on_click(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .font_family(crate::app::terminal::monospace_family())
-                            .debug_selector(|| "desktop.certificate.fingerprint".to_owned()),
-                        question.fingerprint.clone(),
-                    )
-                    .children(octets.chunks(16).map(|row| {
-                        div().child(
-                            row.chunks(4)
-                                .map(|group| group.join(":"))
-                                .collect::<Vec<_>>()
-                                .join("  "),
-                        )
-                    })),
-                ),
-            );
-        }
-        let changed = self
-            .previous_pin
-            .as_ref()
-            .is_some_and(|pin| pin != &question.fingerprint);
-        if let Some(pin) = &self.previous_pin
-            && pin != &question.fingerprint
-        {
-            details = details.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .debug_selector(|| "desktop.certificate.changed".to_owned())
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(Tone::Danger.text())
-                            .child(strings.desktop_certificate_changed),
-                    )
-                    .child(
-                        div()
-                            .font_family(crate::app::terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(pin.clone()),
-                    ),
-            );
-        }
-        if !question.fingerprint.is_empty() {
-            details = details.child(
-                components::checkbox(
-                    "desktop.certificate.remember",
-                    strings.desktop_certificate_remember,
-                    self.remember_certificate,
-                    metrics,
-                )
-                .track_focus(&self.certificate_remember_focus)
-                .focus(|style| {
-                    style
-                        .border_1()
-                        .border_color(theme::swatch(palette::FOCUS_RING))
-                })
-                .on_click(cx.listener(|pane, _, _, cx| {
-                    pane.remember_certificate = !pane.remember_certificate;
-                    pane.pin_error = None;
-                    cx.notify();
-                })),
-            );
-        }
-        if let Some(error) = &self.pin_error {
-            details = details.child(
-                div()
-                    .debug_selector(|| "desktop.certificate.error".to_owned())
-                    .text_size(metrics.caption_size())
-                    .text_color(Tone::Danger.text())
-                    .child(SharedString::from(error.clone())),
-            );
-        }
-        let card_tone = if changed { Tone::Danger } else { Tone::Warning };
-        components::status_card(
-            card_tone,
-            icons::icon(Icon::Lock, metrics.icon_size(), card_tone.text()).into_any_element(),
-            div().child(strings.desktop_certificate_title),
-            Some(div().child(SharedString::from(if question.host.is_empty() {
-                self.target.target()
-            } else {
-                question.host.clone()
-            }))),
-            metrics,
-        )
-        .debug_selector(|| "desktop.certificate".to_owned())
-        .child(
-            details
-                .text_size(metrics.label_size())
-                .text_color(theme::swatch(palette::TEXT_PRIMARY)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap(metrics.scale(spacing::TIGHT))
-                .child(
-                    components::compact_button(
-                        strings.desktop_certificate_reject,
-                        Variant::Secondary,
-                        metrics,
-                    )
-                    .id(SharedString::from("desktop.certificate.reject"))
-                    .track_focus(&self.certificate_reject_focus)
-                    .focus(|style| {
-                        style
-                            .border_2()
-                            .border_color(theme::swatch(palette::FOCUS_RING))
-                    })
-                    .debug_selector(|| "desktop.certificate.reject".to_owned())
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.focus);
-                        this.answer_certificate(false, cx);
-                    })),
-                )
-                .child(
-                    components::compact_button(
-                        strings.desktop_certificate_trust,
-                        Variant::Primary,
-                        metrics,
-                    )
-                    .id(SharedString::from("desktop.certificate.trust"))
-                    .track_focus(&self.certificate_trust_focus)
-                    .focus(|style| {
-                        style
-                            .border_2()
-                            .border_color(theme::swatch(palette::FOCUS_RING))
-                    })
-                    .debug_selector(|| "desktop.certificate.trust".to_owned())
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.focus);
-                        this.answer_certificate(true, cx);
-                    })),
-                ),
-        )
     }
 }
 
@@ -4694,19 +4390,8 @@ impl Render for DesktopPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px(metrics.scale(spacing::LOOSE))
-                    .child(
-                        div()
-                            .id("desktop.certificate.scroll")
-                            .min_h_0()
-                            .max_h_full()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .child(components::status_card_slot(card, metrics)),
-                    ),
+                    .p(metrics.space(spacing::LOOSE))
+                    .child(card),
                 CursorStyle::Arrow,
             ));
         }
@@ -5876,11 +5561,173 @@ mod tile_tests {
     }
 
     #[gpui::test]
-    async fn t5_a2_p2_narrow_720x480_desktop_controls_fit_without_clipping(
+    async fn desktop_failure_details_are_bounded_redacted_and_cleared_on_retry(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let reason = format!(
+            "rdp://alice:secret@example.com pwd=example {}",
+            "server refused credentials ".repeat(100)
+        );
+        let (link, _) = crate::app::desktop::scripted::ScriptedLink::new(vec![LinkEvent::State {
+            state: LinkState::Failed(LinkFailure::Authentication),
+            failure: LinkFailure::Authentication,
+            detail: 0,
+            reason,
+        }]);
+        let (pane, vcx) = cx.add_window_view(|_window, cx| {
+            DesktopPane::with_link(
+                test_target(),
+                Box::new(link),
+                Locale::Chinese,
+                test_trust_store(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(gpui::size(px(1120.), px(720.)));
+        vcx.update(|window, app| {
+            pane.update(app, |pane, cx| {
+                let _ = pane.pump_once(cx);
+                window.focus(&pane.focus);
+            });
+        });
+        vcx.refresh().unwrap();
+        vcx.run_until_parked();
+        let action = vcx.debug_bounds("desktop.status.reconnect").unwrap();
+        let card = vcx.debug_bounds("desktop.status").unwrap();
+        let body = vcx.debug_bounds("desktop.body").unwrap();
+        assert!(card.top() >= body.top() && card.bottom() <= body.bottom());
+        assert!(
+            action.bottom() <= card.bottom()
+                && action.top()
+                    >= vcx
+                        .debug_bounds("desktop.status.diagnostic")
+                        .unwrap()
+                        .bottom(),
+            "{action:?} / {card:?}"
+        );
+        let copy = vcx.debug_bounds("desktop.status.copy").unwrap();
+        vcx.simulate_click(copy.center(), Modifiers::default());
+        vcx.run_until_parked();
+        let diagnostic = vcx
+            .update(|_, app| app.read_from_clipboard().and_then(|c| c.text()))
+            .unwrap();
+        assert!(diagnostic.contains("server refused credentials"));
+        assert!(!diagnostic.contains("pwd=example"));
+        assert!(!diagnostic.contains("secret"));
+        let (retry, _) = crate::app::desktop::scripted::ScriptedLink::new(vec![]);
+        vcx.update(|_, app| {
+            pane.update(app, |pane, cx| {
+                pane.attach(Box::new(retry), cx);
+                assert_eq!(pane.layer_reason(), None);
+                assert_eq!(pane.last_failure, None);
+                assert_eq!(pane.failed_stage, None);
+                pane.cancel_connect(cx);
+            })
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("desktop.status.copy").is_none());
+    }
+
+    #[gpui::test]
+    async fn certificate_actions_stay_visible_and_copy_preserves_the_full_fingerprint(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for (locale, changed) in [(Locale::English, false), (Locale::Chinese, true)] {
+            let fingerprint = (0..32)
+                .map(|n| format!("{n:02X}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            let prior = (32..64)
+                .map(|n| format!("{n:02X}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            let events = vec![LinkEvent::Certificate {
+                request_id: 42,
+                host: "rdp.example.com".into(),
+                subject: "CN=rdp.example.com".into(),
+                issuer: if changed {
+                    "OU=regional certificate authority, ".repeat(60)
+                } else {
+                    "CN=Root CA".into()
+                },
+                fingerprint: fingerprint.clone(),
+                flags: 0,
+            }];
+            let (link, log) = crate::app::desktop::scripted::ScriptedLink::new(events);
+            let (pane, vcx) = cx.add_window_view(|_window, cx| {
+                DesktopPane::with_link(
+                    test_target(),
+                    Box::new(link),
+                    locale,
+                    test_trust_store(),
+                    cx,
+                )
+            });
+            vcx.simulate_resize(gpui::size(px(1120.), px(720.)));
+            vcx.update(|window, app| {
+                pane.update(app, |pane, cx| {
+                    if changed {
+                        pane.previous_pin = Some(prior.clone());
+                    }
+                    let _ = pane.pump_once(cx);
+                    window.focus(&pane.focus);
+                });
+            });
+            vcx.refresh().unwrap();
+            vcx.run_until_parked();
+            let card = vcx.debug_bounds("desktop.certificate").unwrap();
+            let viewport = vcx.debug_bounds("desktop.body").unwrap();
+            assert!(card.top() >= viewport.top() && card.bottom() <= viewport.bottom());
+            let details = vcx.debug_bounds("desktop.certificate.scroll").unwrap();
+            let reject = vcx.debug_bounds("desktop.certificate.reject").unwrap();
+            assert!(vcx.debug_bounds("desktop.certificate.changed").is_some() == changed);
+            for id in [
+                "desktop.certificate.trust",
+                "desktop.certificate.reject",
+                "desktop.certificate.remember",
+            ] {
+                let control = vcx.debug_bounds(id).unwrap();
+                assert!(
+                    control.top() >= details.bottom() && control.bottom() < card.bottom(),
+                    "{id}: {control:?} / {details:?} / {card:?}"
+                );
+            }
+            for (selector, value) in [
+                ("desktop.certificate.fingerprint.copy", fingerprint),
+                ("desktop.certificate.previous.copy", prior),
+            ]
+            .into_iter()
+            .take(if changed { 2 } else { 1 })
+            {
+                let button = vcx.debug_bounds(selector).unwrap();
+                assert!(button.top() >= details.top() && button.bottom() <= details.bottom());
+                vcx.simulate_click(button.center(), Modifiers::default());
+                vcx.run_until_parked();
+                assert_eq!(
+                    vcx.update(|_, app| app.read_from_clipboard().and_then(|c| c.text())),
+                    Some(value)
+                );
+                assert!(log.lock().unwrap().answers.is_empty());
+            }
+            if changed {
+                vcx.simulate_keystrokes("end");
+                vcx.run_until_parked();
+                assert!(vcx.update(|_, app| pane.read(app).certificate_scroll.offset().y < px(0.)));
+                assert_eq!(vcx.debug_bounds("desktop.certificate.reject"), Some(reject));
+            }
+            vcx.simulate_click(reject.center(), Modifiers::default());
+            vcx.run_until_parked();
+            assert_eq!(log.lock().unwrap().answers, vec![(42, false)]);
+        }
+    }
+
+    #[gpui::test]
+    async fn remote_desktop_status_and_controls_fit_the_desktop_viewport(
         cx: &mut gpui::TestAppContext,
     ) {
         let mut config =
-            shellune_core::RdpConfig::new("desk-narrow", "rdp.example.com", Some("alice")).unwrap();
+            shellune_core::RdpConfig::new("desk-controls", "rdp.example.com", Some("alice"))
+                .unwrap();
         config.set_audio(true);
         config.set_drive_folder(Some("/tmp/shared-drive")).unwrap();
         let rdp = DesktopTarget::of_record(&shellune_core::ConnectionRecord::Rdp(config)).unwrap();
@@ -5891,9 +5738,8 @@ mod tile_tests {
             DesktopPane::with_link(rdp, Box::new(link), Locale::Chinese, test_trust_store(), cx)
         });
 
-        // 720x480 window with 48px left rail leaves ~672px for the desktop pane.
-        for width in [672.0_f32, 540.0_f32] {
-            vcx.simulate_resize(gpui::size(px(width), px(480.0)));
+        for (width, height) in [(1120.0, 720.0), (1440.0, 900.0)] {
+            vcx.simulate_resize(gpui::size(px(width), px(height)));
             vcx.update(|_window, app| {
                 pane.update(app, |pane, cx| {
                     let _ = pane.pump_once(cx);

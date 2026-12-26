@@ -52,6 +52,10 @@ pub struct TrustEntry {
 }
 
 impl TrustEntry {
+    fn address_key(&self) -> (&str, u16, &str) {
+        (&self.host, self.port, &self.algorithm)
+    }
+
     /// The host name or address the identity belongs to.
     #[must_use]
     pub fn host(&self) -> &str {
@@ -495,28 +499,73 @@ impl HostTrust {
         removed
     }
 
-    /// Copies entries from `other` whose `(host, port, algorithm)` is absent from `self`.
-    /// Existing entries (including differing fingerprints) are never overwritten.
-    /// Returns the number of newly added entries.
-    pub fn merge_missing_from(&mut self, other: &Self) -> usize {
-        let mut added = 0;
-        for entry in &other.entries {
-            if self
-                .entry_for(&entry.host, entry.port, &entry.algorithm)
-                .is_none()
-                && let Ok(key) = HostKey::new(
-                    entry.algorithm.clone(),
-                    entry.fingerprint.clone(),
-                    entry.public_key.clone(),
-                )
-                && self
-                    .accept(&entry.host, entry.port, &key, entry.accepted_unix)
-                    .is_ok()
+    /// Applies the vault's authority to the local list, retaining local-only
+    /// algorithms in their original order. Both libraries have been validated.
+    #[must_use]
+    pub fn with_authority(&self, vault: &Self) -> Self {
+        let covered: HashSet<_> = vault.entries.iter().map(TrustEntry::address_key).collect();
+        let mut combined = Self {
+            version: TRUST_BASE_FORMAT_VERSION,
+            entries: self
+                .entries
+                .iter()
+                .filter(|entry| !covered.contains(&entry.address_key()))
+                .chain(&vault.entries)
+                .cloned()
+                .collect(),
+        };
+        combined.version = combined.effective_version();
+        combined
+    }
+
+    /// Removes all the reviewed records in one pass only if each is still
+    /// identical. A change to one record leaves the entire selection intact.
+    #[must_use]
+    pub fn forget_reviewed<'a>(
+        &mut self,
+        reviewed: impl IntoIterator<Item = &'a TrustEntry>,
+    ) -> bool {
+        let mut expected = HashMap::new();
+        for entry in reviewed {
+            if let Some(previous) = expected.insert(entry.address_key(), entry)
+                && previous != entry
             {
-                added += 1;
+                return false;
             }
         }
-        added
+        if expected.is_empty() {
+            return true;
+        }
+        let matched = self
+            .entries
+            .iter()
+            .filter(|entry| expected.get(&entry.address_key()) == Some(entry))
+            .count();
+        if matched != expected.len() {
+            return false;
+        }
+        self.entries
+            .retain(|entry| !expected.contains_key(&entry.address_key()));
+        self.version = self.effective_version();
+        true
+    }
+
+    /// Copies absent identities from another validated library. A key already
+    /// trusted here always wins, including when the fingerprint differs.
+    pub fn merge_missing_from(&mut self, other: &Self) -> usize {
+        let present: HashSet<_> = self.entries.iter().map(TrustEntry::address_key).collect();
+        let additions: Vec<_> = other
+            .entries
+            .iter()
+            .filter(|entry| !present.contains(&entry.address_key()))
+            .cloned()
+            .collect();
+        let count = additions.len();
+        if count > 0 {
+            self.entries.extend(additions);
+            self.version = self.effective_version();
+        }
+        count
     }
 
     /// Parses an OpenSSH `known_hosts` file and imports non-conflicting entries without
@@ -526,39 +575,90 @@ impl HostTrust {
         text: &str,
         at_unix: u64,
     ) -> KnownHostsImportReport {
+        let preview = self.preview_openssh_known_hosts(text, at_unix);
+        if !preview.additions.is_empty() {
+            self.entries.extend(preview.additions.entries);
+            self.version = self.effective_version();
+        }
+        preview.report
+    }
+
+    /// Classifies the file without changing either library. A preview and a
+    /// direct import share the same decision for each host, including
+    /// duplicates earlier in the same file.
+    #[must_use]
+    pub fn preview_openssh_known_hosts(&self, text: &str, at_unix: u64) -> KnownHostsPreview {
         let parsed = parse_openssh_known_hosts(text);
-        let mut imported = 0;
-        let mut already_trusted = 0;
+        let mut new_indices = Vec::new();
+        let mut duplicate_indices = Vec::new();
         let mut conflicts = Vec::new();
-        for item in &parsed.entries {
-            match self.verdict(&item.host, item.port, &item.key) {
-                TrustVerdict::Trusted => already_trusted += 1,
-                TrustVerdict::Unknown | TrustVerdict::AdditionalAlgorithm { .. } => {
-                    if self
-                        .accept(&item.host, item.port, &item.key, at_unix)
-                        .is_ok()
-                    {
-                        imported += 1;
-                    }
-                }
-                TrustVerdict::Changed { expected } => {
+        // Parsed records already have canonical addresses and validated keys.
+        // Include each accepted line in the index so later duplicates in this
+        // same file follow exactly the same rules as existing trust decisions.
+        let mut seen: HashMap<_, _> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.address_key(), entry.fingerprint()))
+            .collect();
+        let mut additions = Vec::new();
+        for (index, item) in parsed.entries.iter().enumerate() {
+            let address = (item.host.as_str(), item.port, item.key.algorithm.as_str());
+            if let Some(&existing) = seen.get(&address) {
+                if existing == item.key.fingerprint {
+                    duplicate_indices.push(index);
+                } else {
                     conflicts.push(KnownHostImportConflict {
                         line: item.line,
                         host: item.host.clone(),
                         port: item.port,
                         algorithm: item.key.algorithm.clone(),
-                        existing_fingerprint: expected.fingerprint,
+                        existing_fingerprint: existing.to_owned(),
                         presented_fingerprint: item.key.fingerprint.clone(),
                     });
                 }
+                continue;
             }
+            new_indices.push(index);
+            seen.insert(address, &item.key.fingerprint);
+            additions.push(TrustEntry {
+                host: item.host.clone(),
+                port: item.port,
+                algorithm: item.key.algorithm.clone(),
+                fingerprint: item.key.fingerprint.clone(),
+                public_key: item.key.public_key.clone(),
+                accepted_unix: at_unix,
+            });
         }
-        KnownHostsImportReport {
-            parsed,
-            imported,
-            already_trusted,
-            conflicts,
+        let mut additions = Self {
+            version: TRUST_BASE_FORMAT_VERSION,
+            entries: additions,
+        };
+        additions.version = additions.effective_version();
+        KnownHostsPreview {
+            report: KnownHostsImportReport {
+                parsed,
+                imported: new_indices.len(),
+                already_trusted: duplicate_indices.len(),
+                conflicts,
+            },
+            additions,
+            new_indices,
+            duplicate_indices,
         }
+    }
+
+    /// Whether every host, port and algorithm in the other library has a
+    /// corresponding entry here. Different fingerprints still occupy a slot.
+    #[must_use]
+    pub fn covers_addresses(&self, other: &Self) -> bool {
+        if other.is_empty() {
+            return true;
+        }
+        let addresses: HashSet<_> = self.entries.iter().map(TrustEntry::address_key).collect();
+        other
+            .entries
+            .iter()
+            .all(|entry| addresses.contains(&entry.address_key()))
     }
 
     /// Checks the invariants a stored document must satisfy.
@@ -706,6 +806,20 @@ pub struct KnownHostImportConflict {
     pub existing_fingerprint: String,
     /// Different fingerprint presented in the imported file.
     pub presented_fingerprint: String,
+}
+
+/// An OpenSSH file review. Source indices refer to the parsed entries in
+/// the report, where a comma-separated line may yield multiple hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostsPreview {
+    /// The same counts, parsed material and conflicts a direct import returns.
+    pub report: KnownHostsImportReport,
+    /// Only identities that would be added to the library.
+    pub additions: HostTrust,
+    /// Parsed entries for newly trusted identities, in file order.
+    pub new_indices: Vec<usize>,
+    /// Parsed entries for duplicate identities, in file order.
+    pub duplicate_indices: Vec<usize>,
 }
 
 /// Result of importing an OpenSSH `known_hosts` file into a [`HostTrust`].
@@ -1454,6 +1568,72 @@ mod tests {
         assert!(saved_back_v1.contains("\"version\": 1"), "{saved_back_v1}");
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_reviewed_group_is_exact_and_preserves_other_algorithms() {
+        let mut local = HostTrust::new();
+        local
+            .accept("web", 22, &key("ssh-ed25519", 1), 100)
+            .unwrap();
+        local.accept("web", 22, &key("ssh-rsa", 2), 101).unwrap();
+        local.accept("db", 22, &key("ssh-ed25519", 3), 102).unwrap();
+        let mut vault = HostTrust::new();
+        vault
+            .accept("web", 22, &key("ssh-ed25519", 4), 103)
+            .unwrap();
+        let mut effective = local.with_authority(&vault);
+        assert_eq!(effective.entries().len(), 3);
+        assert_eq!(
+            effective.entry_for("web", 22, "ssh-ed25519"),
+            vault.entry("web", 22)
+        );
+        assert_eq!(effective.version(), TRUST_FORMAT_VERSION);
+        let before = effective.clone();
+        assert!(!effective.forget_reviewed([&local.entries()[0], &local.entries()[2]]));
+        assert_eq!(effective, before);
+        assert!(!effective.forget_reviewed([&local.entries()[0], &vault.entries()[0]]));
+        assert_eq!(effective, before);
+        assert!(effective.forget_reviewed([&vault.entries()[0], &local.entries()[2]]));
+        assert_eq!(effective.entries(), &local.entries()[1..2]);
+        assert_eq!(effective.version(), TRUST_BASE_FORMAT_VERSION);
+        assert_eq!(vault.merge_missing_from(&local), 2);
+        assert_eq!(vault.merge_missing_from(&local), 0);
+        assert_eq!(
+            vault.entry("web", 22),
+            before.entry_for("web", 22, "ssh-ed25519")
+        );
+        assert!(vault.validate().is_ok());
+    }
+
+    #[test]
+    fn importing_a_large_list_keeps_the_first_line_on_an_in_file_conflict() {
+        let (first, fingerprint) = wire_public_key("ssh-ed25519", &[7; 32]);
+        let (other, _) = wire_public_key("ssh-ed25519", &[9; 32]);
+        let text = (0..2048)
+            .map(|n| format!("web-{n} ssh-ed25519 {first}\n"))
+            .collect::<String>();
+        let mut trust = HostTrust::new();
+        let mixed = format!("{text}WEB-1 ssh-ed25519 {first}\nweb-1 ssh-ed25519 {other}");
+        let preview = trust.preview_openssh_known_hosts(&mixed, 11);
+        assert!(trust.is_empty());
+        assert_eq!(preview.new_indices.len(), 2048);
+        assert_eq!(preview.duplicate_indices, [2048]);
+        let result = trust.import_openssh_known_hosts(&mixed, 11);
+        assert_eq!(preview.report, result);
+        assert_eq!(preview.additions, trust);
+        assert!(trust.covers_addresses(&preview.additions));
+        assert_eq!(result.imported, 2048);
+        assert_eq!(result.already_trusted, 1);
+        assert_eq!(result.conflicts.len(), 1);
+        assert_eq!(result.conflicts[0].line, 2050);
+        assert_eq!(trust.entry("web-1", 22).unwrap().fingerprint(), fingerprint);
+        assert_eq!(
+            trust.import_openssh_known_hosts(&text, 22).already_trusted,
+            2048
+        );
+        assert_eq!(trust.entry("web-1", 22).unwrap().accepted_unix(), 11);
+        assert!(trust.validate().is_ok());
     }
 
     #[test]

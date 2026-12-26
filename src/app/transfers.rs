@@ -191,8 +191,14 @@ pub(crate) struct DetachedSessionTransfers {
     inband: Option<Box<dyn TransferChannel>>,
     settling: Option<Box<dyn TransferChannel>>,
     pending_settlement: Option<Vec<TransferId>>,
-    overwrite_all: Option<OverwriteChoice>,
+    decisions: Option<HashMap<TransferId, ConflictDecision>>,
     tasks: Vec<(Transfer, Option<Pace>)>,
+}
+
+#[derive(Clone, Copy)]
+enum ConflictDecision {
+    OnConflict(OverwriteChoice),
+    Sent(OverwriteChoice),
 }
 
 /// The transfers of every session this window can move files on.
@@ -209,8 +215,9 @@ pub struct TransferViews {
     pending_settlement: HashMap<SessionId, Vec<TransferId>>,
     /// The speed each running task was last seen moving at.
     paces: HashMap<TransferId, Pace>,
-    /// Batch overwrite decision remembered for a session while active transfers remain.
-    overwrite_all: HashMap<SessionId, OverwriteChoice>,
+    /// A batch choice only covers tasks already queued when it was made. Remembering
+    /// dispatched choices prevents a second click while the worker is replying.
+    decisions: HashMap<SessionId, HashMap<TransferId, ConflictDecision>>,
     /// Whether the capture fixture fixed the pace and no frame may resample it.
     frozen: bool,
     queue: TransferQueue,
@@ -256,7 +263,7 @@ impl TransferViews {
         let inband = self.inband.remove(&session);
         let settling = self.settling.remove(&session);
         let pending_settlement = self.pending_settlement.remove(&session);
-        let overwrite_all = self.overwrite_all.remove(&session);
+        let decisions = self.decisions.remove(&session);
         let tasks_raw: Vec<Transfer> = self.queue.for_session(session).cloned().collect();
         let mut tasks = Vec::with_capacity(tasks_raw.len());
         for task in tasks_raw {
@@ -269,7 +276,7 @@ impl TransferViews {
             && inband.is_none()
             && settling.is_none()
             && pending_settlement.is_none()
-            && overwrite_all.is_none()
+            && decisions.is_none()
             && tasks.is_empty()
         {
             return None;
@@ -279,7 +286,7 @@ impl TransferViews {
             inband,
             settling,
             pending_settlement,
-            overwrite_all,
+            decisions,
             tasks,
         })
     }
@@ -302,8 +309,8 @@ impl TransferViews {
         if let Some(pending) = detached.pending_settlement {
             self.pending_settlement.insert(session, pending);
         }
-        if let Some(choice) = detached.overwrite_all {
-            self.overwrite_all.insert(session, choice);
+        if let Some(choice) = detached.decisions {
+            self.decisions.insert(session, choice);
         }
         for (task, pace) in detached.tasks {
             let id = self.queue.add(task);
@@ -327,21 +334,9 @@ impl TransferViews {
         self.queue.transfers()
     }
 
-    /// Every task, newest first, so newly started transfers appear at the top (R4).
-    pub fn transfers_newest_first(&self) -> impl Iterator<Item = &Transfer> {
-        self.queue.transfers().iter().rev()
-    }
-
     /// Tasks of one session, oldest first, for that session's own list.
     pub fn for_session(&self, session: SessionId) -> impl Iterator<Item = &Transfer> {
         self.queue.for_session(session)
-    }
-
-    /// Tasks of one session, newest first, for that session's transfer strip (R4).
-    pub fn for_session_newest_first(&self, session: SessionId) -> Vec<Transfer> {
-        let mut items: Vec<Transfer> = self.queue.for_session(session).cloned().collect();
-        items.reverse();
-        items
     }
 
     /// One task, by identifier.
@@ -494,7 +489,9 @@ impl TransferViews {
         recursive: bool,
     ) -> Result<TransferId, TransferProblem> {
         let name = file_name(local).ok_or(TransferProblem::SourceNamesNoFile)?;
-        let directory = directory.ok_or(TransferProblem::DirectoryUnknown)?;
+        let directory = directory
+            .filter(|path| !path.trim().is_empty())
+            .ok_or(TransferProblem::DirectoryUnknown)?;
         if !recursive && is_directory(Path::new(local.trim())) {
             return Err(TransferProblem::DirectoryNeedsRecursion);
         }
@@ -598,44 +595,56 @@ impl TransferViews {
         }
     }
 
-    /// Answers the question about an existing target.
-    ///
-    /// Returns whether the answer was delivered. A task that already finished ignores it,
-    /// which is why a stale button cannot change a report.
+    pub fn pending_decision(&self, task: &Transfer) -> Option<OverwriteChoice> {
+        match self.decisions.get(&task.session())?.get(&task.id())? {
+            ConflictDecision::Sent(choice) => Some(*choice),
+            ConflictDecision::OnConflict(_) => None,
+        }
+    }
+
+    /// A decision remains pending until the worker confirms a transition.
     pub fn decide(&mut self, id: TransferId, choice: OverwriteChoice) -> bool {
         let Some(task) = self.queue.get(id) else {
             return false;
         };
-        if !task.state().is_awaiting_overwrite() {
+        if !task.state().is_awaiting_overwrite() || self.pending_decision(task).is_some() {
             return false;
         }
         let session = task.session();
-        self.dispatch(
+        if !self.dispatch(
             session,
             TransferCommand::Decide {
                 transfer: id,
                 choice,
             },
-        )
+        ) {
+            return false;
+        }
+        self.decisions
+            .entry(session)
+            .or_default()
+            .insert(id, ConflictDecision::Sent(choice));
+        true
     }
 
-    /// Applies one overwrite decision to every currently awaiting task of `session` and
-    /// remembers it for subsequent overwrite prompts while that session still has active
-    /// transfers.
+    /// Limit the choice to the tasks that are waiting or could still report a conflict.
     pub fn decide_all(&mut self, session: SessionId, choice: OverwriteChoice) -> usize {
-        let waiting: Vec<TransferId> = self
+        let waiting: Vec<_> = self
             .queue
             .for_session(session)
             .filter(|task| task.state().is_awaiting_overwrite())
             .map(Transfer::id)
             .collect();
-        if self.queue.active_count(session) > 0 {
-            self.overwrite_all.insert(session, choice);
-        }
-        let mut decided = 0;
-        for id in waiting {
-            if self.decide(id, choice) {
-                decided += 1;
+        let decided = waiting
+            .into_iter()
+            .filter(|id| self.decide(*id, choice))
+            .count();
+        if decided > 0 {
+            let decisions = self.decisions.entry(session).or_default();
+            for task in self.queue.for_session(session) {
+                if matches!(task.state(), shellune_core::TransferState::Queued) {
+                    decisions.insert(task.id(), ConflictDecision::OnConflict(choice));
+                }
             }
         }
         decided
@@ -654,13 +663,16 @@ impl TransferViews {
         if !self.queue.cancel(id) {
             return false;
         }
+        if let Some(decisions) = self.decisions.get_mut(&session) {
+            decisions.remove(&id);
+        }
         self.dispatch(session, TransferCommand::Cancel { transfer: id });
         true
     }
 
     /// Stops every active task of one session and forgets any remembered overwrite policy.
     pub fn cancel_all_for_session(&mut self, session: SessionId) -> usize {
-        self.overwrite_all.remove(&session);
+        self.decisions.remove(&session);
         let active: Vec<TransferId> = self
             .queue
             .for_session(session)
@@ -681,6 +693,7 @@ impl TransferViews {
     pub fn failed_count_for_session(&self, session: SessionId) -> usize {
         self.queue
             .for_session(session)
+            .filter(|task| !task.protocol().is_inband())
             .filter(|task| matches!(task.state(), shellune_core::TransferState::Failed { .. }))
             .count()
     }
@@ -725,37 +738,34 @@ impl TransferViews {
 
     /// Pauses an active resumable SFTP transfer, sending [`TransferCommand::Pause`] (R9).
     pub fn pause(&mut self, id: TransferId) -> bool {
-        let Some((session, resumable)) = self
-            .queue
-            .get(id)
-            .map(|task| (task.session(), task.protocol().resumes()))
-        else {
+        let Some(task) = self.queue.get(id) else {
             return false;
         };
-        if !resumable {
-            return false;
-        }
-        if !self.queue.pause(id) {
+        if !task.protocol().resumes()
+            || !matches!(
+                task.state(),
+                shellune_core::TransferState::Running { .. } | shellune_core::TransferState::Queued
+            )
+            || !self.dispatch(task.session(), TransferCommand::Pause { transfer: id })
+        {
             return false;
         }
         self.paces.remove(&id);
-        self.dispatch(session, TransferCommand::Pause { transfer: id });
-        true
+        self.queue.pause(id)
     }
 
-    /// Resumes a paused SFTP transfer, sending [`TransferCommand::Resume`] (R9).
+    /// Resume only after the connection accepts the command.
     pub fn resume_paused(&mut self, id: TransferId) -> bool {
-        let Some(session) = self.queue.get(id).map(Transfer::session) else {
+        let Some(task) = self.queue.get(id) else {
             return false;
         };
-        if !self.can_transfer(session) {
+        if !matches!(task.state(), shellune_core::TransferState::Paused { .. })
+            || !self.can_transfer(task.session())
+            || !self.dispatch(task.session(), TransferCommand::Resume { transfer: id })
+        {
             return false;
         }
-        if !self.queue.resume(id) {
-            return false;
-        }
-        self.dispatch(session, TransferCommand::Resume { transfer: id });
-        true
+        self.queue.resume(id)
     }
 
     /// Starts a new attempt for every failed task of one session.
@@ -852,22 +862,21 @@ impl TransferViews {
             let awaiting = matches!(event.update, TransferUpdate::TargetExists { .. });
             if self.queue.apply(&event).is_some() {
                 changed = true;
-                if awaiting
-                    && let Some((session, choice)) =
-                        self.queue.get(event.transfer).and_then(|task| {
-                            self.overwrite_all
-                                .get(&task.session())
-                                .copied()
-                                .map(|choice| (task.session(), choice))
-                        })
+                if !self.decisions.is_empty()
+                    && let Some(task) = self.queue.get(event.transfer)
+                    && let Some(decisions) = self.decisions.get_mut(&task.session())
                 {
-                    self.dispatch(
-                        session,
-                        TransferCommand::Decide {
-                            transfer: event.transfer,
-                            choice,
-                        },
-                    );
+                    if !task.is_active()
+                        || matches!(task.state(), shellune_core::TransferState::Running { .. })
+                    {
+                        decisions.remove(&event.transfer);
+                    } else if awaiting
+                        && let Some(ConflictDecision::OnConflict(choice)) =
+                            decisions.get(&event.transfer).copied()
+                    {
+                        decisions.remove(&event.transfer);
+                        self.decide(event.transfer, choice);
+                    }
                 }
             }
         }
@@ -895,8 +904,7 @@ impl TransferViews {
             self.pending_settlement.remove(&session);
             self.settling.remove(&session);
         }
-        self.overwrite_all
-            .retain(|session, _| self.queue.active_count(*session) > 0);
+        self.decisions.retain(|_, decisions| !decisions.is_empty());
         self.sample(Instant::now());
         changed
     }
@@ -1000,6 +1008,39 @@ impl TransferViews {
     /// the measurement needs; the row a shot draws is therefore the row this build would
     /// draw from a worker that kept reporting (R2, R6).
     #[cfg(feature = "ui-capture")]
+    pub fn seed_history_for_capture(&mut self, session: SessionId, conflict: bool) {
+        for i in 0..24 {
+            let task = Transfer::queued(
+                session,
+                TransferDirection::Download,
+                format!("/var/log/nginx/access-2026-11-{:02}.log.gz", i + 1),
+                format!("/Users/demo/Downloads/access-2026-11-{:02}.log.gz", i + 1),
+            );
+            let id = self.queue.add(task);
+            self.queue
+                .apply(&TransferEvent::started(id))
+                .expect("start fixture");
+            self.queue
+                .apply(&TransferEvent {
+                    transfer: id,
+                    update: TransferUpdate::Completed { bytes: 4_218_227 },
+                })
+                .expect("finish fixture");
+        }
+        if conflict {
+            let id = self.queue.add(Transfer::queued(
+                session,
+                TransferDirection::Upload,
+                "/Users/demo/Downloads/deployment.production.toml",
+                "/home/deploy/项目 发布/2026-11 版本/config/deployment.production.toml",
+            ));
+            self.queue
+                .apply(&TransferEvent::target_exists(id, Some(4972)))
+                .expect("conflict fixture");
+        }
+    }
+
+    #[cfg(feature = "ui-capture")]
     pub fn seed_measured_for_capture(
         &mut self,
         task: Transfer,
@@ -1097,7 +1138,7 @@ impl TransferViews {
     /// flushed prefix; that report replaces the checkpoint, and it is not dropped with
     /// the link.
     pub fn session_lost(&mut self, session: SessionId, failure: TransferFailure) -> bool {
-        self.overwrite_all.remove(&session);
+        self.decisions.remove(&session);
         let failed = self.queue.fail_session(session, failure);
         // The worker can still be settling the prefix it flushed after the last
         // checkpoint. The link stays until that report arrives.
@@ -1130,7 +1171,7 @@ impl TransferViews {
     }
 
     fn end_session(&mut self, session: SessionId, pane_closed: bool) -> usize {
-        self.overwrite_all.remove(&session);
+        self.decisions.remove(&session);
         let cancelled = self.queue.cancel_session(session);
         for id in &cancelled {
             self.dispatch(session, TransferCommand::Cancel { transfer: *id });
@@ -1353,6 +1394,10 @@ mod tests {
         assert_eq!(
             views.upload(session, "C:/work/", None),
             Err(TransferProblem::SourceNamesNoFile)
+        );
+        assert_eq!(
+            views.upload(session, "C:/work/report.txt", Some("  ")),
+            Err(TransferProblem::DirectoryUnknown)
         );
         assert_eq!(
             views.upload(session, "C:/work/report.txt", None),
@@ -1992,6 +2037,69 @@ mod tests {
     }
 
     #[test]
+    fn refusing_a_pause_or_resume_does_not_change_the_reported_job_state() {
+        let session = SessionId::new();
+        let link = FakeChannel::accepting();
+        let mut views = views(session, link.clone());
+        let id = views.upload(session, "/tmp/a", Some("/srv")).unwrap();
+        link.push(TransferEvent::progress(id, 38, Some(84)));
+        views.pump();
+        let running = views.get(id).unwrap().state().clone();
+        link.0.lock().unwrap().accepting = false;
+        assert!(!views.pause(id));
+        assert_eq!(views.get(id).unwrap().state(), &running);
+        link.0.lock().unwrap().accepting = true;
+        assert!(views.pause(id));
+        let paused = views.get(id).unwrap().state().clone();
+        link.0.lock().unwrap().accepting = false;
+        assert!(!views.resume_paused(id));
+        assert_eq!(views.get(id).unwrap().state(), &paused);
+    }
+
+    #[test]
+    fn a_batch_decision_survives_a_window_move_but_excludes_later_jobs_and_double_clicks() {
+        let session = SessionId::new();
+        let link = FakeChannel::accepting();
+        let mut original = views(session, link.clone());
+        let first = original.upload(session, "/tmp/a", Some("/srv")).unwrap();
+        let second = original.upload(session, "/tmp/b", Some("/srv")).unwrap();
+        link.push(TransferEvent::target_exists(first, Some(12)));
+        original.pump();
+        assert_eq!(original.decide_all(session, OverwriteChoice::Replace), 1);
+        assert!(!original.decide(first, OverwriteChoice::KeepExisting));
+        let later = original.upload(session, "/tmp/c", Some("/srv")).unwrap();
+        let mut moved = TransferViews::new();
+        moved.insert_session(session, original.take_session(session).unwrap());
+        link.push(TransferEvent::target_exists(first, Some(12)));
+        link.push(TransferEvent::target_exists(second, Some(34)));
+        link.push(TransferEvent::target_exists(later, Some(56)));
+        moved.pump();
+        let sent: Vec<_> = link
+            .commands()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                TransferCommand::Decide { transfer, choice } => Some((transfer, choice)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                (first, OverwriteChoice::Replace),
+                (second, OverwriteChoice::Replace)
+            ]
+        );
+        assert_eq!(moved.pending_decision(moved.get(later).unwrap()), None);
+        assert!(moved.decide(later, OverwriteChoice::KeepExisting));
+        link.push(TransferEvent {
+            transfer: first,
+            update: TransferUpdate::OverwriteConfirmed,
+        });
+        moved.pump();
+        assert_eq!(moved.pending_decision(moved.get(first).unwrap()), None);
+    }
+
+    #[test]
     fn cancel_all_and_retry_failed_act_only_on_one_session() {
         let session_a = SessionId::new();
         let session_b = SessionId::new();
@@ -2066,14 +2174,22 @@ mod tests {
             .upload(session, "/tmp/third.txt", Some("/srv"))
             .expect("third");
 
-        let newest_all: Vec<TransferId> =
-            views.transfers_newest_first().map(Transfer::id).collect();
+        let mut workspace = crate::app::workspace::Workspace::new();
+        workspace.sync_transfers(views.transfers());
+        let newest_all: Vec<TransferId> = workspace
+            .transfers()
+            .items()
+            .iter()
+            .map(Transfer::id)
+            .collect();
         assert_eq!(newest_all, vec![third, second, first]);
 
-        let newest_session: Vec<TransferId> = views
-            .for_session_newest_first(session)
-            .into_iter()
-            .map(|t| t.id())
+        let newest_session: Vec<TransferId> = workspace
+            .transfers()
+            .items()
+            .iter()
+            .filter(|t| t.session() == session)
+            .map(Transfer::id)
             .collect();
         assert_eq!(newest_session, vec![third, second, first]);
 

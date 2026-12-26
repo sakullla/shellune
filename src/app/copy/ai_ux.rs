@@ -71,24 +71,93 @@ locale_table! {
         find_bar_next: "Next match (Enter)", "下一个匹配（Enter）";
         /// Live status while the model is streaming arguments for a tool call.
         tool_preparing: "Preparing {tool} ({size})…", "正在生成 {tool}（{size}）…";
-        /// Live step counter badge during multi-step assistant tool loops.
-        tool_step_badge: "Step {step}/{max}", "步骤 {step}/{max}";
-        /// Tooltip detail showing latest turn context size alongside cumulative session usage.
-        usage_latest_hint: "Latest turn context: {in_latest} in / {out_latest} out · Session cumulative: {detail}",
-            "最近一轮上下文：输入 {in_latest} / 输出 {out_latest} · 会话累计：{detail}";
+        /// Tool round trips are separate from the number of individual calls.
+        tool_step_badge: "Tool rounds {step}/{max}", "工具轮次 {step}/{max}";
+        tool_calls: "{count} tool calls", "{count} 次工具调用";
+        tool_steps: "{count} tool steps", "{count} 个工具步骤";
+        tool_one_step: "1 tool step", "1 个工具步骤";
+        command_may_run: "The command may still be running. Check the terminal before retrying.", "命令可能仍在运行，重试前请先检查终端。";
+        tool_read_metrics: "Read resource usage", "读取资源用量";
+        tool_read_processes: "Inspect processes", "查看进程";
+        tool_read_runtime: "Inspect services and containers", "查看服务与容器";
+        tool_ended: "No result", "未收到结果";
+        tool_unknown: "Unknown status", "状态未知";
+        tool_submitted: "Submitted", "已提交";
+        tool_wait_timeout: "Wait timed out", "等待超时";
+        tool_wait_stopped: "Stopped waiting", "已停止等待";
+        tool_status_total: "{count} × {state}", "{count} 次{state}";
+        tool_details: "View tool activity", "查看调用记录";
+        tool_hide_details: "Collapse tool activity", "收起调用记录";
+        /// Chat controls affect this conversation. Server permissions remain in Settings.
+        mcp_manage: "Manage servers", "管理服务";
+        mcp_chat_scope: "Use in this chat", "在本对话中使用";
+        mcp_pure_chat: "Pure Chat uses no tools. Switch to Assistant to use the selected servers.", "纯聊天不会调用工具。切换到排障助手后才会使用选中的服务。";
+        mcp_disabled: "Disabled in Settings", "已在设置中停用";
+        mcp_tools_ready: "{active} of {total} tools allowed", "已允许 {active} / {total} 个工具";
+        mcp_one_ready: "1 tool allowed", "已允许 1 个工具";
+        mcp_no_tools: "No tools available", "暂无可用工具";
+        mcp_none_enabled: "No tools enabled for this chat", "当前对话没有可用的外部工具";
+        mcp_issues: "Needs attention · {count}", "{count} 个服务需处理";
+        /// The current prompt and recent history consume part of the model window.
+        usage_title: "Context and usage", "上下文与用量";
+        usage_window: "Estimated context", "预计上下文占用";
+        usage_window_live: "Current request", "当前请求占用";
+        usage_tokens: "{used} of {limit} tokens", "{used} / {limit} tokens";
+        usage_session: "Conversation usage", "对话累计用量";
+        usage_partial: "Only replies with reported usage are included.", "仅统计服务商返回用量的回复。";
+        usage_compact_effect: "The first {count} messages will be sent to the model and replaced by a summary.", "将把最早的 {count} 条消息发送给模型，生成摘要并替换这些消息。";
+        usage_details: "View context and usage", "查看上下文与用量";
+        drafting: "Draft kept here. Send it once the reply finishes.", "草稿已保留，回复结束后可发送。";
+        drafting_compact: "Send after reply", "回复结束后可发送";
+        /// The most recent provider report can predate the last visible answer.
+        usage_latest_hint: "Latest report, all rounds: {in_latest} in / {out_latest} out · Reported total: {detail}",
+            "最近有记录的回复各轮合计：输入 {in_latest} / 输出 {out_latest} · 已报告总量：{detail}";
         /// Subtle divider shown in long threads where older messages are outside the sent context window.
         history_cutoff_hint: "Earlier messages above stay local · Last {limit} messages are sent as context",
             "以上更早消息仅保留在本地 · 发送时附带最近 {limit} 条作为上下文";
+        loading_file: "Reading {name}", "正在读取 {name}";
+        wait_files: "Wait for files to load or remove them before sending.", "请等待文件读取完成，或移除后发送。";
+        attachment_failed: "Could not attach file", "无法添加附件";
+        attachment_updated: "Updated attachment with the latest file", "已用最新文件更新附件";
+        attachment_stale: "The conversation or connection changed. The file was not attached.", "对话或连接已变化，文件未加入消息。";
+        attachment_missing: "This file is unavailable. Refresh the folder and try again.", "该文件已不可用，请刷新目录后重试。";
+        attach_search: "Search notes, commands and files", "搜索笔记、命令和文件";
+        attach_local: "Choose local files…", "选取本地文件…";
+        attach_local_tip: "Text files up to 256 KiB each", "单个文本文件不超过 256 KiB";
+        attach_local_query: "file local computer upload", "文件 本地 电脑 上传";
+        attach_selection_empty: "Select text first", "请先选择终端文本";
+        attach_catalog_stale: "This list is out of date. Reopen it and choose again.", "列表已变化，请重新打开后选择。";
         /// Tooltip and name of the button that removes one attached context chip.
         chip_remove: "Remove {name}", "移除 {name}";
         /// Tooltip and name of the button that closes a chip's preview.
         chip_preview_close: "Close preview", "关闭预览";
+        chip_body: "Content", "正文";
+        chip_prompt: "Sent text", "发送格式";
+        chip_show_prompt: "Check the exact text sent for this attachment", "核对这个附件实际发送的完整文本";
+        chip_summary: "{count} attached · Select to review", "已附加 {count} 项 · 点击预览";
+        chip_originals: "{count} with redaction off", "{count} 项未开启脱敏";
+        chip_unavailable: "Preview unavailable", "无法预览";
+        chip_empty: "Empty content", "内容为空";
+        chip_clipped: "Truncated", "已截断";
+        chip_local: "Local", "本地";
+        chip_exit: "Exit {code}", "退出码 {code}";
+        chip_selection: "Selection", "终端选区";
+        chip_recent: "{source} · {lines} lines", "{source} · {lines} 行";
+        chip_output: "Recent output", "最近输出";
+        chip_host: "Host", "主机";
+        chip_monitor: "Monitor", "监控";
+        chip_file: "File", "文件";
+        chip_command: "Command", "命令";
+        chip_snippet: "Snippet", "快捷命令";
+        chip_note: "Note", "笔记";
         /// Tooltip and name of the button copying a tool call's input.
         tool_copy_input: "Copy input", "复制输入";
         /// Tooltip and name of the button copying a tool call's result.
         tool_copy_result: "Copy result", "复制结果";
         /// Retries what a storage banner is about: reading or saving the file again.
         storage_retry: "Retry", "重试";
+        history_unsaved: "Chat history has unsaved changes. Retry before closing Shellune.", "对话记录尚未保存，关闭 Shellune 前请重试。";
+        history_cleared_one: "Messages cleared from this chat", "已清空当前对话的消息";
         /// Opens the AI provider settings from a banner.
         open_settings: "Open settings", "打开设置";
         /// The model trigger's tooltip on a narrow composer: the model, then the token count.
@@ -120,7 +189,24 @@ locale_table! {
         /// Conversation list heading: anything older.
         history_earlier: "Earlier", "更早";
         /// The line under the empty conversation list.
-        sidebar_empty_hint: "Start one and it is kept here.", "新建一个对话，它会保存在这里。";
+        sidebar_empty_hint: "Conversations appear here after you send a message.", "发送消息后，对话会显示在这里。";
+        history_clear: "Clear search", "清空搜索";
+        history_reset: "Show all conversations", "查看全部对话";
+        history_in_scope: "No conversations in this group", "此范围内暂无对话";
+        history_count: "{count} results", "{count} 个结果";
+        history_one: "1 result", "1 个结果";
+        history_keys: "↑ ↓ Select · Enter Open", "↑ ↓ 选择 · 回车打开";
+        history_body_match: "Message {index}", "第 {index} 条消息";
+        history_sending: "Replying…", "正在回复…";
+        history_ask: "Needs approval", "等待审批";
+        history_one_message: "1 message", "1 条消息";
+        history_legacy: "Saved chat", "已保存对话";
+        history_replace: "Regenerating will replace this reply and remove the next {count} messages.", "重新生成会替换这条回复，并删除之后的 {count} 条消息。";
+        history_replace_one: "Regenerating will replace this reply and remove the next message.", "重新生成会替换这条回复，并删除之后的 1 条消息。";
+        history_regenerate: "Replace reply", "替换回复";
+        history_regenerate_hint: "Regenerate from here…", "从这里重新生成…";
+        history_stop_clear: "Stop and clear", "停止并清空";
+        history_stop_clear_prompt: "Stop this reply and clear all messages in this chat? This cannot be undone.", "停止当前回复并清空这段对话中的所有消息？此操作无法撤销。";
         /// Tooltip of the All filter.
         scope_all_hint: "All: every saved conversation", "全部：所有已保存的对话";
         /// Tooltip of the Global filter.

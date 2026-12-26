@@ -13,10 +13,16 @@ re-run the check each one names before accepting the upgrade.
 | Desktop image tiles | `src/window.rs`, `src/platform/windows/shaders.hlsl`, `src/platform/mac/shaders.metal` | adjoining desktop tiles share physical pixel edges and enlarged cursors sample only their own atlas image |
 | Remote desktop frames and cursors | `src/assets.rs`, `src/platform/mac/{bitmap_cursor,metal_atlas,platform}.rs` | immutable shared BGRA tiles, retirement of replaced atlas keys, and hit-tested native AppKit bitmap cursors |
 | Frame readback | `src/platform.rs`, `src/window.rs`, `src/platform/windows/{window,directx_renderer}.rs` | the capture tool reads the frame a hidden window rendered |
+| Offscreen Metal rendering | `Cargo.toml`, `src/{app,platform,window}.rs`, `src/platform/mac/{platform,window,metal_renderer}.rs` | the opt-in `offscreen` feature lets the capture tool render a hidden macOS window without presenting or activating it |
+| Scoped focus traversal | `src/{window,tab_stop,elements/div}.rs` | Tab and Shift-Tab stay inside the active dialog or popover and reveal controls as focus moves |
+| Current-frame test bounds | `src/window.rs` | clearing a recycled test frame removes the bounds of controls that have disappeared |
+| Open dialog test support | `src/{app/test_context,platform/test/platform}.rs` | GPUI tests can select one or more files or cancel an open dialog and check the original options |
+| Dynamic test selectors | `src/app/test_context.rs` | `debug_bounds` borrows a selector for the lookup so list and message tests need no leaked strings |
 | Initial window background | `src/platform.rs`, `src/platform/windows/window.rs` | a light window does not open on a black flash |
 | Clipboard images and mixed items | `src/platform.rs`, `src/platform/windows/{clipboard,dib}.rs`, `src/platform/windows.rs`, `src/platform/linux/x11/{client,clipboard}.rs`, `src/platform/linux/wayland/clipboard.rs`, `src/platform/mac/platform.rs` | remote-desktop clipboard: screenshots and text-plus-image copies; macOS and Windows expose the pasteboard change count so an unchanged image need not be read again |
-| Truncated text measure cache | `src/elements/text.rs` | a truncated line draws its "…" instead of a cut letter |
+| Truncated text measure cache and line wrapping | `src/elements/text.rs`, `src/text_system/{line_layout,line_wrapper}.rs` | a truncated line draws its "…" at a glyph boundary |
 | Scroll chaining | `src/elements/div.rs` | the innermost scroll container that can still move takes the wheel and stops it; one at its end passes it on, so a list inside a scrolling dialog no longer turns both |
+| Initial scroll target | `src/elements/div.rs` | resolve child scroll requests using the current frame's bounds and overflow axes before clamping the offset. Check with `template_focus_follows_the_last_required_field_and_its_preview_line` |
 | Unchanged window title | `src/platform/mac/window.rs` | `set_title` returns early when the title is the one the window already has, so a repeated title does not relayout the title bar and reset the mouse pointer |
 | Cursor readback for tests | `src/window.rs` | `Window::cursor_style_for_test` (test-support only) reads the cursor the drawn frame asks for under the mouse, since test windows are never hovered and never set the platform cursor. Check: the terminal pointer tests in `src/app/tests.rs` |
 | Window button visibility | `src/platform.rs`, `src/window.rs`, `src/platform/mac/window.rs` | `Window::set_window_buttons_hidden` hides or shows the macOS traffic lights so focus mode can give the session the top of the window; a no-op elsewhere. Check: enter and leave focus mode on macOS, the buttons disappear and return |
@@ -36,9 +42,33 @@ neutral API:
 - `src/platform/windows/directx_renderer.rs`: copies the swap-chain back buffer to a
   staging texture and returns tightly packed RGB.
 
-No drawing, layout, input or platform lifecycle behaviour is changed; other
-platforms keep the default `None`. Check after re-applying: the hidden-window capture
-probe.
+Other platforms keep the default `None` for this API. Check the hidden-window
+capture probe after re-applying.
+
+### Offscreen Metal rendering
+
+Shellune's `ui-capture` feature enables GPUI's `offscreen` feature. On macOS,
+`Application::offscreen` runs the event loop without requesting Dock activation.
+`Window::draw_offscreen` advances frame callbacks and layout for a hidden window.
+`Window::capture_offscreen` reuses the Metal renderer's normal drawing path with
+a separate BGRA texture. It waits for the command buffer and reads back RGB,
+synchronising managed memory on discrete GPUs. Visible windows reject this path.
+
+On a Mac with Metal, run
+`cargo run --features ui-capture -- --ui-capture --language zh --theme light --only home-hosts --out target/capture-check`
+and inspect the PNG and manifest. A normal launch must still present to a drawable.
+
+### Scoped focus traversal and current-frame bounds
+
+`Window::cycle_focus_within` walks the rendered tab order in either direction,
+wraps within the supplied focus scope and returns the chosen control's bounds.
+Divs record bounds at insertion and the tab stop map preserves them when
+replaying cached elements. The caller can scroll the focused control into view.
+Separately, `Frame::clear` clears the selector bounds in test builds so a closed
+popover cannot reappear in a query two frames later.
+
+Check dialog traversal, scrolling and dismissal with
+`cargo test -p shellune --bin shellune --all-features -- host_dialog_ux ai_ux`.
 
 ### Initial window background
 
@@ -75,13 +105,17 @@ the middle of a number).
   measured at a second width, the whole text was cut with the runs of the first cut:
   on Windows a run then ended inside a character and DirectWrite's layout panicked
   ("end byte index 3 is not a char boundary; it is inside '台'" on the Chinese home
-  page at 860x640). The test platform's text system ignores runs, so this half is
-  checked by the capture: `shellune --ui-capture --only home-narrow` must finish.
+  page). The test platform's text system ignores runs, so also run
+  `shellune --ui-capture --language zh --only home-hosts,ai-history-grouped`.
+- For a paragraph with both `line_clamp` and `text_ellipsis`, word wrapping can
+  leave considerable space unused on the first line. The last visible line then
+  ended mid-glyph. `truncate_wrapped_line` uses the painter's wrap boundaries
+  and reserves room for the suffix at the end of that line. This applies to
+  history titles and toast previews. Unclamped text keeps the original path.
 
-Wrapping text and text without `text_overflow` are measured as before (their
-truncate width is always `None`). Check after re-applying:
-`cargo test -p shellune --bin shellune cut_words_in_rows_banners_and_sidebars_end_in_a_drawn_ellipsis`,
-which reads the shaped line back and fails without the patch.
+After re-applying, run
+`cargo test -p shellune --bin shellune -- cut_words_in_rows_banners_and_sidebars_end_in_a_drawn_ellipsis history_keyboard_navigation`.
+Both tests read the shaped text back.
 
 ### Clipboard images and mixed items
 

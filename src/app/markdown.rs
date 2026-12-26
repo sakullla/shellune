@@ -68,7 +68,7 @@ const TABLE_COLUMN_MIN_WIDTH: f32 = 72.0;
 const TABLE_COLUMN_MIN_CAP: f32 = 220.0;
 
 /// The most a column's natural width (all of its longest cell on one line) asks for
-/// as its starting width, before zoom; room beyond it is shared out evenly.
+/// as its starting width before sharing the available space.
 const TABLE_COLUMN_NATURAL_CAP: f32 = 320.0;
 
 /// How many CJK characters a column keeps on one line at its least width: Chinese
@@ -81,8 +81,11 @@ const TABLE_WIDE_CHAR_EM: f32 = 1.0;
 /// Estimated advance of any other character, as a share of the font size.
 const TABLE_NARROW_CHAR_EM: f32 = 0.6;
 
+/// Keep dense tables between the surrounding body and the smaller metadata.
+const TABLE_FONT_SIZE: f32 = (type_scale::BODY + type_scale::CAPTION) / 2.0;
+
 /// How much wider the semibold header text is estimated to run than body text.
-const TABLE_HEADER_WEIGHT: f32 = 1.06;
+const TABLE_HEADER_WEIGHT: f32 = 1.05;
 
 /// Translucent accent fill opacity for partial Markdown text selections.
 const SELECTION_FILL_ALPHA: f32 = 0.28;
@@ -460,6 +463,15 @@ pub type TaskToggleHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Called when a user secondary-clicks a safe Markdown link to copy its URL.
 pub type LinkCopyHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
+#[derive(Clone, Copy)]
+pub enum TableAction {
+    Copy,
+    Expand,
+}
+
+pub type TableHandler =
+    Rc<dyn Fn(TableAction, std::sync::Arc<str>, SharedString, &mut Window, &mut App)>;
+
 /// Called with a code block's index when its More button is pressed (R8).
 pub type CodeMoreHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
@@ -663,12 +675,19 @@ pub struct MarkdownOptions {
     pub on_toggle_task: Option<TaskToggleHandler>,
     /// Optional callback for secondary-click copying a safe Markdown link URL.
     pub on_copy_link: Option<LinkCopyHandler>,
+    /// Table actions in a document, omitted inside the expanded table itself.
+    pub on_table: Option<TableHandler>,
+    /// An expanded table keeps the column headings visible and scrolls independently.
+    pub expanded_table: Option<ExpandedTable>,
     /// Optional heading layout anchor tracker for clickable outline navigation (R5).
     pub heading_anchors: Option<MarkdownHeadingAnchors>,
     /// Optional case-insensitive find query highlighted across rendered text (R5).
     pub find_query: Option<SharedString>,
     /// Optional 0-based global match index highlighted as the active find match (R5).
     pub active_find_index: Option<usize>,
+    /// Supplied only when the user requests a jump. Passive highlighting
+    /// never overrides a manual scroll.
+    find_scroll: Option<ScrollHandle>,
     /// The labelled code toolbar of an AI reply; `None` draws the icon toolbar (R8).
     pub labeled_code: Option<LabeledCodeToolbar>,
     /// Whether code blocks offer only Copy: a reply still being written can be copied,
@@ -687,9 +706,12 @@ impl MarkdownOptions {
             copied_key: None,
             on_toggle_task: None,
             on_copy_link: None,
+            on_table: None,
+            expanded_table: None,
             heading_anchors: None,
             find_query: None,
             active_find_index: None,
+            find_scroll: None,
             labeled_code: None,
             copy_only_code: false,
         }
@@ -745,10 +767,24 @@ impl MarkdownOptions {
         self
     }
 
+    #[must_use]
+    pub fn with_table_actions(mut self, handler: TableHandler) -> Self {
+        self.on_table = Some(handler);
+        self
+    }
+
     /// Records heading vertical offsets in `anchors` for clickable outline jumps (R5).
     #[must_use]
     pub fn with_heading_anchors(mut self, anchors: MarkdownHeadingAnchors) -> Self {
         self.heading_anchors = Some(anchors);
+        self
+    }
+
+    /// Reveal the active match after the document and any nested table or
+    /// code scroller have laid out at their final widths.
+    #[must_use]
+    pub fn with_find_scroll(mut self, scroll: ScrollHandle) -> Self {
+        self.find_scroll = Some(scroll);
         self
     }
 
@@ -992,18 +1028,35 @@ fn text_block(
                 )
         }
         MdBlock::Table {
+            source,
             headers,
             alignments,
             rows,
-        } => table_block(
-            headers,
-            alignments,
-            rows,
-            &block_id,
-            options,
-            metrics,
-            find_cursor,
-        ),
+        } => {
+            let table = table_block(
+                headers,
+                alignments,
+                rows,
+                &block_id,
+                options,
+                metrics,
+                find_cursor,
+            );
+            if let Some(handler) = &options.on_table {
+                let size = table_size(rows.len(), headers.len(), options.locale);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(table)
+                    .child(table_actions(
+                        source, size, &block_id, handler, options, metrics,
+                    ))
+            } else {
+                table
+            }
+        }
         MdBlock::Rule => div()
             .w_full()
             .h(px(components::HAIRLINE_WIDTH))
@@ -1196,6 +1249,7 @@ fn table_char_is_wide(c: char) -> bool {
             | 0xFE30..=0xFE4F
             | 0xFF00..=0xFF60
             | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
             | 0x20000..=0x3FFFD
     )
 }
@@ -1241,7 +1295,7 @@ fn table_cell_ems(text: &str) -> (f32, f32) {
 /// shrinks below so a word or four CJK characters stay on one line, and its natural
 /// width, which the column starts at before room is shared out or taken back.
 ///
-/// Both are estimated from the text and the caption size alone, with no measuring
+/// Both are estimated from the text and the table font size alone, with no measuring
 /// pass, so a table lays out in the frame it is built (ADR-5).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TableColumnWidth {
@@ -1251,6 +1305,26 @@ pub(crate) struct TableColumnWidth {
     pub(crate) natural: Pixels,
 }
 
+/// A single, read-only table. Measure it once when the reader opens.
+#[derive(Clone)]
+pub(crate) struct ExpandedTable {
+    pub columns: Rc<[TableColumnWidth]>,
+    pub horizontal: ScrollHandle,
+    pub vertical: ScrollHandle,
+    pub rows_max_height: Pixels,
+}
+
+impl TableColumnWidth {
+    /// Spare space goes primarily to descriptive columns. Short labels such as
+    /// ranks and priorities stay near their natural width. A table with uniformly
+    /// short values shares the space evenly. Every column grows by at least one
+    /// flex unit so the table fills its viewport, even with just a single column.
+    fn growth(self, metrics: Metrics) -> f32 {
+        let ratio = self.natural / metrics.scale(TABLE_COLUMN_MIN_WIDTH);
+        ratio * ratio
+    }
+}
+
 /// The least and natural width of each of the `col_count` columns of a table.
 pub(crate) fn table_column_widths(
     headers: &[Vec<MdInline>],
@@ -1258,7 +1332,7 @@ pub(crate) fn table_column_widths(
     col_count: usize,
     metrics: Metrics,
 ) -> Vec<TableColumnWidth> {
-    let em = type_scale::CAPTION;
+    let em = TABLE_FONT_SIZE;
     let padding = spacing::TIGHT * 2.0 + 1.0;
     (0..col_count)
         .map(|col| {
@@ -1279,6 +1353,77 @@ pub(crate) fn table_column_widths(
             }
         })
         .collect()
+}
+
+pub fn table_size(rows: usize, cols: usize, locale: Locale) -> String {
+    copy::fill(
+        copy::shared_for(locale).md_table_size,
+        &[("rows", &rows.to_string()), ("cols", &cols.to_string())],
+    )
+}
+
+fn table_actions(
+    source: &std::sync::Arc<str>,
+    size: String,
+    block_id: &SharedString,
+    handler: &TableHandler,
+    options: &MarkdownOptions,
+    metrics: Metrics,
+) -> Div {
+    let words = copy::shared_for(options.locale);
+    let button = |name: &'static str, action, icon, label, tip| {
+        let id = SharedString::from(format!("{block_id}.table.{name}"));
+        let selector = id.clone();
+        let copied = options.copied_key.as_ref() == Some(&id);
+        let source = source.clone();
+        let handler = handler.clone();
+        components::icon_label_button_sized(
+            if copied { Icon::Check } else { icon },
+            if copied { words.copied_short } else { label },
+            components::Variant::Ghost,
+            components::ButtonSize::Compact,
+            metrics,
+        )
+        .id(id.clone())
+        .debug_selector(move || selector.to_string())
+        .tooltip(components::tooltip(tip))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            if event.click_count() == 1 {
+                handler(action, source.clone(), id.clone(), window, cx);
+            }
+        })
+    };
+    div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .w_full()
+        .pt(metrics.space(spacing::HAIRLINE))
+        .gap(metrics.space(spacing::HAIRLINE))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(size),
+        )
+        .child(button(
+            "copy",
+            TableAction::Copy,
+            Icon::Copy,
+            words.md_table_copy,
+            words.md_table_copy_tip,
+        ))
+        .child(button(
+            "expand",
+            TableAction::Expand,
+            Icon::Fit,
+            words.md_table_expand,
+            words.md_table_expand,
+        ))
 }
 
 /// Draws a bordered GFM pipe table inside a sideways scroll. Each column is held at
@@ -1306,19 +1451,28 @@ fn table_block(
         }
     };
 
-    let widths = table_column_widths(headers, rows, col_count, metrics);
+    let expanded = options.expanded_table.as_ref();
+    let inline_widths;
+    let widths = if let Some(table) = expanded {
+        table.columns.as_ref()
+    } else {
+        inline_widths = table_column_widths(headers, rows, col_count, metrics);
+        &inline_widths
+    };
     let least_width = widths
         .iter()
         .fold(px(0.0), |total, width| total + width.min);
 
+    let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
+    let hbar_id = SharedString::from(format!("{block_id}.table_scroll.hbar"));
+    let handle = expanded
+        .map(|table| table.horizontal.clone())
+        .unwrap_or_else(|| scroll_handle_for(&scroll_id));
     let build_cell =
         |col: usize, cell_id: SharedString, inlines: &[MdInline], find_cursor: &mut usize| -> Div {
             let selector = cell_id.clone();
             let width = widths[col];
             let mut cell = div()
-                .flex()
-                .flex_col()
-                .flex_grow()
                 .flex_shrink()
                 .flex_basis(width.natural)
                 .min_w(width.min)
@@ -1328,16 +1482,14 @@ fn table_block(
                 .whitespace_normal()
                 .debug_selector(move || selector.to_string())
                 .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .child(selectable_inlines(cell_id, inlines, options, find_cursor)),
+                    selectable_inlines(cell_id, inlines, options, find_cursor)
+                        .in_scroll_area(&handle),
                 );
+            cell.style().flex_grow = Some(width.growth(metrics));
             if col > 0 {
                 cell = cell
                     .border_l_1()
-                    .border_color(theme::swatch(palette::BORDER));
+                    .border_color(theme::swatch(palette::BORDER_SUBTLE));
             }
             cell_align(col, cell)
         };
@@ -1349,7 +1501,7 @@ fn table_block(
         .min_w_0()
         .bg(theme::swatch(palette::SURFACE_HOVER))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(metrics.caption_size())
+        .text_size(metrics.text_scale(TABLE_FONT_SIZE))
         .text_color(theme::swatch(palette::TEXT_PRIMARY));
     for col in 0..col_count {
         let inlines = headers.get(col).map(Vec::as_slice).unwrap_or(&[]);
@@ -1364,8 +1516,9 @@ fn table_block(
         .w_full()
         .min_w(least_width)
         .debug_selector(move || table_selector.clone())
-        .child(header_row);
+        .child(header_row.flex_none());
 
+    let mut body = Vec::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         let mut tr = div()
             .flex()
@@ -1373,16 +1526,53 @@ fn table_block(
             .w_full()
             .min_w_0()
             .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .text_size(metrics.caption_size())
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .hover(|row| row.bg(theme::swatch(palette::SURFACE_HOVER)))
+            .text_size(metrics.text_scale(TABLE_FONT_SIZE))
             .text_color(theme::swatch(palette::TEXT_PRIMARY));
         for col in 0..col_count {
             let inlines = row.get(col).map(Vec::as_slice).unwrap_or(&[]);
             let cell_id = SharedString::from(format!("{block_id}.tr.{row_idx}.{col}"));
             tr = tr.child(build_cell(col, cell_id, inlines, find_cursor));
         }
-        table_inner = table_inner.child(tr);
+        body.push(tr.flex_none());
     }
+
+    // Reserve room inside the reader's height limit. Discovering horizontal
+    // overflow after layout must not move a long table's header or controls.
+    let overflows = handle.max_offset().width > px(FIT_ROUNDING);
+    let bar_space = if overflows {
+        crate::app::scrollbar::track_height(metrics) * 0.5
+    } else {
+        Pixels::ZERO
+    };
+    // Keep the header and body in one horizontal scroll area, so columns can
+    // never drift out of step. Only the rows scroll vertically in the reader.
+    table_inner = if let Some(table) = expanded {
+        let body_id = SharedString::from(format!("{block_id}.table.rows"));
+        let selector = body_id.clone();
+        let y_overflow = table.vertical.max_offset().height > px(FIT_ROUNDING);
+        table_inner
+            .when(y_overflow, |table| {
+                let gutter = crate::app::scrollbar::track_width(metrics);
+                table.min_w(least_width + gutter).pr(gutter)
+            })
+            .child(
+                div()
+                    .id(body_id)
+                    .debug_selector(move || selector.to_string())
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .max_h(table.rows_max_height - bar_space)
+                    .overflow_y_scroll()
+                    .track_scroll(&table.vertical)
+                    .children(body),
+            )
+    } else {
+        table_inner.children(body)
+    };
 
     let frame = div()
         .w_full()
@@ -1390,15 +1580,9 @@ fn table_block(
         .rounded(px(radius::MEDIUM))
         .border_1()
         .border_color(theme::swatch(palette::BORDER))
-        .bg(theme::swatch(palette::CANVAS))
+        .bg(theme::swatch(palette::SURFACE))
         .overflow_hidden();
 
-    let scroll_id = SharedString::from(format!("{block_id}.table_scroll"));
-    let hbar_id = SharedString::from(format!("{block_id}.table_scroll.hbar"));
-    let handle = scroll_handle_for(&scroll_id);
-    // Room under the last row for the sideways bar, only once the table has been
-    // seen to overflow: a table that fits keeps its bottom rule against the text.
-    let overflows = handle.max_offset().width > px(FIT_ROUNDING);
     let scroll_selector = scroll_id.to_string();
     frame
         .relative()
@@ -1410,11 +1594,16 @@ fn table_block(
                 .w_full()
                 .min_w_0()
                 .overflow_x_scroll()
-                .when(overflows, |scroll| {
-                    scroll.pb(crate::app::scrollbar::track_height(metrics) * 0.5)
-                })
+                .pb(bar_space)
                 .child(table_inner),
         )
+        .when_some(expanded, |frame, table| {
+            frame.child(crate::app::scrollbar::bar_in_viewport(
+                SharedString::from(format!("{block_id}.table.vbar")),
+                table.vertical.clone(),
+                Some(handle.clone()),
+            ))
+        })
         .child(crate::app::scrollbar::horizontal_bar(hbar_id, handle))
 }
 
@@ -1552,9 +1741,10 @@ fn compute_find_highlights(
     };
     let ranges = find_matches_in_text(text, query);
     let count = ranges.len();
-    let active_local = options.active_find_index.and_then(|global| {
-        (global >= *find_cursor && global < *find_cursor + count).then_some(global - *find_cursor)
-    });
+    let active_local = options
+        .active_find_index
+        .and_then(|global| global.checked_sub(*find_cursor))
+        .filter(|local| *local < count);
     *find_cursor += count;
     (ranges, active_local)
 }
@@ -1583,8 +1773,7 @@ fn selectable_inlines(
         links,
         find_ranges,
         active_find,
-        options.locale,
-        options.selection.clone(),
+        options,
         options.on_copy_link.clone(),
     )
 }
@@ -1604,8 +1793,7 @@ fn selectable_code(
         Vec::new(),
         find_ranges,
         active_find,
-        options.locale,
-        options.selection.clone(),
+        options,
         None,
     )
 }
@@ -1623,6 +1811,70 @@ fn syntax_token(kind: SyntaxKind) -> theme::Token {
     }
 }
 
+/// The match is measured in window coordinates. Move a nested scroller
+/// first and pass its *actual*, clamped movement on to the outer reader.
+struct FindReveal {
+    document: ScrollHandle,
+    inner: Option<ScrollHandle>,
+}
+
+impl FindReveal {
+    fn apply(self, mut target: Bounds<Pixels>) -> bool {
+        let mut moved = false;
+        for scroll in self.inner.iter().chain(std::iter::once(&self.document)) {
+            let viewport = scroll.bounds();
+            let limit = scroll.max_offset();
+            let old = scroll.offset();
+            let new = point(
+                reveal_axis(
+                    old.x,
+                    limit.width,
+                    viewport.left(),
+                    viewport.size.width,
+                    target.left(),
+                    target.size.width,
+                ),
+                reveal_axis(
+                    old.y,
+                    limit.height,
+                    viewport.top(),
+                    viewport.size.height,
+                    target.top(),
+                    target.size.height,
+                ),
+            );
+            if new != old {
+                scroll.set_offset(new);
+                target.origin += new - old;
+                moved = true;
+            }
+        }
+        moved
+    }
+}
+
+/// Leave a visible result still. When jumping, show enough surrounding text
+/// to read it, including the start of matches longer than the viewport.
+fn reveal_axis(
+    offset: Pixels,
+    limit: Pixels,
+    start: Pixels,
+    extent: Pixels,
+    at: Pixels,
+    length: Pixels,
+) -> Pixels {
+    if extent <= px(0.0) || limit <= px(0.0) {
+        return offset;
+    }
+    let room = (extent - length).max(px(0.0));
+    let inset = px(spacing::SNUG).min(room * 0.5);
+    if at >= start + inset && at <= start + room - inset {
+        offset
+    } else {
+        (offset + start + room * 0.5 - at).clamp(-limit, px(0.0))
+    }
+}
+
 /// Custom GPUI element wrapping [`StyledText`] with partial drag-selection, double-click
 /// word selection, selection highlight quads, and safe-link hover tooltips / click / copy.
 pub struct SelectableTextElement {
@@ -1633,6 +1885,7 @@ pub struct SelectableTextElement {
     links: Vec<LinkSpan>,
     find_ranges: Vec<Range<usize>>,
     active_find: Option<usize>,
+    reveal: Option<FindReveal>,
     locale: Locale,
     selection: Option<MarkdownSelectionHandle>,
     on_copy_link: Option<LinkCopyHandler>,
@@ -1653,8 +1906,7 @@ impl SelectableTextElement {
         links: Vec<LinkSpan>,
         find_ranges: Vec<Range<usize>>,
         active_find: Option<usize>,
-        locale: Locale,
-        selection: Option<MarkdownSelectionHandle>,
+        options: &MarkdownOptions,
         on_copy_link: Option<LinkCopyHandler>,
     ) -> Self {
         let element_id = ElementId::Name(SharedString::from(format!("sel.{block_id}")));
@@ -1667,11 +1919,24 @@ impl SelectableTextElement {
             links,
             find_ranges,
             active_find,
-            locale,
-            selection,
+            reveal: active_find
+                .and(options.find_scroll.as_ref())
+                .map(|scroll| FindReveal {
+                    document: scroll.clone(),
+                    inner: None,
+                }),
+            locale: options.locale,
+            selection: options.selection.clone(),
             on_copy_link,
             styled,
         }
+    }
+
+    fn in_scroll_area(mut self, handle: &ScrollHandle) -> Self {
+        if let Some(reveal) = &mut self.reveal {
+            reveal.inner = Some(handle.clone());
+        }
+        self
     }
 
     fn build_runs(&self, window: &Window) -> Vec<TextRun> {
@@ -1855,6 +2120,26 @@ impl Element for SelectableTextElement {
         self.styled
             .prepaint(None, inspector_id, bounds, state, window, cx);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        if let Some(reveal) = self.reveal.take()
+            && let Some(index) = self.active_find
+            && let Some(range) = self.find_ranges.get(index)
+        {
+            let layout = self.styled.layout();
+            if let Some(start) = layout.position_for_index(range.start) {
+                let end = layout.position_for_index(range.end).unwrap_or(start);
+                let line = layout.line_height();
+                let extent = size(
+                    (end.x - start.x).max(line),
+                    (end.y - start.y).max(px(0.0)) + line,
+                );
+                window.defer(cx, move |window, _| {
+                    if reveal.apply(Bounds::new(start, extent)) {
+                        window.refresh();
+                    }
+                });
+            }
+        }
 
         // Show full-URL tooltip while hovering a verified safe link.
         if !self.links.is_empty() {
@@ -2227,12 +2512,15 @@ fn code_card(
                         // scroller nothing to scroll and cut a long command at the edge.
                         // Lines are never wrapped, because a command must stay as written.
                         .flex()
-                        .child(div().flex_none().child(selectable_code(
-                            code_id,
-                            block,
-                            options,
-                            find_cursor,
-                        ))),
+                        // Keep the code at its full height even when its viewport
+                        // is capped. Stretch would report no vertical scroll room.
+                        .items_start()
+                        .child(
+                            div().flex_none().child(
+                                selectable_code(code_id, block, options, find_cursor)
+                                    .in_scroll_area(&scroll_handle),
+                            ),
+                        ),
                 )
                 .child(crate::app::scrollbar::bar(vbar_id, scroll_handle.clone()))
                 .child(crate::app::scrollbar::horizontal_bar(
@@ -2923,6 +3211,43 @@ mod tests {
     }
 
     #[test]
+    fn the_active_match_belongs_to_exactly_one_block_in_a_long_document() {
+        let options = MarkdownOptions::new("note", Locale::English)
+            .with_find_query(Some("日志".into()), Some(1));
+        let mut cursor = 0;
+        for (text, expected) in [
+            ("第一份日志", None),
+            ("没有命中", None),
+            ("日志和日志", Some(0)),
+            ("最后的日志", None),
+        ] {
+            assert_eq!(
+                compute_find_highlights(text, &options, &mut cursor).1,
+                expected
+            );
+        }
+        assert_eq!(cursor, 4);
+    }
+
+    #[test]
+    fn a_find_jump_keeps_visible_text_still_and_clamps_large_targets() {
+        let move_to = |at, length| {
+            reveal_axis(
+                px(-125.0),
+                px(450.0),
+                px(50.0),
+                px(150.0),
+                px(at),
+                px(length),
+            )
+        };
+        assert_eq!(move_to(85.0, 20.0), px(-125.0));
+        assert_eq!(move_to(-200.0, 20.0), px(0.0));
+        assert_eq!(move_to(900.0, 20.0), px(-450.0));
+        assert_eq!(move_to(180.0, 300.0), px(-255.0));
+    }
+
+    #[test]
     fn heading_anchors_compute_relative_offsets_and_clear() {
         let anchors = MarkdownHeadingAnchors::new();
         let scroll = ScrollHandle::new();
@@ -2936,6 +3261,64 @@ mod tests {
         assert!(anchors.scroll_to_heading(1, &scroll));
         anchors.clear();
         assert_eq!(anchors.offset_for(1), None);
+    }
+
+    struct NestedFindHost {
+        scroll: ScrollHandle,
+        blocks: Vec<MdBlock>,
+        reveal: bool,
+    }
+
+    impl gpui::Render for NestedFindHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut options = MarkdownOptions::new("nested-find", Locale::English)
+                .with_find_query(Some(SharedString::from("TARGET")), Some(0));
+            if std::mem::take(&mut self.reveal) {
+                options = options.with_find_scroll(self.scroll.clone());
+            }
+            div()
+                .id("find.reader")
+                .w(px(320.0))
+                .h(px(210.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(render_markdown(&self.blocks, &options, Metrics::default()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_find_in_long_code_moves_both_scrollers_only_once(cx: &mut gpui::TestAppContext) {
+        let scroll = ScrollHandle::new();
+        let document = scroll.clone();
+        let markdown = format!(
+            "{}\n\n```text\n{}{}TARGET\n```\n\n{}",
+            "paragraph before\n\n".repeat(24),
+            "short line\n".repeat(48),
+            "abcdefghijk ".repeat(18),
+            "paragraph after\n\n".repeat(24)
+        );
+        let blocks = parse_markdown(&markdown);
+        let (view, cx) = cx.add_window_view(move |_, _| NestedFindHost {
+            scroll: document,
+            blocks,
+            reveal: true,
+        });
+        cx.run_until_parked();
+        let code = scroll_handle_for(&SharedString::from("nested-find.code.body.0"));
+        let limit = code.max_offset();
+        assert!(limit.width > px(0.0) && limit.height > px(0.0));
+        assert!((code.offset().x + limit.width).abs() < px(1.0));
+        assert!((code.offset().y + limit.height).abs() < px(1.0));
+        assert!(scroll.offset().y < px(0.0));
+        let last_line = code.bounds().bottom() - px(spacing::NARROW);
+        assert!(last_line > scroll.bounds().top() && last_line <= scroll.bounds().bottom());
+
+        scroll.set_offset(point(px(0.0), px(0.0)));
+        code.set_offset(point(px(0.0), px(0.0)));
+        cx.update(|_, app| view.update(app, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().y, px(0.0));
+        assert_eq!(code.offset(), point(px(0.0), px(0.0)));
     }
 
     struct HeadingScrollHost {

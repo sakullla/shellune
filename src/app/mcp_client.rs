@@ -7,10 +7,11 @@
 //! external tools, and every external tool defaults to [`ExternalMcpGrant::Ask`].
 //! Contains zero ACP (Agent Client Protocol) code or external coding agent hosting (R11).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gpui::Entity;
+use gpui::{Entity, FocusHandle, Pixels, SharedString};
 use serde_json::Value;
 use shellune_core::ExternalMcpServerId;
 use shellune_core::tool_policy::{EXTERNAL_MCP_TOOL_PREFIX, ExternalMcpGrant};
@@ -45,6 +46,12 @@ impl ExternalMcpLibrary {
             read_problem: err.map(|e| e.to_string()),
             write_problem: None,
         }
+    }
+
+    /// Installs a capture-only server in memory without writing user data.
+    #[cfg(feature = "ui-capture")]
+    pub(crate) fn capture_insert(&mut self, server: ExternalMcpServerConfig) -> Result<(), String> {
+        self.book.upsert(server)
     }
 
     /// Current in-memory server book.
@@ -180,6 +187,20 @@ pub struct ExternalMcpRuntimeEntry {
     pub tools_expanded: bool,
 }
 
+impl ExternalMcpRuntimeEntry {
+    /// Retire both a live connection and any still-pending connection result.
+    /// A failed Vault lookup on reconnect must leave neither one usable.
+    pub fn retire_client(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(client) = self.client.take() {
+            drop(crate::app::mcp::spawn_sftp_operation(async move {
+                client.shutdown().await;
+                Ok(())
+            }));
+        }
+    }
+}
+
 /// Resolved external MCP tool exposed to built-in AI Assistant mode (R7).
 #[derive(Clone, Debug)]
 pub struct ExternalMcpToolRoute {
@@ -215,8 +236,9 @@ pub struct ExternalMcpSecretRow {
     pub key: Entity<TextField>,
     /// Masked secret value (sealed in Vault v5; empty when unchanged on edit).
     pub value: Entity<TextField>,
-    /// Whether a secret value already exists in the Vault for this key.
-    pub has_stored_value: bool,
+    /// Original key only. Renaming requires a new value, so a saved secret
+    /// cannot silently move to another header or environment variable.
+    pub stored_key: Option<String>,
 }
 
 /// Result of testing a server configuration inside [`ExternalMcpEditor`].
@@ -248,8 +270,8 @@ pub struct ExternalMcpEditor {
     pub cwd: Entity<TextField>,
     /// Streamable HTTP endpoint URL input.
     pub url: Entity<TextField>,
-    /// Explicit confirmation for non-loopback plaintext `http://`.
-    pub allow_insecure_http: bool,
+    /// Plaintext HTTP consent applies only to this exact endpoint.
+    pub confirmed_http_url: Option<String>,
     /// Request timeout in seconds (`5..=300`, empty = default `30`).
     pub timeout_secs: Entity<TextField>,
     /// Default approval policy for tools on this server (defaults to `Ask`).
@@ -258,12 +280,49 @@ pub struct ExternalMcpEditor {
     pub enabled: bool,
     /// Vault-backed secret env vars (Stdio) or HTTP headers (StreamableHttp).
     pub secret_rows: Vec<ExternalMcpSecretRow>,
-    /// Inline validation or save error message (secret-free).
+    /// A transport change must never reinterpret headers as process variables.
+    /// Keep unsaved rows here until the user switches back or closes the editor.
+    pub other_secret_rows: Vec<ExternalMcpSecretRow>,
+    /// Selector and localized message for the first invalid field.
+    pub invalid_field: Option<(SharedString, String)>,
+    /// Inline save error message (secret-free).
     pub problem: Option<String>,
+    /// Whether this draft contains changes worth keeping.
+    pub dirty: bool,
+    /// Cancel requires confirmation for a modified draft.
+    pub confirm_discard: bool,
+    /// Vault write in progress. Editing resumes if it fails.
+    pub saving: bool,
+    /// Return to the edited row even in a long list.
+    pub previous_offset: Pixels,
     /// Transient connection test result inside the editor.
     pub test_status: Option<ExternalMcpTestStatus>,
-    /// Monotonic counter for editor test probes.
-    pub test_generation: u64,
+}
+
+impl ExternalMcpEditor {
+    /// A probe applies to the fields at the time the user started it.
+    pub fn changed(&mut self) {
+        self.dirty = true;
+        self.confirm_discard = false;
+        self.problem = None;
+        self.invalid_field = None;
+        self.test_status = None;
+    }
+}
+
+/// Tab order is rebuilt from rendered controls, including conditional fields.
+#[derive(Default)]
+pub struct ExternalMcpFocus {
+    pub order: Vec<(SharedString, FocusHandle)>,
+    pub previous: HashMap<SharedString, FocusHandle>,
+    pub pending: Option<SharedString>,
+}
+
+impl ExternalMcpFocus {
+    pub fn begin_frame(&mut self) {
+        self.previous.clear();
+        self.previous.extend(self.order.drain(..));
+    }
 }
 
 /// Aggregate External MCP Client controller state held on `ShelluneView` (R7).
@@ -276,6 +335,9 @@ pub struct ExternalMcpManager {
     pub editor: Option<ExternalMcpEditor>,
     /// Server id awaiting inline removal confirmation, if any.
     pub pending_remove: Option<ExternalMcpServerId>,
+    /// Probe identities must not repeat when one editor replaces another.
+    pub next_probe: u64,
+    pub focus: RefCell<ExternalMcpFocus>,
 }
 
 impl ExternalMcpManager {
@@ -303,6 +365,8 @@ impl ExternalMcpManager {
             runtimes,
             editor: None,
             pending_remove: None,
+            next_probe: 0,
+            focus: RefCell::default(),
         }
     }
 
@@ -439,13 +503,7 @@ impl ExternalMcpManager {
     /// Drops and schedules shutdown of every active external MCP client connection.
     pub fn shutdown_all(&mut self) {
         for rt in self.runtimes.values_mut() {
-            rt.generation = rt.generation.wrapping_add(1);
-            if let Some(client) = rt.client.take() {
-                drop(crate::app::mcp::spawn_sftp_operation(async move {
-                    client.shutdown().await;
-                    Ok(())
-                }));
-            }
+            rt.retire_client();
             if !matches!(rt.status, ExternalMcpServerStatus::Disabled) {
                 rt.status = ExternalMcpServerStatus::Disconnected;
             }
@@ -552,7 +610,11 @@ pub fn parse_stdio_args(raw: &str) -> Vec<String> {
 pub fn format_stdio_args(args: &[String]) -> String {
     args.iter()
         .map(|arg| {
-            if arg.is_empty() || arg.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\''))
+            {
                 format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
                 arg.clone()
@@ -613,18 +675,14 @@ pub fn redact_external_mcp_args(raw: &str) -> String {
     redact_sensitive_text(raw, &[]).text
 }
 
-/// Short non-secret transport summary for server cards (`command ...` or `url`).
+/// Keep command arguments and URL queries off the overview and confirmation screen.
 #[must_use]
 pub fn transport_summary(transport: &ExternalMcpTransport) -> String {
     match transport {
-        ExternalMcpTransport::Stdio { command, args, .. } => {
-            if args.is_empty() {
-                command.clone()
-            } else {
-                format!("{command} {}", format_stdio_args(args))
-            }
+        ExternalMcpTransport::Stdio { command, .. } => command.clone(),
+        ExternalMcpTransport::StreamableHttp { url, .. } => {
+            url.split(['?', '#']).next().unwrap_or_default().to_owned()
         }
-        ExternalMcpTransport::StreamableHttp { url, .. } => url.clone(),
     }
 }
 
@@ -632,6 +690,23 @@ pub fn transport_summary(transport: &ExternalMcpTransport) -> String {
 mod tests {
     use super::*;
     use shellune_core::tool_policy::{ExternalMcpDecision, ToolPolicy, is_external_mcp_tool};
+
+    #[test]
+    fn transport_summary_hides_queries_fragments_and_process_arguments() {
+        let http = ExternalMcpTransport::StreamableHttp {
+            url: "https://example.invalid/mcp?tenant=secret#private".into(),
+            allow_insecure_http: false,
+            header_keys: vec!["Authorization".into()],
+        };
+        assert_eq!(transport_summary(&http), "https://example.invalid/mcp");
+        let process = ExternalMcpTransport::Stdio {
+            command: "docs".into(),
+            args: vec!["--profile".into(), "sensitive".into()],
+            cwd: Some("/a/private/path".into()),
+            env_keys: vec!["API_KEY".into()],
+        };
+        assert_eq!(transport_summary(&process), "docs");
+    }
 
     #[test]
     fn parse_and_format_stdio_args_round_trips_quotes_and_spaces() {

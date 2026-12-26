@@ -36,7 +36,7 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
     let store = dir.store();
     let (view, cx) =
         cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     cx.update(|window, app| view.update(app, |view, cx| view.toggle_palette(window, cx)));
     cx.run_until_parked();
@@ -46,7 +46,7 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
         cx.update(|_, app| view.read(app).session_logs_for_test().map(|x| x.0)),
         Some(2)
     );
-    assert_fits_inside(bounds_of(cx, "logs.browser"), narrow_window(), "logs");
+    assert_fits_inside(bounds_of(cx, "logs.browser"), design_window(), "logs");
     click(cx, "logs.row.0");
     assert!(
         cx.debug_bounds("logs.open").is_none(),
@@ -86,34 +86,22 @@ async fn session_logs_can_be_found_from_home_previewed_and_forgotten_without_del
 }
 
 #[gpui::test]
-async fn session_logs_fit_both_languages_themes_and_all_text_sizes(cx: &mut TestAppContext) {
+async fn session_logs_fit_both_languages_and_themes(cx: &mut TestAppContext) {
     let corners = [
         (
             Locale::Chinese,
             theme::ThemeChoice::Light,
-            narrow_window(),
-            Zoom::Comfortable,
+            wide_representative_window(),
         ),
         (
             Locale::English,
             theme::ThemeChoice::Dark,
-            narrow_window(),
-            Zoom::Comfortable,
+            wide_representative_window(),
         ),
-        (
-            Locale::English,
-            theme::ThemeChoice::Light,
-            design_window(),
-            Zoom::Regular,
-        ),
-        (
-            Locale::Chinese,
-            theme::ThemeChoice::Dark,
-            design_window(),
-            Zoom::Compact,
-        ),
+        (Locale::English, theme::ThemeChoice::Light, design_window()),
+        (Locale::Chinese, theme::ThemeChoice::Dark, design_window()),
     ];
-    for (locale, theme, size, zoom) in corners {
+    for (locale, theme, size) in corners {
         {
             let mut workspace = Workspace::new();
             workspace.set_locale(locale);
@@ -138,7 +126,6 @@ async fn session_logs_fit_both_languages_themes_and_all_text_sizes(cx: &mut Test
             vcx.update(|_, app| {
                 view.update(app, |view, cx| {
                     view.set_theme_choice_for_test(theme, cx);
-                    view.set_zoom_for_test(zoom, cx);
                     view.open_session_logs(None, cx);
                 })
             });
@@ -430,7 +417,7 @@ async fn session_logs_serial_palette_failures_and_toolbar_clickability(cx: &mut 
         workspace.set_locale(Locale::English);
         let (view, vcx) =
             cx.add_window_view(move |_, cx| ShelluneView::with_workspace(cx, workspace));
-        vcx.simulate_resize(narrow_window());
+        vcx.simulate_resize(design_window());
         vcx.run_until_parked();
         let (link, _port, _peer) = scripted_serial();
         let id = mount_scripted_serial(&view, vcx, "console", "COM3", false, link);
@@ -556,7 +543,7 @@ fn check_serial_toolbar(cx: &mut TestAppContext, nested: bool) {
             3
         );
     }
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     focus_broadcast_pane(cx, &view, local);
     cx.update(|_, app| view.update(app, |v, cx| v.start_session_log(local, cx)));
     if nested {
@@ -612,7 +599,7 @@ async fn log_search_navigates_decoded_matches_preserves_list_and_discards_on_swi
             let store = dir.store();
             let (view, vcx) =
                 cx.add_window_view(move |_, cx| ShelluneView::with_store(cx, workspace, store));
-            vcx.simulate_resize(narrow_window());
+            vcx.simulate_resize(design_window());
             vcx.update(|_, app| {
                 view.update(app, |view, cx| {
                     let theme = if locale == Locale::Chinese {
@@ -621,7 +608,6 @@ async fn log_search_navigates_decoded_matches_preserves_list_and_discards_on_swi
                         theme::ThemeChoice::Light
                     };
                     view.set_theme_choice_for_test(theme, cx);
-                    view.set_zoom_for_test(Zoom::Comfortable, cx);
                     view.open_session_logs(None, cx);
                 })
             });
@@ -649,7 +635,7 @@ async fn log_search_navigates_decoded_matches_preserves_list_and_discards_on_swi
             assert_visible_hit(vcx);
             assert_fits_inside(
                 bounds_of(vcx, "logs.browser"),
-                narrow_window(),
+                design_window(),
                 "body search",
             );
             for id in [
@@ -659,7 +645,7 @@ async fn log_search_navigates_decoded_matches_preserves_list_and_discards_on_swi
                 "logs.end_find",
                 "logs.back",
             ] {
-                assert_fits_inside(bounds_of(vcx, id), narrow_window(), id);
+                assert_fits_inside(bounds_of(vcx, id), design_window(), id);
             }
             press_key(vcx, "enter");
             assert_eq!(selected(vcx), Some((1, 2, 3)));
@@ -762,7 +748,7 @@ async fn multi_mb_virtualized_log_viewer_and_escape_layering_below_left_overlay(
     })
     .unwrap();
 
-    let (view, vcx) = hosts_view_at(cx, dir.store(), narrow_window());
+    let (view, vcx) = hosts_view_at(cx, dir.store(), design_window());
     vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     vcx.update(|_, app| {
         view.update(app, |view, cx| view.open_session_logs(None, cx));

@@ -1462,11 +1462,20 @@ impl Keymap {
         }
     }
 
-    /// Returns one action to its default bindings.
-    pub fn reset(&mut self, id: &str) {
-        if let (Some(index), Some(spec)) = (index_of(id), action(id)) {
-            self.bindings[index] = spec.default_keystrokes(self.platform);
+    /// Restores all default combinations together. The user may have unbound
+    /// this action and assigned one of its combinations to a different action.
+    /// In that case neither binding changes until the conflict is resolved.
+    pub fn reset(&mut self, id: &str) -> Result<(), Problem> {
+        let Some(index) = index_of(id) else {
+            return Err(Problem::UnknownAction(id.to_owned()));
+        };
+        let defaults = &default_bindings_for(self.platform)[index];
+        let previous = std::mem::replace(&mut self.bindings[index], defaults.clone());
+        if let Some(problem) = self.first_conflict() {
+            self.bindings[index] = previous;
+            return Err(problem);
         }
+        Ok(())
     }
 
     /// Returns every action to its default bindings.
@@ -1527,6 +1536,7 @@ impl Keymap {
     /// its context or one of its shortcuts, so "终端 复制" and "ctrl-c" both
     /// find the same row.
     #[must_use]
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn matching(&self, query: &str, locale: Locale) -> Vec<&'static ActionSpec> {
         self.matching_indexed(query, locale)
             .into_iter()
@@ -1962,7 +1972,7 @@ mod tests {
         assert_eq!(problem, None);
         assert!(restored.is_unbound("terminal.copy"));
 
-        keymap.reset("terminal.copy");
+        keymap.reset("terminal.copy").expect("default available");
         assert!(keymap.is_default("terminal.copy"));
         assert_eq!(keymap.custom_count(), 0);
     }
@@ -1985,6 +1995,27 @@ mod tests {
             Keymap::defaults(Platform::Windows).keystroke("palette.open"),
             "a refused change leaves the map alone"
         );
+    }
+
+    #[test]
+    fn restoring_multiple_defaults_never_overwrites_a_reassigned_combination() {
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            let mut map = Keymap::defaults(platform);
+            let defaults = map.keystrokes("nav.settings").to_vec();
+            let reassigned = defaults.last().expect("default shortcut");
+            map.unbind("nav.settings");
+            map.set("nav.hosts", reassigned).expect("freed shortcut");
+            assert!(matches!(
+                map.reset("nav.settings"),
+                Err(Problem::Conflict { .. })
+            ));
+            assert!(map.is_unbound("nav.settings"));
+            assert_eq!(map.keystroke("nav.hosts"), Some(reassigned.as_str()));
+            assert!(map.first_conflict().is_none());
+            map.reset("nav.hosts").expect("release shortcut");
+            map.reset("nav.settings").expect("restore shortcuts");
+            assert_eq!(map.keystrokes("nav.settings"), defaults);
+        }
     }
 
     #[test]
@@ -2656,7 +2687,7 @@ mod tests {
             );
 
             // Resetting removes the warning.
-            keymap.reset("pane.focus-left");
+            keymap.reset("pane.focus-left").expect("default available");
             assert_eq!(keymap.terminal_conflict_warning("pane.focus-left"), None);
         }
     }

@@ -1429,12 +1429,28 @@ pub enum McpProbeState {
     Err { message: String },
 }
 
+/// Keep name and version separate, as a client name may itself contain a space
+/// followed by another client's version.
+pub type McpClientKey = (String, Option<String>);
+
+/// A connected client can move as activity changes. Track the exact target
+/// across frames, including the set of sessions offered by a group action.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum McpClientAction {
+    Toggle(McpClientKey),
+    Revoke(Vec<String>),
+}
+
 /// A keyboard stop of the MCP settings page or of the approval banner, in the order
 /// Tab walks them. Each stop has one focus handle for the life of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpStop {
     /// The start/stop switch at the head of the page.
     Enabled,
+    /// Retry an enabled listener that could not start.
+    Retry,
+    /// Open the port editor from a failed start.
+    ChangePort,
     /// Copy the loopback endpoint URL.
     CopyUrl,
     /// Quick-fix button inside the ephemeral port 0 warning.
@@ -1453,8 +1469,12 @@ pub enum McpStop {
     PresetTokenModeInline,
     /// Copy the active client preset configuration snippet.
     CopyPreset,
+    /// Copy the token export command in environment-variable mode.
+    CopyExport,
     /// Run the loopback endpoint self-test.
     TestEndpoint,
+    /// One of the visible connected-client controls.
+    Clients,
     /// Unfold or fold the advanced port, timeout, and token section.
     Advanced,
     /// The port field; its focus handle belongs to the text field itself.
@@ -1475,22 +1495,38 @@ pub enum McpStop {
     TokenCopy,
     /// Ask to rotate the token.
     TokenRotate,
-    /// Confirm the rotation.
-    RotateConfirm,
     /// Keep the token.
     RotateCancel,
+    /// Confirm the rotation.
+    RotateConfirm,
     /// Unfold or fold the exposed tools list.
     Tools,
+    /// Open AI tool permissions.
+    ManagePermissions,
+    /// Scroll through the exposed tools and resources.
+    ToolsList,
     /// Unfold or fold the recent activity log.
     Audit,
     /// Audit search/filter text field; its focus handle belongs to the text field itself.
     AuditFilter,
+    /// Move between available outcomes with the arrow keys.
+    AuditOutcome,
+    /// Limit results to high-risk calls.
+    AuditHighRisk,
+    /// Reset filters when the search matches no calls.
+    AuditReset,
     /// Export filtered audit log to JSON.
     AuditExportJson,
     /// Export filtered audit log to CSV.
     AuditExportCsv,
     /// Clear the Recent Activity audit log.
     AuditClear,
+    /// Keep the current activity log.
+    AuditClearCancel,
+    /// Clear the reviewed set of calls.
+    AuditClearConfirm,
+    /// Scroll through the filtered activity.
+    AuditList,
     /// Previous queued approval request (banner, multi-item queue only).
     ApprovalPrev,
     /// Next queued approval request (banner, multi-item queue only).
@@ -1501,6 +1537,8 @@ pub enum McpStop {
     ApprovalToggle,
     /// Toggle inline payload editing in the approval banner.
     ApprovalEdit,
+    /// Reset an edited payload to its original contents.
+    ApprovalReset,
     /// Copy the approval payload content.
     ApprovalCopy,
     /// Unfold or fold the long content of the displayed approval.
@@ -1542,6 +1580,7 @@ impl McpStop {
                 | Self::ApprovalTarget
                 | Self::ApprovalToggle
                 | Self::ApprovalEdit
+                | Self::ApprovalReset
                 | Self::ApprovalCopy
                 | Self::ApprovalExpand
                 | Self::ApprovalEditInput
@@ -1562,6 +1601,7 @@ impl McpStop {
         Self::ApprovalTarget,
         Self::ApprovalToggle,
         Self::ApprovalEdit,
+        Self::ApprovalReset,
         Self::ApprovalCopy,
         Self::ApprovalExpand,
         Self::ApprovalEditInput,
@@ -1575,9 +1615,10 @@ impl McpStop {
     ];
 
     /// All stops in declaration order.
-    #[cfg(test)]
     pub const ALL: &'static [Self] = &[
         Self::Enabled,
+        Self::Retry,
+        Self::ChangePort,
         Self::CopyUrl,
         Self::PortEphemeralFix,
         Self::PortEphemeralCustom,
@@ -1587,7 +1628,9 @@ impl McpStop {
         Self::PresetTokenModeEnv,
         Self::PresetTokenModeInline,
         Self::CopyPreset,
+        Self::CopyExport,
         Self::TestEndpoint,
+        Self::Clients,
         Self::Advanced,
         Self::Port,
         Self::PortApply,
@@ -1598,19 +1641,28 @@ impl McpStop {
         Self::TokenReveal,
         Self::TokenCopy,
         Self::TokenRotate,
-        Self::RotateConfirm,
         Self::RotateCancel,
+        Self::RotateConfirm,
         Self::Tools,
+        Self::ManagePermissions,
+        Self::ToolsList,
         Self::Audit,
         Self::AuditFilter,
+        Self::AuditOutcome,
+        Self::AuditHighRisk,
+        Self::AuditReset,
         Self::AuditExportJson,
         Self::AuditExportCsv,
         Self::AuditClear,
+        Self::AuditClearCancel,
+        Self::AuditClearConfirm,
+        Self::AuditList,
         Self::ApprovalPrev,
         Self::ApprovalNext,
         Self::ApprovalTarget,
         Self::ApprovalToggle,
         Self::ApprovalEdit,
+        Self::ApprovalReset,
         Self::ApprovalCopy,
         Self::ApprovalExpand,
         Self::ApprovalEditInput,
@@ -1677,8 +1729,10 @@ pub struct McpController {
     pub approval_note_preview: Option<Uuid>,
     /// Scroll handle for the inline read-only note preview inside the approval banner.
     pub approval_note_preview_scroll: ScrollHandle,
-    /// Scroll handle for the full content preview inside the approval banner.
-    pub approval_scroll: ScrollHandle,
+    /// The last request shown here. Scroll position and selection belong to it.
+    pub approval_shown: Option<Uuid>,
+    /// A body control to reveal after the banner has been laid out.
+    pub reveal_approval_stop: Cell<Option<McpStop>>,
     /// The request whose long content the user unfolded; any other front request starts
     /// folded again.
     pub approval_expanded: Option<Uuid>,
@@ -1697,6 +1751,9 @@ pub struct McpController {
     /// Frozen countdown used only by the static capture fixture.
     #[cfg(feature = "ui-capture")]
     pub capture_approval_seconds_left: Option<u64>,
+    /// Render a static client preview without ever binding a listener.
+    #[cfg(feature = "ui-capture")]
+    pub capture_preview: bool,
     /// Whether the inline "rotate the token?" question is open on the settings page.
     pub token_rotate_confirm: bool,
     /// Whether the advanced port, timeout, and token section is unfolded (window-local, not saved).
@@ -1732,18 +1789,22 @@ pub struct McpController {
     /// for from Reject's menu (ADR-4).
     pub approval_deny_reason_open: Option<Uuid>,
     /// The connected-client groups (by name and version) that are unfolded (ADR-3).
-    pub clients_expanded: BTreeSet<String>,
+    pub clients_expanded: BTreeSet<McpClientKey>,
+    pub client_action: Option<McpClientAction>,
+    pub clients_scroll: ScrollHandle,
     /// Whether the exposed tools list is unfolded (window-local, not saved).
     pub tools_open: bool,
     /// Whether the recent activity log is unfolded (window-local, not saved).
     pub audit_open: bool,
+    /// Snapshot of *all* entries the user was asked to clear. The ring can
+    /// change without its length changing when a new call evicts an old one.
+    pub audit_clear_pending: Option<Vec<Uuid>>,
     /// Whether the last left press in the window was in the approval card's content,
     /// so the shared selection, if any, is that content's: only then does drawing the
     /// content keep the selection alive (R4).
     pub approval_selection_owned: Rc<Cell<bool>>,
-    /// Set by "Custom…": the next frame that lays out the port field scrolls the
-    /// settings page so it is in view (ADR-3).
-    pub reveal_port_pending: Rc<Cell<bool>>,
+    /// On the next draw, bring the keyboard target into the settings viewport.
+    pub reveal_settings_stop: Cell<Option<McpStop>>,
     /// Test seam: what the clipboard reads back after a copy, instead of the real read.
     #[cfg(test)]
     pub clipboard_readback: Option<Option<String>>,
@@ -1812,7 +1873,8 @@ impl McpController {
             selected_approval: None,
             approval_note_preview: None,
             approval_note_preview_scroll: ScrollHandle::new(),
-            approval_scroll: ScrollHandle::new(),
+            approval_shown: None,
+            reveal_approval_stop: Cell::new(None),
             approval_expanded: None,
             approval_edit_request: None,
             approval_edited_for: None,
@@ -1823,6 +1885,8 @@ impl McpController {
             approval_deny_reason_field,
             #[cfg(feature = "ui-capture")]
             capture_approval_seconds_left: None,
+            #[cfg(feature = "ui-capture")]
+            capture_preview: false,
             token_rotate_confirm: false,
             advanced_open: false,
             approval_body_scroll: ScrollHandle::new(),
@@ -1839,9 +1903,12 @@ impl McpController {
             deny_menu: DropdownState::new(),
             approval_deny_reason_open: None,
             clients_expanded: BTreeSet::new(),
+            client_action: None,
+            clients_scroll: ScrollHandle::new(),
             tools_open: false,
             audit_open: false,
-            reveal_port_pending: Rc::new(Cell::new(false)),
+            audit_clear_pending: None,
+            reveal_settings_stop: Cell::new(None),
             approval_selection_owned: Rc::new(Cell::new(false)),
             #[cfg(test)]
             clipboard_readback: None,
@@ -1974,26 +2041,33 @@ impl McpController {
         self.shared.borrow().audit_write_warning.clone()
     }
 
-    /// Clears all in-memory Recent Activity audit records, and clears `mcp_audit.json`
-    /// on disk ONLY when no `audit_read_problem` is active (never overwriting a corrupt
-    /// or newer-version file on disk, R9, R10).
-    pub fn clear_audit_events(&self) {
-        let has_read_problem = {
-            let mut shared = self.shared.borrow_mut();
-            shared.clear_audit_events();
-            shared.audit_read_problem.is_some()
-        };
-        if has_read_problem {
-            return;
-        }
-        match self.audit_store.clear() {
-            Ok(()) => {
-                self.shared.borrow_mut().audit_write_warning = None;
+    /// Keep the in-memory history if persistence failed. An unreadable or
+    /// newer file is read-only and its independent in-memory history can still
+    /// be cleared without overwriting the file.
+    pub fn clear_audit_events(&self) -> bool {
+        let mut shared = self.shared.borrow_mut();
+        if shared.audit_read_problem.is_none() {
+            if let Err(error) = self.audit_store.clear() {
+                shared.audit_write_warning = Some(error.to_string());
+                return false;
             }
-            Err(error) => {
-                self.shared.borrow_mut().audit_write_warning = Some(error.to_string());
-            }
+            shared.audit_write_warning = None;
         }
+        shared.clear_audit_events();
+        true
+    }
+
+    pub fn audit_clear_matches(&self) -> bool {
+        self.audit_clear_pending.as_ref().is_some_and(|expected| {
+            !expected.is_empty()
+                && self
+                    .shared
+                    .borrow()
+                    .audit_events
+                    .iter()
+                    .map(|event| event.id)
+                    .eq(expected.iter().copied())
+        })
     }
 
     /// Snapshot of audit events for rendering.
@@ -2108,7 +2182,9 @@ impl McpController {
 pub fn masked_token_preview(token: &SecretString) -> String {
     let raw = token.expose();
     let char_count = raw.chars().count();
-    if char_count <= 8 {
+    // A six-character prefix and four-character suffix would reconstruct a
+    // short token. Only show them if at least eight characters stay private.
+    if char_count < 18 {
         return "••••••••".to_owned();
     }
     let prefix: String = raw.chars().take(6).collect();
@@ -2126,6 +2202,17 @@ pub fn masked_token_preview(token: &SecretString) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mask_never_reassembles_a_short_token() {
+        for token in ["123456789", "1234567890", "短令牌不能用拼接来恢复"] {
+            assert_eq!(masked_token_preview(&SecretString::new(token)), "••••••••");
+        }
+        assert_eq!(
+            masked_token_preview(&SecretString::new("prefix-not-public-tail")),
+            "prefix••••••••••••tail"
+        );
+    }
 
     fn sample_event(
         tool_name: &str,
@@ -2411,7 +2498,7 @@ mod tests {
         assert_eq!(controller.audit_events_snapshot().len(), 1);
 
         // Clearing Recent Activity clears in-memory records but MUST NOT overwrite the disk file.
-        controller.clear_audit_events();
+        assert!(controller.clear_audit_events());
         assert!(controller.audit_events_snapshot().is_empty());
         assert_eq!(
             std::fs::read(audit_store.path()).expect("read back"),

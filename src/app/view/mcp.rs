@@ -1,6 +1,9 @@
 //! Local MCP Server controller wiring, `McpBackend` dispatch onto `ShelluneView`,
 //! non-blocking window approval banner, and MCP Settings page (R1, R7, R8, R10, R11).
 
+mod audit;
+mod clients;
+
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -70,10 +73,13 @@ use crate::app::theme::{self, Elevation, Tone, palette, radius, spacing};
 /// Width of the loopback port input field on the MCP Settings page, before zoom.
 const MCP_PORT_FIELD_WIDTH: f32 = 124.0;
 
+/// Keep the automatic-port explanation readable when its actions wrap.
+const MCP_AUTO_PORT_HINT_BASIS: f32 = 224.0;
+
 /// Key of the transient "fixed to port" line in the MCP header (ADR-3).
 const MCP_PORT_FIXED_FEEDBACK: &str = "settings.mcp.port_fixed";
 
-/// Maximum height of the scrollable full-content preview and inline editor in the approval banner, before zoom.
+/// Maximum height of the inline editor in the approval banner, before zoom.
 pub(super) const MCP_APPROVAL_CONTENT_MAX_HEIGHT: f32 = 160.0;
 
 /// Limit the running commands strip to a few lines, before zoom.
@@ -102,9 +108,6 @@ const MCP_APPROVAL_HINT_MIN_WIDTH: f32 = 160.0;
 /// Maximum height of the tool list on the settings page, before zoom; a longer list
 /// scrolls inside it.
 const MCP_TOOLS_MAX_HEIGHT: f32 = 260.0;
-
-/// Maximum height of the live client configuration preview box, before zoom.
-const MCP_PREVIEW_MAX_HEIGHT: f32 = 200.0;
 
 /// Maximum height of the Recent Activity audit log list, before zoom.
 const MCP_AUDIT_MAX_HEIGHT: f32 = 220.0;
@@ -177,9 +180,6 @@ const SFTP_DIFF_MAX_LINE_CHARS: usize = 320;
 
 /// Maximum characters rendered for a preflight read-failure explanation.
 const SFTP_DIFF_MAX_REASON_CHARS: usize = 240;
-
-/// Maximum height of the scrollable SFTP write diff box, before zoom.
-const SFTP_DIFF_VIEW_MAX_HEIGHT: f32 = 220.0;
 
 /// Fixed gutter width for one line-number column inside the SFTP diff preview, before zoom.
 const SFTP_DIFF_LINE_NUM_WIDTH: f32 = 34.0;
@@ -336,8 +336,10 @@ fn render_text_diff_hunks(
         .flex_col()
         .w_full()
         .min_w_0()
-        .max_h(metrics.scale(SFTP_DIFF_VIEW_MAX_HEIGHT))
-        .overflow_y_scroll()
+        // Both chat and MCP bound the review body and keep the decision row
+        // fixed. A second scroller here traps the wheel and hides the final
+        // changes from Page Down, End and assistive keyboard navigation.
+        .flex_none()
         .font_family(crate::app::terminal::monospace_family())
         .text_size(metrics.caption_size());
 
@@ -351,6 +353,7 @@ fn render_text_diff_hunks(
         shown += 1;
         scroll = scroll.child(
             div()
+                .flex_none()
                 .w_full()
                 .min_w_0()
                 .px(metrics.scale(spacing::HALF))
@@ -394,6 +397,7 @@ fn render_text_diff_hunks(
             scroll = scroll.child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_start()
                     .w_full()
                     .min_w_0()
@@ -448,6 +452,7 @@ fn render_text_diff_hunks(
         let note = copy::fill(template, &[("count", &omitted.to_string())]);
         scroll = scroll.child(
             div()
+                .flex_none()
                 .w_full()
                 .min_w_0()
                 .px(metrics.scale(spacing::HALF))
@@ -662,8 +667,13 @@ pub(super) fn folded_approval_content(content: &str) -> String {
 }
 
 /// The one-line description of an exposed MCP tool on the settings page.
-fn mcp_tool_description(strings: &copy::McpStrings, name: &str) -> &'static str {
+pub(super) fn mcp_tool_description(locale: copy::Locale, name: &str) -> &'static str {
+    let strings = copy::mcp_for(locale);
+    let ai = copy::ai_ux::ai_ux_for(locale);
     match name {
+        "read_monitor_metrics" => ai.tool_read_metrics,
+        "list_monitor_processes" => ai.tool_read_processes,
+        "list_monitor_runtime" => ai.tool_read_runtime,
         "list_hosts" => strings.tool_list_hosts,
         "list_sessions" => strings.tool_list_sessions,
         "read_terminal_output" => strings.tool_read_terminal_output,
@@ -1108,8 +1118,10 @@ fn enqueue_shared_approval(
     });
     if AppHub::window_count_for_root(data_root, cx) > 0 {
         AppHub::notify_all_for_root(data_root, cx);
-    } else {
-        let _ = fallback.update(cx, |_view, cx| cx.notify());
+    } else if let Some(view) = fallback.upgrade() {
+        // The queue already holds the request. Its owner may still be updating
+        // before registration, so invalidate it without borrowing it a second time.
+        cx.notify(view.entity_id());
     }
     let shared_prune = Rc::clone(shared);
     let root_prune = data_root.to_path_buf();
@@ -1741,6 +1753,7 @@ impl ShelluneView {
     /// Relabels the MCP input field placeholders on locale change.
     pub(super) fn relabel_mcp_fields(&self, cx: &mut Context<Self>) {
         let strings = copy::mcp_for(self.workspace.locale());
+        self.relabel_external_mcp_fields(cx);
         self.mcp
             .port_field
             .update(cx, |f, cx| f.set_placeholder(strings.port_placeholder, cx));
@@ -1762,18 +1775,8 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        let raw = self.mcp.port_field.read(cx).text().trim().to_owned();
-        let parsed = if raw.is_empty() {
-            Ok(0u16)
-        } else {
-            raw.parse::<u16>()
-        };
-        let Ok(port) = parsed else {
-            let strings = copy::mcp_for(self.workspace.locale());
-            let msg = strings.port_invalid.to_owned();
-            self.mcp.set_status_error(Some(msg.clone()));
-            self.toast(Tone::Danger, msg, None, cx);
-            cx.notify();
+        let Some(port) = self.mcp_port_field_value(cx) else {
+            self.mcp_port_field_changed(cx);
             return;
         };
         self.mcp_set_port(port, cx);
@@ -1828,7 +1831,7 @@ impl ShelluneView {
 
     /// Parses the approval timeout field (`15..=600` seconds; empty means default 120s).
     fn mcp_timeout_field_value(&self, cx: &gpui::App) -> Option<u64> {
-        let raw = self.mcp.timeout_field.read(cx).text().trim().to_owned();
+        let raw = self.mcp.timeout_field.read(cx).text().trim();
         if raw.is_empty() {
             return Some(DEFAULT_MCP_APPROVAL_TIMEOUT_SECS);
         }
@@ -1861,9 +1864,7 @@ impl ShelluneView {
             return;
         }
         let Some(secs) = self.mcp_timeout_field_value(cx) else {
-            let strings = copy::mcp_for(self.workspace.locale());
-            self.toast(Tone::Danger, strings.timeout_invalid, None, cx);
-            cx.notify();
+            self.mcp_timeout_field_changed(cx);
             return;
         };
         let persisted = (secs != DEFAULT_MCP_APPROVAL_TIMEOUT_SECS).then_some(secs);
@@ -1897,7 +1898,10 @@ impl ShelluneView {
         let duration = Duration::from_secs(effective);
         self.mcp.approval_timeout = duration;
         self.mcp.set_settings(next);
-        self.mcp.set_status_error(None);
+        // Saving an unrelated timeout does not repair a failed listener.
+        if !self.mcp_can_retry() {
+            self.mcp.set_status_error(None);
+        }
         {
             let shared = self.mcp.shared.borrow();
             if let Some(handle) = shared.handle.as_ref() {
@@ -2019,13 +2023,31 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Resets Bearer Token reveal when leaving the MCP Settings page.
+    /// Forget sensitive disclosures and transient confirmations when leaving
+    /// the corresponding settings page. An external draft can still be resumed.
     pub(super) fn mcp_reset_reveal_if_hidden(&mut self) {
-        let visible = self.workspace.destination() == crate::app::nav::Destination::Settings
+        let settings = self.workspace.destination() == crate::app::nav::Destination::Settings;
+        if !settings
+            || !self
+                .settings_nav
+                .shows_item(super::settings::Item::ExternalMcp)
+        {
+            self.ext_mcp.pending_remove = None;
+            self.ext_mcp.focus.borrow_mut().pending = None;
+        }
+        let visible = settings
             && self
                 .settings_nav
                 .shows_item(super::settings::Item::McpServer);
+        if !visible || !self.mcp.audit_open || self.mcp.shared.borrow().audit_events.is_empty() {
+            self.mcp.audit_clear_pending = None;
+        }
+        if !visible || !self.mcp_running() {
+            self.mcp.client_action = None;
+        }
         if !visible {
+            self.mcp.client_picker.close();
+            self.mcp.reveal_settings_stop.set(None);
             self.mcp.token_revealed = false;
             self.mcp.token_reveal_timer = None;
             self.mcp.token_rotate_confirm = false;
@@ -2257,13 +2279,6 @@ impl ShelluneView {
         .detach();
     }
 
-    /// Clears the device-local Recent Activity audit log in memory and on disk (R7, R9).
-    pub fn mcp_clear_audit_events(&mut self, cx: &mut Context<Self>) {
-        self.mcp.clear_audit_events();
-        self.broadcast_hub(HubBroadcast::McpUpdated, cx);
-        cx.notify();
-    }
-
     /// Returns the active audit filter built from the Recent Activity filter controls (R9).
     fn mcp_audit_filter(&self, cx: &gpui::App) -> McpAuditFilter {
         McpAuditFilter {
@@ -2362,8 +2377,7 @@ impl ShelluneView {
         // would sit over the settings rows, "Custom…" among them, while it shows.
         self.mark_copied_feedback(MCP_PORT_FIXED_FEEDBACK, cx);
         if by_key {
-            let handle = self.mcp_focus_handle(McpStop::CopyUrl, cx);
-            window.focus(&handle);
+            self.mcp_focus_setting(McpStop::CopyUrl, window, cx);
         }
         self.broadcast_hub(HubBroadcast::McpUpdated, cx);
         cx.notify();
@@ -2374,9 +2388,7 @@ impl ShelluneView {
     /// is in view (ADR-3).
     fn mcp_open_custom_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mcp.advanced_open = true;
-        self.mcp.reveal_port_pending.set(true);
-        let handle = self.mcp_focus_handle(McpStop::Port, cx);
-        window.focus(&handle);
+        self.mcp_focus_setting(McpStop::Port, window, cx);
         cx.notify();
     }
 
@@ -2762,10 +2774,14 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mcp.displayed_approval_id() != Some(request_id) {
+            return;
+        }
         self.mcp.approval_grants_open = None;
         self.mcp.approval_recheck = None;
         if self.mcp.approval_edit_request == Some(request_id) {
             self.mcp.approval_edit_request = None;
+            self.mcp_focus_banner_detail(McpStop::ApprovalEdit, window, cx);
         } else {
             if self.mcp.approval_edited_for != Some(request_id) {
                 self.mcp
@@ -2774,8 +2790,7 @@ impl ShelluneView {
                 self.mcp.approval_edited_for = Some(request_id);
             }
             self.mcp.approval_edit_request = Some(request_id);
-            let handle = self.mcp.approval_edit_area.read(cx).focus_handle().clone();
-            window.focus(&handle);
+            self.mcp_focus_banner_detail(McpStop::ApprovalEditInput, window, cx);
         }
         cx.notify();
     }
@@ -2787,6 +2802,11 @@ impl ShelluneView {
         original_content: String,
         cx: &mut Context<Self>,
     ) {
+        if self.mcp.displayed_approval_id() != Some(request_id) {
+            return;
+        }
+        self.mcp.approval_recheck = None;
+        self.mcp.approval_grants_open = None;
         self.mcp
             .approval_edit_area
             .update(cx, |area, cx| area.replace_all(&original_content, cx));
@@ -4661,7 +4681,9 @@ impl ShelluneView {
         if let Some(state) = self.monitor.get(sid)
             && !state.processes.is_empty()
         {
-            let captured_at_ms = state.last_updated_ms.unwrap_or_else(now_unix_ms);
+            let captured_at_ms = state
+                .sampled_at_ms(crate::app::monitor::MonitorTab::Processes)
+                .unwrap_or_else(now_unix_ms);
             let result = convert_monitor_processes(
                 session_id.to_owned(),
                 captured_at_ms,
@@ -4754,6 +4776,20 @@ impl ShelluneView {
         };
         let active_token = self.mcp.token();
 
+        // A mixed result is only as fresh as its oldest requested cached module.
+        // Unrelated resource polling must not renew runtime data.
+        let cached_at_ms = self.monitor.get(sid).and_then(|state| {
+            use crate::app::monitor::MonitorTab;
+            [
+                (query.include_containers, MonitorTab::Containers),
+                (query.include_ports, MonitorTab::Ports),
+                (query.include_services, MonitorTab::Services),
+            ]
+            .into_iter()
+            .filter(|(include, _)| *include)
+            .filter_map(|(_, tab)| state.sampled_at_ms(tab))
+            .min()
+        });
         if let Some(state) = self.monitor.get(sid) {
             let has_cached_containers =
                 !query.include_containers || state.container_overview.is_some();
@@ -4765,7 +4801,7 @@ impl ShelluneView {
                 || !matches!(state.ports, MonitorModuleStatus::NotProbed)
                 || !matches!(state.services, MonitorModuleStatus::NotProbed);
             if any_cached && has_cached_containers && has_cached_ports && has_cached_services {
-                let captured_at_ms = state.last_updated_ms.unwrap_or_else(now_unix_ms);
+                let captured_at_ms = cached_at_ms.unwrap_or_else(now_unix_ms);
                 let result = convert_monitor_runtime(
                     session_id.to_owned(),
                     captured_at_ms,
@@ -4813,11 +4849,7 @@ impl ShelluneView {
                         || !matches!(cached_ports, MonitorModuleStatus::NotProbed)
                         || !matches!(cached_services, MonitorModuleStatus::NotProbed)
                     {
-                        let captured_at_ms = self
-                            .monitor
-                            .get(sid)
-                            .and_then(|st| st.last_updated_ms)
-                            .unwrap_or_else(now_unix_ms);
+                        let captured_at_ms = cached_at_ms.unwrap_or_else(now_unix_ms);
                         let result = convert_monitor_runtime(
                             sid_owned,
                             captured_at_ms,
@@ -4913,7 +4945,7 @@ impl ShelluneView {
                     };
                     let mut result = convert_monitor_runtime(
                         sid_owned,
-                        now_unix_ms(),
+                        cached_at_ms.unwrap_or_else(now_unix_ms),
                         &query,
                         containers.as_ref(),
                         Some(&runtime),
@@ -4982,7 +5014,7 @@ impl ShelluneView {
                     };
                     let mut result = convert_monitor_runtime(
                         sid_owned,
-                        now_unix_ms(),
+                        cached_at_ms.unwrap_or_else(now_unix_ms),
                         &query,
                         containers.as_ref(),
                         Some(&runtime),
@@ -5156,7 +5188,6 @@ impl ShelluneView {
         let running = self.mcp_running();
         let pending = self.mcp.pending_approval_count();
         let error = self.mcp_visible_error();
-        let has_error = error.is_some();
 
         let (status_tone, status_label) = if pending > 0 {
             (Tone::Warning, strings.status_running)
@@ -5283,15 +5314,7 @@ impl ShelluneView {
                 strings.clients_count,
                 &[("count", &active_clients.len().to_string())],
             );
-            let mut groups: Vec<(String, Vec<&_>)> = Vec::new();
-            for session in &active_clients {
-                let label = session.display_label();
-                if let Some((_, members)) = groups.iter_mut().find(|(name, _)| name == &label) {
-                    members.push(session);
-                } else {
-                    groups.push((label, vec![session]));
-                }
-            }
+            let groups = clients::groups(active_clients);
             let total_groups = groups.len();
             let mut clients_box = div()
                 .flex()
@@ -5310,10 +5333,9 @@ impl ShelluneView {
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .child(SharedString::from(count_label)),
                 );
-            for (idx, (label, members)) in groups.into_iter().take(4).enumerate() {
-                let count = members.len();
-                let sids: Vec<String> = members.iter().map(|m| m.session_id.clone()).collect();
-                let revoke_label = label.clone();
+            for (idx, group) in groups.into_iter().take(4).enumerate() {
+                let label = group.label();
+                let count = group.len();
                 let btn_label = if count > 1 {
                     redesign.clients_revoke_all
                 } else {
@@ -5355,27 +5377,15 @@ impl ShelluneView {
                                 }),
                         )
                         .child(
-                            components::compact_button(btn_label, Variant::Ghost, metrics)
-                                .id(SharedString::from(format!(
-                                    "mcp.popover.client.revoke.{idx}"
-                                )))
-                                .debug_selector(move || format!("mcp.popover.client.revoke.{idx}"))
-                                .flex_none()
-                                .on_click(cx.listener(move |view, _event, _window, cx| {
-                                    if sids.len() == 1 {
-                                        view.mcp_revoke_client_session(
-                                            sids[0].clone(),
-                                            revoke_label.clone(),
-                                            cx,
-                                        );
-                                    } else {
-                                        view.mcp_revoke_client_group(
-                                            sids.clone(),
-                                            revoke_label.clone(),
-                                            cx,
-                                        );
-                                    }
-                                })),
+                            self.mcp_popover_revoke(
+                                components::compact_button(btn_label, Variant::Ghost, metrics)
+                                    .debug_selector(move || {
+                                        format!("mcp.popover.client.revoke.{idx}")
+                                    })
+                                    .flex_none(),
+                                &group,
+                                cx,
+                            ),
                         ),
                 );
             }
@@ -5473,14 +5483,14 @@ impl ShelluneView {
                         )),
                     ),
             );
-        if has_error && self.mcp_enabled() && !running {
+        if self.mcp_can_retry() {
             actions = actions.child(
                 components::compact_button(redesign.popover_retry, Variant::Secondary, metrics)
                     .id("mcp.popover.retry")
                     .debug_selector(|| "mcp.popover.retry".to_owned())
                     .on_click(cx.listener(|view, _event, _window, cx| {
                         view.mcp.status_popover_open = false;
-                        view.mcp_start_server(cx);
+                        view.set_mcp_enabled(true, cx);
                     })),
             );
         }
@@ -5740,6 +5750,134 @@ impl ShelluneView {
     // Keyboard Stops: Visible Focus, Tab Order, Enter/Space (R4, R5)
     // -----------------------------------------------------------------------
 
+    /// Enter either MCP page from Settings and handle draft or confirmation
+    /// cancellation before Escape moves the keyboard back to the sidebar.
+    pub(super) fn mcp_settings_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.platform || modifiers.alt {
+            return false;
+        }
+        if self
+            .settings_nav
+            .shows_item(super::settings::Item::ExternalMcp)
+        {
+            return self.ext_mcp_settings_key(event, window, cx);
+        }
+        if !self
+            .settings_nav
+            .shows_item(super::settings::Item::McpServer)
+        {
+            return false;
+        }
+        if event.keystroke.key == "escape" {
+            if self.mcp.audit_clear_pending.is_some() {
+                self.mcp_cancel_audit_clear(window, cx);
+                return true;
+            }
+            if self.mcp.token_rotate_confirm {
+                self.mcp_cancel_token_rotation(cx);
+                self.mcp_focus_setting(McpStop::TokenRotate, window, cx);
+                return true;
+            }
+        }
+        if event.keystroke.key == "tab"
+            && self
+                .destination_focus(crate::app::nav::Destination::Settings)
+                .is_focused(window)
+        {
+            let stop = if modifiers.shift {
+                self.mcp_settings_stops(cx)
+                    .last()
+                    .copied()
+                    .unwrap_or(McpStop::Enabled)
+            } else {
+                McpStop::Enabled
+            };
+            self.mcp_focus_setting(stop, window, cx);
+            return true;
+        }
+        false
+    }
+
+    fn mcp_focus_setting(&self, stop: McpStop, window: &mut Window, cx: &mut Context<Self>) {
+        self.mcp.reveal_settings_stop.set(Some(stop));
+        window.focus(&self.mcp_focus_handle(stop, cx));
+        cx.notify();
+    }
+
+    /// Some actions replace themselves with disabled controls, and a different
+    /// window can change the activity log or stop the listener at any time.
+    /// Preserve a nearby, safe keyboard target in either case.
+    fn mcp_settle_settings_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mcp.focus.get().is_none()
+            || self.workspace.destination() != crate::app::nav::Destination::Settings
+            || !self
+                .settings_nav
+                .shows_item(super::settings::Item::McpServer)
+        {
+            return;
+        }
+        let Some(focused) = McpStop::ALL
+            .iter()
+            .copied()
+            .take_while(|stop| !stop.in_banner())
+            .find(|stop| self.mcp_focus_handle(*stop, cx).is_focused(window))
+        else {
+            return;
+        };
+        let stops = self.mcp_settings_stops(cx);
+        if stops.contains(&focused)
+            && (focused != McpStop::Clients || self.mcp_client_target_visible())
+        {
+            return;
+        }
+        let adjacent = match focused {
+            McpStop::Clients if self.mcp_advanced_held(cx) => McpStop::Port,
+            McpStop::Clients => McpStop::Advanced,
+            McpStop::ToolsList => McpStop::Tools,
+            McpStop::PortApply => McpStop::Port,
+            McpStop::TimeoutApply => McpStop::Timeout,
+            McpStop::TestEndpoint => McpStop::CopyPreset,
+            McpStop::AuditClearConfirm if stops.contains(&McpStop::AuditClearCancel) => {
+                McpStop::AuditClearCancel
+            }
+            McpStop::AuditFilter
+            | McpStop::AuditOutcome
+            | McpStop::AuditHighRisk
+            | McpStop::AuditExportJson
+            | McpStop::AuditExportCsv
+            | McpStop::AuditClear
+            | McpStop::AuditClearCancel
+            | McpStop::AuditClearConfirm
+            | McpStop::AuditList
+            | McpStop::AuditReset => McpStop::Audit,
+            McpStop::RotateCancel | McpStop::RotateConfirm => McpStop::TokenRotate,
+            McpStop::Retry
+            | McpStop::ChangePort
+            | McpStop::PortEphemeralFix
+            | McpStop::PortEphemeralCustom => McpStop::CopyUrl,
+            McpStop::TokenReveal
+            | McpStop::TokenCopy
+            | McpStop::TokenRotate
+            | McpStop::Port
+            | McpStop::PortAuto
+            | McpStop::Timeout
+            | McpStop::TimeoutDefault => McpStop::Advanced,
+            _ => McpStop::Enabled,
+        };
+        let target = if stops.contains(&adjacent) {
+            adjacent
+        } else {
+            McpStop::Enabled
+        };
+        self.mcp_focus_setting(target, window, cx);
+    }
+
     /// The focus handle of one stop. Input-field stops delegate to their field's own
     /// focus handle; the switch uses the settings search target handle while one exists.
     fn mcp_focus_handle(&self, stop: McpStop, cx: &mut Context<Self>) -> FocusHandle {
@@ -5796,6 +5934,9 @@ impl ShelluneView {
     fn mcp_settings_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
         let running = self.mcp_running();
         let mut stops = vec![McpStop::Enabled];
+        if self.mcp_can_retry() {
+            stops.extend([McpStop::Retry, McpStop::ChangePort]);
+        }
         if running {
             stops.push(McpStop::CopyUrl);
             if self.mcp.settings().port == 0 {
@@ -5815,8 +5956,14 @@ impl ShelluneView {
         }
         if running {
             stops.push(McpStop::CopyPreset);
+            if self.mcp.effective_token_embed_mode() == TokenEmbedMode::EnvVar {
+                stops.push(McpStop::CopyExport);
+            }
             if !matches!(self.mcp.probe_state, McpProbeState::Testing) {
                 stops.push(McpStop::TestEndpoint);
+            }
+            if !self.mcp.active_sessions().is_empty() {
+                stops.push(McpStop::Clients);
             }
         }
         if !self.mcp_advanced_held(cx) {
@@ -5838,20 +5985,16 @@ impl ShelluneView {
             }
             stops.push(McpStop::TokenRotate);
             if self.mcp.token_rotate_confirm {
-                stops.extend([McpStop::RotateConfirm, McpStop::RotateCancel]);
+                stops.extend([McpStop::RotateCancel, McpStop::RotateConfirm]);
             }
         }
         if enabled {
-            stops.push(McpStop::Tools);
-        }
-        stops.push(McpStop::Audit);
-        if self.mcp.audit_open && !self.mcp.shared.borrow().audit_events.is_empty() {
-            stops.push(McpStop::AuditFilter);
-            if !self.mcp_filtered_audit_events(cx).is_empty() {
-                stops.extend([McpStop::AuditExportJson, McpStop::AuditExportCsv]);
+            stops.extend([McpStop::Tools, McpStop::ManagePermissions]);
+            if self.mcp.tools_open {
+                stops.push(McpStop::ToolsList);
             }
-            stops.push(McpStop::AuditClear);
         }
+        self.mcp_audit_stops(&mut stops, cx);
         stops
     }
 
@@ -5926,6 +6069,17 @@ impl ShelluneView {
         }
         if editable {
             stops.push(McpStop::ApprovalEdit);
+            if self.mcp.approval_edited_for == Some(request_id)
+                && self.mcp.with_displayed_approval(|_, pending, _| {
+                    build_edited_payload(
+                        &pending.request().operation,
+                        self.mcp.approval_edit_area.read(cx).text(),
+                    )
+                    .is_some()
+                }) == Some(true)
+            {
+                stops.push(McpStop::ApprovalReset);
+            }
         }
         if has_content {
             stops.push(McpStop::ApprovalCopy);
@@ -5977,6 +6131,9 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if from == McpStop::Clients && self.mcp_step_client(false, back, window, cx) {
+            return;
+        }
         let in_banner = from.in_banner();
         let stops = if in_banner {
             self.mcp_banner_stops(cx)
@@ -6001,13 +6158,50 @@ impl ShelluneView {
             None => Some(0),
         };
         match next.map(|index| stops[index]) {
-            Some(stop) => {
-                let handle = self.mcp_focus_handle(stop, cx);
-                window.focus(&handle);
+            Some(McpStop::Clients) => {
+                if !self.mcp_step_client(true, back, window, cx) {
+                    self.mcp_focus_setting(McpStop::Enabled, window, cx);
+                }
             }
+            Some(stop) if !in_banner => self.mcp_focus_setting(stop, window, cx),
+            Some(stop) => self.mcp_focus_banner_detail(stop, window, cx),
             None => self.mcp_leave_banner(window, cx),
         }
         cx.notify();
+    }
+
+    fn mcp_focus_banner_detail(&self, stop: McpStop, window: &mut Window, cx: &mut Context<Self>) {
+        let in_body = matches!(
+            stop,
+            McpStop::ApprovalTarget
+                | McpStop::ApprovalEdit
+                | McpStop::ApprovalReset
+                | McpStop::ApprovalCopy
+                | McpStop::ApprovalExpand
+                | McpStop::ApprovalEditInput
+                | McpStop::ApprovalManage
+                | McpStop::ApprovalAlways
+                | McpStop::ApprovalDenyReason
+        );
+        self.mcp.reveal_approval_stop.set(in_body.then_some(stop));
+        window.focus(&self.mcp_focus_handle(stop, cx));
+        cx.notify();
+    }
+
+    /// Longer requests share one scrollable body. Keep its head and its
+    /// decisions reachable while reviewing the full payload by keyboard.
+    fn mcp_scroll_approval(&self, key: &str, window: &mut Window) -> bool {
+        if self.mcp.approval_minimized == self.mcp.displayed_approval_id()
+            || matches!(key, "up" | "down")
+        {
+            return false;
+        }
+        crate::app::scrollbar::scroll_by_key(
+            self.metrics().control_height(),
+            &self.mcp.approval_body_scroll,
+            key,
+            window,
+        )
     }
 
     /// The banner stop that holds the keyboard, if one does.
@@ -6109,7 +6303,21 @@ impl ShelluneView {
     /// keyboard goes back to the work; when the banner now shows a request that has no
     /// such control, it lands on that request's Reject without counting it as read.
     pub(super) fn mcp_settle_banner_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mcp_settle_settings_focus(window, cx);
         self.clear_stale_rejection_draft(cx);
+        let shown = self.mcp.displayed_approval_id();
+        if self.mcp.approval_shown != shown {
+            self.mcp.approval_shown = shown;
+            self.mcp.approval_body_scroll.set_offset(Default::default());
+            self.mcp
+                .approval_note_preview_scroll
+                .set_offset(Default::default());
+            self.mcp.reveal_approval_stop.set(None);
+            self.mcp.deny_menu.close();
+            if self.mcp.approval_selection_owned.replace(false) {
+                self.markdown_selection.clear();
+            }
+        }
         let Some(stop) = self.mcp_focused_banner_stop_with_cx(window, cx) else {
             return;
         };
@@ -6187,6 +6395,9 @@ impl ShelluneView {
         let keyed = Rc::clone(&press);
         let in_banner = stop.in_banner();
         control
+            .when_some(self.mcp_reveal_probe(stop), |control, probe| {
+                control.relative().child(probe)
+            })
             .track_focus(&focus)
             .focus(move |style| style.border_2().border_color(ring))
             .on_mouse_down(
@@ -6220,6 +6431,14 @@ impl ShelluneView {
                         cx.stop_propagation();
                         view.mcp_leave_banner(window, cx);
                     }
+                    key if bare
+                        && !modifiers.shift
+                        && in_banner
+                        && view.mcp_scroll_approval(key, window) =>
+                    {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
                     _ => {}
                 }
             }))
@@ -6233,7 +6452,8 @@ impl ShelluneView {
             }))
     }
 
-    /// Wires Tab and Enter submit in the port, timeout, and audit filter fields, once (R2, R7, R8, R9).
+    /// Wire the numeric fields once. Enter leaves the current text intact so the
+    /// deferred update can validate and persist it before normalizing the field.
     fn mcp_wire_settings_inputs(&self, cx: &mut Context<Self>) {
         if !self.mcp.port_tab_wired.replace(true) {
             let view_tab = cx.weak_entity();
@@ -6259,7 +6479,7 @@ impl ShelluneView {
                             }
                         });
                     });
-                    true
+                    false
                 });
             });
         }
@@ -6287,7 +6507,7 @@ impl ShelluneView {
                             }
                         });
                     });
-                    true
+                    false
                 });
             });
         }
@@ -6564,8 +6784,8 @@ impl ShelluneView {
             .flex_1()
             .items_center()
             .min_w_0()
-            .gap_x(metrics.scale(spacing::TIGHT))
-            .gap_y(metrics.scale(spacing::HAIRLINE))
+            .gap_x(metrics.space(spacing::TIGHT))
+            .gap_y(metrics.space(spacing::HAIRLINE))
             .child(icons::icon(op_icon, metrics.icon_size(), tone.text()))
             .child(
                 div()
@@ -6588,17 +6808,20 @@ impl ShelluneView {
                     .debug_selector(|| "mcp.approval.edited".to_owned()),
             );
         }
+        let caller = SharedString::from(copy::fill(
+            redesign.approval_from,
+            &[("caller", &caller_label)],
+        ));
         title = title.child(
             div()
+                .id("mcp.approval.caller")
                 .min_w_0()
                 .truncate()
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .debug_selector(|| "mcp.approval.caller".to_owned())
-                .child(SharedString::from(copy::fill(
-                    redesign.approval_from,
-                    &[("caller", &caller_label)],
-                ))),
+                .tooltip(components::tooltip(caller.clone()))
+                .child(caller),
         );
 
         // The target: a link that jumps to the live terminal or shows the note, or the
@@ -6612,7 +6835,7 @@ impl ShelluneView {
                 .debug_selector(|| "mcp.approval.target".to_owned())
                 .flex()
                 .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .min_w_0()
                 .cursor_pointer()
                 .text_size(metrics.caption_size())
@@ -6675,7 +6898,7 @@ impl ShelluneView {
             ApprovalOperation::CreateNote { .. } | ApprovalOperation::ConnectHost { .. } => div()
                 .flex()
                 .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .min_w_0()
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -6709,7 +6932,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.space(spacing::HAIRLINE));
         if total > 1 {
             let queue_label = copy::fill(
                 strings.approval_queue,
@@ -6802,7 +7025,7 @@ impl ShelluneView {
             .justify_between()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "mcp.approval.head".to_owned())
             .child(title)
             .child(queue_and_time);
@@ -6841,8 +7064,8 @@ impl ShelluneView {
                         .flex_col()
                         .w_full()
                         .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .p(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .p(metrics.space(spacing::TIGHT))
                         .rounded(px(radius::MEDIUM))
                         .bg(theme::swatch(palette::SURFACE_SUNKEN))
                         .border_1()
@@ -6904,7 +7127,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.space(spacing::HAIRLINE));
         if editable {
             let orig_for_toggle = original_content.clone();
             let edit_button = if editing {
@@ -6935,25 +7158,25 @@ impl ShelluneView {
             if is_edited {
                 let orig_for_reset = original_content;
                 content_actions = content_actions.child(
-                    components::compact_button(
-                        strings.approval_edit_reset,
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .id(SharedString::from(format!(
-                        "mcp.approval.edit_reset.{request_id}"
-                    )))
-                    .debug_selector(|| "mcp.approval.edit_reset".to_owned())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _event, window, _cx| {
-                            window.prevent_default();
-                            view.mcp.banner_button_down = true;
-                        }),
-                    )
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.mcp_reset_approval_edit(request_id, orig_for_reset.clone(), cx);
-                    })),
+                    self.mcp_control(
+                        McpStop::ApprovalReset,
+                        components::compact_button(
+                            strings.approval_edit_reset,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id(SharedString::from(format!(
+                            "mcp.approval.edit_reset.{request_id}"
+                        )))
+                        .debug_selector(|| "mcp.approval.edit_reset".to_owned()),
+                        move |view, by_key, window, cx| {
+                            view.mcp_reset_approval_edit(request_id, orig_for_reset.clone(), cx);
+                            if by_key {
+                                view.mcp_focus_banner_detail(McpStop::ApprovalEdit, window, cx);
+                            }
+                        },
+                        cx,
+                    ),
                 );
             }
         }
@@ -6997,6 +7220,7 @@ impl ShelluneView {
             ApprovalOperation::SftpUploadFile { .. } => redesign.approval_sftp_upload_label,
             ApprovalOperation::SftpDownloadFile { .. } => redesign.approval_sftp_download_label,
             ApprovalOperation::SftpRenamePath { .. } => redesign.approval_sftp_rename_label,
+            _ if !expanded && !editing => redesign.approval_preview,
             _ => strings.approval_content,
         };
         let content_head = div()
@@ -7012,11 +7236,16 @@ impl ShelluneView {
                 }
             })
             .flex()
+            .flex_none()
+            .min_w_0()
             .items_center()
             .justify_between()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .child(SharedString::from(content_label)),
@@ -7027,6 +7256,8 @@ impl ShelluneView {
             div()
                 .w_full()
                 .flex_none()
+                .relative()
+                .children(self.mcp_reveal_probe(McpStop::ApprovalEditInput))
                 .debug_selector(|| "mcp.approval.edit_input".to_owned())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -7050,8 +7281,6 @@ impl ShelluneView {
                 .into_any_element()
         } else {
             self.mcp_readonly_well("mcp.approval.content", &shown_content, cx)
-                .track_scroll(&self.mcp.approval_scroll)
-                .max_h(metrics.scale(MCP_APPROVAL_CONTENT_MAX_HEIGHT))
                 .into_any_element()
         };
 
@@ -7060,6 +7289,9 @@ impl ShelluneView {
             div()
                 .w_full()
                 .min_w(metrics.scale(MCP_DENY_REASON_MIN_WIDTH))
+                .relative()
+                .flex_none()
+                .children(self.mcp_reveal_probe(McpStop::ApprovalDenyReason))
                 .debug_selector(|| "mcp.approval.deny_reason".to_owned())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -7109,7 +7341,7 @@ impl ShelluneView {
                 .items_center()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(
                     self.mcp_control(
                         McpStop::ApprovalManage,
@@ -7183,13 +7415,14 @@ impl ShelluneView {
             .id("mcp.approval.body")
             .debug_selector(|| "mcp.approval.body".to_owned())
             .track_scroll(&self.mcp.approval_body_scroll)
+            .pr(crate::app::scrollbar::track_width(metrics))
             .flex()
             .flex_col()
             .flex_shrink()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HALF))
             .children(grant_options)
             .children(scope)
             .child(full_target)
@@ -7258,13 +7491,13 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(grant_button)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .child(
                         self.mcp_control(
                             McpStop::ApprovalDeny,
@@ -7305,7 +7538,7 @@ impl ShelluneView {
             .justify_between()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "mcp.approval.footer".to_owned())
             .child(
                 div()
@@ -7319,7 +7552,7 @@ impl ShelluneView {
             )
             .child(action_buttons);
 
-        let bar_inset = metrics.scale(spacing::BASE);
+        let bar_inset = metrics.space(spacing::BASE);
         let banner = div()
             .relative()
             .flex()
@@ -7338,10 +7571,10 @@ impl ShelluneView {
                 Elevation::Raised.shadows()
             })
             .when(floating, |el| el.occlude())
-            .pl(bar_inset + px(components::CALLOUT_BAR_WIDTH) + metrics.scale(spacing::SNUG))
-            .pr(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT))
+            .pl(bar_inset + px(components::CALLOUT_BAR_WIDTH) + metrics.space(spacing::SNUG))
+            .pr(metrics.space(spacing::BASE))
+            .py(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "mcp.approval.banner".to_owned())
             // Pressing the banner itself, not one of its buttons, is the explicit
             // way to give it the keyboard; it lands on Reject.
@@ -7362,14 +7595,21 @@ impl ShelluneView {
                     .debug_selector(|| "mcp.approval.bar".to_owned())
                     .absolute()
                     .left(bar_inset)
-                    .top(metrics.scale(spacing::SNUG))
-                    .bottom(metrics.scale(spacing::SNUG))
+                    .top(metrics.space(spacing::SNUG))
+                    .bottom(metrics.space(spacing::SNUG))
                     .w(px(components::CALLOUT_BAR_WIDTH))
                     .rounded_full()
                     .bg(tone.text()),
             )
             .child(head)
-            .when(!minimized, |card| card.child(body).child(footer));
+            .when(!minimized, |card| {
+                card.child(body)
+                    .child(crate::app::scrollbar::bar(
+                        "mcp.approval.scroll",
+                        self.mcp.approval_body_scroll.clone(),
+                    ))
+                    .child(footer)
+            });
 
         if floating {
             // Non-blocking top-anchored overlay above modal.scrim and modal dialogs:
@@ -7394,8 +7634,8 @@ impl ShelluneView {
 
     /// Read-only monospace text in a sunken well that can be drag-selected into the
     /// window's shared selection, so Cmd/Ctrl+C copies the part selected (R4). A press
-    /// in it selects text and leaves the keyboard where it is. The caller bounds its
-    /// height; it scrolls inside.
+    /// in it selects text and leaves the keyboard where it is. The enclosing
+    /// details area scrolls the payload and context together.
     fn mcp_readonly_well(
         &self,
         selector: &'static str,
@@ -7420,13 +7660,12 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .flex_none()
-            .overflow_y_scroll()
             .rounded(px(radius::MEDIUM))
             .bg(theme::swatch(palette::SURFACE_SUNKEN))
             .border_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::TIGHT))
             .font_family(crate::app::terminal::monospace_family())
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -7488,8 +7727,7 @@ impl ShelluneView {
                     self.mcp.banner_return = window.focused(cx);
                 }
                 self.mcp.approval_key_front = Some(request_id);
-                let handle = self.mcp_focus_handle(McpStop::ApprovalDenyReason, cx);
-                window.focus(&handle);
+                self.mcp_focus_banner_detail(McpStop::ApprovalDenyReason, window, cx);
             }
             _ => self.mcp_reject_all(window, cx),
         }
@@ -7575,6 +7813,11 @@ impl ShelluneView {
                 if modifiers.shift || (event.is_held && matches!(key, "enter" | "space")) {
                     return;
                 }
+                if !view.mcp.deny_menu.is_open() && view.mcp_scroll_approval(key, window) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
                 if key == "escape" && !view.mcp.deny_menu.is_open() {
                     cx.stop_propagation();
                     view.mcp_leave_banner(window, cx);
@@ -7603,7 +7846,7 @@ impl ShelluneView {
     /// What the port field holds: the port it parses to (an empty field means `0`,
     /// automatic), or `None` when it is not a port at all.
     fn mcp_port_field_value(&self, cx: &gpui::App) -> Option<u16> {
-        let raw = self.mcp.port_field.read(cx).text().trim().to_owned();
+        let raw = self.mcp.port_field.read(cx).text().trim();
         if raw.is_empty() {
             Some(0)
         } else {
@@ -7640,10 +7883,20 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// The static capture address is confined to the settings UI. Copy, probe,
+    /// server lifecycle and runtime status always consult the actual listener.
+    fn mcp_settings_endpoint(&self) -> Option<String> {
+        #[cfg(feature = "ui-capture")]
+        if self.mcp.capture_preview {
+            return Some("http://127.0.0.1:49152/mcp".to_owned());
+        }
+        self.mcp_endpoint_url()
+    }
+
     /// A client config snippet as the settings page previews it: the live endpoint
     /// with the token masked (or `${SHELLUNE_MCP_TOKEN}` in `EnvVar` mode), never the real token.
     fn mcp_preset_preview(&self, preset: McpClientPreset) -> Option<String> {
-        let endpoint = self.mcp.endpoint_url()?;
+        let endpoint = self.mcp_settings_endpoint()?;
         let mode = if preset == self.mcp.client_preset {
             self.mcp.effective_token_embed_mode()
         } else {
@@ -7676,6 +7929,18 @@ impl ShelluneView {
         )
     }
 
+    /// The surrounding section already separates these rows with hairlines.
+    fn mcp_disclosure(
+        open: bool,
+        title: &'static str,
+        hint: impl Into<SharedString>,
+        metrics: theme::Metrics,
+    ) -> Div {
+        components::disclosure(open, title, hint, metrics)
+            .border_color(theme::clear())
+            .px(px(0.))
+    }
+
     /// One part of the settings card, under a subtle hairline.
     fn mcp_page_part(selector: &'static str, metrics: theme::Metrics) -> Div {
         div()
@@ -7683,12 +7948,82 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::BASE))
+            .py(metrics.space(spacing::SNUG))
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || selector.to_owned())
+    }
+
+    fn mcp_can_retry(&self) -> bool {
+        self.mcp_enabled()
+            && !self.mcp_running()
+            && self.mcp.read_problem.is_none()
+            && self.mcp.status_error().is_some()
+    }
+
+    /// Keep keyboard navigation inside the list while it has focus. The
+    /// outer settings page must also show the bottom of the last visible row.
+    fn mcp_readable_list(&self, stop: McpStop, list: Stateful<Div>, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let (handle, height, id) = match stop {
+            McpStop::ToolsList => (
+                &self.mcp.tools_scroll,
+                MCP_TOOLS_MAX_HEIGHT,
+                "settings.mcp.tools.scroll",
+            ),
+            McpStop::AuditList => (
+                &self.mcp.audit_scroll,
+                MCP_AUDIT_MAX_HEIGHT,
+                "settings.mcp.audit.scroll",
+            ),
+            _ => unreachable!("only the tool and activity lists are read-only"),
+        };
+        let available =
+            self.settings_scroll.bounds().size.height - metrics.space(spacing::BASE) * 2.;
+        let height = if available > metrics.control_height() {
+            metrics.scale(height).min(available)
+        } else {
+            metrics.scale(height)
+        };
+        let focus = self.mcp_focus_handle(stop, cx);
+        let scroll = handle.clone();
+        let ring = theme::swatch(palette::FOCUS_RING);
+        let list = list
+            .track_scroll(handle)
+            .track_focus(&focus)
+            .focus(move |style| style.border_color(ring))
+            .max_h(height)
+            .overflow_y_scroll()
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if modifiers.control || modifiers.alt || modifiers.platform {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if key == "tab" {
+                    view.mcp_step_focus(stop, modifiers.shift, window, cx);
+                } else if modifiers.shift
+                    || !crate::app::scrollbar::scroll_by_key(
+                        view.metrics().control_height(),
+                        &scroll,
+                        key,
+                        window,
+                    )
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                window.prevent_default();
+            }));
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .children(self.mcp_reveal_probe(stop))
+            .child(list)
+            .child(crate::app::scrollbar::bar(id, handle.clone()))
     }
 
     /// Settings page for the device-local loopback MCP Server (R1, R4, R7, R11; ADR-3).
@@ -7699,46 +8034,15 @@ impl ShelluneView {
     /// by name and version. The advanced port, timeout and token, the exposed tools and
     /// the recent activity follow, each folded under a one-line heading.
     pub(super) fn settings_mcp_server_page(&self, cx: &mut Context<Self>) -> Div {
-        let locale = self.workspace.locale();
-        let strings = copy::mcp_for(locale);
-        let metrics = self.metrics();
-
         self.mcp_wire_settings_inputs(cx);
-
-        let running = self.mcp_running();
-        let has_error = self.mcp.read_problem.is_some() || self.mcp.status_error().is_some();
-
+        let running = self.mcp_settings_endpoint().is_some();
         let mut card = self
             .settings_surface_card("mcp-server")
-            .p(px(0.0))
-            .gap(px(0.0))
-            .overflow_hidden();
-
-        card = card.child(self.mcp_status_section(running, has_error, cx));
-
-        // Start and settings failures sit right under the state they explain.
-        let notices = [
-            self.mcp.read_problem.as_ref().map(|problem| {
-                (
-                    Tone::Danger,
-                    copy::fill(strings.error_read_problem, &[("reason", problem)]),
-                    "settings.mcp.read_problem",
-                )
-            }),
-            self.mcp
-                .status_error()
-                .map(|err| (Tone::Danger, err, "settings.mcp.error")),
-        ];
-        for (tone, text, selector) in notices.into_iter().flatten() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::BASE))
-                    .pb(metrics.scale(spacing::SNUG))
-                    .child(Self::mcp_notice(tone, text, selector, metrics)),
-            );
-        }
+            .p(px(0.))
+            .gap(px(0.))
+            .flex_none()
+            .overflow_hidden()
+            .child(self.mcp_status_section(running, cx));
 
         // While off, the page is the status card and its note; only the folded
         // Advanced (port, timeout, token) and Recent activity stay below it, so
@@ -7759,13 +8063,15 @@ impl ShelluneView {
     /// The first part of the page: the state, its switch and, while running, the
     /// address and its copy button - and, on an automatic port, the warning that the
     /// port moves with its one-press fix.
-    fn mcp_status_section(&self, running: bool, has_error: bool, cx: &mut Context<Self>) -> Div {
+    fn mcp_status_section(&self, running: bool, cx: &mut Context<Self>) -> Div {
         let strings = copy::mcp_for(self.workspace.locale());
+        let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
+        let can_retry = self.mcp_can_retry();
         let ux = copy::ux();
         let metrics = self.metrics();
         let (status_tone, status_label) = if running {
             (Tone::Positive, strings.status_running)
-        } else if has_error {
+        } else if can_retry {
             (Tone::Danger, strings.status_error)
         } else {
             (Tone::Neutral, strings.status_stopped)
@@ -7791,14 +8097,14 @@ impl ShelluneView {
             .justify_between()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .debug_selector(|| "settings.mcp.status".to_owned())
                     .child(components::status_dot(status_tone, metrics))
                     // The word keeps its own width: in a wrapping row a shrinkable
@@ -7815,13 +8121,13 @@ impl ShelluneView {
                     ),
             )
             .child(switch);
-        let endpoint_line = match self.mcp_endpoint_url() {
-            Some(url) => div()
+        let endpoint_line = self.mcp_settings_endpoint().map(|url| {
+            div()
                 .flex()
                 .items_center()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(
                     div()
                         .flex_1()
@@ -7837,7 +8143,7 @@ impl ShelluneView {
                     let copied = self.is_copied_feedback("settings.mcp.copy.url");
                     let button = if copied {
                         components::compact_button("", Variant::Ghost, metrics)
-                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .gap(metrics.space(spacing::HAIRLINE))
                             .text_color(theme::swatch(palette::POSITIVE))
                             .child(icons::icon(
                                 Icon::Check,
@@ -7863,16 +8169,66 @@ impl ShelluneView {
                         cx,
                     )
                     .flex_none()
-                }),
-            None => div()
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(|| "settings.mcp.endpoint".to_owned())
-                .child(SharedString::from(strings.endpoint_stopped)),
+                })
+        });
+        let message = if running {
+            Some(redesign.local_running)
+        } else if self.mcp_visible_error().is_some() {
+            None
+        } else if enabled {
+            Some(redesign.local_waiting)
+        } else {
+            Some(redesign.local_stopped)
         };
+        let error = self.mcp_visible_error().map(|text| {
+            let selector = if self.mcp.read_problem.is_some() {
+                "settings.mcp.read_problem"
+            } else {
+                "settings.mcp.error"
+            };
+            self.settings_tone_line(Tone::Danger, selector, text, None)
+        });
+        let retry = can_retry.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.space(spacing::TIGHT))
+                .child(
+                    self.mcp_control(
+                        McpStop::Retry,
+                        components::compact_button(
+                            redesign.popover_retry,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id("settings.mcp.retry")
+                        .debug_selector(|| "settings.mcp.retry".to_owned()),
+                        |view, by_key, window, cx| {
+                            if view.mcp_can_retry() {
+                                view.set_mcp_enabled(true, cx);
+                                if by_key && view.mcp_running() {
+                                    view.mcp_focus_setting(McpStop::CopyUrl, window, cx);
+                                }
+                            }
+                        },
+                        cx,
+                    ),
+                )
+                .child(
+                    self.mcp_control(
+                        McpStop::ChangePort,
+                        components::compact_button(
+                            redesign.local_change_port,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("settings.mcp.change_port")
+                        .debug_selector(|| "settings.mcp.change_port".to_owned()),
+                        |view, _, window, cx| view.mcp_open_custom_port(window, cx),
+                        cx,
+                    ),
+                )
+        });
         let ephemeral =
             (running && self.mcp.settings().port == 0).then(|| self.mcp_port_ephemeral_callout(cx));
         let port_fixed = (running
@@ -7886,7 +8242,7 @@ impl ShelluneView {
                 .items_center()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::POSITIVE))
                 .debug_selector(|| "settings.mcp.port_fixed_notice".to_owned())
@@ -7911,25 +8267,30 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::HALF))
+            .px(metrics.space(spacing::BASE))
+            .py(metrics.space(spacing::SNUG))
             .debug_selector(|| "settings.mcp.header".to_owned())
             .child(state_line)
-            .child(endpoint_line)
+            .children(endpoint_line)
             .children(port_fixed)
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(strings.module_hint)),
-            )
-            .children(
-                ephemeral.map(|callout| div().pt(metrics.scale(spacing::HALF)).child(callout)),
-            )
+            .when_some(message, |el, text| {
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .when(!running, |el| {
+                            el.debug_selector(|| "settings.mcp.endpoint".to_owned())
+                        })
+                        .child(text),
+                )
+            })
+            .children(error)
+            .children(retry)
+            .children(ephemeral)
     }
 
     /// The warning shown while the listener runs on an automatic port: the port moves
@@ -7939,70 +8300,75 @@ impl ShelluneView {
         let strings = copy::mcp_for(self.workspace.locale());
         let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
         let metrics = self.metrics();
-        components::callout_frame(
-            Tone::Warning,
-            "settings.mcp.port_ephemeral_warning",
-            metrics,
-        )
-        .flex_wrap()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(metrics.scale(MCP_APPROVAL_HINT_MIN_WIDTH))
-                .gap(metrics.scale(spacing::HALF))
-                .child(
-                    div()
-                        .min_w_0()
-                        .font_weight(metrics.medium_weight())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(SharedString::from(redesign.port_ephemeral_title)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(SharedString::from(redesign.port_ephemeral_body)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::HALF))
-                .child(
-                    self.mcp_control(
-                        McpStop::PortEphemeralFix,
-                        components::compact_button(
-                            strings.port_ephemeral_fix,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id("settings.mcp.port_ephemeral.fix")
-                        .debug_selector(|| "settings.mcp.port_ephemeral.fix".to_owned()),
-                        |view, by_key, window, cx| view.mcp_fix_current_port(by_key, window, cx),
-                        cx,
+        div()
+            .flex()
+            .flex_wrap()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .pt(metrics.space(spacing::HALF))
+            .debug_selector(|| "settings.mcp.port_ephemeral_warning".to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .flex_grow()
+                    .flex_basis(metrics.scale(MCP_AUTO_PORT_HINT_BASIS))
+                    .min_w_0()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(icons::icon(
+                        components::tone_icon(Tone::Warning),
+                        metrics.small_icon_size(),
+                        Tone::Warning.text(),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(redesign.port_ephemeral_body),
                     ),
-                )
-                .child(
-                    self.mcp_control(
-                        McpStop::PortEphemeralCustom,
-                        components::compact_button(
-                            redesign.port_ephemeral_custom,
-                            Variant::Ghost,
-                            metrics,
-                        )
-                        .id("settings.mcp.port_ephemeral.custom")
-                        .debug_selector(|| "settings.mcp.port_ephemeral.custom".to_owned()),
-                        |view, _by_key, window, cx| view.mcp_open_custom_port(window, cx),
-                        cx,
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(
+                        self.mcp_control(
+                            McpStop::PortEphemeralFix,
+                            components::compact_button(
+                                strings.port_ephemeral_fix,
+                                Variant::Secondary,
+                                metrics,
+                            )
+                            .id("settings.mcp.port_ephemeral.fix")
+                            .debug_selector(|| "settings.mcp.port_ephemeral.fix".to_owned()),
+                            |view, by_key, window, cx| {
+                                view.mcp_fix_current_port(by_key, window, cx)
+                            },
+                            cx,
+                        ),
+                    )
+                    .child(
+                        self.mcp_control(
+                            McpStop::PortEphemeralCustom,
+                            components::compact_button(
+                                redesign.port_ephemeral_custom,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id("settings.mcp.port_ephemeral.custom")
+                            .debug_selector(|| "settings.mcp.port_ephemeral.custom".to_owned()),
+                            |view, _by_key, window, cx| view.mcp_open_custom_port(window, cx),
+                            cx,
+                        ),
                     ),
-                ),
-        )
+            )
     }
 
     /// The clients of the connect-a-client drop-down, in its order; the last is the
@@ -8095,6 +8461,8 @@ impl ShelluneView {
             metrics,
         )
         .w(metrics.scale(MCP_CLIENT_PICKER_WIDTH))
+        .relative()
+        .children(self.mcp_reveal_probe(McpStop::ClientPicker))
         .track_focus(&focus)
         .focus(move |style| style.border_2().border_color(ring))
         .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
@@ -8142,9 +8510,8 @@ impl ShelluneView {
 
     /// The second part of the page, connecting a client (ADR-3): one row with the
     /// client drop-down, the generic transport and the token mode; where the
-    /// configuration goes; the warnings that apply, one a line; the configuration as
-    /// a read-only block that can be drag-selected (its copy button and "Copy config"
-    /// copy the real token); then Copy and the loopback self-test (R4, R7, R9).
+    /// configuration goes, security guidance, copy and probe actions, and a
+    /// selectable preview. Inline copy uses the real token, never its mask.
     #[allow(clippy::too_many_lines)]
     fn mcp_client_section(&self, running: bool, cx: &mut Context<Self>) -> Div {
         let locale = self.workspace.locale();
@@ -8245,36 +8612,48 @@ impl ShelluneView {
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "settings.mcp.client_picker.row".to_owned())
             .child(
                 div()
                     .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(SharedString::from(redesign.client_picker)),
             )
             .child(self.mcp_client_picker(cx))
             .children(generic_switch)
             .child(token_mode_switch);
 
-        let project_git_notice = active_preset.is_project_local_config().then(|| {
-            if active_token_mode == TokenEmbedMode::Inline {
-                Self::mcp_notice(
-                    Tone::Warning,
-                    strings.preset_git_inline_warning.to_owned(),
-                    "settings.mcp.preset.git_warning",
-                    metrics,
-                )
+        // Explain what each copy action places on the clipboard. The config
+        // preview stays masked even when Inline is explicitly selected.
+        let token_notice = if !running {
+            None
+        } else if active_token_mode == TokenEmbedMode::EnvVar {
+            let instruction = if active_preset.is_project_local_config() {
+                redesign.local_env_hint
             } else {
-                Self::mcp_notice(
-                    Tone::Info,
-                    strings.preset_git_env_hint.to_owned(),
-                    "settings.mcp.preset.git_hint",
-                    metrics,
-                )
-            }
-        });
+                redesign.preview_hint_env
+            };
+            Some(self.settings_tone_line(
+                Tone::Info,
+                "settings.mcp.preset.git_hint",
+                instruction,
+                Some(redesign.local_export_warning),
+            ))
+        } else {
+            let warning = active_preset
+                .is_project_local_config()
+                .then_some(strings.preset_git_inline_warning);
+            Some(self.settings_tone_line(
+                Tone::Warning,
+                "settings.mcp.preset.git_warning",
+                strings.preview_hint,
+                warning,
+            ))
+        };
 
         let appimage_warning =
             (active_preset.uses_stdio_bridge() && is_ephemeral_appimage).then(|| {
@@ -8292,7 +8671,7 @@ impl ShelluneView {
             let button = if copied {
                 let check_color = theme::swatch(palette::ON_ACCENT);
                 components::compact_button("", Variant::Primary, metrics)
-                    .gap(metrics.scale(spacing::HAIRLINE))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .text_color(check_color)
                     .child(icons::icon(
                         Icon::Check,
@@ -8322,7 +8701,7 @@ impl ShelluneView {
             )
             .id("settings.mcp.preset.copy")
             .debug_selector(|| "settings.mcp.preset.copy".to_owned())
-            .tooltip(components::tooltip(strings.copy_needs_running))
+            .tooltip(components::tooltip(redesign.local_wait_copy))
         };
 
         // Test endpoint self-test button (secondary when running; disabled when stopped).
@@ -8353,12 +8732,11 @@ impl ShelluneView {
             if running {
                 btn
             } else {
-                btn.tooltip(components::tooltip(strings.copy_needs_running))
+                btn.tooltip(components::tooltip(redesign.local_wait_copy))
             }
         };
 
-        // Inline result badge for Test endpoint success; full-width wrapping notice for errors
-        // so long diagnostic reasons never overflow at 720x480 / 115% zoom.
+        // Keep successful probes inline and let long error details wrap across the row.
         let probe_ok_badge = match &self.mcp.probe_state {
             McpProbeState::Ok { elapsed_ms } => Some(
                 components::chip(
@@ -8387,10 +8765,7 @@ impl ShelluneView {
         let format_chip = active_preset.format_label().to_ascii_uppercase();
 
         let mut section = Self::mcp_page_part("settings.mcp.client", metrics)
-            .gap(metrics.scale(spacing::SNUG))
-            .child(
-                self.settings_section_header(redesign.connect_title, Some(redesign.connect_hint)),
-            )
+            .gap(metrics.space(spacing::SNUG))
             .child(picker_row)
             .child(
                 div()
@@ -8398,12 +8773,12 @@ impl ShelluneView {
                     .items_center()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .whitespace_normal()
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .debug_selector(|| "settings.mcp.preset.path".to_owned())
@@ -8414,48 +8789,15 @@ impl ShelluneView {
                             .flex_none(),
                     ),
             )
-            .children(project_git_notice)
+            .children(token_notice)
             .children(appimage_warning);
-
-        if running && let Some(body) = self.mcp_preset_preview(active_preset) {
-            let copier = cx.entity().downgrade();
-            let preview_hint = if active_token_mode == TokenEmbedMode::EnvVar {
-                redesign.preview_hint_env
-            } else {
-                strings.preview_hint
-            };
-            section = section
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(preview_hint)),
-                )
-                .child(components::readonly_code_block(
-                    "settings.mcp.preset.preview",
-                    &body,
-                    &self.readonly_surface(),
-                    Some(metrics.scale(MCP_PREVIEW_MAX_HEIGHT)),
-                    // The preview masks the token; its copy button copies what a client
-                    // needs, as "Copy config" does.
-                    Some(Rc::new(move |_window, cx| {
-                        let _ = copier.update(cx, |view, cx| {
-                            view.mcp_copy_preset_config(active_preset, cx);
-                        });
-                    })),
-                    metrics,
-                ));
-        }
 
         let copy_export_button =
             (running && active_token_mode == TokenEmbedMode::EnvVar).then(|| {
                 let copied = self.is_copied_feedback("settings.mcp.preset.copy_export");
                 let button = if copied {
                     components::compact_button("", Variant::Secondary, metrics)
-                        .gap(metrics.scale(spacing::HAIRLINE))
+                        .gap(metrics.space(spacing::HAIRLINE))
                         .text_color(theme::swatch(palette::POSITIVE))
                         .child(icons::icon(
                             Icon::Check,
@@ -8470,13 +8812,15 @@ impl ShelluneView {
                         metrics,
                     )
                 };
-                button
-                    .id("settings.mcp.preset.copy_export")
-                    .debug_selector(|| "settings.mcp.preset.copy_export".to_owned())
-                    .tooltip(components::tooltip(redesign.copy_export_cmd_tip))
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.mcp_copy_export_command(cx);
-                    }))
+                self.mcp_control(
+                    McpStop::CopyExport,
+                    button
+                        .id("settings.mcp.preset.copy_export")
+                        .debug_selector(|| "settings.mcp.preset.copy_export".to_owned())
+                        .tooltip(components::tooltip(redesign.copy_export_cmd_tip)),
+                    |view, _, _, cx| view.mcp_copy_export_command(cx),
+                    cx,
+                )
             });
 
         section = section
@@ -8486,7 +8830,7 @@ impl ShelluneView {
                     .flex_wrap()
                     .items_center()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(copy_button)
                     .children(copy_export_button)
                     .child(test_button)
@@ -8503,377 +8847,81 @@ impl ShelluneView {
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
                     .debug_selector(|| "settings.mcp.copy.reason".to_owned())
-                    .child(SharedString::from(strings.copy_needs_running)),
+                    .child(SharedString::from(redesign.local_wait_copy)),
             );
         }
+        if let Some(body) = self.mcp_preset_preview(active_preset) {
+            let copier = cx.entity().downgrade();
+            section = section.child(components::readonly_code_block(
+                "settings.mcp.preset.preview",
+                &body,
+                &self.readonly_surface(),
+                // A short, generated config has a known shape. Let Settings
+                // scroll it with the page so its closing braces stay visible.
+                None,
+                // The preview masks the token; its copy button copies what a client
+                // needs, as "Copy config" does.
+                Some(Rc::new(move |_window, cx| {
+                    let _ = copier.update(cx, |view, cx| {
+                        view.mcp_copy_preset_config(active_preset, cx);
+                    });
+                })),
+                metrics,
+            ));
+        }
+
         section
     }
 
-    /// Revokes every session of one connected client (same name and version) at once.
-    fn mcp_revoke_client_group(
-        &mut self,
-        session_ids: Vec<String>,
-        client_label: String,
-        cx: &mut Context<Self>,
-    ) {
-        let mut revoked = 0usize;
-        for session_id in &session_ids {
-            if self.mcp.revoke_session(session_id) {
-                revoked += 1;
-            }
-        }
-        if revoked == 0 {
-            return;
-        }
-        self.mcp.clients_expanded.remove(&client_label);
-        let strings = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
-        self.toast(
-            Tone::Neutral,
-            copy::fill(
-                strings.toast_clients_revoked,
-                &[("client", &client_label), ("count", &revoked.to_string())],
-            ),
-            None,
-            cx,
-        );
-        self.broadcast_hub(HubBroadcast::McpUpdated, cx);
-        cx.notify();
-    }
-
-    /// Unfolds or folds the sessions of one connected client.
-    fn mcp_toggle_client_group(&mut self, client_label: String, cx: &mut Context<Self>) {
-        if !self.mcp.clients_expanded.remove(&client_label) {
-            self.mcp.clients_expanded.insert(client_label);
-        }
-        cx.notify();
-    }
-
-    /// The connected clients (R9, ADR-3), grouped by name and version: a client that
-    /// opened five sessions is one row with "×5", its last activity and "Revoke all";
-    /// unfolded, each session is a row of its own that can be revoked alone.
-    #[allow(clippy::too_many_lines)]
-    fn mcp_clients_section(&self, cx: &mut Context<Self>) -> Div {
-        let locale = self.workspace.locale();
-        let strings = copy::mcp_for(locale);
-        let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(locale);
-        let metrics = self.metrics();
-        let sessions: Vec<ActiveMcpSession> = self.mcp.active_sessions();
-        let count = sessions.len();
-        let subtle = theme::swatch(palette::BORDER_SUBTLE);
-
-        // Groups in the order their most recent session is listed (most recent first);
-        // each session keeps its index in that list.
-        let mut groups: Vec<(String, Vec<(usize, ActiveMcpSession)>)> = Vec::new();
-        for (idx, session) in sessions.into_iter().enumerate() {
-            let label = session.display_label();
-            match groups.iter_mut().find(|(name, _)| *name == label) {
-                Some((_, members)) => members.push((idx, session)),
-                None => groups.push((label, vec![(idx, session)])),
-            }
-        }
-
-        let revoke_button = |selector: String, label: &'static str| {
-            components::compact_button(label, Variant::Ghost, metrics)
-                .text_color(Tone::Danger.text())
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .flex_none()
-        };
-
-        let body = if count == 0 {
-            div()
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(|| "settings.mcp.clients.empty".to_owned())
-                .child(SharedString::from(strings.clients_empty))
-                .into_any_element()
-        } else {
-            let now = crate::app::remote::now_unix();
-            let mut list = div()
-                .id("settings.mcp.clients.list")
-                .debug_selector(|| "settings.mcp.clients.list".to_owned())
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .max_h(metrics.scale(MCP_CLIENTS_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(subtle);
-            for (group_idx, (label, members)) in groups.into_iter().enumerate() {
-                let size = members.len();
-                let expanded = size > 1 && self.mcp.clients_expanded.contains(&label);
-                let proto = members[0].1.protocol_version.clone();
-                let latest = members
-                    .iter()
-                    .map(|(_, session)| session.last_active_unix)
-                    .max()
-                    .unwrap_or(0);
-                let active_label = copy::fill(
-                    strings.clients_last_active,
-                    &[("when", &copy::relative_time(latest, now, locale))],
-                );
-                let toggle_label = label.clone();
-                let mut head = div()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .px(metrics.scale(spacing::TIGHT))
-                    .py(metrics.scale(spacing::HALF))
-                    .when(group_idx > 0, |row| row.border_t_1().border_color(subtle))
-                    .debug_selector(move || format!("settings.mcp.clients.group.{group_idx}"));
-                head = if size > 1 {
-                    head.child(
-                        components::icon_only_button(
-                            if expanded {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            metrics,
-                        )
-                        .id(SharedString::from(format!(
-                            "settings.mcp.clients.group.{group_idx}.toggle"
-                        )))
-                        .debug_selector(move || {
-                            format!("settings.mcp.clients.group.{group_idx}.toggle")
-                        })
-                        .flex_none()
-                        .tooltip(components::tooltip(if expanded {
-                            redesign.clients_collapse_tip
-                        } else {
-                            redesign.clients_expand_tip
-                        }))
-                        .on_click(cx.listener(
-                            move |view, _event, _window, cx| {
-                                view.mcp_toggle_client_group(toggle_label.clone(), cx);
-                            },
-                        )),
-                    )
-                } else {
-                    head.child(
-                        div()
-                            .flex_none()
-                            .w(metrics.hit_target())
-                            .flex()
-                            .justify_center()
-                            .child(components::status_dot(Tone::Positive, metrics)),
-                    )
-                };
-                head = head
-                    .child(
-                        div()
-                            .flex_shrink()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(move || {
-                                format!("settings.mcp.clients.group.{group_idx}.label")
-                            })
-                            .child(SharedString::from(label.clone())),
-                    )
-                    .when(size > 1, |row| {
-                        row.child(
-                            components::chip(format!("×{size}"), Tone::Neutral, metrics)
-                                .flex_none()
-                                .debug_selector(move || {
-                                    format!("settings.mcp.clients.group.{group_idx}.count")
-                                }),
-                        )
-                    })
-                    .child(components::chip(proto, Tone::Neutral, metrics).flex_none())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(active_label)),
-                    );
-                let ids: Vec<String> = members
-                    .iter()
-                    .map(|(_, session)| session.session_id.clone())
-                    .collect();
-                head = if size > 1 {
-                    let group_label = label.clone();
-                    head.child(
-                        revoke_button(
-                            format!("settings.mcp.clients.group.{group_idx}.revoke_all"),
-                            redesign.clients_revoke_all,
-                        )
-                        .on_click(cx.listener(
-                            move |view, _event, _window, cx| {
-                                view.mcp_revoke_client_group(ids.clone(), group_label.clone(), cx);
-                            },
-                        )),
-                    )
-                } else {
-                    let (idx, session) = &members[0];
-                    let idx = *idx;
-                    let revoke_sid = session.session_id.clone();
-                    let revoke_label = label.clone();
-                    head.child(
-                        revoke_button(
-                            format!("settings.mcp.clients.revoke.{idx}"),
-                            strings.clients_revoke,
-                        )
-                        .on_click(cx.listener(
-                            move |view, _event, _window, cx| {
-                                view.mcp_revoke_client_session(
-                                    revoke_sid.clone(),
-                                    revoke_label.clone(),
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                };
-                list = list.child(head);
-                if !expanded {
-                    continue;
-                }
-                for (idx, session) in members {
-                    let connected_label = copy::fill(
-                        strings.clients_connected_at,
-                        &[(
-                            "when",
-                            &copy::relative_time(session.created_unix, now, locale),
-                        )],
-                    );
-                    let active_label = copy::fill(
-                        strings.clients_last_active,
-                        &[(
-                            "when",
-                            &copy::relative_time(session.last_active_unix, now, locale),
-                        )],
-                    );
-                    let revoke_sid = session.session_id.clone();
-                    let revoke_label = label.clone();
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .w_full()
-                            .min_w_0()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .pl(metrics.hit_target() + metrics.scale(spacing::SNUG))
-                            .pr(metrics.scale(spacing::TIGHT))
-                            .py(metrics.scale(spacing::HALF))
-                            .border_t_1()
-                            .border_color(subtle)
-                            .bg(theme::swatch(palette::SURFACE_SUNKEN))
-                            .debug_selector(move || format!("settings.mcp.clients.row.{idx}"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                    .child(SharedString::from(format!(
-                                        "{connected_label} · {active_label}"
-                                    ))),
-                            )
-                            .child(
-                                revoke_button(
-                                    format!("settings.mcp.clients.revoke.{idx}"),
-                                    strings.clients_revoke,
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _event, _window, cx| {
-                                        view.mcp_revoke_client_session(
-                                            revoke_sid.clone(),
-                                            revoke_label.clone(),
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            ),
-                    );
-                }
-            }
-            list.into_any_element()
-        };
-
-        Self::mcp_page_part("settings.mcp.clients", metrics)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .px(metrics.scale(spacing::HAIRLINE))
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(strings.clients_label),
-                    )
-                    .when(count > 0, |row| {
-                        row.child(components::settings_pill_badge(
-                            count.to_string(),
-                            Tone::Positive,
-                            metrics,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .id("settings.mcp.clients.hint")
-                            .tooltip(components::tooltip(strings.clients_hint))
-                            .child(SharedString::from(strings.clients_hint)),
-                    ),
+    /// Measure focused controls after layout so a freshly opened section or
+    /// a long payload never leaves the keyboard outside the visible viewport.
+    fn mcp_reveal_probe(&self, stop: McpStop) -> Option<impl IntoElement + use<>> {
+        let (pending, scroll) = if stop.in_banner() {
+            (
+                &self.mcp.reveal_approval_stop,
+                &self.mcp.approval_body_scroll,
             )
-            .child(body)
+        } else if stop == McpStop::Clients {
+            (&self.mcp.reveal_settings_stop, &self.mcp.clients_scroll)
+        } else {
+            (&self.mcp.reveal_settings_stop, &self.settings_scroll)
+        };
+        if pending.get() != Some(stop) {
+            return None;
+        }
+        pending.set(None);
+        Some(self.mcp_scroll_target(scroll.clone(), None))
     }
 
-    /// Laid out over the port field: on the frame after "Custom…" it scrolls the
-    /// settings page so the field is in view, and then does nothing (ADR-3). Focus
-    /// alone does not scroll a page, and the field sits below the fold.
-    fn mcp_port_reveal_probe(&self, cx: &Context<Self>) -> impl IntoElement {
-        let pending = self.mcp.reveal_port_pending.clone();
-        let scroll = self.settings_scroll.clone();
-        let pad = self.metrics().scale(spacing::BASE);
-        let view = cx.entity().downgrade();
+    pub(super) fn mcp_scroll_target(
+        &self,
+        scroll: gpui::ScrollHandle,
+        focus: Option<FocusHandle>,
+    ) -> impl IntoElement + use<> {
+        let padding = self.metrics().space(spacing::BASE);
         gpui::canvas(
-            move |bounds, _window, cx| {
-                if !pending.get() {
-                    return;
-                }
-                let area = scroll.bounds();
-                if area.size.height <= px(0.0) {
-                    return;
-                }
-                pending.set(false);
-                let inside = bounds.origin.y >= area.origin.y + pad
-                    && bounds.bottom() <= area.bottom() - pad;
-                if inside {
-                    return;
-                }
-                let offset = scroll.offset();
-                let content_y = bounds.origin.y - area.origin.y - offset.y;
-                let target = (content_y - area.size.height / 3.0)
-                    .max(px(0.0))
-                    .min(scroll.max_offset().height.max(px(0.0)));
-                scroll.set_offset(gpui::point(offset.x, -target));
-                if let Some(view) = view.upgrade() {
-                    cx.defer(move |cx| view.update(cx, |_view, cx| cx.notify()));
-                }
+            move |bounds, window, cx| {
+                let viewport = scroll.bounds();
+                let dy = if bounds.top() < viewport.top() + padding {
+                    viewport.top() + padding - bounds.top()
+                } else if bounds.bottom() > viewport.bottom() - padding {
+                    viewport.bottom() - padding - bounds.bottom()
+                } else {
+                    px(0.)
+                };
+                window.defer(cx, move |window, _| {
+                    if dy != px(0.) {
+                        let mut offset = scroll.offset();
+                        offset.y = (offset.y + dy).min(px(0.));
+                        scroll.set_offset(offset);
+                        window.refresh();
+                    }
+                    if let Some(handle) = focus {
+                        window.focus(&handle);
+                    }
+                });
             },
-            |_, _, _, _| {},
+            |_, (), _, _| {},
         )
         .absolute()
         .top_0()
@@ -8889,6 +8937,7 @@ impl ShelluneView {
         let strings = copy::mcp_for(self.workspace.locale());
         let metrics = self.metrics();
         let shown = self.mcp_advanced_shown(cx);
+        let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
         // Held open, the heading is not a toggle: a press could not fold it, so it
         // says why it stays open instead of drawing a chevron that does nothing.
         let heading = if self.mcp_advanced_held(cx) {
@@ -8897,11 +8946,11 @@ impl ShelluneView {
                 .flex_col()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
+                .px(metrics.space(spacing::TIGHT))
+                .py(metrics.space(spacing::HAIRLINE))
                 .debug_selector(|| "settings.mcp.advanced".to_owned())
-                .child(components::section_label(strings.advanced_label, metrics))
+                .child(components::section_label(redesign.local_advanced, metrics))
                 .child(
                     div()
                         .w_full()
@@ -8910,22 +8959,26 @@ impl ShelluneView {
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .debug_selector(|| "settings.mcp.advanced.held".to_owned())
-                        .child(SharedString::from(strings.advanced_held_open)),
+                        .child(SharedString::from(redesign.local_advanced_held)),
                 )
         } else {
             div().w_full().min_w_0().child(
                 self.mcp_control(
                     McpStop::Advanced,
-                    components::disclosure(
+                    Self::mcp_disclosure(
                         shown,
-                        strings.advanced_label,
-                        strings.advanced_hint,
+                        redesign.local_advanced,
+                        redesign.local_advanced_hint,
                         metrics,
                     )
                     .id("settings.mcp.advanced")
                     .debug_selector(|| "settings.mcp.advanced".to_owned()),
                     move |view, _by_key, _window, cx| {
                         view.mcp.advanced_open = !shown;
+                        if shown {
+                            view.mcp.token_revealed = false;
+                            view.mcp.token_reveal_timer = None;
+                        }
                         cx.notify();
                     },
                     cx,
@@ -8945,8 +8998,8 @@ impl ShelluneView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(spacing::BASE))
-                    .py(metrics.scale(spacing::SNUG))
+                    .px(metrics.space(spacing::BASE))
+                    .py(metrics.space(spacing::SNUG))
                     .child(heading),
             );
         if !shown {
@@ -8978,14 +9031,14 @@ impl ShelluneView {
         let port_control = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .min_w_0()
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .min_w_0()
                     .child(
                         div()
@@ -8993,7 +9046,7 @@ impl ShelluneView {
                             .w(metrics.scale(MCP_PORT_FIELD_WIDTH))
                             .debug_selector(|| "settings.mcp.port".to_owned())
                             .child(self.mcp.port_field.clone())
-                            .child(self.mcp_port_reveal_probe(cx)),
+                            .children(self.mcp_reveal_probe(McpStop::Port)),
                     )
                     .child(apply_button)
                     .child(
@@ -9027,11 +9080,11 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .border_t_1()
-                .border_color(theme::swatch(palette::BORDER))
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .child(self.settings_row(
                     "mcp-port",
                     strings.port_label,
-                    strings.port_hint,
+                    redesign.local_port_hint,
                     port_control,
                 )),
         );
@@ -9061,19 +9114,21 @@ impl ShelluneView {
         let timeout_control = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .min_w_0()
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .min_w_0()
                     .child(
                         div()
                             .w(metrics.scale(MCP_PORT_FIELD_WIDTH))
                             .debug_selector(|| "settings.mcp.timeout".to_owned())
+                            .relative()
+                            .children(self.mcp_reveal_probe(McpStop::Timeout))
                             .child(self.mcp.timeout_field.clone()),
                     )
                     .child(timeout_apply_button)
@@ -9108,11 +9163,11 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .border_t_1()
-                .border_color(theme::swatch(palette::BORDER))
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .child(self.settings_row(
                     "mcp-timeout",
                     strings.timeout_label,
-                    strings.timeout_hint,
+                    redesign.local_timeout_hint,
                     timeout_control,
                 )),
         );
@@ -9134,7 +9189,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT));
+            .gap(metrics.space(spacing::TIGHT));
         if has_token {
             token_buttons = token_buttons
                 .child(
@@ -9151,7 +9206,7 @@ impl ShelluneView {
                     let copied = self.is_copied_feedback("settings.mcp.copy.token");
                     let button = if copied {
                         components::compact_button("", Variant::Secondary, metrics)
-                            .gap(metrics.scale(spacing::HAIRLINE))
+                            .gap(metrics.space(spacing::HAIRLINE))
                             .text_color(theme::swatch(palette::POSITIVE))
                             .child(icons::icon(
                                 Icon::Check,
@@ -9178,14 +9233,18 @@ impl ShelluneView {
                 components::compact_button(strings.token_rotate, Variant::Secondary, metrics)
                     .id("settings.mcp.token.rotate")
                     .debug_selector(|| "settings.mcp.token.rotate".to_owned()),
-                |view, _by_key, _window, cx| view.mcp_request_token_rotation(cx),
+                |view, _, window, cx| {
+                    view.mcp.audit_clear_pending = None;
+                    view.mcp_request_token_rotation(cx);
+                    view.mcp_focus_setting(McpStop::RotateCancel, window, cx);
+                },
                 cx,
             ),
         );
         let token_control = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .min_w_0()
             .child(
                 div()
@@ -9207,11 +9266,11 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .border_t_1()
-                .border_color(theme::swatch(palette::BORDER))
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .child(self.settings_row(
                     "mcp-token",
                     strings.token_label,
-                    strings.token_hint,
+                    redesign.local_token_hint,
                     token_control,
                 )),
         );
@@ -9220,8 +9279,8 @@ impl ShelluneView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(spacing::BASE))
-                    .pb(metrics.scale(spacing::SNUG))
+                    .px(metrics.space(spacing::BASE))
+                    .pb(metrics.space(spacing::SNUG))
                     .child(Self::mcp_notice(
                         Tone::Warning,
                         warning,
@@ -9235,15 +9294,15 @@ impl ShelluneView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(spacing::BASE))
-                    .pb(metrics.scale(spacing::SNUG))
+                    .px(metrics.space(spacing::BASE))
+                    .pb(metrics.space(spacing::SNUG))
                     .child(
                         components::banner(Tone::Warning, metrics)
                             .debug_selector(|| "settings.mcp.token.rotate.prompt".to_owned())
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .child(
                                 div()
                                     .flex_1()
@@ -9252,22 +9311,6 @@ impl ShelluneView {
                                     .text_size(metrics.caption_size())
                                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                                     .child(SharedString::from(strings.token_rotate_prompt)),
-                            )
-                            .child(
-                                self.mcp_control(
-                                    McpStop::RotateConfirm,
-                                    components::compact_button(
-                                        strings.token_rotate_confirm,
-                                        Variant::Danger,
-                                        metrics,
-                                    )
-                                    .id("settings.mcp.token.rotate.confirm")
-                                    .debug_selector(|| {
-                                        "settings.mcp.token.rotate.confirm".to_owned()
-                                    }),
-                                    |view, _by_key, _window, cx| view.mcp_rotate_token(cx),
-                                    cx,
-                                ),
                             )
                             .child(
                                 self.mcp_control(
@@ -9281,7 +9324,29 @@ impl ShelluneView {
                                     .debug_selector(|| {
                                         "settings.mcp.token.rotate.cancel".to_owned()
                                     }),
-                                    |view, _by_key, _window, cx| view.mcp_cancel_token_rotation(cx),
+                                    |view, _, window, cx| {
+                                        view.mcp_cancel_token_rotation(cx);
+                                        view.mcp_focus_setting(McpStop::TokenRotate, window, cx);
+                                    },
+                                    cx,
+                                ),
+                            )
+                            .child(
+                                self.mcp_control(
+                                    McpStop::RotateConfirm,
+                                    components::compact_button(
+                                        strings.token_rotate_confirm,
+                                        Variant::Danger,
+                                        metrics,
+                                    )
+                                    .id("settings.mcp.token.rotate.confirm")
+                                    .debug_selector(|| {
+                                        "settings.mcp.token.rotate.confirm".to_owned()
+                                    }),
+                                    |view, _, window, cx| {
+                                        view.mcp_rotate_token(cx);
+                                        view.mcp_focus_setting(McpStop::TokenRotate, window, cx);
+                                    },
                                     cx,
                                 ),
                             ),
@@ -9299,7 +9364,6 @@ impl ShelluneView {
         let strings = copy::mcp_for(locale);
         let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(locale);
         let metrics = self.metrics();
-        let policy = self.tool_policy();
         let notes_enabled = self.notes_enabled;
 
         let is_note_tool = |name: &str| {
@@ -9314,12 +9378,60 @@ impl ShelluneView {
             .filter(|name| notes_enabled || !is_note_tool(name))
             .collect();
 
+        let open = self.mcp.tools_open;
+        let count_pill = copy::fill(
+            redesign.tools_count_badge,
+            &[("count", &active_tools.len().to_string())],
+        );
+        let part = Self::mcp_page_part("settings.mcp.tools", metrics).child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::TIGHT))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        self.mcp_control(
+                            McpStop::Tools,
+                            Self::mcp_disclosure(open, strings.tools_label, count_pill, metrics)
+                                .id("settings.mcp.tools.toggle")
+                                .debug_selector(|| "settings.mcp.tools.toggle".to_owned())
+                                .tooltip(components::tooltip(strings.tools_hint)),
+                            move |view, _by_key, _window, cx| {
+                                view.mcp.tools_open = !open;
+                                cx.notify();
+                            },
+                            cx,
+                        ),
+                    ),
+                )
+                .child(
+                    self.mcp_control(
+                        McpStop::ManagePermissions,
+                        components::compact_button(
+                            redesign.manage_permissions,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .flex_none()
+                        .id("settings.mcp.tools.permissions")
+                        .debug_selector(|| "settings.mcp.tools.permissions".to_owned()),
+                        |view, _, window, cx| view.open_tool_permissions(window, cx),
+                        cx,
+                    ),
+                ),
+        );
+        if !open {
+            return part;
+        }
+        let policy = self.tool_policy();
         let effective_grant = |name: &'static str| -> Option<shellune_core::tool_policy::Grant> {
             shellune_core::tool_policy::Capability::for_tool(name).map(|cap| policy.grant(cap))
         };
 
         let tool_row = |name: &'static str, first: bool| {
-            let desc = mcp_tool_description(strings, name);
+            let desc = mcp_tool_description(locale, name);
             let grant = effective_grant(name);
             let badge = match grant {
                 Some(shellune_core::tool_policy::Grant::Never) => Some((
@@ -9346,10 +9458,11 @@ impl ShelluneView {
             div()
                 .flex()
                 .items_start()
+                .flex_none()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HALF))
+                .gap(metrics.space(spacing::TIGHT))
+                .py(metrics.space(spacing::HALF))
                 .when(!first, |row| {
                     row.border_t_1()
                         .border_color(theme::swatch(palette::BORDER))
@@ -9383,8 +9496,8 @@ impl ShelluneView {
         };
         let group_label = |label: &'static str, selector: &'static str, top_gap: bool| {
             div()
-                .when(top_gap, |d| d.pt(metrics.scale(spacing::TIGHT)))
-                .pb(metrics.scale(spacing::HAIRLINE))
+                .when(top_gap, |d| d.pt(metrics.space(spacing::TIGHT)))
+                .pb(metrics.space(spacing::HAIRLINE))
                 .text_size(metrics.caption_size())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -9394,19 +9507,16 @@ impl ShelluneView {
         let mut list = div()
             .id("settings.mcp.tools.list")
             .debug_selector(|| "settings.mcp.tools.list".to_owned())
-            .track_scroll(&self.mcp.tools_scroll)
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .max_h(metrics.scale(MCP_TOOLS_MAX_HEIGHT))
-            .overflow_y_scroll()
             .rounded(px(radius::MEDIUM))
             .bg(theme::swatch(palette::SURFACE))
             .border_1()
             .border_color(theme::swatch(palette::BORDER))
-            .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::TIGHT))
             .child(group_label(
                 strings.tools_direct_label,
                 "settings.mcp.tools.direct",
@@ -9450,7 +9560,7 @@ impl ShelluneView {
             )
             .child(
                 div()
-                    .pt(metrics.scale(spacing::HAIRLINE))
+                    .pt(metrics.space(spacing::HAIRLINE))
                     .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -9461,442 +9571,7 @@ impl ShelluneView {
                     }),
             );
 
-        let open = self.mcp.tools_open;
-        let count_pill = copy::fill(
-            redesign.tools_count_badge,
-            &[("count", &active_tools.len().to_string())],
-        );
-        Self::mcp_page_part("settings.mcp.tools", metrics)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            self.mcp_control(
-                                McpStop::Tools,
-                                components::disclosure(
-                                    open,
-                                    strings.tools_label,
-                                    strings.tools_hint,
-                                    metrics,
-                                )
-                                .id("settings.mcp.tools.toggle")
-                                .debug_selector(|| "settings.mcp.tools.toggle".to_owned())
-                                .tooltip(components::tooltip(strings.tools_hint))
-                                .child(
-                                    components::settings_pill_badge(
-                                        count_pill,
-                                        Tone::Neutral,
-                                        metrics,
-                                    )
-                                    .flex_none(),
-                                ),
-                                move |view, _by_key, _window, cx| {
-                                    view.mcp.tools_open = !open;
-                                    cx.notify();
-                                },
-                                cx,
-                            ),
-                        ),
-                    )
-                    .child(
-                        components::compact_button(
-                            redesign.manage_permissions,
-                            Variant::Ghost,
-                            metrics,
-                        )
-                        .flex_none()
-                        .id("settings.mcp.tools.permissions")
-                        .debug_selector(|| "settings.mcp.tools.permissions".to_owned())
-                        .on_click(cx.listener(
-                            |view, _event, window, cx| {
-                                view.open_tool_permissions(window, cx);
-                            },
-                        )),
-                    ),
-            )
-            .when(open, |part| part.child(list))
-    }
-
-    /// Bounded, secret-free, device-local Recent Activity audit log (persisted in
-    /// `mcp_audit.json`, up to 500 entries) with tool/caller/outcome/high-risk filter
-    /// controls, JSON/CSV export, and a Clear button (R7, R9).
-    #[allow(clippy::too_many_lines)]
-    fn mcp_audit_section(&self, cx: &mut Context<Self>) -> Div {
-        let locale = self.workspace.locale();
-        let words = copy::tool_policy_ux::tool_policy_for(locale);
-        let strings = copy::mcp_for(locale);
-        let metrics = self.metrics();
-        let total_events = self.mcp.audit_events_snapshot();
-        let total_count = total_events.len();
-        let filter = self.mcp_audit_filter(cx);
-        let filtered_events: Vec<_> = total_events
-            .iter()
-            .filter(|ev| filter.matches(ev))
-            .collect();
-        let filtered_count = filtered_events.len();
-
-        let mut header_actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
-        if filtered_count > 0 {
-            header_actions = header_actions
-                .child(
-                    self.mcp_control(
-                        McpStop::AuditExportJson,
-                        components::compact_button(
-                            strings.audit_export_json,
-                            Variant::Ghost,
-                            metrics,
-                        )
-                        .id("settings.mcp.audit.export_json")
-                        .debug_selector(|| "settings.mcp.audit.export_json".to_owned()),
-                        |view, _by_key, _window, cx| view.mcp_export_audit_events(false, cx),
-                        cx,
-                    ),
-                )
-                .child(
-                    self.mcp_control(
-                        McpStop::AuditExportCsv,
-                        components::compact_button(
-                            strings.audit_export_csv,
-                            Variant::Ghost,
-                            metrics,
-                        )
-                        .id("settings.mcp.audit.export_csv")
-                        .debug_selector(|| "settings.mcp.audit.export_csv".to_owned()),
-                        |view, _by_key, _window, cx| view.mcp_export_audit_events(true, cx),
-                        cx,
-                    ),
-                );
-        }
-        if total_count > 0 {
-            header_actions = header_actions.child(
-                self.mcp_control(
-                    McpStop::AuditClear,
-                    components::compact_button(strings.audit_clear, Variant::Ghost, metrics)
-                        .id("settings.mcp.audit.clear")
-                        .debug_selector(|| "settings.mcp.audit.clear".to_owned()),
-                    |view, _by_key, _window, cx| view.mcp_clear_audit_events(cx),
-                    cx,
-                ),
-            );
-        }
-
-        let count_badge = if total_count > 0 && filtered_count != total_count {
-            format!("{filtered_count}/{total_count}")
-        } else {
-            total_count.to_string()
-        };
-        let open = self.mcp.audit_open;
-        let header = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div().flex_1().min_w_0().child(
-                    self.mcp_control(
-                        McpStop::Audit,
-                        components::disclosure(
-                            open,
-                            strings.audit_label,
-                            strings.audit_hint,
-                            metrics,
-                        )
-                        .id("settings.mcp.audit.toggle")
-                        .debug_selector(|| "settings.mcp.audit.toggle".to_owned())
-                        .tooltip(components::tooltip(strings.audit_hint))
-                        .when(total_count > 0, |toggle| {
-                            toggle.child(
-                                components::settings_pill_badge(
-                                    count_badge,
-                                    Tone::Neutral,
-                                    metrics,
-                                )
-                                .flex_none(),
-                            )
-                        }),
-                        move |view, _by_key, _window, cx| {
-                            view.mcp.audit_open = !open;
-                            cx.notify();
-                        },
-                        cx,
-                    ),
-                ),
-            )
-            .when(open, |row| row.child(header_actions.flex_none()));
-
-        // Filter bar (search by tool/caller/target + outcome chips + high-risk toggle).
-        let filter_bar = (total_count > 0).then(|| {
-            let outcomes = [
-                None,
-                Some(McpAuditOutcome::ReadAllowed),
-                Some(McpAuditOutcome::Approved),
-                Some(McpAuditOutcome::PolicyApproved),
-                Some(McpAuditOutcome::Submitted),
-                Some(McpAuditOutcome::PolicySubmitted),
-                Some(McpAuditOutcome::CommandSucceeded),
-                Some(McpAuditOutcome::PolicyCommandSucceeded),
-                Some(McpAuditOutcome::CommandTimedOut),
-                Some(McpAuditOutcome::CommandWaitCancelled),
-                Some(McpAuditOutcome::CommandUnknown),
-                Some(McpAuditOutcome::Denied),
-                Some(McpAuditOutcome::Cancelled),
-                Some(McpAuditOutcome::TimedOut),
-                Some(McpAuditOutcome::Failed),
-            ];
-            let mut pills = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE));
-            for outcome in outcomes {
-                let selected = self.mcp.audit_outcome_filter == outcome;
-                // Only surface outcomes the user can actually find in this log.
-                let (label, slug) = if let Some(value) = outcome {
-                    if !selected && !total_events.iter().any(|event| event.outcome == value) {
-                        continue;
-                    }
-                    (
-                        mcp_audit_outcome_style(strings, words, value).0,
-                        crate::app::mcp::outcome_wire_str(value),
-                    )
-                } else {
-                    (strings.audit_filter_all, "all")
-                };
-                pills = pills.child(
-                    components::segment(label, selected, metrics)
-                        .id(SharedString::from(format!(
-                            "settings.mcp.audit.filter.{slug}"
-                        )))
-                        .debug_selector(move || format!("settings.mcp.audit.filter.{slug}"))
-                        .on_click(cx.listener(move |view, _event, _window, cx| {
-                            view.mcp.audit_outcome_filter = outcome;
-                            cx.notify();
-                        })),
-                );
-            }
-            pills = pills.child(
-                components::segment(
-                    strings.audit_high_risk_only,
-                    self.mcp.audit_high_risk_only,
-                    metrics,
-                )
-                .id("settings.mcp.audit.filter.high_risk")
-                .debug_selector(|| "settings.mcp.audit.filter.high_risk".to_owned())
-                .on_click(cx.listener(|view, _event, _window, cx| {
-                    view.mcp.audit_high_risk_only = !view.mcp.audit_high_risk_only;
-                    cx.notify();
-                })),
-            );
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .debug_selector(|| "settings.mcp.audit.filters".to_owned())
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(metrics.scale(MCP_AUDIT_FILTER_MIN_WIDTH))
-                        .debug_selector(|| "settings.mcp.audit.filter.query".to_owned())
-                        .child(self.mcp.audit_filter_field.clone()),
-                )
-                .child(pills)
-        });
-
-        let body = if total_count == 0 {
-            div()
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(|| "settings.mcp.audit.empty".to_owned())
-                .child(SharedString::from(strings.audit_empty))
-                .into_any_element()
-        } else if filtered_count == 0 {
-            let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(locale);
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
-                .debug_selector(|| "settings.mcp.audit.no_matches".to_owned())
-                .child(
-                    div()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(strings.audit_no_matches)),
-                )
-                .child(
-                    components::compact_button(
-                        redesign.audit_reset_filters,
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .id("settings.mcp.audit.reset_filters")
-                    .debug_selector(|| "settings.mcp.audit.reset_filters".to_owned())
-                    .on_click(cx.listener(|view, _event, _window, cx| {
-                        view.mcp
-                            .audit_filter_field
-                            .update(cx, |field, cx| field.set_text("", cx));
-                        view.mcp.audit_outcome_filter = None;
-                        view.mcp.audit_high_risk_only = false;
-                        cx.notify();
-                    })),
-                )
-                .into_any_element()
-        } else {
-            let now = crate::app::remote::now_unix();
-            let mut list = div()
-                .id("settings.mcp.audit.list")
-                .debug_selector(|| "settings.mcp.audit.list".to_owned())
-                .track_scroll(&self.mcp.audit_scroll)
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .max_h(metrics.scale(MCP_AUDIT_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::MEDIUM))
-                .bg(theme::swatch(palette::SURFACE))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .p(metrics.scale(spacing::SNUG));
-
-            for (idx, event) in filtered_events.iter().rev().enumerate() {
-                let (outcome_label, outcome_tone) =
-                    mcp_audit_outcome_style(strings, words, event.outcome);
-                let duration_label = copy::fill(
-                    strings.audit_duration_ms,
-                    &[("ms", &event.duration_ms.to_string())],
-                );
-                let when_label = copy::relative_time(event.timestamp_unix, now, locale);
-                let detail = match (
-                    event.target_summary.as_deref(),
-                    event.error_summary.as_deref(),
-                ) {
-                    (Some(target), Some(err)) => Some(format!("{target} · {err}")),
-                    (Some(target), None) => Some(target.to_owned()),
-                    (None, Some(err)) => Some(err.to_owned()),
-                    (None, None) => None,
-                };
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .py(metrics.scale(spacing::HAIRLINE))
-                        .when(idx > 0, |row| {
-                            row.border_t_1()
-                                .border_color(theme::swatch(palette::BORDER))
-                        })
-                        .debug_selector(move || format!("settings.mcp.audit.row.{idx}"))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(metrics.scale(spacing::TIGHT))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_family(crate::app::terminal::monospace_family())
-                                        .text_size(metrics.caption_size())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                        .child(SharedString::from(event.tool_name.clone())),
-                                )
-                                .child(components::chip(outcome_label, outcome_tone, metrics))
-                                .when(event.high_risk, |row| {
-                                    row.child(components::chip(
-                                        strings.approval_high_risk,
-                                        Tone::Danger,
-                                        metrics,
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                        .child(SharedString::from(
-                                            if event.tool_name == "execute_terminal_command" {
-                                                format!(
-                                                    "{} · {}",
-                                                    command_reference(event.id),
-                                                    event.caller
-                                                )
-                                            } else {
-                                                event.caller.clone()
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                                        .child(SharedString::from(format!(
-                                            "{duration_label} · {when_label}"
-                                        ))),
-                                ),
-                        )
-                        .when_some(detail, |row, summary| {
-                            row.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(if event.error_summary.is_some() {
-                                        Tone::Danger.text()
-                                    } else {
-                                        theme::swatch(palette::TEXT_SECONDARY)
-                                    })
-                                    .child(SharedString::from(summary)),
-                            )
-                        }),
-                );
-            }
-            list.into_any_element()
-        };
-
-        let audit_warning_notice = self
-            .mcp
-            .audit_read_problem()
-            .map(|reason| copy::fill(strings.audit_read_problem, &[("reason", &reason)]))
-            .or_else(|| {
-                self.mcp
-                    .audit_write_warning()
-                    .map(|reason| copy::fill(strings.audit_write_warning, &[("reason", &reason)]))
-            })
-            .map(|msg| Self::mcp_notice(Tone::Warning, msg, "settings.mcp.audit.warning", metrics));
-
-        let open = self.mcp.audit_open;
-        let part = Self::mcp_page_part("settings.mcp.audit", metrics)
-            .child(header)
-            .children(audit_warning_notice);
-        if !open {
-            return part;
-        }
-        part.children(filter_bar).child(body)
+        part.child(self.mcp_readable_list(McpStop::ToolsList, list, cx))
     }
 
     // -----------------------------------------------------------------------
@@ -9914,12 +9589,46 @@ impl ShelluneView {
         );
         self.mcp
             .set_token(Some(SecretString::new("capture-token-not-a-credential")));
+        self.mcp.capture_preview = false;
         self.mcp.advanced_open = true;
+        let port = if error { 49152 } else { 0 };
+        self.mcp.set_settings(McpSettings::new(error, port));
+        self.mcp
+            .port_field
+            .update(cx, |field, cx| field.set_text(port.to_string(), cx));
         self.mcp.set_status_error(error.then(|| {
-            "fixture: the requested loopback port is already in use; no listener was started"
-                .to_owned()
+            copy::fill(
+                copy::mcp_for(self.workspace.locale()).error_port_in_use,
+                &[("port", &port.to_string())],
+            )
         }));
         cx.notify();
+    }
+
+    /// Shows a static loopback configuration in the client settings panel.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_mcp_preview(&mut self, cx: &mut Context<Self>) {
+        self.capture_mcp_settings(false, cx);
+        self.mcp.set_settings(McpSettings::new(true, 0));
+        self.mcp.capture_preview = true;
+        self.mcp.advanced_open = false;
+        cx.notify();
+    }
+
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_mcp_preview_ready(&self) -> Result<(), String> {
+        if self.mcp.shared.borrow().handle.is_some() || self.mcp_running() {
+            return Err("the static MCP preview unexpectedly opened a listener".to_owned());
+        }
+        if self.settings_page_id() != ("mcp-server", "mcp-server")
+            || !self.mcp.capture_preview
+            || !self.mcp_enabled()
+            || self.mcp.status_error().is_some()
+            || self.mcp_preset_preview(self.mcp.client_preset).is_none()
+        {
+            return Err("the MCP client preview is not ready".to_owned());
+        }
+        self.capture_settings_item_visible(crate::app::view::settings::Item::McpServer)
     }
 
     /// Installs one already-constructed approval without an MCP client or listener.
@@ -10111,7 +9820,7 @@ impl ShelluneView {
         self.mcp.probe_state.clone()
     }
 
-    /// Overrides the loopback self-test state for deterministic narrow-layout & Tab tests.
+    /// Overrides the loopback self-test state for deterministic keyboard tests.
     #[cfg(test)]
     pub(crate) fn mcp_set_probe_state_for_test(
         &mut self,
@@ -10146,7 +9855,7 @@ impl ShelluneView {
         self.mcp.audit_events_snapshot()
     }
 
-    /// Appends a synthetic audit event directly for UI ring-buffer/narrow tests.
+    /// Appends a synthetic audit event directly for activity list tests.
     #[cfg(test)]
     pub(crate) fn mcp_push_audit_event_for_test(
         &mut self,
@@ -10777,12 +10486,12 @@ mod unit_tests {
     }
 
     #[gpui::test]
-    async fn r13_t11_all_settings_subpages_render_unified_cards_within_narrow_bounds(
+    async fn r13_t11_all_settings_subpages_keep_controls_inside_their_cards(
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::app::copy::Locale;
         use crate::app::nav::Destination;
-        use crate::app::theme::{ThemeChoice, Zoom};
+        use crate::app::theme::ThemeChoice;
         use crate::app::view::settings::Category;
 
         let assert_fits_width = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
@@ -10793,18 +10502,17 @@ mod unit_tests {
             assert!(
                 bounds.origin.x >= px(-0.5)
                     && bounds.origin.x + bounds.size.width <= viewport.width + px(0.5),
-                "{selector} overflows narrow viewport {viewport:?}: {bounds:?}"
+                "{selector} overflows workspace {viewport:?}: {bounds:?}"
             );
             bounds
         };
 
         let (view, cx) = cx.add_window_view(|_, cx| ShelluneView::new(cx));
-        cx.simulate_resize(gpui::size(px(720.0), px(480.0)));
+        cx.simulate_resize(gpui::size(px(1120.0), px(720.0)));
         cx.update(|window, app| {
             view.update(app, |v, cx| {
                 v.workspace.set_locale(Locale::Chinese);
                 v.set_theme(ThemeChoice::Light, cx);
-                v.workspace.set_zoom(Zoom::Comfortable);
                 v.select(Destination::Settings, window, cx);
             });
         });
@@ -10818,7 +10526,15 @@ mod unit_tests {
         });
         cx.run_until_parked();
         assert_fits_width(cx, "security.page");
-        assert_fits_width(cx, "security.trust.page");
+        for (tab, page) in [
+            ("settings.security.nav.host-trust", "security.trust.page"),
+            ("settings.security.nav.lock", "security.lock.status"),
+        ] {
+            let button = assert_fits_width(cx, tab);
+            cx.simulate_click(button.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_fits_width(cx, page);
+        }
         let lock_card = assert_fits_width(cx, "settings.card.lock");
         let lock_status = assert_fits_width(cx, "security.lock.status");
         assert!(

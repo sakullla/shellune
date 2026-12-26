@@ -169,11 +169,11 @@ impl SessionFiles {
                 if changed {
                     match source {
                         FileSource::Local => {
-                            self.local_marked.clear();
+                            self.local_marked = Default::default();
                             self.local_selected = None;
                         }
                         FileSource::Remote => {
-                            self.remote_marked.clear();
+                            self.remote_marked = Default::default();
                             self.remote_selected = None;
                         }
                     }

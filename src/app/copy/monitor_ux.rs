@@ -37,9 +37,12 @@ locale_table! {
         target_local_mac: "This Mac", "本机";
         target_local_pc: "This PC", "本机";
         target_label: "Target", "监控目标";
-        status_live: "Refreshing", "刷新中";
+        status_live: "Live", "实时";
         status_paused: "Paused", "已暂停";
-        status_waiting: "Waiting for first sample", "等待首次采样";
+        status_waiting: "Waiting for data", "等待采样";
+        status_retrying: "Retrying", "重试中";
+        paused_empty: "Sampling is paused. Refresh once or resume to see this view.", "采样已暂停。可单次刷新，或继续自动采样以查看此页。";
+        refresh_once: "Take one sample while paused", "采样一次，保持暂停";
         status_stopped: "Stopped · {reason}", "已停止 · {reason}";
         reason_disconnected: "disconnected", "连接已断开";
         reason_errors: "repeated errors", "连续失败";
@@ -59,12 +62,18 @@ locale_table! {
         memory_cached: "Cache {cache}", "缓存 {cache}";
         disk_other_high: "{count} other mount(s) ≥85%", "另有 {count} 个挂载点 ≥85%";
         diagnose_with_ai: "Diagnose with AI", "AI 诊断";
-        diagnose_with_ai_hint: "Send a redacted summary of these metrics to AI", "将脱敏后的资源摘要发送给 AI 分析";
+        diagnose_with_ai_hint: "Add redacted metrics and the top CPU processes to your AI draft.", "将脱敏后的资源摘要和 CPU 占用靠前的进程附到 AI 草稿。";
+        diagnose_metrics_hint: "Add redacted metrics to your AI draft. No recent process sample is available.", "将脱敏后的资源摘要附到 AI 草稿。暂无近期进程样本。";
+        diagnose_metrics_only_hint: "Add redacted resource metrics to your AI draft.", "将脱敏后的资源摘要附到 AI 草稿。";
+        diagnose_metrics_prompt: "Analyze this system resource snapshot. Highlight possible bottlenecks and suggest what to check next.", "请分析这份系统资源快照，指出可能的瓶颈，并给出下一步排查建议。";
         ask_ai: "Ask AI", "问 AI";
-        diagnose_host_prompt: "Analyze these system resource metrics and top processes. Highlight any bottlenecks or anomalies and suggest next steps.", "请分析以下系统资源指标与高占用进程，指出可能的瓶颈或异常并给出排查建议。";
+        diagnose_host_prompt: "Analyze these system metrics and the processes with the highest CPU usage. Highlight possible bottlenecks and suggest what to check next.", "请结合系统资源指标与 CPU 占用靠前的进程，分析可能的瓶颈，并给出下一步排查建议。";
         diagnose_process_prompt: "Explain what this process is doing, whether its resource usage looks normal, and how to inspect or safely manage it.", "请分析该进程的用途与资源占用是否正常，并给出排查或安全处理建议。";
         process_filter_all: "All", "全部";
         process_filter_running: "Running", "运行中";
+        process_filter_high_hint: "Show processes using at least 5% CPU", "仅显示 CPU 占用达到 5% 的进程";
+        process_reset: "Clear filters", "清除筛选";
+        process_total: "{count} processes", "共 {count} 个进程";
         process_filter_high_cpu: "High CPU", "高 CPU";
         process_running_count: "{count} running", "{count} 运行中";
         process_zombie_count: "{count} zombie", "{count} 僵尸";
@@ -102,6 +111,7 @@ locale_table! {
         pause: "Pause", "暂停";
         resume: "Resume", "继续";
         paused_badge: "Paused", "已暂停";
+        refresh_failed: "The last refresh failed", "上次刷新失败";
         refresh_now: "Refresh now", "立即刷新";
         retry: "Retry", "重试";
         loading: "Sampling…", "采集中…";
@@ -113,6 +123,11 @@ locale_table! {
         unsupported_title: "Host does not support this probe", "当前主机不支持此探测";
 
         // Resources
+        trends: "Trends", "资源趋势";
+        sample_count: "{count} samples", "{count} 次采样";
+        trend_waiting: "Requires two samples", "至少需要两次采样";
+        disk_jump: "Show the fullest mount · {mount} ({usage})", "查看占用最高的其他挂载点 · {mount}（{usage}）";
+        disk_available: "{free} free", "可用 {free}";
         host_info: "Host", "主机信息";
         hostname: "Host", "主机名";
         os_label: "OS", "系统";
@@ -151,11 +166,30 @@ locale_table! {
         copy_pid: "Copy PID", "复制 PID";
         copy_command: "Copy cmd", "复制命令";
         copied: "Copied", "已复制";
+        port_address: "Listening address", "监听地址";
+        port_owner: "Process (PID)", "进程 (PID)";
+        port_protocol: "Type", "协议";
+        port_idle: "No listening ports were reported.", "本次采样没有监听端口。";
+        copy_endpoint: "Copy address and port", "复制地址和端口";
+        target_changed: "Action canceled. The target changed or is no longer available. Check the latest list and try again.", "操作已取消。目标已变更或不可用，请核对最新列表后重试。";
         signal_sent: "Sent SIG{signal} to PID {pid}", "已向 PID {pid} 发送 SIG{signal}";
         signal_failed: "Failed to signal PID {pid}: {reason}", "向 PID {pid} 发送信号失败：{reason}";
         confirm_kill_title: "Send KILL to {name} (PID {pid})?", "确认向 {name}（PID {pid}）发送 KILL 信号？";
         confirm_kill_body: "This immediately terminates the process without cleanup: {command}", "此操作将强制立即终止进程且不做清理：{command}";
         confirm_kill_action: "Send KILL", "确认 KILL";
+
+        // Services and containers
+        state_inactive: "Inactive", "未运行";
+        state_starting: "Starting", "启动中";
+        state_stopping: "Stopping", "停止中";
+        state_other: "Other", "其他";
+        state_exited: "Exited", "已退出";
+        state_dead: "Dead", "已失效";
+        state_created: "Created", "已创建";
+        state_restarting: "Restarting", "重启中";
+        state_removing: "Removing", "删除中";
+        action_manage: "Manage", "管理";
+        block_io_label: "Disk I/O", "磁盘读写";
 
         // Containers tab
         engine_auto: "Auto", "自动";
@@ -165,6 +199,7 @@ locale_table! {
         privilege_user_short: "User", "用户";
         privilege_sudo: "sudo", "sudo 授权";
         privilege_hint: "Privilege applies only to this session and never escalates silently.", "权限选择仅在当前会话生效，不会静默提权。";
+        filter_short: "Filter…", "筛选…";
         container_filter_placeholder: "Filter containers, images, networks, volumes…", "搜索容器、镜像、网络或数据卷…";
         sub_containers: "Containers", "容器";
         sub_images: "Images", "镜像";

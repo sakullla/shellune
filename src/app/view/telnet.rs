@@ -228,7 +228,7 @@ impl ShelluneView {
             || self.home_menu.is_some()
             || self.tab_menu.is_some()
             || self.tab_rename.is_some()
-            || self.tab_list_open
+            || self.tab_list.is_some()
             || self.broadcast_picker_open()
             || self.session_menu.is_some()
             || self.session_more.is_some()
@@ -236,7 +236,7 @@ impl ShelluneView {
             || (self.mcp.status_popover_open && self.mcp_topbar_visible())
             || self.palette.is_some()
             || self.key_capture.is_some()
-            || (self.closing_app && (self.transfers.any_active() || self.forwards.any_active()))
+            || self.app_close_question_active()
             || self
                 .closing
                 .is_some_and(|id| self.close_needs_confirmation(id))
@@ -264,7 +264,7 @@ impl ShelluneView {
             self.close_session_menu(window, cx);
         } else if self.broadcast_picker_open() {
             self.close_broadcast_picker(window, cx);
-        } else if self.tab_list_open {
+        } else if self.tab_list.is_some() {
             self.close_tab_list(window, cx);
         } else if self.tab_rename.is_some() {
             self.close_tab_rename(window, cx);

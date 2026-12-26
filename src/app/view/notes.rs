@@ -4,6 +4,9 @@
 //! plaintext non-secret warning, Markdown code block Insert/Confirm-Run actions,
 //! and explicit Attach-to-AI handoff (R1, R2, R3, R4).
 
+mod editor_toolbar;
+mod reader;
+
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -20,7 +23,7 @@ use shellune_core::{
     GroupPath, HostId, MAX_NOTE_BODY_CHARS, MAX_NOTE_TAGS, MAX_NOTE_TITLE_CHARS, MdBlock, MdInline,
     Note, NoteId, NoteProblem, NoteScope, SessionId, SessionKind, check_note_tag,
     count_markdown_tasks, extract_template_var_specs, format_note_markdown,
-    parse_imported_markdown_full, parse_markdown, substitute_template_vars,
+    parse_imported_markdown_full, substitute_template_vars,
 };
 use shellune_terminal::BlockStatus;
 
@@ -30,16 +33,17 @@ use crate::app::components::{self, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
 use crate::app::markdown::{
-    CodeAction, CodeActions, MarkdownOptions, count_markdown_find_matches, render_markdown,
+    CodeAction, CodeActions, MarkdownOptions, count_markdown_find_matches, parse_markdown_cached,
+    render_markdown,
 };
 use crate::app::nav::Destination;
 use crate::app::notes::{
     EditorSnapshot, LeaveEditor, NoteAnswer, NoteEditor, NoteEditorMode, NoteQuestion,
-    NoteSaveError, NoteTemplateFill, NoteTemplateManagerState, NotesEntry, NotesFilter, NotesSort,
-    PendingMismatchRun, PendingRunbookStep, RunbookStepRecord, RunbookStepStatus,
-    clamp_captured_command_block, clamp_captured_terminal_selection, clamp_note_body,
-    default_note_export_name, format_tags_input, is_builtin_template_var, now_unix,
-    parse_tags_input, unique_export_filename, visible_nav_groups,
+    NoteSaveError, NoteTemplateFill, NoteTemplateManagerState, NotesEntry, NotesFilter,
+    NotesFilterDrawer, NotesSort, PendingMismatchRun, PendingRunbookStep, RunbookStepRecord,
+    RunbookStepStatus, clamp_captured_command_block, clamp_captured_terminal_selection,
+    clamp_note_body, default_note_export_name, format_tags_input, is_builtin_template_var,
+    now_unix, parse_tags_input, unique_export_filename, visible_nav_groups,
 };
 use crate::app::terminal::{SnippetOffer, TerminalPane, monospace_family};
 use crate::app::text_area::{MarkdownFormat, TextArea};
@@ -85,7 +89,7 @@ const NOTE_LIST_MAX_HEIGHT: f32 = 240.0;
 const NOTE_DETAIL_MAX_HEIGHT: f32 = 320.0;
 
 /// Width of the list column when the workspace or dialog shows the list beside the detail, before zoom.
-const NOTES_LIST_WIDTH: f32 = 280.0;
+const NOTES_LIST_WIDTH: f32 = 292.0;
 
 /// The narrowest the detail column may be beside the list, before zoom. A dialog
 /// narrower than both stacks them instead.
@@ -103,12 +107,8 @@ const NOTES_SPLIT_CHROME: f32 = 320.0;
 /// body scrolls instead.
 const NOTES_SPLIT_MIN_HEIGHT: f32 = 240.0;
 
-/// The narrowest a note's title column gets before its actions wrap under it,
-/// before zoom.
-const NOTE_HEADING_MIN_WIDTH: f32 = 160.0;
-
 /// How many tags a list row shows before it says how many more there are.
-const ROW_TAGS: usize = 3;
+const ROW_TAGS: usize = 2;
 
 /// The room the side panel's filter drop-down keeps for what it chose and the button that
 /// clears it, before zoom scaling: the longest of the window's own words in it (R7).
@@ -139,7 +139,7 @@ const TEMPLATE_PREVIEW_MAX_HEIGHT: f32 = 140.0;
 const MAX_TAG_SUGGESTIONS: usize = 6;
 
 /// Minimum inner dialog width for side-by-side Edit | Preview split mode, before zoom.
-/// Below this (including 720x480 narrow windows), the editor falls back to Edit / Preview.
+/// Docked editors offer separate Edit and Preview views when the split cannot fit.
 const NOTE_EDITOR_SPLIT_MIN_WIDTH: f32 = 700.0;
 
 /// Minimum width of the inline tag input inside the compact metadata band, before zoom.
@@ -148,31 +148,14 @@ const TAG_INPUT_MIN_WIDTH: f32 = 96.0;
 /// Maximum width of the inline Scope selector pill inside the editor metadata band, before zoom.
 const EDITOR_SCOPE_MAX_WIDTH: f32 = 160.0;
 
-/// Square button size inside the single-row Markdown formatting ribbon, before zoom.
-const NOTE_TOOLBAR_BTN_SIZE: f32 = 24.0;
+/// Width of the remove button within a tag chip.
+const NOTE_TAG_REMOVE_SIZE: f32 = 18.0;
 
-/// Width of the left knowledge-base navigation rail in the full-screen 3-pane workspace, before zoom.
-const NOTES_NAV_RAIL_WIDTH: f32 = 212.0;
-
-/// Minimum viewport width to show all 3 panes (nav rail + list + document canvas) inline, before zoom.
-const NOTES_THREE_PANE_MIN_WIDTH: f32 = 960.0;
-
-/// Minimum viewport width to keep the left nav rail inline while the in-place note editor is open,
-/// before zoom; below this the rail auto-collapses behind its toggle so Edit | Split | Preview
-/// has comfortable room at standard 1200x800 desktop widths (100% and 115% zoom).
-const NOTES_THREE_PANE_EDITOR_MIN_WIDTH: f32 = 1260.0;
-
-/// Minimum right-canvas width for side-by-side Edit | Preview split mode in the full-screen Notes
-/// workspace, before zoom (~270px per column while keeping 720x480 narrow windows single-pane).
+/// Widths before zoom. The detail pane always gets the space left after chrome.
+const NOTES_NAV_RAIL_WIDTH: f32 = 192.0;
+const NOTES_DOC_INSET: f32 = 16.0;
+const NOTES_READER_MIN_WIDTH: f32 = 404.0;
 const NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH: f32 = 540.0;
-
-/// Minimum viewport width to show list + document canvas side by side in full-screen Notes, before zoom
-/// (accounts for the 48px global left activity rail + 280px list + comfortable detail canvas).
-const NOTES_TWO_PANE_MIN_WIDTH: f32 = 760.0;
-
-/// Minimum viewport width to keep the middle list pane beside an open note editor in full-screen
-/// Notes, before zoom; narrow 720x480 windows give the editor the full width instead.
-const NOTES_TWO_PANE_EDITOR_MIN_WIDTH: f32 = 800.0;
 
 /// Comfortable max width of the note document column in full-screen reading mode, before zoom.
 const NOTES_DOC_MAX_WIDTH: f32 = 780.0;
@@ -181,7 +164,7 @@ const NOTES_DOC_MAX_WIDTH: f32 = 780.0;
 const OUTLINE_INDENT_STEP: f32 = 12.0;
 
 /// Minimum width of the in-note find text field, before zoom.
-const FIND_INPUT_MIN_WIDTH: f32 = 140.0;
+const FIND_INPUT_MIN_WIDTH: f32 = 88.0;
 
 /// Maximum height of one Runbook step's captured output excerpt card, before zoom.
 const RUNBOOK_OUTPUT_MAX_HEIGHT: f32 = 96.0;
@@ -212,8 +195,6 @@ pub(super) const AI_MODAL_WIDTH: f32 = 580.0;
 struct NotesEditorSurface {
     /// Frameless full-screen editorial canvas inside the workspace inset sheet.
     frameless_workspace: bool,
-    /// Show the filter button on the editor header, when no list beside it has one.
-    show_nav_toggle: bool,
     /// Show the dock-back-to-side-panel button on the editor header (only when a terminal is open).
     show_dock: bool,
 }
@@ -471,12 +452,8 @@ impl ShelluneView {
         }
     }
 
-    /// Opens the Runbook notes: the Notes tab of the session side panel beside a
-    /// terminal, or the standalone notes dialog on pages without one (ADR-1).
-    ///
-    /// In the dialog an edited draft is not dropped for a fresh list: it is shown
-    /// with the question, and the list opens once the draft is discarded (ADR-5).
-    /// The side panel shows the notes as they were left, the draft included.
+    /// Resume the session's Notes panel, or open the full-screen list after
+    /// resolving any unsaved draft.
     pub fn open_notes_tool(&mut self, cx: &mut Context<Self>) {
         if !self.notes_enabled {
             return;
@@ -586,17 +563,31 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = self.notes_panel.editor.as_mut() {
+            if mode != editor.mode && self.notes_panel.find_query.is_empty() {
+                let from_preview = editor.mode == NoteEditorMode::Preview;
+                let ratio = if from_preview {
+                    let max = f32::from(editor.preview_scroll.max_offset().height);
+                    if max > 0.5 {
+                        Some((-f32::from(editor.preview_scroll.offset().y) / max).clamp(0., 1.))
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(editor.body.read(cx).scroll_ratio())
+                };
+                editor.pending_scroll_ratio.set(ratio);
+            }
             editor.mode = mode;
             self.note_mode_focus_pending = take_keyboard;
+            if self.notes_panel.find_open {
+                self.notes_sync_find(cx);
+            }
             cx.notify();
         }
     }
 
-    /// Asks before `to` would drop an edited draft: the draft is brought back on
-    /// screen - onto the side panel's Notes tab beside a terminal, into the notes
-    /// dialog elsewhere - with the inline
-    /// question, and `to` waits for "Discard". The first way out asked for is the
-    /// one that waits. Returns whether the caller must stop here.
+    /// Bring the draft back on screen and ask whether to save, discard or keep
+    /// editing. Returns true when the caller must wait for the answer.
     pub(super) fn notes_ask_before(&mut self, to: LeaveEditor, cx: &mut Context<Self>) -> bool {
         if !self.notes_draft_dirty(cx) {
             return false;
@@ -604,8 +595,12 @@ impl ShelluneView {
         if !self.notes_editor_shown() {
             self.notes_show_editor(cx);
         }
+        // The choice to discard must remain meaningful even after the debounce expires.
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        self.notes_autosave_status = NotesAutoSaveStatus::Draft;
         if let Some(editor) = self.notes_panel.editor.as_mut() {
             editor.confirm_overwrite = false;
+            editor.after_save = None;
             editor.confirm_leave.get_or_insert(to);
             editor.focus_question();
         }
@@ -634,6 +629,7 @@ impl ShelluneView {
         if self.active == Some(id) {
             return false;
         }
+        self.notes_panel.pending_mismatch_run = None;
         self.notes_flush_autosave(cx);
         false
     }
@@ -653,10 +649,22 @@ impl ShelluneView {
 
     /// Schedules a silent debounced auto-save after any edit in the Runbook editor (R8).
     fn notes_schedule_autosave(&mut self, cx: &mut Context<Self>) {
-        if self.notes_panel.editor.is_none() {
+        let Some(editor) = self.notes_panel.editor.as_ref() else {
+            return;
+        };
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        if !editor.is_dirty(cx) {
+            self.notes_autosave_status = NotesAutoSaveStatus::Idle;
             return;
         }
-        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        if editor.id.is_none()
+            || editor.confirm_leave.is_some()
+            || editor.confirm_overwrite
+            || editor.title.read(cx).text().trim().is_empty()
+        {
+            self.notes_autosave_status = NotesAutoSaveStatus::Draft;
+            return;
+        }
         let seq = self.notes_autosave_seq;
         self.notes_autosave_status = NotesAutoSaveStatus::Saving;
         cx.spawn(async move |this, cx| {
@@ -700,6 +708,8 @@ impl ShelluneView {
         // Only write to disk automatically for an existing, non-conflicting note with a valid title.
         let can_persist = self.notes.can_write()
             && editor.id.is_some()
+            && editor.confirm_leave.is_none()
+            && !editor.confirm_overwrite
             && !editor.removed_elsewhere
             && self.note_changed_elsewhere(editor).is_none();
         if !can_persist {
@@ -716,17 +726,21 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        if self
-            .notes
-            .update(
-                existing_id,
-                snapshot.title.clone(),
-                snapshot.tags.clone(),
-                snapshot.scope.clone(),
-                snapshot.body.clone(),
-            )
-            .is_ok()
-        {
+        let result = self.notes.update(
+            existing_id,
+            snapshot.title.clone(),
+            snapshot.tags.clone(),
+            snapshot.scope.clone(),
+            snapshot.body.clone(),
+        );
+        if let Err(error) = result {
+            if let NoteSaveError::Write(_) = error
+                && let Some(editor) = self.notes_panel.editor.as_mut()
+            {
+                editor.problem = Some(error.text(self.workspace.locale()));
+            }
+            self.notes_autosave_status = NotesAutoSaveStatus::Draft;
+        } else {
             self.note_data_changed(cx);
             if let Some(editor) = self.notes_panel.editor.as_mut() {
                 let updated_lib = self
@@ -737,14 +751,11 @@ impl ShelluneView {
                 editor.original = snapshot;
                 editor.library = Some(updated_lib);
                 editor.prefilled_unsaved = false;
-                editor.confirm_leave = None;
+                editor.problem = None;
             }
             self.notes_autosave_status = NotesAutoSaveStatus::Saved;
-            cx.notify();
-        } else {
-            self.notes_autosave_status = NotesAutoSaveStatus::Draft;
-            cx.notify();
         }
+        cx.notify();
     }
 
     /// Reverts the Runbook editor back to the snapshot captured when the editor opened (R8).
@@ -752,76 +763,35 @@ impl ShelluneView {
         let Some((snap_id, initial)) = self.notes_revert_snapshot.clone() else {
             return;
         };
-        let Some((editor_id, title_field, tags_field, body_area)) =
-            self.notes_panel.editor.as_mut().map(|editor| {
-                editor.tag_chips = initial.tags.clone();
-                editor.scope = initial.scope.clone();
-                editor.problem = None;
-                editor.title_problem = None;
-                editor.tags_problem = None;
-                editor.body_problem = None;
-                editor.confirm_leave = None;
-                (
-                    editor.id,
-                    editor.title.clone(),
-                    editor.tags.clone(),
-                    editor.body.clone(),
-                )
-            })
-        else {
+        let Some(editor) = self.notes_panel.editor.as_ref() else {
             return;
         };
-        if editor_id != snap_id {
+        if editor.id != snap_id
+            || self.notes_question().is_some()
+            || self.note_changed_elsewhere(editor).is_some()
+        {
             return;
         }
-        let title_str = initial.title.clone();
-        let body_str = initial.body.clone();
-        title_field.update(cx, |f, cx| {
-            f.set_text(title_str, cx);
-            f.set_invalid(false, cx);
-        });
-        tags_field.update(cx, |f, cx| {
-            f.set_text("", cx);
-            f.set_invalid(false, cx);
-        });
-        body_area.update(cx, |a, cx| {
-            a.replace_all(&body_str, cx);
-            a.set_invalid(false, cx);
-        });
-        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
-        if let Some(existing_id) = editor_id
-            && self.notes.can_write()
-            && !initial.title.trim().is_empty()
-            && self
-                .notes
-                .update(
-                    existing_id,
-                    initial.title.clone(),
-                    initial.tags.clone(),
-                    initial.scope.clone(),
-                    initial.body.clone(),
-                )
-                .is_ok()
+        // Revert may need to undo a completed auto-save. Keep the current fields
+        // intact until that write succeeds, and never replace an external edit.
+        if let Some(id) = snap_id
+            && editor.library.as_ref() != Some(&initial)
         {
-            self.note_data_changed(cx);
-            if let Some(editor) = self.notes_panel.editor.as_mut() {
-                let updated_lib = self
-                    .notes
-                    .get(existing_id)
-                    .map(EditorSnapshot::of_note)
-                    .unwrap_or_else(|| initial.clone());
-                editor.original = initial;
-                editor.library = Some(updated_lib);
+            if let Err(error) = self.notes.update(
+                id,
+                initial.title.clone(),
+                initial.tags.clone(),
+                initial.scope.clone(),
+                initial.body.clone(),
+            ) {
+                self.toast(Tone::Danger, error.text(self.workspace.locale()), None, cx);
+                return;
             }
+            self.note_data_changed(cx);
         }
-        self.notes_autosave_status = NotesAutoSaveStatus::Idle;
+        self.notes_load_into_editor(initial, cx);
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        self.toast(
-            Tone::Neutral,
-            wb.runbook_draft_reverted.to_owned(),
-            None,
-            cx,
-        );
+        self.toast(Tone::Neutral, wb.runbook_draft_reverted, None, cx);
         cx.notify();
     }
 
@@ -864,9 +834,19 @@ impl ShelluneView {
         if !self.notes_enabled || !self.notes.can_write() {
             return;
         }
+        if self.notes_draft_dirty(cx) {
+            self.notes_ask_before(
+                LeaveEditor::PrefillNote {
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                },
+                cx,
+            );
+            return;
+        }
         self.ensure_notes_search_field(cx);
         let default_scope = self.default_scope_for_active_session();
-        self.start_note_editor(None, default_scope, title, "", body, cx);
+        self.start_note_editor_with_options(None, default_scope, title, "", body, false, true, cx);
         self.notes_show_editor(cx);
     }
 
@@ -1171,12 +1151,25 @@ impl ShelluneView {
         if self.notes_panel.search.is_some() {
             return;
         }
-        let placeholder = copy::notes_for(self.workspace.locale()).search_placeholder;
+        let placeholder = copy::notes_for(self.workspace.locale()).search_short;
+        let owner = cx.entity().downgrade();
         let field = cx.new(|cx| {
             let mut field = TextField::new(placeholder, cx);
             field.set_leading_icon(Icon::Search, cx);
             field.set_clearable(true, cx);
             field.set_bubbles_vertical_arrows(true);
+            field.set_clear_on_escape(true, cx);
+            field.on_submit(move |_, _, app| {
+                let owner = owner.clone();
+                app.defer(move |app| {
+                    let _ = owner.update(app, |this, cx| {
+                        if let Some(id) = this.notes_panel.selected {
+                            this.notes_activate_row(id, cx);
+                        }
+                    });
+                });
+                false
+            });
             field
         });
         if self.notes_panel.focus.is_none() {
@@ -1187,6 +1180,7 @@ impl ShelluneView {
             if this.notes_panel.query != next {
                 this.notes_panel.query = next;
                 this.ensure_selected_note();
+                this.notes_reveal_selected_row();
                 cx.notify();
             }
         })
@@ -1261,6 +1255,9 @@ impl ShelluneView {
         let body_area = cx.new(|cx| {
             // The body takes the height the editor leaves it and scrolls inside.
             let mut area = TextArea::new(body, least, cx);
+            if id.is_some() {
+                area.move_to_start();
+            }
             area.set_fills_height(true, cx);
             area.set_frameless(true, cx);
             area.set_placeholder(strings.field_body_placeholder, cx);
@@ -1273,6 +1270,8 @@ impl ShelluneView {
             let tags_next = tags_field.downgrade();
             let body_prev = body_area.downgrade();
             title_field.update(cx, |field, _cx| {
+                // Tab from the panel header must reach the title before the formatting buttons.
+                field.set_tab_stop(true);
                 field.on_tab(move |shift, window, app| {
                     if shift {
                         // The buttons above the editor come before the title. The notes
@@ -1474,9 +1473,12 @@ impl ShelluneView {
             .map(EditorSnapshot::of_note);
         self.notes_panel.pending_delete = None;
         self.notes_panel.pending_mismatch_run = None;
-        self.notes_panel.find_open = false;
-        self.notes_panel.find_query.clear();
-        self.notes_panel.find_active_index = 0;
+        self.notes_panel.reset_find();
+        self.notes_panel.outline_open = false;
+        if let Some(id) = id {
+            self.notes_panel.selected = Some(id);
+            self.notes_panel.side_detail = Some(id);
+        }
         self.markdown_selection.clear();
         self.notes_panel.editor = Some(NoteEditor {
             id,
@@ -1489,6 +1491,7 @@ impl ShelluneView {
             mode: NoteEditorMode::Edit,
             monospace: false,
             preview_scroll: gpui::ScrollHandle::new(),
+            pending_scroll_ratio: Rc::new(Cell::new(None)),
             last_synced_scroll_ratio: Rc::new(Cell::new(0.0)),
             problem: None,
             title_problem: None,
@@ -1504,6 +1507,7 @@ impl ShelluneView {
             last_field: None,
             prefilled_unsaved,
             confirm_leave: None,
+            after_save: None,
             fields_scroll: gpui::ScrollHandle::new(),
             fields_revealed: Rc::new(Cell::new(None)),
         });
@@ -1541,12 +1545,13 @@ impl ShelluneView {
             }
         }
         editor.tags_problem = None;
+        let owner = cx.entity().downgrade();
         cx.defer(move |cx| {
             if let Some(field) = tags_entity.upgrade() {
                 field.update(cx, |f, cx| f.set_invalid(false, cx));
+                let _ = owner.update(cx, |this, cx| this.notes_schedule_autosave(cx));
             }
         });
-        self.notes_schedule_autosave(cx);
         cx.notify();
         true
     }
@@ -1592,10 +1597,14 @@ impl ShelluneView {
 
     /// Maps every [`NoteProblem`] variant to its offending editor field (`title`, `tags`,
     /// or `body`) with `set_invalid(true)` and localized inline copy (R6).
-    fn apply_note_problem(&mut self, problem: &NoteProblem, cx: &mut Context<Self>) {
+    fn apply_note_problem(
+        &mut self,
+        problem: &NoteProblem,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::FocusHandle> {
         let locale = self.workspace.locale();
         let text = copy::note_problem_text(problem, locale);
-        let Some((title, tags, body)) = self.notes_panel.editor.as_mut().map(|editor| {
+        let (title, tags, body) = self.notes_panel.editor.as_mut().map(|editor| {
             editor.confirm_leave = None;
             editor.problem = None;
             editor.title_problem = None;
@@ -1606,50 +1615,44 @@ impl ShelluneView {
                 editor.tags.clone(),
                 editor.body.clone(),
             )
-        }) else {
-            return;
-        };
+        })?;
         title.update(cx, |field, cx| field.set_invalid(false, cx));
         tags.update(cx, |field, cx| field.set_invalid(false, cx));
         body.update(cx, |area, cx| area.set_invalid(false, cx));
-        let Some(editor) = self.notes_panel.editor.as_mut() else {
-            return;
-        };
+        let editor = self.notes_panel.editor.as_mut()?;
         match note_problem_field(problem) {
             NoteProblemField::Title => {
                 editor.title_problem = Some(text);
                 title.update(cx, |field, cx| field.set_invalid(true, cx));
+                Some(title.read(cx).focus_handle().clone())
             }
             NoteProblemField::Tags => {
                 editor.tags_problem = Some(text);
                 tags.update(cx, |field, cx| field.set_invalid(true, cx));
+                Some(tags.read(cx).focus_handle().clone())
             }
             NoteProblemField::Body => {
                 editor.body_problem = Some(text);
                 body.update(cx, |area, cx| area.set_invalid(true, cx));
+                if editor.mode == NoteEditorMode::Preview {
+                    editor.mode = NoteEditorMode::Edit;
+                }
+                Some(body.read(cx).focus_handle().clone())
             }
             NoteProblemField::General => {
                 editor.problem = Some(text);
+                None
             }
         }
     }
 
-    /// Leaves the note editor for `to`. A draft with unsaved changes asks first:
-    /// the way out waits behind "Discard" in an inline question (ADR-5).
+    /// Ask before leaving an unsaved draft. Save and Discard both continue to `to`.
     pub(super) fn notes_leave_editor(&mut self, to: LeaveEditor, cx: &mut Context<Self>) {
-        let Some(editor) = self.notes_panel.editor.as_mut() else {
+        if self.notes_draft_dirty(cx) {
+            self.notes_ask_before(to, cx);
+        } else {
             self.notes_leave_editor_now(to, None, cx);
-            return;
-        };
-        if editor.is_dirty(cx) {
-            // The way out asked for first is the one that waits, superseding any overwrite prompt.
-            editor.confirm_overwrite = false;
-            editor.confirm_leave.get_or_insert(to);
-            editor.focus_question();
-            cx.notify();
-            return;
         }
-        self.notes_leave_editor_now(to, None, cx);
     }
 
     /// "Discard" on the inline question: drops the draft and goes where was asked.
@@ -1664,10 +1667,6 @@ impl ShelluneView {
             .as_mut()
             .and_then(|editor| editor.confirm_leave.take());
         if let Some(to) = to {
-            // The find bar was for the draft, and would keep the keyboard from the list.
-            if self.notes_panel.find_open {
-                self.notes_close_find(cx);
-            }
             self.notes_leave_editor_now(to, window, cx);
         }
     }
@@ -1682,6 +1681,7 @@ impl ShelluneView {
             .and_then(|editor| editor.confirm_leave.take())
             .is_some();
         if kept {
+            self.notes_schedule_autosave(cx);
             cx.notify();
         }
         kept
@@ -1695,7 +1695,7 @@ impl ShelluneView {
     /// side-panel focus reading.
     pub(super) fn notes_handle_escape_layer(&mut self, cx: &mut Context<Self>) -> bool {
         if self.notes_nav_drawer_open(self.viewport_width) {
-            self.notes_panel.nav_rail_open = false;
+            self.notes_close_nav_drawer();
             cx.notify();
             return true;
         }
@@ -1731,11 +1731,17 @@ impl ShelluneView {
             cx.notify();
             return true;
         }
-        if self.notes_side_panel_drawn() && self.notes_panel.focus_reading {
-            self.notes_panel.focus_reading = false;
-            self.notes_panel.list_focus_pending = true;
-            cx.notify();
-            return true;
+        if self.notes_side_panel_drawn() {
+            if self.notes_panel.focus_reading {
+                self.notes_panel.focus_reading = false;
+                self.notes_panel.list_focus_pending = true;
+                cx.notify();
+                return true;
+            }
+            if self.notes_panel.side_detail.is_some() {
+                self.notes_close_side_detail(cx);
+                return true;
+            }
         }
         false
     }
@@ -1744,10 +1750,13 @@ impl ShelluneView {
     /// otherwise the editor is left for the list, asking first when it has changes.
     /// Discarding them in full screen goes on to the terminal, where Escape leads (R8).
     pub(super) fn notes_escape_editor(&mut self, cx: &mut Context<Self>) {
+        if self.notes_keep_draft(cx) {
+            return;
+        }
         if let Some(editor) = self.notes_panel.editor.as_mut()
-            && (editor.confirm_leave.take().is_some()
-                || std::mem::take(&mut editor.confirm_overwrite))
+            && std::mem::take(&mut editor.confirm_overwrite)
         {
+            editor.after_save = None;
             cx.notify();
             return;
         }
@@ -1771,8 +1780,22 @@ impl ShelluneView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        self.notes_revert_snapshot = None;
+        self.notes_autosave_status = NotesAutoSaveStatus::Idle;
+        self.note_mode_focus_pending = false;
+        self.notes_panel.reset_find();
         self.notes_panel.editor = None;
-        if self.picker_is_open(PickerKind::NotesEditorScope) {
+        self.markdown_selection.clear();
+        if matches!(
+            self.open_picker_kind(),
+            Some(
+                PickerKind::NotesEditorScope
+                    | PickerKind::NotesFormatMore
+                    | PickerKind::NotesInsertSnippet
+                    | PickerKind::NotesTemplates
+            )
+        ) {
             self.open_picker = None;
         }
         match to {
@@ -1795,7 +1818,16 @@ impl ShelluneView {
                 self.notes_panel.reset_transient();
             }
             LeaveEditor::RevealNote(note) => {
-                self.reveal_note(note, cx);
+                // Choosing a row from filtered results keeps the same list and scroll
+                // position. A toast can also target a note outside these results.
+                if self.workspace.destination() == Destination::Notes
+                    && self.tool.is_none()
+                    && self.filtered_notes().iter().any(|n| n.id() == note)
+                {
+                    self.notes_open_side_detail(note, cx);
+                } else {
+                    self.reveal_note(note, cx);
+                }
                 self.notes_panel.list_focus_pending = true;
             }
             LeaveEditor::OpenList(entry) => {
@@ -1808,6 +1840,9 @@ impl ShelluneView {
                 self.notes_panel.list_focus_pending = true;
             }
             LeaveEditor::NewNote => self.open_new_note_now(cx),
+            LeaveEditor::PrefillNote { title, body } => {
+                self.open_new_note_prefilled(&title, &body, cx)
+            }
             LeaveEditor::OpenAi => self.open_ai_panel(cx),
             LeaveEditor::PrefillAiNote {
                 title,
@@ -1883,12 +1918,16 @@ impl ShelluneView {
     /// What the library holds of the note open in `editor` when that is not what the
     /// draft was taken from. `None` too while the notes cannot be read: that is not a
     /// change to the note.
-    fn note_changed_elsewhere(&self, editor: &NoteEditor) -> Option<EditorSnapshot> {
+    fn note_changed_elsewhere(&self, editor: &NoteEditor) -> Option<&Note> {
         if !self.notes.can_write() {
             return None;
         }
-        let latest = EditorSnapshot::of_note(self.notes.get(editor.id?)?);
-        (editor.library.as_ref() != Some(&latest)).then_some(latest)
+        self.notes.get(editor.id?).filter(|note| {
+            editor
+                .library
+                .as_ref()
+                .is_none_or(|base| !base.matches_note(note))
+        })
     }
 
     /// Follows a change made to the open note elsewhere - by the AI, MCP, a sync, an
@@ -1899,24 +1938,28 @@ impl ShelluneView {
         let Some(editor) = self.notes_panel.editor.as_ref() else {
             return;
         };
-        let latest = self.note_changed_elsewhere(editor);
+        let latest = self
+            .note_changed_elsewhere(editor)
+            .map(EditorSnapshot::of_note);
         let removed =
             self.notes.can_write() && editor.id.is_some_and(|id| self.notes.get(id).is_none());
-        let draft = (latest.is_some()).then(|| editor.snapshot(cx));
-        let edited = editor.is_dirty(cx);
         if let Some(latest) = latest {
-            if draft.as_ref() == Some(&latest) {
+            if !editor.differs_from(&latest, cx) {
                 // The same change was made on both sides.
                 if let Some(editor) = self.notes_panel.editor.as_mut() {
                     editor.original = latest.clone();
+                    self.notes_revert_snapshot = Some((editor.id, latest.clone()));
                     editor.library = Some(latest);
                     editor.confirm_overwrite = false;
+                    editor.after_save = None;
                 }
-            } else if !edited {
+            } else if !editor.is_dirty(cx) {
                 self.notes_load_into_editor(latest, cx);
             }
         } else if let Some(editor) = self.notes_panel.editor.as_mut() {
-            editor.confirm_overwrite = false;
+            if std::mem::take(&mut editor.confirm_overwrite) {
+                editor.after_save = None;
+            }
             if removed {
                 editor.id = None;
                 editor.library = None;
@@ -1941,6 +1984,7 @@ impl ShelluneView {
         });
         editor.body.update(cx, |area, cx| {
             area.replace_all(&latest.body, cx);
+            area.move_to_start();
             area.set_invalid(false, cx);
         });
         editor.tag_chips = latest.tags.clone();
@@ -1950,8 +1994,13 @@ impl ShelluneView {
         editor.tags_problem = None;
         editor.body_problem = None;
         editor.confirm_overwrite = false;
+        editor.confirm_leave = None;
+        editor.after_save = None;
         editor.original = editor.snapshot(cx);
-        editor.library = Some(latest);
+        editor.library = editor.id.map(|_| latest.clone());
+        self.notes_revert_snapshot = Some((editor.id, latest));
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
+        self.notes_autosave_status = NotesAutoSaveStatus::Idle;
     }
 
     /// What the editor asks now. Leaving drops the draft, which settles the other
@@ -2064,13 +2113,15 @@ impl ShelluneView {
     fn notes_answer(&mut self, answer: NoteAnswer, window: &mut Window, cx: &mut Context<Self>) {
         match answer {
             NoteAnswer::Discard => self.notes_discard_draft(Some(window), cx),
-            NoteAnswer::KeepMine => self.save_note_editor_now(cx),
+            NoteAnswer::Save => self.save_note_editor(window, cx),
+            NoteAnswer::KeepMine => self.save_note_editor_now(window, cx),
             NoteAnswer::LoadLatest => {
                 let latest = self
                     .notes_panel
                     .editor
                     .as_ref()
-                    .and_then(|editor| self.note_changed_elsewhere(editor));
+                    .and_then(|editor| self.note_changed_elsewhere(editor))
+                    .map(EditorSnapshot::of_note);
                 if let Some(latest) = latest {
                     self.notes_load_into_editor(latest, cx);
                 }
@@ -2080,6 +2131,7 @@ impl ShelluneView {
                     && let Some(editor) = self.notes_panel.editor.as_mut()
                 {
                     editor.confirm_overwrite = false;
+                    editor.after_save = None;
                 }
             }
         }
@@ -2096,6 +2148,7 @@ impl ShelluneView {
     ) -> Vec<Stateful<Div>> {
         let strings = copy::notes_for(self.workspace.locale());
         let mut buttons = Vec::with_capacity(question.answers().len());
+        let metrics = self.metrics();
         for &answer in question.answers() {
             let (id, label, variant) = match (answer, question) {
                 (NoteAnswer::Discard, _) => (
@@ -2103,6 +2156,7 @@ impl ShelluneView {
                     strings.discard_confirm,
                     Variant::Danger,
                 ),
+                (NoteAnswer::Save, _) => ("notes.editor.save", strings.save, Variant::Primary),
                 (NoteAnswer::KeepMine, _) => (
                     "notes.overwrite.confirm",
                     strings.overwrite_confirm,
@@ -2122,7 +2176,8 @@ impl ShelluneView {
             };
             let button = self
                 .panel_stop(
-                    components::compact_button(label, variant, self.metrics())
+                    components::compact_button(label, variant, metrics)
+                        .px(metrics.space(spacing::NARROW))
                         .id(id)
                         .track_focus(&editor.question_focus[answer as usize]),
                 )
@@ -2161,8 +2216,14 @@ impl ShelluneView {
 
     /// Saves the draft. When its note was changed elsewhere meanwhile, asks first which
     /// of the two to keep.
-    fn save_note_editor(&mut self, cx: &mut Context<Self>) {
+    fn save_note_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.notes_settle_editor(cx);
+        if let Some(editor) = self.notes_panel.editor.as_mut()
+            && let Some(to) = editor.confirm_leave.take()
+        {
+            editor.after_save = Some(to);
+        }
+        self.notes_autosave_seq = self.notes_autosave_seq.wrapping_add(1);
         let conflict = self
             .notes_panel
             .editor
@@ -2177,10 +2238,15 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        self.save_note_editor_now(cx);
+        self.save_note_editor_now(window, cx);
     }
 
-    fn save_note_editor_now(&mut self, cx: &mut Context<Self>) {
+    fn save_note_editor_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let unchanged = self
+            .notes_panel
+            .editor
+            .as_ref()
+            .is_some_and(|editor| self.notes_editor_saved(editor, cx));
         let Some((id, title, tags, scope, pinned, body, title_field, tags_field, body_area)) =
             self.notes_panel.editor.as_mut().map(|editor| {
                 editor.confirm_overwrite = false;
@@ -2188,12 +2254,11 @@ impl ShelluneView {
                 editor.title_problem = None;
                 editor.tags_problem = None;
                 editor.body_problem = None;
-                let mut raw_tags = editor.tag_chips.clone();
-                raw_tags.extend(parse_tags_input(editor.tags.read(cx).text()));
+                let tags = editor.effective_tags(cx);
                 (
                     editor.id,
                     editor.title.read(cx).text().to_owned(),
-                    raw_tags,
+                    tags,
                     editor.scope.clone(),
                     editor.pinned,
                     editor.body.read(cx).text().to_owned(),
@@ -2211,6 +2276,7 @@ impl ShelluneView {
         let locale = self.workspace.locale();
 
         let result = match id {
+            Some(existing) if unchanged => Ok(existing),
             Some(existing) => self
                 .notes
                 .update(existing, title, tags, scope, body)
@@ -2219,28 +2285,44 @@ impl ShelluneView {
                 .notes
                 .create_with_pinned(title, tags, scope, body, pinned),
         };
+        let after_save = self
+            .notes_panel
+            .editor
+            .as_mut()
+            .and_then(|editor| editor.after_save.take());
+        self.notes_autosave_status = NotesAutoSaveStatus::Draft;
         match result {
             Ok(saved_id) => {
-                self.note_data_changed(cx);
-                // In the side panel a saved note opens on its own page, from which the
-                // list is one step back (ADR-3).
-                if self.notes_side_panel_drawn() {
-                    self.notes_panel.side_detail = Some(saved_id);
+                if !unchanged {
+                    self.note_data_changed(cx);
+                    self.toast(
+                        Tone::Positive,
+                        copy::notes_for(locale).toast_saved,
+                        None,
+                        cx,
+                    );
                 }
-                self.notes_panel.editor = None;
-                self.notes_revert_snapshot = None;
-                self.notes_autosave_status = NotesAutoSaveStatus::Idle;
-                self.notes_panel.selected = Some(saved_id);
-                self.notes_panel.list_focus_pending = true;
-                self.toast(
-                    Tone::Positive,
-                    copy::notes_for(locale).toast_saved,
-                    None,
-                    cx,
-                );
+                let to = after_save.unwrap_or(LeaveEditor::ToList);
+                if to == LeaveEditor::ToList {
+                    // New or retagged notes may fall outside the current filters.
+                    // Do not silently display an unrelated first search result.
+                    if !self.notes_side_panel_drawn()
+                        && !self
+                            .filtered_notes()
+                            .iter()
+                            .any(|note| note.id() == saved_id)
+                    {
+                        self.notes_clear_filters(cx);
+                    }
+                    self.notes_open_side_detail(saved_id, cx);
+                    self.notes_reveal_selected_row();
+                }
+                self.notes_leave_editor_now(to, Some(window), cx);
             }
             Err(NoteSaveError::Problem(problem)) => {
-                self.apply_note_problem(&problem, cx);
+                if let Some(invalid) = self.apply_note_problem(&problem, cx) {
+                    window.focus(&invalid);
+                }
             }
             Err(error @ NoteSaveError::Write(_)) => {
                 if let Some(editor) = self.notes_panel.editor.as_mut() {
@@ -2261,6 +2343,7 @@ impl ShelluneView {
         match self.notes.toggle_pinned(id) {
             Ok(pinned) => {
                 self.note_data_changed(cx);
+                self.notes_reveal_selected_row();
                 let msg = if pinned {
                     strings.toast_pinned
                 } else {
@@ -2352,6 +2435,9 @@ impl ShelluneView {
         }
         match self.notes.reset_tasks(id) {
             Ok(true) => {
+                // Return to the changed checklist after running a document action.
+                self.notes_panel.outline_open = false;
+                self.notes_panel.list_focus_pending = true;
                 self.note_data_changed(cx);
                 self.toast(
                     Tone::Positive,
@@ -2691,6 +2777,7 @@ impl ShelluneView {
         self.notes_panel.sort = sort;
         let _ = self.persist_preferences();
         self.ensure_selected_note();
+        self.notes_reveal_selected_row();
         cx.notify();
     }
 
@@ -3335,19 +3422,14 @@ impl ShelluneView {
             field
         });
         cx.observe(&field, |this, field, cx| {
-            let next = field.read(cx).text().to_owned();
+            if this.notes_panel.find_field.as_ref() != Some(&field) {
+                return;
+            }
+            let next = field.read(cx).text();
             if this.notes_panel.find_query != next {
-                this.notes_panel.find_query = next.clone();
+                this.notes_panel.find_query = next.to_owned();
                 this.notes_panel.find_active_index = 0;
-                if let Some(editor) = this.notes_panel.editor.as_ref() {
-                    let body = editor.body.clone();
-                    body.update(cx, |area, cx| {
-                        let count = area.set_find_query(Some(next.as_str()), cx);
-                        if count > 0 {
-                            let _ = area.select_find_match(0, cx);
-                        }
-                    });
-                }
+                this.notes_sync_find(cx);
                 cx.notify();
             }
         })
@@ -3355,95 +3437,111 @@ impl ShelluneView {
         self.notes_panel.find_field = Some(field);
     }
 
-    /// Opens and focuses the in-note find bar for the current note reader or editor (R5).
-    pub(super) fn notes_open_find(&mut self, cx: &mut Context<Self>) {
+    /// Keep source selection independent of rendered text. Markdown syntax, link
+    /// targets and a duplicate leading H1 can change the number of matches.
+    fn notes_sync_find(&mut self, cx: &mut Context<Self>) {
+        let query = self.notes_panel.find_query.as_str();
+        let index = self.notes_panel.find_active_index;
+        let source = self
+            .notes_panel
+            .editor
+            .as_ref()
+            .filter(|editor| editor.mode != NoteEditorMode::Preview);
+        self.notes_panel
+            .find_scroll_pending
+            .set(source.is_none() && !query.is_empty());
+        if let Some(editor) = source {
+            self.notes_panel.find_active_index = editor.body.update(cx, |area, cx| {
+                area.set_find_query(Some(query), cx);
+                area.select_find_match(index, cx)
+                    .map_or(0, |(index, _)| index)
+            });
+        }
+    }
+
+    fn notes_open_find(&mut self, cx: &mut Context<Self>) {
+        if self.notes_question().is_some() {
+            return;
+        }
+        self.notes_panel.outline_open = false;
         self.ensure_notes_find_field(cx);
         self.notes_panel.find_open = true;
         self.notes_panel.find_focus_pending = true;
-        let query = self.notes_panel.find_query.clone();
-        if let Some(editor) = self.notes_panel.editor.as_ref()
-            && !query.is_empty()
-        {
-            let body = editor.body.clone();
-            body.update(cx, |area, cx| {
-                let _ = area.set_find_query(Some(query.as_str()), cx);
-            });
-        }
+        self.notes_sync_find(cx);
         cx.notify();
     }
 
-    /// Closes the in-note find bar and clears highlights (R5).
-    pub(super) fn notes_close_find(&mut self, cx: &mut Context<Self>) {
-        self.notes_panel.find_open = false;
-        self.notes_panel.find_query.clear();
-        self.notes_panel.find_active_index = 0;
-        self.notes_panel.find_focus_pending = false;
-        if let Some(field) = self.notes_panel.find_field.clone() {
-            field.update(cx, |f, cx| {
-                if !f.text().is_empty() {
-                    f.set_text(String::new(), cx);
-                }
-            });
-        }
+    fn notes_close_find(&mut self, cx: &mut Context<Self>) {
+        self.notes_panel.reset_find();
         if let Some(editor) = self.notes_panel.editor.as_ref() {
-            let body = editor.body.clone();
-            body.update(cx, |area, cx| area.clear_find(cx));
+            editor.body.update(cx, |area, cx| area.clear_find(cx));
+            self.note_mode_focus_pending = true;
         } else {
             self.notes_panel.list_focus_pending = true;
         }
         cx.notify();
     }
 
-    /// Steps to the next (`forward = true`) or previous (`forward = false`) in-note match (R5).
     fn notes_find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let query = self.notes_panel.find_query.clone();
+        let query = self.notes_panel.find_query.as_str();
         if query.is_empty() {
             return;
         }
-        if let Some(editor) = self.notes_panel.editor.as_ref() {
-            if editor.mode == NoteEditorMode::Preview {
-                let draft_title = editor.title.read(cx).text().to_owned();
-                let draft_body = editor.body.read(cx).text().to_owned();
-                let blocks = note_blocks_for_display(&draft_title, &draft_body);
-                let total = count_markdown_find_matches(&blocks, &query);
-                if total == 0 {
-                    self.notes_panel.find_active_index = 0;
-                } else if forward {
-                    self.notes_panel.find_active_index =
-                        (self.notes_panel.find_active_index + 1) % total;
-                } else {
-                    self.notes_panel.find_active_index =
-                        (self.notes_panel.find_active_index + total - 1) % total;
-                }
+        let count = |title: &str, body: &str| {
+            let blocks = parse_markdown_cached(body);
+            count_markdown_find_matches(note_blocks_for_display(title, &blocks), query)
+        };
+        let total = if let Some(editor) = self.notes_panel.editor.as_ref() {
+            if editor.mode != NoteEditorMode::Preview {
+                let next = editor
+                    .body
+                    .update(cx, |area, cx| area.find_next(query, forward, cx));
+                self.notes_panel.find_active_index = next.map_or(0, |(index, _)| index);
                 cx.notify();
                 return;
             }
-            let body = editor.body.clone();
-            let next = body.update(cx, |area, cx| area.find_next(&query, forward, cx));
-            if let Some((idx, _)) = next {
-                self.notes_panel.find_active_index = idx;
-            }
-            cx.notify();
-            return;
-        }
-        let total = self
-            .notes_panel
-            .selected
-            .and_then(|id| self.notes.get(id))
-            .map(|note| {
-                let blocks = note_blocks_for_display(note.title(), note.body());
-                count_markdown_find_matches(&blocks, &query)
-            })
-            .unwrap_or(0);
-        if total == 0 {
-            self.notes_panel.find_active_index = 0;
-        } else if forward {
-            self.notes_panel.find_active_index = (self.notes_panel.find_active_index + 1) % total;
+            count(editor.title.read(cx).text(), editor.body.read(cx).text())
         } else {
-            self.notes_panel.find_active_index =
-                (self.notes_panel.find_active_index + total - 1) % total;
-        }
+            let id = if self.notes_side_panel_drawn() {
+                self.notes_panel.side_detail.or(self.notes_panel.selected)
+            } else {
+                self.notes_panel.selected
+            };
+            id.and_then(|id| self.notes.get(id))
+                .map_or(0, |note| count(note.title(), note.body()))
+        };
+        let index = self.notes_panel.find_active_index;
+        self.notes_panel.find_active_index = if total == 0 {
+            0
+        } else if forward {
+            (index + 1) % total
+        } else {
+            (index + total - 1) % total
+        };
+        self.notes_panel.find_scroll_pending.set(total > 0);
         cx.notify();
+    }
+
+    fn notes_markdown_find(
+        &self,
+        options: MarkdownOptions,
+        scroll: &gpui::ScrollHandle,
+        total: usize,
+    ) -> MarkdownOptions {
+        let reveal = self.notes_panel.find_scroll_pending.replace(false);
+        if !self.notes_panel.find_open || total == 0 {
+            return options;
+        }
+        let query = SharedString::from(self.notes_panel.find_query.clone());
+        let options = options.with_find_query(
+            Some(query),
+            Some(self.notes_panel.find_active_index % total),
+        );
+        if reveal {
+            options.with_find_scroll(scroll.clone())
+        } else {
+            options
+        }
     }
 
     /// Renders the compact in-note find bar shared by the note reader and editor (R5).
@@ -3473,12 +3571,7 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HAIRLINE))
             .w_full()
             .min_w_0()
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HAIRLINE))
-            .rounded(px(radius::SMALL))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
+            .py(metrics.space(spacing::HALF))
             .debug_selector(|| "notes.find_bar".to_owned())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 if event.keystroke.key.as_str() == "enter"
@@ -3505,7 +3598,7 @@ impl ShelluneView {
                     .px(metrics.scale(spacing::HAIRLINE))
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(if total_matches == 0 {
-                        palette::DANGER
+                        palette::TEXT_SECONDARY
                     } else {
                         palette::TEXT_MUTED
                     }))
@@ -4029,14 +4122,9 @@ impl ShelluneView {
         let can_write_notes = self.notes.can_write();
         let view_for_actions = cx.entity().downgrade();
         let view_for_tasks = cx.entity().downgrade();
-        let find_query = (self.notes_panel.find_open && !self.notes_panel.find_query.is_empty())
-            .then(|| SharedString::from(self.notes_panel.find_query.clone()));
-        let active_find = find_query
-            .as_ref()
-            .map(|_| self.notes_panel.find_active_index);
-
         let mut opts = self
             .markdown_options("notes", cx)
+            .with_table_actions(Self::table_handler(cx))
             .with_actions(CodeActions {
                 live_terminal,
                 allow_save_snippet,
@@ -4076,8 +4164,7 @@ impl ShelluneView {
                     });
                 }),
             })
-            .with_heading_anchors(self.notes_panel.heading_anchors.clone())
-            .with_find_query(find_query, active_find);
+            .with_heading_anchors(self.notes_panel.heading_anchors.clone());
 
         if can_write_notes {
             opts = opts.with_on_toggle_task(Rc::new(move |line_index, _window, cx| {
@@ -4540,6 +4627,24 @@ impl ShelluneView {
             visible.first().map(|note| note.id())
         };
         self.notes_panel.selected = first_id;
+        if self.notes_panel.editor.is_none() {
+            self.notes_panel.on_note_switched();
+            self.markdown_selection.clear();
+            if first_id.is_none() {
+                self.notes_panel.reset_find();
+            }
+        }
+        self.notes_panel
+            .list_scroll
+            .set_offset(gpui::Point::default());
+    }
+
+    fn notes_reveal_selected_row(&self) {
+        if let Some(id) = self.notes_panel.selected
+            && let Some(index) = self.filtered_notes().iter().position(|n| n.id() == id)
+        {
+            self.notes_panel.list_scroll.scroll_to_item(index);
+        }
     }
 
     fn all_note_tags(&self) -> Vec<String> {
@@ -4690,62 +4795,52 @@ impl ShelluneView {
         })
     }
 
-    /// Whether the full-screen Notes workspace has enough width to keep the left
-    /// navigation rail inline beside the inset sheet (vs collapsing behind an overlay drawer).
-    fn notes_wide_three_pane(&self, viewport_width: Pixels) -> bool {
+    /// Width inside the sheet after the workbench and both sheet margins.
+    fn notes_sheet_width(&self, viewport: Pixels, inline_rail: bool) -> Pixels {
         let metrics = self.metrics();
-        let threshold = if self.notes_panel.editor.is_some() {
-            NOTES_THREE_PANE_EDITOR_MIN_WIDTH
+        let gutter = metrics.space(super::SESSION_SHEET_GUTTER);
+        let leading = if inline_rail {
+            metrics.scale(NOTES_NAV_RAIL_WIDTH)
         } else {
-            NOTES_THREE_PANE_MIN_WIDTH
+            gutter
         };
-        viewport_width >= metrics.scale(threshold)
+        let borders = px(components::HAIRLINE_WIDTH * 2.);
+        (viewport - self.workbench_left_inline_width() - leading - gutter - borders).max(px(0.))
     }
 
-    /// Whether the full-screen Notes navigation rail is currently displayed as an overlay drawer.
+    fn notes_wide_three_pane(&self, viewport: Pixels) -> bool {
+        let detail = if self.notes_panel.editor.is_some() {
+            NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * NOTES_DOC_INSET
+        } else {
+            NOTES_READER_MIN_WIDTH
+        };
+        !self.notes.notes().is_empty()
+            && self.notes_sheet_width(viewport, true)
+                >= self.metrics().scale(NOTES_LIST_WIDTH + detail)
+    }
+
     fn notes_nav_drawer_open(&self, viewport_width: Pixels) -> bool {
         self.workspace.destination() == Destination::Notes
             && self.tool.is_none()
-            && self.notes_panel.nav_rail_open
+            && self.notes_panel.nav_drawer.is_some()
             && !self.notes_wide_three_pane(viewport_width)
     }
 
-    /// Whether the current Notes surface is wide enough for side-by-side editor Split
-    /// mode (editor + live Markdown preview). Narrow 720×480 windows return `false` so
-    /// the editor auto-falls back to single-pane Edit / Preview switching (R5, R6).
     fn notes_editor_split_available(&self, window: &Window) -> bool {
         let metrics = self.metrics();
-        let viewport = window.viewport_size();
+        let width = window.viewport_size().width;
         if self.workspace.destination() == Destination::Notes && self.tool.is_none() {
-            let editing = self.notes_panel.editor.is_some();
-            let wide_three_pane = self.notes_wide_three_pane(viewport.width);
-            let two_pane = if editing {
-                viewport.width >= metrics.scale(NOTES_TWO_PANE_EDITOR_MIN_WIDTH)
+            let sheet_width = self.notes_sheet_width(width, self.notes_wide_three_pane(width));
+            let list_width = if self.notes.notes().is_empty() {
+                px(0.)
             } else {
-                viewport.width >= metrics.scale(NOTES_TWO_PANE_MIN_WIDTH)
+                metrics.scale(NOTES_LIST_WIDTH)
             };
-            if !two_pane {
-                return false;
-            }
-            let show_list = !self.filtered_notes().is_empty();
-            let canvas_width = viewport.width
-                - metrics.scale(components::ACTIVITY_RAIL_WIDTH)
-                - if wide_three_pane {
-                    metrics.scale(NOTES_NAV_RAIL_WIDTH)
-                } else {
-                    px(0.0)
-                }
-                - if show_list {
-                    metrics.scale(NOTES_LIST_WIDTH)
-                } else {
-                    px(0.0)
-                };
-            return canvas_width >= metrics.scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH);
+            return sheet_width - list_width
+                >= metrics.scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * NOTES_DOC_INSET);
         }
         let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
-        let dialog = metrics
-            .scale(NOTES_MODAL_WIDTH)
-            .min(viewport.width - margin * 2.0);
+        let dialog = metrics.scale(NOTES_MODAL_WIDTH).min(width - margin * 2.0);
         let inner = dialog - metrics.scale(spacing::LOOSE) * 2.0;
         inner >= metrics.scale(NOTE_EDITOR_SPLIT_MIN_WIDTH)
     }
@@ -4767,7 +4862,7 @@ impl ShelluneView {
         &self,
         id: &'static str,
         open: bool,
-        toggle: fn(&mut Self),
+        toggle: fn(&mut Self, &mut Window, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
@@ -4783,8 +4878,8 @@ impl ShelluneView {
                 .text_color(theme::swatch(palette::ACCENT_ON_TINT))
         })
         .tooltip(components::tooltip(strings.filter_menu))
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            toggle(this);
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            toggle(this, window, cx);
             cx.notify();
         }))
     }
@@ -4794,10 +4889,68 @@ impl ShelluneView {
     fn notes_fullscreen_nav_toggle_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         self.notes_filter_button(
             "notes.fullscreen.nav_toggle",
-            self.notes_panel.nav_rail_open,
-            |this| this.notes_panel.nav_rail_open = !this.notes_panel.nav_rail_open,
+            self.notes_panel.nav_drawer.is_some(),
+            |this, window, cx| {
+                let drawer = NotesFilterDrawer {
+                    first: cx.focus_handle().tab_stop(true),
+                    done: cx.focus_handle().tab_stop(true),
+                };
+                this.notes_panel
+                    .nav_scroll
+                    .set_offset(gpui::Point::default());
+                window.focus(&drawer.first);
+                this.notes_panel.nav_drawer = Some(drawer);
+            },
             cx,
         )
+    }
+
+    fn notes_close_nav_drawer(&mut self) {
+        self.notes_panel.nav_drawer = None;
+        if self.notes_panel.find_open {
+            self.notes_panel.find_focus_pending = true;
+        } else if self.notes_panel.editor.is_some() {
+            self.note_mode_focus_pending = true;
+        } else {
+            self.notes_panel.list_focus_pending = true;
+        }
+    }
+
+    /// Keep the keyboard on the visible filters while the workspace is covered.
+    fn notes_drawer_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drawer) = self.notes_panel.nav_drawer.as_ref() else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        let backwards = match key {
+            "tab" => modifiers.shift,
+            "up" => true,
+            "down" => false,
+            _ => return,
+        };
+        cx.stop_propagation();
+        if backwards && drawer.first.is_focused(window) {
+            window.focus(&drawer.done);
+        } else if !backwards && drawer.done.is_focused(window) {
+            window.focus(&drawer.first);
+            self.notes_panel
+                .nav_scroll
+                .set_offset(gpui::Point::default());
+        } else if backwards {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        cx.notify();
     }
 
     /// Dock-back button shown inside the full-screen Notes workspace only when a terminal is open.
@@ -4816,31 +4969,13 @@ impl ShelluneView {
         }))
     }
 
-    /// Renders the full-screen Runbook notes workspace (`Destination::Notes`) (R3, R5).
-    ///
-    /// Uses the unified Chrome-sidebar + single `workspace_inset_sheet` spatial grammar:
-    /// * Left Chrome navigation rail (`notes_navigation_rail`, 212px) rendered inline on `CHROME`
-    ///   surface when `wide_three_pane` is true, or as an elevated overlay drawer with backdrop
-    ///   scrim when toggled open at narrower widths (matching `ai_fullscreen_page`).
-    /// * Right single `workspace_inset_sheet`:
-    ///   - Empty (`editor.is_none() && visible.is_empty()`): single centered guided empty canvas
-    ///     (no duplicate empty list + empty detail columns).
-    ///   - Browse/Read (`editor.is_none() && !visible.is_empty()`): streamlined single-row list
-    ///     toolbar + refined list column beside a centered editorial document canvas.
-    ///   - Edit (`editor.is_some()`): clean in-place frameless editor (full sheet width when
-    ///     `visible.is_empty()`, or beside the list column when notes exist on wide viewports).
+    /// Keep the filtered list beside the current document. The navigation rail
+    /// can move into a drawer to leave enough space for both columns.
     pub(super) fn notes_fullscreen_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let viewport = window.viewport_size();
-        let editing = self.notes_panel.editor.as_ref();
-        let wide_three_pane = self.notes_wide_three_pane(viewport.width);
-        let two_pane = if editing.is_some() {
-            viewport.width >= metrics.scale(NOTES_TWO_PANE_EDITOR_MIN_WIDTH)
-        } else {
-            viewport.width >= metrics.scale(NOTES_TWO_PANE_MIN_WIDTH)
-        };
-        let rail_inline = wide_three_pane;
-        let rail_overlay = !wide_three_pane && self.notes_panel.nav_rail_open;
+        let rail_inline = self.notes_wide_three_pane(viewport.width);
+        let rail_overlay = !rail_inline && self.notes_panel.nav_drawer.is_some();
         let can_dock = self.can_dock_to_side_panel();
 
         // Read/write error banners span cleanly at the top of the inset sheet.
@@ -4864,195 +4999,70 @@ impl ShelluneView {
         }
 
         let visible = self.filtered_notes();
-        let editor_split_available = self.notes_editor_split_available(window);
-
-        let workspace_body: Stateful<Div> = if editing.is_none() && visible.is_empty() {
-            // Single centered guided empty canvas across the whole inset sheet (eliminating
-            // duplicate "No runbook notes yet" across list and detail columns, R5).
-            let library_empty = self.notes.notes().is_empty();
-            let narrowed = self.notes_narrowed();
-            let show_search = !library_empty || !self.notes_panel.query.trim().is_empty();
-            let show_top_strip = !wide_three_pane || show_search || narrowed || can_dock;
-
-            let mut empty_sheet = div()
-                .id("notes.fullscreen.body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_y_scroll();
-            if let Some(focus) = self.notes_panel.focus.as_ref() {
-                empty_sheet = empty_sheet.track_focus(focus).on_key_down(cx.listener(
-                    |this, event: &KeyDownEvent, window, cx| {
-                        this.notes_list_key(event, false, window, cx);
-                    },
-                ));
-            }
-            if show_top_strip {
-                let mut left = div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT));
-                if show_search {
-                    left = left.child(
-                        self.notes_workspace_list_toolbar(&visible, !wide_three_pane, cx)
-                            .max_w(metrics.scale(NOTES_LIST_WIDTH)),
-                    );
-                } else if !wide_three_pane {
-                    left = left.child(self.notes_fullscreen_nav_toggle_button(cx));
-                }
-                let mut strip = div()
-                    .flex()
-                    .flex_none()
-                    .items_start()
-                    .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::LOOSE))
-                    .pt(metrics.scale(spacing::SNUG))
-                    .child(left);
-                if can_dock {
-                    strip = strip.child(self.notes_fullscreen_dock_button(cx));
-                }
-                empty_sheet = empty_sheet.child(strip);
-            }
-            empty_sheet.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .px(metrics.scale(spacing::LOOSE))
-                    .py(metrics.scale(spacing::LOOSE))
-                    .debug_selector(|| "notes.fullscreen.canvas".to_owned())
-                    .child(self.notes_empty_state(true, cx)),
-            )
-        } else if let Some(editor) = editing {
-            // In-place frameless editor: full sheet width when no notes exist yet (cleanly
-            // avoiding any empty-state occlusion) or beside the list column on wide viewports.
-            let show_list = two_pane && !visible.is_empty();
-            let editor_canvas = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .min_h_0()
-                .px(metrics.scale(spacing::LOOSE))
-                .py(metrics.scale(spacing::SNUG))
-                .debug_selector(|| "notes.fullscreen.canvas".to_owned())
-                .child(self.notes_editor_view(
-                    editor,
-                    None,
-                    editor_split_available,
-                    NotesEditorSurface {
-                        frameless_workspace: true,
-                        show_nav_toggle: !wide_three_pane && !show_list,
-                        show_dock: can_dock,
-                    },
-                    cx,
-                ));
-            if show_list {
-                div()
-                    .id("notes.fullscreen.body")
-                    .flex()
-                    .flex_1()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .debug_selector(|| "notes.workspace.three_pane".to_owned())
-                    .child(self.notes_workspace_list_pane(&visible, !wide_three_pane, cx))
-                    .child(editor_canvas)
-            } else {
-                div()
-                    .id("notes.fullscreen.body")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .w_full()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(editor_canvas)
-            }
-        } else if two_pane {
-            let right_canvas = if let Some(note) = self.active_note_in(&visible) {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .min_h_0()
-                    .debug_selector(|| "notes.fullscreen.canvas".to_owned())
-                    .child(self.note_workspace_detail_view(note, can_dock, cx))
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .min_h_0()
-                    .px(metrics.scale(spacing::LOOSE))
-                    .py(metrics.scale(spacing::SNUG))
-                    .debug_selector(|| "notes.fullscreen.canvas".to_owned())
-                    .child(self.notes_empty_state(true, cx))
-            };
-
-            let mut row = div()
-                .id("notes.fullscreen.body")
-                .flex()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .debug_selector(|| "notes.workspace.three_pane".to_owned());
-            if let Some(focus) = self.notes_panel.focus.as_ref() {
-                row = row.track_focus(focus).on_key_down(cx.listener(
-                    |this, event: &KeyDownEvent, window, cx| {
-                        this.notes_list_key(event, false, window, cx);
-                    },
-                ));
-            }
-            row.child(self.notes_workspace_list_pane(&visible, !wide_three_pane, cx))
-                .child(right_canvas)
-        } else {
-            // Narrow viewport (< 760px): overlay nav rail drawer + stacked list/detail.
-            let mut narrow = div()
-                .id("notes.fullscreen.body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(metrics.scale(spacing::SNUG))
-                .py(metrics.scale(spacing::TIGHT))
-                .gap(metrics.scale(spacing::TIGHT));
-            if let Some(focus) = self.notes_panel.focus.as_ref() {
-                narrow = narrow.track_focus(focus).on_key_down(cx.listener(
-                    |this, event: &KeyDownEvent, window, cx| {
-                        this.notes_list_key(event, false, window, cx);
-                    },
-                ));
-            }
-            narrow = narrow.child(self.notes_workspace_list_pane_narrow(&visible, can_dock, cx));
-            if let Some(note) = self.active_note_in(&visible) {
-                narrow = narrow.child(self.note_detail_view(note, NotesFit::Stacked, cx));
-            }
-            narrow
-        };
+        let editing = self.notes_panel.editor.as_ref();
+        let library_empty = self.notes.notes().is_empty();
+        let selected = self.active_note_in(&visible);
+        let mut workspace_body = div()
+            .id("notes.fullscreen.body")
+            .flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden();
+        if let Some(focus) = self.notes_panel.focus.as_ref() {
+            workspace_body = workspace_body.track_focus(focus);
+        }
+        if !library_empty {
+            workspace_body = workspace_body
+                .debug_selector(|| "notes.workspace.three_pane".to_owned())
+                .child(self.notes_workspace_list_pane(&visible, rail_inline, cx));
+        }
+        let canvas = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .debug_selector(|| "notes.fullscreen.canvas".to_owned());
+        if let Some(editor) = editing {
+            workspace_body = workspace_body.child(
+                canvas
+                    .px(metrics.scale(NOTES_DOC_INSET))
+                    .py(metrics.space(spacing::TIGHT))
+                    .child(self.notes_editor_view(
+                        editor,
+                        None,
+                        self.notes_editor_split_available(window),
+                        NotesEditorSurface {
+                            frameless_workspace: true,
+                            show_dock: can_dock,
+                        },
+                        cx,
+                    )),
+            );
+        } else if let Some(note) = selected {
+            workspace_body = workspace_body
+                .child(canvas.child(self.note_workspace_detail_view(note, can_dock, cx)));
+        } else if library_empty || visible.is_empty() {
+            workspace_body = workspace_body.child(
+                canvas
+                    .when(can_dock, |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .justify_end()
+                                .p(metrics.space(spacing::TIGHT))
+                                .child(self.notes_fullscreen_dock_button(cx)),
+                        )
+                    })
+                    .when(self.notes.read_problem().is_none(), |col| {
+                        col.child(self.notes_empty_state(true, cx))
+                    }),
+            );
+        }
 
         let sheet_inner = div()
             .flex()
@@ -5105,7 +5115,7 @@ impl ShelluneView {
                     .child(div().flex_1().h_full().on_any_mouse_down(cx.listener(
                         |this, _ev, _w, cx| {
                             cx.stop_propagation();
-                            this.notes_panel.nav_rail_open = false;
+                            this.notes_close_nav_drawer();
                             cx.notify();
                         },
                     ))),
@@ -5117,16 +5127,16 @@ impl ShelluneView {
     /// Left knowledge-base navigation rail drawn directly on `CHROME` surface beside the
     /// workspace inset sheet (when `as_drawer == false`) or as an elevated overlay drawer
     /// over a backdrop scrim on narrower viewports (when `as_drawer == true`) (R3, R5).
-    fn notes_navigation_rail(&self, as_drawer: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn notes_navigation_rail(&self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        div()
+        let drawer = self.notes_panel.nav_drawer.as_ref().filter(|_| as_drawer);
+        let rail = div()
             .id("notes.nav.rail")
             .debug_selector(|| "notes.nav.rail".to_owned())
             .flex()
             .flex_col()
-            .flex_none()
-            .w(metrics.scale(NOTES_NAV_RAIL_WIDTH))
-            .h_full()
+            .flex_1()
+            .w_full()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.nav_scroll)
@@ -5135,16 +5145,51 @@ impl ShelluneView {
             } else {
                 spacing::TIGHT
             }))
-            .gap(metrics.scale(spacing::SNUG))
-            .when(as_drawer, |bar| {
-                bar.bg(theme::swatch(palette::OVERLAY))
+            .child(
+                self.notes_navigation_rail_contents(as_drawer, cx)
+                    .flex_none(),
+            );
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(metrics.scale(NOTES_NAV_RAIL_WIDTH))
+            .h_full()
+            .bg(theme::swatch(palette::CHROME))
+            .child(rail)
+            .child(crate::app::scrollbar::bar(
+                "notes.nav.scrollbar",
+                self.notes_panel.nav_scroll.clone(),
+            ))
+            .when_some(drawer, |frame, drawer| {
+                let strings = copy::notes_for(self.workspace.locale());
+                frame
+                    .bg(theme::swatch(palette::OVERLAY))
                     .border_r_1()
                     .border_color(theme::swatch(palette::BORDER_STRONG))
                     .rounded_r(px(radius::XLARGE))
                     .elevation(Elevation::Overlay)
+                    .on_key_down(cx.listener(Self::notes_drawer_key))
+                    .child(
+                        self.panel_stop(
+                            components::button(
+                                strings.bulk_select_done,
+                                Variant::Secondary,
+                                metrics,
+                            )
+                            .id("notes.nav.done")
+                            .track_focus(&drawer.done),
+                        )
+                        .debug_selector(|| "notes.nav.done".to_owned())
+                        .flex_none()
+                        .m(metrics.space(spacing::SNUG))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notes_close_nav_drawer();
+                            cx.notify();
+                        })),
+                    )
             })
-            .when(!as_drawer, |bar| bar.bg(theme::swatch(palette::CHROME)))
-            .child(self.notes_navigation_rail_contents(as_drawer, cx))
     }
 
     fn notes_navigation_rail_contents(&self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
@@ -5174,11 +5219,15 @@ impl ShelluneView {
                     metrics,
                 )
                 .id("notes.filter.all")
+                .when_some(
+                    self.notes_panel.nav_drawer.as_ref().filter(|_| as_drawer),
+                    |item, drawer| item.track_focus(&drawer.first),
+                )
                 .map(|item| self.panel_stop(item))
                 .debug_selector(|| "notes.filter.all".to_owned())
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     if as_drawer {
-                        this.notes_panel.nav_rail_open = false;
+                        this.notes_close_nav_drawer();
                     }
                     this.notes_set_filter(NotesFilter::All, cx);
                 })),
@@ -5196,7 +5245,7 @@ impl ShelluneView {
                 .debug_selector(|| "notes.filter.global".to_owned())
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     if as_drawer {
-                        this.notes_panel.nav_rail_open = false;
+                        this.notes_close_nav_drawer();
                     }
                     this.notes_set_filter(NotesFilter::Global, cx);
                 })),
@@ -5233,7 +5282,7 @@ impl ShelluneView {
                     })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if as_drawer {
-                            this.notes_panel.nav_rail_open = false;
+                            this.notes_close_nav_drawer();
                         }
                         this.notes_set_filter(NotesFilter::Dangling, cx);
                     }))
@@ -5381,7 +5430,7 @@ impl ShelluneView {
                             .debug_selector(move || format!("notes.nav.host.{idx}"))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 if as_drawer {
-                                    this.notes_panel.nav_rail_open = false;
+                                    this.notes_close_nav_drawer();
                                 }
                                 this.notes_set_filter(NotesFilter::Host(hid), cx);
                             })),
@@ -5443,7 +5492,7 @@ impl ShelluneView {
                             .debug_selector(move || format!("notes.nav.group.{idx}"))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 if as_drawer {
-                                    this.notes_panel.nav_rail_open = false;
+                                    this.notes_close_nav_drawer();
                                 }
                                 this.notes_set_filter(NotesFilter::Group(path.clone()), cx);
                             })),
@@ -5458,28 +5507,76 @@ impl ShelluneView {
             let any_tags = self.notes_panel.has_any_tag_filter();
             let mut tags_wrap = div()
                 .flex()
-                .flex_wrap()
+                .flex_col()
                 .w_full()
                 .min_w_0()
-                .px(metrics.scale(spacing::HAIRLINE))
-                .gap(metrics.scale(spacing::HALF))
+                .gap(metrics.space(spacing::HALF))
                 .debug_selector(|| "notes.nav.tags".to_owned());
             for (idx, (tag, count)) in tags_with_counts.into_iter().enumerate() {
                 let active = self.notes_panel.has_tag_filter(&tag);
                 let tag_clone = tag.clone();
                 tags_wrap = tags_wrap.child(
-                    components::tag(format!("#{tag} ({count})"), metrics)
-                        .id(("notes.nav.tag", idx))
-                        .map(|item| self.panel_stop(item))
+                    self.panel_stop(div().id(("notes.nav.tag", idx)))
                         .debug_selector(move || format!("notes.nav.tag.{idx}"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .h(metrics.compact_control_height())
+                        .gap(metrics.space(spacing::TIGHT))
+                        .px(metrics.space(spacing::TIGHT))
+                        .rounded(metrics.radius_medium())
                         .cursor_pointer()
-                        .tooltip(components::tooltip(strings.nav_tags_multi_hint))
-                        .when(active, |pill| {
-                            pill.bg(theme::swatch(palette::ACCENT_TINT))
-                                .border_color(theme::swatch(palette::ACCENT))
+                        .text_size(metrics.label_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .tooltip(components::tooltip(format!(
+                            "#{tag} · {}",
+                            strings.nav_tags_multi_hint
+                        )))
+                        .when(active, |row| {
+                            row.bg(theme::swatch(palette::ACCENT_TINT))
                                 .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                                .font_weight(metrics.medium_weight())
                         })
-                        .hover(|s| s.border_color(theme::swatch(palette::ACCENT)))
+                        .when(!active, |row| {
+                            row.hover(|s| {
+                                s.bg(theme::swatch(palette::SURFACE_HOVER))
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            })
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .w(metrics.icon_size())
+                                .text_color(theme::swatch(if active {
+                                    palette::ACCENT
+                                } else {
+                                    palette::TEXT_MUTED
+                                }))
+                                .child("#"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(tag)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(metrics.caption_size())
+                                .text_color(theme::swatch(if active {
+                                    palette::ACCENT_ON_TINT
+                                } else {
+                                    palette::TEXT_MUTED
+                                }))
+                                .child(SharedString::from(count.to_string())),
+                        )
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.notes_panel.toggle_tag_filter(tag_clone.clone());
                             this.ensure_selected_note();
@@ -5534,78 +5631,43 @@ impl ShelluneView {
         rail
     }
 
-    /// Middle searchable list pane of the full-screen Notes workspace (R5).
+    /// Search and creation actions stay in place as results change or become empty.
     fn notes_workspace_list_pane(
         &self,
         visible: &[&Note],
-        filter_button: bool,
+        rail_inline: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        div()
+        let mut pane = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(metrics.scale(NOTES_LIST_WIDTH))
             .h_full()
             .min_h_0()
+            .min_w_0()
+            .flex_none()
+            .w(metrics.scale(NOTES_LIST_WIDTH))
             .border_r_1()
             .border_color(theme::swatch(palette::BORDER))
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT))
+            .bg(theme::swatch(palette::SURFACE))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "notes.workspace.list_pane".to_owned())
-            .child(self.notes_workspace_list_toolbar(visible, filter_button, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .min_w_0()
-                    .child(self.notes_list(visible, NotesFit::Columns, cx)),
-            )
-    }
-
-    /// Compact list section used on narrow full-screen viewports (< 680px).
-    fn notes_workspace_list_pane_narrow(
-        &self,
-        visible: &[&Note],
-        show_dock: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .w_full()
-                    .min_w_0()
-                    .child(
-                        self.notes_workspace_list_toolbar(visible, true, cx)
-                            .flex_1(),
-                    )
-                    .when(show_dock, |row| {
-                        row.child(self.notes_fullscreen_dock_button(cx))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .child(self.notes_list(visible, NotesFit::Stacked, cx)),
-            )
+            .child(self.notes_workspace_list_toolbar(visible, !rail_inline, cx));
+        if self.notes_panel.editor.is_some() {
+            pane = pane.on_key_down(cx.listener(|this, event, window, cx| {
+                this.notes_list_key(event, false, window, cx);
+            }));
+        }
+        if visible.is_empty() {
+            if self.notes_panel.editor.is_some() {
+                pane = pane.child(self.notes_empty_state(false, cx));
+            }
+        } else {
+            pane = pane.child(self.notes_list(visible, NotesFit::Workspace, cx));
+        }
+        pane
     }
 
     /// The list's one row: the search, the filter button where the rail is not beside the
@@ -5727,13 +5789,42 @@ impl ShelluneView {
             .child(toolbar_row);
 
         if self.notes_narrowed() {
+            let mut words = self.notes_filter_words();
+            match self.notes_panel.scope_filter {
+                NotesFilter::Global => words.insert(0, strings.scope_global.to_owned()),
+                NotesFilter::Session => words.insert(0, strings.scope_session.to_owned()),
+                _ => {}
+            }
+            if words.is_empty() {
+                words.push(strings.nav_all_notes.to_owned());
+            }
+            let summary = words.join(" · ");
             col = col.child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .pl(metrics.space(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(SharedString::from(visible.len().to_string())),
+                    )
+                    .child(
+                        div()
+                            .id("notes.workspace.filters")
+                            .debug_selector(|| "notes.workspace.filters".to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(components::tooltip(summary.clone()))
+                            .child(SharedString::from(summary)),
+                    )
                     .child(
                         self.panel_stop(
                             components::compact_button(
@@ -5953,7 +6044,7 @@ impl ShelluneView {
                 .child(self.notes_filter_button(
                     "notes.side.filter",
                     self.notes_filters_open,
-                    |this| this.notes_filters_open = !this.notes_filters_open,
+                    |this, _, _| this.notes_filters_open = !this.notes_filters_open,
                     cx,
                 ))
                 .child(self.notes_new_button(new_button_variant, cx));
@@ -6000,7 +6091,9 @@ impl ShelluneView {
         }
 
         if visible.is_empty() {
-            return root.child(self.notes_empty_state(false, cx));
+            return root.when(self.notes.read_problem().is_none(), |root| {
+                root.child(self.notes_empty_state(false, cx))
+            });
         }
         let fit = match (split, in_side_panel) {
             (Some(_), _) => NotesFit::Columns,
@@ -6050,11 +6143,36 @@ impl ShelluneView {
         }
     }
 
-    /// Opens `id` on its own page of the side panel.
+    /// A click and Enter on a result share the same draft guard and bulk action.
+    fn notes_activate_row(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        if self.notes_panel.bulk_select_mode && self.workspace.destination() == Destination::Notes {
+            if !self.notes_panel.bulk_selected.remove(&id) {
+                self.notes_panel.bulk_selected.insert(id);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(editor) = self.notes_panel.editor.as_ref() {
+            if editor.id != Some(id) {
+                self.notes_leave_editor(LeaveEditor::RevealNote(id), cx);
+            } else {
+                self.note_mode_focus_pending = true;
+                cx.notify();
+            }
+            return;
+        }
+        self.notes_open_side_detail(id, cx);
+    }
+
+    /// Opens the reader, on a separate page when docked.
     fn notes_open_side_detail(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        if self.notes_panel.selected != Some(id) || self.notes_panel.side_detail != Some(id) {
+            self.notes_side_header_expanded = false;
+            self.notes_panel.on_note_switched();
+            self.markdown_selection.clear();
+        }
         self.notes_panel.selected = Some(id);
         self.notes_panel.side_detail = Some(id);
-        self.notes_panel.on_note_switched();
         self.notes_panel.list_focus_pending = true;
         cx.notify();
     }
@@ -6062,10 +6180,13 @@ impl ShelluneView {
     /// Leaves the side panel's note page for the list, keeping the note selected.
     fn notes_close_side_detail(&mut self, cx: &mut Context<Self>) {
         self.notes_panel.side_detail = None;
+        self.notes_side_header_expanded = false;
         self.notes_panel.focus_reading = false;
-        self.notes_panel.pending_delete = None;
-        self.notes_panel.pending_mismatch_run = None;
-        self.notes_panel.find_open = false;
+        self.notes_panel.reset_find();
+        self.notes_panel.on_note_switched();
+        self.markdown_selection.clear();
+        self.ensure_selected_note();
+        self.notes_reveal_selected_row();
         self.notes_panel.list_focus_pending = true;
         if matches!(
             self.open_picker_kind(),
@@ -6116,9 +6237,8 @@ impl ShelluneView {
         );
     }
 
-    /// Up and Down move the selection through the visible notes; Enter opens the
-    /// selected note in the side panel; Cmd/Ctrl+F opens in-note find while reading a note
-    /// or focuses the library search box in the list.
+    /// Arrow keys navigate the visible list. A document on its own page owns
+    /// the arrows instead, so an off-screen result never changes under the reader.
     pub(super) fn notes_list_key(
         &mut self,
         event: &KeyDownEvent,
@@ -6126,52 +6246,53 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.notes_nav_drawer_open(self.viewport_width) {
+            return;
+        }
         let modifiers = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        if key == "f" && modifiers.number_of_modifiers() == 1 && modifiers.secondary() {
-            let search_focused = self
-                .notes_panel
-                .search
-                .as_ref()
-                .is_some_and(|s| s.read(cx).focus_handle().is_focused(window));
-            let in_reader_surface = (in_side_panel
-                && (self.notes_panel.side_detail.is_some() || self.notes_panel.focus_reading))
-                || (!in_side_panel
-                    && !search_focused
-                    && self.notes_panel.selected.is_some()
-                    && (self.notes_panel.find_open
-                        || self.workspace.destination() == Destination::Notes));
-            if in_reader_surface {
-                self.notes_open_find(cx);
-                cx.stop_propagation();
-            } else if let Some(search) = self.notes_panel.search.as_ref() {
-                window.focus(search.read(cx).focus_handle());
-                cx.stop_propagation();
-            }
-            return;
-        }
-        if modifiers.number_of_modifiers() != 0 {
-            return;
-        }
-        if key == "enter" && in_side_panel {
-            // On a button beside the search Enter presses the button.
-            let on_list = [
-                self.notes_panel.focus.clone(),
+        let on_list = self
+            .notes_panel
+            .focus
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window));
+        let search_focused = self
+            .notes_panel
+            .search
+            .as_ref()
+            .is_some_and(|s| s.read(cx).focus_handle().is_focused(window));
+        let reading = self.notes_panel.editor.is_none()
+            && if in_side_panel {
                 self.notes_panel
-                    .search
-                    .as_ref()
-                    .map(|search| search.read(cx).focus_handle().clone()),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|focus| focus.is_focused(window));
-            if !on_list {
-                return;
-            }
-            if let Some(id) = self.notes_panel.selected
-                && self.notes.get(id).is_some()
+                    .side_detail
+                    .is_some_and(|id| self.notes.get(id).is_some())
+            } else {
+                self.notes_panel.selected.is_some()
+            };
+        if key == "f" && modifiers.number_of_modifiers() == 1 && modifiers.secondary() {
+            if reading && !search_focused {
+                self.notes_open_find(cx);
+            } else if (in_side_panel || self.tool.is_some() || !self.notes.notes().is_empty())
+                && let Some(search) = self.notes_panel.search.as_ref()
             {
-                self.notes_open_side_detail(id, cx);
+                window.focus(search.read(cx).focus_handle());
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.number_of_modifiers() != 0 || !(on_list || search_focused) {
+            return;
+        }
+        if on_list
+            && reading
+            && (in_side_panel || !matches!(key, "up" | "down"))
+            && self.notes_scroll_key(&self.notes_panel.detail_scroll, key, cx)
+        {
+            return;
+        }
+        if key == "enter" && on_list && !(in_side_panel && reading) {
+            if let Some(id) = self.notes_panel.selected {
+                self.notes_activate_row(id, cx);
                 cx.stop_propagation();
             }
             return;
@@ -6181,24 +6302,57 @@ impl ShelluneView {
             "up" => false,
             _ => return,
         };
-        let ids: Vec<NoteId> = self.filtered_notes().iter().map(|note| note.id()).collect();
-        if ids.is_empty() {
+        let visible = self.filtered_notes();
+        if visible.is_empty() {
             return;
         }
-        let current = self
-            .notes_panel
-            .selected
-            .and_then(|id| ids.iter().position(|visible| *visible == id));
+        let current = visible
+            .iter()
+            .position(|n| Some(n.id()) == self.notes_panel.selected);
         let next = match current {
             None => 0,
-            Some(at) if down => (at + 1).min(ids.len() - 1),
+            Some(at) if down => (at + 1).min(visible.len() - 1),
             Some(at) => at.saturating_sub(1),
         };
-        self.notes_panel.selected = Some(ids[next]);
-        self.notes_panel.on_note_switched();
+        let id = visible[next].id();
+        if self.notes_panel.selected != Some(id) {
+            self.notes_panel.selected = Some(id);
+            if self.notes_panel.editor.is_none() {
+                if !in_side_panel {
+                    self.notes_panel.side_detail = Some(id);
+                }
+                self.notes_panel.on_note_switched();
+                self.markdown_selection.clear();
+            }
+        }
         self.notes_panel.list_scroll.scroll_to_item(next);
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn notes_scroll_key(
+        &self,
+        scroll: &gpui::ScrollHandle,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let line = self.metrics().body_size() * 1.6;
+        let page = (scroll.bounds().size.height - line).max(line);
+        let max = scroll.max_offset().height.max(px(0.));
+        let offset = scroll.offset();
+        let target = match key {
+            "up" => offset.y + line,
+            "down" => offset.y - line,
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            "home" => px(0.),
+            "end" => -max,
+            _ => return false,
+        };
+        scroll.set_offset(gpui::point(offset.x, target.clamp(-max, px(0.))));
+        cx.stop_propagation();
+        cx.notify();
+        true
     }
 
     /// Clears the search, the tags and the scope, so every note is listed again.
@@ -6935,6 +7089,7 @@ impl ShelluneView {
                     components::button("", Variant::Primary, metrics)
                         .gap(metrics.scale(spacing::HAIRLINE))
                         .id("notes.empty.new")
+                        .map(|btn| self.panel_stop(btn))
                         .debug_selector(|| "notes.empty.new".to_owned())
                         .child(icons::icon(
                             Icon::Plus,
@@ -6989,18 +7144,24 @@ impl ShelluneView {
                         .flex()
                         .flex_none()
                         .child(
-                            components::button(strings.from_template, Variant::Secondary, metrics)
-                                .id("notes.empty.from_template")
-                                .debug_selector(|| "notes.empty.from_template".to_owned())
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    cx.stop_propagation();
+                            self.panel_menu_stop(
+                                components::button(
+                                    strings.from_template,
+                                    Variant::Secondary,
+                                    metrics,
+                                )
+                                .id("notes.empty.from_template"),
+                                move |this, window, cx| {
                                     this.toggle_picker(
                                         PickerKind::NotesTemplates,
                                         tpl_count,
                                         window,
                                         cx,
                                     );
-                                })),
+                                },
+                                cx,
+                            )
+                            .debug_selector(|| "notes.empty.from_template".to_owned()),
                         )
                         .children(self.picker_popover(
                             PickerKind::NotesTemplates,
@@ -7023,6 +7184,7 @@ impl ShelluneView {
                         metrics,
                     )
                     .id("notes.empty.import")
+                    .map(|btn| self.panel_stop(btn))
                     .debug_selector(|| "notes.empty.import".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.import_note_markdown(cx);
@@ -7168,12 +7330,7 @@ impl ShelluneView {
     }
 
     /// The visible notes as rows.
-    fn notes_list(
-        &self,
-        visible: &[&Note],
-        fit: NotesFit,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    fn notes_list(&self, visible: &[&Note], fit: NotesFit, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let now = now_unix();
         let mut list = div()
@@ -7183,62 +7340,75 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
+            .min_h_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .map(|list| match fit {
-                NotesFit::Columns | NotesFit::Workspace => list.h_full().min_h_0(),
-                // The list is the side panel's whole page and takes what is left.
-                NotesFit::SidePanel => list.flex_1().min_h_0(),
-                NotesFit::Stacked => list.flex_none().max_h(metrics.scale(NOTE_LIST_MAX_HEIGHT)),
+            .when(fit != NotesFit::Stacked, |list| list.flex_1())
+            .when(fit == NotesFit::Stacked, |list| {
+                list.flex_none().max_h(metrics.scale(NOTE_LIST_MAX_HEIGHT))
             })
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.list_scroll);
-        let opens_page = fit == NotesFit::SidePanel;
         for (idx, note) in visible.iter().enumerate() {
-            list = list.child(self.note_row(idx, note, now, opens_page, cx));
+            list = list.child(self.note_row(idx, note, now, fit, cx));
         }
-        list
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .when(fit != NotesFit::Stacked, |root| root.flex_1())
+            .when(fit == NotesFit::Stacked, |root| root.flex_none())
+            .child(list)
+            .child(crate::app::scrollbar::bar(
+                "notes.list.scrollbar",
+                self.notes_panel.list_scroll.clone(),
+            ))
     }
 
-    /// One row of the list: the title and when it changed, an excerpt of the body,
-    /// then the scope and the first tags.
-    /// `opens_page`: a click opens the note on its own page (the side panel's single
-    /// column) rather than beside the list.
+    /// One row of the list: title, date, excerpt, scope and tags.
     fn note_row(
         &self,
         idx: usize,
         note: &Note,
         now: u64,
-        opens_page: bool,
+        fit: NotesFit,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::notes_for(locale);
         let id = note.id();
-        let selected = self.notes_panel.selected == Some(id);
+        let selected = match self.notes_panel.editor.as_ref() {
+            Some(editor) => editor.id == Some(id),
+            None => self.notes_panel.selected == Some(id),
+        };
         let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
         let excerpt =
             note_excerpt(note.title(), note.body()).unwrap_or_else(|| strings.no_body.to_owned());
         let updated = copy::relative_time(note.updated_unix(), now, locale);
         let pinned = note.pinned();
 
+        let fixed_scope = note.scope().is_global() || self.note_is_dangling(note);
         let mut marks = div()
             .flex()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::NARROW))
             .w_full()
             .min_w_0()
             .overflow_hidden()
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
             .child(
-                match note.scope() {
-                    // A host's or a group's name may be cut; the window's own word is not.
-                    NoteScope::Global => components::chip(scope_label, scope_tone, metrics),
-                    NoteScope::Host { host_id } if self.book.connection(*host_id).is_none() => {
-                        components::chip(scope_label, scope_tone, metrics)
-                    }
-                    _ => components::chip_within(scope_label, scope_tone, metrics),
-                }
-                .debug_selector(move || format!("notes.row.{idx}.scope")),
+                self.note_scope_mark(note.scope(), scope_label, scope_tone)
+                    .when(fixed_scope, |mark| {
+                        mark.flex_none().pr(metrics.space(spacing::HAIRLINE))
+                    })
+                    .when(!fixed_scope, |mark| {
+                        mark.max_w(metrics.scale(ROW_TAG_MAX_WIDTH))
+                    })
+                    .debug_selector(move || format!("notes.row.{idx}.scope")),
             );
         let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
         if tasks_total > 0 {
@@ -7249,37 +7419,57 @@ impl ShelluneView {
                     ("total", &tasks_total.to_string()),
                 ],
             );
-            let tone = if tasks_done == tasks_total {
-                Tone::Positive
+            let ink = theme::swatch(if tasks_done == tasks_total {
+                palette::POSITIVE
             } else {
-                Tone::Neutral
-            };
+                palette::TEXT_SECONDARY
+            });
             marks = marks.child(
-                components::chip_within(format!("✓ {progress}"), tone, metrics)
+                div()
+                    .id(("notes.row.tasks", idx))
+                    .flex()
                     .flex_none()
-                    .debug_selector(move || format!("notes.row.{idx}.tasks")),
+                    .items_center()
+                    .gap(metrics.space(spacing::HALF))
+                    .text_color(ink)
+                    .tooltip(components::tooltip(progress))
+                    .debug_selector(move || format!("notes.row.{idx}.tasks"))
+                    .child(icons::icon(Icon::Check, metrics.small_icon_size(), ink))
+                    .child(SharedString::from(format!("{tasks_done}/{tasks_total}"))),
             );
         }
-        // A long tag ends in an ellipsis at its own width, so the count of the rest
-        // stays in the row.
-        for tag in note.tags().iter().take(ROW_TAGS) {
+        // Keep short tags whole together; a single long tag yields to the count.
+        let tag_limit = if self.note_is_dangling(note) && tasks_total > 0 {
+            0
+        } else if self.note_is_dangling(note)
+            || note
+                .tags()
+                .first()
+                .is_some_and(|tag| tag.chars().count() > 12)
+        {
+            1
+        } else {
+            ROW_TAGS
+        };
+        for tag in note.tags().iter().take(tag_limit) {
             marks = marks.child(
-                components::tag(format!("#{tag}"), metrics)
-                    .flex_shrink()
-                    .max_w(metrics.scale(ROW_TAG_MAX_WIDTH)),
+                div()
+                    .min_w_0()
+                    .max_w(metrics.scale(ROW_TAG_MAX_WIDTH))
+                    .truncate()
+                    .child(SharedString::from(format!("#{tag}"))),
             );
         }
-        let more = note.tags().len().saturating_sub(ROW_TAGS);
+        let more = note.tags().len().saturating_sub(tag_limit);
         if more > 0 {
             marks = marks.child(
-                components::tag(format!("+{more}"), metrics)
+                div()
                     .flex_none()
-                    .debug_selector(move || format!("notes.row.{idx}.more_tags")),
+                    .debug_selector(move || format!("notes.row.{idx}.more_tags"))
+                    .child(SharedString::from(format!("+{more}"))),
             );
         }
 
-        // Refined note row: soft rounded active tint with a subtle left accent marker
-        // and clean hover highlight on resting rows (R5, R6).
         let hover = theme::swatch(palette::SURFACE_HOVER);
         div()
             .id(("notes.row", idx))
@@ -7292,52 +7482,28 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .px(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::LARGE))
+            .py(metrics.space(spacing::TIGHT))
+            .rounded(metrics.radius_medium())
             .cursor_pointer()
-            .border_1()
             .map(|row| {
                 if selected {
-                    row.bg(theme::swatch(palette::ACCENT_TINT))
-                        .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.28))
-                        .child(
-                            div()
-                                .debug_selector(move || format!("notes.row.{idx}.marker"))
-                                .absolute()
-                                .left(px(0.0))
-                                .top(metrics.scale(spacing::TIGHT))
-                                .bottom(metrics.scale(spacing::TIGHT))
-                                .w(metrics.scale(ROW_MARKER_WIDTH))
-                                .rounded_full()
-                                .bg(theme::swatch(palette::ACCENT)),
-                        )
+                    row.bg(theme::swatch(palette::ACCENT_TINT)).child(
+                        div()
+                            .debug_selector(move || format!("notes.row.{idx}.marker"))
+                            .absolute()
+                            .left(px(0.0))
+                            .top(metrics.scale(spacing::TIGHT))
+                            .bottom(metrics.scale(spacing::TIGHT))
+                            .w(metrics.scale(ROW_MARKER_WIDTH))
+                            .rounded_full()
+                            .bg(theme::swatch(palette::ACCENT)),
+                    )
                 } else {
-                    row.border_color(theme::clear())
-                        .hover(move |style| style.bg(hover))
+                    row.hover(move |style| style.bg(hover))
                 }
             })
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                if this.notes_panel.bulk_select_mode && !opens_page {
-                    if !this.notes_panel.bulk_selected.remove(&id) {
-                        this.notes_panel.bulk_selected.insert(id);
-                    }
-                    cx.notify();
-                    return;
-                }
-                let changed = this.notes_panel.selected != Some(id);
-                this.notes_panel.selected = Some(id);
-                if changed {
-                    this.notes_panel.on_note_switched();
-                } else {
-                    this.notes_panel.pending_delete = None;
-                }
-                if opens_page {
-                    this.notes_open_side_detail(id, cx);
-                }
-                if let Some(focus) = this.notes_panel.focus.clone() {
-                    window.focus(&focus);
-                }
-                cx.notify();
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.notes_activate_row(id, cx);
             }))
             .child(
                 div()
@@ -7346,23 +7512,26 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
-                    .when(self.notes_panel.bulk_select_mode && !opens_page, |row| {
-                        let checked = self.notes_panel.bulk_selected.contains(&id);
-                        row.child(
-                            div()
-                                .flex_none()
-                                .debug_selector(move || format!("notes.row.{idx}.bulk_check"))
-                                .child(icons::icon(
-                                    if checked { Icon::Check } else { Icon::Rows },
-                                    metrics.small_icon_size(),
-                                    theme::swatch(if checked {
-                                        palette::ACCENT
-                                    } else {
-                                        palette::TEXT_MUTED
-                                    }),
-                                )),
-                        )
-                    })
+                    .when(
+                        self.notes_panel.bulk_select_mode && fit == NotesFit::Workspace,
+                        |row| {
+                            let checked = self.notes_panel.bulk_selected.contains(&id);
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .debug_selector(move || format!("notes.row.{idx}.bulk_check"))
+                                    .child(icons::icon(
+                                        if checked { Icon::Check } else { Icon::Rows },
+                                        metrics.small_icon_size(),
+                                        theme::swatch(if checked {
+                                            palette::ACCENT
+                                        } else {
+                                            palette::TEXT_MUTED
+                                        }),
+                                    )),
+                            )
+                        },
+                    )
                     .when(pinned, |row| {
                         row.child(
                             div()
@@ -7401,6 +7570,7 @@ impl ShelluneView {
                     .truncate()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .pb(metrics.space(spacing::HALF))
                     .debug_selector(move || format!("notes.row.{idx}.excerpt"))
                     .child(SharedString::from(excerpt)),
             )
@@ -7459,7 +7629,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT));
-        let mut workspace_bar: Option<Div> = None;
 
         let title_text = gpui::StyledText::new(SharedString::from(note_title.clone()));
         #[cfg(test)]
@@ -7473,20 +7642,27 @@ impl ShelluneView {
             .min_w_0()
             .whitespace_normal()
             .text_size(if fit == NotesFit::Workspace {
-                metrics.title_size()
+                metrics.heading_size()
             } else {
-                metrics.emphasis_size()
+                metrics.title_size()
             })
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .debug_selector(|| "notes.detail.title".to_owned())
             .child(title_text);
         let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
-        let blocks_for_detail = note_blocks_for_display(note.title(), note.body());
-        let code_blocks = note.code_blocks();
+        let parsed = parse_markdown_cached(note.body());
+        let blocks_for_detail = note_blocks_for_display(note.title(), &parsed);
+        let code_blocks: Vec<_> = blocks_for_detail
+            .iter()
+            .filter_map(|block| match block {
+                MdBlock::Code(code) => Some(code),
+                _ => None,
+            })
+            .collect();
         let mut outline_headings: Vec<(usize, u8, String)> = Vec::new();
         let mut heading_ordinal = 0usize;
-        for block in &blocks_for_detail {
+        for block in blocks_for_detail {
             if let MdBlock::Heading { level, inlines } = block {
                 let ord = heading_ordinal;
                 heading_ordinal += 1;
@@ -7501,7 +7677,8 @@ impl ShelluneView {
         let scope_mismatch = self.note_scope_mismatch(note);
 
         // One-click Jump-to-session or Connect-host button when note is bound to a host/group (R6).
-        let target_session_action: Option<Stateful<Div>> = if !dangling {
+        let target_session_action: Option<Stateful<Div>> = if !dangling && scope_mismatch.is_none()
+        {
             let note_scope = note.scope().clone();
             let matching_session = self.find_matching_open_session(&note_scope);
             let already_active = matching_session.is_some() && matching_session == self.active;
@@ -7541,389 +7718,119 @@ impl ShelluneView {
             None
         };
 
-        // Compact collapsible summary strip in narrow side-panel mode (R8):
-        // when active, `summary_strip` already renders the scope chip and outline toggle,
-        // so `heading` omits them to prevent duplicate chips and duplicate GPUI IDs.
         let side_compact = fit == NotesFit::SidePanel && !focus_reading;
-
-        let heading = div()
+        let metadata_open = !side_compact || self.notes_side_header_expanded;
+        let header =
+            self.notes_reader_header(note, fit, show_dock, has_outline, tasks_done > 0, cx);
+        content = content.flex_none().child(title);
+        let mut metadata = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .flex_1()
-            .min_w(metrics.scale(NOTE_HEADING_MIN_WIDTH))
+            .w_full()
+            .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
-            .when(!side_compact, |row| {
-                row.child(components::chip_within(
-                    scope_label.clone(),
-                    scope_tone,
-                    metrics,
-                ))
-            })
-            .children(target_session_action)
-            .when(tasks_total > 0, |row| {
-                let progress = copy::fill(
-                    strings.task_progress,
-                    &[
-                        ("done", &tasks_done.to_string()),
-                        ("total", &tasks_total.to_string()),
-                    ],
-                );
-                let tone = if tasks_done == tasks_total {
-                    Tone::Positive
-                } else {
-                    Tone::Neutral
-                };
-                row.child(
-                    components::chip_within(format!("✓ {progress}"), tone, metrics)
-                        .flex_none()
-                        .debug_selector(|| "notes.detail.tasks".to_owned()),
-                )
-            })
-            .when(!side_compact && has_outline, |row| {
-                let open = self.notes_panel.outline_open;
-                row.child(
-                    components::compact_button(
-                        strings.outline_button,
-                        if open {
-                            Variant::Secondary
-                        } else {
-                            Variant::Ghost
-                        },
-                        metrics,
-                    )
-                    .flex_none()
-                    .id("notes.detail.outline.toggle")
-                    .debug_selector(|| "notes.detail.outline.toggle".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_panel.outline_open = !this.notes_panel.outline_open;
-                        cx.notify();
-                    })),
-                )
-            })
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .debug_selector(|| "notes.detail.metadata".to_owned())
             .child(
                 div()
                     .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
                     .debug_selector(|| "notes.detail.updated".to_owned())
                     .child(SharedString::from(updated)),
             );
-
-        if focus_reading {
-            // Distraction-free Focus Reading header in the terminal side panel (R5).
-            content = content.child(
+        if tasks_total > 0 {
+            let progress = copy::fill(
+                strings.task_progress,
+                &[
+                    ("done", &tasks_done.to_string()),
+                    ("total", &tasks_total.to_string()),
+                ],
+            );
+            metadata = metadata.child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HALF))
-                    .w_full()
-                    .min_w_0()
-                    .pb(metrics.scale(spacing::HAIRLINE))
-                    .border_b_1()
-                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-                    .debug_selector(|| "notes.side.focus_view".to_owned())
-                    .child(
-                        components::icon_only_button(Icon::FullscreenExit, metrics)
-                            .flex_none()
-                            .id("notes.side.focus_reading")
-                            .debug_selector(|| "notes.side.focus_reading".to_owned())
-                            .bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT))
-                            .tooltip(components::tooltip(strings.exit_focus_reading))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.notes_panel.focus_reading = false;
-                                this.notes_panel.list_focus_pending = true;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1().min_w_0().child(title))
-                    .child(
-                        components::icon_only_button(Icon::Search, metrics)
-                            .flex_none()
-                            .id("notes.detail.find")
-                            .debug_selector(|| "notes.detail.find".to_owned())
-                            .when(self.notes_panel.find_open, |btn| {
-                                btn.bg(theme::swatch(palette::ACCENT_TINT))
-                                    .text_color(theme::swatch(palette::ACCENT))
-                            })
-                            .tooltip(components::tooltip(strings.find_in_note))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                if this.notes_panel.find_open {
-                                    this.notes_close_find(cx);
-                                } else {
-                                    this.notes_open_find(cx);
-                                }
-                            })),
-                    )
-                    .when(has_outline, |bar| {
-                        let open = self.notes_panel.outline_open;
-                        bar.child(
-                            components::compact_button(
-                                strings.outline_button,
-                                if open {
-                                    Variant::Secondary
-                                } else {
-                                    Variant::Ghost
-                                },
-                                metrics,
-                            )
-                            .flex_none()
-                            .id("notes.detail.outline.toggle")
-                            .debug_selector(|| "notes.detail.outline.toggle".to_owned())
-                            .on_click(cx.listener(
-                                |this, _event, _window, cx| {
-                                    this.notes_panel.outline_open = !this.notes_panel.outline_open;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    })
-                    .child(
-                        components::icon_only_button_with_state(
-                            Icon::Pencil,
-                            if can_write {
-                                ControlState::Resting
-                            } else {
-                                ControlState::Disabled
-                            },
-                            metrics,
-                        )
-                        .flex_none()
-                        .id("notes.detail.edit")
-                        .debug_selector(|| "notes.detail.edit".to_owned())
-                        .tooltip(components::tooltip(strings.edit))
-                        .when(can_write, |btn| {
-                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.open_edit_note(id, cx);
-                            }))
-                        }),
-                    ),
-            );
-        } else if fit == NotesFit::SidePanel {
-            content = content.child(self.note_side_detail_head(note, title, heading, cx));
-        } else {
-            let mut actions = div()
-                .flex()
-                .flex_wrap()
-                .min_w_0()
-                .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE));
-            let pinned = note.pinned();
-            let copy_md_copied = self.is_copied_feedback("notes.detail.copy_md");
-            let shared = copy::shared_for(locale);
-            actions = actions
-                .child(
-                    components::icon_only_button(Icon::Search, metrics)
-                        .id("notes.detail.find")
-                        .debug_selector(|| "notes.detail.find".to_owned())
-                        .when(self.notes_panel.find_open, |btn| {
-                            btn.bg(theme::swatch(palette::ACCENT_TINT))
-                                .text_color(theme::swatch(palette::ACCENT))
-                        })
-                        .tooltip(components::tooltip(strings.find_in_note))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            if this.notes_panel.find_open {
-                                this.notes_close_find(cx);
-                            } else {
-                                this.notes_open_find(cx);
-                            }
-                        })),
-                )
-                .child(
-                    components::icon_only_button_with_state(
-                        if pinned { Icon::StarFilled } else { Icon::Star },
-                        if can_write {
-                            ControlState::Resting
-                        } else {
-                            ControlState::Disabled
-                        },
-                        metrics,
-                    )
-                    .id("notes.detail.pin")
-                    .debug_selector(|| "notes.detail.pin".to_owned())
-                    .when(pinned && can_write, |btn| {
-                        btn.bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT))
-                    })
-                    .tooltip(components::tooltip(if pinned {
-                        strings.unpin
-                    } else {
-                        strings.pin
-                    }))
-                    .when(can_write, |btn| {
-                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.toggle_note_pinned(id, cx);
-                        }))
-                    }),
-                )
-                .child(
-                    components::icon_only_button(
-                        if copy_md_copied {
-                            Icon::Check
-                        } else {
-                            Icon::Copy
-                        },
-                        metrics,
-                    )
-                    .id("notes.detail.copy_md")
-                    .debug_selector(|| "notes.detail.copy_md".to_owned())
-                    .tooltip(components::tooltip(if copy_md_copied {
-                        shared.copied_short
-                    } else {
-                        strings.copy_markdown
-                    }))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.copy_note_markdown(id, cx);
-                    })),
-                );
-            if self.ai_enabled {
-                actions = actions.child(
-                    components::compact_button(strings.attach_to_ai, Variant::Secondary, metrics)
-                        .id("notes.detail.attach_ai")
-                        .debug_selector(|| "notes.detail.attach_ai".to_owned())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.attach_note_to_ai(id, cx);
-                        })),
-                );
-            }
-            let mut more_items = vec![
-                PickerItem::new("notes.detail.duplicate", strings.duplicate)
-                    .icon(Icon::Copy)
-                    .enabled(can_write),
-                PickerItem::new("notes.detail.export", strings.export_markdown)
-                    .icon(Icon::Download),
-            ];
-            let has_reset = tasks_done > 0;
-            if has_reset {
-                more_items.push(
-                    PickerItem::new("notes.detail.reset_tasks", strings.reset_checklist)
-                        .icon(Icon::Refresh)
-                        .enabled(can_write),
-                );
-            }
-            let more_count = more_items.len();
-            actions = actions.child(
-                components::compact_button_with_state(
-                    strings.edit,
-                    Variant::Secondary,
-                    if can_write {
-                        ControlState::Resting
-                    } else {
-                        ControlState::Disabled
-                    },
-                    metrics,
-                )
-                .id("notes.detail.edit")
-                .debug_selector(|| "notes.detail.edit".to_owned())
-                .when(can_write, |btn| {
-                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_edit_note(id, cx);
-                    }))
-                }),
-            );
-            if fit == NotesFit::Workspace && show_dock {
-                actions = actions.child(self.notes_fullscreen_dock_button(cx));
-            }
-            actions = actions
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .child(
-                            components::icon_only_button(Icon::More, metrics)
-                                .id("notes.detail.more")
-                                .debug_selector(|| "notes.detail.more".to_owned())
-                                .tooltip(components::tooltip(strings.more_actions))
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_picker(
-                                        PickerKind::NotesDetailMore(id),
-                                        more_count,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .children(self.picker_popover(
-                            PickerKind::NotesDetailMore(id),
-                            more_items,
-                            move |this, index, _window, cx| match index {
-                                0 => this.duplicate_note(id, cx),
-                                1 => this.export_note_markdown(id, cx),
-                                _ if has_reset => this.reset_note_tasks(id, cx),
-                                _ => {}
-                            },
-                            cx,
-                        )),
-                )
-                .child(if can_write {
-                    components::danger_icon_button(Icon::Trash, metrics)
-                        .id("notes.detail.delete")
-                        .debug_selector(|| "notes.detail.delete".to_owned())
-                        .tooltip(components::tooltip(strings.delete_hint))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.notes_panel.pending_delete = Some(id);
-                            cx.notify();
-                        }))
-                } else {
-                    components::icon_only_button_with_state(
-                        Icon::Trash,
-                        ControlState::Disabled,
-                        metrics,
-                    )
-                    .id("notes.detail.delete")
-                    .debug_selector(|| "notes.detail.delete".to_owned())
-                    .tooltip(components::tooltip(strings.delete_hint))
-                });
-            if fit == NotesFit::Workspace {
-                let bar = div()
-                    .flex()
                     .flex_none()
-                    .flex_wrap()
                     .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.scale(spacing::LOOSE))
-                    .py(metrics.scale(spacing::TIGHT))
-                    .border_b_1()
-                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-                    .debug_selector(|| "notes.detail.header".to_owned());
-                workspace_bar = Some(bar.child(heading).child(actions));
-                content = content.child(title);
-            } else {
-                content = content.child(title).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .w_full()
+                    .gap(metrics.space(spacing::HALF))
+                    .debug_selector(|| "notes.detail.tasks".to_owned())
+                    .when(tasks_done == tasks_total, |el| {
+                        el.text_color(theme::swatch(palette::POSITIVE))
+                    })
+                    .child(icons::icon(
+                        Icon::Check,
+                        metrics.small_icon_size(),
+                        theme::swatch(if tasks_done == tasks_total {
+                            palette::POSITIVE
+                        } else {
+                            palette::TEXT_MUTED
+                        }),
+                    ))
+                    .child(SharedString::from(progress)),
+            );
+        }
+        if !focus_reading && metadata_open {
+            for (idx, tag) in note.tags().iter().enumerate() {
+                let active = self.notes_panel.has_tag_filter(tag);
+                let tag_owned = tag.clone();
+                let hint = copy::fill(
+                    if active {
+                        strings.tag_filter_clear_hint
+                    } else {
+                        strings.tag_filter_hint
+                    },
+                    &[("tag", tag.as_str())],
+                );
+                metadata = metadata.child(
+                    self.panel_stop(div().id(("notes.detail.tag", idx)))
+                        .debug_selector(move || format!("notes.detail.tag.{idx}"))
+                        .cursor_pointer()
                         .min_w_0()
-                        .debug_selector(|| "notes.detail.header".to_owned())
-                        .child(heading)
-                        .child(actions),
+                        .max_w_full()
+                        .py(metrics.space(spacing::HALF))
+                        .rounded(metrics.radius_small())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .tooltip(components::tooltip(hint))
+                        .when(active, |p| {
+                            p.bg(theme::swatch(palette::ACCENT_TINT))
+                                .px(metrics.space(spacing::HAIRLINE))
+                                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                        })
+                        .hover(|style| style.text_color(theme::swatch(palette::ACCENT)))
+                        .child(
+                            div()
+                                .truncate()
+                                .child(SharedString::from(format!("#{tag}"))),
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.notes_panel.toggle_tag_filter(tag_owned.clone());
+                            this.ensure_selected_note();
+                            cx.notify();
+                        })),
                 );
             }
+            metadata = metadata.children(target_session_action);
         }
-
-        // In-note find bar (when open in reader, R5).
-        if self.notes_panel.find_open {
-            let total_matches = if self.notes_panel.find_query.is_empty() {
-                0
-            } else {
-                count_markdown_find_matches(&blocks_for_detail, &self.notes_panel.find_query)
-            };
-            content = content.child(self.notes_find_bar(total_matches, cx));
+        if !focus_reading && metadata_open {
+            content = content.child(metadata);
         }
+        let total_matches =
+            count_markdown_find_matches(blocks_for_detail, &self.notes_panel.find_query);
+        let find_bar = self.notes_panel.find_open.then(|| {
+            self.notes_find_bar(total_matches, cx)
+                .when(fit == NotesFit::Workspace, |bar| {
+                    bar.px(metrics.scale(NOTES_DOC_INSET))
+                })
+        });
 
-        // Delete confirmation bar.
+        // Keep confirmations beside the controls that requested them, even
+        // hundreds of lines down the document.
+        let mut confirmation = None;
         if can_write && self.notes_panel.pending_delete == Some(id) {
-            content = content.child(
+            confirmation = Some(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "notes.delete_confirm_bar".to_owned())
+                    .flex_row()
                     .flex_wrap()
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
@@ -8040,9 +7947,10 @@ impl ShelluneView {
                     ("actual", pending.actual_label.as_str()),
                 ],
             );
-            content = content.child(
+            confirmation = Some(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "notes.detail.mismatch_confirm".to_owned())
+                    .flex_row()
                     .flex_wrap()
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
@@ -8107,180 +8015,85 @@ impl ShelluneView {
             );
         }
 
-        // Compact collapsible summary strip in narrow side-panel mode (R8):
-        // collapses tags, outline toggle, and Runbook stepper into one strip above Markdown
-        // so prose and executable code blocks appear immediately above the fold, while
-        // keeping host-mismatch guardrails unconditionally visible.
-        let has_collapsible_meta =
-            !note.tags().is_empty() || code_blocks.len() >= 2 || tasks_total > 0 || has_outline;
         if side_compact {
             let wb = copy::workbench_ux::workbench_ux_for(locale);
-            let expanded = self.notes_side_header_expanded;
-            let mut summary_strip = div()
+            let mut summary = div()
                 .flex()
                 .flex_none()
                 .items_center()
-                .justify_between()
-                .gap(metrics.space(spacing::HAIRLINE))
+                .min_w_0()
                 .w_full()
-                .min_w_0()
-                .px(metrics.space(spacing::TIGHT))
-                .py(metrics.space(spacing::HAIRLINE))
-                .rounded(metrics.radius_small())
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .bg(theme::swatch(palette::SURFACE))
-                .debug_selector(|| "notes.side.summary_strip".to_owned());
-
-            let mut left_pills = div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
                 .gap(metrics.space(spacing::HAIRLINE))
-                .overflow_hidden()
-                .child(components::chip_within(scope_label, scope_tone, metrics));
-            if let Some(first_tag) = note.tags().first() {
-                let extra = note.tags().len().saturating_sub(1);
-                let tag_text = if extra > 0 {
-                    format!("#{first_tag} +{extra}")
-                } else {
-                    format!("#{first_tag}")
-                };
-                left_pills = left_pills.child(
+                .debug_selector(|| "notes.side.summary_strip".to_owned())
+                .child(
+                    self.note_scope_mark(note.scope(), scope_label, scope_tone)
+                        .debug_selector(|| "notes.detail.scope".to_owned()),
+                )
+                .child(div().flex_1().min_w_0());
+            if code_blocks.len() >= 2 && !metadata_open {
+                let total = code_blocks.len();
+                let done = self
+                    .notes_panel
+                    .runbook_runs
+                    .get(&(id, self.active))
+                    .map_or(0, |run| run.succeeded_count(total));
+                let text = copy::fill(
+                    wb.runbook_steps_summary,
+                    &[("done", &done.to_string()), ("total", &total.to_string())],
+                );
+                summary = summary.child(
                     div()
                         .flex_none()
                         .text_size(metrics.caption_size())
+                        .debug_selector(|| "notes.side.summary_strip.steps".to_owned())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(tag_text)),
+                        .child(SharedString::from(text)),
                 );
             }
-            if code_blocks.len() >= 2 {
-                let step_key = (id, self.active);
-                let done_steps = self
-                    .notes_panel
-                    .runbook_runs
-                    .get(&step_key)
-                    .map(|run| {
-                        run.steps
-                            .values()
-                            .filter(|r| r.status == RunbookStepStatus::Succeeded)
-                            .count()
-                    })
-                    .unwrap_or(0);
-                let steps_label = copy::fill(
-                    wb.runbook_steps_summary,
-                    &[
-                        ("done", &done_steps.to_string()),
-                        ("total", &code_blocks.len().to_string()),
-                    ],
-                );
-                left_pills = left_pills.child(
-                    components::chip_within(steps_label, Tone::Accent, metrics)
-                        .flex_none()
-                        .debug_selector(|| "notes.side.summary_strip.steps".to_owned()),
-                );
-            }
-
-            let mut right_actions = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE));
             if has_outline {
-                let outline_open = self.notes_panel.outline_open;
-                right_actions = right_actions.child(
-                    components::compact_button(
-                        strings.outline_button,
-                        if outline_open {
-                            Variant::Secondary
+                summary = summary.child(self.notes_outline_button(cx));
+            }
+            summary = summary.child(
+                self.panel_stop(
+                    components::icon_only_button(
+                        if metadata_open {
+                            Icon::ChevronUp
                         } else {
-                            Variant::Ghost
+                            Icon::ChevronDown
                         },
                         metrics,
                     )
-                    .flex_none()
-                    .id("notes.detail.outline.toggle")
-                    .debug_selector(|| "notes.detail.outline.toggle".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_panel.outline_open = !this.notes_panel.outline_open;
-                        cx.notify();
-                    })),
-                );
-            }
-            if has_collapsible_meta {
-                right_actions = right_actions.child(
-                    components::compact_button(
-                        if expanded {
-                            wb.runbook_header_collapse
-                        } else {
-                            wb.runbook_header_expand
-                        },
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .flex_none()
-                    .id("notes.side.summary_strip.toggle")
-                    .debug_selector(|| "notes.side.summary_strip.toggle".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_side_header_expanded = !this.notes_side_header_expanded;
-                        cx.notify();
-                    })),
-                );
-            }
-            summary_strip = summary_strip.child(left_pills).child(right_actions);
-            content = content.child(summary_strip);
+                    .id("notes.side.summary_strip.toggle"),
+                )
+                .tooltip(components::tooltip(if metadata_open {
+                    wb.runbook_header_collapse
+                } else {
+                    wb.runbook_header_expand
+                }))
+                .debug_selector(|| "notes.side.summary_strip.toggle".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.notes_side_header_expanded = !this.notes_side_header_expanded;
+                    cx.notify();
+                })),
+            );
+            content = content.child(summary);
         }
 
-        // Clickable #tag pills: shown in full workspace or when narrow summary strip is expanded.
-        let show_expanded_meta = !side_compact || self.notes_side_header_expanded;
-        if !focus_reading && show_expanded_meta && !note.tags().is_empty() {
-            let mut tag_pills = div()
-                .flex()
-                .flex_wrap()
-                .gap(metrics.space(spacing::HAIRLINE));
-            for (idx, tag) in note.tags().iter().enumerate() {
-                let active = self.notes_panel.has_tag_filter(tag);
-                let tag_owned = tag.clone();
-                let hint = copy::fill(
-                    if active {
-                        strings.tag_filter_clear_hint
-                    } else {
-                        strings.tag_filter_hint
-                    },
-                    &[("tag", tag.as_str())],
-                );
-                let pill = components::tag(format!("#{tag}"), metrics)
-                    .id(("notes.detail.tag", idx))
-                    .debug_selector(move || format!("notes.detail.tag.{idx}"))
-                    .cursor_pointer()
-                    .tooltip(components::tooltip(hint))
-                    .when(active, |p| {
-                        p.bg(theme::swatch(palette::ACCENT_TINT))
-                            .border_color(theme::swatch(palette::ACCENT))
-                            .text_color(theme::swatch(palette::ACCENT))
-                    })
-                    .hover(|style| style.border_color(theme::swatch(palette::ACCENT)))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.notes_panel.toggle_tag_filter(tag_owned.clone());
-                        this.ensure_selected_note();
-                        cx.notify();
-                    }));
-                tag_pills = tag_pills.child(pill);
-            }
-            content = content.child(tag_pills);
+        if !focus_reading && metadata_open && code_blocks.len() >= 2 {
+            content =
+                content.child(self.notes_runbook_stepper_card(id, &code_blocks, side_compact, cx));
         }
 
-        // Multi-step Runbook stepper bar when the note holds >= 2 executable code blocks (R6).
-        // In narrow side panel mode, collapsed inside the summary strip by default so Markdown
-        // and code blocks appear immediately above the fold (R8).
-        if show_expanded_meta && code_blocks.len() >= 2 {
-            content = content.child(self.notes_runbook_stepper_card(id, &code_blocks, cx));
-        }
-
-        // Collapsible clickable outline card scrolling smoothly to target headings (R5).
+        let mut outline = None;
         if has_outline && self.notes_panel.outline_open {
             let mut toc = div()
+                .id("notes.detail.outline")
+                .occlude()
+                .overflow_y_scroll()
+                .max_h_full()
+                .max_w(metrics.scale(NOTES_LIST_WIDTH))
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                .elevation(Elevation::Overlay)
                 .flex()
                 .flex_col()
                 .w_full()
@@ -8311,6 +8124,8 @@ impl ShelluneView {
                 toc = toc.child(
                     div()
                         .id(("notes.detail.outline.item", hidx))
+                        .map(|item| self.panel_stop(item))
+                        .flex_none()
                         .debug_selector(move || format!("notes.detail.outline.{hidx}"))
                         .w_full()
                         .min_w_0()
@@ -8330,25 +8145,54 @@ impl ShelluneView {
                             this.notes_panel
                                 .heading_anchors
                                 .scroll_to_heading(heading_ord, &this.notes_panel.detail_scroll);
+                            this.notes_panel.outline_open = false;
+                            this.notes_panel.list_focus_pending = true;
                             cx.notify();
                         }))
                         .child(SharedString::from(heading_text.clone())),
                 );
             }
-            content = content.child(toc);
+            outline = Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_start()
+                    .justify_end()
+                    .p(metrics.space(spacing::HAIRLINE))
+                    .on_any_mouse_down(cx.listener(|this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.notes_panel.outline_open = false;
+                        cx.notify();
+                    }))
+                    .child(toc),
+            );
         }
 
         // The body as Markdown: duplicate leading `# H1` suppressed, clickable heading anchors,
         // in-note find highlights, Save-to-Snippet action, interactive task checkboxes (when
         // writable), and `{{var}}` code blocks routed through parameter fill (R3, R5, R6).
-        if !note.body().trim().is_empty() {
-            let options = self.notes_reader_markdown_options(id, cx);
+        if !blocks_for_detail.is_empty() {
+            let options = self.notes_markdown_find(
+                self.notes_reader_markdown_options(id, cx),
+                &self.notes_panel.detail_scroll,
+                total_matches,
+            );
             content = content.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .debug_selector(|| "notes.detail.body".to_owned())
-                    .child(render_markdown(&blocks_for_detail, &options, metrics)),
+                    .pt(metrics.space(spacing::TIGHT))
+                    .child(render_markdown(blocks_for_detail, &options, metrics)),
+            );
+        } else {
+            content = content.child(
+                div()
+                    .text_size(metrics.body_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(strings.no_body),
             );
         }
 
@@ -8359,41 +8203,17 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .map(|detail| match fit {
-                NotesFit::Workspace => detail
-                    .flex_1()
-                    .min_h_0()
-                    .items_center()
-                    .px(metrics.scale(spacing::LOOSE))
-                    .py(metrics.scale(spacing::LOOSE))
-                    .child(content.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH))),
-                NotesFit::Columns => detail
-                    .h_full()
-                    .min_h_0()
-                    .p(metrics.scale(spacing::SNUG))
-                    .rounded(px(radius::LARGE))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CANVAS))
-                    .child(content),
-                NotesFit::SidePanel => detail
-                    .flex_1()
-                    .min_h_0()
-                    .p(metrics.scale(spacing::SNUG))
-                    .rounded(px(radius::LARGE))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CANVAS))
-                    .child(content),
-                NotesFit::Stacked => detail
-                    .max_h(metrics.scale(NOTE_DETAIL_MAX_HEIGHT))
-                    .p(metrics.scale(spacing::SNUG))
-                    .rounded(px(radius::LARGE))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CANVAS))
-                    .child(content),
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .when(fit == NotesFit::Workspace, |pane| {
+                pane.px(metrics.space(spacing::LOOSE))
+                    .py(metrics.space(spacing::BASE))
             })
+            .when(fit == NotesFit::SidePanel, |pane| {
+                pane.px(metrics.space(spacing::HAIRLINE))
+            })
+            .child(content.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH)))
             .overflow_y_scroll()
             .track_scroll(&self.notes_panel.detail_scroll);
 
@@ -8402,9 +8222,29 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
+            .when(fit == NotesFit::Stacked, |wrap| {
+                wrap.h(metrics.scale(NOTE_DETAIL_MAX_HEIGHT))
+            })
             .when(fit != NotesFit::Stacked, |wrap| wrap.flex_1().min_h_0())
-            .children(workspace_bar)
-            .child(detail)
+            .child(header)
+            .children(find_bar)
+            .children(confirmation)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .min_w_0()
+                    .child(detail)
+                    .child(crate::app::scrollbar::bar(
+                        "notes.detail.scrollbar",
+                        self.notes_panel.detail_scroll.clone(),
+                    ))
+                    .children(outline),
+            )
     }
 
     /// Multi-step Runbook guided execution card tracking step status, exit codes, redacted
@@ -8412,7 +8252,8 @@ impl ShelluneView {
     fn notes_runbook_stepper_card(
         &self,
         note_id: NoteId,
-        code_blocks: &[shellune_core::NoteCodeBlock],
+        code_blocks: &[&shellune_core::NoteCodeBlock],
+        side: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -8433,43 +8274,84 @@ impl ShelluneView {
             strings.runbook_progress,
             &[("done", &done.to_string()), ("total", &total.to_string())],
         );
-        let progress_tone = if done == total {
-            Tone::Positive
+        let expanded = side || self.notes_panel.show_steps;
+        let shared = copy::shared_for(self.workspace.locale());
+        let step_ink = if done == total {
+            palette::POSITIVE
         } else {
-            Tone::Info
+            palette::TEXT_SECONDARY
         };
-
+        let head = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(metrics.space(spacing::NARROW))
+            .py(metrics.space(spacing::HAIRLINE))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+            .child(icons::icon(
+                if side {
+                    Icon::Play
+                } else if expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_SECONDARY),
+            ))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(strings.runbook_steps_title),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::swatch(step_ink))
+                    .debug_selector(|| "notes.runbook.progress".to_owned())
+                    .child(SharedString::from(progress_text)),
+            );
         let mut header_row = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::HAIRLINE))
             .w_full()
             .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(icons::icon(
-                        Icon::Play,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::ACCENT),
-                    ))
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.runbook_steps_title),
-                    ),
-            )
-            .child(
-                components::chip_within(progress_text, progress_tone, metrics)
-                    .flex_none()
-                    .debug_selector(|| "notes.runbook.progress".to_owned()),
-            )
+            .map(|header| {
+                if side {
+                    header.child(head)
+                } else {
+                    header.child(
+                        self.panel_stop(head.id("notes.runbook.toggle"))
+                            .debug_selector(|| "notes.runbook.toggle".to_owned())
+                            .rounded(metrics.radius_small())
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notes_panel.show_steps = !this.notes_panel.show_steps;
+                                cx.notify();
+                            })),
+                    )
+                }
+            })
             .child(div().flex_1());
+        let container = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
+            .rounded(metrics.radius_medium())
+            .bg(theme::swatch(palette::SURFACE))
+            .debug_selector(|| "notes.detail.runbook".to_owned());
+        if !expanded {
+            return container.child(header_row);
+        }
 
         if let Some(next_idx) = next_step
             && let Some(next_block) = code_blocks.get(next_idx)
@@ -8489,18 +8371,24 @@ impl ShelluneView {
                 )
                 .id("notes.runbook.run_next")
                 .debug_selector(|| "notes.runbook.run_next".to_owned())
+                .tooltip(components::tooltip(if live_terminal {
+                    shared.code_run_hint
+                } else {
+                    shared.code_no_terminal
+                }))
                 .when(live_terminal, |btn| {
-                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_note_code_command_for_note(
-                            Some(note_id),
-                            Some(next_block_idx),
-                            next_code.clone(),
-                            true,
-                            true,
-                            false,
-                            cx,
-                        );
-                    }))
+                    self.panel_stop(btn)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_note_code_command_for_note(
+                                Some(note_id),
+                                Some(next_block_idx),
+                                next_code.clone(),
+                                true,
+                                true,
+                                false,
+                                cx,
+                            );
+                        }))
                 }),
             );
         }
@@ -8510,6 +8398,7 @@ impl ShelluneView {
                 components::compact_button(strings.runbook_reset, Variant::Ghost, metrics)
                     .id("notes.runbook.reset")
                     .debug_selector(|| "notes.runbook.reset".to_owned())
+                    .map(|button| self.panel_stop(button))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.notes_reset_runbook_run(note_id, cx);
                     })),
@@ -8551,18 +8440,16 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HALF))
-                .rounded(px(radius::SMALL))
-                .bg(theme::swatch(palette::CANVAS))
-                .border_1()
-                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                .py(metrics.space(spacing::HAIRLINE))
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER))
                 .debug_selector(move || format!("notes.runbook.step.{idx}"))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .flex_wrap()
                         .w_full()
                         .min_w_0()
                         .child(
@@ -8594,20 +8481,12 @@ impl ShelluneView {
                                 .flex_none(),
                             )
                         })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(monospace_family())
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(preview_line.to_owned())),
-                        )
+                        .child(div().flex_1().min_w_0())
                         .child(
                             components::icon_only_button(Icon::Check, metrics)
                                 .flex_none()
                                 .id(("notes.runbook.step.done", idx))
+                                .map(|button| self.panel_stop(button))
                                 .debug_selector(move || format!("notes.runbook.step.{idx}.done"))
                                 .tooltip(components::tooltip(strings.runbook_mark_done))
                                 .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -8623,6 +8502,7 @@ impl ShelluneView {
                             components::icon_only_button(Icon::AlertCircle, metrics)
                                 .flex_none()
                                 .id(("notes.runbook.step.fail", idx))
+                                .map(|button| self.panel_stop(button))
                                 .debug_selector(move || format!("notes.runbook.step.{idx}.fail"))
                                 .tooltip(components::tooltip(strings.runbook_mark_failed))
                                 .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -8648,20 +8528,37 @@ impl ShelluneView {
                             .flex_none()
                             .id(("notes.runbook.step.run", idx))
                             .debug_selector(move || format!("notes.runbook.step.{idx}.run"))
+                            .tooltip(components::tooltip(if live_terminal {
+                                shared.code_run_hint
+                            } else {
+                                shared.code_no_terminal
+                            }))
                             .when(live_terminal, |btn| {
-                                btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                                    this.handle_note_code_command_for_note(
-                                        Some(note_id),
-                                        Some(block_idx),
-                                        code_owned.clone(),
-                                        true,
-                                        true,
-                                        false,
-                                        cx,
-                                    );
-                                }))
+                                self.panel_stop(btn).on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        this.handle_note_code_command_for_note(
+                                            Some(note_id),
+                                            Some(block_idx),
+                                            code_owned.clone(),
+                                            true,
+                                            true,
+                                            false,
+                                            cx,
+                                        );
+                                    },
+                                ))
                             }),
                         ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(monospace_family())
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(SharedString::from(preview_line.to_owned())),
                 );
             if let Some(excerpt) = record.and_then(|r| r.output_excerpt.as_ref()) {
                 step_row = step_row.child(
@@ -8686,214 +8583,7 @@ impl ShelluneView {
             steps_col = steps_col.child(step_row);
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
-            .debug_selector(|| "notes.detail.runbook".to_owned())
-            .child(header_row)
-            .child(steps_col)
-    }
-
-    /// The head of a note on the side panel's own page (ADR-3, R5): Back, the title,
-    /// Focus Reading toggle, Find, Edit, Attach to AI and More on one row, and where the
-    /// note belongs and when it changed under them.
-    fn note_side_detail_head(
-        &self,
-        note: &Note,
-        title: Div,
-        heading: Div,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let strings = copy::notes_for(self.workspace.locale());
-        let id = note.id();
-        let can_write = self.notes.can_write();
-        let pinned = note.pinned();
-        let (tasks_done, _) = count_markdown_tasks(note.body());
-        let mut menu = vec![
-            (
-                PickerItem::new(
-                    "notes.detail.pin",
-                    if pinned { strings.unpin } else { strings.pin },
-                )
-                .icon(if pinned { Icon::StarFilled } else { Icon::Star })
-                .enabled(can_write),
-                SideDetailAction::Pin,
-            ),
-            (
-                PickerItem::new("notes.detail.copy_md", strings.copy_markdown).icon(Icon::Copy),
-                SideDetailAction::CopyMarkdown,
-            ),
-            (
-                PickerItem::new("notes.detail.duplicate", strings.duplicate)
-                    .icon(Icon::Copy)
-                    .enabled(can_write),
-                SideDetailAction::Duplicate,
-            ),
-            (
-                PickerItem::new("notes.detail.export", strings.export_markdown)
-                    .icon(Icon::Download),
-                SideDetailAction::Export,
-            ),
-        ];
-        if tasks_done > 0 {
-            menu.push((
-                PickerItem::new("notes.detail.reset_tasks", strings.reset_checklist)
-                    .icon(Icon::Refresh)
-                    .enabled(can_write),
-                SideDetailAction::ResetTasks,
-            ));
-        }
-        menu.push((
-            PickerItem::new("notes.detail.delete", strings.delete)
-                .icon(Icon::Trash)
-                .tooltip(strings.delete_hint)
-                .enabled(can_write),
-            SideDetailAction::Delete,
-        ));
-        let (items, actions): (Vec<PickerItem>, Vec<SideDetailAction>) = menu.into_iter().unzip();
-        let count = items.len();
-
-        let mut buttons = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::HALF))
-            .child(
-                components::icon_only_button(Icon::Zoom, metrics)
-                    .id("notes.side.focus_reading")
-                    .map(|button| self.panel_stop(button))
-                    .debug_selector(|| "notes.side.focus_reading".to_owned())
-                    .tooltip(components::tooltip(strings.focus_reading))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.notes_panel.focus_reading = true;
-                        this.notes_panel.list_focus_pending = true;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                components::icon_only_button(Icon::Search, metrics)
-                    .id("notes.detail.find")
-                    .map(|button| self.panel_stop(button))
-                    .debug_selector(|| "notes.detail.find".to_owned())
-                    .when(self.notes_panel.find_open, |btn| {
-                        btn.bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT))
-                    })
-                    .tooltip(components::tooltip(strings.find_in_note))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if this.notes_panel.find_open {
-                            this.notes_close_find(cx);
-                        } else {
-                            this.notes_open_find(cx);
-                        }
-                    })),
-            )
-            .child(
-                components::icon_only_button_with_state(
-                    Icon::Pencil,
-                    if can_write {
-                        ControlState::Resting
-                    } else {
-                        ControlState::Disabled
-                    },
-                    metrics,
-                )
-                .id("notes.detail.edit")
-                .map(|button| self.panel_stop(button))
-                .debug_selector(|| "notes.detail.edit".to_owned())
-                .tooltip(components::tooltip(strings.edit))
-                .when(can_write, |btn| {
-                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_edit_note(id, cx);
-                    }))
-                }),
-            );
-        if self.ai_enabled {
-            buttons = buttons.child(
-                components::icon_only_button(Icon::Sparkle, metrics)
-                    .id("notes.detail.attach_ai")
-                    .map(|button| self.panel_stop(button))
-                    .debug_selector(|| "notes.detail.attach_ai".to_owned())
-                    .tooltip(components::tooltip(strings.attach_to_ai))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.attach_note_to_ai(id, cx);
-                    })),
-            );
-        }
-        buttons = buttons.child(
-            div()
-                .relative()
-                .flex()
-                .flex_none()
-                .child(
-                    self.panel_menu_stop(
-                        components::icon_only_button(Icon::More, metrics).id("notes.detail.more"),
-                        move |this, window, cx| {
-                            this.toggle_picker(PickerKind::NotesDetailMore(id), count, window, cx);
-                        },
-                        cx,
-                    )
-                    .debug_selector(|| "notes.detail.more".to_owned())
-                    .tooltip(components::tooltip(strings.more_actions)),
-                )
-                .children(self.picker_popover(
-                    PickerKind::NotesDetailMore(id),
-                    items,
-                    move |this, index, _window, cx| match actions.get(index) {
-                        Some(SideDetailAction::Pin) => this.toggle_note_pinned(id, cx),
-                        Some(SideDetailAction::CopyMarkdown) => this.copy_note_markdown(id, cx),
-                        Some(SideDetailAction::Duplicate) => this.duplicate_note(id, cx),
-                        Some(SideDetailAction::Export) => this.export_note_markdown(id, cx),
-                        Some(SideDetailAction::ResetTasks) => this.reset_note_tasks(id, cx),
-                        Some(SideDetailAction::Delete) if this.notes.can_write() => {
-                            this.notes_panel.pending_delete = Some(id);
-                            cx.notify();
-                        }
-                        _ => {}
-                    },
-                    cx,
-                )),
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .w_full()
-            .min_w_0()
-            .debug_selector(|| "notes.detail.header".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(metrics.scale(spacing::HALF))
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(|| "notes.detail.head_row".to_owned())
-                    .child(
-                        components::icon_only_button(Icon::ChevronLeft, metrics)
-                            .flex_none()
-                            .id("notes.detail.back")
-                            .map(|button| self.panel_stop(button))
-                            .debug_selector(|| "notes.detail.back".to_owned())
-                            .tooltip(components::tooltip(strings.back_to_list))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.notes_close_side_detail(cx);
-                            })),
-                    )
-                    .child(div().flex_1().min_w_0().child(title))
-                    .child(buttons),
-            )
-            .when(self.notes_side_header_expanded, |col| col.child(heading))
+        container.child(header_row).child(steps_col)
     }
 
     /// The scopes a note can be bound to, in the order the pickers list them: Global,
@@ -8953,12 +8643,7 @@ impl ShelluneView {
         )
     }
 
-    /// The note editor: the plain-text warning, the title, tags and scope, then the
-    /// body taking the height that is left and scrolling inside it.
-    ///
-    /// The note editor: explicit New/Edit heading, Edit/Preview/Split mode switch,
-    /// plaintext warning, title/chip-tags/scope fields, Markdown formatting toolbar +
-    /// monospace toggle, and the body/preview filling the remaining height (R2, R6).
+    /// Title, scope, tags and mode sit above an independently scrolling document.
     ///
     /// In the notes dialog the editor is `height` tall and its footer is drawn in the
     /// dialog's footer; in the side panel it fills the panel and draws its own footer
@@ -8973,7 +8658,6 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let frameless_workspace = surface.frameless_workspace;
-        let show_nav_toggle = surface.show_nav_toggle;
         let show_dock = surface.show_dock;
         let metrics = self.metrics();
         let locale = self.workspace.locale();
@@ -9012,7 +8696,8 @@ impl ShelluneView {
         let title_cell = div()
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_none()
+            .debug_selector(|| "notes.editor.title".to_owned())
             .min_w_0()
             .gap(metrics.scale(spacing::HALF))
             .child(editor.title.clone())
@@ -9030,25 +8715,29 @@ impl ShelluneView {
         // Compact wrapping metadata band: Scope pill + removable tag chips + inline
         // "+ Add tag…" input + subtle ⓘ shortcut hint, with autocomplete pills below (R6, R8).
         let tag_query = editor.tags.read(cx).text().trim().to_lowercase();
-        let suggestions: Vec<String> = self
-            .all_note_tags()
-            .into_iter()
-            .filter(|candidate| {
-                !editor
-                    .tag_chips
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(candidate))
-            })
-            .filter(|candidate| {
-                tag_query.is_empty() || candidate.to_lowercase().contains(&tag_query)
-            })
-            .take(MAX_TAG_SUGGESTIONS)
-            .collect();
+        let suggest = editor.id.is_none()
+            || !tag_query.is_empty()
+            || editor.last_field.as_ref() == Some(editor.tags.read(cx).focus_handle());
+        let suggestions: Vec<String> = if suggest {
+            self.all_note_tags()
+        } else {
+            Vec::new()
+        }
+        .into_iter()
+        .filter(|candidate| {
+            !editor
+                .tag_chips
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(candidate))
+        })
+        .filter(|candidate| tag_query.is_empty() || candidate.to_lowercase().contains(&tag_query))
+        .take(MAX_TAG_SUGGESTIONS)
+        .collect();
         let mut meta_inline = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HAIRLINE))
             .w_full()
             .min_w_0()
             .child(
@@ -9064,6 +8753,8 @@ impl ShelluneView {
                 .flex_wrap()
                 .items_center()
                 .gap(metrics.scale(spacing::HAIRLINE))
+                .max_w_full()
+                .min_w_0()
                 .debug_selector(|| "notes.editor.tag_chips".to_owned());
             for (idx, tag) in editor.tag_chips.iter().enumerate() {
                 let remove_hint = copy::fill(strings.tag_remove_hint, &[("tag", tag.as_str())]);
@@ -9071,20 +8762,27 @@ impl ShelluneView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .px(metrics.scale(spacing::NARROW))
-                        .py(metrics.scale(spacing::HAIRLINE))
-                        .rounded(px(radius::SMALL))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .bg(theme::swatch(palette::RAISED))
+                        .gap(metrics.space(spacing::HALF))
+                        .px(metrics.space(spacing::NARROW))
+                        .h(metrics.compact_control_height())
+                        .min_w_0()
+                        .max_w(metrics.scale(EDITOR_SCOPE_MAX_WIDTH))
+                        .rounded(metrics.radius_small())
+                        .bg(theme::swatch(palette::SEGMENT_TRACK))
                         .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .debug_selector(move || format!("notes.editor.tag_chip.{idx}"))
-                        .child(SharedString::from(format!("#{tag}")))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(format!("#{tag}"))),
+                        )
                         .child(
                             div()
                                 .id(("notes.editor.tag_chip.remove", idx))
+                                .flex_none()
+                                .size(metrics.scale(NOTE_TAG_REMOVE_SIZE))
                                 .debug_selector(move || {
                                     format!("notes.editor.tag_chip.{idx}.remove")
                                 })
@@ -9109,11 +8807,17 @@ impl ShelluneView {
             }
             meta_inline = meta_inline.child(chips_row);
         }
-        meta_inline = meta_inline
+        let tag_input = div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w(metrics.scale(TAG_INPUT_MIN_WIDTH) + metrics.compact_control_height())
+            .gap(metrics.space(spacing::HALF))
             .child(
                 div()
                     .flex_1()
-                    .min_w(metrics.scale(TAG_INPUT_MIN_WIDTH))
+                    .min_w_0()
+                    .debug_selector(|| "notes.editor.tags_input".to_owned())
                     .child(editor.tags.clone()),
             )
             .child(
@@ -9135,6 +8839,7 @@ impl ShelluneView {
                     )),
             );
 
+        meta_inline = meta_inline.child(tag_input);
         let mut meta_cell = div()
             .flex()
             .flex_col()
@@ -9154,6 +8859,7 @@ impl ShelluneView {
                     editor.tags_problem = None;
                     let tags_entity = editor.tags.clone();
                     tags_entity.update(cx, |f, cx| f.set_invalid(false, cx));
+                    this.notes_schedule_autosave(cx);
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -9176,7 +8882,9 @@ impl ShelluneView {
                 let tag_clone = tag.clone();
                 suggest_row = suggest_row.child(
                     components::tag(format!("+{tag}"), metrics)
+                        .max_w(metrics.scale(EDITOR_SCOPE_MAX_WIDTH))
                         .id(("notes.editor.tag_suggest", idx))
+                        .tooltip(components::tooltip(tag))
                         .debug_selector(move || format!("notes.editor.tag_suggest.{idx}"))
                         .cursor_pointer()
                         .hover(|style| {
@@ -9214,12 +8922,10 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .p(metrics.scale(spacing::HAIRLINE))
-            .rounded(px(radius::MEDIUM))
+            .gap(metrics.space(spacing::HALF))
+            .p(metrics.space(spacing::HALF))
+            .rounded(metrics.radius_medium())
             .bg(theme::swatch(palette::SEGMENT_TRACK))
-            .border_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
             .debug_selector(|| "notes.editor.mode".to_owned())
             .child(
                 components::segment(
@@ -9227,6 +8933,7 @@ impl ShelluneView {
                     effective_mode == NoteEditorMode::Edit,
                     metrics,
                 )
+                .px(metrics.space(spacing::TIGHT))
                 .id("notes.editor.mode.edit")
                 .debug_selector(|| "notes.editor.mode.edit".to_owned())
                 .on_click(cx.listener(|this, _event, _window, cx| {
@@ -9240,6 +8947,7 @@ impl ShelluneView {
                     effective_mode == NoteEditorMode::Split,
                     metrics,
                 )
+                .px(metrics.space(spacing::TIGHT))
                 .id("notes.editor.mode.split")
                 .debug_selector(|| "notes.editor.mode.split".to_owned())
                 .on_click(cx.listener(|this, _event, _window, cx| {
@@ -9253,6 +8961,7 @@ impl ShelluneView {
                 effective_mode == NoteEditorMode::Preview,
                 metrics,
             )
+            .px(metrics.space(spacing::TIGHT))
             .id("notes.editor.mode.preview")
             .debug_selector(|| "notes.editor.mode.preview".to_owned())
             .on_click(cx.listener(|this, _event, _window, cx| {
@@ -9287,28 +8996,43 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .debug_selector(|| "notes.editor.header".to_owned());
-        if frameless_workspace && show_nav_toggle {
-            top_bar = top_bar.child(self.notes_fullscreen_nav_toggle_button(cx));
-        }
         top_bar = top_bar
             .child(
                 div()
-                    .flex_none()
+                    .id("notes.editor.heading")
+                    .tooltip(components::tooltip(heading_label))
+                    .min_w_0()
+                    .truncate()
                     .debug_selector(|| "notes.editor.heading".to_owned())
-                    .text_size(metrics.caption_size())
+                    .text_size(metrics.label_size())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(heading_label),
             )
             .child(plaintext_notice)
             .child(div().flex_1().min_w_0())
+            .child(
+                components::icon_only_button(Icon::Search, metrics)
+                    .id("notes.editor.find")
+                    .debug_selector(|| "notes.editor.find".to_owned())
+                    .when(self.notes_panel.find_open, |btn| {
+                        btn.bg(theme::swatch(palette::ACCENT_TINT))
+                    })
+                    .tooltip(components::tooltip(strings.find_in_note))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.notes_panel.find_open {
+                            this.notes_close_find(cx);
+                        } else {
+                            this.notes_open_find(cx);
+                        }
+                    })),
+            )
             .child(mode_segments);
         if frameless_workspace && show_dock {
             top_bar = top_bar.child(self.notes_fullscreen_dock_button(cx));
         }
 
-        // The two compact metadata rows (Title, inline Scope + Tags band) keep their
-        // height down to the smallest window at large text, scrolling only if forced.
+        // Keep the title, scope and tags together above the scrolling document.
         let title_focus = editor.title.read(cx).focus_handle().clone();
         let tags_focus = editor.tags.read(cx).focus_handle().clone();
         let scope_open = self.picker_is_open(PickerKind::NotesEditorScope);
@@ -9348,7 +9072,7 @@ impl ShelluneView {
             .min_h_0()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::HAIRLINE))
             .overflow_y_scroll()
             .child(title_cell)
             .child(meta_cell)
@@ -9358,614 +9082,29 @@ impl ShelluneView {
                 editor.fields_scroll.clone(),
             ));
 
-        // Compact single-row symbol/icon Markdown formatting ribbon (R8).
-        // Mode switching lives in `top_bar` above so the ribbon stays ~30-32px tall.
-        let btn_size = metrics.scale(NOTE_TOOLBAR_BTN_SIZE);
-        let fmt_symbol_btn = |id: &'static str,
-                              symbol: &'static str,
-                              mono: bool,
-                              weight: FontWeight,
-                              hint: &'static str,
-                              fmt: MarkdownFormat,
-                              cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .h(btn_size)
-                .min_w(btn_size)
-                .px(metrics.scale(spacing::HALF))
-                .rounded(px(radius::SMALL))
-                .cursor_pointer()
-                .text_size(metrics.caption_size())
-                .font_weight(weight)
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .when(mono, |el| el.font_family(monospace_family()))
-                .hover(|style| {
-                    style
-                        .bg(theme::swatch(palette::SURFACE_HOVER))
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                })
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .tooltip(components::tooltip(hint))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_ref() {
-                        let body = editor.body.clone();
-                        body.update(cx, |area, cx| area.apply_markdown_format(fmt, cx));
-                        window.focus(body.read(cx).focus_handle());
-                        cx.notify();
-                    }
-                }))
-                .child(symbol)
-        };
-        let fmt_icon_btn = |id: &'static str,
-                            icon: Icon,
-                            hint: &'static str,
-                            fmt: MarkdownFormat,
-                            cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .w(btn_size)
-                .h(btn_size)
-                .rounded(px(radius::SMALL))
-                .cursor_pointer()
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .hover(|style| {
-                    style
-                        .bg(theme::swatch(palette::SURFACE_HOVER))
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                })
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .tooltip(components::tooltip(hint))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    if let Some(editor) = this.notes_panel.editor.as_ref() {
-                        let body = editor.body.clone();
-                        body.update(cx, |area, cx| area.apply_markdown_format(fmt, cx));
-                        window.focus(body.read(cx).focus_handle());
-                        cx.notify();
-                    }
-                }))
-                .child(icons::icon(
-                    icon,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_SECONDARY),
-                ))
-        };
+        let toolbar = (effective_mode != NoteEditorMode::Preview)
+            .then(|| self.notes_editor_toolbar(editor, cx));
 
-        // Grouped secondary formatting & insert overflow popover (R8).
-        let more_fmt_entries: [(
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            &'static str,
-            MarkdownFormat,
-        ); 11] = [
-            (
-                "notes.editor.fmt.h1",
-                strings.fmt_h1,
-                "# ",
-                strings.fmt_h1_hint,
-                strings.fmt_group_text,
-                MarkdownFormat::H1,
-            ),
-            (
-                "notes.editor.fmt.h3",
-                strings.fmt_h3,
-                "### ",
-                strings.fmt_h3_hint,
-                strings.fmt_group_text,
-                MarkdownFormat::H3,
-            ),
-            (
-                "notes.editor.fmt.italic",
-                strings.toolbar_italic,
-                "*text*",
-                strings.toolbar_italic_hint,
-                strings.fmt_group_text,
-                MarkdownFormat::Italic,
-            ),
-            (
-                "notes.editor.fmt.strike",
-                strings.fmt_strike,
-                "~~text~~",
-                strings.fmt_strike_hint,
-                strings.fmt_group_text,
-                MarkdownFormat::Strikethrough,
-            ),
-            (
-                "notes.editor.fmt.bullet",
-                strings.fmt_bullet,
-                "- ",
-                strings.fmt_bullet_hint,
-                strings.fmt_group_blocks,
-                MarkdownFormat::BulletList,
-            ),
-            (
-                "notes.editor.fmt.numbered",
-                strings.fmt_numbered,
-                "1. ",
-                strings.fmt_numbered_hint,
-                strings.fmt_group_blocks,
-                MarkdownFormat::NumberedList,
-            ),
-            (
-                "notes.editor.fmt.quote",
-                strings.toolbar_quote,
-                "> ",
-                strings.toolbar_quote_hint,
-                strings.fmt_group_blocks,
-                MarkdownFormat::Quote,
-            ),
-            (
-                "notes.editor.fmt.callout",
-                strings.fmt_callout,
-                "[!NOTE]",
-                strings.fmt_callout_hint,
-                strings.fmt_group_blocks,
-                MarkdownFormat::Callout,
-            ),
-            (
-                "notes.editor.fmt.table",
-                strings.fmt_table,
-                "| | |",
-                strings.fmt_table_hint,
-                strings.fmt_group_blocks,
-                MarkdownFormat::Table,
-            ),
-            (
-                "notes.editor.fmt.link",
-                strings.toolbar_link,
-                "[](url)",
-                strings.toolbar_link_hint,
-                strings.fmt_group_blocks,
-                MarkdownFormat::Link,
-            ),
-            (
-                "notes.editor.fmt.var",
-                strings.fmt_var,
-                "{{var}}",
-                strings.fmt_var_hint,
-                strings.fmt_group_blocks,
-                MarkdownFormat::TemplateVar,
-            ),
-        ];
-        let more_fmt_items: Vec<PickerItem> = more_fmt_entries
-            .iter()
-            .map(|(sel, label, detail, hint, group, _)| {
-                PickerItem::new(*sel, *label)
-                    .detail(*detail)
-                    .group(*group)
-                    .tooltip(*hint)
-            })
-            .collect();
-        let more_fmt_actions: Vec<MarkdownFormat> = more_fmt_entries
-            .iter()
-            .map(|(_, _, _, _, _, fmt)| *fmt)
-            .collect();
-        let more_fmt_count = more_fmt_items.len();
-        let more_fmt_open = self.picker_is_open(PickerKind::NotesFormatMore);
-        let more_fmt_btn = div()
-            .relative()
-            .flex()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(btn_size)
-                    .h(btn_size)
-                    .rounded(px(radius::SMALL))
-                    .cursor_pointer()
-                    .when(more_fmt_open, |el| {
-                        el.bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                    })
-                    .when(!more_fmt_open, |el| {
-                        el.text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .hover(|style| {
-                                style
-                                    .bg(theme::swatch(palette::SURFACE_HOVER))
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            })
-                    })
-                    .id("notes.editor.fmt.more")
-                    .debug_selector(|| "notes.editor.fmt.more".to_owned())
-                    .tooltip(components::tooltip(strings.fmt_more_hint))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.toggle_picker(PickerKind::NotesFormatMore, more_fmt_count, window, cx);
-                    }))
-                    .child(icons::icon(
-                        Icon::More,
-                        metrics.small_icon_size(),
-                        if more_fmt_open {
-                            theme::swatch(palette::ACCENT_ON_TINT)
-                        } else {
-                            theme::swatch(palette::TEXT_SECONDARY)
-                        },
-                    )),
-            )
-            .children(self.picker_popover(
-                PickerKind::NotesFormatMore,
-                more_fmt_items,
-                move |this, index, window, cx| {
-                    if let Some(&fmt) = more_fmt_actions.get(index)
-                        && let Some(editor) = this.notes_panel.editor.as_ref()
-                    {
-                        let body = editor.body.clone();
-                        body.update(cx, |area, cx| area.apply_markdown_format(fmt, cx));
-                        window.focus(body.read(cx).focus_handle());
-                        cx.notify();
-                    }
-                },
-                cx,
-            ));
-
-        let mono_active = editor.monospace;
-        let mono_button = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .h(btn_size)
-            .min_w(btn_size)
-            .px(metrics.scale(spacing::HALF))
-            .rounded(px(radius::SMALL))
-            .cursor_pointer()
-            .font_family(monospace_family())
-            .text_size(metrics.caption_size())
-            .font_weight(FontWeight::MEDIUM)
-            .id("notes.editor.fmt.mono")
-            .debug_selector(|| "notes.editor.fmt.mono".to_owned())
-            .when(mono_active, |btn| {
-                btn.bg(theme::swatch(palette::ACCENT_TINT))
-                    .border_1()
-                    .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.45))
-                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-            })
-            .when(!mono_active, |btn| {
-                btn.text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .hover(|style| {
-                        style
-                            .bg(theme::swatch(palette::SURFACE_HOVER))
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    })
-            })
-            .tooltip(components::tooltip(strings.fmt_mono_hint))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                if let Some(editor) = this.notes_panel.editor.as_mut() {
-                    editor.monospace = !editor.monospace;
-                    let next = editor.monospace;
-                    let body = editor.body.clone();
-                    body.update(cx, |area, cx| area.set_monospace(next, cx));
-                    cx.notify();
-                }
-            }))
-            .child("M");
-
-        // Always-available Templates picker menu (built-in + custom + save/manage, R5, R8).
-        let mut tpl_items = Vec::new();
-        let mut tpl_actions: Vec<EditorTemplateAction> = Vec::new();
-        for (idx, builtin) in BUILTIN_NOTE_TEMPLATES.iter().enumerate() {
-            let label = builtin_template_label(builtin.id, strings);
-            tpl_items.push(
-                PickerItem::new(format!("notes.editor.tpl_menu.builtin.{idx}"), label)
-                    .group(strings.templates_builtin_group)
-                    .icon(Icon::File),
-            );
-            tpl_actions.push(EditorTemplateAction::Apply {
-                title: label.to_owned(),
-                tags: vec![builtin.tag.to_owned()],
-                body: builtin.body.to_owned(),
-            });
-        }
-        for (idx, custom) in self.notes.templates().iter().enumerate() {
-            tpl_items.push(
-                PickerItem::new(
-                    format!("notes.editor.tpl_menu.custom.{idx}"),
-                    custom.name.clone(),
-                )
-                .group(strings.templates_custom_group)
-                .icon(Icon::Star),
-            );
-            tpl_actions.push(EditorTemplateAction::Apply {
-                title: custom.title_template.clone(),
-                tags: custom.tags.clone(),
-                body: custom.body.clone(),
-            });
-        }
-        tpl_items.push(
-            PickerItem::new("notes.editor.tpl_menu.save_as", strings.template_save_as)
-                .icon(Icon::Plus)
-                .enabled(self.notes.can_write()),
-        );
-        tpl_actions.push(EditorTemplateAction::SaveDraftAsTemplate);
-        tpl_items.push(
-            PickerItem::new("notes.editor.tpl_menu.manage", strings.template_manage)
-                .icon(Icon::Settings),
-        );
-        tpl_actions.push(EditorTemplateAction::Manage);
-        let tpl_count = tpl_items.len();
-        let tpl_open = self.picker_is_open(PickerKind::NotesTemplates);
-
-        let templates_menu_btn = div()
-            .relative()
-            .flex()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(btn_size)
-                    .h(btn_size)
-                    .rounded(px(radius::SMALL))
-                    .cursor_pointer()
-                    .when(tpl_open, |el| {
-                        el.bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                    })
-                    .when(!tpl_open, |el| {
-                        el.text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .hover(|style| {
-                                style
-                                    .bg(theme::swatch(palette::SURFACE_HOVER))
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            })
-                    })
-                    .id("notes.editor.templates.trigger")
-                    .debug_selector(|| "notes.editor.templates.trigger".to_owned())
-                    .tooltip(components::tooltip(strings.starter_templates))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.toggle_picker(PickerKind::NotesTemplates, tpl_count, window, cx);
-                    }))
-                    .child(icons::icon(
-                        Icon::File,
-                        metrics.small_icon_size(),
-                        if tpl_open {
-                            theme::swatch(palette::ACCENT_ON_TINT)
-                        } else {
-                            theme::swatch(palette::TEXT_SECONDARY)
-                        },
-                    )),
-            )
-            .children(self.picker_popover(
-                PickerKind::NotesTemplates,
-                tpl_items,
-                move |this, index, window, cx| match tpl_actions.get(index) {
-                    Some(EditorTemplateAction::Apply { title, tags, body }) => {
-                        this.notes_apply_template_into_editor(title, tags, body, Some(window), cx);
-                    }
-                    Some(EditorTemplateAction::SaveDraftAsTemplate) => {
-                        this.open_note_template_manager(None, true, cx);
-                    }
-                    Some(EditorTemplateAction::Manage) => {
-                        this.open_note_template_manager(None, false, cx);
-                    }
-                    None => {}
-                },
-                cx,
-            ));
-
-        // Insert saved Snippet into editor body (compact icon button, R6, R8).
-        let saved_snippets = self.snippets.snippets();
-        let has_snippets = !saved_snippets.is_empty();
-        let snippet_items: Vec<PickerItem> = saved_snippets
-            .iter()
-            .enumerate()
-            .map(|(idx, snippet)| {
-                let first_line = snippet
-                    .body()
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or("")
-                    .to_owned();
-                PickerItem::new(
-                    format!("notes.editor.snippet.{idx}"),
-                    snippet.name().to_owned(),
-                )
-                .detail(first_line)
-                .icon(Icon::Terminal)
-            })
-            .collect();
-        let snippet_bodies: Vec<String> =
-            saved_snippets.iter().map(|s| s.body().to_owned()).collect();
-        let snippet_count = snippet_items.len();
-        let snippet_open = self.picker_is_open(PickerKind::NotesInsertSnippet);
-        let insert_snippet_btn = div()
-            .relative()
-            .flex()
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(btn_size)
-                    .h(btn_size)
-                    .rounded(px(radius::SMALL))
-                    .when(has_snippets && snippet_open, |el| {
-                        el.cursor_pointer().bg(theme::swatch(palette::ACCENT_TINT))
-                    })
-                    .when(has_snippets && !snippet_open, |el| {
-                        el.cursor_pointer()
-                            .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-                    })
-                    .id("notes.editor.insert_snippet")
-                    .debug_selector(|| "notes.editor.insert_snippet".to_owned())
-                    .tooltip(components::tooltip(if has_snippets {
-                        strings.insert_snippet_hint
-                    } else {
-                        strings.insert_snippet_empty
-                    }))
-                    .when(has_snippets, |btn| {
-                        btn.on_click(cx.listener(move |this, _event, window, cx| {
-                            cx.stop_propagation();
-                            this.toggle_picker(
-                                PickerKind::NotesInsertSnippet,
-                                snippet_count,
-                                window,
-                                cx,
-                            );
-                        }))
-                    })
-                    .child(icons::icon(
-                        Icon::Terminal,
-                        metrics.small_icon_size(),
-                        if !has_snippets {
-                            theme::swatch(palette::DISABLED_TEXT)
-                        } else if snippet_open {
-                            theme::swatch(palette::ACCENT_ON_TINT)
-                        } else {
-                            theme::swatch(palette::TEXT_SECONDARY)
-                        },
-                    )),
-            )
-            .children(self.picker_popover(
-                PickerKind::NotesInsertSnippet,
-                snippet_items,
-                move |this, index, window, cx| {
-                    if let Some(body) = snippet_bodies.get(index) {
-                        this.notes_insert_snippet_into_editor(body, Some(window), cx);
-                    }
-                },
-                cx,
-            ));
-
-        let find_active = self.notes_panel.find_open;
-        let find_btn = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(btn_size)
-            .h(btn_size)
-            .rounded(px(radius::SMALL))
-            .cursor_pointer()
-            .id("notes.editor.find")
-            .debug_selector(|| "notes.editor.find".to_owned())
-            .when(find_active, |btn| {
-                btn.bg(theme::swatch(palette::ACCENT_TINT))
-            })
-            .when(!find_active, |btn| {
-                btn.hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-            })
-            .tooltip(components::tooltip(strings.find_in_note))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                if this.notes_panel.find_open {
-                    this.notes_close_find(cx);
-                } else {
-                    this.notes_open_find(cx);
-                }
-            }))
-            .child(icons::icon(
-                Icon::Search,
-                metrics.small_icon_size(),
-                if find_active {
-                    theme::swatch(palette::ACCENT_ON_TINT)
-                } else {
-                    theme::swatch(palette::TEXT_SECONDARY)
-                },
-            ));
-
-        // Single-row compact symbol/icon ribbon (~30-32px tall, R8).
-        let toolbar = if effective_mode == NoteEditorMode::Preview {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_end()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .w_full()
-                .min_w_0()
-                .px(metrics.scale(spacing::HALF))
-                .py(metrics.scale(spacing::HAIRLINE))
-                .bg(theme::swatch(palette::SURFACE))
-                .border_b_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .debug_selector(|| "notes.editor.toolbar".to_owned())
-                .child(find_btn)
+        let preview_doc = (effective_mode != NoteEditorMode::Edit)
+            .then(|| parse_markdown_cached(editor.body.read(cx).text()));
+        let preview_blocks = preview_doc
+            .as_deref()
+            .map(|blocks| note_blocks_for_display(editor.title.read(cx).text(), blocks))
+            .unwrap_or_default();
+        let preview_count =
+            count_markdown_find_matches(preview_blocks, &self.notes_panel.find_query);
+        let editor_count = if effective_mode == NoteEditorMode::Preview {
+            preview_count
+        } else if self.notes_panel.find_query.is_empty() {
+            0
         } else {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::HALF))
-                .w_full()
-                .min_w_0()
-                .px(metrics.scale(spacing::HALF))
-                .py(metrics.scale(spacing::HAIRLINE))
-                .bg(theme::swatch(palette::SURFACE))
-                .border_b_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .debug_selector(|| "notes.editor.toolbar".to_owned())
-                .child(fmt_symbol_btn(
-                    "notes.editor.fmt.h2",
-                    "H",
-                    false,
-                    FontWeight::SEMIBOLD,
-                    strings.fmt_h2_hint,
-                    MarkdownFormat::H2,
-                    cx,
-                ))
-                .child(fmt_symbol_btn(
-                    "notes.editor.fmt.bold",
-                    "B",
-                    false,
-                    FontWeight::BOLD,
-                    strings.fmt_bold_hint,
-                    MarkdownFormat::Bold,
-                    cx,
-                ))
-                .child(fmt_symbol_btn(
-                    "notes.editor.fmt.code",
-                    "`",
-                    true,
-                    FontWeight::SEMIBOLD,
-                    strings.fmt_code_hint,
-                    MarkdownFormat::InlineCode,
-                    cx,
-                ))
-                .child(fmt_symbol_btn(
-                    "notes.editor.fmt.code_block",
-                    "</>",
-                    true,
-                    FontWeight::MEDIUM,
-                    strings.fmt_code_block_hint,
-                    MarkdownFormat::CodeBlock,
-                    cx,
-                ))
-                .child(fmt_icon_btn(
-                    "notes.editor.fmt.checklist",
-                    Icon::Check,
-                    strings.fmt_checklist_hint,
-                    MarkdownFormat::Checklist,
-                    cx,
-                ))
-                .child(more_fmt_btn)
-                .child(div().flex_1().min_w_0())
-                .child(templates_menu_btn)
-                .child(insert_snippet_btn)
-                .child(find_btn)
-                .child(mono_button)
+            editor
+                .body
+                .read(cx)
+                .find_matches(&self.notes_panel.find_query)
+                .len()
         };
-
         let render_preview = || {
-            let draft_title = editor.title.read(cx).text().to_owned();
-            let draft_body = editor.body.read(cx).text().to_owned();
             let mut pane = div()
                 .id("notes.editor.preview")
                 .debug_selector(|| "notes.editor.preview".to_owned())
@@ -9978,87 +9117,131 @@ impl ShelluneView {
                 .overflow_y_scroll()
                 .track_scroll(&editor.preview_scroll)
                 .track_focus(&self.notes_preview_focus)
-                .p(metrics.scale(spacing::SNUG))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers.number_of_modifiers() == 0
+                        && this.notes_preview_focus.is_focused(window)
+                        && let Some(editor) = this.notes_panel.editor.as_ref()
+                    {
+                        this.notes_scroll_key(&editor.preview_scroll, &event.keystroke.key, cx);
+                    }
+                }))
+                .p(metrics.space(spacing::SNUG))
                 .bg(theme::swatch(palette::CANVAS));
-            if draft_body.trim().is_empty() {
+            if preview_blocks.is_empty() {
                 pane = pane.child(
                     div()
-                        .text_size(metrics.caption_size())
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(metrics.label_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .child(strings.preview_empty),
                 );
             } else {
-                let blocks = note_blocks_for_display(&draft_title, &draft_body);
-                let find_query = (self.notes_panel.find_open
-                    && !self.notes_panel.find_query.is_empty())
-                .then(|| SharedString::from(self.notes_panel.find_query.clone()));
-                let active_find = find_query
-                    .as_ref()
-                    .map(|_| self.notes_panel.find_active_index);
                 let options = MarkdownOptions::new("notes.preview", locale)
-                    .with_selection(self.markdown_selection.clone())
-                    .with_find_query(find_query, active_find);
-                pane = pane.child(render_markdown(&blocks, &options, metrics));
+                    .with_table_actions(Self::table_handler(cx))
+                    .with_copied_key(self.active_copied_feedback())
+                    .with_selection(self.markdown_selection.clone());
+                // In Split the source owns navigation. Do not mark an unrelated
+                // rendered match active if the source also matched hidden syntax.
+                let options = if editor_count == preview_count {
+                    self.notes_markdown_find(options, &editor.preview_scroll, preview_count)
+                } else {
+                    options.with_find_query(Some(self.notes_panel.find_query.clone().into()), None)
+                };
+                pane = pane.child(render_markdown(preview_blocks, &options, metrics).flex_none());
             }
-            pane
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .child(pane)
+                .child(crate::app::scrollbar::bar(
+                    "notes.editor.preview.scrollbar",
+                    editor.preview_scroll.clone(),
+                ))
         };
 
         let body_content: gpui::AnyElement = match effective_mode {
             NoteEditorMode::Edit => editor.body.clone().into_any_element(),
             NoteEditorMode::Preview => render_preview().into_any_element(),
-            NoteEditorMode::Split => {
-                // Keep split live preview scroll position synchronized with the editor's scroll ratio (R5).
-                let body_for_sync = editor.body.clone();
-                let preview_scroll_sync = editor.preview_scroll.clone();
+            NoteEditorMode::Split => div()
+                .debug_selector(|| "notes.editor.split".to_owned())
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(editor.body.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(components::HAIRLINE_WIDTH))
+                        .h_full()
+                        .bg(theme::swatch(palette::BORDER)),
+                )
+                .child(render_preview())
+                .into_any_element(),
+        };
+
+        // New mode geometry is only known after both scroll views have laid out.
+        // A find request will position its own match, ahead of ratio-based syncing.
+        let sync_scroll = (editor.pending_scroll_ratio.get().is_some()
+            || effective_mode == NoteEditorMode::Split)
+            .then(|| {
+                let source = editor.body.clone();
+                let preview = editor.preview_scroll.clone();
+                let pending = editor.pending_scroll_ratio.clone();
                 let last_ratio = editor.last_synced_scroll_ratio.clone();
-                let sync_canvas = gpui::canvas(
-                    move |_bounds, window, cx| {
-                        let ratio = body_for_sync.read(cx).scroll_ratio();
-                        if (ratio - last_ratio.get()).abs() > 0.0005 {
-                            last_ratio.set(ratio);
-                            body_for_sync
-                                .read(cx)
-                                .sync_scroll_handle(&preview_scroll_sync);
-                            window.on_next_frame(|window, _cx| window.refresh());
+                gpui::canvas(
+                    move |_, window, cx| {
+                        let body = source.read(cx);
+                        let restore = pending.take();
+                        if let Some(ratio) = restore {
+                            let target = if effective_mode == NoteEditorMode::Preview {
+                                &preview
+                            } else {
+                                body.scroll_handle()
+                            };
+                            let y = -(target.max_offset().height * ratio);
+                            target.set_offset(gpui::point(target.offset().x, y));
                         }
+                        let ratio = body.scroll_ratio();
+                        if effective_mode == NoteEditorMode::Split
+                            && (restore.is_some() || (ratio - last_ratio.get()).abs() > 0.0005)
+                        {
+                            last_ratio.set(ratio);
+                            body.sync_scroll_handle(&preview);
+                        } else if restore.is_none() {
+                            return;
+                        }
+                        window.on_next_frame(|window, _| window.refresh());
                     },
-                    |_bounds, (), _window, _cx| {},
+                    |_, (), _, _| {},
                 )
                 .absolute()
-                .size_0();
-                div()
-                    .debug_selector(|| "notes.editor.split".to_owned())
-                    .relative()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(editor.body.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(components::HAIRLINE_WIDTH))
-                            .h_full()
-                            .bg(theme::swatch(palette::BORDER)),
-                    )
-                    .child(render_preview())
-                    .child(sync_canvas)
-                    .into_any_element()
-            }
-        };
+                .size_0()
+            });
 
         // Unified editor card (frameless in full-screen document canvas, bordered in modal/side panel).
         let body_invalid = editor.body_problem.is_some();
-        let show_starter_templates = editor.id.is_none()
+        let show_starter_templates = frameless_workspace
+            && !self.notes_panel.find_open
+            && editor.id.is_none()
             && editor.title.read(cx).text().trim().is_empty()
             && editor.body.read(cx).text().trim().is_empty()
             && effective_mode != NoteEditorMode::Preview;
@@ -10131,33 +9314,14 @@ impl ShelluneView {
         });
 
         let editor_find_bar = self.notes_panel.find_open.then(|| {
-            let total = if self.notes_panel.find_query.is_empty() {
-                0
-            } else if effective_mode == NoteEditorMode::Preview {
-                let draft_title = editor.title.read(cx).text().to_owned();
-                let draft_body = editor.body.read(cx).text().to_owned();
-                let blocks = note_blocks_for_display(&draft_title, &draft_body);
-                count_markdown_find_matches(&blocks, &self.notes_panel.find_query)
-            } else {
-                editor
-                    .body
-                    .read(cx)
-                    .find_matches(&self.notes_panel.find_query)
-                    .len()
-            };
-            div()
-                .flex_none()
-                .w_full()
-                .min_w_0()
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HAIRLINE))
+            self.notes_find_bar(editor_count, cx)
+                .px(metrics.space(spacing::HALF))
                 .border_b_1()
-                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-                .bg(theme::swatch(palette::SURFACE))
-                .child(self.notes_find_bar(total, cx))
+                .border_color(theme::swatch(palette::BORDER))
         });
 
         let body_card = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -10181,10 +9345,11 @@ impl ShelluneView {
                 }
             })
             .overflow_hidden()
-            .child(toolbar)
+            .children(toolbar)
             .children(editor_find_bar)
             .children(starter_bar)
-            .child(body_content);
+            .child(body_content)
+            .children(sync_scroll);
 
         let body = div()
             .debug_selector(|| "notes.editor.body".to_owned())
@@ -10212,7 +9377,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::HALF))
+            .gap(metrics.space(spacing::NARROW))
             .debug_selector(|| "notes.editor".to_owned())
             .map(|column| match height {
                 Some(height) => column.flex_none().h(height),
@@ -10262,6 +9427,9 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.notes_nav_drawer_open(self.viewport_width) {
+            return;
+        }
         let modifiers = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         if key == "f" && modifiers.number_of_modifiers() == 1 && modifiers.secondary() {
@@ -10274,7 +9442,7 @@ impl ShelluneView {
             && modifiers.secondary()
         {
             cx.stop_propagation();
-            self.save_note_editor(cx);
+            self.save_note_editor(window, cx);
             return;
         }
         if modifiers.number_of_modifiers() == 1 && modifiers.secondary() {
@@ -10304,7 +9472,8 @@ impl ShelluneView {
             && editor
                 .id
                 .and_then(|id| self.notes.get(id))
-                .is_some_and(|note| editor.library == Some(EditorSnapshot::of_note(note)))
+                .zip(editor.library.as_ref())
+                .is_some_and(|(note, base)| base.matches_note(note))
     }
 
     /// Under the editor: a refused save, the question before the draft is dropped,
@@ -10319,15 +9488,23 @@ impl ShelluneView {
         };
         let saved = self.notes_editor_saved(editor, cx);
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let can_revert = self
-            .notes_revert_snapshot
-            .as_ref()
-            .is_some_and(|(snap_id, initial)| {
-                *snap_id == editor.id && editor.snapshot(cx) != *initial
-            });
+        let changed_elsewhere = self.note_changed_elsewhere(editor).is_some();
+        let can_revert = self.notes.can_write()
+            && !changed_elsewhere
+            && !editor.removed_elsewhere
+            && self
+                .notes_revert_snapshot
+                .as_ref()
+                .is_some_and(|(snap_id, initial)| {
+                    *snap_id == editor.id && editor.differs_from(initial, cx)
+                });
         let (status_label, status_tone_token) = match self.notes_autosave_status {
+            _ if changed_elsewhere || editor.removed_elsewhere => {
+                (wb.runbook_draft_local, palette::WARNING)
+            }
             NotesAutoSaveStatus::Saving => (wb.runbook_saving_draft, palette::TEXT_MUTED),
-            NotesAutoSaveStatus::Saved => (wb.runbook_auto_saved, palette::TEXT_MUTED),
+            NotesAutoSaveStatus::Saved if saved => (wb.runbook_auto_saved, palette::TEXT_MUTED),
+            NotesAutoSaveStatus::Saved => (strings.state_unsaved, palette::WARNING),
             NotesAutoSaveStatus::Draft => (wb.runbook_draft_local, palette::WARNING),
             NotesAutoSaveStatus::Idle => {
                 if saved {
@@ -10340,6 +9517,14 @@ impl ShelluneView {
         let body_chars = editor.body.read(cx).text().chars().count();
         let near_limit = body_chars >= MAX_NOTE_BODY_CHARS.saturating_mul(85) / 100;
         let over_limit = body_chars > MAX_NOTE_BODY_CHARS;
+        let count_text = copy::fill(
+            strings.body_chars_count,
+            &[
+                ("count", &body_chars.to_string()),
+                ("max", &MAX_NOTE_BODY_CHARS.to_string()),
+            ],
+        );
+        let show_count = near_limit || body_chars > 0 && !self.notes_side_panel_drawn();
         let actions = div()
             .flex()
             .flex_wrap()
@@ -10361,6 +9546,10 @@ impl ShelluneView {
                     .text_color(theme::swatch(status_tone_token))
                     .child(
                         div()
+                            .id("notes.editor.autosave_status")
+                            .when(!show_count, |label| {
+                                label.tooltip(components::tooltip(count_text.clone()))
+                            })
                             .debug_selector(|| "notes.editor.autosave_status".to_owned())
                             .child(status_label),
                     ),
@@ -10375,14 +9564,7 @@ impl ShelluneView {
                         })),
                 )
             })
-            .when(body_chars > 0, |row| {
-                let count_text = copy::fill(
-                    strings.body_chars_count,
-                    &[
-                        ("count", &body_chars.to_string()),
-                        ("max", &MAX_NOTE_BODY_CHARS.to_string()),
-                    ],
-                );
+            .when(show_count, |row| {
                 row.child(
                     div()
                         .flex_none()
@@ -10421,8 +9603,8 @@ impl ShelluneView {
                                 "{} ({save_keys})",
                                 strings.save
                             )))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.save_note_editor(cx);
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.save_note_editor(window, cx);
                             })),
                     ),
             );
@@ -10435,6 +9617,7 @@ impl ShelluneView {
             components::banner(Tone::Warning, metrics)
                 .debug_selector(|| "notes.discard_confirm_bar".to_owned())
                 .on_key_down(cx.listener(Self::notes_question_tab_key))
+                .px(metrics.space(spacing::NARROW))
                 // One row when the text keeps a readable width beside the buttons, else
                 // the buttons go under it.
                 .flex_row()
@@ -10454,12 +9637,11 @@ impl ShelluneView {
                     div()
                         .flex()
                         .flex_none()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::HALF))
                         .children(self.notes_question_buttons(editor, NoteQuestion::Leave, cx)),
                 )
         });
 
-        let changed_elsewhere = self.note_changed_elsewhere(editor).is_some();
         let asks_overwrite = self.notes_question() == Some(NoteQuestion::Overwrite);
         // A short panel has no room for a notice beside the question of leaving.
         let notice = if editor.confirm_leave.is_some() {
@@ -10520,24 +9702,29 @@ impl ShelluneView {
             // With the keyboard on Save, Cancel or the question's buttons, the save
             // shortcut still saves: in the dialog this footer is outside the editor.
             .capture_key_down(cx.listener(Self::notes_save_shortcut))
-            .when_some(editor.problem.as_ref(), |col, problem| {
-                col.child(
-                    components::banner(Tone::Danger, metrics)
-                        .debug_selector(|| "notes.editor.problem".to_owned())
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .whitespace_normal()
-                                .child(SharedString::from(problem.clone())),
-                        ),
-                )
-            })
+            .when_some(
+                editor
+                    .problem
+                    .as_ref()
+                    .filter(|_| editor.confirm_leave.is_none() && !asks_overwrite),
+                |col, problem| {
+                    col.child(
+                        components::banner(Tone::Danger, metrics)
+                            .debug_selector(|| "notes.editor.problem".to_owned())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(metrics.caption_size())
+                                    .whitespace_normal()
+                                    .child(SharedString::from(problem.clone())),
+                            ),
+                    )
+                },
+            )
             .children(notice)
-            .children(leave_question)
-            // The question's buttons stand in for Cancel and Save, so a short panel holds it.
-            .map(|footer| match overwrite_question {
+            // A single action row keeps focus and shortcuts on the visible question.
+            .map(|footer| match leave_question.or(overwrite_question) {
                 Some(question) => footer.child(question),
                 None => footer.child(actions),
             })
@@ -10569,7 +9756,18 @@ impl ShelluneView {
                 self.notes_panel.selected = Some(id);
                 self.open_edit_note(id, cx);
             }
-            State::Empty | State::Browse => {}
+            State::Empty => {}
+            State::Browse => {
+                // Exercise the normal reading surface independently of the dangling fixture.
+                self.notes_panel.selected = self
+                    .notes
+                    .notes()
+                    .iter()
+                    .filter(|note| !self.note_is_dangling(note))
+                    .max_by_key(|note| note.code_blocks().len())
+                    .map(Note::id);
+                cx.notify();
+            }
             State::Edit | State::Dirty => {
                 let id = self
                     .notes
@@ -10582,7 +9780,7 @@ impl ShelluneView {
                     if let Some(editor) = self.notes_panel.editor.as_ref() {
                         editor.body.update(cx, |body, cx| {
                             let changed =
-                                format!("{}\n\nUnsaved capture-only addition.", body.text());
+                                format!("{}\n\n- [ ] Record the deployment time.", body.text());
                             body.replace_all(&changed, cx);
                         });
                     }
@@ -11067,7 +10265,7 @@ impl ShelluneView {
         problem: &NoteProblem,
         cx: &mut Context<Self>,
     ) {
-        self.apply_note_problem(problem, cx);
+        let _ = self.apply_note_problem(problem, cx);
     }
 }
 
@@ -11120,31 +10318,18 @@ fn normalized_heading_key(text: &str) -> String {
         .to_lowercase()
 }
 
-/// Omits a leading `# H1` block when its plain text matches `title` (trimmed, case-insensitive, R6).
-///
-/// Code block indices (`MdBlock::Code(block).index`) and task line numbers (`task_line`) are
-/// stored on each block independently, so removing a leading heading never disturbs them.
-fn strip_duplicate_leading_h1(title: &str, mut blocks: Vec<MdBlock>) -> Vec<MdBlock> {
-    let title_key = normalized_heading_key(title);
-    if title_key.is_empty() {
-        return blocks;
+/// Suppress only a leading H1 identical to the note title. All remaining task
+/// line numbers and code block indices refer to the original Markdown source.
+fn note_blocks_for_display<'a>(title: &str, blocks: &'a [MdBlock]) -> &'a [MdBlock] {
+    if let [MdBlock::Heading { level: 1, inlines }, rest @ ..] = blocks
+        && !title.trim().is_empty()
+        && normalized_heading_key(&inlines.iter().map(MdInline::plain_text).collect::<String>())
+            == normalized_heading_key(title)
+    {
+        rest
+    } else {
+        blocks
     }
-    let duplicate = matches!(
-        blocks.first(),
-        Some(MdBlock::Heading { level: 1, inlines })
-            if normalized_heading_key(
-                &inlines.iter().map(MdInline::plain_text).collect::<String>(),
-            ) == title_key
-    );
-    if duplicate {
-        blocks.remove(0);
-    }
-    blocks
-}
-
-/// Parses `body` into Markdown blocks with any duplicate leading `# H1` matching `title` removed.
-fn note_blocks_for_display(title: &str, body: &str) -> Vec<MdBlock> {
-    strip_duplicate_leading_h1(title, parse_markdown(body))
 }
 
 /// Action dispatched from the editor's Templates menu (R5).
@@ -11168,17 +10353,6 @@ enum SideFilterPick {
     Tag(String),
 }
 
-/// What a row of the More menu of a note on the side panel's own page does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SideDetailAction {
-    Pin,
-    CopyMarkdown,
-    Duplicate,
-    Export,
-    ResetTasks,
-    Delete,
-}
-
 /// How the list and the open note share the space they are drawn in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotesFit {
@@ -11196,7 +10370,8 @@ enum NotesFit {
 /// Markdown marks (suppressing a leading `# H1` that repeats `title`), or the first
 /// line of its first code block when it has no text (R6).
 fn note_excerpt(title: &str, body: &str) -> Option<String> {
-    let blocks = note_blocks_for_display(title, body);
+    let parsed = parse_markdown_cached(body);
+    let blocks = note_blocks_for_display(title, &parsed);
     let text = blocks
         .iter()
         .find_map(|block| {
@@ -11318,7 +10493,8 @@ mod tests {
             100,
         )
         .expect("valid note");
-        let blocks = note_blocks_for_display(note.title(), note.body());
+        let parsed = shellune_core::parse_markdown(note.body());
+        let blocks = note_blocks_for_display(note.title(), &parsed);
         assert_eq!(blocks.len(), 2, "leading duplicate H1 is omitted");
 
         let exported = format_note_markdown(&note);

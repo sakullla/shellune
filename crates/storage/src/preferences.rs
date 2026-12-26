@@ -55,7 +55,7 @@ pub const MIN_HISTORY_SUGGEST_MAX_LEN: u16 = 16;
 /// Maximum configurable upper bound for history suggestion length filtering (R5).
 pub const MAX_HISTORY_SUGGEST_MAX_LEN: u16 = 2_048;
 /// Default collapsible bottom drawer height in logical pixels (R3).
-pub const DEFAULT_BOTTOM_DRAWER_HEIGHT: f32 = 220.0;
+pub const DEFAULT_BOTTOM_DRAWER_HEIGHT: f32 = 280.0;
 /// Minimum allowed collapsible bottom drawer height in logical pixels (R3).
 pub const MIN_BOTTOM_DRAWER_HEIGHT: f32 = 120.0;
 /// Maximum allowed collapsible bottom drawer height in logical pixels (R3).
@@ -726,7 +726,7 @@ impl Preferences {
     }
 
     /// Effective collapsible bottom drawer height, clamped to
-    /// `MIN_BOTTOM_DRAWER_HEIGHT..=MAX_BOTTOM_DRAWER_HEIGHT` (defaults to `220.0`, R3).
+    /// `MIN_BOTTOM_DRAWER_HEIGHT..=MAX_BOTTOM_DRAWER_HEIGHT` (defaults to [`DEFAULT_BOTTOM_DRAWER_HEIGHT`], R3).
     #[must_use]
     pub fn bottom_drawer_height(&self) -> f32 {
         match self.bottom_drawer_height {

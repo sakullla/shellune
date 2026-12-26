@@ -308,6 +308,12 @@ impl TextArea {
         self.edit(cx, |model| apply_markdown_format_to_model(model, format));
     }
 
+    /// Include this particular editor when walking the controls around it.
+    /// Other multi-line editors continue to manage their own keyboard order.
+    pub fn set_tab_stop(&mut self, enabled: bool) {
+        self.focus = self.focus.clone().tab_stop(enabled);
+    }
+
     /// Installs a Shift+Tab handler so keyboard focus can leave the multi-line editor.
     #[allow(dead_code)]
     pub fn on_tab(&mut self, tab: impl Fn(bool, &mut Window, &mut App) -> bool + 'static) {
@@ -325,6 +331,12 @@ impl TextArea {
         self.model.text()
     }
 
+    /// Whether an input method is still editing a candidate at the caret.
+    #[must_use]
+    pub(crate) fn is_composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     /// The handle that holds the keyboard while the area is being typed in.
     #[must_use]
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -335,6 +347,33 @@ impl TextArea {
     #[must_use]
     pub fn has_selection(&self) -> bool {
         !self.model.selection().is_empty()
+    }
+
+    /// Text eligible for completion before a single caret at a token boundary.
+    /// Do not consume a selection, an IME candidate, or the middle of a word.
+    pub(crate) fn completion_prefix(&self) -> Option<&str> {
+        if self.has_selection() || self.is_composing() {
+            return None;
+        }
+        let (before, after) = self.text().split_at(self.model.caret());
+        (after.is_empty() || after.starts_with(char::is_whitespace)).then_some(before)
+    }
+
+    /// Complete the text before the caret, leaving later lines and the caret in place.
+    pub(crate) fn replace_prefix(&mut self, prefix: &str, cx: &mut Context<Self>) {
+        self.edit(cx, |model| {
+            let caret = model.caret();
+            model.move_to(0);
+            model.select_to(caret);
+            model.insert(prefix);
+        });
+    }
+
+    /// Start reading an existing document at its first line when opening the editor.
+    pub fn move_to_start(&mut self) {
+        self.model.move_to(0);
+        self.goal_x = None;
+        self.reveal = true;
     }
 
     /// Replaces everything, with the caret at the end.
@@ -488,7 +527,9 @@ impl TextArea {
     /// Clears any active in-text find highlight (R5).
     #[allow(dead_code)]
     pub fn clear_find(&mut self, cx: &mut Context<Self>) {
-        if self.find_query.take().is_some() || self.find_active.take().is_some() {
+        let query = self.find_query.take();
+        let active = self.find_active.take();
+        if query.is_some() || active.is_some() {
             cx.notify();
         }
     }
@@ -636,6 +677,15 @@ impl TextArea {
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_composing()
+            && matches!(
+                event.keystroke.key.as_str(),
+                "enter" | "up" | "down" | "escape" | "tab"
+            )
+        {
+            cx.stop_propagation();
+            return;
+        }
         let modifiers = &event.keystroke.modifiers;
         let mac = Platform::current() == Platform::MacOs;
         let command = if mac {
@@ -1434,6 +1484,9 @@ impl Render for TextArea {
             }))
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .track_focus(&self.focus)
+            .when(self.is_composing(), |area| {
+                area.key_context(crate::app::text_field::IME_CONTEXT)
+            })
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -2241,6 +2294,13 @@ mod tests {
             assert_eq!(area.find_next("alpha", false, cx), Some((1, 2)));
             area.clear_find(cx);
             assert_eq!(area.find_query, None);
+            assert_eq!(area.find_active, None);
+            assert_eq!(area.set_find_query(Some("beta"), cx), 1);
+            assert_eq!(
+                area.find_active, None,
+                "a new query has no previous active hit"
+            );
+            assert_eq!(area.model.selected_text(), Some("ALPHA"));
         });
     }
 }

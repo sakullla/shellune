@@ -27,19 +27,23 @@ use shellune_core::{AiProviderConfig, AiProviderId, HostId, SecretString};
 use shellune_storage::{
     ApplyMode, ApplyOutcome, ApplyPlan, Change, ExportOptions, ExportOutcome, HostReference,
     KdfParams, KeySource, LocalData, LocalState, PassphrasePurpose, Platform as DataPlatform,
-    PlatformField, PortableError, SecretBundle, ShelluneData, SnippetStore, UnsealSource,
-    VaultContent, VaultStore,
+    PlatformField, PortableError, SecretBundle, ShelluneData, UnsealSource, VaultContent,
+    VaultStore,
 };
 
 use super::ShelluneView;
 use super::security::SecurityPending;
-use super::shell::ModalContent;
+use super::shell::{ModalBehaviour, ModalContent};
+
+mod controls;
+mod export;
+mod import;
 use crate::app::components::{self, Variant};
 use crate::app::copy::{self, BackupStrings};
 use crate::app::icons::Icon;
-use crate::app::snippets::SnippetLibrary;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, spacing};
+use controls::{Contents, Controls};
 
 /// The dialog of the backup flow that is open, when one is.
 pub(super) enum BackupDialog {
@@ -52,10 +56,8 @@ pub(super) enum BackupDialog {
 /// The export dialog: whether the passwords go along, their passphrase, and what the last
 /// export did.
 pub(super) struct ExportDialog {
-    include_secrets: bool,
-    /// The whole vault travels: keys, passwords, metadata, references and
-    /// trust, as an encrypted block of a version 2 document (R9).
-    include_vault: bool,
+    contents: Contents,
+    controls: Controls,
     passphrase: Entity<TextField>,
     confirm: Entity<TextField>,
     /// The sync passphrase of the vault export, typed only when no sync
@@ -87,6 +89,7 @@ struct ExportReport {
 
 /// The import dialog: the file and how far reading it got.
 pub(super) struct ImportDialog {
+    controls: Controls,
     path: PathBuf,
     stage: ImportStage,
 }
@@ -555,9 +558,6 @@ fn missing_keys(document: &ShelluneData, plan: &ApplyPlan) -> Vec<MissingKey> {
         .collect()
 }
 
-// A checkbox with its label is the shared component.
-use crate::app::components::checkbox;
-
 impl ShelluneView {
     /// The backup strings of the language on screen.
     fn backup_strings(&self) -> &'static BackupStrings {
@@ -593,29 +593,41 @@ impl ShelluneView {
         let confirm = self.passphrase_field(strings.passphrase_confirm, cx);
         let vault_passphrase = self.passphrase_field(strings.export_vault_passphrase, cx);
         let vault_confirm = self.passphrase_field(strings.export_vault_confirm, cx);
-        TextField::wire_tab_ring(&[passphrase.clone(), confirm.clone()], cx);
-        TextField::wire_tab_ring(&[vault_passphrase.clone(), vault_confirm.clone()], cx);
-        let view = cx.entity().downgrade();
-        for field in [
-            passphrase.clone(),
-            confirm.clone(),
-            vault_passphrase.clone(),
-            vault_confirm.clone(),
-        ] {
-            let view = view.clone();
-            field.update(cx, |field, _cx| {
-                field.on_submit(move |_text, _window, app| {
-                    view.update(app, |view, cx| {
-                        view.choose_backup_export_path(cx);
-                        false
-                    })
-                    .unwrap_or(false)
+        let controls = Controls::new(cx);
+        for (first, second) in [(&passphrase, &confirm), (&vault_passphrase, &vault_confirm)] {
+            let next = second.read(cx).focus_handle().clone();
+            first.update(cx, |field, _| {
+                field.on_submit(move |_, window, _| {
+                    window.focus(&next);
+                    false
+                });
+            });
+            let owner = cx.entity().downgrade();
+            let id = second.entity_id();
+            second.update(cx, |field, _| {
+                field.on_submit(move |_, window, app| {
+                    let owner = owner.clone();
+                    window.defer(app, move |_, app| {
+                        let _ = owner.update(app, |view, cx| {
+                            if let Some(BackupDialog::Export(dialog)) = view.backup.as_ref()
+                                && match dialog.contents {
+                                    Contents::Data => false,
+                                    Contents::Passwords => dialog.confirm.entity_id() == id,
+                                    Contents::Vault => dialog.vault_confirm.entity_id() == id,
+                                }
+                            {
+                                view.choose_backup_export_path(cx);
+                            }
+                        });
+                    });
+                    false
                 });
             });
         }
+        self.field_focus_pending = Some(controls.choice.clone());
         self.backup = Some(BackupDialog::Export(ExportDialog {
-            include_secrets: false,
-            include_vault: false,
+            contents: Contents::Data,
+            controls,
             passphrase,
             confirm,
             vault_passphrase,
@@ -628,50 +640,12 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Turns the passwords on or off for the next export.
-    pub(super) fn toggle_backup_secrets(&mut self, cx: &mut Context<Self>) {
-        if let Some(BackupDialog::Export(dialog)) = self.backup.as_mut() {
-            dialog.include_secrets = !dialog.include_secrets;
-            // A document carries either the version 1 password block or the
-            // version 2 vault, never both; the vault is the whole backup, so
-            // choosing it puts the old block away (R9).
-            if dialog.include_secrets {
-                dialog.include_vault = false;
-            }
-            dialog.failure = None;
-            // The first field the dialog now asks for takes the keyboard.
-            if dialog.include_secrets {
-                self.field_focus_pending = Some(dialog.passphrase.read(cx).focus_handle().clone());
-            }
-            cx.notify();
-        }
-    }
-
-    /// Turns the vault on or off for the next export: the whole of it -
-    /// keys, passwords, metadata, references and trust - sealed under the
-    /// sync passphrase (R9).
-    pub(super) fn toggle_backup_vault(&mut self, cx: &mut Context<Self>) {
-        let saved = self.saved_sync_passphrase().is_some();
-        if let Some(BackupDialog::Export(dialog)) = self.backup.as_mut() {
-            dialog.include_vault = !dialog.include_vault;
-            if dialog.include_vault {
-                dialog.include_secrets = false;
-                if !saved {
-                    self.field_focus_pending =
-                        Some(dialog.vault_passphrase.read(cx).focus_handle().clone());
-                }
-            }
-            dialog.failure = None;
-            cx.notify();
-        }
-    }
-
     /// Why the export cannot start yet, when it cannot: the passwords need a passphrase,
     /// typed the same way twice; the vault needs a non-empty sync passphrase, which the
     /// saved one already satisfies (R9).
     fn export_refusal(&self, dialog: &ExportDialog, cx: &App) -> Option<&'static str> {
         let strings = self.backup_strings();
-        if dialog.include_vault {
+        if dialog.contents == Contents::Vault {
             if self.saved_sync_passphrase().is_some() {
                 return None;
             }
@@ -684,7 +658,7 @@ impl ShelluneView {
             }
             return None;
         }
-        if !dialog.include_secrets {
+        if dialog.contents != Contents::Passwords {
             return None;
         }
         let first = dialog.passphrase.read(cx).text();
@@ -702,18 +676,19 @@ impl ShelluneView {
     pub(super) fn choose_backup_export_path(&mut self, cx: &mut Context<Self>) {
         let refusal_fields = match self.backup.as_ref() {
             Some(BackupDialog::Export(dialog)) => {
-                if dialog.choosing || dialog.running {
+                if dialog.choosing || dialog.running || dialog.report.is_some() {
                     return;
                 }
                 if self.export_refusal(dialog, cx).is_some() {
-                    if dialog.include_vault && self.saved_sync_passphrase().is_none() {
+                    if dialog.contents == Contents::Vault && self.saved_sync_passphrase().is_none()
+                    {
                         let empty = dialog.vault_passphrase.read(cx).text().trim().is_empty();
                         Some((
                             dialog.vault_passphrase.clone(),
                             dialog.vault_confirm.clone(),
                             empty,
                         ))
-                    } else if dialog.include_secrets {
+                    } else if dialog.contents == Contents::Passwords {
                         let empty = dialog.passphrase.read(cx).text().trim().is_empty();
                         Some((dialog.passphrase.clone(), dialog.confirm.clone(), empty))
                     } else {
@@ -728,6 +703,9 @@ impl ShelluneView {
         if let Some((first, second, empty)) = refusal_fields {
             first.update(cx, |f, cx| f.set_invalid(empty, cx));
             second.update(cx, |f, cx| f.set_invalid(!empty, cx));
+            let invalid = if empty { first } else { second };
+            self.field_focus_pending = Some(invalid.read(cx).focus_handle().clone());
+            invalid.update(cx, |field, cx| field.select_all(cx));
             cx.notify();
             return;
         }
@@ -738,7 +716,7 @@ impl ShelluneView {
         // file behind (R3, R9, P1-1). The grant is one passage: the resumed
         // chooser does not ask for the pass it just got.
         let carries_vault = self.backup.as_ref().is_some_and(
-            |dialog| matches!(dialog, BackupDialog::Export(dialog) if dialog.include_vault),
+            |dialog| matches!(dialog, BackupDialog::Export(dialog) if dialog.contents == Contents::Vault),
         );
         if carries_vault
             && !self.security.operation_granted
@@ -752,7 +730,7 @@ impl ShelluneView {
         // unlock first, and one still opening is waited for (R4).
         let seals_passwords = self.backup.as_ref().is_some_and(|dialog| {
             matches!(dialog, BackupDialog::Export(dialog)
-                if dialog.include_secrets && !dialog.include_vault)
+                if dialog.contents == Contents::Passwords)
         });
         if seals_passwords && self.security_wait_for_vault(SecurityPending::BackupSecretsExport, cx)
         {
@@ -761,9 +739,11 @@ impl ShelluneView {
         if seals_passwords && self.vault_open_for(SecurityPending::BackupSecretsExport, cx) {
             return;
         }
-        if let Some(BackupDialog::Export(dialog)) = self.backup.as_mut() {
-            dialog.choosing = true;
-        }
+        let Some(BackupDialog::Export(dialog)) = self.backup.as_mut() else {
+            return;
+        };
+        let owner = dialog.passphrase.entity_id();
+        dialog.choosing = true;
         let directory = shellune_storage::home_directory().unwrap_or_else(|| PathBuf::from("."));
         let name = default_backup_name(crate::app::remote::now_unix());
         let answer = cx.prompt_for_new_path(&directory, Some(&name));
@@ -773,9 +753,13 @@ impl ShelluneView {
                 _ => None,
             };
             let _ = this.update(cx, |view, cx| {
-                if let Some(BackupDialog::Export(dialog)) = view.backup.as_mut() {
-                    dialog.choosing = false;
+                let Some(BackupDialog::Export(dialog)) = view.backup.as_mut() else {
+                    return;
+                };
+                if dialog.passphrase.entity_id() != owner || !dialog.choosing {
+                    return;
                 }
+                dialog.choosing = false;
                 match chosen {
                     Some(path) => view.export_backup_to(path, cx),
                     None => cx.notify(),
@@ -795,16 +779,16 @@ impl ShelluneView {
         let Some(BackupDialog::Export(dialog)) = self.backup.as_ref() else {
             return;
         };
-        if dialog.running || self.export_refusal(dialog, cx).is_some() {
+        if dialog.running || dialog.report.is_some() || self.export_refusal(dialog, cx).is_some() {
             return;
         }
-        let passphrase = dialog
-            .include_secrets
+        let owner = dialog.passphrase.entity_id();
+        let passphrase = (dialog.contents == Contents::Passwords)
             .then(|| dialog.passphrase.read(cx).text().to_owned());
         // The vault is sealed under the sync passphrase: the saved one when
         // there is one, otherwise the one being set here, which becomes the
         // saved one - a user sets this secret once, not per device (R9).
-        let vault_passphrase = if dialog.include_vault {
+        let vault_passphrase = if dialog.contents == Contents::Vault {
             match self.saved_sync_passphrase() {
                 Some(saved) => Some((saved, false)),
                 None => Some((
@@ -883,6 +867,9 @@ impl ShelluneView {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |view, cx| {
+                if !matches!(&view.backup, Some(BackupDialog::Export(dialog)) if dialog.passphrase.entity_id() == owner && dialog.running) {
+                    return;
+                }
                 view.finish_backup_export(
                     path,
                     with_secrets,
@@ -924,6 +911,8 @@ impl ShelluneView {
                 let unreadable = outcome.secrets_unreadable.iter().map(name).collect();
                 let missing = outcome.secrets_missing.iter().map(name).collect();
                 dialog.failure = None;
+                self.field_focus_pending = Some(dialog.controls.primary.clone());
+                dialog.controls.scroll.set_offset(gpui::Point::default());
                 dialog.report = Some(ExportReport {
                     path: path.clone(),
                     secrets: with_secrets.then_some(outcome.secrets_included.len()),
@@ -1002,22 +991,12 @@ impl ShelluneView {
     /// encrypted vault of a version 2 one), or showing the preview.
     pub(super) fn read_backup(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let strings = self.backup_strings();
+        let controls = Controls::new(cx);
         let stage = match ShelluneData::read(&path) {
             Err(error) => ImportStage::Refused(backup_error_text(&error, strings)),
             Ok(document) if document.has_secrets() => {
                 let field = self.passphrase_field(strings.passphrase, cx);
-                let view = cx.entity().downgrade();
-                field.update(cx, |field, _cx| {
-                    field.on_submit(move |_text, _window, app| {
-                        view.update(app, |view, cx| {
-                            view.unlock_backup(cx);
-                            false
-                        })
-                        .unwrap_or(false)
-                    });
-                });
-                // The passphrase is the one thing this step asks for.
-                self.field_focus_pending = Some(field.read(cx).focus_handle().clone());
+                self.backup_unlock_on_enter(&field, cx);
                 ImportStage::Locked {
                     document: Box::new(document),
                     field,
@@ -1030,17 +1009,7 @@ impl ShelluneView {
                 // nothing else; the vault cannot even be counted before it
                 // opens (R9).
                 let field = self.passphrase_field(strings.export_vault_passphrase, cx);
-                let view = cx.entity().downgrade();
-                field.update(cx, |field, _cx| {
-                    field.on_submit(move |_text, _window, app| {
-                        view.update(app, |view, cx| {
-                            view.unlock_backup_vault(cx);
-                            false
-                        })
-                        .unwrap_or(false)
-                    });
-                });
-                self.field_focus_pending = Some(field.read(cx).focus_handle().clone());
+                self.backup_unlock_on_enter(&field, cx);
                 ImportStage::VaultLocked {
                     document: Box::new(document),
                     field,
@@ -1050,8 +1019,40 @@ impl ShelluneView {
             }
             Ok(document) => self.plan_backup(document, Secrets::NotInFile, None, ApplyMode::Merge),
         };
-        self.backup = Some(BackupDialog::Import(ImportDialog { path, stage }));
+        self.backup = Some(BackupDialog::Import(ImportDialog {
+            path,
+            controls,
+            stage,
+        }));
+        self.field_focus_pending = self.backup_focus(cx);
         cx.notify();
+    }
+
+    fn backup_unlock_on_enter(&self, field: &Entity<TextField>, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let id = field.entity_id();
+        field.update(cx, |field, _| {
+            field.on_submit(move |_, window, app| {
+                let view = view.clone();
+                window.defer(app, move |_, app| {
+                    let _ = view.update(app, |view, cx| {
+                        let Some(BackupDialog::Import(dialog)) = view.backup.as_ref() else {
+                            return;
+                        };
+                        match &dialog.stage {
+                            ImportStage::Locked { field, .. } if field.entity_id() == id => {
+                                view.unlock_backup(cx)
+                            }
+                            ImportStage::VaultLocked { field, .. } if field.entity_id() == id => {
+                                view.unlock_backup_vault(cx)
+                            }
+                            _ => {}
+                        }
+                    });
+                });
+                false
+            });
+        });
     }
 
     /// Plans applying a document to the data as it is on disk now.
@@ -1147,6 +1148,7 @@ impl ShelluneView {
         }
         *running = true;
         *problem = None;
+        let owner = field.entity_id();
         let document = (**document).clone();
         let secret = SecretString::new(typed);
         let open_with = secret.clone();
@@ -1164,7 +1166,7 @@ impl ShelluneView {
         cx.spawn(async move |this, cx| {
             let (document, opened, secret) = work.await;
             let _ = this.update(cx, |view, cx| {
-                view.finish_backup_vault_unlock(document, opened, secret, cx)
+                view.finish_backup_vault_unlock(owner, document, opened, secret, cx)
             });
         })
         .detach();
@@ -1176,6 +1178,7 @@ impl ShelluneView {
     /// refused nothing, and nothing has been written (R9).
     fn finish_backup_vault_unlock(
         &mut self,
+        owner: gpui::EntityId,
         document: ShelluneData,
         opened: Option<VaultContent>,
         passphrase: SecretString,
@@ -1185,9 +1188,9 @@ impl ShelluneView {
         let still_asking = matches!(
             self.backup.as_ref(),
             Some(BackupDialog::Import(ImportDialog {
-                stage: ImportStage::VaultLocked { .. },
+                stage: ImportStage::VaultLocked { field, running: true, .. },
                 ..
-            }))
+            })) if field.entity_id() == owner
         );
         if !still_asking {
             return;
@@ -1200,7 +1203,7 @@ impl ShelluneView {
                 };
                 let stage =
                     self.plan_backup(document, Secrets::NotInFile, Some(vault), ApplyMode::Merge);
-                self.put_backup_stage(stage);
+                self.put_backup_stage(stage, cx);
             }
             None => {
                 let Some(BackupDialog::Import(dialog)) = self.backup.as_mut() else {
@@ -1258,6 +1261,7 @@ impl ShelluneView {
         }
         *running = true;
         *problem = None;
+        let owner = field.entity_id();
         let document = (**document).clone();
         let work = cx.background_executor().spawn(async move {
             let opened = document.open_secrets(&SecretString::new(typed));
@@ -1266,7 +1270,7 @@ impl ShelluneView {
         cx.spawn(async move |this, cx| {
             let (document, opened) = work.await;
             let _ = this.update(cx, |view, cx| {
-                view.finish_backup_unlock(document, opened, cx)
+                view.finish_backup_unlock(owner, document, opened, cx)
             });
         })
         .detach();
@@ -1276,6 +1280,7 @@ impl ShelluneView {
     /// Goes on to the preview with the opened passwords, or back to the question.
     fn finish_backup_unlock(
         &mut self,
+        owner: gpui::EntityId,
         document: ShelluneData,
         opened: Result<SecretBundle, PortableError>,
         cx: &mut Context<Self>,
@@ -1284,9 +1289,9 @@ impl ShelluneView {
         let still_asking = matches!(
             self.backup.as_ref(),
             Some(BackupDialog::Import(ImportDialog {
-                stage: ImportStage::Locked { .. },
+                stage: ImportStage::Locked { field, running: true, .. },
                 ..
-            }))
+            })) if field.entity_id() == owner
         );
         if !still_asking {
             return;
@@ -1295,7 +1300,7 @@ impl ShelluneView {
             Ok(bundle) => {
                 let stage =
                     self.plan_backup(document, Secrets::Opened(bundle), None, ApplyMode::Merge);
-                self.put_backup_stage(stage);
+                self.put_backup_stage(stage, cx);
             }
             Err(error) => {
                 let Some(BackupDialog::Import(dialog)) = self.backup.as_mut() else {
@@ -1333,9 +1338,7 @@ impl ShelluneView {
         };
         let document = (**document).clone();
         let stage = self.plan_backup(document, Secrets::Skipped, None, ApplyMode::Merge);
-        if let Some(BackupDialog::Import(dialog)) = self.backup.as_mut() {
-            dialog.stage = stage;
-        }
+        self.put_backup_stage(stage, cx);
         cx.notify();
     }
 
@@ -1356,9 +1359,28 @@ impl ShelluneView {
         }
     }
 
-    fn put_backup_stage(&mut self, stage: ImportStage) {
+    pub(super) fn backup_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        let focus = match self.backup.as_ref()? {
+            BackupDialog::Export(dialog) if dialog.report.is_some() => &dialog.controls.primary,
+            BackupDialog::Export(dialog) => &dialog.controls.choice,
+            BackupDialog::Import(dialog) => match &dialog.stage {
+                ImportStage::Locked { field, .. } | ImportStage::VaultLocked { field, .. } => {
+                    field.read(cx).focus_handle()
+                }
+                ImportStage::Preview(preview) if preview.confirm_replace => &dialog.controls.cancel,
+                ImportStage::Preview(_) => &dialog.controls.choice,
+                ImportStage::Applied { .. } | ImportStage::Refused(_) => &dialog.controls.primary,
+                ImportStage::Applying => return None,
+            },
+        };
+        Some(focus.clone())
+    }
+
+    fn put_backup_stage(&mut self, stage: ImportStage, cx: &App) {
         if let Some(BackupDialog::Import(dialog)) = self.backup.as_mut() {
+            dialog.controls.scroll.set_offset(gpui::Point::default());
             dialog.stage = stage;
+            self.field_focus_pending = self.backup_focus(cx);
         }
     }
 
@@ -1368,7 +1390,7 @@ impl ShelluneView {
             return;
         };
         if preview.mode == mode {
-            self.put_backup_stage(ImportStage::Preview(preview));
+            self.put_backup_stage(ImportStage::Preview(preview), cx);
             return;
         }
         let BackupPreview {
@@ -1378,7 +1400,7 @@ impl ShelluneView {
             ..
         } = *preview;
         let stage = self.plan_backup(document, secrets, vault, mode);
-        self.put_backup_stage(stage);
+        self.put_backup_stage(stage, cx);
         cx.notify();
     }
 
@@ -1391,29 +1413,37 @@ impl ShelluneView {
         };
         if preview.mode == ApplyMode::Replace && !preview.confirm_replace {
             preview.confirm_replace = true;
-            self.put_backup_stage(ImportStage::Preview(preview));
+            self.put_backup_stage(ImportStage::Preview(preview), cx);
             cx.notify();
             return;
         }
-        self.put_backup_stage(ImportStage::Applying);
+        let Some(BackupDialog::Import(dialog)) = self.backup.as_ref() else {
+            return;
+        };
+        let owner = dialog.controls.primary.clone();
+        self.put_backup_stage(ImportStage::Applying, cx);
         cx.notify();
         // A sync job may be writing the same files: the import waits for the slot
         // the jobs share, so two writers never apply at once.
         self.when_sync_slot_free(
-            Box::new(move |view, cx| view.start_backup_apply(preview, cx)),
+            Box::new(move |view, cx| view.start_backup_apply(owner, preview, cx)),
             cx,
         );
     }
 
     /// Applies the preview on the background executor, holding the slot the sync jobs
     /// use and holding the window's own saves back until the files are read again.
-    fn start_backup_apply(&mut self, preview: Box<BackupPreview>, cx: &mut Context<Self>) {
+    fn start_backup_apply(
+        &mut self,
+        owner: gpui::FocusHandle,
+        preview: Box<BackupPreview>,
+        cx: &mut Context<Self>,
+    ) {
         let still_open = matches!(
             self.backup.as_ref(),
             Some(BackupDialog::Import(ImportDialog {
-                stage: ImportStage::Applying,
-                ..
-            }))
+                stage: ImportStage::Applying, controls, ..
+            })) if controls.primary == owner
         );
         if !still_open {
             // Closed while it waited: nothing was written, and nothing is.
@@ -1430,7 +1460,7 @@ impl ShelluneView {
             self.security_when_no_job(
                 Box::new(move |view, cx| {
                     view.set_backup_in_sync_slot(false);
-                    view.start_backup_apply(preview, cx);
+                    view.start_backup_apply(owner, preview, cx);
                 }),
                 cx,
             );
@@ -1517,7 +1547,7 @@ impl ShelluneView {
         cx.spawn(async move |this, cx| {
             let (preview, outcome, vault_outcome) = work.await;
             let _ = this.update(cx, |view, cx| {
-                view.finish_backup_apply(preview, outcome, vault_outcome, cx)
+                view.finish_backup_apply(owner, preview, outcome, vault_outcome, cx)
             });
         })
         .detach();
@@ -1528,6 +1558,7 @@ impl ShelluneView {
     /// between, or the preview again with the reason.
     fn finish_backup_apply(
         &mut self,
+        owner: gpui::FocusHandle,
         preview: Box<BackupPreview>,
         outcome: Result<ApplyOutcome, PortableError>,
         vault_outcome: BackupVaultOutcome,
@@ -1537,7 +1568,7 @@ impl ShelluneView {
         // What the window saved meanwhile is merged onto the imported files first.
         let held = self.release_data_writes();
         let changed = outcome.is_ok() && !preview.plan.is_empty();
-        self.show_backup_apply(preview, outcome, vault_outcome, cx);
+        self.show_backup_apply(owner, preview, outcome, vault_outcome, cx);
         // The vault file is no longer being written: the vault jobs that
         // waited (the deletions this import queued among them) go now.
         self.security_set_import_writing(false, cx);
@@ -1554,6 +1585,7 @@ impl ShelluneView {
     /// Shows what applying did and reads the written files back.
     fn show_backup_apply(
         &mut self,
+        owner: gpui::FocusHandle,
         mut preview: Box<BackupPreview>,
         outcome: Result<ApplyOutcome, PortableError>,
         vault_outcome: BackupVaultOutcome,
@@ -1563,9 +1595,8 @@ impl ShelluneView {
         let still_open = matches!(
             self.backup.as_ref(),
             Some(BackupDialog::Import(ImportDialog {
-                stage: ImportStage::Applying,
-                ..
-            }))
+                stage: ImportStage::Applying, controls, ..
+            })) if controls.primary == owner
         );
         if !still_open {
             // The dialog was closed meanwhile; what was written is on disk, so the
@@ -1585,13 +1616,16 @@ impl ShelluneView {
                     .collect();
                 self.adopt_backup_apply_result(&preview, &vault_outcome, cx);
                 let restored = matches!(vault_outcome, BackupVaultOutcome::Restored);
-                self.put_backup_stage(ImportStage::Applied {
-                    snapshot: outcome.snapshot,
-                    changed,
-                    saved: outcome.secrets_saved,
-                    vault: restored,
-                    not_forgotten,
-                });
+                self.put_backup_stage(
+                    ImportStage::Applied {
+                        snapshot: outcome.snapshot,
+                        changed,
+                        saved: outcome.secrets_saved,
+                        vault: restored,
+                        not_forgotten,
+                    },
+                    cx,
+                );
                 match &vault_outcome {
                     BackupVaultOutcome::Restored => {
                         self.toast(
@@ -1621,12 +1655,12 @@ impl ShelluneView {
                 if let ImportStage::Preview(preview) = &mut stage {
                     preview.problem = Some(strings.error_changed.to_owned());
                 }
-                self.put_backup_stage(stage);
+                self.put_backup_stage(stage, cx);
             }
             Err(error) => {
                 preview.problem = Some(backup_error_text(&error, strings));
                 preview.confirm_replace = false;
-                self.put_backup_stage(ImportStage::Preview(preview));
+                self.put_backup_stage(ImportStage::Preview(preview), cx);
             }
         }
         cx.notify();
@@ -1691,7 +1725,7 @@ impl ShelluneView {
         self.restore_groups();
         self.restore_trust();
         self.reload_forwards();
-        self.snippets = SnippetLibrary::load(SnippetStore::at(self.store.root()));
+        self.reload_command_library();
         self.notes = crate::app::notes::NoteLibrary::load(shellune_storage::NoteStore::at(
             self.store.root(),
         ));
@@ -1757,7 +1791,7 @@ impl ShelluneView {
             .child(text.into())
     }
 
-    /// A field under its label, stacked so both fit the smallest window at 200%.
+    /// A masked passphrase with a persistent label.
     fn backup_field(
         &self,
         label: &'static str,
@@ -1838,791 +1872,6 @@ impl ShelluneView {
                     }
                 }),
             )
-    }
-
-    fn export_dialog(&self, dialog: &ExportDialog, window: &Window, cx: &mut Context<Self>) -> Div {
-        let strings = self.backup_strings();
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Transfer),
-            strings.export_title.to_owned(),
-            Some(strings.export_intro.to_owned()),
-            "backup.export.close",
-            cx,
-            |this, cx| this.close_backup(cx),
-        );
-        let metrics = self.metrics();
-        let refusal = self.export_refusal(dialog, cx);
-        let options_card = components::settings_surface_card(metrics)
-            .p(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(
-                checkbox(
-                    "backup.export.vault",
-                    strings.export_include_vault,
-                    dialog.include_vault,
-                    metrics,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| this.toggle_backup_vault(cx))),
-            )
-            .child(
-                checkbox(
-                    "backup.export.secrets",
-                    strings.export_include_secrets,
-                    dialog.include_secrets,
-                    metrics,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| this.toggle_backup_secrets(cx))),
-            );
-        let mut body = self
-            .backup_body("backup.export.body", cx)
-            .child(options_card);
-        if dialog.include_vault {
-            body = body
-                .child(self.backup_caption(strings.export_vault_hint, "backup.export.vault.hint"));
-            if self.saved_sync_passphrase().is_some() {
-                body = body.child(
-                    self.backup_caption(strings.export_vault_saved, "backup.export.vault.saved"),
-                );
-            } else {
-                body = body
-                    .child(self.backup_field(
-                        strings.export_vault_passphrase,
-                        "backup.export.vault.passphrase",
-                        &dialog.vault_passphrase,
-                    ))
-                    .child(self.backup_field(
-                        strings.export_vault_confirm,
-                        "backup.export.vault.confirm",
-                        &dialog.vault_confirm,
-                    ));
-            }
-        }
-        if dialog.include_secrets {
-            body = body
-                .child(
-                    self.backup_caption(strings.export_secrets_hint, "backup.export.secrets.hint"),
-                )
-                .child(self.backup_field(
-                    strings.passphrase,
-                    "backup.export.passphrase",
-                    &dialog.passphrase,
-                ))
-                .child(self.backup_field(
-                    strings.passphrase_confirm,
-                    "backup.export.confirm",
-                    &dialog.confirm,
-                ));
-        } else if !dialog.include_vault {
-            body =
-                body.child(self.backup_caption(strings.export_no_secrets, "backup.export.plain"));
-        }
-        if (dialog.include_secrets || dialog.include_vault)
-            && let Some(refusal) = refusal
-        {
-            body = body.child(self.backup_banner(Tone::Warning, refusal, "backup.export.refusal"));
-        }
-        if let Some(failure) = &dialog.failure {
-            body = body.child(self.backup_banner(
-                Tone::Danger,
-                failure.clone(),
-                "backup.export.failure",
-            ));
-        }
-        if let Some(report) = &dialog.report {
-            body = body.child(self.export_report(report));
-        }
-        let done = dialog.report.is_some();
-        let footer = self
-            .backup_footer()
-            .child(self.text_button(
-                SharedString::from("backup.export.cancel"),
-                if done { strings.close } else { strings.cancel },
-                Variant::Ghost,
-                cx,
-                |this, cx| this.close_backup(cx),
-            ))
-            .child(self.backup_primary(
-                "backup.export.save",
-                if dialog.running {
-                    strings.export_running
-                } else {
-                    strings.export_choose
-                },
-                if done {
-                    Variant::Secondary
-                } else {
-                    Variant::Primary
-                },
-                refusal.is_none() && !dialog.choosing && !dialog.running,
-                cx,
-                |this, cx| this.choose_backup_export_path(cx),
-            ));
-        self.modal(
-            window,
-            "backup.export.dialog",
-            520.0,
-            ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-        )
-    }
-
-    /// What an export wrote, and the passwords it could not take along.
-    fn export_report(&self, report: &ExportReport) -> Div {
-        let strings = self.backup_strings();
-        let metrics = self.metrics();
-        let path = super::home_relative(&report.path.display().to_string());
-        let secrets = match report.secrets {
-            Some(count) => Some(copy::fill(
-                strings.export_done_secrets,
-                &[("count", &count.to_string())],
-            )),
-            None if !report.vault => Some(strings.export_done_no_secrets.to_owned()),
-            None => None,
-        };
-        let mut card = components::banner(Tone::Positive, metrics)
-            .debug_selector(|| "backup.export.report".to_owned())
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .whitespace_normal()
-            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(strings.export_done),
-            )
-            .when(report.vault, |card| {
-                card.child(
-                    div()
-                        .debug_selector(|| "backup.export.report.vault".to_owned())
-                        .child(strings.export_done_vault),
-                )
-            })
-            .child(
-                div()
-                    .debug_selector(|| "backup.export.report.path".to_owned())
-                    .child(SharedString::from(copy::fill(
-                        strings.export_done_path,
-                        &[("path", &path)],
-                    ))),
-            )
-            .when_some(secrets, |card, secrets| {
-                card.child(SharedString::from(secrets))
-            });
-        for (names, intro, selector) in [
-            (
-                &report.unreadable,
-                strings.export_unreadable,
-                "backup.export.unreadable",
-            ),
-            (
-                &report.missing,
-                strings.export_missing,
-                "backup.export.missing",
-            ),
-        ] {
-            if names.is_empty() {
-                continue;
-            }
-            card = card.child(
-                div()
-                    .debug_selector(move || selector.to_owned())
-                    .text_color(Tone::Warning.text())
-                    .child(SharedString::from(format!("{intro} {}", names.join(", ")))),
-            );
-        }
-        card
-    }
-
-    fn import_dialog(&self, dialog: &ImportDialog, window: &Window, cx: &mut Context<Self>) -> Div {
-        let strings = self.backup_strings();
-        let file = dialog.path.file_name().map_or_else(
-            || dialog.path.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Import),
-            strings.import_title.to_owned(),
-            Some(file),
-            "backup.import.close",
-            cx,
-            |this, cx| this.close_backup(cx),
-        );
-        let body = self.backup_body("backup.import.body", cx);
-        let footer = self.backup_footer();
-        let (body, footer) = match &dialog.stage {
-            ImportStage::Refused(reason) => (
-                body.child(self.backup_banner(
-                    Tone::Danger,
-                    strings.import_refused,
-                    "backup.import.refused",
-                ))
-                .child(self.backup_caption(reason.clone(), "backup.import.reason")),
-                footer.child(self.backup_primary(
-                    "backup.import.done",
-                    strings.close,
-                    Variant::Primary,
-                    true,
-                    cx,
-                    |this, cx| this.close_backup(cx),
-                )),
-            ),
-            ImportStage::Locked {
-                field,
-                problem,
-                running,
-                ..
-            } => {
-                let running = *running;
-                let mut body = body
-                    .child(self.backup_caption(strings.import_locked, "backup.import.locked"))
-                    .child(self.backup_field(
-                        strings.passphrase,
-                        "backup.import.passphrase",
-                        field,
-                    ));
-                if let Some(problem) = problem {
-                    body = body.child(self.backup_banner(
-                        Tone::Danger,
-                        problem.clone(),
-                        "backup.import.problem",
-                    ));
-                }
-                (
-                    body,
-                    footer
-                        .child(self.text_button(
-                            SharedString::from("backup.import.cancel"),
-                            strings.cancel,
-                            Variant::Ghost,
-                            cx,
-                            |this, cx| this.close_backup(cx),
-                        ))
-                        .child(self.text_button(
-                            SharedString::from("backup.import.skip"),
-                            strings.import_skip_secrets,
-                            Variant::Secondary,
-                            cx,
-                            |this, cx| this.skip_backup_secrets(cx),
-                        ))
-                        .child(self.backup_primary(
-                            "backup.import.unlock",
-                            if running {
-                                strings.import_running
-                            } else {
-                                strings.import_unlock
-                            },
-                            Variant::Primary,
-                            !running,
-                            cx,
-                            |this, cx| this.unlock_backup(cx),
-                        )),
-                )
-            }
-            ImportStage::VaultLocked {
-                field,
-                problem,
-                running,
-                ..
-            } => {
-                let running = *running;
-                let mut body = body
-                    .child(
-                        self.backup_caption(
-                            strings.import_vault_locked,
-                            "backup.import.vault.locked",
-                        ),
-                    )
-                    .child(self.backup_field(
-                        strings.export_vault_passphrase,
-                        "backup.import.vault.passphrase",
-                        field,
-                    ));
-                if let Some(problem) = problem {
-                    body = body.child(self.backup_banner(
-                        Tone::Danger,
-                        problem.clone(),
-                        "backup.import.problem",
-                    ));
-                }
-                (
-                    body,
-                    footer
-                        .child(self.text_button(
-                            SharedString::from("backup.import.cancel"),
-                            strings.cancel,
-                            Variant::Ghost,
-                            cx,
-                            |this, cx| this.close_backup(cx),
-                        ))
-                        .child(self.backup_primary(
-                            "backup.import.vault.unlock",
-                            if running {
-                                strings.import_running
-                            } else {
-                                strings.import_unlock
-                            },
-                            Variant::Primary,
-                            !running,
-                            cx,
-                            |this, cx| this.unlock_backup_vault(cx),
-                        )),
-                )
-            }
-            ImportStage::Applying => (
-                body.child(self.backup_caption(strings.import_running, "backup.import.working")),
-                footer,
-            ),
-            ImportStage::Preview(preview) => self.import_preview(preview, body, footer, cx),
-            ImportStage::Applied {
-                snapshot,
-                changed,
-                saved,
-                vault,
-                not_forgotten,
-            } => {
-                let mut text = match (snapshot, changed) {
-                    (Some(path), true) => copy::fill(
-                        strings.import_done_body,
-                        &[("path", &super::home_relative(&path.display().to_string()))],
-                    ),
-                    _ => strings.import_done_nothing.to_owned(),
-                };
-                if *saved > 0 {
-                    text.push(' ');
-                    text.push_str(&copy::fill(
-                        strings.import_done_secrets,
-                        &[("count", &saved.to_string())],
-                    ));
-                }
-                if *vault {
-                    text.push(' ');
-                    text.push_str(strings.import_done_vault);
-                }
-                let mut body =
-                    body.child(self.backup_banner(Tone::Positive, text, "backup.import.applied"));
-                if !not_forgotten.is_empty() {
-                    body = body.child(self.backup_list(
-                        Tone::Warning,
-                        "backup.import.not-forgotten",
-                        strings.import_not_forgotten.to_owned(),
-                        not_forgotten.clone(),
-                    ));
-                }
-                (
-                    body,
-                    footer.child(self.backup_primary(
-                        "backup.import.done",
-                        strings.close,
-                        Variant::Primary,
-                        true,
-                        cx,
-                        |this, cx| this.close_backup(cx),
-                    )),
-                )
-            }
-        };
-        self.modal(
-            window,
-            "backup.import.dialog",
-            560.0,
-            ModalContent {
-                header,
-                subtitle,
-                body: body.into_any_element(),
-                footer: Some(footer),
-            },
-        )
-    }
-
-    /// A notice with an introduction and one line per item.
-    fn backup_list(
-        &self,
-        tone: Tone,
-        selector: &'static str,
-        intro: String,
-        lines: Vec<String>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let mut list = components::banner(tone, metrics)
-            .debug_selector(move || selector.to_owned())
-            .flex()
-            .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .whitespace_normal()
-            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            .child(SharedString::from(intro));
-        for line in lines {
-            list = list.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .child(SharedString::from(line)),
-            );
-        }
-        list
-    }
-
-    /// One line of the preview: what kind of record, and what happens to it.
-    fn backup_count_row(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        value: String,
-        divider: bool,
-    ) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::TIGHT))
-            .when(divider, |row| {
-                row.border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
-            })
-            .debug_selector(move || format!("backup.count.{id}"))
-            .child(
-                div()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .text_size(metrics.label_size())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(value)),
-            )
-    }
-
-    fn change_text(&self, change: Change) -> String {
-        let strings = self.backup_strings();
-        if change.is_empty() {
-            return strings.preview_unchanged.to_owned();
-        }
-        copy::fill(
-            strings.preview_change,
-            &[
-                ("added", &change.added.to_string()),
-                ("updated", &change.updated.to_string()),
-                ("removed", &change.removed.to_string()),
-            ],
-        )
-    }
-
-    fn import_preview(
-        &self,
-        preview: &BackupPreview,
-        body: Div,
-        footer: Div,
-        cx: &mut Context<Self>,
-    ) -> (Div, Div) {
-        let strings = self.backup_strings();
-        let plan = &preview.plan;
-        let document = &preview.document;
-        let source = copy::fill(
-            strings.import_source,
-            &[
-                ("platform", &platform_label(document.source_platform())),
-                ("version", document.source_app_version()),
-                (
-                    "date",
-                    &crate::app::hosts::format_unix(document.created_unix()),
-                ),
-            ],
-        );
-        let preferences = if plan.keymap_changed() {
-            strings.preview_keymap_changed.to_owned()
-        } else if plan.preferences_changed() {
-            strings.preview_preferences_changed.to_owned()
-        } else {
-            strings.preview_unchanged.to_owned()
-        };
-        let mut secrets = match preview.secrets {
-            Secrets::NotInFile => strings.preview_secrets_none.to_owned(),
-            Secrets::Skipped => strings.preview_secrets_skipped.to_owned(),
-            Secrets::Opened(_) => copy::fill(
-                strings.preview_secrets_count,
-                &[("count", &plan.secrets_to_import().to_string())],
-            ),
-        };
-        let forgets = plan.secrets_to_forget();
-        if !forgets.is_empty() {
-            secrets.push_str(" \u{b7} ");
-            secrets.push_str(&copy::fill(
-                strings.preview_secrets_forget,
-                &[("count", &forgets.len().to_string())],
-            ));
-        }
-        // The vault part of a version 2 backup is restored as one piece with
-        // the document; the preview says what it holds and that it replaces
-        // this device's vault, which is the decision the confirm makes (R9).
-        let vault_line = preview.vault.as_ref().map(|vault| {
-            copy::fill(
-                strings.preview_vault_line,
-                &[
-                    ("keys", &vault.content.keys().count().to_string()),
-                    (
-                        "passwords",
-                        &vault.content.credentials().count().to_string(),
-                    ),
-                    ("trust", &vault.content.trust().entries().len().to_string()),
-                ],
-            )
-        });
-        let vault_note = preview
-            .vault
-            .as_ref()
-            .map(|_| strings.preview_vault_replace.to_owned());
-        let has_vault = vault_line.is_some();
-        let metrics = self.metrics();
-        let mut body = body
-            .child(self.backup_caption(source, "backup.import.source"))
-            .child(
-                components::settings_surface_card(metrics)
-                    .p(px(0.0))
-                    .gap(px(0.0))
-                    .overflow_hidden()
-                    .debug_selector(|| "backup.import.counts".to_owned())
-                    .child(self.backup_count_row(
-                        "hosts",
-                        strings.preview_hosts,
-                        self.change_text(plan.hosts()),
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "groups",
-                        strings.preview_groups,
-                        self.change_text(plan.groups()),
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "forwards",
-                        strings.preview_forwards,
-                        self.change_text(plan.forwards()),
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "snippets",
-                        strings.preview_snippets,
-                        self.change_text(plan.snippets()),
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "notes",
-                        strings.preview_notes,
-                        self.change_text(plan.notes()),
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "ai-providers",
-                        strings.preview_ai_providers,
-                        self.change_text(plan.ai_providers()),
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "known-hosts",
-                        strings.preview_known_hosts,
-                        self.change_text(plan.known_hosts()),
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "preferences",
-                        strings.preview_preferences,
-                        preferences,
-                        true,
-                    ))
-                    .child(self.backup_count_row(
-                        "secrets",
-                        strings.preview_secrets,
-                        secrets,
-                        has_vault,
-                    ))
-                    .when(has_vault, |column| {
-                        column.child(self.backup_count_row(
-                            "vault",
-                            strings.preview_vault,
-                            vault_line.clone().unwrap_or_default(),
-                            false,
-                        ))
-                    }),
-            );
-        if let Some(note) = vault_note {
-            body = body.child(self.backup_caption(note, "backup.import.vault.note"));
-        }
-        if !forgets.is_empty() {
-            body = body.child(self.backup_list(
-                Tone::Neutral,
-                "backup.import.forget",
-                strings.preview_forget_names.to_owned(),
-                forgets.iter().map(|id| preview.name_of(*id)).collect(),
-            ));
-        }
-        if !plan.trust_conflicts().is_empty() {
-            body = body.child(
-                self.backup_list(
-                    Tone::Warning,
-                    "backup.import.trust",
-                    copy::fill(
-                        strings.preview_trust_conflicts,
-                        &[("count", &plan.trust_conflicts().len().to_string())],
-                    ),
-                    plan.trust_conflicts()
-                        .iter()
-                        .map(|conflict| {
-                            copy::fill(
-                                strings.preview_trust_line,
-                                &[
-                                    (
-                                        "server",
-                                        &format!(
-                                            "{}:{} ({})",
-                                            conflict.host, conflict.port, conflict.algorithm
-                                        ),
-                                    ),
-                                    ("local", &short_fingerprint(&conflict.local_fingerprint)),
-                                    ("file", &short_fingerprint(&conflict.document_fingerprint)),
-                                ],
-                            )
-                        })
-                        .collect(),
-                ),
-            );
-        }
-        // The values that came from another kind of machine and are not already named
-        // below as a key that is missing here: a key path that exists, a serial device.
-        let named: HashSet<HostId> = preview.missing_keys.iter().map(|key| key.id).collect();
-        let fallbacks: Vec<String> = plan
-            .fallbacks()
-            .iter()
-            .filter(|fallback| {
-                !(fallback.field == PlatformField::IdentityFile && named.contains(&fallback.id))
-            })
-            .map(|fallback| format!("{} \u{2014} {}", fallback.name, fallback.value))
-            .collect();
-        if !fallbacks.is_empty() {
-            body = body.child(self.backup_list(
-                Tone::Neutral,
-                "backup.import.fallbacks",
-                copy::fill(
-                    strings.preview_fallbacks,
-                    &[("platform", &platform_label(document.source_platform()))],
-                ),
-                fallbacks,
-            ));
-        }
-        if !preview.missing_keys.is_empty() {
-            let metrics = self.metrics();
-            let source = platform_label(document.source_platform());
-            let mut list = components::banner(Tone::Warning, metrics)
-                .debug_selector(|| "backup.import.keys".to_owned())
-                .flex()
-                .flex_col()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .whitespace_normal()
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(strings.preview_missing_keys);
-            for key in &preview.missing_keys {
-                let mut line = format!("{} \u{2014} {}", key.name, key.path);
-                if key.foreign {
-                    line.push_str(&format!(
-                        " ({})",
-                        copy::fill(strings.preview_key_from, &[("platform", &source)])
-                    ));
-                }
-                list = list.child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .child(SharedString::from(line)),
-                );
-            }
-            body = body.child(list);
-        }
-        let mode = preview.mode;
-        body = body
-            .child(
-                div()
-                    .text_size(self.metrics().label_size())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(strings.mode_label),
-            )
-            .child(div().flex().child(self.segments(
-                "backup.mode",
-                vec![
-                    (strings.mode_merge.to_owned(), mode == ApplyMode::Merge),
-                    (strings.mode_replace.to_owned(), mode == ApplyMode::Replace),
-                ],
-                cx,
-                |view, index, cx| {
-                    let mode = if index == 0 {
-                        ApplyMode::Merge
-                    } else {
-                        ApplyMode::Replace
-                    };
-                    view.set_backup_mode(mode, cx);
-                },
-            )))
-            .child(self.backup_caption(
-                match mode {
-                    ApplyMode::Merge => strings.mode_merge_hint,
-                    ApplyMode::Replace => strings.mode_replace_hint,
-                },
-                "backup.mode.hint",
-            ));
-        if plan.is_empty() {
-            body = body.child(self.backup_banner(
-                Tone::Neutral,
-                strings.preview_nothing,
-                "backup.import.nothing",
-            ));
-        }
-        if preview.confirm_replace {
-            body = body.child(self.backup_banner(
-                Tone::Danger,
-                strings.replace_confirm,
-                "backup.import.confirm",
-            ));
-        }
-        if let Some(problem) = &preview.problem {
-            body = body.child(self.backup_banner(
-                Tone::Danger,
-                problem.clone(),
-                "backup.import.problem",
-            ));
-        }
-        let (label, variant) = match (mode, preview.confirm_replace) {
-            (ApplyMode::Merge, _) => (strings.apply_merge, Variant::Primary),
-            (ApplyMode::Replace, false) => (strings.apply_replace, Variant::Danger),
-            (ApplyMode::Replace, true) => (strings.apply_replace_confirm, Variant::Danger),
-        };
-        let footer = footer
-            .child(self.text_button(
-                SharedString::from("backup.import.cancel"),
-                strings.cancel,
-                Variant::Ghost,
-                cx,
-                |this, cx| this.close_backup(cx),
-            ))
-            .child(self.backup_primary(
-                "backup.import.apply",
-                label,
-                variant,
-                true,
-                cx,
-                |this, cx| this.apply_backup(cx),
-            ));
-        (body, footer)
     }
 }
 
@@ -2777,7 +2026,7 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn open_backup_export_with_vault_for_test(&mut self, cx: &mut Context<Self>) {
         self.open_backup_export(cx);
-        self.toggle_backup_vault(cx);
+        self.select_export_contents(Contents::Vault, cx);
     }
 
     /// Why the export dialog refuses to start, for the tests.
@@ -2803,7 +2052,7 @@ impl ShelluneView {
     pub fn capture_backup_export(&mut self, cx: &mut Context<Self>) {
         self.settings_reveal(super::settings::Category::Data);
         self.open_backup_export(cx);
-        self.toggle_backup_secrets(cx);
+        self.select_export_contents(Contents::Passwords, cx);
         if let Some(BackupDialog::Export(dialog)) = self.backup.as_ref() {
             let (first, second) = (dialog.passphrase.clone(), dialog.confirm.clone());
             first.update(cx, |field, cx| field.set_text("correct horse battery", cx));
@@ -2818,6 +2067,22 @@ impl ShelluneView {
     pub fn capture_backup_import(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         self.settings_reveal(super::settings::Category::Data);
         self.read_backup(path.to_path_buf(), cx);
+    }
+
+    /// Show the second question without invoking the write path.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_backup_replace(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.set_backup_mode(ApplyMode::Replace, cx);
+        let Some(mut preview) = self.take_backup_preview() else {
+            return Err("Expected a backup preview".into());
+        };
+        if preview.plan.hosts().removed == 0 {
+            return Err("The fixture must remove a connection".into());
+        }
+        preview.confirm_replace = true;
+        self.put_backup_stage(ImportStage::Preview(preview), cx);
+        cx.notify();
+        Ok(())
     }
 
     /// The root of this window's stores, so a capture can put a fixture beside them.

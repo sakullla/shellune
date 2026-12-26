@@ -553,7 +553,7 @@ pub fn status_mark(tone: Tone, size: Pixels) -> Div {
 }
 
 /// The edge of a [`status_dot`], in logical pixels before zoom.
-const STATUS_DOT_SIZE: f32 = 7.0;
+pub(super) const STATUS_DOT_SIZE: f32 = 7.0;
 
 /// The edge of the mark a waiting card or a pending update shows, in logical pixels
 /// before zoom: a step larger than a [`status_dot`], because it stands alone.
@@ -642,7 +642,7 @@ fn chip_frame(tone: Tone, metrics: Metrics) -> Div {
 }
 
 /// The height of a [`chip`] and a [`tag`], in logical pixels before zoom.
-const CHIP_HEIGHT: f32 = 20.0;
+pub(crate) const CHIP_HEIGHT: f32 = 20.0;
 
 /// A quiet label for a grouping such as a host's group: no mark, because it is not a
 /// state.
@@ -701,6 +701,21 @@ pub fn kbd(label: impl Into<SharedString>, metrics: Metrics) -> Div {
         .border_color(theme::swatch(palette::BORDER_STRONG))
         .text_size(kbd_text_size(metrics))
         .text_color(theme::swatch(palette::TEXT_SECONDARY))
+        .child(label.into())
+}
+
+/// A shortcut inside a primary action uses the same ink as its label.
+pub fn kbd_on_primary(label: impl Into<SharedString>, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(metrics.scale(KBD_HEIGHT))
+        .px(metrics.space(spacing::NARROW))
+        .rounded(metrics.radius_small())
+        .bg(theme::faded(theme::swatch(palette::ON_ACCENT), 0.14))
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(palette::ON_ACCENT))
         .child(label.into())
 }
 
@@ -773,6 +788,14 @@ fn button_frame(size: ButtonSize, face: ControlFace, metrics: Metrics) -> Div {
     )
 }
 
+/// Add a visible focus ring and a tab stop to an enabled button. GPUI
+/// activates its click handler with Enter or Space while focused.
+pub fn tab_button(element: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
+    element.tab_stop(true).focusable().focus(|s| {
+        s.border_1()
+            .border_color(theme::swatch(palette::FOCUS_RING))
+    })
+}
 /// A command button in one of the [`Variant`] weights, at the regular height.
 ///
 /// It paints its resting face and answers the pointer with its hovered face; the states
@@ -1078,21 +1101,13 @@ pub fn compact_button(label: impl Into<SharedString>, variant: Variant, metrics:
     button_sized(label, variant, ButtonSize::Compact, metrics)
 }
 
-/// The labelled main action at the end of a list row, such as a host's "Connect".
-///
-/// A long list of rows that all end in the same words reads as a column of them, and
-/// the one row the eye is on is lost in it. So the action keeps its place but shows
-/// only on the row the pointer is on - in the secondary frame - or at once when
-/// `emphasized`: the keyboard's row, or the row Enter would open. The row itself
-/// connects on a double press or Enter, and its "⋯" stays in view.
+/// A row's primary action remains discoverable at rest. Pointer hover,
+/// keyboard selection and an open session give it a stronger affordance.
 pub fn row_action_button(
     label: impl Into<SharedString>,
     emphasized: bool,
     metrics: Metrics,
 ) -> Div {
-    // The one coloured thing on a row: the accent's tint with the accent's ink on it,
-    // solid accent under the pointer. A row's action is what the row is for, and a
-    // grey frame beside three grey icons did not say so.
     let soft = ControlFace::new(
         Some(palette::ACCENT_TINT),
         Some(palette::ACCENT_TINT),
@@ -1111,11 +1126,9 @@ pub fn row_action_button(
         metrics,
     )
     .cursor_pointer()
+    .text_color(theme::swatch(palette::ACCENT))
     .child(label.into())
-    .opacity(0.0)
-    .group_hover(ROW_GROUP, move |style| {
-        hover_style(soft)(style).opacity(1.0)
-    })
+    .group_hover(ROW_GROUP, hover_style(soft))
     .hover(hover_style(solid))
 }
 
@@ -1178,7 +1191,7 @@ pub fn segment(label: impl Into<SharedString>, selected: bool, metrics: Metrics)
 /// the scroller's minimum width, the row grows past the window, and `flex_wrap` never
 /// sees a definite line to wrap on. The test font draws CJK narrower than the DirectWrite
 /// font the window uses, so the same track stays inside the test window and still paints
-/// past the real window's right edge (R4, 720×480 at 200% text).
+/// past the right edge on Windows.
 pub fn segmented(metrics: Metrics) -> Div {
     div()
         .flex()
@@ -1700,8 +1713,8 @@ pub fn popover_surface() -> Div {
 }
 
 /// The width of the command palette, in logical pixels (ADR-7): wide enough for a
-/// title, its detail and the shortcut in force, narrower than a dialog.
-pub const PALETTE_WIDTH: f32 = 560.0;
+/// title, target, shortcut and the category picker.
+pub const PALETTE_WIDTH: f32 = 656.0;
 
 /// The narrowest a [`menu_card`] is drawn, in logical pixels before zoom.
 pub const MENU_MIN_WIDTH: f32 = 200.0;
@@ -1816,6 +1829,34 @@ pub fn menu_entry_selected(
                 .debug_selector(move || format!("{selector}.label"))
                 .child(label.into()),
         )
+}
+
+/// Moves a menu cursor by `delta` rows (sign is the direction), skipping rows that
+/// cannot be activated and wrapping at either end; `None` starts at the first or the
+/// last selectable row (ADR-5).
+pub(super) fn step_menu_cursor(
+    current: Option<usize>,
+    selectable: &[bool],
+    delta: isize,
+) -> Option<usize> {
+    let len = selectable.len();
+    if len == 0 || !selectable.iter().any(|row| *row) {
+        return None;
+    }
+    let first = selectable.iter().position(|row| *row)?;
+    let last = selectable.iter().rposition(|row| *row)?;
+    let Some(start) = current.filter(|index| *index < len && selectable[*index]) else {
+        return Some(if delta < 0 { last } else { first });
+    };
+    let step = if delta < 0 { len - 1 } else { 1 };
+    let mut index = start;
+    for _ in 0..len {
+        index = (index + step) % len;
+        if selectable[index] {
+            return Some(index);
+        }
+    }
+    Some(start)
 }
 
 /// The shortcut at the far end of a [`menu_entry`]: the binding in force, quiet, so
@@ -2137,21 +2178,59 @@ pub struct Tooltip {
     text: SharedString,
 }
 
+/// Keep short hints close to their control. Wrap explanations and paths.
+const TOOLTIP_TEXT_WIDTH: f32 = 360.0;
+const TOOLTIP_LINES: usize = 8;
+
 impl Render for Tooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        // A tooltip is its own view, drawn outside the window's render pass; the
-        // window's text size comes from the theme so a 200% window gets a 200% tip.
+    fn render(&mut self, window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let metrics = theme::metrics();
         #[cfg(test)]
         SHOWN_TOOLTIP.with(|shown| *shown.borrow_mut() = Some(self.text.to_string()));
-        // The same floating surface as a menu and a toast (ADR-7).
+
+        let size = metrics.caption_size();
+        let cap = metrics
+            .scale(TOOLTIP_TEXT_WIDTH)
+            .min((window.viewport_size().width - metrics.space(spacing::LOOSE) * 2.0).max(size));
+        let style = window.text_style();
+        let mut width = size;
+        for line in self
+            .text
+            .lines()
+            .take(TOOLTIP_LINES)
+            .filter(|line| !line.is_empty())
+        {
+            // A diagnostic may include an entire command or a long unbroken path.
+            if line.len() > 512 {
+                width = cap;
+                break;
+            }
+            let run = style.to_run(line.len());
+            let measured = window
+                .text_system()
+                .layout_line(line, size, &[run], None)
+                .width;
+            width = width.max(measured.ceil() + px(HAIRLINE_WIDTH));
+            if width >= cap {
+                break;
+            }
+        }
         popover_surface()
             .debug_selector(|| "tooltip".to_owned())
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
-            .text_size(metrics.caption_size())
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::NARROW))
+            .rounded(metrics.radius_medium())
+            .text_size(size)
+            .line_height(size * 1.5)
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            .child(self.text.clone())
+            .child(
+                div()
+                    .w(width.min(cap))
+                    .whitespace_normal()
+                    .overflow_hidden()
+                    .line_clamp(TOOLTIP_LINES)
+                    .child(self.text.clone()),
+            )
     }
 }
 
@@ -2558,6 +2637,7 @@ pub fn toast_with_action(
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .line_clamp(2)
+                        .text_ellipsis()
                         .child(preview)
                 }))
                 .children(
@@ -2786,8 +2866,6 @@ pub const MODAL_WIDTH_LG: f32 = 880.0;
 /// The pieces of one centred dialog.
 ///
 /// The subtitle is its own piece and is drawn at the top of the scrolling body.
-/// Putting that sentence in the fixed header left the body too short to reach at 200%
-/// text (R4).
 pub struct ModalContent {
     /// The fixed header: icon tile, title, close button.
     pub header: Div,
@@ -2805,6 +2883,8 @@ pub type ModalDismiss = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)
 /// How one dialog differs from the shared behaviour of [`modal`].
 #[derive(Default)]
 pub struct ModalBehaviour {
+    /// A fixed top edge for search dialogs whose height changes with the results.
+    pub top: Option<Pixels>,
     /// Entrance to use in place of the default dialog motion.
     pub entrance: Option<Enter>,
     /// The handle the scrolling body reports to, for a dialog that scrolls a field
@@ -2818,10 +2898,7 @@ pub struct ModalBehaviour {
 
 /// The fixed row of actions at the bottom of a [`modal`].
 ///
-/// The actions sit on the right in reading order, the primary one last, and wrap
-/// under each other when the dialog is narrower than the row (720x480 at 200%). A
-/// hairline separates them from the scrolling body, so the row stays put while the
-/// body moves under it.
+/// Keep the primary action last and separate the row from the scrolling body.
 pub fn modal_footer(metrics: Metrics) -> Div {
     div()
         .flex()
@@ -2893,48 +2970,23 @@ pub fn modal_with(
     behaviour: ModalBehaviour,
     metrics: Metrics,
 ) -> Div {
-    let ModalContent {
-        header,
-        subtitle,
-        body,
-        footer,
-    } = content;
     let ModalBehaviour {
+        top,
         scroll,
         dismiss,
         entrance,
     } = behaviour;
-    // The inset stays a small edge gap. Scaling it with the text turned a 200% minimum
-    // window into a short dialog, and the failure's next line was drawn past the client
-    // edge where it could not be read (R4).
     let margin = metrics.space(spacing::LOOSE).min(px(spacing::BASE));
-    let width = metrics.scale(width).min(viewport.width - margin * 2.0);
-    let max_height = viewport.height - margin * 2.0;
-    let dialog = dialog_surface()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .w(width)
-        .max_h(max_height)
-        .child(header)
-        .child(
-            div()
-                .id(SharedString::from(format!("{id}.body")))
-                .debug_selector(move || format!("{id}.body"))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .when_some(scroll.clone(), |body, handle| body.track_scroll(&handle))
-                .children(subtitle)
-                .child(body),
-        )
-        .children(footer.map(|footer| footer.flex_none()))
-        // A body taller than the window scrolls, and its bar says so: a dialog that
-        // only scrolled by wheel hid the fields below the fold from a mouse without one.
-        .children(scroll.map(|handle| {
-            crate::app::scrollbar::bar(SharedString::from(format!("{id}.scrollbar")), handle)
-        }));
+    let dialog = ModalPanel {
+        id,
+        width: metrics.scale(width).min(viewport.width - margin * 2.0),
+        max_height: (viewport.height - margin - top.unwrap_or(margin)).into(),
+        content,
+        scroll,
+        // A pinned search field is interactive on the first frame. Keep its
+        // hit target still while text arrives and the results change height.
+        entrance: entrance.or_else(|| top.is_none().then_some(Enter::Settle)),
+    };
     let backdrop = div()
         .id(SharedString::from(format!("{id}.backdrop")))
         .debug_selector(move || format!("{id}.backdrop"))
@@ -2957,12 +3009,95 @@ pub fn modal_with(
         .justify_center()
         .w(viewport.width)
         .h(viewport.height)
+        .when_some(top, |layer, top| layer.items_start().pt(top))
         .child(backdrop)
-        .child(theme::enter(
-            dialog,
-            SharedString::from(format!("{id}.enter")),
-            entrance.unwrap_or(Enter::Settle),
-        ))
+        .child(dialog)
+}
+
+/// An inline form can use the same fixed header, footer and scroll area as
+/// a modal, while leaving the rest of its workspace accessible.
+pub fn inline_dialog(
+    id: &'static str,
+    width: Pixels,
+    content: ModalContent,
+    scroll: gpui::ScrollHandle,
+) -> impl IntoElement {
+    ModalPanel {
+        id,
+        width,
+        max_height: gpui::relative(1.0).into(),
+        content,
+        scroll: Some(scroll),
+        entrance: Some(Enter::Rise),
+    }
+}
+
+/// Keep a handle for the lifetime of this dialog, even when the caller does
+/// not need to programmatically scroll the body. A bar only paints when the
+/// content overflows. The next opening starts at the top.
+#[derive(gpui::IntoElement)]
+struct ModalPanel {
+    id: &'static str,
+    width: Pixels,
+    max_height: gpui::Length,
+    content: ModalContent,
+    scroll: Option<gpui::ScrollHandle>,
+    entrance: Option<Enter>,
+}
+
+impl gpui::RenderOnce for ModalPanel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.id;
+        let ModalContent {
+            header,
+            subtitle,
+            body,
+            footer,
+        } = self.content;
+        let scroll = self.scroll.unwrap_or_else(|| {
+            window
+                .use_keyed_state(SharedString::from(format!("{id}.scroll")), cx, |_, _| {
+                    gpui::ScrollHandle::new()
+                })
+                .read(cx)
+                .clone()
+        });
+        let dialog = dialog_surface()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .w(self.width)
+            .max_w_full()
+            .max_h(self.max_height)
+            .child(header.flex_none())
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}.body")))
+                    .debug_selector(move || format!("{id}.body"))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .children(subtitle)
+                    .child(body),
+            )
+            .children(footer.map(|footer| {
+                footer
+                    .flex_none()
+                    .rounded_b(theme::metrics().radius_xlarge() - px(HAIRLINE_WIDTH))
+            }))
+            .child(crate::app::scrollbar::bar(
+                SharedString::from(format!("{id}.scrollbar")),
+                scroll,
+            ));
+        match self.entrance {
+            Some(entrance) => {
+                theme::enter(dialog, SharedString::from(format!("{id}.enter")), entrance)
+            }
+            None => dialog.into_any_element(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3340,9 +3475,8 @@ pub const FORM_FIELD_MIN_WIDTH: f32 = 200.0;
 /// The narrowest a short field - a port, a count - is drawn beside a wide one.
 pub const FORM_SHORT_FIELD_MIN_WIDTH: f32 = 96.0;
 
-/// One row of a dialog's form grid (ADR-7): two (or more) fields side by side that
-/// wrap under each other when the dialog is too narrow for both at their least width,
-/// so a 720x480 window at 200% gets one column and a wide one gets two.
+/// One row of a dialog's form grid. Fields wrap when their minimum widths
+/// exceed the available space.
 ///
 /// The fields are [`form_field`]s, which carry their share of the row and their floor.
 pub fn form_row(metrics: Metrics) -> Div {
@@ -4548,35 +4682,38 @@ mod redesign {
 
         /// A key while the keyboard is in the open submenu of `count` rows.
         pub fn key(&mut self, key: &str, count: usize) -> SubmenuKey {
+            self.key_where(key, count, |_| true)
+        }
+
+        /// Skip disabled entries without changing indices used by the calling menu.
+        pub fn key_where(
+            &mut self,
+            key: &str,
+            count: usize,
+            enabled: impl Fn(usize) -> bool,
+        ) -> SubmenuKey {
             if !self.keyboard_inside() {
                 return SubmenuKey::Ignored;
             }
-            match key {
-                "down" if count > 0 => {
-                    self.highlight = (self.highlight + 1).min(count - 1);
-                    SubmenuKey::Moved
-                }
-                "up" => {
-                    self.highlight = self.highlight.saturating_sub(1);
-                    SubmenuKey::Moved
-                }
-                "home" => {
-                    self.highlight = 0;
-                    SubmenuKey::Moved
-                }
-                "end" if count > 0 => {
-                    self.highlight = count - 1;
-                    SubmenuKey::Moved
-                }
-                "enter" | "space" if count > 0 => {
-                    SubmenuKey::Activate(self.highlight.min(count - 1))
+            let current = self.highlight;
+            let target = match key {
+                "down" => (current.saturating_add(1)..count).find(|&i| enabled(i)),
+                "up" => (0..current.min(count)).rfind(|&i| enabled(i)),
+                "home" => (0..count).find(|&i| enabled(i)),
+                "end" => (0..count).rfind(|&i| enabled(i)),
+                "enter" | "space" if current < count && enabled(current) => {
+                    return SubmenuKey::Activate(current);
                 }
                 "left" | "escape" => {
                     self.close();
-                    SubmenuKey::Back
+                    return SubmenuKey::Back;
                 }
-                _ => SubmenuKey::Ignored,
+                _ => return SubmenuKey::Ignored,
+            };
+            if let Some(index) = target {
+                self.highlight = index;
             }
+            SubmenuKey::Moved
         }
     }
 
@@ -5023,8 +5160,9 @@ mod redesign {
             .debug_selector(move || format!("{selector}.scroll"))
             .w_full()
             .min_w_0()
-            .when_some(max_height, |scroller, height| scroller.max_h(height))
-            .overflow_y_scroll()
+            .when_some(max_height, |scroller, height| {
+                scroller.max_h(height).overflow_y_scroll()
+            })
             .py(metrics.space(spacing::TIGHT))
             .pl(metrics.space(spacing::SNUG))
             .pr(metrics.hit_target() + metrics.space(spacing::HAIRLINE))

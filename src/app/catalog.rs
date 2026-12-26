@@ -29,10 +29,7 @@ const COLUMN_SHARES: [f32; COLUMNS] = [0.21, 0.21, 0.31, 0.21];
 
 /// The narrowest each column becomes, in logical pixels before zoom.
 ///
-/// At the design window and 100% text every column is at least this wide already, so
-/// the four stand side by side as before. At 200% text a column keeps the room its
-/// components need and the page wraps the columns into rows, instead of squeezing a
-/// list row's name or a dialog's title down to nothing.
+/// Keep space for list labels and dialog titles when the component grid wraps.
 const COLUMN_MIN_WIDTHS: [f32; COLUMNS] = [220.0, 220.0, 300.0, 220.0];
 
 /// One titled group of the catalogue.
@@ -514,7 +511,6 @@ mod tests {
         for (appearance, zoom) in [
             (theme::Appearance::Dark, theme::Zoom::Regular),
             (theme::Appearance::Light, theme::Zoom::Regular),
-            (theme::Appearance::Light, theme::Zoom::Comfortable),
         ] {
             theme::set_appearance(appearance);
             let (_view, cx) = cx.add_window_view(move |_window, _cx| Catalog { zoom });
@@ -557,8 +553,7 @@ mod tests {
                 title.size.width > px(40.0) * zoom.factor(),
                 "the row's name is cut short at {zoom:?}: {title:?}"
             );
-            // At 200% text the columns wrap into rows rather than run past the window
-            // or squeeze their components (T9).
+            // Each column stays in the viewport and clear of its neighbours.
             for (index, column) in columns.iter().enumerate() {
                 assert!(
                     column.right() <= px(1120.0) + px(0.5),

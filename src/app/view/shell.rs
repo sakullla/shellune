@@ -29,12 +29,13 @@ use crate::app::files::FileSource;
 use crate::app::icons::{self, Icon};
 use crate::app::nav::{Destination, Platform};
 mod commands;
-use crate::app::snippets::{FilterKind as SnippetFilter, SnippetEditor, SnippetSaveError};
+mod picker;
+mod session;
+use crate::app::snippets::FilterKind as SnippetFilter;
 use crate::app::terminal;
 use crate::app::terminal::SnippetOffer;
-use crate::app::text_area::TextArea;
 use crate::app::text_field::{TabStop, TextField};
-use crate::app::theme::{self, ThemeChoice, Tone, palette, radius, spacing};
+use crate::app::theme::{self, ThemeChoice, Tone, palette, spacing};
 use crate::app::workspace::{AttentionKind, NotifyKind, SectionState};
 
 #[cfg(test)]
@@ -44,9 +45,6 @@ thread_local! {
     static LABELED_MARKDOWN_PROBE: std::cell::Cell<Option<f32>> =
         const { std::cell::Cell::new(None) };
 }
-
-/// Maximum height of the multi-line command editor before it scrolls, before zoom.
-const SNIPPET_BODY_MAX_HEIGHT: f32 = 160.0;
 
 /// The ring of the bar's colour around a notice badge, so the dot stands off the
 /// control it marks; unscaled, like a border.
@@ -73,7 +71,7 @@ const STEP_DOT_SIZE: f32 = 6.0;
 const PULSE_DOT_SIZE: f32 = 8.0;
 
 /// The widest the card of a connection in flight grows.
-const CONNECTION_CARD_MAX_WIDTH: f32 = 600.0;
+const CONNECTION_CARD_MAX_WIDTH: f32 = 664.0;
 
 /// A tool of a host or session that opens over the page instead of being a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,15 +122,13 @@ pub(super) struct SessionBarParts {
 /// a caption gap and the trailing tools. A narrower window draws the compact row
 /// ([`ShelluneView::header_compact`]).
 const HEADER_FULL_ROW: f32 = 380.0;
+/// Budget for the localized command search and its key cap.
+const PALETTE_TRIGGER_ROOM: f32 = 320.0;
 
 /// The logical blank lead of a compact top row before its first control, on platforms
 /// whose window buttons do not sit there (R2, R9).
 ///
-/// On Windows at 115% text the compact row's fixed parts - this lead, the hosts tab,
-/// the list of every tab, the new-tab control, a pointer's width of caption, the page
-/// tools and the three window buttons - have to leave a 430-wide window room for one
-/// tab at [`theme::Metrics::tab_compact_min_width`]; the full row's
-/// [`spacing::SNUG`] lead did not.
+/// Leave a strip of draggable background before the first control.
 const COMPACT_ROW_LEAD: f32 = spacing::HAIRLINE;
 
 /// The room the full top row needs on `platform` beyond [`HEADER_FULL_ROW`] (R2).
@@ -331,18 +327,12 @@ impl ShelluneView {
 
     /// Whether the left global activity rail is shown in the current frame (R1, R2).
     pub(super) fn shows_activity_rail(&self) -> bool {
-        self.workbench_left_effective_mode() == crate::app::workbench::WorkbenchLeftMode::Rail
+        self.workbench_left_effective_mode() != crate::app::workbench::WorkbenchLeftMode::Hidden
     }
 
-    /// The slender 48px left global activity rail rendered on `CHROME` in non-terminal
-    /// workspaces (R1, R2).
-    ///
-    /// Top group holds global workspaces (`nav.hosts`, conditional `nav.local`,
-    /// conditional `nav.ai`, conditional `nav.notes`, `topbar.batch`, `nav.logs`),
-    /// separated by a subtle 1px divider from Home contextual sub-items (`Vault`,
-    /// `Groups`, `Local shell`); bottom-pinned group holds conditional `topbar.vault`,
-    /// `nav.settings`, and `workbench.sidebar.collapse` (expand toggle).
-    pub(super) fn activity_rail(&self, cx: &mut Context<Self>) -> Div {
+    /// Workspace buttons keep the same order and positions when the detail column opens.
+    /// Folded Home also exposes the host groups, vault and local shell below the divider.
+    pub(super) fn activity_rail(&self, expanded: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let locale = self.workspace.locale();
@@ -350,8 +340,8 @@ impl ShelluneView {
         let wb = copy::workbench_ux::workbench_ux_for(locale);
         let destination = self.workspace.destination();
 
-        // Compact vertical rhythm on short viewports (such as 720x480 at 115% zoom)
-        // so every rail control stays inside the window while honoring >=24px hit targets.
+        let folded_home = self.home_is_shown() && !expanded;
+        let overlay = self.workbench_left_overlay_drawn();
         let tight_rail = self.viewport_height < metrics.scale(560.0);
         let tight_size = metrics.scale(26.0).max(metrics.hit_target());
         let rail_gap = metrics.space(if tight_rail {
@@ -364,7 +354,7 @@ impl ShelluneView {
                 .when(tight_rail, |btn| btn.size(tight_size))
         };
 
-        let home_sub_active = self.home_is_shown()
+        let home_sub_active = folded_home
             && matches!(
                 self.hosts.section(),
                 crate::app::hosts::HomeSection::Vault | crate::app::hosts::HomeSection::Group(_)
@@ -388,12 +378,15 @@ impl ShelluneView {
                 .id("nav.hosts")
                 .debug_selector(|| "nav.hosts".to_owned())
                 .tooltip(components::tooltip(SharedString::from(hosts_tip)))
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    if matches!(
-                        this.hosts.section(),
-                        crate::app::hosts::HomeSection::Vault
-                            | crate::app::hosts::HomeSection::Group(_)
-                    ) {
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.workbench_left.close_overlay();
+                    if folded_home
+                        && matches!(
+                            this.hosts.section(),
+                            crate::app::hosts::HomeSection::Vault
+                                | crate::app::hosts::HomeSection::Group(_)
+                        )
+                    {
                         this.show_home_section(crate::app::hosts::HomeSection::All, cx);
                     }
                     this.select(Destination::Hosts, window, cx);
@@ -416,6 +409,7 @@ impl ShelluneView {
                     .debug_selector(|| "nav.local".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tip)))
                     .on_click(cx.listener(|this, _event, window, cx| {
+                        this.workbench_left.close_overlay();
                         this.select(Destination::LocalShells, window, cx);
                     })),
                 metrics,
@@ -438,6 +432,7 @@ impl ShelluneView {
                     .debug_selector(|| "nav.ai".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tip)))
                     .on_click(cx.listener(|this, _event, window, cx| {
+                        this.workbench_left.close_overlay();
                         this.select(Destination::Ai, window, cx);
                     })),
                 metrics,
@@ -466,6 +461,7 @@ impl ShelluneView {
                     .debug_selector(|| "nav.notes".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tip)))
                     .on_click(cx.listener(|this, _event, window, cx| {
+                        this.workbench_left.close_overlay();
                         this.select(Destination::Notes, window, cx);
                     })),
                 metrics,
@@ -493,6 +489,7 @@ impl ShelluneView {
                     btn.child(notice_badge(tone, "topbar.batch.active", metrics))
                 })
                 .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.workbench_left.close_overlay();
                     if batch_folded.is_some() && this.batch.show_active_run() {
                         this.enter_batch_destination(cx);
                     } else {
@@ -510,6 +507,7 @@ impl ShelluneView {
                 .debug_selector(|| "nav.logs".to_owned())
                 .tooltip(components::tooltip(SharedString::from(wb.nav_logs_label)))
                 .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.workbench_left.close_overlay();
                     this.open_session_logs(None, cx);
                 })),
             metrics,
@@ -527,6 +525,7 @@ impl ShelluneView {
                         btn.child(notice_badge(Tone::Warning, "topbar.vault.locked", metrics))
                     })
                     .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.workbench_left.close_overlay();
                         this.toggle_vault_lock_control(cx);
                     })),
                 metrics,
@@ -550,19 +549,32 @@ impl ShelluneView {
                     btn.child(notice_badge(tone, "topbar.update", metrics))
                 })
                 .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.workbench_left.close_overlay();
                     this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
                 })),
             metrics,
         );
 
-        let expand_slot = (!self.is_fullscreen_tool_destination()).then(|| {
+        let sidebar_slot = (!self.is_fullscreen_tool_destination()).then(|| {
+            let (icon, label) = if expanded {
+                (
+                    Icon::ChevronLeft,
+                    if overlay || self.shows_terminal(destination) {
+                        wb.sidebar_hide
+                    } else {
+                        wb.sidebar_collapse_rail
+                    },
+                )
+            } else {
+                (Icon::ChevronRight, wb.sidebar_expand)
+            };
             let tip = match self.keymap.label("sidebar.toggle") {
-                Some(shortcut) => format!("{} ({shortcut})", wb.sidebar_expand),
-                None => wb.sidebar_expand.to_owned(),
+                Some(shortcut) => format!("{label} ({shortcut})"),
+                None => label.to_owned(),
             };
             components::activity_rail_slot(
                 false,
-                rail_btn(Icon::ChevronRight, false)
+                rail_btn(icon, false)
                     .id("workbench.sidebar.collapse")
                     .debug_selector(|| "workbench.sidebar.collapse".to_owned())
                     .tooltip(components::tooltip(SharedString::from(tip)))
@@ -573,7 +585,7 @@ impl ShelluneView {
             )
         });
 
-        let home_divider = self.home_is_shown().then(|| {
+        let home_divider = folded_home.then(|| {
             div()
                 .flex_none()
                 .w(metrics.scale(components::RAIL_DIVIDER_WIDTH))
@@ -583,7 +595,7 @@ impl ShelluneView {
                 .debug_selector(|| "nav.rail.home_divider".to_owned())
         });
 
-        let home_vault_slot = self.home_is_shown().then(|| {
+        let home_vault_slot = folded_home.then(|| {
             let security = copy::security_for(locale);
             let vault_chosen = self.hosts.section() == crate::app::hosts::HomeSection::Vault;
             let vault_locked = self.vault_locked();
@@ -618,7 +630,7 @@ impl ShelluneView {
             )
         });
 
-        let home_groups_slot = self.home_is_shown().then(|| {
+        let home_groups_slot = folded_home.then(|| {
             let chosen = matches!(
                 self.hosts.section(),
                 crate::app::hosts::HomeSection::Group(_)
@@ -644,7 +656,7 @@ impl ShelluneView {
             )
         });
 
-        let home_local_slot = self.home_is_shown().then(|| {
+        let home_local_slot = folded_home.then(|| {
             let local_open = self.shell_menu_open && self.shell_menu_home;
             let anchor = self.home_local_anchor.clone();
             let local_focus = self.sidebar_place_focus[4].clone();
@@ -710,12 +722,12 @@ impl ShelluneView {
             )
             .children(vault_slot)
             .child(settings_slot)
-            .children(expand_slot);
+            .children(sidebar_slot);
 
         div()
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_none()
             .w(metrics.scale(components::ACTIVITY_RAIL_WIDTH))
             .h_full()
             .min_h_0()
@@ -946,7 +958,7 @@ impl ShelluneView {
         let status = crate::app::workspace::SessionStatus::of(session);
         let live = status.phase().is_live();
         let target = self.target_of(session);
-        let state_label = status.headline(self.workspace.locale());
+        let state_label = self.session_display_state(session, self.workspace.locale());
         let tone = status.tone();
         let can_reconnect = may_reconnect(session);
         // Files are an SSH capability: the entry exists only for a session whose
@@ -1131,9 +1143,7 @@ impl ShelluneView {
         );
         let mut right: Vec<AnyElement> = Vec::new();
         if can_reconnect {
-            // The card over the terminal names the step in words; the bar's entry is the
-            // icon and its tooltip, a control the size of its neighbours, so it is still
-            // whole in a split pane at 200% where a labelled button was cut through.
+            // The terminal card names the action. Keep its shortcut in the toolbar tooltip.
             let tooltip = match self.keymap.label("session.reconnect") {
                 Some(shortcut) => format!("{} ({shortcut})", strings.session_reconnect),
                 None => strings.session_reconnect.to_owned(),
@@ -1184,42 +1194,20 @@ impl ShelluneView {
             right.push(button.into_any_element());
         }
         if kinds.contains(&BarControl::Sidebar) {
-            let (label, icon) = self.session_sidebar_label();
-            let pending = self.sidebar_approval().is_some();
-            let active = self.right_dock_tool_drawn(crate::app::workbench::DockTool::Ai)
-                || self.right_dock_tool_drawn(crate::app::workbench::DockTool::Notes);
-            right.push(
-                self.bar_icon("session.sidebar", icon, label.to_owned(), active)
-                    .size(metrics.hit_target())
-                    .flex_none()
-                    .relative()
-                    .when(pending, |button| {
-                        button.child(notice_badge(
-                            Tone::Warning,
-                            "session.sidebar.pending",
-                            metrics,
-                        ))
-                    })
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_session_sidebar(cx)))
-                    .into_any_element(),
-            );
+            right.push(self.session_side_tools(cx).into_any_element());
         }
         if kinds.contains(&BarControl::Monitor) {
-            let monitor = copy::monitor_ux::monitor_ux_for(self.workspace.locale());
-            let tooltip = match self.keymap.label("monitor.toggle_panel") {
-                Some(shortcut) => format!("{} ({shortcut})", monitor.panel_title),
-                None => monitor.panel_title.to_owned(),
-            };
+            let label = copy::monitor_ux::monitor_ux_for(self.workspace.locale()).panel_title;
             right.push(
-                self.bar_icon(
+                self.session_tool_button(
                     "session.monitor",
                     Icon::Monitor,
-                    tooltip,
+                    label,
+                    label,
+                    "monitor.toggle_panel",
                     self.monitor_side_panel_drawn(),
                 )
-                .size(metrics.hit_target())
-                .flex_none()
-                .on_click(cx.listener(move |view, _event, window, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
                     view.toggle_session_monitor(id, window, cx);
                 }))
                 .into_any_element(),
@@ -1455,17 +1443,9 @@ impl ShelluneView {
     /// Whether the top row is too narrow for every part at its full size, so it draws
     /// the compact form (R2, R9).
     ///
-    /// That is 200% text in a small window: the brand, the hosts tab's word and count,
-    /// a session tab of the strip's minimum width, the strip's controls, a caption gap,
-    /// the page tools and the window buttons need more than the window has. The
-    /// compact row drops the brand mark and the new-tab chevron (its shells are in the
-    /// palette and on the hosts home's own menu), shows the hosts tab as its icon, the
-    /// page tools at the pointer target's size, and only the current session tab; the
-    /// list of every tab beside the strip reaches the rest; the notices the full row
-    /// would draw beside the page tools are folded into its controls
-    /// ([`NoticeForm::Folded`]). It is decided from the window's width, the text size
-    /// and which notices there are, never from a measured layout, so the row cannot flip
-    /// between its two forms from one frame to the next.
+    /// The compact row keeps the current tab, page tools and session controls.
+    /// Other tabs remain in the list. The decision uses the viewport and
+    /// visible notices so wrapping cannot toggle the mode between frames.
     pub(super) fn header_compact(&self) -> bool {
         let metrics = self.metrics();
         // Each notice the full row would draw takes at least an icon's room beside the
@@ -1769,18 +1749,33 @@ impl ShelluneView {
     }
 
     /// The narrowest a session tab becomes in the row as it is drawn now (R2).
-    pub(super) fn tab_min_width(&self) -> Pixels {
+    pub(super) fn tab_min_width(&self, title: Pixels) -> Pixels {
         if self.header_compact() {
             self.metrics().tab_compact_min_width()
         } else {
-            self.metrics().tab_min_width()
+            // Reserve the close target even when it is hidden, plus the dot,
+            // host tile, two body gaps and the outside edges. Short shell
+            // labels keep their number. Long names still share the strip.
+            let metrics = self.metrics();
+            let fixed = metrics.hit_target()
+                + metrics.scale(
+                    super::TAB_AVATAR_SIZE
+                        + components::STATUS_DOT_SIZE
+                        + 2.0 * super::TAB_BODY_GAP,
+                )
+                + metrics.space(spacing::SNUG)
+                + metrics.space(spacing::HAIRLINE)
+                + px(components::HAIRLINE_WIDTH) * 2.0;
+            metrics
+                .tab_min_width()
+                .max(fixed + title.min(metrics.name_min_width()))
         }
     }
 
     /// The narrowest a session tab becomes in the row as it is drawn now, for a test.
     #[cfg(test)]
     pub fn tab_min_width_for_test(&self) -> Pixels {
-        self.tab_min_width()
+        self.tab_min_width(px(0.0))
     }
 
     /// A square icon button of the top bar.
@@ -1820,17 +1815,73 @@ impl ShelluneView {
             Some(shortcut) => format!("{} ({shortcut})", ux.search),
             None => ux.search.to_owned(),
         };
-        self.bar_icon("palette.open", Icon::Search, tooltip, false)
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.toggle_palette(window, cx);
-            }))
+        let metrics = self.metrics();
+        let tabs = self.workspace.layout().tabs().len();
+        let notices = self.topbar_notice_count() + usize::from(self.mcp_topbar_visible());
+        // Keep a discoverable command shortcut on the home screen. Never crowd a tab
+        // strip or displace a live status control when the session list grows.
+        let show_label = !self.header_compact()
+            && !self.shows_terminal(self.workspace.destination())
+            && tabs <= 2
+            && self.viewport_width
+                >= metrics.scale(
+                    HEADER_FULL_ROW
+                        + PALETTE_TRIGGER_ROOM
+                        + (tabs + notices) as f32 * NOTICE_WORDS_ROOM,
+                ) + platform_header_room(Platform::current(), metrics);
+        let trigger = if show_label {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(metrics.compact_control_height())
+                .pl(metrics.space(spacing::SNUG))
+                .pr(metrics.space(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
+                .bg(theme::swatch(palette::SURFACE_SUNKEN))
+                .border_1()
+                .border_color(theme::swatch(palette::BORDER))
+                .rounded(metrics.radius_medium())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .cursor_pointer()
+                .hover(|style| {
+                    style
+                        .bg(theme::swatch(palette::CARD))
+                        .border_color(theme::swatch(palette::BORDER_STRONG))
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                })
+                .child(icons::icon(
+                    Icon::Search,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::TEXT_MUTED),
+                ))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(
+                            copy::redesign_ux::redesign_ux_for(self.workspace.locale())
+                                .command_palette,
+                        )
+                        .debug_selector(|| "palette.open.label".to_owned()),
+                )
+                .when_some(shortcut, |row, key| {
+                    row.child(components::kbd(key, metrics))
+                })
+                .id("palette.open")
+                .debug_selector(|| "palette.open".to_owned())
+                .tooltip(components::tooltip(tooltip))
+        } else {
+            self.bar_icon("palette.open", Icon::Search, tooltip, false)
+        };
+        trigger.on_click(cx.listener(|this, _event, window, cx| {
+            this.toggle_palette(window, cx);
+        }))
     }
 
     /// Opens the new-terminal launcher (local shells, quick connect, and saved hosts).
     ///
-    /// When no terminal tabs are open in a full top bar, renders as an explicit
-    /// `+ New terminal` lightweight pill so the trigger is immediately unambiguous (R2).
-    /// Once tabs are open — or in compact mode — renders as a compact `+` icon button.
+    /// Show the launcher label with the first terminal and a plus beside existing tabs.
     fn new_tab_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ux = copy::ux();
@@ -1855,63 +1906,27 @@ impl ShelluneView {
             }
         });
         let button = if !has_tabs && !compact {
-            let resting_ink = theme::swatch(if open {
-                palette::TEXT_PRIMARY
-            } else {
-                palette::TEXT_SECONDARY
-            });
-            let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
-            let hover_fill = theme::swatch(palette::SURFACE_HOVER);
-            let hover_border = theme::swatch(palette::BORDER_STRONG);
-            div()
-                .group(components::ICON_GROUP)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::NARROW))
-                .h(metrics.compact_control_height())
-                .px(metrics.space(spacing::SNUG))
-                .rounded_full()
-                .bg(theme::swatch(if open {
-                    palette::SURFACE_SELECTED
-                } else {
-                    palette::SURFACE
-                }))
-                .border_1()
-                .border_color(theme::swatch(if open {
-                    palette::BORDER_STRONG
-                } else {
-                    palette::BORDER
-                }))
-                .text_size(metrics.label_size())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(resting_ink)
-                .cursor_pointer()
-                .when(!open, |pill| {
-                    pill.hover(move |style| {
-                        style
-                            .bg(hover_fill)
-                            .border_color(hover_border)
-                            .text_color(hover_ink)
-                    })
-                })
-                .child(
-                    icons::icon(Icon::Plus, metrics.small_icon_size(), resting_ink).when(
-                        !open,
-                        |svg| {
-                            svg.group_hover(components::ICON_GROUP, move |style| {
-                                style.text_color(hover_ink)
-                            })
-                        },
-                    ),
-                )
-                .child(components::line_text(ux.new_terminal))
-                .id("header.primary")
-                .debug_selector(|| "header.primary".to_owned())
-                .when(!open, |pill| {
-                    pill.tooltip(components::tooltip(SharedString::from(tooltip)))
-                })
-                .on_click(on_click)
+            components::icon_label_button_sized(
+                Icon::Terminal,
+                ux.new_terminal,
+                Variant::Ghost,
+                components::ButtonSize::Compact,
+                metrics,
+            )
+            .child(icons::icon(
+                Icon::ChevronDown,
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_MUTED),
+            ))
+            .when(open, |button| {
+                button.bg(theme::swatch(palette::SURFACE_SELECTED))
+            })
+            .id("header.primary")
+            .debug_selector(|| "header.primary".to_owned())
+            .when(!open, |button| {
+                button.tooltip(components::tooltip(SharedString::from(tooltip)))
+            })
+            .on_click(on_click)
         } else {
             components::icon_only_button(Icon::Plus, metrics)
                 .size(size)
@@ -1968,7 +1983,9 @@ impl ShelluneView {
         let ux = copy::ux();
         let locale = self.workspace.locale();
         let platform = self.keymap.platform();
-        let current = self.keymap.label(spec.id);
+        let words = copy::workbench_ux::workbench_ux_for(locale);
+        let current = self.keymap.keystrokes(spec.id);
+        let defaults = spec.default_keystrokes(platform);
         let (header, subtitle) = self.modal_header(
             Some(Icon::Key),
             ux.keys_capture_title.to_owned(),
@@ -1977,9 +1994,22 @@ impl ShelluneView {
             cx,
             |this, cx| this.keys_capture_cancel(cx),
         );
-        // The action being bound and the combination in force now, then the refusal of
-        // the last combination pressed, if any, and how to leave.
-        let body = div()
+        let binding = |label: &'static str, keys: &[String]| {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .flex_wrap()
+                .gap(metrics.space(spacing::TIGHT))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .child(div().flex_1().child(label))
+                .when(keys.is_empty(), |row| row.child(ux.keys_unbound))
+                .children(keys.iter().map(|key| {
+                    components::kbd(crate::app::keymap::keystroke_label(key, platform), metrics)
+                }))
+        };
+        let mut body = div()
             .flex()
             .flex_col()
             .gap(metrics.space(spacing::SNUG))
@@ -1991,7 +2021,7 @@ impl ShelluneView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(metrics.space(spacing::TIGHT))
+                    .gap(metrics.space(spacing::SNUG))
                     .px(metrics.space(spacing::BASE))
                     .py(metrics.space(spacing::SNUG))
                     .rounded(metrics.radius_medium())
@@ -2000,53 +2030,95 @@ impl ShelluneView {
                     .border_color(theme::swatch(palette::BORDER))
                     .child(
                         div()
-                            .whitespace_normal()
-                            .text_size(metrics.body_size())
-                            .font_weight(metrics.medium_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(SharedString::from(spec.name(locale))),
-                    )
-                    .child(
-                        div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(match current {
-                                Some(current) => {
-                                    components::kbd(current, metrics).into_any_element()
-                                }
-                                None => div()
-                                    .child(SharedString::from(ux.keys_unbound))
-                                    .into_any_element(),
-                            }),
-                    ),
-            )
-            .when_some(capture.problem.as_ref(), |card, problem| {
-                card.child(
-                    components::banner(Tone::Danger, metrics)
-                        .debug_selector(|| "keys.capture.error".to_owned())
-                        .child(SharedString::from(problem.text(locale, platform))),
+                            .gap(metrics.space(spacing::SNUG))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_size(metrics.body_size())
+                                    .font_weight(metrics.medium_weight())
+                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .child(spec.name(locale)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(spec.context.label(locale)),
+                            ),
+                    )
+                    .child(binding(words.shortcuts_current, current))
+                    .when(defaults != current, |group| {
+                        group.child(binding(words.shortcuts_default, &defaults))
+                    }),
+            );
+        let mut footer = components::modal_footer(metrics);
+        if let Some(problem) = &capture.problem {
+            let text = if let crate::app::keymap::Problem::Conflict {
+                first,
+                second,
+                keystroke,
+            } = problem
+            {
+                let action = if *first == spec.id { *second } else { *first };
+                let other =
+                    crate::app::keymap::action(action).map_or(action, |spec| spec.name(locale));
+                footer = footer.child(
+                    components::compact_button(
+                        words.shortcuts_find_owner,
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("keys.capture.owner")
+                    .debug_selector(|| "keys.capture.owner".to_owned())
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.keys_capture_cancel(cx);
+                        view.show_key_action(action, window, cx);
+                    })),
+                );
+                copy::fill(
+                    words.shortcuts_collision,
+                    &[
+                        (
+                            "key",
+                            &crate::app::keymap::keystroke_label(keystroke, platform),
+                        ),
+                        ("action", other),
+                    ],
                 )
-            })
+            } else {
+                problem.text(locale, platform)
+            };
+            body = body.child(
+                components::banner(Tone::Danger, metrics)
+                    .whitespace_normal()
+                    .debug_selector(|| "keys.capture.error".to_owned())
+                    .child(text),
+            );
+        }
+        let hint = if current.len() > 1 {
+            format!("{} {}", words.shortcuts_reassign_hint, ux.keys_capture_hint)
+        } else {
+            ux.keys_capture_hint.to_owned()
+        };
+        let body = body
             .child(
                 div()
                     .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(ux.keys_capture_hint),
+                    .child(hint),
             )
             .into_any_element();
-        let footer = components::modal_footer(metrics).child(
+        let footer = footer.child(
             components::compact_button(ux.keys_capture_cancel, Variant::Ghost, metrics)
                 .h(metrics.control_height())
                 .id("keys.capture.cancel")
                 .debug_selector(|| "keys.capture.cancel".to_owned())
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.keys_capture_cancel(cx);
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.keys_capture_cancel(cx))),
         );
         // Nothing typed can be lost here, so a press outside the dialog is a way out,
         // as it was when the capture was a card.
@@ -2337,13 +2409,8 @@ impl ShelluneView {
 
     /// The header of a dialog with any leading tile: a host's avatar, or an icon.
     ///
-    /// The title and the badge share one column beside the tile. The subtitle is
-    /// returned separately and drawn at the top of the scrolling body: beside the
-    /// icon it wrapped one glyph per line, and in the fixed header a full sentence
-    /// at 200% text left the body 24px tall, so the editor could not be scrolled
-    /// into view (R4). A title with a badge wraps on spaces: at 720×480 and 200% the
-    /// column is narrower than one word, and truncate would cut a glyph with no
-    /// ellipsis.
+    /// Keep the subtitle in the scrolling body so a long description cannot
+    /// push the editor out of view. The title wraps alongside its badge.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn modal_header_lead(
         &self,
@@ -2441,38 +2508,19 @@ impl ShelluneView {
         (bar, subtitle)
     }
 
-    /// Where a running attempt is: four steps, the one in flight marked, and the way
-    /// it signs in written once underneath (R17).
-    ///
-    /// It replaces a stage line, a target line, a status chip and a form that all said
-    /// "connecting" at once. Nothing here is editable: an attempt in flight cannot change
-    /// how it signs in, and fields that looked editable only invited a change that would
-    /// not take effect. When the server or the shell asks something, the step that
-    /// asks is marked as waiting for the user and the question follows below.
-    fn connection_progress(&self) -> Div {
-        use crate::app::remote::RemoteStatus;
+    /// Use only phases reported by the connection. A question takes the
+    /// place of progress until it has been answered.
+    fn connection_progress(&self, panel: &crate::app::remote::RemotePanel) -> Div {
         let metrics = self.metrics();
-        let strings = self.strings();
         let ux = copy::ux();
-        let Some(panel) = self.remote.as_ref() else {
-            return div();
-        };
-        let host = panel.host();
-        let status = panel.status();
-        let session_state = self
+        let current = match self
             .form_session
             .and_then(|id| self.workspace.session(id))
-            .map(|session| session.state().clone());
-        let (current, waiting) = match status {
-            RemoteStatus::VerifyingHost(_) => (1, Some(strings.remote_wait_identity)),
-            RemoteStatus::ConfirmingProxy { .. } => (0, Some(strings.remote_proxy_title)),
-            RemoteStatus::ConfirmingX11 { .. } => (0, Some(strings.x11_trusted_title)),
-            RemoteStatus::ChallengingAuth { .. } => (2, Some(strings.remote_challenge_waiting)),
-            _ => match session_state {
-                Some(SessionState::VerifyingHost) => (1, None),
-                Some(SessionState::Authenticating) => (2, None),
-                _ => (0, None),
-            },
+            .map(|session| session.state())
+        {
+            Some(SessionState::VerifyingHost) => 1,
+            Some(SessionState::Authenticating) => 2,
+            _ => 0,
         };
         let steps = [
             ux.connect_step_dial,
@@ -2480,20 +2528,16 @@ impl ShelluneView {
             ux.connect_step_login,
             ux.connect_step_terminal,
         ];
-        let mut list = div()
+        let mut track = div()
             .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::TIGHT + 2.0))
-            .py(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::BASE))
-            .rounded(metrics.radius_medium())
-            .bg(theme::swatch(palette::CHROME))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .items_center()
+            .justify_between()
+            .gap(metrics.space(spacing::TIGHT))
+            .w_full()
             .debug_selector(|| "remote.stage".to_owned());
-        for (index, label) in steps.iter().enumerate() {
+        for (index, label) in steps.into_iter().enumerate() {
+            let active = index == current;
             let done = index < current;
-            let now = index == current;
             let mark = if done {
                 icons::icon(
                     Icon::Check,
@@ -2501,13 +2545,7 @@ impl ShelluneView {
                     theme::swatch(palette::POSITIVE),
                 )
                 .into_any_element()
-            } else if now && waiting.is_some() {
-                components::status_mark(
-                    Tone::Warning,
-                    metrics.scale(components::ATTENTION_MARK_SIZE),
-                )
-                .into_any_element()
-            } else if now {
+            } else if active {
                 progress_pulse(metrics)
             } else {
                 div()
@@ -2516,89 +2554,73 @@ impl ShelluneView {
                     .bg(theme::swatch(palette::BORDER_STRONG))
                     .into_any_element()
             };
-            let mut line = div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(metrics.space(spacing::TIGHT))
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(metrics.icon_size())
-                        .child(mark),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.label_size())
-                        .when(now, |text| text.font_weight(FontWeight::MEDIUM))
-                        .text_color(theme::swatch(if now {
-                            palette::TEXT_PRIMARY
-                        } else if done {
-                            palette::TEXT_SECONDARY
-                        } else {
-                            palette::TEXT_MUTED
-                        }))
-                        .when(now, |text| {
-                            text.debug_selector(|| "remote.stage.value".to_owned())
-                        })
-                        .child(*label),
-                );
-            // The first step says where it is going, the third with what it signs in:
-            // the two facts a person checks when a connection takes long.
-            if index == 0 {
-                line = line.child(
-                    components::copy_on_click(
+            if index > 0 {
+                track = track.child(div().h(px(components::HAIRLINE_WIDTH)).flex_1().bg(
+                    theme::swatch(if index <= current {
+                        palette::ACCENT
+                    } else {
+                        palette::BORDER
+                    }),
+                ));
+            }
+            track = track.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(metrics.space(spacing::HALF))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(if active {
+                        palette::ACCENT
+                    } else {
+                        palette::TEXT_MUTED
+                    }))
+                    .when(active, |step| {
+                        step.font_weight(FontWeight::SEMIBOLD)
+                            .debug_selector(|| "remote.stage.value".to_owned())
+                    })
+                    .child(
                         div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(metrics.small_icon_size())
+                            .child(mark),
+                    )
+                    .child(label),
+            );
+        }
+        let method = panel.method();
+        let detail = if method.needs_key_path() && !panel.key_path().is_empty() {
+            format!("{} · {}", method.label(self.strings()), panel.key_path())
+        } else {
+            method.label(self.strings()).to_owned()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(metrics.space(spacing::BASE))
+            .pt(metrics.space(spacing::TIGHT))
+            .child(track)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(div().flex_none().child(self.strings().host_auth_title))
+                    .child(
+                        div()
+                            .id("remote.method.summary")
+                            .debug_selector(|| "remote.method.summary".to_owned())
                             .min_w_0()
                             .truncate()
-                            .font_family(crate::app::terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "remote.target".to_owned()),
-                        host.target(),
-                    )
-                    .child(SharedString::from(host.target())),
-                );
-            }
-            if index == 2 {
-                let method = panel.method();
-                let detail = if method.needs_key_path() && !panel.key_path().is_empty() {
-                    format!("{} · {}", method.label(strings), panel.key_path())
-                } else {
-                    method.label(strings).to_owned()
-                };
-                line = line.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "remote.method.summary".to_owned())
-                        .child(SharedString::from(detail)),
-                );
-            }
-            if now && let Some(detail) = waiting {
-                line = line
-                    .child(
-                        components::chip(strings.remote_waiting, Tone::Warning, metrics)
-                            .debug_selector(|| "remote.waiting".to_owned()),
-                    )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "remote.waiting.detail".to_owned())
+                            .tooltip(components::tooltip(detail.clone()))
                             .child(SharedString::from(detail)),
-                    );
-            }
-            list = list.child(line);
-        }
-        list
+                    ),
+            )
     }
 
     /// The connection being set up, or the quick-connect form, as a dialog.
@@ -2607,36 +2629,8 @@ impl ShelluneView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let ux = copy::ux();
         if self.quick_open {
-            let (header, subtitle) = self.modal_header(
-                Some(Icon::Plug),
-                strings.quick_connect_title.to_owned(),
-                Some(ux.quick_hint.to_owned()),
-                "quick.close",
-                cx,
-                |this, cx| {
-                    this.cancel_quick_connect(cx);
-                },
-            );
-            let body = div()
-                .px(metrics.space(spacing::LOOSE))
-                .pb(metrics.space(spacing::LOOSE))
-                .child(self.quick_panel(cx))
-                .into_any_element();
-            return Some(self.modal(
-                window,
-                "quick.dialog",
-                520.0,
-                ModalContent {
-                    header,
-                    subtitle,
-                    body,
-                    footer: None,
-                },
-            ));
+            return Some(self.quick_dialog(window, cx));
         }
         if !(self.showing_connection_form && self.remote.is_some()) {
             return None;
@@ -2653,24 +2647,24 @@ impl ShelluneView {
             .as_ref()
             .filter(|panel| matches!(panel.status(), crate::app::remote::RemoteStatus::Connecting))
             .map(|_| theme::Enter::Rise);
-        Some(self.modal_with(
-            window,
-            "remote.dialog",
-            600.0,
-            content,
-            ModalBehaviour {
-                entrance,
-                ..Default::default()
-            },
-        ))
+        Some(
+            self.modal_with(
+                window,
+                "remote.dialog",
+                CONNECTION_CARD_MAX_WIDTH,
+                content,
+                ModalBehaviour {
+                    entrance,
+                    scroll: Some(self.remote_controls.scroll.clone()),
+                    ..Default::default()
+                },
+            )
+            .tab_group()
+            .track_focus(&self.remote_controls.scope),
+        )
     }
 
-    /// Whether the connection being set up is drawn in its own tab rather than as a
-    /// dialog: it has a session, and that session's tab is the one on screen.
-    ///
-    /// Pressing Connect is going to that server, so the window goes there: the tab
-    /// opens at once and the steps, a question or a failure are where the terminal is
-    /// about to be, instead of a dialog over the list that was just left.
+    /// The active SSH tab owns its connection form. Other tabs remain accessible.
     pub(super) fn connection_inline(&self) -> bool {
         self.showing_connection_form
             && !self.quick_open
@@ -2684,49 +2678,26 @@ impl ShelluneView {
     /// The connection being set up, drawn in the terminal area of its tab.
     pub(super) fn connection_page(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let metrics = self.metrics();
-        let ModalContent {
-            header,
-            subtitle,
-            body,
-            footer,
-        } = self.connection_content(cx)?;
+        let content = self.connection_content(cx)?;
         Some(
             div()
                 .id("remote.page")
+                .tab_group()
+                .track_focus(&self.remote_controls.scope)
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
                 .items_center()
-                .overflow_y_scroll()
+                .justify_center()
                 .bg(theme::swatch(palette::CANVAS))
-                .px(metrics.space(spacing::LOOSE))
-                .py(metrics.space(spacing::LOOSE * 2.0))
-                .debug_selector(|| "remote.dialog".to_owned())
-                // The attempt's card is the status card of a session on its way: it
-                // rises into place in the tab, like the card an ended session shows (R3).
-                .child(theme::enter(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        // A definite width, capped by the page: a card only as
-                        // wide as "full, at most N" was measured before its footer's
-                        // buttons wrapped, and they hung below its edge.
-                        .w(metrics.scale(CONNECTION_CARD_MAX_WIDTH))
-                        .max_w_full()
-                        .rounded(metrics.radius_xlarge())
-                        .bg(theme::swatch(palette::SURFACE))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .shadow(theme::Elevation::Overlay.shadows())
-                        .debug_selector(|| "remote.page.card".to_owned())
-                        .child(header)
-                        .children(subtitle)
-                        .child(body)
-                        .children(footer),
-                    "remote.page.enter",
-                    theme::Enter::Rise,
+                .p(metrics.space(spacing::BASE))
+                .debug_selector(|| "remote.page".to_owned())
+                .child(components::inline_dialog(
+                    "remote.dialog",
+                    metrics.scale(CONNECTION_CARD_MAX_WIDTH),
+                    content,
+                    self.remote_controls.scroll.clone(),
                 )),
         )
     }
@@ -2746,18 +2717,22 @@ impl ShelluneView {
             return None;
         }
         let host = panel.host();
-        let (status_label, tone) = super::remote_status_label(panel.status(), strings);
-        // The hint is about choosing a sign-in; while the server asks a question or
-        // the connection runs, it would only be in the way.
-        // A failure already says what happened and what to do next. The sign-in hint
-        // on top of it pushed that next line past the window (R4).
-        let choosing = matches!(panel.status(), crate::app::remote::RemoteStatus::Idle);
-        let failed = matches!(panel.status(), crate::app::remote::RemoteStatus::Failed(_));
-        // The head names the host and the address once. The state is the body's job:
-        // a chip here said "connecting" a second time beside the progress that says it.
-        let in_flight = panel.status().is_busy() || panel.status().is_asking();
-        let (header, subtitle) = self.modal_header_lead(
-            Some(host_avatar(
+        let target_id = self.current_chain_target();
+        let status = panel.status();
+        let busy = matches!(status, crate::app::remote::RemoteStatus::Connecting);
+        let title = format!("{} {}", ux.connect_title, host.name());
+        let target = host.target();
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::SNUG))
+            .pl(metrics.space(spacing::LOOSE))
+            .pr(metrics.space(spacing::BASE))
+            .pt(metrics.space(spacing::BASE))
+            .pb(metrics.space(spacing::SNUG))
+            .debug_selector(|| "remote.header".to_owned())
+            .child(host_avatar(
                 host.name(),
                 &self
                     .monograms()
@@ -2766,74 +2741,82 @@ impl ShelluneView {
                 self.host_platform(host.id()),
                 false,
                 metrics,
-            )),
-            format!("{} {}", ux.connect_title, host.name()),
-            // While an attempt runs, its first step names the address; saying it under
-            // the title too was the same line twice.
-            (!in_flight).then(|| host.target()),
-            None,
-            "remote.close",
-            cx,
-            |this, cx| this.close_remote(cx),
-        );
-        let asking = panel.status().is_asking();
-        // The progress belongs to an attempt in flight or waiting for an answer. A form
-        // that has not started and a finished failure say what they are on their own.
-        let show_progress = panel.status().is_busy() || asking;
-        let _ = (status_label, tone);
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(
+                        div()
+                            .id("remote.title")
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.title_size())
+                            .font_weight(metrics.title_weight())
+                            .tooltip(components::tooltip(title.clone()))
+                            .child(SharedString::from(title)),
+                    )
+                    .child(
+                        components::copy_on_click(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(metrics.caption_size())
+                                .font_family(terminal::monospace_family())
+                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                                .debug_selector(|| "remote.target".to_owned()),
+                            target.clone(),
+                        )
+                        .id("remote.target")
+                        .tooltip(components::tooltip(target.clone()))
+                        .child(SharedString::from(target)),
+                    ),
+            )
+            .when(status.is_asking(), |row| {
+                row.child(
+                    components::chip(strings.remote_waiting, Tone::Warning, metrics)
+                        .debug_selector(|| "remote.waiting".to_owned()),
+                )
+            })
+            .child(components::tab_button(
+                components::icon_only_button(Icon::Close, metrics)
+                    .id("remote.close")
+                    .debug_selector(|| "remote.close".to_owned())
+                    .tooltip(components::tooltip(if busy || status.is_asking() {
+                        strings.remote_cancel_attempt
+                    } else {
+                        ux.tool_close
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.connection_can_interact(cx)
+                            && this.current_chain_target() == target_id
+                        {
+                            this.close_remote(cx);
+                        }
+                    })),
+            ));
         let body = div()
             .flex()
             .flex_col()
+            .flex_none()
+            .track_focus(&self.remote_controls.body)
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::SNUG))
             .px(metrics.space(spacing::LOOSE))
-            .pb(metrics.space(spacing::LOOSE))
-            .when(show_progress, |body| body.child(self.connection_progress()))
-            .when(choosing, |body| {
-                body.child(
-                    div()
-                        .text_size(metrics.label_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(ux.connect_hint),
-                )
-            })
+            .pb(metrics.space(spacing::BASE))
+            .when(busy, |el| el.child(self.connection_progress(panel)))
             .child(self.remote_panel(cx))
-            .child(self.other_attempts(cx))
+            .children(self.other_attempts(cx))
             .into_any_element();
-        // A connection that is already running can go on without the dialog: it keeps
-        // its tab, and clicking that tab brings the dialog back. A failure is finished,
-        // so that button would only take the room the reason and the next step need.
-        // An attempt that is really in flight can also be ended here, which is the
-        // only place it can be ended while the dialog is still what is on screen.
-        let can_background = self.form_session.is_some() && in_flight && !failed;
-        let can_cancel = panel.status().is_busy() || asking;
-        let footer = (can_background || can_cancel).then(|| {
-            components::modal_footer(metrics)
-                .when(can_cancel, |row| {
-                    row.child(self.text_button(
-                        SharedString::from("remote.cancel"),
-                        strings.remote_cancel_attempt,
-                        Variant::Secondary,
-                        cx,
-                        |view, cx| view.close_remote(cx),
-                    ))
-                })
-                .when(can_background, |row| {
-                    row.child(self.text_button(
-                        SharedString::from("remote.hide"),
-                        ux.connect_background,
-                        Variant::Ghost,
-                        cx,
-                        |view, cx| view.hide_connection(cx),
-                    ))
-                })
-        });
         Some(ModalContent {
             header,
-            subtitle,
+            subtitle: None,
             body,
-            footer,
+            footer: self.connection_actions(cx),
         })
     }
 
@@ -2997,9 +2980,7 @@ impl ShelluneView {
             this.tool = None;
             this.remember_tool_focus_pending = false;
             this.forwards.close_editor();
-            this.pending_exposure = None;
-            // A question about one rule is about a page that is no longer on screen.
-            this.forward_confirm = None;
+            this.dismiss_forward_actions();
             this.snippet_panel.keep();
             this.snippet_panel.end_edit();
             this.restore_focus_pending = true;
@@ -3079,17 +3060,6 @@ impl ShelluneView {
                     .pb(metrics.space(spacing::LOOSE))
                     .child(list)
                     .into_any_element();
-                let footer = self.transfers.has_finished().then(|| {
-                    components::modal_footer(metrics)
-                        .justify_end()
-                        .child(self.text_button(
-                            SharedString::from("transfers.center.clear_finished"),
-                            ux.transfers_clear_finished,
-                            Variant::Secondary,
-                            cx,
-                            |this, cx| this.clear_finished_transfers(None, cx),
-                        ))
-                });
                 // Transfers is a live status viewer with no unsaved form input, so
                 // clicking the dimmed scrim outside dismisses it cleanly.
                 let dismiss: components::ModalDismiss = Box::new(cx.listener(
@@ -3100,15 +3070,14 @@ impl ShelluneView {
                 Some(self.modal_with(
                     window,
                     "transfers.dialog",
-                    680.0,
+                    880.0,
                     ModalContent {
                         header,
                         subtitle,
                         body,
-                        footer,
+                        footer: None,
                     },
                     ModalBehaviour {
-                        scroll: Some(self.transfer_inspection.center_scroll.clone()),
                         dismiss: Some(dismiss),
                         ..ModalBehaviour::default()
                     },
@@ -3254,12 +3223,35 @@ impl ShelluneView {
 // ---------------------------------------------------------------------------
 
 impl ShelluneView {
+    #[cfg(feature = "ui-capture")]
+    pub(crate) fn capture_edit_command(
+        &mut self,
+        delete: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let id = self
+            .snippets
+            .snippets()
+            .first()
+            .ok_or_else(|| "no command".to_owned())?
+            .id();
+        if delete {
+            self.ask_command_delete(id, cx);
+        } else {
+            self.open_snippet_editor(Some(id), cx);
+        }
+        Ok(())
+    }
+
     /// Opens the manager of the saved commands, on the list or on a new command.
     ///
     /// Opening it reads nothing new: the library was read when the window started, and a
     /// file that could not be read then is still reported here. Nothing is inserted into a
     /// terminal by opening the manager.
     pub(crate) fn open_snippets(&mut self, new: bool, cx: &mut Context<Self>) {
+        if self.tool == Some(Tool::Snippets) && self.snippet_panel.is_editing() {
+            return;
+        }
         self.open_tool(Tool::Snippets, cx);
         self.snippet_panel.keep();
         self.snippet_picker = None;
@@ -3267,12 +3259,12 @@ impl ShelluneView {
         // without saying why.
         self.snippet_panel.set_tag_filter(None);
         self.snippet_panel.set_folder_filter(None);
-        self.snippet_panel.session = self.active;
+        self.snippet_panel.target = self.command_target(cx);
         self.snippet_panel.expanded_filter = None;
         self.snippet_panel.favorites_only = false;
         self.snippet_panel.reset_selection();
         if self.snippet_panel.search_field().is_none() {
-            let placeholder = copy::ux_for(self.workspace.locale()).snippet_search_placeholder;
+            let placeholder = copy::snippet_vars_for(self.workspace.locale()).picker_search;
             let field = cx.new(|cx| {
                 let mut field = TextField::new(placeholder, cx);
                 field.set_leading_icon(Icon::Search, cx);
@@ -3280,8 +3272,11 @@ impl ShelluneView {
                 field
             });
             cx.observe(&field, |view, field, cx| {
-                let text = field.read(cx).text().to_owned();
-                if view.snippet_panel.set_query(text) {
+                let field = field.read(cx);
+                if !field.is_composing()
+                    && view.snippet_panel.query() != field.text()
+                    && view.snippet_panel.set_query(field.text())
+                {
                     cx.notify();
                 }
             })
@@ -3307,7 +3302,7 @@ impl ShelluneView {
         if new {
             self.open_snippet_editor(None, cx);
         } else {
-            self.close_snippet_editor(cx);
+            self.snippet_panel.end_edit();
             // When saved commands exist, the search field takes focus so typing filters
             // immediately while Up/Down/Enter walk and insert; when empty, the dialog
             // body takes focus so Escape and keyboard navigation still hold it.
@@ -3324,131 +3319,6 @@ impl ShelluneView {
         } else {
             self.snippet_focus.clone()
         }
-    }
-
-    /// Opens the editor on one command, or on a command that has not been written yet.
-    ///
-    /// The fields are made per opening, so they start from what is really saved (or are
-    /// empty for a new one) and their placeholders are in the language on screen. The name
-    /// field takes the keyboard on the next draw, which is where a dialog's first field
-    /// belongs.
-    fn open_snippet_editor(&mut self, id: Option<SnippetId>, cx: &mut Context<Self>) {
-        let ux = copy::ux();
-        let labels = copy::snippet_vars_for(self.workspace.locale());
-        let metrics = self.metrics();
-        let (name_text, body_text, tags_text, folder_text, send_mode, delay_text) =
-            match id.and_then(|id| self.snippets.get(id).cloned()) {
-                Some(snippet) => (
-                    snippet.name().to_owned(),
-                    snippet.body().to_owned(),
-                    snippet.tags().join(", "),
-                    snippet
-                        .folder()
-                        .map(shellune_core::GroupPath::to_canonical)
-                        .unwrap_or_default(),
-                    snippet.send_mode(),
-                    snippet
-                        .line_delay_ms_option()
-                        .map(|ms| ms.to_string())
-                        .unwrap_or_default(),
-                ),
-                None => (
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    shellune_core::SnippetSendMode::AllAtOnce,
-                    String::new(),
-                ),
-            };
-        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-        let name = cx.new(|cx| TextField::with_text(ux.snippet_name_placeholder, &name_text, cx));
-        let tags = cx.new(|cx| TextField::with_text(labels.tags_placeholder, &tags_text, cx));
-        let folder = cx.new(|cx| TextField::with_text(labels.folder_placeholder, &folder_text, cx));
-        let line_delay =
-            cx.new(|cx| TextField::with_text(ops.snippet_line_delay_placeholder, &delay_text, cx));
-        let body = cx.new(|cx| {
-            let mut area = TextArea::new(&body_text, metrics.scale(SNIPPET_BODY_MAX_HEIGHT), cx);
-            area.set_placeholder(ux.snippet_body_placeholder, cx);
-            area.set_monospace(true, cx);
-            area
-        });
-        // Enter in the name field saves; inside the multi-line body, Enter inserts a new
-        // line and Cmd/Ctrl+Enter saves via `snippet_panel_key`.
-        // Enter in the tags or the folder saves too: they are one-line fields like the
-        // name.
-        let view = cx.entity().downgrade();
-        for field in [&name, &tags, &folder, &line_delay] {
-            field.update(cx, |field, _cx| {
-                let view = view.clone();
-                field.on_submit(move |_text, _window, app| {
-                    let view = view.clone();
-                    // The field is still being updated while it reports the key, and the
-                    // save reads every field, so it runs once that is over.
-                    app.defer(move |app| {
-                        let _ = view.update(app, |view, cx| view.save_snippet_editor(cx));
-                    });
-                    false
-                });
-            });
-        }
-        // Tab walks name, command, tags, folder and back round; Shift+Tab the other way.
-        let name_focus = name.read(cx).focus_handle().clone();
-        let body_focus = body.read(cx).focus_handle().clone();
-        let tags_focus = tags.read(cx).focus_handle().clone();
-        let folder_focus = folder.read(cx).focus_handle().clone();
-        name.update(cx, |field, _cx| {
-            let (body_focus, folder_focus) = (body_focus.clone(), folder_focus.clone());
-            field.on_tab(move |back, window, _app| {
-                window.focus(if back { &folder_focus } else { &body_focus });
-                true
-            });
-        });
-        body.update(cx, |area, _cx| {
-            let (name_focus, tags_focus) = (name_focus.clone(), tags_focus.clone());
-            area.on_tab(move |back, window, _app| {
-                window.focus(if back { &name_focus } else { &tags_focus });
-                true
-            });
-        });
-        tags.update(cx, |field, _cx| {
-            let (body_focus, folder_focus) = (body_focus.clone(), folder_focus.clone());
-            field.on_tab(move |back, window, _app| {
-                window.focus(if back { &body_focus } else { &folder_focus });
-                true
-            });
-        });
-        folder.update(cx, |field, _cx| {
-            let (tags_focus, name_focus) = (tags_focus.clone(), name_focus.clone());
-            field.on_tab(move |back, window, _app| {
-                window.focus(if back { &tags_focus } else { &name_focus });
-                true
-            });
-        });
-        // The dialog redraws as the draft changes, so the length warning and a broken
-        // variable appear while the text can still be changed rather than only after a
-        // refused save.
-        cx.observe(&name, |_view, _field, cx| cx.notify()).detach();
-        cx.observe(&body, |_view, _area, cx| cx.notify()).detach();
-        cx.observe(&tags, |_view, _field, cx| cx.notify()).detach();
-        cx.observe(&folder, |_view, _field, cx| cx.notify())
-            .detach();
-        cx.observe(&line_delay, |_view, _field, cx| cx.notify())
-            .detach();
-        self.snippet_panel.begin_edit(SnippetEditor {
-            id,
-            name,
-            body,
-            tags,
-            folder,
-            send_mode,
-            line_delay,
-            problem: None,
-        });
-        // The keyboard goes to the first field on the next draw, which is the only place
-        // with a window to give it to.
-        self.snippet_focus_pending = Some(name_focus);
-        cx.notify();
     }
 
     /// Opens the Snippets manager on a new snippet pre-filled with `body_text` (R6, R8).
@@ -3480,14 +3350,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Puts the editor away without saving anything. What was typed is dropped.
-    pub(super) fn close_snippet_editor(&mut self, cx: &mut Context<Self>) {
-        if self.snippet_panel.end_edit().is_some() {
-            self.snippet_list_focus(cx);
-            cx.notify();
-        }
-    }
-
     /// Gives the manager's list (or search box) the keyboard again once the editor is gone.
     fn snippet_list_focus(&mut self, cx: &gpui::App) {
         if self.tool == Some(Tool::Snippets) {
@@ -3495,122 +3357,12 @@ impl ShelluneView {
         }
     }
 
-    /// Saves what the editor holds, or says why it cannot be saved.
-    ///
-    /// The library writes the file first and adopts the change only once the file has it,
-    /// so a failed save leaves the list as it was and the draft on screen.
-    fn save_snippet_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.snippet_panel.editor() else {
-            return;
-        };
-        let id = editor.id;
-        let name_field = editor.name.clone();
-        let body_field = editor.body.clone();
-        let tags_field = editor.tags.clone();
-        let folder_field = editor.folder.clone();
-        let send_mode = editor.send_mode;
-        let delay_field = editor.line_delay.clone();
-        let name = name_field.read(cx).text().to_owned();
-        let body = body_field.read(cx).text().to_owned();
-        let tags = crate::app::snippets::parse_tags(tags_field.read(cx).text());
-        let locale = self.workspace.locale();
-        let ops = copy::terminal_ops_ux::terminal_ops_ux_for(locale);
-        let line_delay_ms = if send_mode == shellune_core::SnippetSendMode::LineByLine {
-            let raw = delay_field.read(cx).text().trim().to_owned();
-            if raw.is_empty() {
-                None
-            } else {
-                match raw.parse::<u32>() {
-                    Ok(ms) if ms <= shellune_core::MAX_SNIPPET_LINE_DELAY_MS => Some(ms),
-                    _ => {
-                        delay_field.update(cx, |field, cx| field.set_invalid(true, cx));
-                        if let Some(editor) = self.snippet_panel.editor_mut() {
-                            editor.problem = Some(ops.snippet_line_delay_invalid.to_owned());
-                        }
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        delay_field.update(cx, |field, cx| field.set_invalid(false, cx));
-        let folder = match crate::app::snippets::parse_folder(folder_field.read(cx).text()) {
-            Ok(folder) => folder,
-            Err(error) => {
-                // A folder is a path like a host group, and refused by the same rule; the
-                // draft stays on screen with the field marked.
-                folder_field.update(cx, |field, cx| field.set_invalid(true, cx));
-                let strings = copy::snippet_vars_for(locale);
-                if let Some(editor) = self.snippet_panel.editor_mut() {
-                    editor.problem = Some(copy::fill(
-                        strings.folder_invalid,
-                        &[("reason", &error.to_string())],
-                    ));
-                }
-                cx.notify();
-                return;
-            }
-        };
-        folder_field.update(cx, |field, cx| field.set_invalid(false, cx));
-        let outcome = match id {
-            Some(id) => self
-                .snippets
-                .replace_with_options(id, &name, &body, &tags, folder, send_mode, line_delay_ms)
-                .map(|()| id),
-            None => self.snippets.create_with_options(
-                &name,
-                &body,
-                &tags,
-                folder,
-                send_mode,
-                line_delay_ms,
-            ),
-        };
-        match outcome {
-            Ok(saved) => {
-                self.snippet_panel.end_edit();
-                self.reveal_command(saved, cx);
-                self.snippet_list_focus(cx);
-                self.note_data_changed(cx);
-                self.toast(Tone::Positive, copy::ux().snippet_saved, None, cx);
-            }
-            Err(error) => {
-                let reason = error.text(locale);
-                if let SnippetSaveError::Problem(problem) = &error {
-                    match problem {
-                        shellune_core::SnippetProblem::EmptyName
-                        | shellune_core::SnippetProblem::NameTooLong { .. } => {
-                            name_field.update(cx, |field, cx| field.set_invalid(true, cx));
-                        }
-                        shellune_core::SnippetProblem::EmptyBody
-                        | shellune_core::SnippetProblem::BodyTooLong { .. } => {
-                            body_field.update(cx, |area, cx| area.set_invalid(true, cx));
-                        }
-                        shellune_core::SnippetProblem::TagTooLong { .. }
-                        | shellune_core::SnippetProblem::InvalidTag
-                        | shellune_core::SnippetProblem::TooManyTags { .. } => {
-                            tags_field.update(cx, |field, cx| field.set_invalid(true, cx));
-                        }
-                        shellune_core::SnippetProblem::Unknown { .. }
-                        | shellune_core::SnippetProblem::LineDelayTooLong { .. } => {}
-                    }
-                }
-                if let Some(editor) = self.snippet_panel.editor_mut() {
-                    editor.problem = Some(reason);
-                }
-            }
-        }
-        cx.notify();
-    }
-
     /// Deletes the command the question was asked about.
     fn confirm_snippet_delete(&mut self, id: SnippetId, cx: &mut Context<Self>) {
         if self.snippet_panel.pending_delete() != Some(id) {
             return;
         }
-        self.snippet_panel.keep();
+        self.cancel_command_delete(cx);
         // A redraw or library refresh can move another command under the pointer.
         // Recheck the identity captured by the confirmation before touching disk.
         let results = self.snippet_panel.results(&self.snippets);
@@ -3625,6 +3377,17 @@ impl ShelluneView {
         match self.snippets.remove(id) {
             Ok(true) => {
                 self.note_data_changed(cx);
+                if self.snippet_panel.tag_filter().is_some()
+                    && self.snippet_filter_index(SnippetFilter::Tag) == 0
+                {
+                    self.snippet_panel.set_tag_filter(None);
+                }
+                if self.snippet_panel.folder_filter().is_some()
+                    && self.snippet_filter_index(SnippetFilter::Folder) == 0
+                {
+                    self.snippet_panel.set_folder_filter(None);
+                }
+                self.snippet_panel.reset_preview();
                 let count = self.snippet_panel.results(&self.snippets).len();
                 self.snippet_panel
                     .select(self.snippet_panel.selected(), count);
@@ -3804,13 +3567,19 @@ impl ShelluneView {
         }
     }
 
-    /// The keys the manager reads before its fields do.
-    ///
-    /// The list is walkable: Up and Down move the highlighted command and Enter inserts it
-    /// (the safe of its two actions), so a command can be used without a pointer. Escape is
-    /// the window's own "close what floats" action, which takes one layer at a time — the
-    /// editor, then the deletion question, then the dialog — so a single press never throws
-    /// a draft away.
+    fn ask_command_delete(&mut self, id: SnippetId, cx: &mut Context<Self>) {
+        self.snippet_panel.expanded_filter = None;
+        self.snippet_panel.ask_delete(id);
+        self.snippet_focus_pending = Some(self.snippet_focus.clone());
+        cx.notify();
+    }
+
+    pub(super) fn cancel_command_delete(&mut self, cx: &mut Context<Self>) {
+        self.snippet_panel.keep();
+        self.snippet_list_focus(cx);
+        cx.notify();
+    }
+
     fn snippet_panel_key(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -3818,91 +3587,170 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let secondary = event.keystroke.modifiers.number_of_modifiers() == 1
-            && event.keystroke.modifiers.secondary();
-        let plain = !event.keystroke.modifiers.modified();
-        // While the editor is open, Cmd/Ctrl+Enter saves; other keys belong to its fields.
+        let modifiers = &event.keystroke.modifiers;
+        let secondary = modifiers.number_of_modifiers() == 1 && modifiers.secondary();
+        let plain = !modifiers.modified();
         if self.snippet_panel.is_editing() {
-            if secondary && key == "enter" && self.snippets.can_write() {
+            self.command_editor_key(event, window, cx);
+            return;
+        }
+        if let Some(id) = self.snippet_panel.pending_delete() {
+            if let Some(choice) = StopKey::of(event) {
                 cx.stop_propagation();
-                self.save_snippet_editor(cx);
+                if event.is_held {
+                    return;
+                }
+                match choice {
+                    StopKey::Choose if self.snippet_panel.destructive => {
+                        self.confirm_snippet_delete(id, cx)
+                    }
+                    StopKey::Choose => self.cancel_command_delete(cx),
+                    StopKey::Tab { .. } => {
+                        self.snippet_panel.destructive = !self.snippet_panel.destructive
+                    }
+                    StopKey::First | StopKey::Previous => self.snippet_panel.destructive = false,
+                    StopKey::Last | StopKey::Next => self.snippet_panel.destructive = true,
+                }
+                cx.notify();
             }
             return;
         }
-        // A tag or folder filter with the keyboard takes its own keys first; what it
-        // leaves (Up, Down, Enter...) works on the list as anywhere else in it.
         if let Some(filter) = self.focused_snippet_filter(window)
             && self.snippet_filter_key(filter, event, window, cx)
         {
             return;
         }
+        if !matches!(
+            key,
+            "up" | "down"
+                | "pageup"
+                | "pagedown"
+                | "enter"
+                | "f2"
+                | "delete"
+                | "backspace"
+                | "e"
+                | "n"
+                | "f"
+        ) {
+            return;
+        }
+        let search = self.snippet_panel.search_field().map(|s| s.read(cx));
+        if search.is_some_and(|field| field.is_composing()) {
+            return;
+        }
+        let editing = search.is_some_and(|field| {
+            field.focus_handle().is_focused(window) && !field.text().is_empty()
+        });
+        if let Some(field) = search {
+            self.snippet_panel.set_query(field.text());
+        }
+        let writable = self.snippets.can_write();
         let filtered = self.snippet_panel.results(&self.snippets);
         let len = filtered.len();
-        let selected_id = filtered
-            .get(self.snippet_panel.selected())
-            .and_then(|&real_index| self.snippets.snippets().get(real_index))
-            .map(shellune_core::Snippet::id);
-        let search_focused = self
-            .snippet_panel
-            .search_field()
-            .is_some_and(|field| field.read(cx).focus_handle().is_focused(window));
+        let pos = self.snippet_panel.selected();
+        let selected = filtered
+            .get(pos)
+            .map(|&index| self.snippets.snippets()[index].id());
         match key {
-            "down" => {
+            "up" | "down" | "pageup" | "pagedown" if plain => {
                 cx.stop_propagation();
-                self.snippet_panel.keep();
-                self.snippet_panel.step(1, len);
-                self.snippet_panel.scroll_to_selected();
+                if len == 0 {
+                    return;
+                }
+                let scroll = self.snippet_panel.scroll().0.borrow().base_handle.clone();
+                let page = (scroll.bounds().size.height
+                    / self.metrics().scale(super::snippet_use::COMMAND_ROW_HEIGHT))
+                .floor()
+                .max(1.) as usize;
+                match key {
+                    "up" => self.snippet_panel.step(-1, len),
+                    "down" => self.snippet_panel.step(1, len),
+                    "pageup" => self.snippet_panel.select(pos.saturating_sub(page), len),
+                    _ => self.snippet_panel.select(pos + page, len),
+                }
+                let next = self.snippet_panel.selected();
+                self.snippet_panel.scroll().scroll_to_item(
+                    next,
+                    if next > pos {
+                        gpui::ScrollStrategy::Bottom
+                    } else {
+                        gpui::ScrollStrategy::Top
+                    },
+                );
                 cx.notify();
             }
-            "up" => {
+            "enter" if plain || secondary => {
                 cx.stop_propagation();
-                self.snippet_panel.keep();
-                self.snippet_panel.step(-1, len);
-                self.snippet_panel.scroll_to_selected();
-                cx.notify();
-            }
-            "enter" if self.snippet_panel.pending_delete().is_none() => {
-                cx.stop_propagation();
-                if let Some(id) = selected_id {
+                if event.is_held {
+                    return;
+                }
+                if let Some(id) = selected {
                     self.use_snippet(id, secondary, cx);
+                } else if writable && self.snippets.snippets().is_empty() {
+                    self.open_snippet_editor(None, cx);
                 }
             }
-            "n" if secondary && self.snippets.can_write() => {
+            "n" if secondary && writable => {
                 cx.stop_propagation();
-                self.snippet_panel.keep();
                 self.open_snippet_editor(None, cx);
             }
-            "f2" if plain && self.snippets.can_write() => {
-                if let Some(id) = selected_id {
+            "f" if secondary => {
+                cx.stop_propagation();
+                self.snippet_panel.expanded_filter = None;
+                self.snippet_list_focus(cx);
+                cx.notify();
+            }
+            "f2" | "e" if writable && (if key == "e" { secondary } else { plain }) => {
+                if let Some(id) = selected {
                     cx.stop_propagation();
                     self.open_snippet_editor(Some(id), cx);
                 }
             }
-            "e" if secondary && self.snippets.can_write() => {
-                if let Some(id) = selected_id {
+            "delete" | "backspace"
+                if writable && !editing && (secondary || (key == "delete" && plain)) =>
+            {
+                if let Some(id) = selected
+                    && !event.is_held
+                {
                     cx.stop_propagation();
-                    self.open_snippet_editor(Some(id), cx);
-                }
-            }
-            "delete" if ((plain && !search_focused) || secondary) && self.snippets.can_write() => {
-                if let Some(id) = selected_id {
-                    cx.stop_propagation();
-                    self.snippet_panel.ask_delete(id);
-                    cx.notify();
-                }
-            }
-            "backspace" if secondary && self.snippets.can_write() => {
-                if let Some(id) = selected_id {
-                    cx.stop_propagation();
-                    self.snippet_panel.ask_delete(id);
-                    cx.notify();
+                    self.ask_command_delete(id, cx);
                 }
             }
             _ => {}
         }
     }
 
-    /// The manager: the list of saved commands, the editor and the deletion question.
+    fn retry_command_library(&mut self, cx: &mut Context<Self>) {
+        let locale = self.workspace.locale();
+        if self.snippets.can_write() {
+            return;
+        }
+        self.reload_command_library();
+        if self.snippets.can_write() {
+            if let Some(editor) = self.snippet_panel.editor_mut() {
+                editor.problem = None;
+                self.snippet_focus_pending = Some(editor.name.read(cx).focus_handle().clone());
+            } else {
+                self.clear_command_filters(cx);
+            }
+            self.toast(
+                Tone::Positive,
+                copy::snippet_vars_for(locale).retry_done,
+                None,
+                cx,
+            );
+        } else {
+            self.toast(
+                Tone::Warning,
+                copy::ux_for(locale).snippet_unreadable_title,
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     fn snippet_tool(
         &self,
         window: &Window,
@@ -3913,14 +3761,76 @@ impl ShelluneView {
         let ux = copy::ux();
         let count = self.snippets.snippets().len();
         let editing = self.snippet_panel.is_editing();
+        if self
+            .snippet_panel
+            .editor()
+            .is_some_and(|editor| editor.discarding)
+        {
+            return self.discard_command_dialog(window, cx);
+        }
+        let labels = copy::snippet_vars_for(self.workspace.locale());
+        let mut top = None;
+        let matches = if !editing {
+            self.snippet_panel.results(&self.snippets)
+        } else {
+            Vec::new()
+        };
+        let results = matches.len();
         let close_header = close.clone();
-        let (header, hint) = self.modal_header(
-            Some(Icon::Terminal),
-            ux.snippet_manage_title.to_owned(),
+        let filtering = self.snippet_panel.favorites_only
+            || self.snippet_panel.folder_filter().is_some()
+            || self.snippet_panel.tag_filter().is_some()
+            || !self.snippet_panel.query().trim().is_empty();
+        let info = (count > 0 && !editing).then(|| {
+            let number = if filtering {
+                format!("{results} / {count}")
+            } else {
+                count.to_string()
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.space(spacing::SNUG))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(SharedString::from(copy::fill(
+                    ux.snippet_count,
+                    &[("count", &number)],
+                )))
+                .when(filtering, |info| {
+                    info.child(self.text_button(
+                        "snippets.clear.filters".into(),
+                        labels.reset_all,
+                        Variant::Ghost,
+                        cx,
+                        Self::clear_command_filters,
+                    ))
+                })
+                .into_any_element()
+        });
+        let (header, hint) = self.modal_header_with_trailing(
+            Some(if editing {
+                Icon::Pencil
+            } else {
+                Icon::Terminal
+            }),
+            match self.snippet_panel.editor() {
+                Some(editor) if editor.is_new() => ux.snippet_new,
+                Some(_) => ux.snippet_edit_title,
+                None => ux.snippet_manage_title,
+            }
+            .to_owned(),
             None,
+            info,
             "snippets.dialog.close",
             cx,
-            move |this, cx| close_header(this, cx),
+            move |this, cx| {
+                if this.snippet_panel.is_editing() {
+                    this.close_snippet_editor(cx)
+                } else {
+                    close_header(this, cx)
+                }
+            },
         );
 
         let mut body = div()
@@ -3934,26 +3844,61 @@ impl ShelluneView {
                 this.snippet_panel_key(event, window, cx);
             }));
 
-        // A file that could not be read is named here, and no save is offered over it.
         if let Some(problem) = self.snippets.read_problem() {
             let path = self.snippets.store().path().display().to_string();
             let reason = copy::fill(ux.snippet_unreadable_body, &[("path", &path)]);
-            body = body
-                .child(self.notice_line(ux.snippet_unreadable_title.to_owned(), Tone::Danger))
-                .child(
-                    components::banner(Tone::Danger, metrics)
-                        .debug_selector(|| "snippets.unreadable".to_owned())
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(SharedString::from(reason)),
-                )
-                .child(
-                    div()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(problem.to_owned())),
-                );
-        }
-        if let Some(problem) = self.snippets.write_problem() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .debug_selector(|| "snippets.unreadable".into())
+                    .child(self.notice_line(ux.snippet_unreadable_title.to_owned(), Tone::Warning))
+                    .child(
+                        div()
+                            .text_size(metrics.label_size())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(SharedString::from(reason)),
+                    )
+                    .child(
+                        div()
+                            .id("snippets.problem")
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .tooltip(components::tooltip(SharedString::from(problem.to_owned())))
+                            .child(SharedString::from(
+                                problem
+                                    .rsplit_once(": ")
+                                    .map_or(problem, |(_, detail)| detail)
+                                    .to_owned(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(metrics.space(spacing::TIGHT))
+                            .child(self.icon_text_button(
+                                "snippets.retry".into(),
+                                Icon::Refresh,
+                                labels.retry_read,
+                                Variant::Secondary,
+                                cx,
+                                Self::retry_command_library,
+                            ))
+                            .child(self.text_button(
+                                "snippets.path".into(),
+                                labels.show_path,
+                                Variant::Ghost,
+                                cx,
+                                move |this, cx| this.copy_text(path.clone(), cx),
+                            )),
+                    ),
+            );
+        } else if !editing && let Some(problem) = self.snippets.write_problem() {
             body = body.child(self.notice_line(
                 copy::fill(ux.snippet_save_failed_detail, &[("reason", problem)]),
                 Tone::Warning,
@@ -3979,11 +3924,13 @@ impl ShelluneView {
                 );
             }
             if count > 0 {
-                body = body.child(self.command_workspace(window, cx));
+                let (area, offset) = self.command_workspace(window, matches, cx);
+                top = Some(offset);
+                body = body.child(area);
             }
         }
 
-        if editing || count == 0 {
+        if self.snippets.can_write() && (editing || count == 0) {
             body = body.child(
                 div()
                     .debug_selector(|| "snippets.storage".to_owned())
@@ -3993,27 +3940,23 @@ impl ShelluneView {
             );
         }
 
-        let writable = self.snippets.can_write();
-        let new_button = components::button_with_state(
-            ux.snippet_new,
-            Variant::Primary,
-            if writable {
-                components::ControlState::Resting
-            } else {
-                components::ControlState::Disabled
-            },
-            metrics,
-        )
-        .h(metrics.compact_control_height())
-        .id("snippets.new")
-        .debug_selector(|| "snippets.new".to_owned())
-        .when(writable, |button| {
-            button.on_click(cx.listener(|this, _event, _window, cx| {
-                this.snippet_panel.keep();
-                this.open_snippet_editor(None, cx);
-            }))
-        });
-        let footer = (!editing).then(|| {
+        let footer = (!editing && self.snippets.can_write()).then(|| {
+            let new_button = self.icon_text_button(
+                "snippets.new".into(),
+                Icon::Plus,
+                ux.snippet_new,
+                if count == 0
+                    || self
+                        .command_unavailable(self.snippet_panel.target.as_ref(), cx)
+                        .is_some()
+                {
+                    Variant::Primary
+                } else {
+                    Variant::Secondary
+                },
+                cx,
+                |this, cx| this.open_snippet_editor(None, cx),
+            );
             let platform = Platform::current();
             let key = |suffix| {
                 crate::app::keymap::keystroke_label(
@@ -4021,11 +3964,28 @@ impl ShelluneView {
                     platform,
                 )
             };
+            let hint_text = if self.snippet_panel.pending_delete().is_some() {
+                labels.confirm_keys
+            } else if self.snippet_panel.expanded_filter.is_some() {
+                labels.choose_keys
+            } else if results == 0 {
+                labels.keyboard_new
+            } else if self
+                .command_unavailable(self.snippet_panel.target.as_ref(), cx)
+                .is_some()
+            {
+                labels.keyboard_manage
+            } else {
+                ux.snippet_keys_hint
+            };
             let mut hint = copy::fill(
-                ux.snippet_keys_hint,
+                hint_text,
                 &[("run_key", &key("enter")), ("new_key", &key("n"))],
             );
-            if self.snippet_list_tab_stops().len() > 1 {
+            if self.snippet_panel.expanded_filter.is_none()
+                && self.snippet_panel.pending_delete().is_none()
+                && self.snippet_list_tab_stops().len() > 1
+            {
                 hint.push_str(" · ");
                 hint.push_str(copy::snippet_vars_for(self.workspace.locale()).filter_keys);
             }
@@ -4043,15 +4003,30 @@ impl ShelluneView {
                 )
                 .child(new_button)
         });
-        self.modal(
+        let footer = footer.or_else(|| {
+            self.snippet_panel
+                .editor()
+                .map(|editor| self.command_editor_footer(editor, cx))
+        });
+        self.modal_with(
             window,
             "snippets.dialog",
-            if count > 0 && !editing { 956.0 } else { 640.0 },
+            if editing {
+                736.0
+            } else if count > 0 {
+                956.0
+            } else {
+                640.0
+            },
             ModalContent {
                 header,
                 subtitle: hint,
                 body: body.into_any_element(),
                 footer,
+            },
+            ModalBehaviour {
+                top,
+                ..Default::default()
             },
         )
     }
@@ -4151,10 +4126,8 @@ impl ShelluneView {
         }
     }
 
-    /// A key on a filter row (R2): Left, Right, Home and End choose at once, as in a
-    /// group of radio buttons, and Tab goes on round the manager. Up, Down and Enter are
-    /// left to the list, so a filtered command is walked to and used without leaving
-    /// the row. Returns whether the key was used.
+    /// A collapsed filter steps directly with Left and Right. In an open
+    /// menu, arrows only move its cursor, and Enter commits that choice.
     fn snippet_filter_key(
         &mut self,
         filter: SnippetFilter,
@@ -4162,272 +4135,45 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if matches!(event.keystroke.key.as_str(), "up" | "down") {
+        let expanded = self.snippet_panel.expanded_filter == Some(filter);
+        if !expanded && matches!(event.keystroke.key.as_str(), "up" | "down") {
             return false;
         }
         let Some(key) = StopKey::of(event) else {
             return false;
         };
+        cx.stop_propagation();
         match key {
-            StopKey::Choose => false,
+            StopKey::Choose if expanded => {
+                self.set_snippet_filter_index(filter, self.snippet_panel.filter_cursor);
+                self.snippet_panel.expanded_filter = None;
+                self.snippet_list_focus(cx);
+            }
+            StopKey::Choose => self.toggle_command_filter(filter, cx),
             StopKey::Tab { back } => {
-                cx.stop_propagation();
+                self.snippet_panel.expanded_filter = None;
                 let stops = self.snippet_list_tab_stops();
                 let handle = self.snippet_filter_focus(filter).clone();
                 if let Some(index) = stops.iter().position(|stop| stop.is_control(&handle)) {
                     TabStop::step(&stops, index, back, window, cx);
                 }
-                cx.notify();
-                true
             }
             moving => {
-                cx.stop_propagation();
                 let count = self.snippet_filter_count(filter);
-                let next = moving.moved(self.snippet_filter_index(filter), count);
-                self.set_snippet_filter_index(filter, next);
-                self.snippet_panel.scroll_to_selected();
-                cx.notify();
-                true
+                if expanded {
+                    let next = moving.moved(self.snippet_panel.filter_cursor, count);
+                    self.snippet_panel.filter_cursor = next;
+                    self.snippet_panel
+                        .filters_scroll
+                        .scroll_to_item(next, gpui::ScrollStrategy::Center);
+                } else {
+                    let next = moving.moved(self.snippet_filter_index(filter), count);
+                    self.set_snippet_filter_index(filter, next);
+                }
             }
         }
-    }
-
-    /// The editor of one command: its name, its body and what to do with a refused draft.
-    fn snippet_editor_form(&self, editor: &SnippetEditor, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let ux = copy::ux();
-        let labels = copy::snippet_vars_for(self.workspace.locale());
-        let form = div()
-            .flex()
-            .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
-            .debug_selector(|| "snippet.editor".to_owned())
-            .child(
-                components::section_label(
-                    if editor.is_new() {
-                        ux.snippet_new
-                    } else {
-                        ux.snippet_edit_title
-                    },
-                    metrics,
-                )
-                .debug_selector(|| "snippet.editor.title".to_owned()),
-            )
-            .child(components::form_field(
-                ux.snippet_field_name,
-                div()
-                    .h(metrics.control_height())
-                    .debug_selector(|| "snippet.editor.name".to_owned())
-                    .child(editor.name.clone()),
-                1.0,
-                components::FORM_FIELD_MIN_WIDTH,
-                metrics,
-            ))
-            .child(components::form_field(
-                ux.snippet_field_body,
-                div()
-                    .w_full()
-                    .debug_selector(|| "snippet.editor.body".to_owned())
-                    .child(editor.body.clone()),
-                1.0,
-                components::FORM_FIELD_MIN_WIDTH,
-                metrics,
-            ))
-            // Variables are checked where they are written: the first broken one is
-            // named with its line and column right under the command, and the ones that
-            // work are listed, so the form they will open is no surprise (R2).
-            .child(self.snippet_template_note(editor.body.read(cx).text()))
-            .child(
-                components::form_row(metrics)
-                    .child(components::form_field(
-                        labels.field_tags,
-                        div()
-                            .h(metrics.control_height())
-                            .debug_selector(|| "snippet.editor.tags".to_owned())
-                            .child(editor.tags.clone()),
-                        1.0,
-                        components::FORM_FIELD_MIN_WIDTH,
-                        metrics,
-                    ))
-                    .child(components::form_field(
-                        labels.field_folder,
-                        div()
-                            .h(metrics.control_height())
-                            .debug_selector(|| "snippet.editor.folder".to_owned())
-                            .child(editor.folder.clone()),
-                        1.0,
-                        components::FORM_FIELD_MIN_WIDTH,
-                        metrics,
-                    )),
-            )
-            .child(components::form_hint(labels.labels_hint, metrics))
-            .child({
-                let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-                let modes = shellune_core::SnippetSendMode::ALL;
-                let mode_control = self.segments(
-                    "snippet.editor.send_mode",
-                    modes
-                        .iter()
-                        .map(|mode| {
-                            let label = match mode {
-                                shellune_core::SnippetSendMode::AllAtOnce => {
-                                    ops.snippet_mode_all_at_once
-                                }
-                                shellune_core::SnippetSendMode::LineByLine => {
-                                    ops.snippet_mode_line_by_line
-                                }
-                            };
-                            (label.to_owned(), *mode == editor.send_mode)
-                        })
-                        .collect(),
-                    cx,
-                    move |view, index, cx| {
-                        if let Some(editor) = view.snippet_panel.editor_mut() {
-                            editor.send_mode = modes[index];
-                        }
-                        cx.notify();
-                    },
-                );
-                let mut row = components::form_row(metrics).child(components::form_field(
-                    ops.snippet_send_mode_label,
-                    div().flex().child(mode_control),
-                    1.0,
-                    components::FORM_FIELD_MIN_WIDTH,
-                    metrics,
-                ));
-                if editor.send_mode == shellune_core::SnippetSendMode::LineByLine {
-                    row = row.child(components::form_field(
-                        ops.snippet_line_delay_label,
-                        div()
-                            .h(metrics.control_height())
-                            .debug_selector(|| "snippet.editor.line_delay".to_owned())
-                            .child(editor.line_delay.clone()),
-                        1.0,
-                        components::FORM_FIELD_MIN_WIDTH,
-                        metrics,
-                    ));
-                }
-                row
-            })
-            .child(components::form_hint(
-                {
-                    let platform = Platform::current();
-                    let save_key = crate::app::keymap::keystroke_label(
-                        &format!("{}-enter", platform.keystroke_modifier()),
-                        platform,
-                    );
-                    copy::fill(ux.snippet_editor_keys, &[("save_key", &save_key)])
-                },
-                metrics,
-            ))
-            // A draft that is already too long says so while it is being written: an empty
-            // name or body is not reported before anything is typed, because a new command
-            // starts empty on purpose.
-            .children(
-                crate::app::snippets::draft_problem(
-                    editor.name.read(cx).text(),
-                    editor.body.read(cx).text(),
-                )
-                .filter(|problem| {
-                    !matches!(
-                        problem,
-                        shellune_core::SnippetProblem::EmptyName
-                            | shellune_core::SnippetProblem::EmptyBody
-                    )
-                })
-                .map(|problem| {
-                    self.notice_line(
-                        copy::snippet_problem_text(&problem, self.workspace.locale()),
-                        Tone::Warning,
-                    )
-                    .debug_selector(|| "snippet.editor.limit".to_owned())
-                }),
-            )
-            .children(
-                editor
-                    .problem
-                    .as_ref()
-                    .map(|problem| self.notice_line(problem.clone(), Tone::Danger)),
-            );
-        // A library whose file could not be read offers no save: the change would have
-        // nowhere honest to go, and the banner above says which file to repair.
-        let writable = self.snippets.can_write();
-        let save = components::button_with_state(
-            ux.snippet_save,
-            Variant::Primary,
-            if writable {
-                components::ControlState::Resting
-            } else {
-                components::ControlState::Disabled
-            },
-            metrics,
-        )
-        .h(metrics.compact_control_height())
-        .id("snippet.editor.save")
-        .debug_selector(|| "snippet.editor.save".to_owned())
-        .when(writable, |button| {
-            button.on_click(cx.listener(|this, _event, _window, cx| {
-                this.save_snippet_editor(cx);
-            }))
-        });
-        let cancel = self.text_button(
-            SharedString::from("snippet.editor.cancel"),
-            ux.fwd_cancel,
-            Variant::Ghost,
-            cx,
-            |this, cx| this.close_snippet_editor(cx),
-        );
-        form.child(
-            div()
-                .flex()
-                .items_center()
-                .w_full()
-                .justify_end()
-                .gap(metrics.space(spacing::TIGHT))
-                .child(cancel)
-                .child(save),
-        )
-    }
-
-    /// What the editor says under a command about its variables (R2): the first broken
-    /// `{{...}}` with its line and column, or the variables it asks for, or how to write
-    /// one. How to write a literal `{{` stays in every one of them: it matters most once
-    /// the command has variables or a broken one.
-    fn snippet_template_note(&self, body: &str) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let strings = copy::snippet_vars_for(locale);
-        if let Some(problem) = crate::app::snippets::template_problem(body) {
-            return self
-                .notice_line(
-                    format!(
-                        "{} {}",
-                        copy::template_problem_text(&problem, body, locale),
-                        strings.escape_hint
-                    ),
-                    Tone::Warning,
-                )
-                .debug_selector(|| "snippet.editor.template".to_owned());
-        }
-        let variables = crate::app::snippets::template_variables(body);
-        if variables.is_empty() {
-            return components::form_hint(strings.syntax_hint, metrics)
-                .debug_selector(|| "snippet.editor.syntax".to_owned());
-        }
-        let names = variables
-            .iter()
-            .map(|variable| variable.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        components::form_hint(
-            format!(
-                "{} {}",
-                copy::fill(strings.variables_found, &[("names", &names)]),
-                strings.escape_hint
-            ),
-            metrics,
-        )
-        .debug_selector(|| "snippet.editor.variables".to_owned())
+        cx.notify();
+        true
     }
 
     /// The question that stands between a command and its deletion.
@@ -4439,21 +4185,24 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let name = snippet.name().to_owned();
+        let destructive = self.snippet_panel.destructive;
         Some(
             div()
                 .flex()
+                .flex_none()
                 .flex_col()
                 .gap(metrics.space(spacing::TIGHT))
                 .p(metrics.space(spacing::SNUG))
                 .rounded(metrics.radius_small())
                 .border_1()
-                .border_color(theme::swatch(palette::DANGER))
+                .border_color(theme::swatch(palette::BORDER_STRONG))
                 .bg(theme::swatch(palette::DANGER_TINT))
                 .debug_selector(|| "snippet.delete.question".to_owned())
                 .child(
                     div()
                         .text_size(metrics.label_size())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(ux.snippet_delete_title),
                 )
                 .child(
@@ -4472,23 +4221,31 @@ impl ShelluneView {
                         .w_full()
                         .justify_end()
                         .gap(metrics.space(spacing::TIGHT))
-                        .child(self.text_button(
-                            SharedString::from("snippet.delete.no"),
-                            ux.snippet_delete_no,
-                            Variant::Ghost,
-                            cx,
-                            |this, cx| {
-                                this.snippet_panel.keep();
-                                cx.notify();
-                            },
-                        ))
-                        .child(self.text_button(
-                            SharedString::from("snippet.delete.yes"),
-                            ux.snippet_delete_yes,
-                            Variant::Danger,
-                            cx,
-                            move |this, cx| this.confirm_snippet_delete(id, cx),
-                        )),
+                        .child(
+                            self.text_button(
+                                SharedString::from("snippet.delete.no"),
+                                ux.snippet_delete_no,
+                                Variant::Secondary,
+                                cx,
+                                Self::cancel_command_delete,
+                            )
+                            .when(!destructive, |b| {
+                                b.border_1()
+                                    .border_color(theme::swatch(palette::FOCUS_RING))
+                            }),
+                        )
+                        .child(
+                            self.text_button(
+                                SharedString::from("snippet.delete.yes"),
+                                ux.snippet_delete_yes,
+                                Variant::Danger,
+                                cx,
+                                move |this, cx| this.confirm_snippet_delete(id, cx),
+                            )
+                            .when(destructive, |b| {
+                                b.border_1().border_color(theme::swatch(palette::DANGER))
+                            }),
+                        ),
                 ),
         )
     }
@@ -4539,6 +4296,8 @@ pub(crate) enum PickerKind {
     AiProvider,
     /// The AI panel's conversation thread switcher.
     AiThread,
+    /// Actions for the saved conversation captured when its menu was opened.
+    AiHistoryActions,
     /// The AI panel's "+ Attach" menu.
     AiAttach,
     /// The AI panel's conversation menu: rename, delete and clear the conversation,
@@ -4584,6 +4343,15 @@ pub(crate) enum PickerKind {
 }
 
 impl PickerKind {
+    /// These catalogues may have thousands of entries. Each row, including a
+    /// group heading, is one fixed-height line.
+    fn uses_list(self) -> bool {
+        matches!(
+            self,
+            Self::AiProvider | Self::AiAttach | Self::NotesInsertSnippet
+        )
+    }
+
     /// Whether the picker always has a search field, however few its choices: a menu
     /// whose list grows with the user's data (context to attach, notes to append to)
     /// is narrowed by typing from the first entry on.
@@ -4831,8 +4599,9 @@ pub(crate) struct OpenPicker {
     /// The row Enter takes, as an index into the narrowed list.
     highlight: usize,
     scroll: gpui::ScrollHandle,
-    models_scroll: gpui::UniformListScrollHandle,
+    list_scroll: gpui::UniformListScrollHandle,
     pub(super) model_catalog: std::cell::OnceCell<super::ai::ModelCatalog>,
+    pub(super) attach_catalog: std::cell::OnceCell<Rc<super::ai::AttachCatalog>>,
     /// Holds the keyboard when there is no search field.
     focus: gpui::FocusHandle,
     /// What had the keyboard before the picker opened, which gets it back.
@@ -4889,13 +4658,14 @@ impl ShelluneView {
             None => window.focused(cx),
         };
         let placeholder = match (kind, self.workspace.locale()) {
-            (PickerKind::AiProvider, copy::Locale::Chinese) => "搜索模型或供应商",
+            (PickerKind::AiProvider, copy::Locale::Chinese) => "搜索模型或提供商",
             (PickerKind::AiProvider, _) => "Search models or providers",
+            (PickerKind::AiAttach, locale) => copy::ai_ux::ai_ux_for(locale).attach_search,
             (_, locale) => copy::shared_for(locale).picker_search,
         };
         let query = cx.new(|cx| {
             let mut field = TextField::new(placeholder, cx);
-            field.set_clearable(kind == PickerKind::AiProvider, cx);
+            field.set_clearable(true, cx);
             field.set_leading_icon(Icon::Search, cx);
             field
         });
@@ -4907,10 +4677,11 @@ impl ShelluneView {
             {
                 picker.phrase = text;
                 picker.highlight = 0;
+                picker.scroll.set_offset(Default::default());
                 picker.scroll.scroll_to_item(0);
                 picker
-                    .models_scroll
-                    .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    .list_scroll
+                    .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
             }
             cx.notify();
         })
@@ -4927,8 +4698,9 @@ impl ShelluneView {
             phrase: String::new(),
             highlight: 0,
             scroll: gpui::ScrollHandle::new(),
-            models_scroll: Default::default(),
+            list_scroll: Default::default(),
             model_catalog: Default::default(),
+            attach_catalog: Default::default(),
             focus,
             return_focus,
             drawn: Rc::new(std::cell::Cell::new(true)),
@@ -4994,44 +4766,63 @@ impl ShelluneView {
         let Some(picker) = self.open_picker.as_mut() else {
             return;
         };
-        let visible = picker_matches(items, picker.query.read(cx).text());
-        match event.keystroke.key.as_str() {
-            "down" => {
-                if let Some(next) = picker_step_highlight(items, &visible, picker.highlight, true) {
-                    picker.highlight = next;
-                    if picker.kind == PickerKind::AiProvider {
-                        picker
-                            .models_scroll
-                            .scroll_to_item(next, gpui::ScrollStrategy::Center);
-                    } else {
-                        picker
-                            .scroll
-                            .scroll_to_item(picker_child_index(items, &visible, next));
-                    }
-                }
+        let search = picker.query.read(cx);
+        if search.is_composing() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if !matches!(
+            key,
+            "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "enter"
+        ) {
+            return;
+        }
+        if matches!(key, "home" | "end") && !search.text().is_empty() {
+            return;
+        }
+        let visible = picker_matches(items, search.text());
+        let last = visible.len().saturating_sub(1);
+        let next = match key {
+            "down" | "up" => {
+                picker_step_highlight(items, &visible, picker.highlight, key == "down")
             }
-            "up" => {
-                if let Some(next) = picker_step_highlight(items, &visible, picker.highlight, false)
-                {
-                    picker.highlight = next;
-                    if picker.kind == PickerKind::AiProvider {
-                        picker
-                            .models_scroll
-                            .scroll_to_item(next, gpui::ScrollStrategy::Center);
-                    } else {
-                        picker
-                            .scroll
-                            .scroll_to_item(picker_child_index(items, &visible, next));
-                    }
-                }
+            "home" => picker_resolve_highlight(items, &visible, 0),
+            "end" => picker_resolve_highlight(items, &visible, last),
+            "pageup" | "pagedown" => {
+                let step = PICKER_ROWS as usize - 1;
+                let current =
+                    picker_resolve_highlight(items, &visible, picker.highlight).unwrap_or(0);
+                let goal = if key == "pageup" {
+                    current.saturating_sub(step)
+                } else {
+                    current.saturating_add(step).min(last)
+                };
+                picker_resolve_highlight(items, &visible, goal)
             }
             "enter" => {
                 if let Some(row) = picker_resolve_highlight(items, &visible, picker.highlight) {
-                    let index = visible[row];
-                    self.take_pick(items, index, on_pick, window, cx);
+                    self.take_pick(items, visible[row], on_pick, window, cx);
                 }
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
-            _ => return,
+            _ => unreachable!(),
+        };
+        if let Some(row) = next {
+            picker.highlight = row;
+            let child = if row == 0 {
+                0
+            } else {
+                picker_child_index(items, &visible, row)
+            };
+            if picker.kind.uses_list() {
+                picker
+                    .list_scroll
+                    .scroll_to_item(child, gpui::ScrollStrategy::Center);
+            } else {
+                picker.scroll.scroll_to_item(child);
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -5110,337 +4901,6 @@ impl ShelluneView {
             .min_w_0()
             .child(trigger)
             .children(self.picker_popover(kind, items, on_pick, cx))
-    }
-
-    /// The picker of `kind`, when it is the open one: a card under the element it is
-    /// placed after, over a backdrop that closes it on a press anywhere else. The
-    /// caller puts it in a `relative` container right after its trigger.
-    pub(crate) fn picker_popover(
-        &self,
-        kind: PickerKind,
-        items: impl Into<Rc<Vec<PickerItem>>>,
-        on_pick: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let picker = self
-            .open_picker
-            .as_ref()
-            .filter(|picker| picker.kind == kind)?;
-        picker.drawn.set(true);
-        let metrics = self.metrics();
-        let strings = copy::shared_for(self.workspace.locale());
-        let on_pick: PickHandler = Rc::new(on_pick);
-        let items = items.into();
-        let searchable = items.len() >= PICKER_SEARCH_FROM || kind.always_searchable();
-        let query = picker.query.read(cx).text().to_owned();
-        let visible = picker_matches(&items, &query);
-        #[cfg(test)]
-        picker.drawn_rows.replace((
-            searchable,
-            visible
-                .iter()
-                .map(|&index| items[index].selector.to_string())
-                .collect(),
-        ));
-        let marked = picker_resolve_highlight(&items, &visible, picker.highlight);
-        let row_height = metrics.compact_control_height();
-
-        let is_model = kind == PickerKind::AiProvider;
-        let zh = self.workspace.locale() == copy::Locale::Chinese;
-        let mut list = div()
-            .id("picker.options")
-            .debug_selector(|| "picker.options".to_owned())
-            .flex()
-            .flex_col()
-            .gap(px(components::HAIRLINE_WIDTH))
-            .max_h(
-                (row_height * PICKER_ROWS + px(components::HAIRLINE_WIDTH) * (PICKER_ROWS - 1.0))
-                    .min((self.viewport_height - row_height * 5.0).max(row_height)),
-            )
-            .overflow_y_scroll()
-            .track_scroll(&picker.scroll);
-        let weak = cx.entity().downgrade();
-        let draw_entry = {
-            let items = items.clone();
-            let on_pick = on_pick.clone();
-            move |row: usize, index: usize| {
-                let item = &items[index];
-                let selected = marked == Some(row);
-                let enabled = item.enabled;
-                let hover = theme::swatch(palette::SURFACE_HOVER);
-                let ink = theme::swatch(if enabled {
-                    palette::TEXT_PRIMARY
-                } else {
-                    palette::TEXT_MUTED
-                });
-                let selector = item.selector.clone();
-                let mut entry =
-                    div()
-                        .id(item.selector.clone())
-                        .debug_selector(move || selector.to_string())
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(metrics.space(spacing::TIGHT))
-                        .map(|entry| {
-                            if item.wraps {
-                                entry.min_h(row_height).py(metrics.space(spacing::HAIRLINE))
-                            } else {
-                                entry.h(row_height)
-                            }
-                        })
-                        .px(metrics.space(spacing::TIGHT))
-                        .rounded(metrics.radius_small())
-                        .text_size(metrics.label_size())
-                        .text_color(ink)
-                        .when(selected && enabled, |entry| {
-                            entry.bg(theme::swatch(palette::SURFACE_SELECTED))
-                        })
-                        .when(enabled && !selected, |entry| {
-                            entry.hover(move |style| style.bg(hover))
-                        })
-                        .when_some(item.tooltip.clone(), |entry, tip| {
-                            entry.tooltip(components::tooltip(tip))
-                        })
-                        .children(
-                            item.icon
-                                .map(|icon| icons::icon(icon, metrics.small_icon_size(), ink)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .map(|label| {
-                                    if item.wraps {
-                                        label.flex_1().whitespace_normal()
-                                    } else {
-                                        label.flex_shrink().truncate()
-                                    }
-                                })
-                                .debug_selector({
-                                    let selector = item.selector.clone();
-                                    move || format!("{selector}.label")
-                                })
-                                .child(item.label.clone()),
-                        )
-                        .children(item.detail.clone().map(|detail| {
-                            let selector = item.selector.clone();
-                            div()
-                                .debug_selector(move || format!("{selector}.detail"))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(detail)
-                        }))
-                        .when(item.detail.is_none() && !item.wraps, |entry| {
-                            entry.child(div().flex_1())
-                        })
-                        .children(item.badge.clone().map(|(label, tone)| {
-                            components::chip(label, tone, metrics).flex_none()
-                        }))
-                        .when(item.chosen, |entry| {
-                            entry.child(icons::icon(
-                                Icon::Check,
-                                metrics.small_icon_size(),
-                                theme::swatch(palette::ACCENT),
-                            ))
-                        });
-                if enabled {
-                    let items = items.clone();
-                    let on_pick = on_pick.clone();
-                    let weak = weak.clone();
-                    entry = entry.cursor_pointer().on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = weak.update(cx, |this, cx| {
-                            this.take_pick(&items, index, &on_pick, window, cx)
-                        });
-                    });
-                }
-                entry
-            }
-        };
-        let empty = visible.is_empty();
-        let list = if is_model && !empty {
-            let count = visible.len();
-            gpui::uniform_list("picker.options", count, move |range, _, _| {
-                range.map(|row| draw_entry(row, visible[row])).collect()
-            })
-            .track_scroll(picker.models_scroll.clone())
-            .debug_selector(|| "picker.options".to_owned())
-            .w_full()
-            .h((row_height * (count as f32).min(PICKER_ROWS))
-                .min((self.viewport_height - row_height * 5.).max(row_height)))
-            .into_any_element()
-        } else {
-            let mut last_group: Option<&SharedString> = None;
-            for (row, &index) in visible.iter().enumerate() {
-                let item = &items[index];
-                if item.group.as_ref() != last_group {
-                    if let Some(group) = item.group.as_ref() {
-                        let group_label = group.clone();
-                        list = list.child(
-                            div()
-                                .debug_selector(move || format!("picker.group.{row}"))
-                                .flex_none()
-                                .px(metrics.space(spacing::TIGHT))
-                                .pt(metrics.space(if row == 0 {
-                                    spacing::HALF
-                                } else {
-                                    spacing::TIGHT
-                                }))
-                                .pb(metrics.space(spacing::HALF))
-                                .when(row > 0, |header| {
-                                    header
-                                        .mt(metrics.space(spacing::HALF))
-                                        .border_t_1()
-                                        .border_color(theme::swatch(palette::BORDER))
-                                })
-                                .text_size(metrics.caption_size())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(group_label),
-                        );
-                    }
-                    last_group = item.group.as_ref();
-                }
-                list = list.child(draw_entry(row, index));
-            }
-            list.into_any_element()
-        };
-        let none = empty.then(|| {
-            div()
-                .debug_selector(|| "picker.none".to_owned())
-                .px(metrics.space(spacing::TIGHT))
-                .py(metrics.space(spacing::TIGHT))
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(if items.is_empty() {
-                    strings.picker_empty
-                } else {
-                    strings.picker_no_match
-                })
-        });
-        let keys_items = items.clone();
-        let keys_pick = on_pick.clone();
-        let card = components::menu_card("picker.card", metrics)
-            .id("picker.card")
-            .track_focus(&picker.focus)
-            .occlude()
-            .w(metrics
-                .scale(if is_model { 340.0 } else { PICKER_WIDTH })
-                .min(self.viewport_width - metrics.space(spacing::BASE)))
-            .gap(metrics.space(spacing::HAIRLINE))
-            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                this.picker_key(event, &keys_items, &keys_pick, window, cx);
-            }))
-            .when(is_model, |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(metrics.space(spacing::TIGHT))
-                        .debug_selector(|| "ai.model.heading".to_owned())
-                        .text_size(metrics.caption_size())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(if zh { "切换模型" } else { "Switch model" })
-                        .child(div().flex_1())
-                        .child(
-                            components::compact_button(
-                                if zh { "+ 供应商" } else { "+ Provider" },
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id("ai.model.add")
-                            .debug_selector(|| "ai.model.add".into())
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_chat_models(true, window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            components::compact_button(
-                                if zh { "管理模型" } else { "Manage models" },
-                                Variant::Ghost,
-                                metrics,
-                            )
-                            .id("ai.model.manage")
-                            .debug_selector(|| "ai.model.manage".to_owned())
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_chat_models(false, window, cx);
-                                },
-                            )),
-                        ),
-                )
-            })
-            .when(searchable, |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .w_full()
-                        .min_w_0()
-                        .debug_selector(|| "picker.search".to_owned())
-                        .child(picker.query.clone()),
-                )
-            })
-            .children(none)
-            .when(!empty, |card| card.child(list))
-            .when(searchable, |card| {
-                card.child(
-                    div()
-                        .px(metrics.space(spacing::TIGHT))
-                        .py(metrics.space(spacing::HAIRLINE))
-                        .border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(strings.picker_keys),
-                )
-            });
-        let viewport = gpui::size(self.viewport_width, self.viewport_height);
-        let backdrop = gpui::deferred(
-            gpui::anchored().position(gpui::Point::default()).child(
-                div()
-                    .id("picker.backdrop")
-                    .debug_selector(|| "picker.backdrop".to_owned())
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .occlude()
-                    .on_any_mouse_down(cx.listener(|this, _event, window, cx| {
-                        this.close_picker(window, cx);
-                    })),
-            ),
-        )
-        .with_priority(2);
-        let floating = gpui::deferred(
-            gpui::anchored()
-                .when(is_model, |anchored| {
-                    anchored.anchor(gpui::Corner::BottomLeft)
-                })
-                .snap_to_window_with_margin(metrics.space(spacing::TIGHT))
-                .child(components::menu_enter(card, "picker.enter")),
-        )
-        .with_priority(3);
-        Some(
-            div()
-                .absolute()
-                .when(is_model, |anchor| {
-                    anchor.bottom_full().mb(metrics.space(spacing::HALF))
-                })
-                .when(!is_model, |anchor| {
-                    anchor.top_full().mt(metrics.space(spacing::HALF))
-                })
-                .left_0()
-                .child(backdrop)
-                .child(floating)
-                .into_any_element(),
-        )
     }
 
     /// The buttons of the code blocks a rendered reply or note shows: Copy puts the

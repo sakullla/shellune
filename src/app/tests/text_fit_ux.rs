@@ -94,12 +94,10 @@ fn arrange(
 
 fn matrix() -> Vec<(Size<Pixels>, Locale, Zoom)> {
     vec![
-        (narrow_window(), Locale::English, Zoom::Comfortable),
-        (narrow_window(), Locale::Chinese, Zoom::Comfortable),
-        (narrow_window(), Locale::English, Zoom::Regular),
         (design_window(), Locale::English, Zoom::Regular),
-        (design_window(), Locale::Chinese, Zoom::Comfortable),
-        (design_window(), Locale::Chinese, Zoom::Compact),
+        (design_window(), Locale::Chinese, Zoom::Regular),
+        (wide_representative_window(), Locale::English, Zoom::Regular),
+        (wide_representative_window(), Locale::Chinese, Zoom::Regular),
     ]
 }
 
@@ -378,7 +376,7 @@ fn the_attach_menu_says_why_the_host_row_is_off(cx: &mut TestAppContext) {
     cut.none();
 }
 
-/// In a pane of a split in the smallest window the bar still names the session's kind:
+///In a split terminal the bar still names the session's kind:
 /// its other controls give way first, to the session's menu.
 #[gpui::test]
 async fn a_split_panes_bar_names_the_whole_kind_of_its_session(cx: &mut TestAppContext) {
@@ -565,7 +563,7 @@ fn the_marks_of_rules_and_notes_are_whole(cx: &mut TestAppContext) {
 }
 
 /// T8 multi-density text-fit guard: across `1920x1080`, `1536x864`, `2560x1440`, and
-/// `720x480` in both EN/ZH and Dark/Light, the unified terminal bottom bar and Monitor
+/// `1120x720` in both EN/ZH and Dark/Light, the unified terminal bottom bar and Monitor
 /// tab controls remain inside the viewport without clipping or overlapping.
 #[gpui::test]
 async fn t8_multi_density_viewports_keep_terminal_and_monitor_text_whole(cx: &mut TestAppContext) {
@@ -581,7 +579,7 @@ async fn t8_multi_density_viewports_keep_terminal_and_monitor_text_whole(cx: &mu
         (size(px(1920.0), px(1080.0)), Zoom::Regular),
         (size(px(1536.0), px(864.0)), Zoom::Regular),
         (size(px(2560.0), px(1440.0)), Zoom::Regular),
-        (size(px(720.0), px(480.0)), Zoom::Comfortable),
+        (design_window(), Zoom::Regular),
     ];
     let mut cut = Cut::default();
     for (viewport, zoom) in viewports {

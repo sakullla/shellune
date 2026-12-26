@@ -81,6 +81,41 @@ fn load_favorites(store: &SnippetStore) -> Result<BTreeSet<SnippetId>, String> {
 struct SearchEntry {
     name: String,
     other: String,
+    chat: std::sync::OnceLock<ChatPreview>,
+}
+
+/// This index is shared by both ways of adding a command to Chat. Redact
+/// before indexing, so matching a query cannot reveal a hidden token.
+#[derive(Clone, Debug)]
+pub(crate) struct ChatPreview {
+    pub line: String,
+    pub search: String,
+}
+
+impl ChatPreview {
+    fn new(snippet: &Snippet) -> Self {
+        let line = snippet
+            .body()
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        let line = shellune_core::redact::redact_sensitive_text(line, &[])
+            .text
+            .replace('\t', " ");
+        let search = format!(
+            "snippet 片段 快捷命令 {} {} {} {}",
+            snippet.name(),
+            snippet.tags().join(" "),
+            snippet
+                .folder()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            line
+        )
+        .to_lowercase();
+        Self { line, search }
+    }
 }
 
 impl SearchEntry {
@@ -101,6 +136,7 @@ impl SearchEntry {
         Self {
             name: snippet.name().to_lowercase(),
             other,
+            chat: std::sync::OnceLock::new(),
         }
     }
 
@@ -188,6 +224,18 @@ impl SnippetLibrary {
             hold: false,
             held: false,
         }
+    }
+
+    pub(crate) fn chat_sources(&self) -> impl Iterator<Item = (&Snippet, &ChatPreview)> {
+        self.snippets()
+            .iter()
+            .zip(&self.search.entries)
+            .map(|(snippet, entry)| {
+                (
+                    snippet,
+                    entry.chat.get_or_init(|| ChatPreview::new(snippet)),
+                )
+            })
     }
 
     pub fn tags(&self) -> &[String] {
@@ -457,31 +505,86 @@ impl SnippetLibrary {
     }
 }
 
-/// The editor that is open over the list, and what it is editing.
-pub struct SnippetEditor {
-    /// The command being changed; `None` while a new one is being written.
-    pub id: Option<SnippetId>,
-    /// The name field.
-    pub name: Entity<TextField>,
-    /// The multi-line body editor.
-    pub body: Entity<TextArea>,
-    /// The tags, separated by commas (R2).
-    pub tags: Entity<TextField>,
-    /// The folder, levels separated by `/` (R2).
-    pub folder: Entity<TextField>,
-    /// Whether multi-line bodies send all at once or line by line (R6).
+/// Values as typed. Keeping the initial form separate means that a new
+/// copy can be closed without a prompt until the user changes something.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CommandDraft {
+    pub name: String,
+    pub body: String,
+    pub tags: String,
+    pub folder: String,
     pub send_mode: SnippetSendMode,
-    /// Delay in milliseconds between lines when `send_mode == LineByLine` (R6).
+    pub line_delay: String,
+}
+
+impl From<&Snippet> for CommandDraft {
+    fn from(snippet: &Snippet) -> Self {
+        Self {
+            name: snippet.name().to_owned(),
+            body: snippet.body().to_owned(),
+            tags: snippet.tags().join(", "),
+            folder: snippet
+                .folder()
+                .map(GroupPath::to_canonical)
+                .unwrap_or_default(),
+            send_mode: snippet.send_mode(),
+            line_delay: snippet
+                .line_delay_ms_option()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Editable fields for a new command, a copy, or an existing saved command.
+pub struct SnippetEditor {
+    pub original: Option<Snippet>,
+    pub initial: CommandDraft,
+    pub name: Entity<TextField>,
+    pub body: Entity<TextArea>,
+    pub tags: Entity<TextField>,
+    pub folder: Entity<TextField>,
+    pub send_mode: SnippetSendMode,
+    pub mode_focus: gpui::FocusHandle,
     pub line_delay: Entity<TextField>,
-    /// Why the last save was refused, in the interface language.
     pub problem: Option<String>,
+    pub discarding: bool,
 }
 
 impl SnippetEditor {
-    /// Whether this editor writes a new command rather than changing one.
-    #[must_use]
     pub fn is_new(&self) -> bool {
-        self.id.is_none()
+        self.original.is_none()
+    }
+
+    pub fn changed(&self, cx: &gpui::App) -> bool {
+        let initial = &self.initial;
+        initial.name != self.name.read(cx).text()
+            || initial.body != self.body.read(cx).text()
+            || initial.tags != self.tags.read(cx).text()
+            || initial.folder != self.folder.read(cx).text()
+            || initial.send_mode != self.send_mode
+            || self.send_mode == SnippetSendMode::LineByLine
+                && initial.line_delay != self.line_delay.read(cx).text()
+    }
+
+    pub fn source_changed(&self, library: &SnippetLibrary) -> bool {
+        self.original
+            .as_ref()
+            .is_some_and(|old| library.get(old.id()) != Some(old))
+    }
+
+    pub fn focus_order(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
+        let mut order = vec![
+            self.name.read(cx).focus_handle().clone(),
+            self.body.read(cx).focus_handle().clone(),
+            self.tags.read(cx).focus_handle().clone(),
+            self.folder.read(cx).focus_handle().clone(),
+            self.mode_focus.clone(),
+        ];
+        if self.send_mode == SnippetSendMode::LineByLine {
+            order.push(self.line_delay.read(cx).focus_handle().clone());
+        }
+        order
     }
 }
 
@@ -491,17 +594,30 @@ pub enum FilterKind {
     Folder,
 }
 
+/// Bind keyboard and pointer actions to the connection and group the user saw.
+/// A reconnect can reuse a session id with a different generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandTarget {
+    pub source: shellune_core::EventTag,
+    pub broadcast: Option<Vec<shellune_core::EventTag>>,
+}
+
 /// The manager's own state: the editor, the deletion question and the row the keyboard is
 /// on. The library itself is [`SnippetLibrary`]; nothing here is saved.
 #[derive(Default)]
 pub struct SnippetsPanel {
     editor: Option<SnippetEditor>,
     pending_delete: Option<SnippetId>,
+    pub destructive: bool,
     selected: usize,
     search: Option<Entity<TextField>>,
     query: String,
     scroll: UniformListScrollHandle,
-    pub session: Option<shellune_core::SessionId>,
+    pub target: Option<CommandTarget>,
+    pub preview: gpui::ScrollHandle,
+    pub labels_scroll: gpui::ScrollHandle,
+    pub filters_scroll: UniformListScrollHandle,
+    pub filter_cursor: usize,
     pub favorites_only: bool,
     pub expanded_filter: Option<FilterKind>,
 
@@ -518,8 +634,18 @@ impl SnippetsPanel {
         Self::default()
     }
 
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn reset_preview(&mut self) {
+        self.preview = gpui::ScrollHandle::new();
+        self.labels_scroll = gpui::ScrollHandle::new();
+    }
+
     pub fn reset_selection(&mut self) {
         self.selected = 0;
+        self.reset_preview();
         self.keep();
         self.scroll_to_selected();
     }
@@ -582,6 +708,7 @@ impl SnippetsPanel {
             return false;
         }
         self.query = query;
+        self.expanded_filter = None;
         self.reset_selection();
         true
     }
@@ -629,12 +756,17 @@ impl SnippetsPanel {
 
     /// Moves the row highlight inside `len` rows.
     pub fn select(&mut self, index: usize, len: usize) {
-        self.selected = if len == 0 { 0 } else { index.min(len - 1) };
+        let selected = if len == 0 { 0 } else { index.min(len - 1) };
+        if self.selected != selected {
+            self.reset_preview();
+            self.keep();
+        }
+        self.selected = selected;
     }
 
     /// Steps the highlighted row, wrapping at both ends.
     pub fn step(&mut self, delta: isize, len: usize) {
-        self.selected = crate::app::palette::step(self.selected, delta, len);
+        self.select(crate::app::palette::step(self.selected, delta, len), len);
     }
 
     /// The command whose deletion is waiting for an answer.
@@ -646,6 +778,7 @@ impl SnippetsPanel {
     /// Asks whether one command may be deleted.
     pub fn ask_delete(&mut self, id: SnippetId) {
         self.pending_delete = Some(id);
+        self.destructive = false;
     }
 
     /// Drops the deletion question without deleting anything.
@@ -773,26 +906,48 @@ pub fn template_variables(body: &str) -> Vec<TemplateVariable> {
     Template::parse_lenient(body).variables()
 }
 
-/// The body with each variable that has a value replaced by it; a variable still
-/// without one is shown as `{{name}}`, so a preview says what is missing (R2).
-#[must_use]
-pub fn template_preview(body: &str, values: &HashMap<String, String>) -> String {
+/// Substitution reports byte ranges in the rendered text, so the UI can
+/// highlight values without looking for them in unrelated parts of the script.
+pub fn preview_values(
+    body: &str,
+    values: &HashMap<String, String>,
+    mut slot: impl FnMut(&str, std::ops::Range<usize>),
+) -> String {
     let template = Template::parse_lenient(body);
     let mut out = String::new();
     for part in template.parts() {
         match part {
             TemplatePart::Text(text) => out.push_str(text),
-            TemplatePart::Variable { name, .. } => match values.get(name) {
-                Some(value) => out.push_str(value),
-                None => {
-                    out.push_str("{{");
-                    out.push_str(name);
-                    out.push_str("}}");
+            TemplatePart::Variable { name, .. } => {
+                let start = out.len();
+                match values.get(name) {
+                    Some(value) => out.push_str(value),
+                    None => {
+                        out.push_str("{{");
+                        out.push_str(name);
+                        out.push_str("}}");
+                    }
                 }
-            },
+                slot(name, start..out.len());
+            }
         }
     }
     out
+}
+
+#[cfg(test)]
+fn template_preview(body: &str, values: &HashMap<String, String>) -> String {
+    preview_values(body, values, |_, _| {})
+}
+
+/// Resolve escapes in a template that doesn't ask for any values. The
+/// underlying command stays untouched when copying the original template.
+pub fn static_command(body: &str) -> std::borrow::Cow<'_, str> {
+    if body.contains("\\{{") {
+        std::borrow::Cow::Owned(preview_values(body, &HashMap::new(), |_, _| {}))
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
 }
 
 /// Whether a field holding `text` leaves `variable` without a value (R2): only a
@@ -1145,6 +1300,36 @@ mod tests {
     }
 
     #[test]
+    fn chat_suggestions_refresh_their_redacted_index_after_editing() {
+        let dir = scratch("chat-index");
+        let mut library = SnippetLibrary::load(SnippetStore::at(&dir));
+        let id = library
+            .create(
+                "Login",
+                "curl --api-key=sk-proj-AbCdEf0123456789XyZaBcDeF\nexit 0",
+            )
+            .unwrap();
+        let (_, first) = library.chat_sources().next().unwrap();
+        assert!(!first.line.contains("AbCdEf01"));
+        assert!(!first.search.contains("abcdef01"));
+        assert!(first.search.contains("login") && first.search.contains("curl"));
+        assert!(!first.search.contains("exit 0"));
+        assert!(std::ptr::eq(
+            first,
+            library.chat_sources().next().unwrap().1
+        ));
+        library
+            .replace_labelled(id, "Check", "uname -a", &parse_tags("Status"), None)
+            .unwrap();
+        let (_, changed) = library.chat_sources().next().unwrap();
+        assert!(!changed.search.contains("login"));
+        assert!(changed.search.contains("status") && changed.search.contains("uname"));
+        library.remove(id).unwrap();
+        assert_eq!(library.chat_sources().count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_damaged_library_is_never_written_over_and_closes_every_save() {
         let dir = scratch("damaged");
         std::fs::create_dir_all(&dir).expect("dir");
@@ -1413,6 +1598,25 @@ mod tests {
             Ok("echo {{x}} {{y}}".to_owned()),
             "an escape is literal and a value is not read again"
         );
+    }
+
+    #[test]
+    fn preview_offsets_follow_unicode_values_without_expanding_their_contents() {
+        let mut positions = vec![];
+        let preview = preview_values(
+            "λ {{env}}<{{tag}}>{{env}}",
+            &values(&[("env", "中国{{tag}}")]),
+            |_, span| positions.push(span),
+        );
+        assert_eq!(
+            positions
+                .into_iter()
+                .map(|r| &preview[r])
+                .collect::<Vec<_>>(),
+            ["中国{{tag}}", "{{tag}}", "中国{{tag}}"]
+        );
+        assert_eq!(static_command("echo \\{{text}}"), "echo {{text}}");
+        assert_eq!(static_command("echo {{.Name}}"), "echo {{.Name}}");
     }
 
     #[test]

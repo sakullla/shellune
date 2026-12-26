@@ -530,20 +530,3 @@ pub fn open_additional_window(
     });
     Ok(handle)
 }
-
-/// Opens a new window and immediately adopts a live [`view::DetachedTab`] without
-/// disconnecting any of its sessions, files, transfers, or forwards (R5).
-pub(crate) fn open_window_with_detached_tab(
-    cx: &mut App,
-    data_root: PathBuf,
-    secrets: Option<Arc<dyn SecretStore>>,
-    detached: view::DetachedTab,
-    saved_bounds: Option<SavedWindowBounds>,
-    online: bool,
-) -> Result<WindowHandle<ShelluneView>, String> {
-    let handle = open_additional_window(cx, data_root, secrets, saved_bounds, online)?;
-    let _ = handle.update(cx, |view, window, cx| {
-        view.adopt_detached_tab(detached, Some(window), cx);
-    });
-    Ok(handle)
-}

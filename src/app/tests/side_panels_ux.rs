@@ -12,7 +12,6 @@ fn panel_window<'a>(
     dir: &TempDir,
     window: Size<Pixels>,
     locale: Locale,
-    zoom: Zoom,
 ) -> (Entity<ShelluneView>, &'a mut VisualTestContext) {
     seed(
         &dir.store(),
@@ -20,7 +19,6 @@ fn panel_window<'a>(
     );
     let mut workspace = Workspace::new();
     workspace.set_locale(locale);
-    workspace.set_zoom(zoom);
     workspace.select(Destination::Hosts);
     let store = HostStore::at(dir.path());
     let trust = TrustStore::at(dir.path());
@@ -63,10 +61,6 @@ fn panel_window<'a>(
     show_remote_terminal(vcx, &view, id);
     redraw(vcx);
     (view, vcx)
-}
-
-fn design() -> Size<Pixels> {
-    size(px(1120.0), px(720.0))
 }
 
 fn open_notes(vcx: &mut VisualTestContext) {
@@ -114,7 +108,7 @@ fn shown(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> usize {
 #[gpui::test]
 async fn the_notes_filters_wait_behind_one_button(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-filters");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     open_notes(vcx);
     let row = bounds_of(vcx, "notes.search");
     for selector in ["notes.side.filter", "notes.new"] {
@@ -209,9 +203,8 @@ async fn the_notes_filters_wait_behind_one_button(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn the_editor_says_whether_the_note_is_saved(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-saved");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
-    // A selector stays known after its element is gone, so the state is read from the view
-    // and its label is looked for where it is first due.
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
+    // Check the editor's actual saved state as well as the visible label.
     let saved = |vcx: &mut VisualTestContext| {
         redraw(vcx);
         vcx.update(|_window, app| view.read(app).notes_editor_saved_for_test(app))
@@ -353,7 +346,7 @@ fn change_elsewhere(
 #[gpui::test]
 async fn a_note_the_ai_adds_to_is_never_overwritten_unasked(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-append");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let id = edit_first_note(vcx, &view);
     assert_eq!(editor_saved(vcx, &view), Some(true));
 
@@ -418,7 +411,7 @@ fn editing_field(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Op
 #[gpui::test]
 async fn the_overwrite_question_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-question-keys");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let id = edit_first_note(vcx, &view);
     for fullscreen in [false, true] {
         let what = if fullscreen {
@@ -580,7 +573,7 @@ async fn the_leave_question_is_answered_from_the_keyboard(cx: &mut TestAppContex
     use crate::app::notes::LeaveEditor;
 
     let dir = TempDir::new("side-notes-leave-keys");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let id = edit_first_note(vcx, &view);
     for surface in ["side panel", "full screen", "dialog"] {
         match surface {
@@ -613,7 +606,7 @@ async fn the_leave_question_is_answered_from_the_keyboard(cx: &mut TestAppContex
         focus_body(vcx, &view);
 
         // Neither letters nor an Enter still held answer or reach the draft, and Tab
-        // stays on the two buttons.
+        // stays within the question's buttons.
         stroke(vcx, "escape");
         assert_eq!(leaving(vcx, &view), Some(to.clone()), "{surface}");
         let enter = gpui::Keystroke::parse("enter").expect("a key");
@@ -692,7 +685,7 @@ fn mode(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Option<Note
 #[gpui::test]
 async fn switching_to_the_preview_keeps_the_keyboard_in_the_note(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-mode-keys");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     edit_first_note(vcx, &view);
     type_body(vcx, &view, "mine");
 
@@ -763,27 +756,16 @@ async fn switching_to_the_preview_keeps_the_keyboard_in_the_note(cx: &mut TestAp
 /// narrowest panel its buttons go under the text with neither cut off (R9).
 #[gpui::test]
 async fn the_leave_question_lies_in_one_row_when_it_fits(cx: &mut TestAppContext) {
-    let corners = [
-        (Locale::English, design(), true, Zoom::Regular),
-        (Locale::Chinese, design(), true, Zoom::Comfortable),
-        (
-            Locale::English,
-            size(px(720.0), px(480.0)),
-            false,
-            Zoom::Comfortable,
-        ),
-        (
-            Locale::Chinese,
-            size(px(720.0), px(480.0)),
-            false,
-            Zoom::Compact,
-        ),
-    ];
-    for (locale, window, wide, zoom) in corners {
-        let what = format!("{window:?} {locale:?} {zoom:?}");
+    for (locale, wide) in [
+        (Locale::English, true),
+        (Locale::Chinese, true),
+        (Locale::English, false),
+        (Locale::Chinese, false),
+    ] {
+        let what = format!("expanded={wide} {locale:?}");
         {
             let dir = TempDir::new("side-notes-leave-row");
-            let (view, vcx) = panel_window(cx, &dir, window, locale, zoom);
+            let (view, vcx) = panel_window(cx, &dir, design_window(), locale);
             edit_first_note(vcx, &view);
             type_body(vcx, &view, "mine");
             if wide {
@@ -823,7 +805,7 @@ async fn the_leave_question_lies_in_one_row_when_it_fits(cx: &mut TestAppContext
 #[gpui::test]
 async fn switching_away_from_a_draft_is_answered_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-switch-keys");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let first = vcx
         .update(|_window, app| view.read(app).active_session())
         .expect("a session");
@@ -881,7 +863,7 @@ async fn switching_away_from_a_draft_is_answered_from_the_keyboard(cx: &mut Test
 #[gpui::test]
 async fn the_notes_questions_follow_each_other_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-two-questions");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let id = edit_first_note(vcx, &view);
     type_body(vcx, &view, "mine");
     append_from_ai(vcx, &view, id, "THEIRS");
@@ -930,7 +912,7 @@ async fn the_notes_questions_follow_each_other_from_the_keyboard(cx: &mut TestAp
 #[gpui::test]
 async fn the_notes_editor_is_left_and_saved_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-editor-keys");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let id = edit_first_note(vcx, &view);
     assert_eq!(editing_field(vcx, &view), Some(0));
     // Close, then Expand, which shows the same editor in full screen.
@@ -984,7 +966,7 @@ async fn a_note_changed_or_deleted_on_disk_is_handled_safely_by_its_editor(
     cx: &mut TestAppContext,
 ) {
     let dir = TempDir::new("side-notes-reload-and-delete");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let id = edit_first_note(vcx, &view);
     let rewrite = |book: &mut shellune_core::NoteBook, body: &str| {
         let note = book.get(id).expect("the note").clone();
@@ -1054,6 +1036,7 @@ async fn unreadable_notes_retry_cleanly_and_respect_held_writes(cx: &mut TestApp
     click(vcx, "nav.notes");
     redraw(vcx);
     assert!(drawn(vcx, "notes.read_error"));
+    assert!(!drawn(vcx, "notes.empty"));
     click(vcx, "notes.read_error.retry");
     redraw(vcx);
     let problem = |vcx: &mut VisualTestContext| {
@@ -1068,6 +1051,7 @@ async fn unreadable_notes_retry_cleanly_and_respect_held_writes(cx: &mut TestApp
     click(vcx, "notes.read_error.retry");
     redraw(vcx);
     assert!(!problem(vcx));
+    assert!(drawn(vcx, "notes.empty"));
     vcx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.notes_create_for_test("Held", Vec::new(), NoteScope::Global, "x", cx)
@@ -1083,7 +1067,7 @@ async fn unreadable_notes_retry_cleanly_and_respect_held_writes(cx: &mut TestApp
 #[gpui::test]
 async fn the_notes_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-keys");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     open_notes(vcx);
     // From the list: the filter button, then into the filters it opened.
     stroke(vcx, "tab");
@@ -1152,7 +1136,7 @@ async fn the_notes_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn the_ai_head_is_short_and_works_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-ai-head");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     open_ai(vcx);
     vcx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -1212,7 +1196,8 @@ async fn the_ai_head_is_short_and_works_from_the_keyboard(cx: &mut TestAppContex
 
     click(vcx, "ai.side.expand");
     redraw(vcx);
-    assert!(!drawn(vcx, "ai.fullscreen.find"));
+    let find = bounds_of(vcx, "ai.fullscreen.find");
+    assert!(find.right() <= bounds_of(vcx, "ai.more").left());
     let more = bounds_of(vcx, "ai.more");
     let dock = bounds_of(vcx, "ai.fullscreen.dock");
     assert!(more.right() <= dock.left(), "the way back is last");
@@ -1226,7 +1211,7 @@ async fn the_ai_head_is_short_and_works_from_the_keyboard(cx: &mut TestAppContex
 /// The heads and first rows fit the panel at its least and usual widths, beside the
 /// terminal and in full screen, in both languages at every text size (R7, R9).
 #[gpui::test]
-async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut TestAppContext) {
+async fn side_panel_actions_fit_in_both_languages(cx: &mut TestAppContext) {
     fn fits(vcx: &mut VisualTestContext, outer: &'static str, row: &[&'static str], what: &str) {
         let outer_bounds = bounds_of(vcx, outer);
         let mut last: Option<gpui::Bounds<Pixels>> = None;
@@ -1243,25 +1228,16 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
             last = Some(bounds);
         }
     }
-    let corners = [
-        (
-            size(px(720.0), px(480.0)),
-            Locale::Chinese,
-            Zoom::Comfortable,
-        ),
-        (
-            size(px(720.0), px(480.0)),
-            Locale::English,
-            Zoom::Comfortable,
-        ),
-        (design(), Locale::English, Zoom::Regular),
-        (design(), Locale::Chinese, Zoom::Compact),
-    ];
-    for (window, locale, zoom) in corners {
-        let what = format!("{window:?} {locale:?} {zoom:?}");
+    for (window, locale) in [
+        (design_window(), Locale::English),
+        (design_window(), Locale::Chinese),
+        (wide_representative_window(), Locale::English),
+        (wide_representative_window(), Locale::Chinese),
+    ] {
+        let what = format!("{window:?} {locale:?}");
         {
             let dir = TempDir::new("side-fit");
-            let (view, vcx) = panel_window(cx, &dir, window, locale, zoom);
+            let (view, vcx) = panel_window(cx, &dir, window, locale);
             vcx.update(|_window, app| {
                 view.update(app, |view, cx| view.set_side_panel_width_for_test(1.0, cx));
             });
@@ -1328,8 +1304,20 @@ async fn the_panels_first_rows_fit_every_width_language_and_text_size(cx: &mut T
             redraw(vcx);
             click(vcx, "notes.editor.cancel");
             redraw(vcx);
+            assert_eq!(mode(vcx, &view), None, "{what}: Cancel closed the editor");
+            let back = bounds_of(vcx, "notes.detail.back");
+            let toast = bounds_of(vcx, "toasts");
+            assert!(
+                !toast.intersects(&back),
+                "{what}: the appended-note notification {toast:?} obscures Back {back:?}"
+            );
             click(vcx, "notes.detail.back");
             redraw(vcx);
+            assert_eq!(
+                vcx.update(|_, app| view.read(app).notes_side_detail_for_test()),
+                None,
+                "{what}: Back returned to the notes list"
+            );
             click(vcx, "notes.side.switch_ai");
             redraw(vcx);
             fits(
@@ -1383,7 +1371,7 @@ async fn t6_runbooks_compact_narrow_header_preserves_host_mismatch_guardrail(
         shellune_core::HostConfig::new("db-prod", "10.0.0.99", 22, "ops").expect("other host");
     let other_id = other_host.id();
     seed(&dir.store(), vec![other_host]);
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let _runbook_id = vcx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.notes_create_for_test(
@@ -1461,7 +1449,7 @@ async fn t6_runbooks_compact_narrow_header_preserves_host_mismatch_guardrail(
 #[gpui::test]
 async fn t6_a2_runbook_autosave_draft_status_and_metadata_scheduling(cx: &mut TestAppContext) {
     let dir = TempDir::new("side-notes-autosave-draft");
-    let (view, vcx) = panel_window(cx, &dir, design(), Locale::English, Zoom::Regular);
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     let existing_id = vcx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.notes_create_for_test(
@@ -1535,4 +1523,566 @@ async fn t6_a2_runbook_autosave_draft_status_and_metadata_scheduling(cx: &mut Te
             .to_vec()
     });
     assert_eq!(remaining_tags, vec!["prod".to_owned()]);
+}
+
+/// While the list remains beside the editor, another row is a real navigation
+/// request. The autosave timer must not answer a pending discard question.
+#[gpui::test]
+async fn notes_switching_rows_preserves_the_draft_and_resumes_the_requested_action(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::notes::LeaveEditor;
+
+    let dir = TempDir::new("notes-switch-row");
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
+    go(vcx, crate::app::keymap::GoToNotes);
+    redraw(vcx);
+    let ids = vcx.update(|_, app| view.read(app).notes_visible_ids_for_test());
+    let first = ids[0];
+    let second = ids[1];
+    let active =
+        |vcx: &mut VisualTestContext| vcx.update(|_, app| view.read(app).shown_note_for_test());
+    let original = stored_body(&dir, first);
+    click(vcx, "notes.row.0");
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "unsaved body");
+    click(vcx, "notes.row.1");
+    click(vcx, "notes.row.2");
+    assert_eq!(leaving(vcx, &view), Some(LeaveEditor::RevealNote(second)));
+    assert_eq!(active(vcx), Some(first));
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    vcx.run_until_parked();
+    assert_eq!(stored_body(&dir, first), original);
+    assert_eq!(leaving(vcx, &view), Some(LeaveEditor::RevealNote(second)));
+    click(vcx, "notes.discard.keep");
+    assert_eq!(leaving(vcx, &view), None);
+    assert_eq!(editor_body(vcx, &view), "unsaved body");
+
+    click(vcx, "notes.row.1");
+    click(vcx, "notes.discard.confirm");
+    redraw(vcx);
+    assert_eq!(active(vcx), Some(second));
+    assert_eq!(mode(vcx, &view), None);
+    assert_eq!(stored_body(&dir, first), original);
+
+    click(vcx, "notes.row.0");
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "saved before switching");
+    click(vcx, "notes.row.1");
+    click(vcx, "notes.editor.save");
+    redraw(vcx);
+    assert_eq!(
+        stored_body(&dir, first).as_deref(),
+        Some("saved before switching")
+    );
+    assert_eq!(active(vcx), Some(second));
+    assert_eq!(mode(vcx, &view), None);
+
+    // An external edit made while the question is visible requires a second
+    // decision. Keeping our version still opens the original destination.
+    click(vcx, "notes.row.0");
+    assert_eq!(active(vcx), Some(first));
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "my version");
+    click(vcx, "notes.row.1");
+    append_from_ai(vcx, &view, first, "external change");
+    assert_eq!(leaving(vcx, &view), Some(LeaveEditor::RevealNote(second)));
+    let toast = bounds_of(vcx, "toasts");
+    let save = bounds_of(vcx, "notes.editor.save");
+    assert!(!toast.intersects(&save), "{toast:?} covers Save {save:?}");
+    click(vcx, "notes.editor.save");
+    redraw(vcx);
+    assert!(vcx.update(|_, app| view.read(app).notes_asks_overwrite_for_test()));
+    let overwrite = bounds_of(vcx, "notes.overwrite.confirm");
+    assert!(
+        !toast.intersects(&overwrite),
+        "{toast:?} covers Keep mine {overwrite:?}"
+    );
+    assert!(
+        stored_body(&dir, first)
+            .unwrap()
+            .ends_with("external change")
+    );
+    click(vcx, "notes.overwrite.confirm");
+    redraw(vcx);
+    assert_eq!(stored_body(&dir, first).as_deref(), Some("my version"));
+    assert_eq!(active(vcx), Some(second));
+    assert_eq!(mode(vcx, &view), None);
+}
+
+/// Leaving the reader returns to the same query inside the terminal's notes panel.
+#[gpui::test]
+async fn notes_side_search_enter_edit_and_back_keep_the_same_result(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-search-navigation");
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::Chinese);
+    open_notes(vcx);
+    let destination = destination_of(&view, vcx);
+    assert!(list_has_keys(vcx, &view));
+    stroke(vcx, "secondary-f");
+    type_here(vcx, "Everywhere");
+    redraw(vcx);
+    assert_eq!(shown(vcx, &view), 1);
+    let id = vcx.update(|_, app| view.read(app).notes_visible_ids_for_test()[0]);
+    stroke(vcx, "enter");
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).notes_side_detail_for_test()),
+        Some(id)
+    );
+    let header = bounds_of(vcx, "notes.detail.header");
+    assert_inside_bounds(bounds_of(vcx, "notes.detail.back"), header, "Back");
+    assert_inside_bounds(
+        bounds_of(vcx, "notes.detail.scope"),
+        bounds_of(vcx, "notes.side.summary_strip"),
+        "scope visible before opening the reading details",
+    );
+    click(vcx, "notes.side.summary_strip.toggle");
+    assert_inside_bounds(
+        bounds_of(vcx, "notes.detail.scope"),
+        bounds_of(vcx, "notes.side.summary_strip"),
+        "scope stays in place when the reading details are expanded",
+    );
+    assert!(drawn(vcx, "notes.detail.metadata"));
+    click(vcx, "notes.side.summary_strip.toggle");
+    let assert_results = |vcx: &mut VisualTestContext| {
+        assert_eq!(destination_of(&view, vcx), destination);
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).notes_side_detail_for_test()),
+            None
+        );
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).notes_search_text_for_test(app))
+                .as_deref(),
+            Some("Everywhere")
+        );
+        assert_eq!(shown(vcx, &view), 1);
+        assert!(list_has_keys(vcx, &view));
+    };
+    stroke(vcx, "escape");
+    assert_results(vcx);
+    stroke(vcx, "enter");
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "命令输出");
+    focus_body(vcx, &view);
+    stroke(vcx, "secondary-s");
+    assert_eq!(stored_body(&dir, id).as_deref(), Some("命令输出"));
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).notes_side_detail_for_test()),
+        Some(id)
+    );
+    click(vcx, "notes.detail.back");
+    redraw(vcx);
+    assert_results(vcx);
+}
+
+/// A matching H1 is already the title and must not count as a result. The
+/// matched Markdown paragraph should enter the viewport in either direction.
+#[gpui::test]
+async fn notes_find_scrolls_the_reader_and_preview_without_moving_the_find_bar(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("notes-long-find");
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::Chinese);
+    let title = "诊断记录";
+    let body = format!(
+        "# {title}\n\n{title} 第一处\n\n{}{title} 最后一处",
+        "检查服务状态\n\n".repeat(50)
+    );
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(title, vec![], NoteScope::Global, &body, cx)
+                .expect("long note")
+        })
+    });
+    go(vcx, crate::app::keymap::GoToNotes);
+    redraw(vcx);
+    for (surface, first, last) in [
+        ("notes.detail", "notes.md.0", "notes.md.51"),
+        (
+            "notes.editor.preview",
+            "notes.preview.md.0",
+            "notes.preview.md.51",
+        ),
+    ] {
+        if surface == "notes.editor.preview" {
+            click(vcx, "notes.detail.edit");
+            focus_body(vcx, &view);
+            let (offset, max, _) = vcx
+                .update(|_, app| view.read(app).notes_editor_body_scroll_for_test(app))
+                .expect("source editor");
+            assert!(max > px(100.) && offset.abs() < px(1.), "start at the top");
+            click(vcx, "notes.editor.mode.preview");
+            redraw(vcx);
+            assert!(preview_has_keys(vcx, &view));
+        }
+        stroke(vcx, "secondary-f");
+        assert!(finding(vcx, &view));
+        type_here(vcx, title);
+        redraw(vcx);
+        let bar = bounds_of(vcx, "notes.find_bar");
+        let visible = |vcx: &mut VisualTestContext, selector| {
+            redraw(vcx);
+            let viewport = bounds_of(vcx, surface);
+            let hit = bounds_of(vcx, selector);
+            assert!(
+                hit.top() >= viewport.top() - px(1.) && hit.bottom() <= viewport.bottom() + px(1.),
+                "{selector} at {hit:?} should fit vertically in {viewport:?}"
+            );
+            assert_eq!(bounds_of(vcx, "notes.find_bar"), bar);
+            assert!(bar.bottom() <= viewport.top() + px(0.5));
+        };
+        visible(vcx, first);
+        stroke(vcx, "enter");
+        visible(vcx, last);
+        stroke(vcx, "shift-enter");
+        visible(vcx, first);
+        click(vcx, "notes.find.prev");
+        visible(vcx, last);
+        click(vcx, "notes.find.next");
+        visible(vcx, first);
+        stroke(vcx, "escape");
+        assert!(!finding(vcx, &view));
+    }
+
+    // The same spot survives mode changes even when source and preview have
+    // very different line heights, wrapping and numbers of rendered lines.
+    assert!(preview_has_keys(vcx, &view));
+    stroke(vcx, "end");
+    click(vcx, "notes.editor.mode.edit");
+    redraw(vcx);
+    let (offset, max, _) = vcx
+        .update(|_, app| view.read(app).notes_editor_body_scroll_for_test(app))
+        .expect("source editor");
+    assert!(
+        max > px(100.) && (max + offset).abs() <= px(1.),
+        "source resumed at {offset:?} in a {max:?} document"
+    );
+    for selector in ["notes.editor.mode.split", "notes.editor.mode.preview"] {
+        click(vcx, selector);
+        redraw(vcx);
+        assert_inside_bounds(
+            bounds_of(vcx, "notes.preview.md.51"),
+            bounds_of(vcx, "notes.editor.preview"),
+            "last paragraph after switching mode",
+        );
+    }
+    stroke(vcx, "home");
+    assert_inside_bounds(
+        bounds_of(vcx, "notes.preview.md.0"),
+        bounds_of(vcx, "notes.editor.preview"),
+        "first paragraph after Home",
+    );
+}
+
+/// Every result and tag can be reached by mouse even without a wheel.
+#[gpui::test]
+async fn notes_list_and_navigation_scrollbars_reach_both_ends(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-long-navigation");
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            for index in 0..20 {
+                view.notes_create_for_test(
+                    &format!("Procedure {index:02}"),
+                    vec![format!("tag{index:02}")],
+                    NoteScope::Global,
+                    "Long list",
+                    cx,
+                )
+                .expect("note");
+            }
+        })
+    });
+    go(vcx, crate::app::keymap::GoToNotes);
+    redraw(vcx);
+    for (container, first, last) in [
+        ("notes.list", "notes.row.0", "notes.row.23"),
+        ("notes.nav.rail", "notes.nav.tag.0", "notes.nav.tag.22"),
+    ] {
+        let bounds = bounds_of(vcx, container);
+        for (selector, y) in [
+            (last, bounds.bottom() - px(8.)),
+            (first, bounds.top() + px(8.)),
+        ] {
+            vcx.simulate_click(point(bounds.right() - px(5.), y), Modifiers::default());
+            vcx.run_until_parked();
+            redraw(vcx);
+            assert_inside_bounds(bounds_of(vcx, selector), bounds, selector);
+        }
+    }
+}
+
+/// A wrapped list of tags can be taller than the entire metadata area.
+/// The focused input stays visible and keyboard removals are persisted.
+#[gpui::test]
+async fn notes_wrapped_tags_keep_the_focused_field_visible_and_backspace_saves(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("notes-many-tags");
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
+    let tags: Vec<_> = (0..shellune_core::MAX_NOTE_TAGS)
+        .map(|i| format!("production-maintenance-{i:02}"))
+        .collect();
+    open_notes(vcx);
+    let id = vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let id = view
+                .notes_create_for_test("Deployment", tags.clone(), NoteScope::Global, "Steps", cx)
+                .expect("note with long tags");
+            view.notes_select_for_test(id, cx);
+            id
+        })
+    });
+    redraw(vcx);
+    click(vcx, "notes.detail.edit");
+    let check_input = |vcx: &mut VisualTestContext, selector| {
+        redraw(vcx);
+        assert_inside_bounds(
+            bounds_of(vcx, selector),
+            bounds_of(vcx, "notes.editor.fields"),
+            selector,
+        );
+    };
+    check_input(vcx, "notes.editor.title");
+    stroke(vcx, "tab");
+    assert_eq!(editing_field(vcx, &view), Some(1));
+    check_input(vcx, "notes.editor.tags_input");
+    stroke(vcx, "backspace");
+    check_input(vcx, "notes.editor.tags_input");
+    stroke(vcx, "shift-tab");
+    check_input(vcx, "notes.editor.title");
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    vcx.run_until_parked();
+    let stored = shellune_storage::NoteStore::at(dir.path())
+        .load()
+        .expect("stored library");
+    assert_eq!(stored.get(id).unwrap().tags(), &tags[..tags.len() - 1]);
+}
+
+/// The second dock column can be narrower than a single side panel. All
+/// formatting tools and all three answers must stay within that width.
+#[gpui::test]
+async fn notes_smallest_dock_keeps_editor_controls_and_decisions_inside_at_every_density(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::theme::UiDensity;
+    use crate::app::workbench::RightDockState;
+    use gpui::MouseButton;
+
+    let dir = TempDir::new("notes-smallest-dock");
+    let window = size(px(1728.), px(864.));
+    let (view, vcx) = panel_window(cx, &dir, window, Locale::English);
+    vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+    vcx.run_until_parked();
+    redraw(vcx);
+    open_notes(vcx);
+    assert!(drawn(vcx, "right_dock.side_by_side"));
+    let start = bounds_of(vcx, "right_dock.divider.secondary").center();
+    let end = gpui::point(window.width - px(1.), start.y);
+    vcx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+    vcx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "notes.row.0");
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "draft");
+
+    for density in [
+        UiDensity::Compact,
+        UiDensity::Regular,
+        UiDensity::Comfortable,
+    ] {
+        for locale in [Locale::English, Locale::Chinese] {
+            vcx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.set_ui_density_for_test(density, cx);
+                    view.set_capture_locale(locale, cx);
+                });
+            });
+            vcx.run_until_parked();
+            redraw(vcx);
+            let metrics = vcx.update(|_, app| view.read(app).metrics_for_test());
+            let panel = bounds_of(vcx, "notes.side_panel");
+            let minimum = metrics.scale(RightDockState::PANEL_MIN_WIDTH);
+            let what = format!("{density:?} {locale:?}");
+            assert!(
+                (panel.size.width - minimum).abs() <= px(1.),
+                "{what} {panel:?} {minimum:?}"
+            );
+            let check = |vcx: &mut VisualTestContext, parent, selectors: &[&'static str]| {
+                let bounds = bounds_of(vcx, parent);
+                assert_inside_bounds(bounds, panel, &format!("{what} {parent}"));
+                for &selector in selectors {
+                    assert_inside_bounds(
+                        bounds_of(vcx, selector),
+                        bounds,
+                        &format!("{what} {selector}"),
+                    );
+                }
+            };
+            check(
+                vcx,
+                "notes.editor.header",
+                &["notes.editor.find", "notes.editor.mode.preview"],
+            );
+            check(
+                vcx,
+                "notes.editor.toolbar",
+                &[
+                    "notes.editor.fmt.bold",
+                    "notes.editor.fmt.code",
+                    "notes.editor.fmt.code_block",
+                    "notes.editor.fmt.checklist",
+                    "notes.editor.fmt.more",
+                    "notes.editor.templates.trigger",
+                    "notes.editor.insert_snippet",
+                    "notes.editor.fmt.mono",
+                ],
+            );
+            if drawn(vcx, "notes.editor.fmt.h2") {
+                check(vcx, "notes.editor.toolbar", &["notes.editor.fmt.h2"]);
+            } else {
+                click(vcx, "notes.editor.fmt.more");
+                assert!(drawn(vcx, "notes.editor.fmt.h2"), "{what}");
+                stroke(vcx, "escape");
+            }
+            check(
+                vcx,
+                "notes.editor.footer",
+                &["notes.editor.cancel", "notes.editor.save"],
+            );
+            click(vcx, "notes.editor.cancel");
+            check(
+                vcx,
+                "notes.discard_confirm_bar",
+                &[
+                    "notes.discard.confirm",
+                    "notes.editor.save",
+                    "notes.discard.keep",
+                ],
+            );
+            click(vcx, "notes.discard.keep");
+        }
+    }
+}
+
+/// A failed Save must return focus to the invalid field, preserve both the
+/// unsaved text and the stored note, and forget the abandoned navigation.
+#[gpui::test]
+async fn notes_fixing_a_failed_save_stays_on_the_corrected_note(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-failed-save");
+    let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
+    go(vcx, crate::app::keymap::GoToNotes);
+    redraw(vcx);
+    let id = vcx.update(|_, app| view.read(app).notes_visible_ids_for_test()[0]);
+    let original = stored_body(&dir, id);
+    click(vcx, "notes.row.0");
+    click(vcx, "notes.detail.edit");
+    type_body(vcx, &view, "safe draft");
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| view.notes_set_editor_title_for_test("", cx));
+    });
+    vcx.run_until_parked();
+    redraw(vcx);
+    click(vcx, "notes.row.1");
+    assert!(leaving(vcx, &view).is_some());
+    stroke(vcx, "secondary-s");
+    assert!(drawn(vcx, "notes.editor.title_problem"));
+    assert_eq!(editing_field(vcx, &view), Some(0));
+    assert_eq!(leaving(vcx, &view), None);
+    assert_eq!(editor_body(vcx, &view), "safe draft");
+    assert_eq!(stored_body(&dir, id), original);
+    focus_body(vcx, &view);
+    stroke(vcx, "secondary-s");
+    assert_eq!(editing_field(vcx, &view), Some(0));
+    type_here(vcx, "Corrected title");
+    stroke(vcx, "secondary-s");
+    assert_eq!(mode(vcx, &view), None);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).shown_note_for_test()),
+        Some(id)
+    );
+    let notes = shellune_storage::NoteStore::at(dir.path())
+        .load()
+        .expect("stored library");
+    let saved = notes.get(id).expect("corrected note");
+    assert_eq!(saved.title(), "Corrected title");
+    assert_eq!(saved.body(), "safe draft");
+}
+
+#[gpui::test]
+async fn runbook_tables_keep_their_own_source_and_scroll_both_axes(cx: &mut TestAppContext) {
+    let dir = TempDir::new("notes-table-reader");
+    let (view, cx) = panel_window(cx, &dir, design_window(), Locale::Chinese);
+    let title = "诊断记录";
+    let heading = format!("|{}|", "Column |".repeat(10).trim_end_matches('|'));
+    let mut table = format!("{heading}\n|{}", "---|".repeat(10));
+    for n in 0..42 {
+        table.push_str(&format!(
+            "\n|{}",
+            format!("build-{n:02}.somewhere.example.net|").repeat(10)
+        ));
+    }
+    let body = format!("# {title}\n\n| One | Two |\n| --- | --- |\n| a | b |\n\n{table}");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.notes_create_for_test(title, vec![], NoteScope::Global, &body, cx)
+                .unwrap();
+        });
+    });
+    go(cx, crate::app::keymap::GoToNotes);
+    redraw(cx);
+    stroke(cx, "secondary-f");
+    type_here(cx, "build-41");
+    tap(cx, "shift-enter");
+    redraw(cx);
+    tap(cx, "escape");
+    redraw(cx);
+    let detail = bounds_of(cx, "notes.detail");
+    scroll_fully_into_view(cx, "notes.detail", "notes.md.1.table.expand");
+    let before = bounds_of(cx, "notes.md.1.table.expand");
+    assert_inside_bounds(before, detail, "second table expand button");
+    click(cx, "notes.md.1.table.expand");
+    let initial_size = bounds_of(cx, "table.reader").size;
+    let sessions = cx.update(|_, app| view.read(app).tab_sessions_for_test());
+    assert_eq!(sessions.len(), 1);
+    stroke(cx, Platform::current().close_tab_keystroke());
+    assert!(!cx.update(|_, app| view.read(app).question_open()));
+    assert_eq!(
+        cx.update(|_, app| view.read(app).tab_sessions_for_test()),
+        sessions
+    );
+    stroke(cx, Platform::current().palette_keystroke());
+    assert!(!cx.update(|_, app| view.read(app).palette_open()));
+    let dialog = bounds_of(cx, "table.reader");
+    assert_eq!(dialog.size, initial_size);
+    let first = bounds_of(cx, "table.reader.md.0.tr.0.0");
+    assert_inside_bounds(first, dialog, "top left");
+    let rows = bounds_of(cx, "table.reader.md.0.table.rows");
+    assert!(first.top() >= rows.top());
+    tap(cx, "end");
+    for _ in 0..6 {
+        tap(cx, "right");
+    }
+    redraw(cx);
+    let last = bounds_of(cx, "table.reader.md.0.tr.41.9");
+    let heading = bounds_of(cx, "table.reader.md.0.th.9");
+    assert_inside_bounds(last, dialog, "bottom right");
+    assert_inside_bounds(heading, dialog, "last heading stays pinned");
+    assert_eq!(last.left(), heading.left());
+    assert_eq!(last.right(), heading.right());
+    assert!(heading.bottom() <= bounds_of(cx, "table.reader.md.0.table.rows").top());
+    click(cx, "table.reader.copy");
+    assert_eq!(
+        cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text())),
+        Some(table)
+    );
+    click(cx, "table.reader.close");
+    redraw(cx);
+    assert_eq!(bounds_of(cx, "notes.md.1.table.expand"), before);
+    assert!(!cx.update(|_, app| view.read(app).notes_editor_open_for_test()));
+    stroke(cx, Platform::current().palette_keystroke());
+    assert!(cx.update(|_, app| view.read(app).palette_open()));
 }

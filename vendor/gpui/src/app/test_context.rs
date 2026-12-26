@@ -297,7 +297,17 @@ impl TestAppContext {
         self.test_platform.read_from_clipboard()
     }
 
-    /// Simulates choosing a File in the platform's "Open" dialog.
+    /// Finish the next Open dialog with selected paths or cancel it with `None`.
+    /// Returns the requested file, directory and multi-selection options.
+    #[track_caller]
+    pub fn simulate_paths_selection(
+        &self,
+        paths: Option<Vec<std::path::PathBuf>>,
+    ) -> crate::PathPromptOptions {
+        self.test_platform.simulate_paths_selection(paths)
+    }
+
+    /// Simulates choosing a destination in the platform's Save dialog.
     pub fn simulate_new_path_selection(
         &self,
         select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
@@ -806,7 +816,7 @@ impl VisualTestContext {
     }
 
     /// debug_bounds returns the bounds of the element with the given selector.
-    pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+    pub fn debug_bounds(&mut self, selector: &str) -> Option<Bounds<Pixels>> {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
     }
 

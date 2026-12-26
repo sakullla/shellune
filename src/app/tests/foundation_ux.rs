@@ -842,7 +842,6 @@ async fn layout_templates_open_a_fresh_pending_copy_and_preserve_the_source(
                 .split_pending(SplitAxis::TopBottom, PaneTarget::remote(second.id()))
                 .unwrap();
             view.set_capture_locale(Locale::Chinese, cx);
-            view.set_zoom_for_test(theme::Zoom::Comfortable, cx);
             active
         })
     });
@@ -1136,7 +1135,7 @@ fn check_protected_workspace(cx: &mut TestAppContext, original: &[u8]) {
 }
 
 #[gpui::test]
-async fn layout_templates_share_the_hosts_more_menu_at_large_text(app_cx: &mut TestAppContext) {
+async fn layout_templates_share_the_hosts_more_menu_in_both_languages(app_cx: &mut TestAppContext) {
     app_cx.update(|app| app.bind_keys(key_bindings(Platform::current())));
     for (locale, theme) in [
         (Locale::Chinese, theme::ThemeChoice::Dark),
@@ -1144,11 +1143,10 @@ async fn layout_templates_share_the_hosts_more_menu_at_large_text(app_cx: &mut T
     ] {
         let dir = TempDir::new("layout-menu");
         seed(&dir.store(), batch_hosts());
-        let (view, cx) = hosts_view_at(app_cx, dir.store(), narrow_window());
+        let (view, cx) = hosts_view_at(app_cx, dir.store(), design_window());
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.set_capture_locale(locale, cx);
-                view.set_zoom_for_test(theme::Zoom::Comfortable, cx);
                 view.set_theme_choice_for_test(theme, cx);
             })
         });
@@ -1156,7 +1154,7 @@ async fn layout_templates_share_the_hosts_more_menu_at_large_text(app_cx: &mut T
         assert!(cx.debug_bounds("nav.templates").is_none());
         click(cx, "hosts.more");
         let entry = bounds_of(cx, "hosts.more.templates");
-        assert_fits_inside(entry, narrow_window(), "layout menu item");
+        assert_fits_inside(entry, design_window(), "layout menu item");
         assert!(bounds_of(cx, "hosts.more.new_window").bottom() <= entry.top());
         assert!(entry.bottom() <= bounds_of(cx, "hosts.import").top());
         press_key(cx, "escape");

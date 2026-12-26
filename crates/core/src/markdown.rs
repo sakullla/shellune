@@ -176,6 +176,9 @@ pub enum MdBlock {
     },
     /// A GFM pipe table.
     Table {
+        /// Source for copying just this table, including alignment, escapes and inline
+        /// formatting. Shared so a UI action can hold a snapshot without cloning cells.
+        source: std::sync::Arc<str>,
         /// Parsed header cells, one per column.
         headers: Vec<Vec<MdInline>>,
         /// Column alignments matching `headers.len()`.
@@ -262,6 +265,7 @@ enum Open {
         lines: Vec<String>,
     },
     Table {
+        source: String,
         headers: Vec<Vec<MdInline>>,
         alignments: Vec<TableAlign>,
         rows: Vec<Vec<Vec<MdInline>>>,
@@ -326,6 +330,7 @@ impl Parser {
             && let Some(header_line) = lines.last()
             && let Some((headers, alignments)) = parse_table_header_and_delimiter(header_line, line)
         {
+            let source = format!("{header_line}\n{line}");
             if let Some(Open::Paragraph(mut prev_lines)) = self.open.take() {
                 prev_lines.pop();
                 if !prev_lines.is_empty() {
@@ -335,6 +340,7 @@ impl Parser {
             }
             self.list_indents.clear();
             self.open = Some(Open::Table {
+                source,
                 headers,
                 alignments,
                 rows: Vec::new(),
@@ -396,8 +402,16 @@ impl Parser {
             });
             return;
         }
-        if let Some(Open::Table { headers, rows, .. }) = self.open.as_mut() {
+        if let Some(Open::Table {
+            source,
+            headers,
+            rows,
+            ..
+        }) = self.open.as_mut()
+        {
             if line.contains('|') {
+                source.push('\n');
+                source.push_str(line);
                 let col_count = headers.len();
                 rows.push(parse_table_row(line, col_count));
                 return;
@@ -483,10 +497,12 @@ impl Parser {
                 inlines: parse_inlines(&lines.join("\n")),
             },
             Open::Table {
+                source,
                 headers,
                 alignments,
                 rows,
             } => MdBlock::Table {
+                source: source.into(),
                 headers,
                 alignments,
                 rows,
@@ -1632,6 +1648,13 @@ After table";
             vec![
                 MdBlock::Paragraph(vec![text("Intro line")]),
                 MdBlock::Table {
+                    source: source
+                        .lines()
+                        .skip(1)
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .into(),
                     headers: vec![
                         vec![text("Service")],
                         vec![text("Command")],

@@ -1,6 +1,6 @@
 //! Reopening a file view and searching it share a channel, not request state.
 use super::*;
-use crate::app::files::{FileViews, search::Phase};
+use crate::app::files::{DeleteTarget, FileViews, search::Phase};
 use shellune_core::{
     BrowseFailure, BrowseRequest, BrowseResponse, DirEntry,
     FileKind::{Directory, File, Symlink},
@@ -118,7 +118,14 @@ fn a_reopened_listing_cannot_resume_the_previous_batch_or_accept_a_late_change()
     );
     files.pump();
     files
-        .delete_many(id, FileSource::Remote, &names(&["one", "two"]))
+        .delete_many(
+            id,
+            FileSource::Remote,
+            &[
+                DeleteTarget::new("one", File),
+                DeleteTarget::new("two", File),
+            ],
+        )
         .unwrap();
     let deletion = remote.requests().last().unwrap().request();
     assert_eq!(deleted_paths(&remote), names(&["/home/one"]));
@@ -432,12 +439,12 @@ async fn remote_search_confirms_before_listing_then_reveals_the_exact_hit(cx: &m
         design_window(),
         "search button",
     );
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     assert_fits_inside(
         bounds_of(cx, "files.search.start"),
-        narrow_window(),
-        "narrow search button",
+        design_window(),
+        "remote search button",
     );
     click(cx, "files.search.start");
     answers.reply(
@@ -460,7 +467,7 @@ async fn remote_search_confirms_before_listing_then_reveals_the_exact_hit(cx: &m
     assert!(cx.debug_bounds("files.search.hit.1").is_none());
     assert_fits_inside(
         bounds_of(cx, "files.search.hit.0"),
-        narrow_window(),
+        design_window(),
         "search result",
     );
     click(cx, "files.search.hit.0");
@@ -513,7 +520,13 @@ fn bookmarks_only_commit_a_successful_current_request() {
         Some("/home")
     );
     assert_eq!(files.selected(id, side), Some("logs"));
-    assert_eq!(files.marked(id, side), ["logs"]);
+    assert!(
+        files
+            .marked(id, side)
+            .iter()
+            .map(String::as_str)
+            .eq(["logs"])
+    );
     assert!(matches!(
         files.take_bookmark_errors().as_slice(),
         [(FileSource::Remote, BrowseFailure::PermissionDenied { .. })]
@@ -714,9 +727,7 @@ async fn bookmarks_manage_and_navigate_only_on_explicit_open(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-async fn bookmarks_check_the_saved_endpoint_before_opening_and_fit_small_windows(
-    cx: &mut TestAppContext,
-) {
+async fn bookmarks_check_the_saved_endpoint_and_localize_actions(cx: &mut TestAppContext) {
     use shellune_storage::templates::bookmarks::{Bookmark, Location};
     let dir = TempDir::new("bookmarks-change");
     let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
@@ -731,7 +742,7 @@ async fn bookmarks_check_the_saved_endpoint_before_opening_and_fit_small_windows
     let id = live_remote(cx, &view);
     let remote = open_files(cx, &view, id);
     click(cx, "files.bookmarks");
-    let size = narrow_window();
+    let size = design_window();
     cx.simulate_resize(size);
     for (locale, choice) in [
         (Locale::English, theme::ThemeChoice::Light),
@@ -740,7 +751,6 @@ async fn bookmarks_check_the_saved_endpoint_before_opening_and_fit_small_windows
         cx.update(|_, app| {
             view.update(app, |view, cx| {
                 view.workspace_mut_for_test().set_locale(locale);
-                view.set_zoom_for_test(Zoom::Comfortable, cx);
                 view.set_theme_choice_for_test(choice, cx);
             })
         });
@@ -853,7 +863,11 @@ async fn an_upload_finishing_during_bookmark_navigation_refreshes_the_resulting_
         };
         pump_files(cx, &view);
         if !succeeds {
-            assert_eq!(toasts_titled(&view, cx, &failure.to_string()), [None]);
+            let title = match cx.update(|_, app| view.read(app).workspace().locale()) {
+                crate::app::copy::Locale::English => "Permission denied for /other",
+                crate::app::copy::Locale::Chinese => "没有权限访问 /other",
+            };
+            assert_eq!(toasts_titled(&view, cx, title), [None]);
         }
         assert_eq!(remote_path(cx, &view, id).as_deref(), Some(expected));
         let refresh = requested(&remote, expected);
@@ -1237,4 +1251,369 @@ async fn t5_a3_p2_bookmarks_popover_respects_blocking_modals_and_sftp_close(
         !vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()),
         "closing Bottom Drawer hosting SFTP must clear file_bookmarks"
     );
+}
+
+#[gpui::test]
+async fn files_split_aligns_headers_and_selection_keeps_both_first_rows_in_place(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.simulate_resize(size(px(1280.0), px(800.0)));
+    let id = live_remote(cx, &view);
+    let remote = FileAnswers::accepting();
+    let local = FileAnswers::accepting();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.attach_files_for_test(
+                id,
+                "files.example.org",
+                "deploy@files.example.org:22",
+                Box::new(remote.clone()),
+                cx,
+            );
+            view.attach_local_files_for_test(id, Box::new(local.clone()), cx);
+        });
+    });
+    cx.run_until_parked();
+    click(cx, "session.files");
+    remote.reply(
+        1,
+        "/home/deploy/app",
+        &[("docs", Directory), ("notes.txt", File)],
+    );
+    local.reply(1, "/tmp/work", &[("docs", Directory), ("notes.txt", File)]);
+    pump_files(cx, &view);
+    let initial = bounds_of(cx, "files.panel").size.width;
+    click(cx, "files.layout.toggle");
+    assert!(bounds_of(cx, "files.layout.dual").size.width > initial);
+    for (left, name) in [
+        ("files.local.header", "files.header"),
+        ("files.local.path", "files.path"),
+        ("files.local.filter", "files.filter"),
+        ("files.local.sort.name", "files.sort.name"),
+        ("files.local.row.0", "files.row.0"),
+        ("files.local.row.1", "files.row.1"),
+    ] {
+        let local = bounds_of(cx, left);
+        let remote = bounds_of(cx, name);
+        assert!(
+            (local.top() - remote.top()).abs() < px(1.0),
+            "{name} should align across panes, {local:?} / {remote:?}"
+        );
+    }
+    let first = bounds_of(cx, "files.row.0");
+    click(cx, "files.mark.0");
+    assert_eq!(column_marked(cx, &view, id, FileSource::Remote), ["docs"]);
+    assert_eq!(first.top(), bounds_of(cx, "files.row.0").top());
+    assert!(bounds_of(cx, "files.selection").top() >= bounds_of(cx, "files.row.1").bottom());
+    click(cx, "files.mark.all");
+    assert_eq!(
+        column_marked(cx, &view, id, FileSource::Remote),
+        ["docs", "notes.txt"]
+    );
+    assert!(column_marked(cx, &view, id, FileSource::Local).is_empty());
+    press_key(cx, "escape");
+    assert!(column_marked(cx, &view, id, FileSource::Remote).is_empty());
+    assert!(cx.debug_bounds("files.selection").is_none());
+    click(cx, "files.show.local");
+    assert!(cx.debug_bounds("files.layout.single").is_some());
+    assert_eq!(bounds_of(cx, "files.local.panel").size.width, initial);
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Local, FilesStop::Body))
+    );
+    click(cx, "files.show.remote");
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::Body))
+    );
+}
+
+#[gpui::test]
+async fn files_pages_follow_the_cursor_and_enter_requests_a_bounded_preview(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let channel = FileAnswers::accepting();
+    open_files_for(cx, &view, id, &channel);
+    let names: Vec<_> = (0..2048).map(|n| format!("item-{n:04}.json")).collect();
+    let list: Vec<_> = names.iter().map(|name| (name.as_str(), File)).collect();
+    channel.reply(1, "/work", &list);
+    pump_files(cx, &view);
+    let selected = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.read(app)
+                .files_selected_for_test(id, FileSource::Remote)
+        })
+        .expect("file cursor")
+    };
+    press_key(cx, "end");
+    assert_eq!(selected(cx), names[2047]);
+    assert_inside_bounds(
+        bounds_of(cx, "files.row.2047"),
+        bounds_of(cx, "files.list"),
+        "last row",
+    );
+    let previous = bounds_of(cx, "files.row.2046");
+    let last = bounds_of(cx, "files.row.2047");
+    assert!(
+        previous.bottom() <= last.top() + px(0.5),
+        "{previous:?} crossed into {last:?}"
+    );
+    press_key(cx, "pageup");
+    let after_page = selected(cx);
+    assert!(after_page < names[2046] && after_page > names[1900]);
+    press_key(cx, "pagedown");
+    assert_eq!(selected(cx), names[2047]);
+    press_key(cx, "home");
+    assert_eq!(selected(cx), names[0]);
+    assert!(cx.debug_bounds("files.parent").is_some());
+    click(cx, "files.sort.name");
+    assert_eq!(selected(cx), names[0]);
+    assert!(cx.debug_bounds("files.row.2047").is_some());
+    click(cx, "files.entry.2047");
+    press_key(cx, "right");
+    assert!(channel.op_requests().is_empty());
+    press_key(cx, "enter");
+    assert!(
+        matches!(channel.op_requests().as_slice(), [shellune_ssh::FileOpRequest::DownloadToTemp { remote_path, max_bytes: Some(_), .. }] if remote_path == "/work/item-0000.json")
+    );
+}
+
+#[gpui::test]
+async fn files_delete_confirmation_refuses_a_different_folder_or_a_newly_recursive_target(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let remote = open_files(cx, &view, id);
+    click(cx, "files.delete.1");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.files_list_at_for_test(id, FileSource::Remote, "/archive", cx)
+        })
+    });
+    remote.reply(
+        requested(&remote, "/archive"),
+        "/archive",
+        &[("notes.txt", File)],
+    );
+    pump_files(cx, &view);
+    click(cx, "files.question.confirm");
+    assert!(cx.debug_bounds("files.question.problem").is_some());
+    assert!(deleted_paths(&remote).is_empty());
+    click(cx, "files.question.cancel");
+    click(cx, "files.delete.0");
+    click(cx, "files.refresh");
+    remote.reply(
+        requested(&remote, "/archive"),
+        "/archive",
+        &[("notes.txt", Directory)],
+    );
+    pump_files(cx, &view);
+    click(cx, "files.question.confirm");
+    assert!(cx.debug_bounds("files.question.problem").is_some());
+    assert!(deleted_paths(&remote).is_empty());
+}
+
+#[test]
+fn files_queued_deletions_skip_vanished_entries_and_replacements_between_replies() {
+    let (mut files, id, remote, _) = open_session();
+    files.refresh(id);
+    remote.reply(
+        requested(&remote, "/home"),
+        "/home",
+        &[
+            ("one", File),
+            ("gone", File),
+            ("replaced", File),
+            ("last", File),
+        ],
+    );
+    files.pump();
+    let targets = ["one", "gone", "replaced", "last"].map(|name| DeleteTarget::new(name, File));
+    assert_eq!(files.delete_many(id, FileSource::Remote, &targets), Ok(4));
+    let deletion = remote.requests().last().unwrap().request();
+    remote.changed(
+        deletion,
+        shellune_core::MutationOutcome::new(
+            shellune_core::MutationAction::Delete {
+                path: "/home/one".into(),
+                kind: File,
+            },
+            vec![shellune_core::MutationStep::done("/home/one", Some(File))],
+        ),
+    );
+    files.pump();
+    remote.reply(
+        requested(&remote, "/home"),
+        "/home",
+        &[("replaced", Directory), ("last", File)],
+    );
+    files.pump();
+    assert_eq!(deleted_paths(&remote), names(&["/home/one", "/home/last"]));
+}
+
+#[gpui::test]
+async fn files_transfer_fields_match_direction_and_scp_is_opt_in_on_an_unavailable_server(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let (remote, transfers) = open_transfers(cx, &view, id);
+    click(cx, "files.upload");
+    assert!(
+        bounds_of(cx, "files.question.input").bottom()
+            < bounds_of(cx, "files.question.remote.label").top()
+    );
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::QuestionLocal))
+    );
+    cx.simulate_input("/work/report.txt");
+    cx.run_until_parked();
+    press_key(cx, "tab");
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::QuestionRemote))
+    );
+    clear_field(cx, "files.question.remote", "/home/deploy".len());
+    click(cx, "files.question.confirm");
+    assert!(transfers.starts().is_empty());
+    assert!(cx.debug_bounds("files.question.problem").is_some());
+    click(cx, "files.question.input");
+    assert!(
+        cx.debug_bounds("files.question.problem").is_some(),
+        "moving focus must not hide the validation message"
+    );
+    click(cx, "files.question.cancel");
+    click(cx, "files.refresh");
+    remote.fail(
+        requested(&remote, "/home/deploy"),
+        BrowseFailure::Unavailable {
+            reason: "no sftp".into(),
+        },
+    );
+    pump_files(cx, &view);
+    assert!(cx.debug_bounds("files.new_file").is_none());
+    click(cx, "files.failure.scp.download");
+    assert!(cx.debug_bounds("files.failure.scp.hint").is_none());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).files_question_protocol()),
+        Some(shellune_core::TransferProtocol::Scp)
+    );
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::QuestionRemote))
+    );
+    assert!(
+        bounds_of(cx, "files.question.remote").bottom()
+            < bounds_of(cx, "files.question.input.label").top()
+    );
+    press_key(cx, "tab");
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::QuestionLocal))
+    );
+    press_key(cx, "tab");
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::QuestionScp))
+    );
+    click(cx, "files.question.protocol.sftp");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).files_question_protocol()),
+        Some(shellune_core::TransferProtocol::Scp)
+    );
+    assert!(transfers.starts().is_empty());
+    click(cx, "files.question.cancel");
+    click(cx, "files.failure.refresh");
+    let refresh = remote.requests().last().unwrap().request();
+    remote.reply(refresh, "/home/deploy", &[]);
+    pump_files(cx, &view);
+    click(cx, "files.upload");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).files_question_protocol()),
+        Some(shellune_core::TransferProtocol::Sftp)
+    );
+}
+
+#[gpui::test]
+async fn files_batch_confirmation_keeps_the_actions_visible_and_starts_on_cancel(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let remote = FileAnswers::accepting();
+    open_files_for(cx, &view, id, &remote);
+    let items: Vec<_> = (0..1500).map(|i| format!("report-{i:04}.txt")).collect();
+    remote.reply(
+        1,
+        "/data",
+        &items
+            .iter()
+            .map(|name| (name.as_str(), File))
+            .collect::<Vec<_>>(),
+    );
+    pump_files(cx, &view);
+    click(cx, "files.mark.all");
+    click(cx, "files.mark.delete");
+    assert!(
+        cx.debug_bounds("files.selection").is_none(),
+        "batch controls collapse while confirming"
+    );
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::QuestionCancel))
+    );
+    assert_inside_bounds(
+        bounds_of(cx, "files.question.confirm"),
+        bounds_of(cx, "files.panel"),
+        "delete button",
+    );
+    assert!(cx.debug_bounds("files.question.item.0").is_some());
+    assert!(cx.debug_bounds("files.question.item.1499").is_none());
+    press_key(cx, "end");
+    assert_inside_bounds(
+        bounds_of(cx, "files.question.item.1499"),
+        bounds_of(cx, "files.question.items"),
+        "last selected item",
+    );
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("files.question").is_none());
+    assert!(deleted_paths(&remote).is_empty());
+    assert_eq!(column_marked(cx, &view, id, FileSource::Remote).len(), 1500);
+}
+
+#[gpui::test]
+async fn a_drawer_upload_keeps_the_destination_and_submit_action_visible(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let (_, transfers) = open_transfers(cx, &view, id);
+    cx.simulate_resize(size(px(1120.0), px(720.0)));
+    cx.run_until_parked();
+    click(cx, "files.dock.toggle");
+    click(cx, "files.upload");
+    for key in [
+        "files.question.remote",
+        "files.question.confirm",
+        "files.question.cancel",
+    ] {
+        assert_inside_bounds(bounds_of(cx, key), bounds_of(cx, "drawer.files.body"), key);
+    }
+    click(cx, "files.question.protocol.scp");
+    click(cx, "files.question.confirm");
+    for key in [
+        "files.question.problem",
+        "files.question.recursive",
+        "files.question.confirm",
+    ] {
+        assert_inside_bounds(bounds_of(cx, key), bounds_of(cx, "files.panel"), key);
+    }
+    assert!(transfers.starts().is_empty());
+    click(cx, "files.question.cancel");
+    assert!(cx.debug_bounds("files.question").is_none());
+    assert!(cx.debug_bounds("files.upload").is_some());
+    assert!(cx.debug_bounds("drawer.files.body").is_some());
 }

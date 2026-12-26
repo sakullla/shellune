@@ -1,23 +1,8 @@
-//! Host management state: the editor draft, the three list views and the messages.
+//! Host management state for the editor, flat connection list and sidebar group tree.
 //!
-//! This module is render-independent on purpose. The validation, the search, the
-//! grouping and the recency ordering are all decided here, in plain Rust, so they
-//! can be tested without a window; `crate::app::view` only draws what this module
-//! reports.
-//!
-//! Two rules shape the state:
-//!
-//! * a draft is text until it is saved, so an invalid port is refused by the domain
-//!   constructor and the editor keeps what the user typed;
-//! * a message says what really happened. "Saved" never implies a connection was
-//!   opened, and a failure keeps the reason the storage layer produced.
-
-//!
-//! The list itself is a row model, not a set of elements: a group header and the hosts
-//! the current filters keep are flattened into rows that carry a stable HostId or
-//! GroupPath, so five thousand saved hosts cost five thousand rows of data and only the
-//! visible ones are drawn (R18, ADR-8). Nothing here dials: the connection state a filter
-//! reads is the state the window already holds.
+//! Filtering uses the live sessions the window already holds. Building the list
+//! never starts a connection. Rows hold stable identifiers and only the visible
+//! records need to be rendered, even for a book with thousands of hosts.
 
 use std::collections::BTreeSet;
 
@@ -1953,8 +1938,6 @@ pub struct HostsPanel {
     selected: HostSelection,
     /// The groups the tree draws closed. A group starts open.
     collapsed: BTreeSet<GroupPath>,
-    /// Whether the hosts without a group are drawn closed.
-    ungrouped_collapsed: bool,
     /// The group being created, renamed, moved into or deleted, while its dialog is up.
     group_editor: Option<GroupEditor>,
 }
@@ -2401,11 +2384,15 @@ impl HostsPanel {
 
     /// Drops selected records the book no longer holds (across SSH, RDP, VNC, and Serial).
     pub fn retain_selected(&mut self, book: &HostBook) {
-        let saved: Vec<HostId> = book
-            .records()
-            .into_iter()
-            .map(|record| record.id())
-            .collect();
+        if self.selected.is_empty() {
+            return;
+        }
+        let saved = book
+            .hosts()
+            .iter()
+            .map(HostConfig::id)
+            .chain(book.connections().iter().map(ConnectionRecord::id))
+            .collect::<Vec<_>>();
         self.selected.retain(&saved);
     }
 
@@ -2464,176 +2451,78 @@ impl HostsPanel {
         self.group_editor = None;
     }
 
-    /// The flattened rows the list draws, and the hosts the filters keep.
-    ///
-    /// The rows are the same for the wide window and the narrow one: the layout only
-    /// decides where the group chooser is drawn. A collapsed group hides its rows but
-    /// not its hosts, so the count in the header and the result the filters keep always
-    /// agree.
-    ///
-    /// [open] reports whether this window already holds a live session for a host. It
-    /// is a read of existing state, never a request: narrowing by "connected" cannot
-    /// start a connection (R18).
+    /// Build all selection scopes from the same rows the user sees. A collapsed
+    /// branch only affects the sidebar tree. Reading the current session state
+    /// through `open` never starts a connection.
     #[must_use]
     pub fn list(
         &self,
         book: &HostBook,
-        groups: &GroupBook,
+        _groups: &GroupBook,
         open: &dyn Fn(HostId) -> bool,
     ) -> HostList {
-        let all: Vec<HostId> = book.hosts().iter().map(HostConfig::id).collect();
-        let mut matched: Vec<HostId> = book
-            .hosts()
-            .iter()
-            .filter(|host| self.matches(book, host, open))
-            .map(HostConfig::id)
-            .collect();
-        let kept: BTreeSet<HostId> = matched.iter().copied().collect();
-        let searched: BTreeSet<HostId> = book
-            .search_connections(&self.search)
-            .iter()
-            .map(ConnectionRecord::id)
-            .collect();
-        let mut connections: Vec<HostId> = book
-            .connections()
-            .iter()
-            .filter(|record| self.matches_connection(book, record, &searched, open))
-            .map(ConnectionRecord::id)
-            .collect();
-        let kept_connections: BTreeSet<HostId> = connections.iter().copied().collect();
-        let mut rows = Vec::new();
-        match self.view {
-            HostView::All => {
-                self.sort_ids(book, &mut matched, |id| {
-                    book.host(id).map(|host| host.name().to_owned())
-                });
-                for id in &matched {
-                    rows.push(HostListRow::Host(HostRow { id: *id }));
-                }
-                self.sort_ids(book, &mut connections, |id| {
-                    book.connection(id).map(|record| record.name().to_owned())
-                });
-                for id in &connections {
-                    rows.push(HostListRow::Connection(ConnectionRow { id: *id }));
-                }
-            }
-            HostView::Recent => {
-                // The recent view orders every reached record across SSH, RDP, VNC and
-                // Serial newest first, while keeping `matched` scoped to SSH hosts for
-                // SSH-only multi-select operations (R3, R18).
-                let mut shown_hosts = Vec::new();
-                let mut shown_connections = Vec::new();
-                for (record, _, _) in book.recent_records() {
-                    let id = record.id();
-                    if record.protocol().is_ssh() {
-                        if kept.contains(&id) {
-                            shown_hosts.push(id);
-                            rows.push(HostListRow::Host(HostRow { id }));
-                        }
-                    } else if kept_connections.contains(&id) {
-                        shown_connections.push(id);
-                        rows.push(HostListRow::Connection(ConnectionRow { id }));
-                    }
-                }
-                matched = shown_hosts;
-                connections = shown_connections;
+        // Borrow the names while sorting. Looking up every ID in the book after
+        // filtering would scan the whole book again for each visible result.
+        let mut candidates = Vec::with_capacity(book.connection_count());
+        let mut all = Vec::with_capacity(book.hosts().len());
+        for host in book.hosts() {
+            let id = host.id();
+            all.push(id);
+            if self.matches(book, host, open) {
+                candidates.push((HostListRow::Host(HostRow { id }), host.name()));
             }
         }
-        let _ = groups;
-        if self.view == HostView::All && self.sort != HostSort::Saved {
-            let row_id = |row: &HostListRow| match row {
-                HostListRow::Host(host) => Some(host.id),
-                HostListRow::Connection(conn) => Some(conn.id),
-                HostListRow::Group(_) => None,
-            };
-            match self.sort {
-                HostSort::Saved => {}
-                HostSort::Name => {
-                    rows.sort_by_cached_key(|row| {
-                        row_id(row)
-                            .and_then(|id| book.connection(id).map(|rec| rec.name().to_lowercase()))
-                            .unwrap_or_default()
-                    });
-                }
-                HostSort::LastConnected => {
-                    rows.sort_by_key(|row| {
-                        std::cmp::Reverse(
-                            row_id(row)
-                                .and_then(|id| book.recent_of(id))
-                                .map_or(0, |recent| recent.last_connected_unix()),
-                        )
-                    });
-                }
+        let mut all_records = Vec::with_capacity(book.connection_count());
+        all_records.extend_from_slice(&all);
+        for record in book.connections() {
+            let id = record.id();
+            all_records.push(id);
+            if self.matches_connection(book, record, open) {
+                candidates.push((HostListRow::Connection(ConnectionRow { id }), record.name()));
             }
         }
-        let saved_connections = book.connections().len();
-        let all_records: Vec<HostId> = book
-            .records()
-            .into_iter()
-            .map(|record| record.id())
-            .collect();
-        let mut matched_records = Vec::with_capacity(matched.len() + connections.len());
-        matched_records.extend_from_slice(&matched);
-        matched_records.extend_from_slice(&connections);
+
+        if self.view == HostView::Recent || self.sort == HostSort::LastConnected {
+            let reached: std::collections::HashMap<_, _> = book
+                .recents()
+                .iter()
+                .enumerate()
+                .map(|(position, recent)| (recent.host(), (recent.last_connected_unix(), position)))
+                .collect();
+            if self.view == HostView::Recent {
+                // Equal times use the same name and history order as recent_records.
+                candidates.retain(|(row, _)| reached.contains_key(&row.id()));
+                candidates.sort_by_cached_key(|(row, name)| {
+                    let (time, position) = reached[&row.id()];
+                    (std::cmp::Reverse(time), *name, position)
+                });
+            } else {
+                // Stable sorting leaves unreached hosts in saved order.
+                candidates.sort_by_cached_key(|(row, _)| {
+                    std::cmp::Reverse(reached.get(&row.id()).map(|&(time, _)| time))
+                });
+            }
+        } else if self.sort == HostSort::Name {
+            candidates.sort_by_cached_key(|(_, name)| name.to_lowercase());
+        }
+
+        let mut rows = Vec::with_capacity(candidates.len());
+        let mut matched = Vec::new();
+        let mut matched_records = Vec::with_capacity(candidates.len());
+        for (row, _) in candidates {
+            if let HostListRow::Host(host) = &row {
+                matched.push(host.id);
+            }
+            matched_records.push(row.id());
+            rows.push(row);
+        }
         HostList {
             rows,
             matched,
             all,
-            connections,
-            saved_connections,
             matched_records,
             all_records,
         }
-    }
-
-    /// The group tree on its own, whatever view the list is in (R4, R18).
-    ///
-    /// The column that navigates the tree is not the list: it exists beside a flat view
-    /// too, and it has to name the same groups with the same counts as the list would if
-    /// it were grouped. That is why both are built from one function.
-    #[must_use]
-    pub fn group_tree(
-        &self,
-        book: &HostBook,
-        groups: &GroupBook,
-        open: &dyn Fn(HostId) -> bool,
-    ) -> Vec<HostGroupRow> {
-        // The tree is where the group filter is chosen, so it cannot be narrowed by it:
-        // a tree that shows only the branch already chosen would leave no way to choose
-        // another. The search and the status still count, because they say how much a
-        // branch holds of what the rest of the page is looking at.
-        //
-        // A group holds every saved record that names it, of any protocol: a group that
-        // only a desktop or serial connection names is still a place the sidebar has to
-        // reach, and its count has to agree with the list it opens (R2, R7).
-        let mut kept: BTreeSet<HostId> = book
-            .hosts()
-            .iter()
-            .filter(|host| self.matches_without_group(book, host, open))
-            .map(HostConfig::id)
-            .collect();
-        let searched: BTreeSet<HostId> = book
-            .search_connections(&self.search)
-            .iter()
-            .map(ConnectionRecord::id)
-            .collect();
-        kept.extend(
-            book.connections()
-                .iter()
-                .filter(|record| {
-                    self.matches_connection_without_group(book, record, &searched, open)
-                })
-                .map(ConnectionRecord::id),
-        );
-        let narrow_search = !self.search.trim().is_empty();
-        let mut rows = Vec::new();
-        self.push_tree(&mut rows, book, groups, &kept, narrow_search);
-        rows.into_iter()
-            .filter_map(|row| match row {
-                HostListRow::Group(group) => Some(group),
-                HostListRow::Host(_) | HostListRow::Connection(_) => None,
-            })
-            .collect()
     }
 
     /// Sidebar group rows for the virtualized group tree (R9, R10).
@@ -2661,13 +2550,8 @@ impl HostsPanel {
                 }
             }
         }
-        let searched: BTreeSet<HostId> = book
-            .search_connections(&self.search)
-            .iter()
-            .map(ConnectionRecord::id)
-            .collect();
         for record in book.connections() {
-            if self.matches_connection_without_group(book, record, &searched, open) {
+            if self.matches_connection_without_group(book, record, open) {
                 let mut current = record.group_path();
                 while let Some(path) = current {
                     *counts.entry(path.clone()).or_insert(0) += 1;
@@ -2763,156 +2647,14 @@ impl HostsPanel {
         rows
     }
 
-    /// Writes the headers of the whole tree, in order.
-    fn push_tree(
-        &self,
-        rows: &mut Vec<HostListRow>,
-        book: &HostBook,
-        groups: &GroupBook,
-        kept: &BTreeSet<HostId>,
-        narrow_search: bool,
-    ) {
-        let paths = drawn_paths(book, groups);
-        for path in child_paths(&paths, None) {
-            self.push_group(rows, &paths, book, kept, path, 0, narrow_search);
-        }
-        self.push_ungrouped(rows, book, kept);
-    }
-
-    /// Writes one group of the tree, its children and its own hosts.
-    ///
-    /// Seven arguments: the rows being written, the tree, the hosts, the ones the
-    /// filters keep, the group, its depth, and whether a phrase is typed. Splitting them
-    /// into a struct would only move the same fields behind a name.
-    #[allow(clippy::too_many_arguments)]
-    ///
-    /// A group the search does not reach is left out while a phrase is typed, so the
-    /// tree answers the search instead of listing every group with a zero beside it. A
-    /// group that is only collapsed keeps its row and its count, because closing a
-    /// group is a decision about what to see, not a filter.
-    fn push_group(
-        &self,
-        rows: &mut Vec<HostListRow>,
-        paths: &[GroupPath],
-        book: &HostBook,
-        kept: &BTreeSet<HostId>,
-        path: GroupPath,
-        depth: usize,
-        narrow_search: bool,
-    ) {
-        let hosts = hosts_under(book, kept, &path);
-        let connections = connections_under(book, kept, &path);
-        if narrow_search && hosts.is_empty() && connections.is_empty() {
-            return;
-        }
-        let expanded = self.is_expanded(&path);
-        rows.push(HostListRow::Group(HostGroupRow {
-            path: Some(path.clone()),
-            depth,
-            hosts: hosts.len() + connections.len(),
-            expanded,
-        }));
-        if !expanded {
-            return;
-        }
-        for child in child_paths(paths, Some(&path)) {
-            self.push_group(rows, paths, book, kept, child, depth + 1, narrow_search);
-        }
-        for id in hosts {
-            rows.push(HostListRow::Host(HostRow { id }));
-        }
-        for id in connections {
-            rows.push(HostListRow::Connection(ConnectionRow { id }));
-        }
-    }
-
-    /// Writes the hosts that belong to no group, under a header of their own.
-    ///
-    /// They are a real place in the list rather than a leftover: a host without a group
-    /// has to be as reachable as one inside a group, and a bulk move has to be able to
-    /// name them.
-    fn push_ungrouped(
-        &self,
-        rows: &mut Vec<HostListRow>,
-        book: &HostBook,
-        kept: &BTreeSet<HostId>,
-    ) {
-        let hosts: Vec<HostId> = book
-            .hosts()
-            .iter()
-            .filter(|host| kept.contains(&host.id()) && host.group_path().is_none())
-            .map(HostConfig::id)
-            .collect();
-        if hosts.is_empty() {
-            return;
-        }
-        let expanded = self.ungrouped_expanded();
-        rows.push(HostListRow::Group(HostGroupRow {
-            path: None,
-            depth: 0,
-            hosts: hosts.len(),
-            expanded,
-        }));
-        if expanded {
-            for id in hosts {
-                rows.push(HostListRow::Host(HostRow { id }));
-            }
-        }
-    }
-
-    /// Whether the ungrouped bucket is drawn open.
-    ///
-    /// It has no path to store in the collapsed set, so the panel keeps its state as a
-    /// flag next to the tree. It starts open, like every group.
-    #[must_use]
-    pub fn ungrouped_expanded(&self) -> bool {
-        !self.ungrouped_collapsed
-    }
-
-    /// Opens or closes the ungrouped bucket.
-    pub fn toggle_ungrouped(&mut self) {
-        self.ungrouped_collapsed = !self.ungrouped_collapsed;
-    }
-
-    /// Puts the records of one kind in the order the sort asks for.
-    ///
-    /// The sorts are stable, so records that compare equal keep the order they were
-    /// saved in: two hosts named alike, or two never reached, never swap places from one
-    /// frame to the next.
-    fn sort_ids(
-        &self,
-        book: &HostBook,
-        ids: &mut [HostId],
-        name: impl Fn(HostId) -> Option<String>,
-    ) {
-        match self.sort {
-            HostSort::Saved => {}
-            HostSort::Name => {
-                ids.sort_by_cached_key(|id| name(*id).unwrap_or_default().to_lowercase());
-            }
-            HostSort::LastConnected => {
-                ids.sort_by_key(|id| {
-                    std::cmp::Reverse(
-                        book.recent_of(*id)
-                            .map_or(0, |recent| recent.last_connected_unix()),
-                    )
-                });
-            }
-        }
-    }
-
     /// Whether one host answers the search phrase: the book's own matcher over the
     /// name, the address, the user and the group, or what the host would dial, so a
     /// typed `user@host` finds the host saved at that address (ADR-3).
     fn search_hits(&self, host: &HostConfig) -> bool {
-        let needle = self.search.trim().to_lowercase();
         host_matches(host, &self.search)
-            || ssh_address(host).to_lowercase().contains(&needle)
-            || (!needle.is_empty()
-                && host
-                    .tags()
-                    .iter()
-                    .any(|tag| tag.to_lowercase().contains(&needle)))
+            || ssh_address(host)
+                .to_lowercase()
+                .contains(&self.search.trim().to_lowercase())
     }
 
     /// Whether one host survives the search phrase, the group, tag and status.
@@ -2969,15 +2711,11 @@ impl HostsPanel {
 
     /// Whether one connection of another protocol survives the search and the filters.
     ///
-    /// The phrase is matched against the name, the protocol and what the connection
-    /// would reach, which is what makes "rdp" or "10.0.0.9:3389" find the same row. The
-    /// status filter keeps its SSH meaning: a connection of another protocol has no
-    /// sign-in history yet, so it is only ever "never connected".
+    /// Match the protocol and target as well as the name, tags and group.
     fn matches_connection(
         &self,
         book: &HostBook,
         record: &ConnectionRecord,
-        searched: &BTreeSet<HostId>,
         open: &dyn Fn(HostId) -> bool,
     ) -> bool {
         if let Some(wanted) = &self.filter.group {
@@ -2986,7 +2724,7 @@ impl HostsPanel {
                 _ => return false,
             }
         }
-        self.matches_connection_without_group(book, record, searched, open)
+        self.matches_connection_without_group(book, record, open)
     }
 
     /// Whether one connection of another protocol survives everything but the group,
@@ -2995,12 +2733,11 @@ impl HostsPanel {
         &self,
         book: &HostBook,
         record: &ConnectionRecord,
-        searched: &BTreeSet<HostId>,
         open: &dyn Fn(HostId) -> bool,
     ) -> bool {
-        // The phrase is matched by the book, which is the one matcher over names,
-        // protocols, tags and targets; this list only applies it to the records it draws.
-        if !searched.contains(&record.id())
+        // This is the same matcher as HostBook::search_connections for non-SSH
+        // records. Avoid cloning the SSH book just to filter the other protocols.
+        if !record.matches(&self.search)
             || !self.matches_favorite(book, record.id())
             || !self.matches_protocol(record.protocol())
         {
@@ -4202,6 +3939,8 @@ pub enum QuickTargetRejectReason {
     MissingUserOrHost,
     /// Specifies conflicting users via both `-l` and `user@host`.
     ConflictingUser,
+    /// Never move a pasted password into the visible username or a tab title.
+    InlinePassword,
 }
 
 impl QuickTargetRejectReason {
@@ -4239,6 +3978,11 @@ impl QuickTargetRejectReason {
                 "Provide both user and host (for example ssh://user@host:2222 or ssh -p 2200 user@host)."
             }
             .to_owned(),
+            Self::InlinePassword => if zh {
+                "请从地址里移除密码，再在密码输入框中单独填写。"
+            } else {
+                "Remove the password from the address and use the password field."
+            }.to_owned(),
             Self::ConflictingUser => if zh {
                 "-l 指定的用户名与 user@host 不一致，请只保留一个用户名。"
             } else {
@@ -4420,6 +4164,24 @@ fn parse_ssh_command_tokens(rest: &str) -> QuickTargetParse {
 /// security rejection reasons for malformed or injected `ssh` / `ssh://` strings (R6).
 #[must_use]
 pub fn parse_quick_target_detailed(text: &str) -> QuickTargetParse {
+    match parse_quick_target_input(text) {
+        QuickTargetParse::Valid(target) if target.user.contains(':') => {
+            QuickTargetParse::Rejected(QuickTargetRejectReason::InlinePassword)
+        }
+        parsed => parsed,
+    }
+}
+
+/// Plain host names are also valid in the connection form, where a separate
+/// field supplies the username. The launcher still requires a complete target.
+pub(super) fn quick_form_endpoint(address: &str) -> Option<(String, Option<u16>)> {
+    if address.chars().any(char::is_whitespace) || contains_shell_injection(address) {
+        return None;
+    }
+    parse_host_and_optional_port(address)
+}
+
+fn parse_quick_target_input(text: &str) -> QuickTargetParse {
     let text = text.trim();
     if text.is_empty() {
         return QuickTargetParse::NotQuickTarget;
@@ -4497,20 +4259,6 @@ pub fn parse_quick_target(text: &str) -> Option<QuickTarget> {
     }
 }
 
-/// One group header of the flattened list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostGroupRow {
-    /// The group, or nothing for the hosts that belong to no group.
-    pub path: Option<GroupPath>,
-    /// How deep in the tree the header sits, counted from zero.
-    pub depth: usize,
-    /// How many records, of any protocol, the current filters keep inside it and its
-    /// children.
-    pub hosts: usize,
-    /// Whether its rows are drawn under it.
-    pub expanded: bool,
-}
-
 /// One row of the virtualized sidebar group tree (R9, R10).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarGroupRow {
@@ -4550,12 +4298,20 @@ pub struct ConnectionRow {
 /// One row of the list the window draws.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostListRow {
-    /// A group header, which opens and closes its branch.
-    Group(HostGroupRow),
     /// A saved SSH host.
     Host(HostRow),
     /// A saved connection of another protocol.
     Connection(ConnectionRow),
+}
+
+impl HostListRow {
+    /// The stable record identifier shared by SSH and other protocols.
+    pub fn id(&self) -> HostId {
+        match self {
+            Self::Host(row) => row.id,
+            Self::Connection(row) => row.id,
+        }
+    }
 }
 
 /// The flattened list: the rows to draw and the hosts the filters keep.
@@ -4564,17 +4320,9 @@ pub struct HostList {
     rows: Vec<HostListRow>,
     matched: Vec<HostId>,
     all: Vec<HostId>,
-    /// The connections of another protocol the filters keep, in saved order.
-    ///
-    /// Kept apart from «matched» because a selection, a group move and a batch target
-    /// are SSH operations: only a host may be one of those, and a desktop connection
-    /// is only listed and edited.
-    connections: Vec<HostId>,
-    /// How many connections of another protocol are saved at all.
-    saved_connections: usize,
-    /// All matched records across SSH, RDP, VNC, and Serial (R11).
+    /// All matched records, in the order shown on screen.
     matched_records: Vec<HostId>,
-    /// All saved records across SSH, RDP, VNC, and Serial (R11).
+    /// All protocols in saved order, independent of the current filters.
     all_records: Vec<HostId>,
 }
 
@@ -4592,9 +4340,6 @@ impl HostList {
     }
 
     /// Whether the list has no row at all.
-    ///
-    /// A closed group keeps its header, so this is the emptiness of what is drawn, not
-    /// of what the filters kept.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
@@ -4603,13 +4348,13 @@ impl HostList {
     /// How many rows the current search and filters keep: hosts and connections.
     #[must_use]
     pub fn matched_len(&self) -> usize {
-        self.matched.len() + self.connections.len()
+        self.matched_records.len()
     }
 
     /// How many saved records the list is drawn from: hosts and connections.
     #[must_use]
     pub fn total(&self) -> usize {
-        self.all.len() + self.saved_connections
+        self.all_records.len()
     }
 
     /// Every record one scope covers across SSH, RDP, VNC, and Serial (R11).
@@ -4670,7 +4415,8 @@ impl HostSelection {
 
     /// Drops every host that is not in the allowed list.
     pub fn retain(&mut self, allowed: &[HostId]) {
-        self.ids.retain(|id| allowed.contains(id));
+        let saved: std::collections::HashSet<_> = allowed.iter().copied().collect();
+        self.ids.retain(|id| saved.contains(id));
     }
 
     /// How many hosts are selected.
@@ -4968,40 +4714,6 @@ pub(crate) fn records_under(book: &HostBook, path: &GroupPath) -> usize {
         })
         .count();
     hosts + connections
-}
-
-/// The paths directly inside one parent, in order.
-fn child_paths(paths: &[GroupPath], parent: Option<&GroupPath>) -> Vec<GroupPath> {
-    paths
-        .iter()
-        .filter(|path| path.parent().as_ref() == parent)
-        .cloned()
-        .collect()
-}
-
-/// The kept hosts of one group and everything inside it, in saved order.
-fn hosts_under(book: &HostBook, kept: &BTreeSet<HostId>, path: &GroupPath) -> Vec<HostId> {
-    book.hosts()
-        .iter()
-        .filter(|host| kept.contains(&host.id()))
-        .filter(|host| host.group_path().is_some_and(|host| host.starts_with(path)))
-        .map(HostConfig::id)
-        .collect()
-}
-
-/// The kept connections of another protocol in one group and everything inside it, in
-/// saved order.
-fn connections_under(book: &HostBook, kept: &BTreeSet<HostId>, path: &GroupPath) -> Vec<HostId> {
-    book.connections()
-        .iter()
-        .filter(|record| kept.contains(&record.id()))
-        .filter(|record| {
-            record
-                .group_path()
-                .is_some_and(|record| record.starts_with(path))
-        })
-        .map(ConnectionRecord::id)
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -7034,32 +6746,31 @@ mod tests {
         let list = panel.list(&book, &groups, &no_sessions);
         assert_eq!(list.matched_len(), 3, "one host and two connections");
         assert_eq!(list.total(), 3);
-        let listed: Vec<HostId> = list
-            .rows()
-            .iter()
-            .filter_map(|row| match row {
-                HostListRow::Connection(row) => Some(row.id),
-                HostListRow::Host(host) => Some(host.id),
-                HostListRow::Group(_) => None,
-            })
-            .collect();
+        let listed: Vec<HostId> = list.rows().iter().map(HostListRow::id).collect();
         assert!(listed.contains(&server.id()));
         assert!(listed.contains(&office.id()));
         assert!(listed.contains(&console.id()));
 
-        // The selection is an SSH operation, so it never picks up a connection.
-        assert_eq!(list.ids_in_scope(SelectionScope::AllHosts), [server.id()]);
+        // The home page can select every record. A command only targets SSH hosts.
+        assert_eq!(
+            list.ids_in_scope(SelectionScope::AllHosts),
+            [server.id(), office.id(), console.id()]
+        );
+        assert_eq!(
+            list.ssh_ids_in_scope(SelectionScope::AllHosts),
+            [server.id()]
+        );
 
-        // The recent view is a sign-in history, which a connection has none of yet.
+        // None of the records have been reached yet.
         panel.select_view(HostView::Recent);
         let recent = panel.list(&book, &groups, &no_sessions);
+        assert!(recent.is_empty());
         assert!(
-            !recent
-                .rows()
-                .iter()
-                .any(|row| matches!(row, HostListRow::Connection(_))),
-            "a connection is not in the recent view"
+            recent
+                .ids_in_scope(SelectionScope::CurrentResults)
+                .is_empty()
         );
+        assert_eq!(recent.ids_in_scope(SelectionScope::AllHosts), listed);
     }
 
     #[test]
@@ -7079,11 +6790,7 @@ mod tests {
                 .list(&book, &groups, &no_sessions)
                 .rows()
                 .iter()
-                .filter_map(|row| match row {
-                    HostListRow::Connection(row) => Some(row.id),
-                    HostListRow::Host(host) => Some(host.id),
-                    HostListRow::Group(_) => None,
-                })
+                .map(HostListRow::id)
                 .collect()
         };
 
@@ -8106,8 +7813,8 @@ Host switch
 
     #[test]
     fn the_group_tree_counts_every_host_once_under_its_own_group() {
-        // The tree is flattened from group headers and hosts; a host that appears twice,
-        // or not at all, is a sidebar that disagrees with the file it was read from.
+        // Count an ungrouped record in the flat list and the named records
+        // under the same group heading the sidebar actually renders.
         let web = host("web", "10.0.0.5", 22, "deploy", Some("Prod"));
         let api = host("api", "api.example.org", 2222, "svc", Some("Prod"));
         let lab = host("lab", "lab.internal", 22, "root", None);
@@ -8120,19 +7827,13 @@ Host switch
 
         let no_sessions = |_: HostId| false;
         let mut panel = HostsPanel::new();
-        let tree = panel.group_tree(&book, &groups, &no_sessions);
-        let headers: Vec<(Option<GroupPath>, usize)> = tree
+        let tree = panel.sidebar_group_rows(&book, &groups, &no_sessions);
+        let headers: Vec<_> = tree
             .iter()
-            .map(|group| (group.path.clone(), group.hosts))
+            .map(|group| (group.path.to_canonical(), group.hosts))
             .collect();
-        assert_eq!(
-            headers,
-            vec![
-                (Some(GroupPath::parse("Prod").expect("a valid path")), 2),
-                (None, 1),
-            ],
-            "the named group and the hosts without one each get a header with their count"
-        );
+        assert_eq!(headers, vec![("Prod".to_owned(), 2)]);
+        assert!(tree[0].expanded);
         // The list itself is flat: every host once, in saved order, with no header.
         let list = panel.list(&book, &groups, &no_sessions);
         let hosts: Vec<HostId> = list
@@ -8140,7 +7841,7 @@ Host switch
             .iter()
             .filter_map(|row| match row {
                 HostListRow::Host(host) => Some(host.id),
-                HostListRow::Group(_) | HostListRow::Connection(_) => None,
+                HostListRow::Connection(_) => None,
             })
             .collect();
         assert_eq!(hosts, vec![web.id(), api.id(), lab.id()]);
@@ -8148,7 +7849,15 @@ Host switch
 
         // Closing a group in the tree changes what the tree draws, not its count.
         panel.toggle_group(&GroupPath::parse("Prod").expect("a valid path"));
-        let closed = panel.group_tree(&book, &groups, &no_sessions);
+        let ungrouped: Vec<_> = hosts
+            .iter()
+            .copied()
+            .filter(|id| book.host(*id).unwrap().group_path().is_none())
+            .collect();
+        assert_eq!(ungrouped, vec![lab.id()]);
+        assert_eq!(tree[0].hosts + ungrouped.len(), list.rows().len());
+        let closed = panel.sidebar_group_rows(&book, &groups, &no_sessions);
+        assert!(!closed[0].expanded);
         assert_eq!(closed[0].hosts, 2);
         assert_eq!(panel.list(&book, &groups, &no_sessions).matched_len(), 3);
 
@@ -8183,14 +7892,9 @@ Host switch
         let no_sessions = |_: HostId| false;
         let mut panel = HostsPanel::new();
         let named: Vec<(String, usize)> = panel
-            .group_tree(&book, &groups, &no_sessions)
+            .sidebar_group_rows(&book, &groups, &no_sessions)
             .iter()
-            .filter_map(|group| {
-                group
-                    .path
-                    .as_ref()
-                    .map(|path| (path.to_canonical(), group.hosts))
-            })
+            .map(|group| (group.path.to_canonical(), group.hosts))
             .collect();
         assert_eq!(
             named,
@@ -8220,14 +7924,9 @@ Host switch
         // A search that only the desktop record answers keeps its group alone.
         panel.set_search("desk");
         let searched: Vec<(String, usize)> = panel
-            .group_tree(&book, &groups, &no_sessions)
+            .sidebar_group_rows(&book, &groups, &no_sessions)
             .iter()
-            .filter_map(|group| {
-                group
-                    .path
-                    .as_ref()
-                    .map(|path| (path.to_canonical(), group.hosts))
-            })
+            .map(|group| (group.path.to_canonical(), group.hosts))
             .collect();
         assert_eq!(searched, vec![("Office".to_owned(), 1)]);
 
@@ -8237,9 +7936,9 @@ Host switch
             .expect("the connection is saved");
         assert!(
             panel
-                .group_tree(&book, &groups, &no_sessions)
+                .sidebar_group_rows(&book, &groups, &no_sessions)
                 .iter()
-                .all(|group| group.path.as_ref() != Some(&office))
+                .all(|group| group.path != office)
         );
     }
 
@@ -8492,7 +8191,7 @@ Host switch
                 .iter()
                 .filter_map(|row| match row {
                     HostListRow::Host(host) => Some(host.id),
-                    HostListRow::Group(_) | HostListRow::Connection(_) => None,
+                    HostListRow::Connection(_) => None,
                 })
                 .collect()
         };
@@ -8778,16 +8477,8 @@ Host switch
 
         let groups = GroupBook::new();
         let no_sessions = |_: HostId| false;
-        let row_ids = |list: &HostList| -> Vec<HostId> {
-            list.rows()
-                .iter()
-                .filter_map(|row| match row {
-                    HostListRow::Host(h) => Some(h.id),
-                    HostListRow::Connection(c) => Some(c.id),
-                    HostListRow::Group(_) => None,
-                })
-                .collect()
-        };
+        let row_ids =
+            |list: &HostList| -> Vec<HostId> { list.rows().iter().map(HostListRow::id).collect() };
 
         let mut panel = HostsPanel::new();
         panel.select_view(HostView::Recent);
@@ -8804,11 +8495,9 @@ Host switch
             "SSH-only batch scope stays restricted to SSH hosts"
         );
         assert_eq!(
-            recent_list
-                .ids_in_scope(SelectionScope::CurrentResults)
-                .len(),
-            4,
-            "all-protocol multi-select scope covers SSH, RDP, VNC, and Serial (R11)"
+            recent_list.ids_in_scope(SelectionScope::CurrentResults),
+            row_ids(&recent_list),
+            "selecting the current results preserves the mixed-protocol order"
         );
 
         panel.select_view(HostView::All);
@@ -8820,6 +8509,27 @@ Host switch
             "HostSort::LastConnected orders reached protocols newest first ahead of unreached"
         );
 
+        assert_eq!(
+            sorted.ids_in_scope(SelectionScope::CurrentResults),
+            row_ids(&sorted)
+        );
+        panel.set_sort(HostSort::Name);
+        let named = panel.list(&book, &groups, &no_sessions);
+        assert_eq!(
+            named.ids_in_scope(SelectionScope::CurrentResults),
+            [
+                console.id(),
+                idle.id(),
+                office.id(),
+                untouched_serial.id(),
+                wall.id(),
+                web.id()
+            ]
+        );
+        assert_eq!(
+            named.ssh_ids_in_scope(SelectionScope::CurrentResults),
+            [idle.id(), web.id()]
+        );
         panel.set_sort(HostSort::Saved);
         panel.set_status_filter(HostStatusFilter::Recent);
         let filtered_recent = row_ids(&panel.list(&book, &groups, &no_sessions));

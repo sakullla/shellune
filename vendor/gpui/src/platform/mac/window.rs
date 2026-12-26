@@ -1510,6 +1510,17 @@ impl PlatformWindow for MacWindow {
         this.renderer.draw(scene);
     }
 
+    #[cfg(all(feature = "offscreen", not(feature = "macos-blade")))]
+    fn capture_scene(&self, scene: &crate::Scene) -> Result<crate::FrameImage, String> {
+        let mut state = self.0.lock();
+        let visible: BOOL = unsafe { msg_send![state.native_window, isVisible] };
+        if visible == YES {
+            return Err("offscreen capture requires a hidden window".into());
+        }
+        let viewport = state.content_size().to_device_pixels(state.scale_factor());
+        state.renderer.capture(scene, viewport)
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }

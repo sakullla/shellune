@@ -85,6 +85,10 @@ pub enum ForwardPhase {
 }
 
 impl ForwardPhase {
+    pub(crate) fn run(&self) -> Option<(SessionId, u64)> {
+        Some((self.session()?, self.generation()?))
+    }
+
     fn generation(&self) -> Option<u64> {
         match self {
             Self::Starting { generation, .. }
@@ -184,6 +188,13 @@ pub enum ForwardStart {
     },
 }
 
+/// A session moving to another window carries its listeners, in-flight
+/// starts, diagnostics and traffic counters along with its event channel.
+pub(crate) struct MovingForwards {
+    link: ForwardLink,
+    rows: Vec<ForwardRow>,
+}
+
 /// Rules, their runtime, and the connections that can carry them.
 pub struct ForwardCenter {
     book: ForwardBook,
@@ -266,29 +277,84 @@ impl ForwardCenter {
         self.status_filter = filter;
     }
 
-    /// Replaces the saved book. Listeners that are already up are left alone.
+    /// Reconcile an edit, a reload or an import against the same live
+    /// listeners. A label change may keep a binding. A new route may not.
     pub fn replace_book(&mut self, book: ForwardBook) {
-        let ids: Vec<ForwardId> = self.phase.keys().copied().collect();
-        for id in ids {
+        let replaced = |id| match (self.book.rule(id), book.rule(id)) {
+            (Some(previous), Some(next)) => rule_shape_changed(previous, next),
+            _ => true,
+        };
+        if self.exposure.is_some_and(replaced) {
+            self.exposure = None;
+        }
+        let changed: Vec<_> = self
+            .phase
+            .keys()
+            .copied()
+            .filter(|&id| replaced(id))
+            .collect();
+        for id in changed {
+            if self.phase_for(id).is_active() {
+                self.stop_one(id);
+            }
+            self.attempt.remove(&id);
+            self.stats.remove(&id);
             if book.rule(id).is_none() {
                 self.phase.remove(&id);
-                self.attempt.remove(&id);
-                self.stats.remove(&id);
-                self.generation.remove(&id);
+            } else {
+                self.phase.insert(id, ForwardPhase::Stopped);
             }
         }
         self.book = book;
     }
 
-    /// Detaches a session's forwarding carrier without stopping active listeners,
-    /// for cross-window tab transfer (R5).
-    pub(crate) fn take_session_carrier(&mut self, session: SessionId) -> Option<ForwardLink> {
-        self.carriers.remove(&session)
+    /// A window cannot represent two active listeners for one saved rule,
+    /// or a different route under the same ID. Check before detaching anything.
+    pub(crate) fn accepts(&self, source: &Self, session: SessionId) -> bool {
+        source.active_on(session).iter().all(|rule| {
+            self.book
+                .rule(rule.id())
+                .is_some_and(|saved| !rule_shape_changed(rule, saved))
+                && !self.phase_for(rule.id()).is_active()
+        })
     }
 
-    /// Re-attaches a session's forwarding carrier transferred from another window (R5).
-    pub(crate) fn insert_session_carrier(&mut self, session: SessionId, link: ForwardLink) {
-        self.carriers.insert(session, link);
+    /// Detaches a session's forwarding carrier without stopping active listeners,
+    /// for cross-window tab transfer (R5).
+    pub(crate) fn take_session_carrier(&mut self, session: SessionId) -> Option<MovingForwards> {
+        let link = self.carriers.remove(&session)?;
+        let rows = self
+            .active_on(session)
+            .into_iter()
+            .filter_map(|rule| {
+                let id = rule.id();
+                Some(ForwardRow {
+                    rule,
+                    phase: self.phase.remove(&id)?,
+                    attempt: self.attempt.remove(&id),
+                    stats: self.stats.remove(&id),
+                })
+            })
+            .collect();
+        Some(MovingForwards { link, rows })
+    }
+
+    pub(crate) fn insert_session_carrier(&mut self, session: SessionId, moving: MovingForwards) {
+        self.carriers.insert(session, moving.link);
+        for row in moving.rows {
+            let id = row.rule.id();
+            let generation = self.generation.entry(id).or_default();
+            *generation = (*generation).max(row.phase.generation().unwrap_or_default());
+            self.phase.insert(id, row.phase);
+            self.attempt.remove(&id);
+            self.stats.remove(&id);
+            if let Some(attempt) = row.attempt {
+                self.attempt.insert(id, attempt);
+            }
+            if let Some(stats) = row.stats {
+                self.stats.insert(id, stats);
+            }
+        }
     }
 
     /// Saved rules, unfiltered.
@@ -309,22 +375,27 @@ impl ForwardCenter {
 
     /// Rows in saved order, after the filter.
     #[must_use]
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn rows(&self) -> Vec<ForwardRow> {
         self.book
             .rules()
             .iter()
             .filter(|rule| self.matches(rule))
-            .map(|rule| ForwardRow {
-                rule: rule.clone(),
-                phase: self
-                    .phase
-                    .get(&rule.id())
-                    .cloned()
-                    .unwrap_or(ForwardPhase::Saved),
-                attempt: self.attempt.get(&rule.id()).cloned(),
-                stats: self.stats.get(&rule.id()).copied(),
-            })
+            .map(|rule| self.row(rule))
             .collect()
+    }
+
+    pub fn phase_for(&self, id: ForwardId) -> &ForwardPhase {
+        self.phase.get(&id).unwrap_or(&ForwardPhase::Saved)
+    }
+
+    pub fn row(&self, rule: &ForwardRule) -> ForwardRow {
+        ForwardRow {
+            rule: rule.clone(),
+            phase: self.phase_for(rule.id()).clone(),
+            attempt: self.attempt.get(&rule.id()).cloned(),
+            stats: self.stats.get(&rule.id()).copied(),
+        }
     }
 
     fn matches(&self, rule: &ForwardRule) -> bool {
@@ -441,24 +512,6 @@ impl ForwardCenter {
     /// that keeps the shape leaves the listener up. A non-loopback confirmation
     /// does not carry over to a different shape.
     pub fn adopt(&mut self, book: ForwardBook) {
-        let changed: Vec<ForwardId> = book
-            .rules()
-            .iter()
-            .filter(|rule| {
-                self.book
-                    .rule(rule.id())
-                    .is_some_and(|previous| rule_shape_changed(previous, rule))
-            })
-            .map(ForwardRule::id)
-            .collect();
-        for id in changed {
-            if self.exposure == Some(id) {
-                self.exposure = None;
-            }
-            if self.phase.get(&id).is_some_and(ForwardPhase::is_active) {
-                let _ = self.stop_one(id);
-            }
-        }
         self.replace_book(book);
         self.editor = None;
         self.action_error = None;
@@ -764,13 +817,7 @@ impl ForwardCenter {
                 host,
                 port,
             } => {
-                // Stopped stays stopped until a later start sets a new generation.
-                // A late success of the generation that was just stopped must not
-                // put the old bind back on screen.
-                if matches!(self.phase.get(&id), Some(ForwardPhase::Stopped)) {
-                    return;
-                }
-                if !self.current(id, generation) {
+                if !self.current(session, id, generation) {
                     return;
                 }
                 self.phase.insert(
@@ -788,11 +835,7 @@ impl ForwardCenter {
                 generation,
                 failure,
             } => {
-                if !self.current(id, generation) && !matches!(failure, ForwardFailure::CarrierLost)
-                {
-                    return;
-                }
-                if matches!(self.phase.get(&id), Some(ForwardPhase::Stopped)) {
+                if !self.current(session, id, generation) {
                     return;
                 }
                 self.phase.insert(
@@ -809,12 +852,12 @@ impl ForwardCenter {
                 generation,
                 failure,
             } => {
-                if self.current(id, generation) {
+                if self.current(session, id, generation) {
                     self.attempt.insert(id, failure);
                 }
             }
             ForwardEvent::Stopped { id, generation } => {
-                if self.current(id, generation) {
+                if self.current(session, id, generation) {
                     self.phase.insert(id, ForwardPhase::Stopped);
                     self.stats.remove(&id);
                 }
@@ -827,7 +870,7 @@ impl ForwardCenter {
                 tx_bytes,
                 rx_bytes,
             } => {
-                if self.current(id, generation)
+                if self.current(session, id, generation)
                     && matches!(self.phase.get(&id), Some(ForwardPhase::Listening { .. }))
                 {
                     self.stats.insert(
@@ -843,11 +886,8 @@ impl ForwardCenter {
         }
     }
 
-    fn current(&self, id: ForwardId, generation: u64) -> bool {
-        self.phase
-            .get(&id)
-            .and_then(ForwardPhase::generation)
-            .is_none_or(|current| current == generation)
+    fn current(&self, session: SessionId, id: ForwardId, generation: u64) -> bool {
+        self.phase_for(id).run() == Some((session, generation))
     }
 
     /// Marks one saved rule as listening, for a test or a capture that cannot bind a
@@ -952,7 +992,7 @@ impl Default for ForwardCenter {
     }
 }
 
-fn endpoint(host: &str, port: &str, listen: bool) -> Result<Endpoint, String> {
+pub(super) fn endpoint(host: &str, port: &str, listen: bool) -> Result<Endpoint, String> {
     let host = host.trim();
     let host = if host.is_empty() && listen {
         "127.0.0.1"
@@ -1020,6 +1060,53 @@ mod tests {
             Endpoint::loopback(port).expect("port"),
             Endpoint::new("10.0.0.8", 80).expect("target"),
         )
+    }
+
+    #[test]
+    fn forwarding_moves_traffic_and_dismisses_events_for_lost_or_replaced_listeners() {
+        let rule = local(host(), 4431);
+        let mut book = ForwardBook::new();
+        book.insert(rule.clone()).unwrap();
+        let mut source = ForwardCenter::new();
+        let mut other = ForwardCenter::new();
+        source.replace_book(book.clone());
+        other.replace_book(book);
+        let session = SessionId::new();
+        let id = rule.id();
+        let mut observed = source.attach_observed_for_test(session);
+        source.note_listening_for_test(id, session, "127.0.0.1", 4431);
+        source.note_stats_for_test(id, 3, 120, 456);
+        assert!(other.accepts(&source, session));
+        let moving = source.take_session_carrier(session).unwrap();
+        assert!(!source.any_active());
+        other.insert_session_carrier(session, moving);
+        assert_eq!(other.active_on(session), vec![rule.clone()]);
+        assert_eq!(other.row(&rule).stats.unwrap().rx_bytes, 456);
+        assert!(observed.commands().is_empty());
+        let previous = SessionId::new();
+        source.note_listening_for_test(id, previous, "127.0.0.1", 4431);
+        assert!(!other.accepts(&source, previous));
+        other.apply(previous, ForwardEvent::Stopped { id, generation: 1 });
+        other.apply(
+            session,
+            ForwardEvent::Failed {
+                id,
+                generation: 0,
+                failure: ForwardFailure::CarrierLost,
+            },
+        );
+        assert!(other.is_listening_for_test(id));
+        other.replace_book(ForwardBook::new());
+        assert_eq!(observed.commands(), vec![ForwardCommand::Stop { id }]);
+        observed.push(ForwardEvent::Listening {
+            id,
+            generation: 1,
+            host: "127.0.0.1".into(),
+            port: 4431,
+        });
+        other.pump();
+        assert!(!other.any_active());
+        assert!(other.stats.is_empty());
     }
 
     #[test]

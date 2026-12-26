@@ -12,13 +12,12 @@ use std::collections::BTreeSet;
 
 use gpui::prelude::*;
 use gpui::{Context, Div, Entity, KeyDownEvent, SharedString, Window, div, px};
-use shellune_core::{SessionId, SessionKind, TabId};
+use shellune_core::{EventTag, SessionId, SessionKind, TabId};
 
 use super::ShelluneView;
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::icons::{self, Icon};
-use crate::app::layout::{Leaf, Node};
 use crate::app::terminal::{BroadcastInput, TerminalPane};
 use crate::app::theme::{self, Metrics, Tone, palette, spacing};
 
@@ -410,6 +409,7 @@ impl ShelluneView {
         &mut self,
         from: SessionId,
         input: &BroadcastInput,
+        reviewed: Option<&[EventTag]>,
         cx: &mut Context<Self>,
     ) {
         let Some(group) = self.broadcast_group_of(from) else {
@@ -429,6 +429,7 @@ impl ShelluneView {
             .into_iter()
             .filter(|id| *id != from && group.has(*id))
             .filter_map(|id| self.pane_for(id).cloned())
+            .filter(|pane| reviewed.is_none_or(|tags| tags.contains(&pane.read(cx).tag())))
             .collect();
         for pane in receivers {
             pane.update(cx, |pane, cx| {
@@ -673,8 +674,7 @@ impl ShelluneView {
         let mut rows = Vec::new();
         for layout_tab in tabs_to_scan {
             let tab_title = layout_tab.title().to_owned();
-            let mut leaves = Vec::new();
-            leaves_of(layout_tab.root(), &mut leaves);
+            let leaves = layout_tab.leaves();
             for (index, leaf) in leaves.into_iter().enumerate() {
                 let (name, detail, _, _) = self.leaf_identity(leaf);
                 let position = copy::fill(
@@ -1363,6 +1363,72 @@ impl ShelluneView {
         ))
     }
 
+    /// Identify the recipients by the same pane numbers as the group picker.
+    /// Program-supplied window titles never identify a destination in a prompt.
+    pub(super) fn broadcast_paste_labels(&self, targets: &[EventTag]) -> Vec<String> {
+        let locale = self.workspace.locale();
+        let strings = copy::broadcast_for(locale);
+        let targets = targets
+            .iter()
+            .map(|tag| tag.session)
+            .collect::<BTreeSet<_>>();
+        let mut tabs = Vec::new();
+        for (tab_index, tab) in self.workspace.layout().tabs().iter().enumerate() {
+            let leaves = tab.leaves();
+            let items = leaves
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, leaf)| {
+                    if !targets.contains(&leaf.session()?) {
+                        return None;
+                    }
+                    let (name, detail, _, _) = self.leaf_identity(leaf);
+                    let destination = detail.unwrap_or(name);
+                    let place = copy::fill(
+                        strings.picker_position,
+                        &[("position", &(index + 1).to_string())],
+                    );
+                    Some(format!("{place}  {destination}"))
+                })
+                .collect::<Vec<_>>();
+            if !items.is_empty() {
+                tabs.push((tab_index + 1, items.join("  ·  ")));
+            }
+        }
+        let across_tabs = tabs.len() > 1;
+        tabs.into_iter()
+            .map(|(index, items)| {
+                if across_tabs {
+                    let tab = copy::fill(strings.paste_tab, &[("number", &index.to_string())]);
+                    format!("{tab}   {items}")
+                } else {
+                    items
+                }
+            })
+            .collect()
+    }
+
+    /// The live recipients of a pending broadcast, in stable order.
+    pub(super) fn broadcast_paste_targets(
+        &self,
+        id: SessionId,
+        cx: &gpui::App,
+    ) -> Option<Vec<EventTag>> {
+        let group = self
+            .broadcast_group_of(id)
+            .filter(|group| !group.is_paused())?;
+        Some(
+            group
+                .members
+                .iter()
+                .filter_map(|&id| self.pane_for(id))
+                .map(|pane| pane.read(cx))
+                .filter(|pane| pane.state().accepts_input())
+                .map(TerminalPane::tag)
+                .collect(),
+        )
+    }
+
     /// The mark a member's pane carries (R1, R4): an icon and words, never a colour alone.
     pub(super) fn broadcast_badge(
         &self,
@@ -1619,16 +1685,5 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn close_tab_for_test(&mut self, tab: TabId, cx: &mut Context<Self>) {
         self.close_tab_by_id(tab, cx);
-    }
-}
-
-/// Every leaf of a tab's tree, in the order the tab draws them.
-fn leaves_of<'a>(node: &'a Node, out: &mut Vec<&'a Leaf>) {
-    match node {
-        Node::Leaf(leaf) => out.push(leaf),
-        Node::Split { first, second, .. } => {
-            leaves_of(first, out);
-            leaves_of(second, out);
-        }
     }
 }

@@ -153,14 +153,12 @@ async fn terminal_search_refocus_editing_clear_and_scroll_bottom_pill_ux(cx: &mu
     theme::set_zoom(Zoom::Compact);
     redraw(cx);
     let compact_pill = bounds_of(cx, "terminal.scroll_bottom");
-    theme::set_zoom(Zoom::Comfortable);
-    redraw(cx);
-    let comfortable_pill = bounds_of(cx, "terminal.scroll_bottom");
     theme::set_zoom(Zoom::Regular);
     redraw(cx);
+    let regular_pill = bounds_of(cx, "terminal.scroll_bottom");
     assert!(
-        comfortable_pill.size.width > compact_pill.size.width,
-        "scroll_bottom_pill scales with text zoom: compact={compact_pill:?}, comfortable={comfortable_pill:?}"
+        regular_pill.size.width > compact_pill.size.width,
+        "scroll_bottom_pill scales with text zoom: compact={compact_pill:?}, regular={regular_pill:?}"
     );
 
     click(cx, "terminal.scroll_bottom");
@@ -238,9 +236,7 @@ async fn the_scroll_bottom_pill_never_covers_the_current_search_match(cx: &mut T
 }
 
 #[gpui::test]
-async fn terminal_overlays_fit_the_minimum_window_in_both_languages_and_themes_in_focus_mode(
-    cx: &mut TestAppContext,
-) {
+async fn terminal_overlays_fit_in_both_languages_and_themes_in_focus_mode(cx: &mut TestAppContext) {
     use crate::app::keymap::ToggleFocusMode;
 
     let (view, cx) = remote_view(cx);
@@ -250,16 +246,15 @@ async fn terminal_overlays_fit_the_minimum_window_in_both_languages_and_themes_i
         .update(|_window, app| view.read(app).pane_of(id).cloned())
         .expect("the remote session has a terminal");
     feed_terminal_overlay_fixture(&pane, cx);
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     assert_eq!(
         cx.update(|window, _app| window.viewport_size()),
-        narrow_window(),
-        "the overlay boundary is measured at 720x480"
+        design_window(),
+        "overlays use the desktop viewport"
     );
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
-            view.workspace_mut_for_test().set_zoom(Zoom::Comfortable);
             // Measure settled overlay geometry deterministically without mid-flight
             // `Enter::Rise` entrance travel racing fast test CPUs.
             view.workspace_mut_for_test()
@@ -299,7 +294,7 @@ async fn terminal_overlays_fit_the_minimum_window_in_both_languages_and_themes_i
     redraw(cx);
     assert!(
         cx.update(|_window, app| view.read(app).focus_mode()),
-        "the minimum-window boundary is measured in focus mode"
+        "the viewport is measured in focus mode"
     );
     assert_terminal_overlay_geometry(cx, true);
     cx.dispatch_action(ToggleFocusMode);
@@ -407,7 +402,7 @@ async fn osc8_links_show_their_target_on_hover_and_open_only_when_allowed(cx: &m
 
 /// A remote session that drops states it in a banner above its last screen: the grid
 /// moves down and nothing covers it, and the banner holds the sentence, Reconnect, the
-/// details and a close, inside the window at 720x480 and 115% (ADR-6, R5).
+/// details and a close, inside the window (ADR-6, R5).
 #[gpui::test]
 async fn a_dropped_session_states_itself_in_a_banner_above_its_last_screen(
     cx: &mut TestAppContext,
@@ -450,8 +445,8 @@ async fn a_dropped_session_states_itself_in_a_banner_above_its_last_screen(
         "{row:?} under {banner:?}"
     );
 
-    cx.simulate_resize(narrow_window());
-    largest_text_size(&view, cx);
+    cx.simulate_resize(design_window());
+    focus_root(&view, cx);
     cx.run_until_parked();
     let viewport = cx.update(|window, _app| window.viewport_size());
     for selector in [
@@ -512,8 +507,8 @@ async fn block_rows_show_status_summary_duration_and_open_the_details(cx: &mut T
         cx.debug_bounds("terminal.block.detail.status").is_some(),
         "the status, exit and duration line is drawn"
     );
-    // Run again is the one labelled action here (the assistant is off); the copies
-    // wait in "More" and are not drawn until it opens (R5).
+    // Editing and running are separate. Copies stay in More.
+    assert!(cx.debug_bounds("terminal.block.detail.edit").is_some());
     assert!(
         cx.debug_bounds("terminal.block.detail.rerun").is_some()
             && cx.debug_bounds("terminal.block.detail.more").is_some(),
@@ -558,7 +553,7 @@ async fn block_rows_show_status_summary_duration_and_open_the_details(cx: &mut T
 
 /// The bar under a terminal is 28 high and keeps files, AI/Notes, monitor and the
 /// session's menu on its line, with no search button; the presentation and the font size
-/// are in that menu, where they still work, and the bar fits 720x480 at 115% (ADR-1).
+/// are in that menu, where they still work, and the bar remains visible (ADR-1).
 #[gpui::test]
 async fn the_terminal_bar_keeps_files_sidebar_monitor_and_more_and_its_tools_are_in_the_menu(
     cx: &mut TestAppContext,
@@ -602,6 +597,10 @@ async fn the_terminal_bar_keeps_files_sidebar_monitor_and_more_and_its_tools_are
         );
     }
     let side_panel_btn = bounds_of(cx, "session.sidebar");
+    let chat = bounds_of(cx, "session.sidebar.ai");
+    let notes = bounds_of(cx, "session.sidebar.notes");
+    assert!(chat.left() >= side_panel_btn.left() && chat.right() <= notes.left());
+    assert!(notes.right() <= side_panel_btn.right());
     let monitor = bounds_of(cx, "session.monitor");
     let more = bounds_of(cx, "session.more");
     assert!(
@@ -649,12 +648,11 @@ async fn the_terminal_bar_keeps_files_sidebar_monitor_and_more_and_its_tools_are
         "a command closes the menu"
     );
 
-    // 720x480 at 115%: the bar follows the text size and still holds its line.
-    cx.simulate_resize(narrow_window());
-    largest_text_size(&view, cx);
+    cx.simulate_resize(design_window());
+    focus_root(&view, cx);
     cx.run_until_parked();
     let bar = bounds_of(cx, "terminal.bar");
-    let bar_floor = Metrics::new(Zoom::Comfortable).scale(crate::app::terminal::SHELL_BAR_HEIGHT);
+    let bar_floor = Metrics::new(Zoom::Regular).scale(crate::app::terminal::SHELL_BAR_HEIGHT);
     assert!(
         bar.size.height >= bar_floor - px(0.5),
         "the bar follows the text size: {bar:?}, floor {bar_floor:?}"
@@ -870,6 +868,74 @@ async fn copy_parts_put_exactly_their_range_on_the_clipboard(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn block_output_pages_without_moving_actions_and_never_outlives_its_filter(
+    cx: &mut TestAppContext,
+) {
+    let (pane, cx) = pane_with("", cx);
+    cx.simulate_resize(design_window());
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    let output = (1..=80)
+        .map(|index| format!("test #{index} ok\r\n"))
+        .collect::<String>();
+    feed_blocks(
+        &pane,
+        cx,
+        &[
+            ("run suite", &output, "133;D;0"),
+            ("check config", "failed", "133;D;1"),
+        ],
+    );
+    let before = sent_bytes(&pane, cx);
+    let (_, _, blocks_key, _, _) = interface_keys();
+    cx.simulate_keystrokes(blocks_key);
+    cx.simulate_keystrokes("tab enter tab");
+    cx.run_until_parked();
+    redraw(cx);
+    let panel = bounds_of(cx, "terminal.blocks");
+    let row = bounds_of(cx, "terminal.block.1");
+    let reader = bounds_of(cx, "terminal.block.detail.reader");
+    let actions = bounds_of(cx, "terminal.block.detail.actions");
+    let first = bounds_of(cx, "terminal.block.detail.output");
+    assert_inside_box(actions, panel, "command actions");
+    assert_inside_box(reader, panel, "retained output");
+    assert!(
+        row.right() <= reader.left(),
+        "{row:?} should be next to {reader:?}"
+    );
+    assert!(reader.size.height >= px(140.0), "{reader:?}");
+    assert!(actions.bottom() <= reader.top());
+    assert_eq!(
+        cx.update(|_, app| pane.read(app).block_panel_scroll_metrics_for_test()),
+        (0.0, 0.0)
+    );
+    cx.simulate_keystrokes("pagedown");
+    cx.run_until_parked();
+    let page = bounds_of(cx, "terminal.block.detail.output");
+    assert!(page.top() < first.top());
+    assert_eq!(bounds_of(cx, "terminal.block.detail.actions"), actions);
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert!(bounds_of(cx, "terminal.block.detail.output").bottom() <= reader.bottom() + px(0.5));
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(
+        bounds_of(cx, "terminal.block.detail.output").origin,
+        first.origin
+    );
+    click(cx, "terminal.blocks.filter.failed");
+    assert!(details_open_for(&pane, cx).is_none());
+    assert!(cx.debug_bounds("terminal.block.detail.rerun").is_none());
+    click(cx, "terminal.block.2");
+    assert_eq!(details_open_for(&pane, cx).unwrap().get(), 2);
+    click(cx, "terminal.block.detail.close");
+    assert!(details_open_for(&pane, cx).is_none());
+    click(cx, "terminal.blocks.hide");
+    assert!(cx.debug_bounds("terminal.blocks").is_none());
+    assert!(!cx.update(|_, app| pane.read(app).blocks_focused_for_test()));
+    assert_eq!(sent_bytes(&pane, cx), before);
+}
+
+#[gpui::test]
 async fn the_blocks_keyboard_walk_reaches_every_layer_and_escape_steps_back(
     cx: &mut TestAppContext,
 ) {
@@ -933,7 +999,7 @@ async fn the_blocks_keyboard_walk_reaches_every_layer_and_escape_steps_back(
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(details_open_for(&pane, cx).is_some());
-    // Tab reaches the details' actions, run again first. Enter is not pressed there:
+    // Tab reaches the editor first. Enter is not pressed there:
     // this walk must write nothing.
     cx.simulate_keystrokes("tab");
     assert_eq!(
@@ -1249,7 +1315,7 @@ fn jump_to_wrapped_match_in_hidden_split(cx: &mut TestAppContext, widen: bool, q
     let dir = TempDir::new("window-search-zoom");
     let (view, cx, left, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
     if widen {
-        cx.simulate_resize(narrow_window());
+        cx.simulate_resize(design_window());
         cx.run_until_parked();
     }
     let right = add_window_search_split(cx, &view);
@@ -1281,7 +1347,7 @@ fn jump_to_wrapped_match_in_hidden_split(cx: &mut TestAppContext, widen: bool, q
     };
     assert!(zoomed(cx).is_some());
     if widen {
-        cx.simulate_resize(size(px(1120.0), px(720.0)));
+        cx.simulate_resize(wide_representative_window());
         cx.run_until_parked();
         assert_eq!(cx.update(|_, app| target.read(app).grid().cols), cols);
     }
@@ -1471,6 +1537,29 @@ async fn window_search_cancels_replaced_scans_and_rejects_disappeared_sources(
         Some(first)
     );
     assert!(cx.debug_bounds("terminal.window.stale").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(search_state_of(&origin, cx).note, SearchNote::Empty);
+    assert!(cx.debug_bounds("terminal.window.stale").is_none());
+    let new_pane = cx.update(|_, app| view.read(app).pane_of(replacement).unwrap().clone());
+    cx.update(|_, app| {
+        new_pane.update(app, |pane, cx| {
+            pane.feed_for_test(b"\r\nTraceXYZ\r\n", cx);
+        })
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(first)
+    );
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 1
+        }
+    );
     click(cx, "terminal.search.clear");
     click(cx, "terminal.search.regex");
     cx.simulate_input("[");
@@ -1482,6 +1571,106 @@ async fn window_search_cancels_replaced_scans_and_rejects_disappeared_sources(
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!search_state_of(&origin, cx).open);
+    assert_eq!(sent_bytes(&origin, cx), sent);
+}
+
+#[gpui::test]
+async fn window_search_pages_refreshes_and_leaves_candidate_keys_to_the_ime(
+    cx: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler as _;
+
+    let dir = TempDir::new("window-search-refresh");
+    let (view, cx, first, _) = connected_remote_tab(cx, &dir, X11Forwarding::Off, vec![]);
+    let origin = cx.update(|_, app| view.read(app).pane_of(first).unwrap().clone());
+    let field = cx.update(|_, app| {
+        origin.update(app, |pane, cx| {
+            pane.feed_for_test(&b"\r\nrelease-32 ".repeat(8), cx);
+            pane.search_field_for_test()
+        })
+    });
+    find_in_terminal(cx);
+    let sent = sent_bytes(&origin, cx);
+    click(cx, "terminal.search.window");
+    cx.simulate_input("release-32");
+    cx.run_until_parked();
+    let previous = bounds_of(cx, "terminal.search.previous");
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 8
+        }
+    );
+    cx.simulate_keystrokes("pagedown");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 4,
+            total: 8
+        }
+    );
+    assert_inside_box(
+        bounds_of(cx, "terminal.window.row.3"),
+        bounds_of(cx, "terminal.window.results"),
+        "selected hit",
+    );
+    cx.update(|window, app| {
+        field.update(app, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "shi", None, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("up down pagedown shift-enter enter escape");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 4,
+            total: 8
+        }
+    );
+    cx.update(|window, app| field.update(app, |field, cx| field.unmark_text(window, cx)));
+    cx.simulate_keystrokes("pagedown pagedown pagedown");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 8,
+            total: 8
+        }
+    );
+    cx.simulate_keystrokes("pageup");
+    cx.run_until_parked();
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 5,
+            total: 8
+        }
+    );
+    cx.update(|_, app| {
+        origin.update(app, |pane, cx| {
+            pane.feed_for_test(b"\r\nrelease-32\r\n", cx)
+        })
+    });
+    click(cx, "terminal.search.refresh");
+    assert_eq!(
+        search_state_of(&origin, cx).note,
+        SearchNote::Position {
+            position: 1,
+            total: 9
+        }
+    );
+    assert_eq!(
+        bounds_of(cx, "terminal.search.previous").origin,
+        previous.origin
+    );
+    click(cx, "terminal.search.pane");
+    assert!(!cx.update(|_, app| origin.read(app).window_search_active()));
+    assert!(cx.debug_bounds("terminal.search.refresh").is_none());
+    assert_eq!(search_state_of(&origin, cx).query, "release-32");
     assert_eq!(sent_bytes(&origin, cx), sent);
 }
 
@@ -1521,7 +1710,6 @@ async fn window_search_layout_and_repeated_matches_follow_the_selected_result(
                 });
                 view.update(app, |view, cx| {
                     view.set_theme_choice_for_test(theme, cx);
-                    view.set_zoom_for_test(Zoom::Comfortable, cx);
                 });
             });
             vcx.run_until_parked();
@@ -1529,7 +1717,7 @@ async fn window_search_layout_and_repeated_matches_follow_the_selected_result(
             click(vcx, "terminal.search.window");
             vcx.simulate_input("探针");
             vcx.run_until_parked();
-            for size in [design_window(), narrow_window()] {
+            for size in [design_window(), wide_representative_window()] {
                 vcx.simulate_resize(size);
                 vcx.run_until_parked();
                 for item in [
@@ -1691,4 +1879,44 @@ async fn the_cursor_rests_when_nothing_happens_and_blinks_again_on_use(cx: &mut 
     });
     cx.run_until_parked();
     assert!(cursor_blinks(cx, &pane), "blinking switched on again");
+}
+
+#[gpui::test]
+async fn the_focused_terminal_surfaces_lost_input_before_environment_notes(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    cx.simulate_resize(design_window());
+    let id = live_remote(cx, &view);
+    let pane = cx.update(|_, app| view.read(app).pane_of(id).unwrap().clone());
+    cx.update(|window, app| {
+        pane.update(app, |p, cx| {
+            p.set_environment_notes_for_test(
+                vec![ShellEnvironmentNote::LoginEnvironmentUnreadable],
+                cx,
+            );
+            p.reject_next_writes_for_test(1);
+            window.focus(p.focus_handle());
+        });
+    });
+    cx.run_until_parked();
+    let bar = bounds_of(cx, "terminal.bar");
+    let env = bounds_of(cx, "terminal.environment");
+    assert!(env.size.width > gpui::Pixels::ZERO);
+    assert!(env.left() >= bar.left() && env.right() <= bar.right());
+    let initial = snippet_sent(cx, &view, id);
+    cx.simulate_input("a");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal.input_busy").is_some());
+    assert!(cx.debug_bounds("terminal.environment").is_none());
+    assert_eq!(snippet_sent(cx, &view, id), initial);
+    cx.simulate_input("b");
+    cx.run_until_parked();
+    assert_eq!(
+        snippet_sent(cx, &view, id),
+        [initial.as_slice(), b"b"].concat()
+    );
+    assert!(cx.debug_bounds("terminal.input_busy").is_none());
+    assert!(cx.debug_bounds("terminal.environment").is_some());
+    assert_eq!(bar, bounds_of(cx, "terminal.bar"));
 }

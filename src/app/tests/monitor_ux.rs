@@ -8,13 +8,11 @@ use shellune_core::monitor::{
     ResourceSnapshot,
 };
 
-/// A window at `window`'s size drawing `locale` at `zoom`, with one saved host, on the
-/// hosts page; `before` runs on the view before anything is connected.
+/// A window at `window`'s size drawing `locale`, with one saved host on the hosts page.
 fn monitor_window(
     cx: &mut TestAppContext,
     window: Size<Pixels>,
     locale: Locale,
-    zoom: Zoom,
 ) -> (Entity<ShelluneView>, &mut VisualTestContext) {
     let dir = TempDir::new("monitor-ux");
     seed(
@@ -23,7 +21,6 @@ fn monitor_window(
     );
     let mut workspace = Workspace::new();
     workspace.set_locale(locale);
-    workspace.set_zoom(zoom);
     workspace.select(Destination::Hosts);
     let store = HostStore::at(dir.path());
     let trust = TrustStore::at(dir.path());
@@ -134,7 +131,7 @@ fn snapshot(at_ms: u64) -> ResourceSnapshot {
 /// opens with its own header and never as a segment of the AI/Notes header (R1).
 #[gpui::test]
 async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
 
     // First verify: with AI and Notes both off, the bar omits `session.sidebar` while Monitor stays available.
     vcx.update(|_window, app| {
@@ -224,7 +221,7 @@ async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppCo
 /// trend history (R1).
 #[gpui::test]
 async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let id = live_remote(vcx, &view);
     let ai_open = |vcx: &mut VisualTestContext| {
         vcx.update(|_window, app| view.read(app).ai_side_panel_open_for_test())
@@ -266,11 +263,11 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     redraw(vcx);
 
     // Closing AI via the sidebar toggle keeps Monitor open; reopening restores AI's draft.
-    click(vcx, "session.sidebar");
+    click(vcx, "session.sidebar.ai");
     redraw(vcx);
     assert!(!ai_open(vcx));
     assert!(monitor_open(vcx, &view));
-    click(vcx, "session.sidebar");
+    click(vcx, "session.sidebar.ai");
     redraw(vcx);
     assert!(ai_open(vcx));
     assert!(monitor_open(vcx, &view));
@@ -310,11 +307,11 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     redraw(vcx);
     assert!(notes_open(vcx));
     assert!(monitor_open(vcx, &view));
-    click(vcx, "session.sidebar");
+    click(vcx, "session.sidebar.notes");
     redraw(vcx);
     assert!(!notes_open(vcx));
     assert!(monitor_open(vcx, &view));
-    click(vcx, "session.sidebar");
+    click(vcx, "session.sidebar.notes");
     redraw(vcx);
     assert!(
         notes_open(vcx),
@@ -330,7 +327,7 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
 async fn local_process_actions_confirm_name_the_target_and_warn_on_shellune(
     cx: &mut TestAppContext,
 ) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let id = local_tab(vcx, &view);
     toggle_monitor_from_bar(vcx);
     assert!(monitor_open(vcx, &view));
@@ -474,7 +471,7 @@ async fn local_process_actions_confirm_name_the_target_and_warn_on_shellune(
 /// polling stopped; logs and shell open a new local terminal (R2).
 #[gpui::test]
 async fn local_containers_have_no_sudo_and_explain_a_missing_engine(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let id = local_tab(vcx, &view);
     toggle_monitor_from_bar(vcx);
     click(vcx, "monitor.tab.containers");
@@ -566,7 +563,7 @@ async fn local_containers_have_no_sudo_and_explain_a_missing_engine(cx: &mut Tes
 /// monitoring is switched off; it comes back with the window (R2).
 #[gpui::test]
 async fn local_polling_follows_the_window_panel_and_switch(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let id = local_tab(vcx, &view);
     let probes = |vcx: &mut VisualTestContext| {
         vcx.update(|_window, app| view.read(app).monitor_probe_count_for_test())
@@ -619,7 +616,7 @@ async fn local_polling_follows_the_window_panel_and_switch(cx: &mut TestAppConte
 /// selection survives a refresh (R3).
 #[gpui::test]
 async fn the_panel_reports_state_caps_lists_and_keeps_the_selection(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::Chinese, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::Chinese);
     let id = local_tab(vcx, &view);
     toggle_monitor_from_bar(vcx);
     assert!(
@@ -716,19 +713,13 @@ async fn the_panel_reports_state_caps_lists_and_keeps_the_selection(cx: &mut Tes
     assert!(vcx.debug_bounds("monitor.stale").is_some());
 }
 
-/// The monitor fits the smallest and regular windows (both docked and full-screen) in both
-/// languages and text-size extremes, with every sub-tab and two-column layout verified (R3, R6, R8, R9).
+/// The docked and full-screen monitor keeps charts and commands visible in both languages.
 #[gpui::test]
-async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppContext) {
-    let corners = [
-        (narrow_window(), Locale::Chinese, Zoom::Comfortable),
-        (narrow_window(), Locale::English, Zoom::Comfortable),
-        (size(px(1120.0), px(720.0)), Locale::English, Zoom::Regular),
-        (size(px(1120.0), px(720.0)), Locale::Chinese, Zoom::Compact),
-    ];
-    for (window, locale, zoom) in corners {
+async fn the_monitor_fits_the_desktop_in_both_languages(cx: &mut TestAppContext) {
+    let window = design_window();
+    for locale in [Locale::English, Locale::Chinese] {
         {
-            let (view, vcx) = monitor_window(cx, window, locale, zoom);
+            let (view, vcx) = monitor_window(cx, window, locale);
             let id = live_remote(vcx, &view);
             show_remote_terminal(vcx, &view, id);
             vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
@@ -748,13 +739,23 @@ async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppCo
                 });
             });
             redraw(vcx);
-            let what = format!("{window:?} {locale:?} {zoom:?}");
+            let what = format!("{window:?} {locale:?}");
             let viewport = vcx.update(|window, _app| window.viewport_size());
             for tab in ["monitor.tab.resources", "monitor.tab.processes"] {
                 click(vcx, tab);
                 redraw(vcx);
                 let panel = bounds_of(vcx, "monitor.side_panel");
                 assert_fits_inside(panel, viewport, &format!("{what} {tab} panel"));
+                let tabs = bounds_of(vcx, "monitor.tabs");
+                let status = bounds_of(vcx, "monitor.header.status");
+                let age = bounds_of(vcx, "monitor.header.updated");
+                for label in [status, age] {
+                    assert!(
+                        label.bottom() <= tabs.top() + px(0.5)
+                            || label.top() >= tabs.bottom() - px(0.5),
+                        "{what} {tab}: {label:?} crosses the tab strip {tabs:?}",
+                    );
+                }
                 for part in ["monitor.header", "monitor.tabs", "monitor.side.close"] {
                     let bounds = bounds_of(vcx, part);
                     assert!(
@@ -785,26 +786,20 @@ async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppCo
                 "{what}: the process table header fits the panel"
             );
 
-            // Full-screen monitor layout: 2 columns on wide, 1 column on narrow, cmdline only on wide.
+            // Full-screen monitor uses two columns and exposes process command lines.
             click(vcx, "monitor.tab.resources");
             click(vcx, "monitor.side.expand");
             redraw(vcx);
             let sheet = bounds_of(vcx, "monitor.fullscreen.sheet");
             assert_fits_inside(sheet, viewport, &what);
-            let wide = window != narrow_window();
             let cpu = bounds_of(vcx, "monitor.card.cpu");
             let memory = bounds_of(vcx, "monitor.card.memory");
             let disk = bounds_of(vcx, "monitor.card.disk");
             let network = bounds_of(vcx, "monitor.card.network");
             let host = bounds_of(vcx, "monitor.host");
-            if wide {
-                assert_eq!(cpu.top(), memory.top(), "{what}");
-                assert!(cpu.right() < memory.left(), "{what}");
-                assert_eq!(disk.top(), network.top(), "{what}");
-            } else {
-                assert!(cpu.bottom() <= memory.top(), "{what}");
-                assert!(disk.bottom() <= network.top(), "{what}");
-            }
+            assert_eq!(cpu.top(), memory.top(), "{what}");
+            assert!(cpu.right() < memory.left(), "{what}");
+            assert_eq!(disk.top(), network.top(), "{what}");
             assert!(memory.bottom() <= disk.top(), "{what}");
             assert!(
                 network.bottom() <= host.top(),
@@ -831,10 +826,9 @@ async fn the_monitor_fits_every_window_language_and_text_size(cx: &mut TestAppCo
             redraw(vcx);
             let row = bounds_of(vcx, "monitor.process.4");
             assert!(row.right() <= sheet.right() + px(0.5), "{what}");
-            assert_eq!(
+            assert!(
                 vcx.debug_bounds("monitor.process.4.command").is_some(),
-                wide,
-                "{what}: the command line has a column only where there is room"
+                "{what}"
             );
         }
         close_test_windows(cx);
@@ -923,7 +917,7 @@ fn seed_monitor(
 /// trend, on an SSH host and on this machine (R8).
 #[gpui::test]
 async fn expanding_and_docking_keep_the_monitor_as_it_was(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let ssh = live_remote(vcx, &view);
     show_remote_terminal(vcx, &view, ssh);
     let local = local_tab(vcx, &view);
@@ -1091,63 +1085,59 @@ async fn escape_closes_fullscreen_monitor_ai_and_notes_layers_before_returning(
 ) {
     use gpui::EntityInputHandler as _;
 
-    // 1) Monitor layered Escape across wide (docks beside terminal) and narrow (closes panel).
-    for window in [design_window(), narrow_window()] {
-        {
-            let (view, vcx) = monitor_window(cx, window, Locale::English, Zoom::Regular);
-            vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
-            let id = live_remote(vcx, &view);
-            show_remote_terminal(vcx, &view, id);
-            vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
-            vcx.run_until_parked();
-            redraw(vcx);
-            seed_monitor(vcx, &view, id, 5);
-            click(vcx, "monitor.side.expand");
-            redraw(vcx);
-            assert!(fullscreen(vcx, &view));
-            click(vcx, "monitor.interval");
-            redraw(vcx);
-            vcx.update(|_window, app| {
-                view.update(app, |v, cx| {
-                    v.monitor_state_mut_for_test(id).pending_confirm =
-                        Some(crate::app::monitor::MonitorConfirm::Process {
-                            pid: 3,
-                            name: "worker".to_owned(),
-                            command: "worker".to_owned(),
-                            action: ProcessAction::Terminate,
-                            sensitive: false,
-                        });
-                    cx.notify();
-                });
+    // 1) Monitor layered Escape returns focus to the terminal with Monitor docked.
+    {
+        let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+        vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+        let id = live_remote(vcx, &view);
+        show_remote_terminal(vcx, &view, id);
+        vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+        vcx.run_until_parked();
+        redraw(vcx);
+        seed_monitor(vcx, &view, id, 5);
+        click(vcx, "monitor.side.expand");
+        redraw(vcx);
+        assert!(fullscreen(vcx, &view));
+        click(vcx, "monitor.interval");
+        redraw(vcx);
+        vcx.update(|_window, app| {
+            view.update(app, |v, cx| {
+                v.monitor_state_mut_for_test(id).pending_confirm =
+                    Some(crate::app::monitor::MonitorConfirm::Process {
+                        pid: 3,
+                        name: "worker".to_owned(),
+                        command: "worker".to_owned(),
+                        action: ProcessAction::Terminate,
+                        sensitive: false,
+                    });
+                cx.notify();
             });
-            redraw(vcx);
-            let dropdown = |vcx: &mut VisualTestContext| {
-                vcx.update(|_window, app| {
-                    view.read(app)
-                        .monitor_state_for_test(id)
-                        .and_then(|st| st.open_dropdown)
-                })
-            };
-            escape(vcx);
-            assert!(
-                !vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id))
-            );
-            assert_eq!(dropdown(vcx), Some(MonitorDropdown::Interval));
-            assert!(fullscreen(vcx, &view));
-            escape(vcx);
-            assert_eq!(dropdown(vcx), None);
-            assert!(fullscreen(vcx, &view));
-            escape(vcx);
-            assert!(!fullscreen(vcx, &view));
-            assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
-            assert_eq!(monitor_open(vcx, &view), window == design_window());
-            assert!(terminal_has_keys(vcx, &view, id), "{window:?}");
-        }
-        close_test_windows(cx);
+        });
+        redraw(vcx);
+        let dropdown = |vcx: &mut VisualTestContext| {
+            vcx.update(|_window, app| {
+                view.read(app)
+                    .monitor_state_for_test(id)
+                    .and_then(|st| st.open_dropdown)
+            })
+        };
+        escape(vcx);
+        assert!(!vcx.update(|_window, app| view.read(app).monitor_pending_confirm_for_test(id)));
+        assert_eq!(dropdown(vcx), Some(MonitorDropdown::Interval));
+        assert!(fullscreen(vcx, &view));
+        escape(vcx);
+        assert_eq!(dropdown(vcx), None);
+        assert!(fullscreen(vcx, &view));
+        escape(vcx);
+        assert!(!fullscreen(vcx, &view));
+        assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+        assert!(monitor_open(vcx, &view));
+        assert!(terminal_has_keys(vcx, &view, id));
     }
+    close_test_windows(cx);
 
     // 2) Full-screen AI (composition & selection guard + draft preservation) and Notes (unsaved draft guard).
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
 
     click(vcx, "nav.ai");
@@ -1322,7 +1312,7 @@ async fn escape_from_the_full_screen_ai_keeps_the_reply_coming(cx: &mut TestAppC
 async fn a_lost_or_closed_session_handles_fullscreen_and_reconnect_cleanly(
     cx: &mut TestAppContext,
 ) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let ssh = live_remote(vcx, &view);
     show_remote_terminal(vcx, &view, ssh);
     toggle_monitor_from_bar(vcx);
@@ -1391,7 +1381,7 @@ async fn a_lost_or_closed_session_handles_fullscreen_and_reconnect_cleanly(
 /// walks its controls, Enter presses them, and the user's own shortcut goes back (R8, R9).
 #[gpui::test]
 async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let offered = |vcx: &mut VisualTestContext| {
         vcx.update(|_window, app| {
@@ -1493,7 +1483,7 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
 async fn the_sudo_offer_is_pressed_from_the_keyboard(cx: &mut TestAppContext) {
     use shellune_core::monitor::{ContainerEngine, ContainerPrivilege};
 
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let id = live_remote(vcx, &view);
     show_remote_terminal(vcx, &view, id);
     redraw(vcx);
@@ -1558,21 +1548,14 @@ pub(super) fn widest_heading(text: &str, size: Pixels) -> Pixels {
     size * ems
 }
 
-/// Every heading of the process table is whole, with its sort arrow where it sorts: beside
-/// the terminal at key panel widths, instead of the terminal in a narrow window, and in
-/// full screen, in both languages and text-size extremes (R7, R8, R9).
+/// Process headings and sort arrows stay readable in both languages when resizing
+/// the dock and switching to full screen.
 #[gpui::test]
 async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut TestAppContext) {
     use crate::app::copy::monitor_ux::{SORT_CPU, monitor_ux_for};
 
     let mut cut = Vec::new();
-    let corners = [
-        (Locale::English, Zoom::Regular),
-        (Locale::English, Zoom::Comfortable),
-        (Locale::Chinese, Zoom::Comfortable),
-        (Locale::Chinese, Zoom::Compact),
-    ];
-    for (locale, zoom) in corners {
+    for locale in [Locale::English, Locale::Chinese] {
         let ux = monitor_ux_for(locale);
         let sorted = [
             (ProcessSortKey::Pid, ux.sort_pid),
@@ -1583,13 +1566,9 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
             (ProcessSortKey::Rss, ux.sort_rss),
         ];
         let plain = [ux.process_cmdline, ux.process_state, ux.process_elapsed];
-        for window in [
-            narrow_window(),
-            design_window(),
-            size(px(1600.0), px(900.0)),
-        ] {
+        for window in [design_window(), size(px(1600.0), px(900.0))] {
             {
-                let (view, vcx) = monitor_window(cx, window, locale, zoom);
+                let (view, vcx) = monitor_window(cx, window, locale);
                 let id = live_remote(vcx, &view);
                 show_remote_terminal(vcx, &view, id);
                 toggle_monitor_from_bar(vcx);
@@ -1616,7 +1595,7 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
                         let needed = widest_heading(&text, caption);
                         if cell.size.width < needed {
                             cut.push(format!(
-                                "{locale:?} {zoom:?} {window:?} {place}: {text:?} needs {needed}, \
+                                "{locale:?} {window:?} {place}: {text:?} needs {needed}, \
                                  has {}",
                                 cell.size.width
                             ));
@@ -1624,20 +1603,15 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
                     }
                     seen
                 };
-                let docked =
-                    vcx.update(|_w, app| view.read(app).side_panel_dock_capable_for_test());
-                if docked {
-                    for width in [300, 380, 460, 620, 900] {
-                        vcx.update(|_window, app| {
-                            view.update(app, |v, cx| {
-                                v.set_side_panel_width_for_test(width as f32, cx)
-                            });
+                assert!(vcx.update(|_w, app| view.read(app).side_panel_dock_capable_for_test()));
+                for width in [360, 460, 620, 900] {
+                    vcx.update(|_window, app| {
+                        view.update(app, |v, cx| {
+                            v.set_side_panel_width_for_test(width as f32, cx)
                         });
-                        redraw(vcx);
-                        assert!(check(vcx, &format!("panel {width}")) >= 4);
-                    }
-                } else {
-                    assert!(check(vcx, "instead of the terminal") >= 4);
+                    });
+                    redraw(vcx);
+                    assert!(check(vcx, &format!("panel {width}")) >= 4);
                 }
                 click(vcx, "monitor.side.expand");
                 redraw(vcx);
@@ -1670,75 +1644,33 @@ async fn the_process_headings_are_never_cut_even_with_the_sort_arrow(cx: &mut Te
 }
 
 /// Interactive resource charts (Y-axis, Now/Peak/Avg stats, 1m/5m/15m windows, None gaps,
-/// hover crosshair + tooltip) and bottom-bar live telemetry pill visibility/folding/polling
+/// hover crosshair + tooltip) and bottom-bar live telemetry pill visibility and polling
 /// gates (R8).
 #[gpui::test]
 async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestAppContext) {
-    // Start narrow -> medium -> wide so each telemetry pill breakpoint is verified cleanly
-    // before wider-only selectors have ever been drawn into either GPUI frame buffer.
-    let (view, vcx) = monitor_window(
-        cx,
-        size(px(560.0), px(640.0)),
-        Locale::English,
-        Zoom::Regular,
-    );
+    let (view, vcx) = monitor_window(cx, size(px(1440.0), px(900.0)), Locale::English);
     let local = local_tab(vcx, &view);
 
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
             let st = v.monitor_state_mut_for_test(local);
-            let mut s1 = snapshot(100_000);
+            let now = shellune_core::monitor::now_unix_ms();
+            let mut s1 = snapshot(now - 350_000);
             s1.cpu_percent = Some(22.0);
-            let mut s2 = snapshot(200_000);
+            let mut s2 = snapshot(now - 250_000);
             s2.cpu_percent = Some(48.0);
-            let mut s3 = snapshot(450_000);
+            let mut s3 = snapshot(now);
             s3.cpu_percent = Some(82.5);
             st.apply_resource_snapshot(s1);
-            st.sampler.record_gap(150_000);
+            st.sampler.record_gap(now - 300_000);
             st.apply_resource_snapshot(s2);
             st.apply_resource_snapshot(s3);
             cx.notify();
         });
     });
     redraw(vcx);
-    assert!(
-        !vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()),
-        "hidden telemetry pill on narrow viewport must not activate background polling"
-    );
-    assert!(
-        vcx.debug_bounds("terminal.bar.telemetry_pill").is_none(),
-        "narrow width hides the telemetry pill to protect core controls"
-    );
-    assert_eq!(
-        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
-        None,
-        "hidden telemetry pill schedules no background polling timer"
-    );
-
-    // Medium width shows CPU/MEM pill while folding secondary network rates, and restarts
-    // background polling automatically once the pill fits again.
-    vcx.simulate_resize(size(px(760.0), px(720.0)));
-    vcx.run_until_parked();
-    redraw(vcx);
     vcx.run_until_parked();
     assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
-    assert!(vcx.debug_bounds("terminal.bar.telemetry_pill").is_some());
-    assert!(
-        vcx.debug_bounds("terminal.bar.telemetry_pill.net")
-            .is_none(),
-        "medium width folds network rate out of the telemetry pill"
-    );
-    assert_eq!(
-        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
-        Some(local),
-        "widening from narrow to medium restarts background telemetry polling"
-    );
-
-    // Wide width displays full CPU/MEM/NET telemetry pill with polling active.
-    vcx.simulate_resize(size(px(1440.0), px(900.0)));
-    vcx.run_until_parked();
-    redraw(vcx);
-    vcx.run_until_parked();
     assert!(
         vcx.debug_bounds("terminal.bar.telemetry_pill").is_some(),
         "telemetry pill renders in the unified bottom bar when Monitor is closed"
@@ -1752,31 +1684,6 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
         vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
         Some(local),
         "wide terminal keeps background telemetry polling active"
-    );
-
-    // Shrinking back to narrow stops background polling immediately; widening again restarts it.
-    vcx.simulate_resize(size(px(560.0), px(640.0)));
-    vcx.run_until_parked();
-    redraw(vcx);
-    vcx.run_until_parked();
-    assert!(
-        !vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()),
-        "shrinking back to narrow hides the telemetry pill again"
-    );
-    assert_eq!(
-        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
-        None,
-        "shrinking back to narrow stops background telemetry polling"
-    );
-    vcx.simulate_resize(size(px(1440.0), px(900.0)));
-    vcx.run_until_parked();
-    redraw(vcx);
-    vcx.run_until_parked();
-    assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
-    assert_eq!(
-        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
-        Some(local),
-        "widening back from narrow restarts background telemetry polling"
     );
 
     // Serial tabs never activate the telemetry pill or background polling.
@@ -1957,12 +1864,7 @@ async fn extended_monitor_views_per_core_disk_io_tree_ports_containers_services_
         ServiceState, SocketProtocol, SystemServiceEntry, SystemServiceOverview,
     };
 
-    let (view, vcx) = monitor_window(
-        cx,
-        size(px(1440.0), px(900.0)),
-        Locale::English,
-        Zoom::Regular,
-    );
+    let (view, vcx) = monitor_window(cx, size(px(1440.0), px(900.0)), Locale::English);
     let id = local_tab(vcx, &view);
     toggle_monitor_from_bar(vcx);
 
@@ -2240,24 +2142,17 @@ async fn extended_monitor_views_per_core_disk_io_tree_ports_containers_services_
 }
 
 /// Cross-module R10 linkage: Monitor -> Ask AI attaches structured @monitor chip without
-/// auto-sending (keeping Monitor visible on wide screens and background-polling on narrow
-/// screens); Disk mount -> Open in SFTP opens SFTP at that remote path; SSH Container &
+/// auto-sending and keeps Monitor visible. Disk mount -> Open in SFTP opens the remote
+/// path. SSH Container &
 /// Listening Port -> Forward Port prefills Forwards drawer (hidden on local sessions).
 #[gpui::test]
-async fn cross_module_linkage_ai_keepalive_sftp_mount_and_ssh_port_forwarding(
-    cx: &mut TestAppContext,
-) {
+async fn cross_module_linkage_ai_sftp_mount_and_ssh_port_forwarding(cx: &mut TestAppContext) {
     use shellune_core::monitor::{
         ContainerEngine, ContainerInfo, ContainerOverview, ContainerPrivilege, NetworkPortEntry,
         SocketProtocol,
     };
 
-    let (view, vcx) = monitor_window(
-        cx,
-        size(px(1440.0), px(900.0)),
-        Locale::English,
-        Zoom::Regular,
-    );
+    let (view, vcx) = monitor_window(cx, size(px(1440.0), px(900.0)), Locale::English);
     let ssh = live_remote(vcx, &view);
     vcx.update(|_w, app| {
         view.update(app, |v, _| v.set_monitor_ssh_connected_for_test());
@@ -2343,7 +2238,7 @@ async fn cross_module_linkage_ai_keepalive_sftp_mount_and_ssh_port_forwarding(
     );
 
     // Close AI so Monitor + SFTP test is clean.
-    click(vcx, "session.sidebar");
+    click(vcx, "session.sidebar.ai");
     redraw(vcx);
 
     // 2) Disk mount -> Open in SFTP opens SFTP directly at `/var`.
@@ -2451,34 +2346,8 @@ async fn cross_module_linkage_ai_keepalive_sftp_mount_and_ssh_port_forwarding(
     click(vcx, "drawer.close");
     redraw(vcx);
 
-    // 5) Narrow screen Monitor -> Ask AI keeps background sampling active even with pill off.
-    vcx.simulate_resize(size(px(780.0), px(720.0)));
-    vcx.run_until_parked();
-    vcx.update(|_w, app| {
-        view.update(app, |v, cx| v.set_monitor_status_pill_for_test(false, cx));
-    });
-    redraw(vcx);
-    click(vcx, "monitor.diagnose_ai");
-    redraw(vcx);
-    assert!(
-        vcx.update(|_w, app| view
-            .read(app)
-            .monitor_background_keepalive_active_for_test()),
-        "narrow screen Monitor -> Ask AI keeps background sampling alive"
-    );
-    assert_eq!(
-        vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
-        Some(ssh),
-        "poll timer remains active while reading AI on narrow screen"
-    );
-
-    // 6) Local session in a clean window never renders SSH-only Open in SFTP or Forward Port.
-    let (local_view, lvcx) = monitor_window(
-        cx,
-        size(px(1440.0), px(900.0)),
-        Locale::English,
-        Zoom::Regular,
-    );
+    // 5) Local session in a clean window never renders SSH-only Open in SFTP or Forward Port.
+    let (local_view, lvcx) = monitor_window(cx, size(px(1440.0), px(900.0)), Locale::English);
     let local = local_tab(lvcx, &local_view);
     toggle_monitor_from_bar(lvcx);
     lvcx.update(|_w, app| {
@@ -2542,8 +2411,8 @@ async fn cross_module_linkage_ai_keepalive_sftp_mount_and_ssh_port_forwarding(
 }
 
 /// R8: Monitor Services tab supports confirmed Start/Stop/Restart/Reload lifecycle
-/// actions with post-action refresh & permission diagnostics, and Containers collapses
-/// its narrow-dock header to <= 2 rows.
+/// actions with post-action refresh and permission diagnostics. Containers keeps
+/// its controls within the dock.
 #[gpui::test]
 async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_compact_containers_header(
     cx: &mut TestAppContext,
@@ -2554,14 +2423,13 @@ async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_comp
         SystemServiceEntry, SystemServiceOverview,
     };
 
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let id = local_tab(vcx, &view);
     toggle_monitor_from_bar(vcx);
 
-    // Seed Services + Containers state and switch to narrow dock width.
+    // Seed Services and Containers in the standard dock.
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
-            v.set_side_panel_width_for_test(1.0, cx);
             let st = v.monitor_state_mut_for_test(id);
             st.apply_services(MonitorModuleStatus::Available(SystemServiceOverview {
                 manager: ServiceManagerKind::Systemd,
@@ -2604,7 +2472,7 @@ async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_comp
         });
     });
 
-    // 1. Containers narrow-dock header fits cleanly in <= 2 non-wrapping rows.
+    // 1. Check the container controls and filter in the dock.
     click(vcx, "monitor.tab.containers");
     redraw(vcx);
     let header_bounds = bounds_of(vcx, "monitor.containers.header");
@@ -2616,7 +2484,7 @@ async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_comp
     );
     assert!(
         header_bounds.size.height <= px(104.0),
-        "compact Containers header must stay compact in narrow docks without crushing the filter: {header_bounds:?}"
+        "Containers header must leave room for the filter: {header_bounds:?}"
     );
 
     // 2. Services lifecycle action requires explicit confirmation, executes on confirm,
@@ -2696,7 +2564,7 @@ async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_comp
 async fn t6_terminal_bottom_bar_shows_active_tunnels_pill_and_opens_forwards_drawer(
     cx: &mut TestAppContext,
 ) {
-    let (view, vcx) = monitor_window(cx, design_window(), Locale::English, Zoom::Regular);
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
     let session = live_remote(vcx, &view);
     redraw(vcx);
     assert!(
@@ -2733,34 +2601,21 @@ async fn t6_terminal_bottom_bar_shows_active_tunnels_pill_and_opens_forwards_dra
     );
 }
 
-/// R1 & R8 (T6-A2 regression): Monitor Containers header fits cleanly inside a 300px SSH
-/// right-dock across EN/ZH and Regular/Comfortable zoom without clipping the sudo toggle
-/// or crushing the inline filter field below 96px.
+/// The SSH container header keeps its sudo toggle and filter usable in both languages.
 #[gpui::test]
-async fn t6_a2_monitor_containers_header_fits_narrow_300px_ssh_dock_across_locales_and_zoom(
-    cx: &mut TestAppContext,
-) {
+async fn the_ssh_container_controls_fit_the_dock_in_both_languages(cx: &mut TestAppContext) {
     use shellune_core::monitor::{
         ContainerEngine, ContainerInfo, ContainerOverview, ContainerPrivilege,
     };
 
-    let cases = [
-        (Locale::English, Zoom::Regular),
-        (Locale::English, Zoom::Comfortable),
-        (Locale::Chinese, Zoom::Regular),
-        (Locale::Chinese, Zoom::Comfortable),
-    ];
-
-    for (locale, zoom) in cases {
-        let (view, vcx) = monitor_window(cx, design_window(), locale, zoom);
+    for locale in [Locale::English, Locale::Chinese] {
+        let (view, vcx) = monitor_window(cx, design_window(), locale);
         let id = live_remote(vcx, &view);
         toggle_monitor_from_bar(vcx);
 
         vcx.update(|_window, app| {
             view.update(app, |v, cx| {
                 v.set_monitor_ssh_connected_for_test();
-                // Clamps to SIDE_PANEL_MIN_WIDTH (300px).
-                v.set_side_panel_width_for_test(1.0, cx);
                 let st = v.monitor_state_mut_for_test(id);
                 st.apply_containers(ContainerOverview {
                     engine: ContainerEngine::Docker,
@@ -2791,11 +2646,11 @@ async fn t6_a2_monitor_containers_header_fits_narrow_300px_ssh_dock_across_local
 
         assert!(
             podman.right() <= header.right() + px(1.0),
-            "({locale:?}, {zoom:?}): Podman chip must stay inside header right edge: podman={podman:?}, header={header:?}"
+            "{locale:?}: Podman chip must stay inside header right edge: podman={podman:?}, header={header:?}"
         );
         assert!(
             sudo.right() <= header.right() + px(1.0),
-            "({locale:?}, {zoom:?}): SSH sudo toggle must not clip past narrow right dock: sudo={sudo:?}, header={header:?}"
+            "{locale:?}: SSH sudo toggle must stay inside the dock: sudo={sudo:?}, header={header:?}"
         );
         for sel in [
             "monitor.containers.sub.containers",
@@ -2806,12 +2661,720 @@ async fn t6_a2_monitor_containers_header_fits_narrow_300px_ssh_dock_across_local
             let tab_bounds = bounds_of(vcx, sel);
             assert!(
                 tab_bounds.right() <= header.right() + px(1.0),
-                "({locale:?}, {zoom:?}): sub-tab {sel} must not overflow header: tab={tab_bounds:?}, header={header:?}"
+                "{locale:?}: sub-tab {sel} must not overflow header: tab={tab_bounds:?}, header={header:?}"
             );
         }
         assert!(
             filter.size.width >= px(96.0) && filter.right() <= header.right() + px(1.0),
-            "({locale:?}, {zoom:?}): Containers filter must stay usable (>=96px) and inside header: filter={filter:?}, header={header:?}"
+            "{locale:?}: Containers filter must stay usable (>=96px) and inside header: filter={filter:?}, header={header:?}"
         );
     }
+}
+
+#[gpui::test]
+async fn monitoring_paused_before_the_first_sample_has_a_one_shot_refresh(cx: &mut TestAppContext) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::Chinese);
+    let id = local_tab(vcx, &view);
+    toggle_monitor_from_bar(vcx);
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .apply_resource_snapshot(snapshot(1_000));
+            cx.notify();
+        })
+    });
+    redraw(vcx);
+    click(vcx, "monitor.pause");
+    click(vcx, "monitor.tab.processes");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.paused.empty").is_some());
+    assert_eq!(
+        vcx.update(|_, app| view
+            .read(app)
+            .monitor_state_for_test(id)
+            .and_then(|state| state.sampled_at_ms(MonitorTab::Processes))),
+        None,
+    );
+    assert!(
+        vcx.debug_bounds("monitor.header.updated").is_none(),
+        "a resource sample cannot make a never-sampled process tab look current"
+    );
+    let before = probes(vcx, &view);
+    click(vcx, "monitor.refresh");
+    redraw(vcx);
+    assert_eq!(probes(vcx, &view), before + 1);
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let state = v.monitor_state_mut_for_test(id);
+            assert!(
+                state.paused,
+                "one-shot refresh does not change auto-sampling"
+            );
+            state.apply_processes(Vec::new());
+            cx.notify();
+        })
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.empty").is_some());
+    assert!(vcx.debug_bounds("monitor.paused.empty").is_none());
+    assert!(vcx.debug_bounds("monitor.header.updated").is_some());
+    click(vcx, "monitor.interval");
+    redraw(vcx);
+    click(vcx, "monitor.interval.option.60");
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).monitor_prefs_for_test().interval_secs()),
+        60
+    );
+    assert_eq!(probes(vcx, &view), before + 1);
+    click(vcx, "monitor.pause");
+    assert!(probes(vcx, &view) > before + 1);
+}
+
+#[gpui::test]
+async fn disk_pressure_shortcut_selects_the_fullest_other_mount_and_its_own_trend(
+    cx: &mut TestAppContext,
+) {
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let id = local_tab(vcx, &view);
+    toggle_monitor_from_bar(vcx);
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let state = v.monitor_state_mut_for_test(id);
+            for (at, usage) in [(1_000, 90.), (4_000, 97.)] {
+                let mut shot = snapshot(at);
+                for (mount, pct) in [("/var", 87.), ("/backups", usage)] {
+                    shot.disks.push(DiskMountUsage {
+                        filesystem: "/dev/sdb".into(),
+                        mount_point: mount.into(),
+                        total_bytes: 1000,
+                        used_bytes: (10. * pct) as u64,
+                        available_bytes: 1000 - (10. * pct) as u64,
+                        usage_percent: pct,
+                    });
+                }
+                state.apply_resource_snapshot(shot);
+            }
+            cx.notify();
+        })
+    });
+    redraw(vcx);
+    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.disk.other_high");
+    click(vcx, "monitor.disk.other_high");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let state = view.read(app).monitor_state_for_test(id).expect("monitor");
+        assert_eq!(state.selected_disk_mount.as_deref(), Some("/backups"));
+        assert_eq!(
+            state.selected_disk_series(),
+            [(1_000, Some(90.)), (4_000, Some(97.))]
+        );
+        assert!(state.open_dropdown.is_none());
+    });
+}
+
+#[gpui::test]
+async fn host_diagnosis_uses_unfiltered_recent_cpu_leaders_and_omits_old_samples(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::copy::monitor_ux::monitor_ux_for;
+    use crate::app::monitor::ProcessFilterPreset;
+
+    for recent in [true, false] {
+        let (view, vcx) = monitor_window(cx, size(px(1440.0), px(900.0)), Locale::English);
+        let id = local_tab(vcx, &view);
+        toggle_monitor_from_bar(vcx);
+        let now = shellune_core::monitor::now_unix_ms();
+        let captured = if recent { now } else { now - 300_000 };
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let st = v.monitor_state_mut_for_test(id);
+                st.apply_resource_snapshot(snapshot(captured));
+                let mut leader = process(99, "worker", Some(90.0));
+                leader.command_line = "worker --token sk-secret1234567890abcdef".to_owned();
+                st.apply_processes(vec![process(1, "idle", Some(0.5)), leader]);
+                st.process_filter = "idle".to_owned();
+                st.process_filter_preset = ProcessFilterPreset::Running;
+                st.toggle_process_sort(ProcessSortKey::Pid);
+                assert!(st.filtered_processes().is_empty());
+                cx.notify();
+            });
+        });
+        redraw(vcx);
+        click(vcx, "monitor.diagnose_ai");
+        redraw(vcx);
+        let chips = vcx.update(|_, app| view.read(app).monitor_ai_context_chips_for_test());
+        let [shellune_ai::ContextChip::Monitor(chip)] = chips.as_slice() else {
+            panic!("expected one diagnostic attachment");
+        };
+        assert!(!chip.unredacted);
+        assert_eq!(chip.captured_at_ms, Some(captured));
+        assert!(!chip.summary.contains("sk-secret1234567890abcdef"));
+        assert_eq!(chip.summary.contains("PID 99 worker"), recent);
+        if recent {
+            assert!(
+                chip.summary.find("PID 99 worker").expect("leader")
+                    < chip.summary.find("PID 1 idle").expect("remaining process")
+            );
+        }
+        let ux = monitor_ux_for(Locale::English);
+        let expected = if recent {
+            ux.diagnose_host_prompt
+        } else {
+            ux.diagnose_metrics_prompt
+        };
+        assert_eq!(
+            vcx.update(|_, app| view.read(app).ai_prompt_text_for_test(app))
+                .as_deref(),
+            Some(expected)
+        );
+        close_test_windows(cx);
+    }
+}
+
+#[gpui::test]
+async fn process_facts_stay_on_one_line_and_an_empty_filter_can_be_cleared(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::monitor::ProcessFilterPreset;
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let id = local_tab(vcx, &view);
+    toggle_monitor_from_bar(vcx);
+    seed_monitor(vcx, &view, id, 3);
+    click(vcx, "monitor.tab.processes");
+    click(vcx, "monitor.process.3");
+    redraw(vcx);
+    let caption = vcx.update(|_, app| view.read(app).metrics_for_test().caption_size());
+    for expand in [false, true] {
+        if expand {
+            click(vcx, "monitor.side.expand");
+            redraw(vcx);
+        }
+        let details = bounds_of(vcx, "monitor.process.details");
+        let elapsed = bounds_of(vcx, "monitor.process.fact.3");
+        assert!(
+            elapsed.size.height <= caption * 2.0 && elapsed.size.width > caption * 2.0,
+            "the elapsed time is a horizontal value, full screen {expand}: {elapsed:?}"
+        );
+        assert!(elapsed.left() >= details.left() && elapsed.right() <= details.right() + px(1.0));
+    }
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.monitor_set_filter_texts_for_test("missing-name", "", cx);
+            v.monitor_state_mut_for_test(id).process_filter_preset = ProcessFilterPreset::HighCpu;
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.process.3").is_none());
+    click(vcx, "monitor.processes.clear_filters");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.process.3").is_some());
+    assert!(
+        vcx.debug_bounds("monitor.processes.clear_filters")
+            .is_none()
+    );
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        assert!(v.monitor_filter_texts_for_test(app).0.is_empty());
+        assert!(
+            !v.monitor_state_for_test(id)
+                .expect("state")
+                .process_filter_active()
+        );
+    });
+}
+
+#[gpui::test]
+async fn process_confirmation_rechecks_the_pid_and_command_before_dispatch(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::monitor::ProcessSignal;
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    toggle_monitor_from_bar(vcx);
+    click(vcx, "monitor.tab.processes");
+    let mut different_command = process(4242, "worker", Some(3.0));
+    different_command.command_line = "/usr/bin/worker --other-job".to_owned();
+    let mut different_user = process(4242, "worker", Some(3.0));
+    different_user.user = "another-owner".to_owned();
+    for updates in [
+        vec![vec![]],
+        vec![vec![different_command]],
+        vec![vec![different_user]],
+        vec![vec![], vec![process(4242, "worker", Some(6.0))]],
+    ] {
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.set_monitor_ssh_connected_for_test();
+                let state = v.monitor_state_mut_for_test(id);
+                let proc = process(4242, "worker", Some(1.0));
+                state.apply_processes(vec![proc.clone()]);
+                state.process_notice = None;
+                state.confirm_process(&proc, ProcessAction::Signal(ProcessSignal::Kill), false);
+                state.apply_processes(vec![process(4242, "worker", Some(2.0))]);
+                assert!(
+                    state.confirm_target_current(state.pending_confirm.as_ref().expect("pending"))
+                );
+                for sample in updates {
+                    state.apply_processes(sample);
+                }
+                assert!(
+                    !state.confirm_target_current(state.pending_confirm.as_ref().expect("pending"))
+                );
+                cx.notify();
+            });
+        });
+        redraw(vcx);
+        click(vcx, "monitor.confirm.proceed");
+        redraw(vcx);
+        vcx.update(|_, app| {
+            let v = view.read(app);
+            let state = v.monitor_state_for_test(id).expect("state");
+            assert!(state.pending_confirm.is_none());
+            assert_eq!(
+                state.process_notice.as_ref().map(|(tone, _)| *tone),
+                Some(crate::app::theme::Tone::Warning)
+            );
+            assert_eq!(v.monitor_process_action_count_for_test(), 0);
+        });
+    }
+}
+
+#[gpui::test]
+async fn ipv6_binds_copy_with_brackets_and_keep_udp_read_only(cx: &mut TestAppContext) {
+    use shellune_core::monitor::{MonitorModuleStatus, NetworkPortEntry, SocketProtocol};
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::Chinese);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    toggle_monitor_from_bar(vcx);
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_monitor_ssh_connected_for_test();
+            let st = v.monitor_state_mut_for_test(id);
+            st.apply_ports(MonitorModuleStatus::Available(vec![NetworkPortEntry {
+                protocol: SocketProtocol::Udp6,
+                local_address: "::".into(),
+                local_port: 443,
+                peer_address: None,
+                peer_port: None,
+                state: "UNCONN".into(),
+                pid: None,
+                process_name: None,
+            }]));
+            cx.notify();
+        });
+    });
+    click(vcx, "monitor.tab.ports");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.port.forward.0").is_none());
+    click(vcx, "monitor.port.copy.0");
+    assert_eq!(
+        vcx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text())),
+        Some("[::]:443".into())
+    );
+}
+
+#[gpui::test]
+async fn container_actions_follow_the_id_and_clear_when_the_target_changes(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::monitor::{
+        ContainerEngine, ContainerEnginePreference, ContainerInfo, ContainerOverview,
+        ContainerPrivilege, ContainerRuntimeDetails, MonitorModuleStatus,
+    };
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    toggle_monitor_from_bar(vcx);
+    let container = |id: &str, name: &str| ContainerInfo {
+        id: id.into(),
+        name: name.into(),
+        image: "demo:1".into(),
+        state: "running".into(),
+        status: "Up".into(),
+        ports: String::new(),
+        created: "1h ago".into(),
+    };
+    let mut overview = ContainerOverview {
+        engine: ContainerEngine::Docker,
+        privilege: ContainerPrivilege::CurrentUser,
+        containers: vec![
+            container("abcd11223344", "web"),
+            container("efab55667788", "worker"),
+        ],
+        images: vec![],
+        networks: vec![],
+        volumes: vec![],
+    };
+    let runtime = ContainerRuntimeDetails {
+        stats: MonitorModuleStatus::Available(vec![]),
+        ..Default::default()
+    };
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_monitor_ssh_connected_for_test();
+            let st = v.monitor_state_mut_for_test(id);
+            st.apply_containers_with_runtime((overview.clone(), runtime.clone()));
+            st.paused = true;
+            cx.notify();
+        });
+    });
+    click(vcx, "monitor.tab.containers");
+    redraw(vcx);
+    let before = probes(vcx, &view);
+    assert!(vcx.debug_bounds("monitor.ctr.remove").is_none());
+    click(vcx, "monitor.ctr.manage.abcd11223344");
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("monitor.ctr.actions.abcd11223344")
+            .is_some()
+    );
+    assert!(vcx.debug_bounds("monitor.ctr.forcestop").is_some());
+    overview.containers.reverse();
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .apply_containers_with_runtime((overview.clone(), runtime.clone()));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    assert!(
+        vcx.debug_bounds("monitor.ctr.actions.efab55667788")
+            .is_none()
+    );
+    assert!(
+        vcx.debug_bounds("monitor.ctr.actions.abcd11223344")
+            .is_some()
+    );
+    scroll_wholly_into_view(vcx, "monitor.containers.list", "monitor.ctr.remove");
+    click(vcx, "monitor.ctr.remove");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    click(vcx, "monitor.containers.engine.podman");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_none());
+    assert!(vcx.debug_bounds("monitor.ctr.card.abcd11223344").is_none());
+    assert!(vcx.debug_bounds("monitor.paused.empty").is_some());
+    assert!(vcx.debug_bounds("monitor.header.updated").is_none());
+    vcx.update(|_, app| {
+        let v = view.read(app);
+        let st = v.monitor_state_for_test(id).expect("state");
+        assert_eq!(st.engine_pref, ContainerEnginePreference::Podman);
+        assert!(st.container_actions_for.is_none());
+        assert!(st.container_overview.is_none());
+        assert!(st.container_runtime.stats.data().is_none());
+        assert!(st.pending_confirm.is_none());
+        assert!(!st.container_action_busy);
+    });
+    assert_eq!(
+        probes(vcx, &view),
+        before,
+        "switching engine respects pause"
+    );
+}
+
+#[gpui::test]
+async fn the_target_and_long_command_confirmations_fit_a_shared_dock(cx: &mut TestAppContext) {
+    use crate::app::workbench::RightDockLayout;
+    use shellune_core::monitor::ProcessSignal;
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
+    vcx.run_until_parked();
+    vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+    vcx.run_until_parked();
+    redraw(vcx);
+    // The desktop opens the two panels stacked. Select the shared-column
+    // arrangement through the same header action used in a real window.
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::Stacked
+    );
+    click(vcx, "right_dock.layout.toggle");
+    redraw(vcx);
+    assert_eq!(
+        vcx.update(|_, app| view.read(app).right_dock_layout_for_test()),
+        RightDockLayout::SingleTabbed
+    );
+    assert!(vcx.debug_bounds("right_dock.tabs").is_some());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_monitor_ssh_connected_for_test();
+            let st = v.monitor_state_mut_for_test(id);
+            st.select_tab(MonitorTab::Processes);
+            let mut entry = process(1, "service-manager", Some(4.0));
+            entry
+                .command_line
+                .push_str(&" --verbose-argument=1234567890".repeat(80));
+            st.apply_processes(vec![entry.clone()]);
+            st.confirm_process(&entry, ProcessAction::Signal(ProcessSignal::Kill), true);
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    let panel = bounds_of(vcx, "monitor.side_panel");
+    let target = bounds_of(vcx, "monitor.header.target");
+    let cancel = bounds_of(vcx, "monitor.confirm.cancel");
+    let proceed = bounds_of(vcx, "monitor.confirm.proceed");
+    assert!(target.size.width > px(24.0) && target.right() <= panel.right());
+    assert!(cancel.left() >= panel.left() && proceed.right() <= panel.right());
+    assert!(
+        cancel.bottom() <= panel.bottom() && proceed.bottom() <= panel.bottom(),
+        "a long confirmation must leave both controls reachable: {cancel:?} {proceed:?} {panel:?}"
+    );
+    assert!(vcx.debug_bounds("monitor.confirm.sensitive").is_some());
+    click(vcx, "monitor.confirm.cancel");
+    assert!(!vcx.update(|_, app| view.read(app).monitor_pending_confirm_for_test(id)));
+}
+
+#[gpui::test]
+async fn capped_services_can_be_filtered_and_privilege_changes_cancel_confirmation(
+    cx: &mut TestAppContext,
+) {
+    use crate::app::monitor::MAX_PROCESS_ROWS;
+    use shellune_core::monitor::{
+        MonitorModuleStatus, ServiceManagerKind, ServiceState, SystemServiceEntry,
+        SystemServiceOverview,
+    };
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    toggle_monitor_from_bar(vcx);
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_monitor_ssh_connected_for_test();
+            let state = v.monitor_state_mut_for_test(id);
+            state.apply_services(MonitorModuleStatus::Available(SystemServiceOverview {
+                manager: ServiceManagerKind::Systemd,
+                services: (0..=MAX_PROCESS_ROWS)
+                    .map(|index| SystemServiceEntry {
+                        name: format!("service-{index}.service"),
+                        state: if index == MAX_PROCESS_ROWS {
+                            ServiceState::Failed
+                        } else {
+                            ServiceState::Active
+                        },
+                        sub_state: String::new(),
+                        load_state: None,
+                        description: String::new(),
+                        pid: None,
+                    })
+                    .collect(),
+            }));
+            cx.notify();
+        });
+    });
+    click(vcx, "monitor.tab.services");
+    redraw(vcx);
+    let row = bounds_of(vcx, "monitor.service.0");
+    let identity = bounds_of(vcx, "monitor.service.identity.0");
+    let actions = bounds_of(vcx, "monitor.service.actions.0");
+    assert!(identity.bottom() <= actions.top() + px(1.0));
+    assert!(actions.right() <= row.right() + px(1.0) && actions.bottom() <= row.bottom() + px(1.0));
+    assert!(vcx.debug_bounds("monitor.services.cap").is_some());
+    click(vcx, "monitor.services.filter.failed");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.services.cap").is_none());
+    assert!(vcx.debug_bounds("monitor.service.1").is_none());
+    click(vcx, "monitor.service.start.0");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    click(vcx, "monitor.services.priv.sudo");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_none());
+    click(vcx, "monitor.service.start.0");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm.privilege").is_some());
+    click(vcx, "monitor.confirm.cancel");
+    assert!(vcx.update(|_, app| {
+        view.read(app)
+            .monitor_service_action_log_for_test()
+            .is_empty()
+    }));
+}
+
+#[gpui::test]
+async fn only_current_reported_metrics_appear_on_the_terminal_bar(cx: &mut TestAppContext) {
+    use crate::app::monitor::MonitorFailure;
+    let (view, cx) = monitor_window(cx, design_window(), Locale::English);
+    let id = local_tab(cx, &view);
+    let now = shellune_core::monitor::now_unix_ms();
+    let change = |cx: &mut VisualTestContext,
+                  edit: &dyn Fn(&mut crate::app::monitor::SessionMonitorState)| {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                edit(view.monitor_state_mut_for_test(id));
+                cx.notify();
+            })
+        });
+        redraw(cx);
+    };
+    let cpu = "terminal.bar.cpu";
+    let mem = "terminal.bar.memory";
+    let net = "terminal.bar.telemetry_pill.net";
+    change(cx, &|s| {
+        let mut sample = snapshot(now);
+        sample.cpu_percent = None;
+        sample.net[0].rx_bytes_per_sec = None;
+        s.apply_resource_snapshot(sample);
+    });
+    assert!(cx.debug_bounds(cpu).is_none());
+    assert!(cx.debug_bounds(net).is_none());
+    assert!(cx.debug_bounds(mem).is_some());
+    change(cx, &|s| {
+        let mut sample = snapshot(now);
+        let mut idle = sample.net[0].clone();
+        idle.name = "en1".to_owned();
+        idle.rx_bytes_per_sec = None;
+        sample.net.push(idle);
+        s.apply_resource_snapshot(sample);
+        s.selected_net_iface = Some("en1".into());
+    });
+    assert!(cx.debug_bounds(cpu).is_some());
+    assert!(cx.debug_bounds(net).is_none());
+    change(cx, &|s| s.selected_net_iface = Some("en0".into()));
+    assert!(
+        cx.debug_bounds(net).is_some(),
+        "a download alone is real traffic"
+    );
+    change(cx, &|s| s.toggle_paused());
+    assert!(cx.debug_bounds("terminal.bar.paused").is_some());
+    assert!(cx.debug_bounds(cpu).is_none());
+    change(cx, &|s| {
+        s.toggle_paused();
+        s.apply_failure_for_tab(
+            MonitorTab::Resources,
+            MonitorFailure::Transient("timeout".into()),
+            now,
+        );
+    });
+    assert!(cx.debug_bounds("terminal.bar.retrying").is_some());
+    assert!(cx.debug_bounds(mem).is_none());
+    change(cx, &|s| s.apply_resource_snapshot(snapshot(now - 180_000)));
+    assert!(cx.debug_bounds("terminal.bar.stale").is_some());
+    assert!(cx.debug_bounds(net).is_none());
+    change(cx, &|s| s.begin_restart(now));
+    assert!(cx.debug_bounds("terminal.bar.telemetry_pill").is_none());
+    assert!(cx.debug_bounds("session.monitor").is_some());
+    change(cx, &|s| s.apply_resource_snapshot(snapshot(now)));
+    assert!(cx.debug_bounds("terminal.bar.stale").is_none());
+    assert!(cx.debug_bounds(cpu).is_some());
+}
+
+#[gpui::test]
+async fn port_search_and_paging_keep_the_same_socket_between_surfaces(cx: &mut TestAppContext) {
+    use crate::app::monitor::PortScope;
+    use shellune_core::monitor::{MonitorModuleStatus, NetworkPortEntry, SocketProtocol};
+
+    let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let id = live_remote(vcx, &view);
+    show_remote_terminal(vcx, &view, id);
+    toggle_monitor_from_bar(vcx);
+    let ports = (0..4096)
+        .map(|n| NetworkPortEntry {
+            protocol: if n % 2 == 0 {
+                SocketProtocol::Tcp
+            } else {
+                SocketProtocol::Udp6
+            },
+            local_address: if n % 2 == 0 {
+                "127.0.0.1".into()
+            } else {
+                "::".into()
+            },
+            local_port: 10000 + n,
+            peer_address: None,
+            peer_port: None,
+            state: if n % 2 == 0 {
+                "LISTEN".into()
+            } else {
+                "UNCONN".into()
+            },
+            pid: Some(u32::from(n) + 25000),
+            process_name: Some("worker".into()),
+        })
+        .collect();
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_monitor_ssh_connected_for_test();
+            let st = v.monitor_state_mut_for_test(id);
+            st.apply_ports(MonitorModuleStatus::Available(ports));
+            st.paused = true;
+            cx.notify();
+        });
+    });
+    click(vcx, "monitor.tab.ports");
+    redraw(vcx);
+    let list_width = bounds_of(vcx, "monitor.ports.list").size.width;
+    assert_eq!(bounds_of(vcx, "monitor.port.0").size.width, list_width);
+    assert_eq!(bounds_of(vcx, "monitor.port.1").size.width, list_width);
+    assert!(vcx.debug_bounds("monitor.port.copy.0").is_some());
+    assert!(vcx.debug_bounds("monitor.port.copy.4095").is_none());
+    assert!(vcx.debug_bounds("monitor.port.forward.0").is_some());
+    assert!(vcx.debug_bounds("monitor.port.forward.1").is_none());
+
+    click(vcx, "monitor.ports.scope.all");
+    press_key(vcx, "end");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.port.copy.4095").is_some());
+    assert!(vcx.debug_bounds("monitor.port.copy.0").is_none());
+    click(vcx, "monitor.port.copy.4095");
+    assert_eq!(
+        vcx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text())),
+        Some("[::]:14095".into())
+    );
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.port.copy.4095").is_some());
+    assert_eq!(
+        bounds_of(vcx, "monitor.port.4095").size.width,
+        bounds_of(vcx, "monitor.ports.list").size.width
+    );
+    click(vcx, "monitor.fullscreen.dock");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.port.copy.4095").is_some());
+
+    click(vcx, "monitor.ports.scope.udp");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.port.copy.0").is_some());
+    assert!(vcx.debug_bounds("monitor.port.forward.0").is_none());
+    press_key(
+        vcx,
+        &format!("{}-f", Platform::current().keystroke_modifier()),
+    );
+    vcx.simulate_input("WORKER 29095 :14095");
+    vcx.run_until_parked();
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let st = view
+            .read(app)
+            .monitor_state_for_test(id)
+            .expect("monitor state");
+        assert_eq!(st.port_list.len(), 1);
+        assert_eq!(st.port_at(0).expect("last UDP port").local_port, 14095);
+    });
+    click(vcx, "monitor.ports.scope.tcp");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.port.copy.0").is_none());
+    click(vcx, "monitor.ports.reset");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let st = view
+            .read(app)
+            .monitor_state_for_test(id)
+            .expect("monitor state");
+        assert_eq!(st.port_list.len(), 4096);
+        assert_eq!(st.port_list.count(PortScope::Tcp), 2048);
+        assert_eq!(st.port_list.scope(), PortScope::All);
+        assert_eq!(st.port_list.query(), "");
+    });
+    assert!(vcx.debug_bounds("monitor.port.forward.0").is_some());
 }

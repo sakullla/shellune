@@ -10,6 +10,7 @@
 //! not an installer.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -158,7 +159,9 @@ impl BlockFilter {
         }
     }
 
-    const fn matches(self, status: BlockStatus) -> bool {
+    /// Whether a command with this status belongs to the selected filter.
+    #[must_use]
+    pub const fn matches(self, status: BlockStatus) -> bool {
         match self {
             Self::All => true,
             Self::Running => matches!(status, BlockStatus::Running),
@@ -1223,6 +1226,9 @@ impl OpenBlock {
 #[derive(Debug, Default)]
 pub(crate) struct BlockBook {
     finished: Vec<CommandBlock>,
+    // Kept separately from the copyable command/output snapshot. A stable
+    // position is meaningful only in the terminal that owns the block.
+    positions: HashMap<CommandBlockId, GridAnchor>,
     finished_bytes: usize,
     open: Option<OpenBlock>,
     next_id: u64,
@@ -1327,8 +1333,19 @@ impl BlockBook {
         self.open.as_ref().and_then(|open| open.output_at)
     }
 
-    /// Moves the running block's marks after a resize moved the rows under them.
+    pub(crate) fn command_anchor(&self, id: CommandBlockId) -> Option<GridAnchor> {
+        self.positions.get(&id).copied().or_else(|| {
+            self.listed_open()
+                .filter(|open| open.id == id)
+                .and_then(|open| open.input_at.or(open.output_at))
+        })
+    }
+
+    /// Move both running and finished command marks when a resize reflows rows.
     pub(crate) fn remap_anchors(&mut self, map: impl Fn(i64, usize) -> (i64, usize)) {
+        for anchor in self.positions.values_mut() {
+            (anchor.stable, anchor.column) = map(anchor.stable, anchor.column);
+        }
         let Some(open) = self.open.as_mut() else {
             return;
         };
@@ -1429,7 +1446,7 @@ impl BlockBook {
             && !(previous.phase == Phase::Input && previous.command.is_empty())
         {
             // A new prompt without a command-end marker is not a successful command.
-            self.record(previous.close(BlockStatus::Unknown, None));
+            self.record_open(previous, BlockStatus::Unknown, None);
         }
         self.open = Some(OpenBlock::prompt(self.allocate(), cwd.map(str::to_owned)));
         self.changed();
@@ -1538,7 +1555,7 @@ impl BlockBook {
             ExitCodeField::Missing | ExitCodeField::Unreadable => BlockStatus::Unknown,
             ExitCodeField::Known(code) => BlockStatus::Exited(code),
         };
-        self.record(open.close(status, duration));
+        self.record_open(open, status, duration);
         true
     }
 
@@ -1742,6 +1759,13 @@ impl BlockBook {
         RerunCheck::Gone
     }
 
+    fn record_open(&mut self, open: OpenBlock, status: BlockStatus, duration: Option<Duration>) {
+        if let Some(anchor) = open.input_at.or(open.output_at) {
+            self.positions.insert(open.id, anchor);
+        }
+        self.record(open.close(status, duration));
+    }
+
     fn record(&mut self, block: CommandBlock) {
         self.changed();
         self.finished_bytes +=
@@ -1752,6 +1776,7 @@ impl BlockBook {
             || self.finished_bytes > MAX_FINISHED_BLOCK_BYTES
         {
             let old = &self.finished[remove];
+            self.positions.remove(&old.id);
             self.finished_bytes -=
                 old.command.len() + old.output.len() + old.cwd.as_ref().map_or(0, String::len);
             remove += 1;
@@ -1768,7 +1793,7 @@ impl BlockBook {
         if open.phase == Phase::Prompt && open.command.is_empty() {
             return;
         }
-        self.record(open.close(status, duration));
+        self.record_open(open, status, duration);
     }
 
     fn ensure_open(&mut self, cwd: Option<&str>) -> &mut OpenBlock {
@@ -2081,6 +2106,8 @@ mod tests {
         let before = book.generation();
         run(&mut book, "true", "", 0);
         assert!(book.get(first).is_none(), "the oldest block was evicted");
+        assert_eq!(book.command_anchor(first), None);
+        assert_eq!(book.positions.len(), book.finished.len());
         assert_ne!(
             book.generation(),
             before,

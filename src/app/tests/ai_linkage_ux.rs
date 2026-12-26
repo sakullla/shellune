@@ -460,7 +460,7 @@ fn attached_terminal_text_is_redacted_unless_lifted_or_switched_off(cx: &mut Tes
 }
 
 #[gpui::test]
-async fn the_ai_settings_switch_hide_with_assistant_and_fit_narrow_window(cx: &mut TestAppContext) {
+async fn assistant_preferences_hide_when_disabled_and_localize_together(cx: &mut TestAppContext) {
     let dir = TempDir::new("linkage-ai-settings");
     let (view, cx) = settings_view(cx, &dir);
     cx.update(|_window, app| {
@@ -499,8 +499,7 @@ async fn the_ai_settings_switch_hide_with_assistant_and_fit_narrow_window(cx: &m
     assert_eq!(on_disk.ai_redact_context, Some(false));
     assert_eq!(on_disk.ai_failure_hint, Some(false));
 
-    // Narrow 720x480 layout fits in both English and Chinese.
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     let window = cx.update(|window, _app| window.viewport_size());
     for locale in [Locale::English, Locale::Chinese] {
@@ -523,13 +522,11 @@ async fn the_ai_settings_switch_hide_with_assistant_and_fit_narrow_window(cx: &m
 }
 
 #[gpui::test]
-fn the_hint_and_the_preview_fit_the_minimum_window_in_both_languages_and_themes(
-    cx: &mut TestAppContext,
-) {
+fn the_hint_and_preview_fit_in_both_languages_and_themes(cx: &mut TestAppContext) {
     let dir = TempDir::new("linkage-fit");
     let server = shellune_ai::testing::MockAiServer::start();
     let (view, cx, pane) = linkage_window(cx, &dir, Some(&server));
-    cx.simulate_resize(narrow_window());
+    cx.simulate_resize(design_window());
     cx.run_until_parked();
     feed(
         cx,

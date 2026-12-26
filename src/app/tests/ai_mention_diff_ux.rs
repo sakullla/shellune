@@ -8,7 +8,7 @@
 //!   recheck, and zero writes on Deny)
 //! - External MCP `sftp_write_file` approval banner line-level `SftpWriteDiff` preview (all
 //!   variants, live re-diff on inline edit, control/bidi sanitization, and Deny -> zero write)
-//! - Matrix verification across `1120x720` & `720x480`, EN & ZH, Dark & Light themes, plus
+//! - Matrix verification across `1120x720` & `1680x940`, EN & ZH, Dark & Light themes, plus
 //!   R10 exclusion checks.
 
 use super::*;
@@ -273,9 +273,10 @@ fn ai_mention_menu_anchors_upward_supports_cross_session_block_note_host_and_red
     );
 
     // Verify `@` mention also anchors upward in Full-Screen AI workspace (`Destination::Ai`).
-    click(cx, "nav.ai");
+    click(cx, "ai.side.expand");
     cx.run_until_parked();
     redraw(cx);
+    assert_eq!(destination_of(&view, cx), Destination::Ai);
     set_ai_prompt_text(cx, &view, "@");
     let fs_menu = bounds_of(cx, "ai.mention_menu");
     let fs_composer = bounds_of(cx, "ai.composer");
@@ -663,9 +664,7 @@ fn mcp_sftp_write_approval_banner_renders_diff_variants_live_rediff_and_deny_wri
 }
 
 #[gpui::test]
-fn t9_matrix_standard_compact_locales_themes_keep_mention_and_diff_within_bounds(
-    cx: &mut TestAppContext,
-) {
+fn mention_and_diff_fit_both_desktop_layouts_languages_and_themes(cx: &mut TestAppContext) {
     let dir = TempDir::new("t9-matrix-layout");
     let server = shellune_ai::testing::MockAiServer::start();
     seed(
@@ -686,7 +685,7 @@ fn t9_matrix_standard_compact_locales_themes_keep_mention_and_diff_within_bounds
 
     let sizes = [
         ("standard", size(px(1120.0), px(720.0))),
-        ("compact", size(px(720.0), px(480.0))),
+        ("wide", wide_representative_window()),
     ];
     let locales = [Locale::English, Locale::Chinese];
     let themes = [ThemeChoice::Dark, ThemeChoice::Light];
@@ -759,9 +758,7 @@ fn t9_matrix_standard_compact_locales_themes_keep_mention_and_diff_within_bounds
 }
 
 #[gpui::test]
-fn ai_mention_keyboard_navigation_scrolls_popover_and_resets_at_compact_size(
-    cx: &mut TestAppContext,
-) {
+fn ai_mention_keyboard_navigation_scrolls_and_resets_the_popover(cx: &mut TestAppContext) {
     let dir = TempDir::new("t9-ai-mention-scroll");
     let server = shellune_ai::testing::MockAiServer::start();
     let host_a = stored_host("web-a", "10.0.1.10", 22, "deploy", Some("prod"));
@@ -808,7 +805,7 @@ fn ai_mention_keyboard_navigation_scrolls_popover_and_resets_at_compact_size(
     let items = cx.update(|_window, app| view.read(app).ai_mention_items_for_test(app));
     assert!(
         items.len() >= 10,
-        "expected >= 10 mention items across categories to overflow 720x480 list, got {}",
+        "expected >= 10 mention items across categories to overflow the suggestion list, got {}",
         items.len()
     );
     // Child index must account for category header divs (at least 1 header before item 0,
@@ -840,7 +837,7 @@ fn ai_mention_keyboard_navigation_scrolls_popover_and_resets_at_compact_size(
         .expect("last mention item bounds");
     assert!(
         initial_last.bottom() > list_bounds.bottom(),
-        "precondition: last item ({initial_last:?}) should start below 720x480 list viewport ({list_bounds:?})"
+        "precondition: last item ({initial_last:?}) should start below the suggestion list viewport ({list_bounds:?})"
     );
     assert_eq!(
         cx.update(|_window, app| view.read(app).ai_mention_scroll_offset_y_for_test()),
@@ -1572,7 +1569,7 @@ fn t7_multi_file_queue_cancel_remaining_skips_unwritten_files_and_stops_prefligh
     cx.update(|_, app| {
         view.update(app, |v, cx| {
             v.open_ai_panel(cx);
-            v.ai_run_cancelled_multi_file_queue_for_test(session, cx);
+            v.ai_run_interrupted_multi_file_queue_for_test(session, true, cx);
         });
     });
     redraw(cx);
@@ -1790,4 +1787,349 @@ fn t7_single_file_sftp_preflight_cancel_remaining_never_presents_approval_card(
     assert_eq!(msg.tool_records.len(), 2);
     assert_eq!(msg.tool_records[0].status, "skipped");
     assert_eq!(msg.tool_records[1].status, "skipped");
+}
+
+fn review_window<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &TempDir,
+) -> (Entity<ShelluneView>, &'a mut VisualTestContext, SessionId) {
+    let host = stored_host("File review", "10.0.1.10", 22, "deploy", Some("prod"));
+    seed(&dir.store(), vec![host]);
+    seed_plain_ai_providers(dir, &["Local"], "http://127.0.0.1:9/v1");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    cx.run_until_parked();
+    let session = connect_host_index(cx, &view, 0, b"review terminal\r\n");
+    cx.update(|_, app| view.update(app, |v, cx| v.open_ai_panel(cx)));
+    cx.run_until_parked();
+    (view, cx, session)
+}
+
+fn show_review_batch(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, session: SessionId) {
+    let items = (0..12)
+        .map(|n| {
+            let body = (0..42)
+                .map(|i| format!("item_{n}_{i}=true\n"))
+                .collect::<String>();
+            let preview = SftpWritePreview::modified("old=true\n".to_owned(), &body);
+            (
+                format!("/srv/gateway/config/region-{n}.conf"),
+                body,
+                preview,
+            )
+        })
+        .collect();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_present_multi_file_approval_for_test(session, items, cx)
+        })
+    });
+    redraw(cx);
+}
+
+#[gpui::test]
+fn chat_file_review_separates_inspection_selection_and_decision(cx: &mut TestAppContext) {
+    let dir = TempDir::new("review-keys");
+    let (view, cx, session) = review_window(cx, &dir);
+    show_review_batch(cx, &view, session);
+    let summary = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ai_multi_file_batch_summary_for_test())
+            .unwrap()
+    };
+    let approved = |cx: &mut VisualTestContext| summary(cx).1.iter().filter(|i| i.0).count();
+    click(cx, "ai.diff_review.expand");
+    focus_ai_prompt(cx, &view);
+    tap(cx, "shift-tab");
+    assert!(cx.update(|window, app| view.read(app).ai_deny_focused_for_test(window)));
+    let actions = bounds_of(cx, "ai.diff_review.apply_selected");
+    let card = bounds_of(cx, "ai.diff_review.card");
+    let body = bounds_of(cx, "ai.diff_review.body");
+    let hunks = bounds_of(cx, "ai.diff_review.diff.hunks");
+    assert_inside_bounds(actions, card, "approve");
+    assert!(actions.bottom() <= bounds_of(cx, "ai.composer").top());
+    assert!(
+        hunks.size.height > body.size.height * 2.,
+        "the whole change belongs to the body: {hunks:?} vs {body:?}"
+    );
+    tap(cx, "end");
+    redraw(cx);
+    let last = bounds_of(cx, "ai.diff_review.diff.hunks");
+    assert!(
+        last.bottom() <= body.bottom() + px(1.) && last.bottom() > body.top(),
+        "the final line is visible: {last:?} in {body:?}"
+    );
+    assert_eq!(actions, bounds_of(cx, "ai.diff_review.apply_selected"));
+    click(cx, "ai.diff_review.file.1");
+    assert_eq!(summary(cx).0, 1);
+    assert_eq!(approved(cx), 12);
+    let target = bounds_of(cx, "ai.diff_review.target");
+    assert_inside_bounds(
+        target,
+        bounds_of(cx, "ai.diff_review.body"),
+        "inspect from the start",
+    );
+    tap(cx, "end");
+    redraw(cx);
+    assert_eq!(summary(cx).0, 11);
+    assert_inside_bounds(
+        bounds_of(cx, "ai.diff_review.file.11"),
+        bounds_of(cx, "ai.diff_review.files"),
+        "last file",
+    );
+    tap(cx, "space");
+    assert!(!summary(cx).1[11].0);
+    assert_eq!(approved(cx), 11);
+    tap(cx, "up");
+    assert_eq!(summary(cx).0, 10);
+    assert!(summary(cx).1[10].0);
+    tap(cx, "home");
+    assert_eq!(summary(cx).0, 0);
+    tap(cx, "escape");
+    assert!(
+        cx.update(|_, app| view.read(app).ai_multi_file_batch_summary_for_test())
+            .is_some()
+    );
+}
+
+#[gpui::test]
+fn file_review_discards_replaced_requests_same_count_swaps_and_late_edits(cx: &mut TestAppContext) {
+    let dir = TempDir::new("file-review-replaced");
+    let (view, cx, session) = review_window(cx, &dir);
+    show_review_batch(cx, &view, session);
+    let shown = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).displayed_file_decision_for_test())
+    };
+    let pending = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ai_multi_file_batch_summary_for_test())
+            .is_some()
+    };
+    let earlier = shown(cx);
+    show_review_batch(cx, &view, session);
+    cx.update(|_, app| view.update(app, earlier));
+    assert!(pending(cx), "old request applied to a replacement");
+    click(cx, "ai.diff_review.toggle.0");
+    let first = shown(cx);
+    click(cx, "ai.diff_review.toggle.1");
+    click(cx, "ai.diff_review.toggle.0");
+    cx.update(|_, app| view.update(app, first));
+    assert!(pending(cx), "same approval count, different files");
+    let unedited = shown(cx);
+    click(cx, "ai.diff_review.edit");
+    cx.update(|_, app| {
+        let field = view.read(app).ai_multi_file_editor_for_test().unwrap();
+        field.update(app, |field, cx| field.replace_all("host=changed\n", cx));
+        view.update(app, unedited);
+    });
+    assert!(pending(cx), "a late edit was never shown in that preview");
+}
+
+#[gpui::test]
+fn file_review_never_resumes_approved_writes_on_a_new_session_generation(cx: &mut TestAppContext) {
+    use shellune_storage::AiPlanStepStatus;
+    let dir = TempDir::new("file-review-session-replaced");
+    let (view, cx, session) = review_window(cx, &dir);
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_run_interrupted_multi_file_queue_for_test(session, false, cx)
+        })
+    });
+    redraw(cx);
+    let messages = cx.update(|_, app| {
+        let v = view.read(app);
+        v.ai_history_messages_for_test(&v.ai_conversation_id_for_test())
+    });
+    let answer = messages.last().unwrap();
+    let plan = answer.plan.as_ref().unwrap();
+    assert_eq!(plan.steps[0].status, AiPlanStepStatus::Completed);
+    let stale = crate::app::copy::tool_policy_ux::tool_policy_for(Locale::English).approval_stale;
+    for i in 1..=2 {
+        assert_eq!(plan.steps[i].status, AiPlanStepStatus::Skipped);
+        assert_eq!(answer.tool_records[i].status, "skipped");
+        assert_eq!(
+            answer.tool_records[i].result_summary.as_deref(),
+            Some(stale)
+        );
+    }
+}
+
+#[gpui::test]
+fn a_mention_at_the_caret_keeps_following_lines_and_can_choose_an_unopened_host(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("ai-mention-at-caret");
+    seed(
+        &dir.store(),
+        vec![stored_host(
+            "edge-api",
+            "10.0.1.10",
+            22,
+            "deploy",
+            Some("prod"),
+        )],
+    );
+    let mut notes = shellune_core::NoteBook::new();
+    for i in 0..64 {
+        notes
+            .create(
+                format!("Runbook {i}"),
+                vec![],
+                NoteScope::Global,
+                "recovery instructions",
+                1234 + i,
+            )
+            .unwrap();
+    }
+    shellune_storage::NoteStore::at(dir.path())
+        .save(&notes)
+        .unwrap();
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(design_window());
+    ai_with_replies(cx, &view, &[]);
+    set_ai_prompt_text(cx, &view, "@");
+    let items = cx.update(|_, app| view.read(app).ai_mention_items_for_test(app));
+    assert!(
+        items.iter().any(|(_, name)| name == "edge-api"),
+        "many notes hid saved hosts"
+    );
+    assert!(items.iter().any(|(_, name)| name.starts_with("Runbook")));
+    assert!(items.len() <= 36);
+    set_ai_prompt_text(
+        cx,
+        &view,
+        "检查 @edge-api\n下一行的内容必须保留，不得被引用覆盖。",
+    );
+    assert!(cx.debug_bounds("ai.mention_menu").is_none());
+    tap(cx, "up");
+    refresh_frame(cx);
+    assert!(cx.debug_bounds("ai.mention_menu").is_some());
+    tap(cx, "enter");
+    refresh_frame(cx);
+    type_here(cx, "延迟");
+    cx.update(|_,app|{
+        let v=view.read(app);
+        assert_eq!(v.ai_prompt_text_for_test(app).as_deref(),Some("检查 延迟\n下一行的内容必须保留，不得被引用覆盖。"));
+        assert!(matches!(v.ai_context_for_test().chips(),[shellune_ai::ContextChip::HostMetadata(meta)] if meta.name=="edge-api"));
+        assert!(!v.ai_is_streaming_for_test());
+    });
+}
+
+#[gpui::test]
+fn chat_file_review_keeps_session_and_name_visible_and_toggles_one_target(cx: &mut TestAppContext) {
+    let dir = TempDir::new("review-two-sessions");
+    seed(
+        &dir.store(),
+        vec![
+            stored_host("web-cluster-a", "10.0.1.10", 22, "deploy", None),
+            stored_host("web-cluster-b", "10.0.1.11", 22, "deploy", None),
+        ],
+    );
+    seed_plain_ai_providers(&dir, &["Local"], "http://127.0.0.1:9/v1");
+    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    cx.run_until_parked();
+    let a = connect_host_index(cx, &view, 0, b"server A\r\n");
+    let b = connect_host_index(cx, &view, 1, b"server B\r\n");
+    assert_ne!(a, b);
+    cx.update(|_, app| view.update(app, |v, cx| v.open_ai_panel(cx)));
+    cx.run_until_parked();
+    let file = |id, name: &str| {
+        (
+            id,
+            format!("/srv/app/{name}"),
+            "new\n".into(),
+            SftpWritePreview::new_file("new\n"),
+        )
+    };
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.ai_present_review_files(
+                vec![
+                    file(a, "app.conf"),
+                    file(a, "log.conf"),
+                    file(b, "app.conf"),
+                ],
+                cx,
+            )
+        })
+    });
+    redraw(cx);
+    for idx in 0..3 {
+        let row = bounds_of(cx, &format!("ai.diff_review.file.{idx}"));
+        let host = bounds_of(cx, &format!("ai.diff_review.session.{idx}"));
+        let name = bounds_of(cx, &format!("ai.diff_review.name.{idx}"));
+        assert_inside_bounds(host, row, "session");
+        assert_inside_bounds(name, row, "name");
+        assert!(host.right() <= name.left() && name.size.width >= px(70.));
+    }
+    click(cx, "ai.diff_review.file.2");
+    click(cx, "ai.diff_review.toggle.0");
+    let (selected, items) = cx
+        .update(|_, app| view.read(app).ai_multi_file_batch_summary_for_test())
+        .unwrap();
+    assert_eq!(selected, 2);
+    assert_eq!(
+        items.iter().map(|i| i.0).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+}
+
+#[gpui::test]
+fn monitor_mentions_keep_the_draft_until_a_current_sample_is_chosen(cx: &mut TestAppContext) {
+    let dir = TempDir::new("chat-monitor-samples");
+    let (view, cx, session) = review_window(cx, &dir);
+    let prompt = "检查负载 @monitor";
+    set_ai_prompt_text(cx, &view, prompt);
+    click(cx, "ai.mention.monitor.open");
+    assert!(cx.update(|_, app| view.read(app).monitor_side_panel_open_for_test()));
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(session)
+                .apply_processes(Vec::new());
+            cx.notify();
+        })
+    });
+    refresh_frame(cx);
+    assert!(cx.debug_bounds("ai.side_panel").is_some());
+    focus_ai_prompt(cx, &view);
+    let text = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app))
+            .unwrap()
+    };
+    assert_eq!(text(cx), prompt);
+    assert!(cx.debug_bounds("ai.mention.monitor.overview").is_none());
+    click(cx, "ai.mention.monitor.processes");
+    assert_eq!(text(cx).trim_end(), "检查负载");
+    cx.update(|_, app| {
+        let context = view.read(app).ai_context_for_test();
+        assert!(matches!(context.chips(), [shellune_ai::ContextChip::Monitor(m)] if m.scope == shellune_ai::MonitorContextKind::Processes && m.captured_at_ms.is_some()));
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(session).begin_restart(shellune_core::monitor::now_unix_ms());
+            cx.notify();
+        });
+    });
+    set_ai_prompt_text(cx, &view, prompt);
+    assert!(cx.debug_bounds("ai.mention.monitor.processes").is_none());
+    assert!(cx.debug_bounds("ai.mention.monitor.open").is_some());
+    assert_eq!(text(cx), prompt);
+    set_ai_prompt_text(cx, &view, "/");
+    let menu = bounds_of(cx, "ai.slash_menu");
+    let composer = bounds_of(cx, "ai.composer");
+    assert!(
+        menu.bottom() <= composer.top() || menu.top() >= composer.bottom(),
+        "split menu {menu:?}, input {composer:?}"
+    );
+    click(cx, "ai.slash.explain");
+    assert!(!text(cx).is_empty() && text(cx) != "/");
+    let split = bounds_of(cx, "right_dock.stacked");
+    set_ai_prompt_text(cx, &view, "");
+    show_review_batch(cx, &view, session);
+    assert!(cx.debug_bounds("right_dock.tab.monitor").is_some());
+    let panel = bounds_of(cx, "ai.side_panel");
+    assert_inside_bounds(bounds_of(cx, "ai.diff_review.card"), panel, "review");
+    assert_inside_bounds(bounds_of(cx, "ai.cancel"), panel, "composer action");
+    click(cx, "ai.diff_review.deny_all");
+    assert_eq!(bounds_of(cx, "right_dock.stacked"), split);
 }

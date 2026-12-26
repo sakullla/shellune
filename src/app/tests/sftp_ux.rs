@@ -1839,3 +1839,191 @@ async fn t5_a2_p1_bottom_drawer_sftp_pref_restore_remote_jump_and_escape_layerin
         "second Escape closes the bottom drawer cleanly"
     );
 }
+
+#[gpui::test]
+async fn a_remote_attachment_stays_with_its_draft_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    let remote = open_files(cx, &view, session);
+    set_remote_dir(
+        cx,
+        &view,
+        session,
+        &remote,
+        "/srv",
+        vec![DirEntry::new("health.log", FileKind::File, None).unwrap()],
+    );
+    let begin = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.update(app, |v, cx| {
+                v.files_attach_entry_to_ai(session, FileSource::Remote, "health.log", cx)
+            })
+        });
+        redraw(cx);
+        assert!(cx.debug_bounds("ai.attach.cancel.0").is_some());
+        let FileOpRequest::DownloadToTemp {
+            request,
+            remote_path,
+            local_temp_path,
+            max_bytes,
+            ..
+        } = remote.op_requests().last().unwrap().clone()
+        else {
+            panic!("expected pending attachment")
+        };
+        assert_eq!(max_bytes, Some(256 * 1024));
+        (request, remote_path, local_temp_path)
+    };
+    let finish = |cx: &mut VisualTestContext,
+                  (request, remote_path, local_temp_path): (u64, String, std::path::PathBuf),
+                  data: &[u8]| {
+        std::fs::write(&local_temp_path, data).unwrap();
+        remote.reply_op(FileOpResponse::DownloadedToTemp {
+            request,
+            remote_path,
+            local_temp_path: local_temp_path.clone(),
+            meta: RemoteFileMeta {
+                size: data.len() as u64,
+                modified_unix: None,
+                permissions: None,
+            },
+        });
+        pump_files(cx, &view);
+        redraw(cx);
+        assert!(
+            !local_temp_path.exists(),
+            "temporary attachment was left on disk"
+        );
+    };
+    let first = begin(cx);
+    let first_id = cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_ai_prompt_for_test("please inspect", cx);
+            v.ai_send_prompt(cx);
+            assert_eq!(
+                v.ai_prompt_text_for_test(cx).as_deref(),
+                Some("please inspect")
+            );
+            v.ai_conversation_id_for_test()
+        })
+    });
+    click(cx, "ai.attach.cancel.0");
+    assert!(cx.debug_bounds("ai.attach.cancel.0").is_none());
+    let second = begin(cx);
+    finish(cx, first, b"cancelled result");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        0
+    );
+    assert!(cx.debug_bounds("ai.attach.cancel.0").is_some());
+    let new_id = cx.update(|_, app| view.update(app, |v, cx| v.ai_new_thread(cx)));
+    assert_ne!(new_id, first_id);
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.attach.cancel.0").is_none());
+    finish(cx, second, b"late file for previous thread");
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        0
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_conversation_id_for_test()),
+        new_id
+    );
+    let third = begin(cx);
+    finish(cx, third, &vec![b'a'; 256 * 1024 + 1]);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        0
+    );
+    let fourth = begin(cx);
+    finish(cx, fourth, b"health=ok");
+    let chips = cx.update(|_, app| view.read(app).ai_context_for_test().chips().to_vec());
+    assert_eq!(chips.len(), 1);
+    let shellune_ai::ContextChip::File(file) = &chips[0] else {
+        panic!("expected file")
+    };
+    assert_eq!(file.path, "/srv/health.log");
+    assert_eq!(file.content, "health=ok");
+    assert!(!file.unredacted);
+    let changed = begin(cx);
+    finish(cx, changed, b"health=degraded");
+    let latest = cx.update(|_, app| view.read(app).ai_context_for_test().chips().to_vec());
+    assert!(
+        matches!(latest.as_slice(), [shellune_ai::ContextChip::File(new)] if new.content == "health=degraded" && !new.unredacted)
+    );
+    let (req, _, path) = begin(cx);
+    std::fs::write(&path, b"partial download").unwrap();
+    cx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.simulate_files_disconnect_for_test(session, cx)
+        })
+    });
+    redraw(cx);
+    assert!(remote.cancelled_ops().contains(&req));
+    assert!(
+        !path.exists(),
+        "a detached channel cannot report a late completion"
+    );
+    assert!(cx.debug_bounds("ai.attach.cancel.0").is_none());
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_context_len_for_test()),
+        1
+    );
+}
+
+#[gpui::test]
+async fn remote_file_suggestions_search_the_whole_directory_before_limiting_results(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let session = live_remote(cx, &view);
+    let remote = open_files(cx, &view, session);
+    set_remote_dir(
+        cx,
+        &view,
+        session,
+        &remote,
+        "/srv",
+        (0..160)
+            .map(|index| {
+                DirEntry::new(format!("worker-{index:03}.log"), FileKind::File, None).unwrap()
+            })
+            .collect(),
+    );
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.open_ai_panel(cx);
+            v.focus_ai_prompt_for_test(window, cx);
+            v.set_ai_prompt_for_test("Inspect @worker-146", cx);
+        })
+    });
+    cx.run_until_parked();
+    let items = cx.update(|_, app| view.read(app).ai_mention_items_for_test(app));
+    assert!(
+        items.iter().any(|(_, name)| name == "worker-146.log"),
+        "{items:?}"
+    );
+    assert!(
+        remote.op_requests().is_empty(),
+        "filtering the directory never downloads a file"
+    );
+    tap(cx, "enter");
+    cx.run_until_parked();
+    assert!(
+        matches!(remote.op_requests().last(),Some(FileOpRequest::DownloadToTemp{remote_path,..}) if remote_path == "/srv/worker-146.log")
+    );
+    assert_eq!(
+        cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("Inspect ")
+    );
+    click(cx, "ai.attach.cancel.0");
+    click(cx, "ai.attach.trigger");
+    type_here(cx, "worker-119");
+    tap(cx, "enter");
+    cx.run_until_parked();
+    assert!(
+        matches!(remote.op_requests().last(),Some(FileOpRequest::DownloadToTemp{remote_path,..}) if remote_path == "/srv/worker-119.log")
+    );
+    click(cx, "ai.attach.cancel.0");
+}

@@ -1,9 +1,5 @@
-//! The batch panel as it is drawn: the preview before anything is confirmed, and the
-//! run with its per-host state, output and timeline (R19, R21).
-//!
-//! Both surfaces are one centred dialog, because that is what they are: a decision about
-//! a list of hosts, and then the report of what that decision did. The model behind them
-//! is [crate::app::batch], which holds no rendering and cannot dial.
+//! The batch workspace shares one editor, saved task library, live run and history.
+//! The run continues while the user browses a different surface.
 //!
 //! Three properties are visible in the layout rather than only in the model:
 //!
@@ -14,9 +10,16 @@
 //! * cancel is not drawn as a stop: while the remote command has not ended the page says
 //!   cancelling, and the run's own end is what turns it into cancelled.
 
+mod editor;
+mod labels;
+mod library;
+use library::LibraryAction;
+use results::{TrustAction, TrustRequest};
 mod maintenance;
+mod results;
 mod targets;
 pub(crate) mod templates;
+pub(crate) use editor::BatchUi;
 
 use gpui::prelude::*;
 use gpui::{
@@ -41,6 +44,7 @@ enum EditorAction {
     Confirm,
     Back,
     Start,
+    Queue,
 }
 
 const TWO_COLUMN_MIN_WIDTH: f32 = 900.0;
@@ -57,7 +61,7 @@ const HISTORY_ROW_HEIGHT: f32 = 56.0;
 /// The tallest the hosts of a stored run grow before they scroll.
 const HOSTS_MAX_HEIGHT: f32 = 160.0;
 /// Fixed row height for virtualized hosts in a stored run.
-const HISTORY_HOST_ROW_HEIGHT: f32 = 64.0;
+const HISTORY_HOST_ROW_HEIGHT: f32 = 58.0;
 /// The height of a stored run's output.
 const OUTPUT_HEIGHT: f32 = 140.0;
 /// The expanded height of a stored run's output.
@@ -75,7 +79,7 @@ const RUN_HOSTS_MIN_WIDTH: f32 = 320.0;
 /// The tallest the running hosts column grows before it scrolls.
 const RUN_HOSTS_MAX_HEIGHT: f32 = 300.0;
 /// Fixed row height for virtualized hosts in an active run.
-const RUN_HOST_ROW_HEIGHT: f32 = 72.0;
+const RUN_HOST_ROW_HEIGHT: f32 = 58.0;
 /// The least width of the output column of a run.
 const RUN_SIDE_MIN_WIDTH: f32 = 300.0;
 /// The height of a running host's output.
@@ -227,14 +231,16 @@ impl ShelluneView {
                     &view.batch_target_scroll
                 } else if field == view.batch_library_search {
                     view.batch.select_library_row(0);
-                    view.batch.cancel_delete_saved();
+                    view.clear_library_prompt();
                     &view.batch_library_scroll
                 } else if field == view.batch_history_search {
                     view.batch.select_history_row(0);
                     &view.batch_history_scroll
                 } else {
-                    view.batch.align_run_host(text);
-                    &view.batch_run_hosts_scroll
+                    let selected = view.batch.align_run_host(text);
+                    view.reveal_batch_run_host(selected);
+                    cx.notify();
+                    return;
                 };
                 scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
@@ -301,23 +307,21 @@ impl ShelluneView {
             }
             return;
         }
-        if self.batch.maintenance() {
-            match self.batch.candidate(cx) {
-                Ok(task) if self.batch.review.as_ref() == Some(&task) => {}
-                Ok(task) => {
-                    self.batch.show_builtin_commands = false;
-                    self.field_focus_pending = Some(self.root_focus.clone());
-                    self.batch.review = Some(task);
-                    cx.notify();
-                    return;
-                }
-                Err(problem) => {
-                    self.batch.review = None;
-                    self.batch.set_problem(problem.to_string());
-                    cx.notify();
-                    return;
-                }
-            }
+        if !self.batch.is_previewing() {
+            return;
+        }
+        let Some(task) = self.validated_batch_draft(cx) else {
+            return;
+        };
+        if self.batch.review.is_some()
+            && let Some(after) = self.batch.ui.queue_after
+        {
+            self.queue_batch_task(task, after, cx);
+            return;
+        }
+        if self.batch.maintenance() && self.batch.review.as_ref() != Some(&task) {
+            self.begin_batch_review(task, None, cx);
+            return;
         }
         self.start_batch(None, cx);
     }
@@ -340,30 +344,16 @@ impl ShelluneView {
     /// Queues the current batch editor definition to run sequentially as soon as the active
     /// batch run finishes (R8).
     pub(super) fn queue_batch_from_editor(&mut self, cx: &mut Context<Self>) {
-        let targets = self.batch.targets().to_vec();
-        if let Some(problem) = self.unavailable_in(&targets) {
-            self.batch.set_problem(problem);
-            cx.notify();
+        if !self.batch.is_previewing() || self.batch.review.is_some() {
             return;
         }
-        let task = match self.batch.candidate(cx) {
-            Ok(task) => task,
-            Err(problem) => {
-                self.batch.set_problem(problem.to_string());
-                cx.notify();
-                return;
-            }
+        let Some(after) = self.batch.active_run().map(|p| p.run().id()) else {
+            self.batch.set_problem(self.batch_queue_ended_label());
+            cx.notify();
+            return;
         };
-        match self.batch.enqueue_task(task, true) {
-            Ok(pos) => {
-                let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-                let msg = copy::fill(wb.batch_queued_banner, &[("pos", &pos.to_string())]);
-                self.toast(Tone::Positive, msg, None, cx);
-                cx.notify();
-            }
-            Err(_) => {
-                cx.notify();
-            }
+        if let Some(task) = self.validated_batch_draft(cx) {
+            self.queue_batch_task(task, after, cx);
         }
     }
 
@@ -439,6 +429,10 @@ impl ShelluneView {
         }
         self.batch_run_search
             .update(cx, |field, cx| field.set_text("", cx));
+        self.batch.ui.run_scroll.set_offset(Default::default());
+        self.batch_run_hosts_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.batch_output_expanded = false;
         self.batch_started_with(migrations);
         self.hosts.clear_selection();
         self.watch_batch(cx);
@@ -459,11 +453,7 @@ impl ShelluneView {
                 .all(|step| step.operation().is_some())
         {
             match shellune_core::BatchTask::retry_after(&run) {
-                Ok(task) => {
-                    self.field_focus_pending = Some(self.root_focus.clone());
-                    self.batch.review = Some(task);
-                    self.batch.show_builtin_commands = false;
-                }
+                Ok(task) => self.begin_batch_review(task, None, cx),
                 Err(problem) => self.batch.set_problem(problem.to_string()),
             }
             cx.notify();
@@ -492,8 +482,12 @@ impl ShelluneView {
         if self.return_from_retry(cx) {
             return;
         }
-        if self.batch.close() {
+        if self.batch.is_watching() {
+            self.batch.show_active_run();
+            self.field_focus_pending = Some(self.root_focus.clone());
+        } else if self.batch.close() {
             self.restore_focus_pending = true;
+            self.leave_batch_destination(cx);
         }
         cx.notify();
     }
@@ -515,18 +509,6 @@ impl ShelluneView {
     /// Continues a paused run.
     pub(super) fn resume_batch(&mut self, cx: &mut Context<Self>) {
         self.batch.resume();
-        self.watch_batch(cx);
-        cx.notify();
-    }
-
-    /// Answers the question one host is waiting on.
-    pub(super) fn answer_batch_trust(
-        &mut self,
-        host: HostId,
-        accept: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.batch.answer_trust(host, accept);
         self.watch_batch(cx);
         cx.notify();
     }
@@ -558,9 +540,21 @@ impl ShelluneView {
     pub(super) fn poll_batch(&mut self, cx: &mut Context<Self>) -> bool {
         let was_watching = self.batch.is_watching();
         let watching = self.batch.pump();
+        let query = self.batch_run_search.read(cx).text();
         if self.batch.run_host_filter().is_some() {
-            self.batch
-                .align_run_host(self.batch_run_search.read(cx).text());
+            let before = self.batch.run().and_then(BatchRunPage::selected);
+            let row = self.batch.align_run_host(query);
+            if self.batch.run().and_then(BatchRunPage::selected) != before {
+                self.reveal_batch_run_host(row);
+            }
+        } else if was_watching
+            && !watching
+            && query.trim().is_empty()
+            && !self.batch_output_expanded
+            && self.batch.ui.run_output.scroll.offset().y == px(0.)
+            && let Some(row) = self.batch.show_unattended_failure()
+        {
+            self.reveal_batch_run_host(Some(row));
         }
         if !watching {
             self.batch_polling = false;
@@ -662,6 +656,7 @@ impl ShelluneView {
 
     /// Opens the saved definitions.
     pub(super) fn open_batch_library(&mut self, cx: &mut Context<Self>) {
+        self.clear_library_prompt();
         self.attach_batch_store();
         self.batch.show_library();
         self.enter_batch_destination(cx);
@@ -669,6 +664,7 @@ impl ShelluneView {
 
     /// Opens the stored runs of the past.
     pub(super) fn open_batch_history(&mut self, cx: &mut Context<Self>) {
+        self.clear_library_prompt();
         self.attach_batch_store();
         self.batch.show_history();
         self.enter_batch_destination(cx);
@@ -685,6 +681,8 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         use crate::app::batch::BatchCenterView;
+        self.clear_library_prompt();
+        self.field_focus_pending = Some(self.root_focus.clone());
         match surface {
             BatchCenterView::Library => {
                 self.open_batch_library(cx);
@@ -725,8 +723,16 @@ impl ShelluneView {
             self.back_from_template(cx);
             return;
         }
-        if self.batch.review.take().is_some() {
+        if self.batch.view() == BatchCenterView::Library
+            && (self.batch.ui.library.change.is_some() || self.batch.delete_asked().is_some())
+        {
+            self.clear_library_prompt();
+            self.field_focus_pending = Some(self.root_focus.clone());
             cx.notify();
+            return;
+        }
+        if self.batch.review.is_some() {
+            self.leave_batch_review(cx);
             return;
         }
         if self.return_from_retry(cx) {
@@ -746,7 +752,14 @@ impl ShelluneView {
             cx.notify();
             return;
         }
-        if self.batch.close() || self.batch.hide() {
+        let keep_draft = matches!(
+            self.batch.view(),
+            BatchCenterView::Library | BatchCenterView::History
+        ) && self.unsaved_batch_draft(cx);
+        if keep_draft {
+            self.batch.close_history_entry();
+        }
+        if (!keep_draft && self.batch.close()) || self.batch.hide() {
             self.restore_focus_pending = true;
         }
         self.leave_batch_destination(cx);
@@ -789,6 +802,10 @@ impl ShelluneView {
         id: shellune_core::BatchTaskId,
         cx: &mut Context<Self>,
     ) {
+        if self.batch.delete_asked() != Some(id) {
+            return;
+        }
+        self.batch.clear_problem();
         let outcome = self.batch.delete_saved(id);
         self.batch.clear_delete_asked();
         match outcome {
@@ -806,7 +823,7 @@ impl ShelluneView {
         let ux = copy::ux();
         // A refusal is already on the page as its problem sentence, so only the success
         // is announced here: what was saved, and that nothing ran.
-        if self.batch.save_draft(cx).is_ok() {
+        if self.validated_batch_draft(cx).is_some() && self.batch.save_draft(cx).is_ok() {
             let title = ux.batch_saved.to_owned();
             self.toast(Tone::Positive, title, None, cx);
         }
@@ -822,7 +839,20 @@ impl ShelluneView {
         let query = self.batch_history_search.read(cx).text();
         if let Err(problem) = self.batch.open_history_entry(id, query) {
             self.batch.set_problem(problem);
+            cx.notify();
+            return;
         }
+        self.field_focus_pending = Some(self.root_focus.clone());
+        self.batch
+            .ui
+            .history_detail_scroll
+            .set_offset(Default::default());
+        self.batch.ui.history_expanded = false;
+        self.batch
+            .ui
+            .history_output
+            .scroll
+            .set_offset(Default::default());
         self.reveal_stored_host();
         cx.notify();
     }
@@ -835,6 +865,14 @@ impl ShelluneView {
 
     fn preview_history_retry(&mut self, id: shellune_core::BatchRunId, cx: &mut Context<Self>) {
         // View filters never restrict the original set of unfinished steps.
+        if self.batch.stored_open() != Some(id)
+            || !self
+                .batch
+                .stored_summary()
+                .is_some_and(|run| library::unfinished_hosts(run) > 0)
+        {
+            return;
+        }
         match self.batch.retry_saved(cx, id) {
             Ok(()) => {
                 self.reset_target_browser(cx);
@@ -908,7 +946,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         button
-            .track_focus(&self.batch_actions[action as usize])
+            .track_focus(self.editor_handle(action, cx))
             .focus(|s| {
                 s.border_1()
                     .border_color(theme::swatch(palette::FOCUS_RING))
@@ -927,11 +965,8 @@ impl ShelluneView {
             EditorAction::Cancel => self.close_batch(cx),
             EditorAction::Save => self.save_batch_draft(cx),
             EditorAction::Confirm | EditorAction::Start => self.confirm_batch(cx),
-            EditorAction::Back => {
-                self.batch.review = None;
-                self.field_focus_pending = Some(self.root_focus.clone());
-                cx.notify();
-            }
+            EditorAction::Queue => self.queue_batch_from_editor(cx),
+            EditorAction::Back => self.leave_batch_review(cx),
         }
     }
 
@@ -943,7 +978,7 @@ impl ShelluneView {
         }
         let scroll = self.batch_editor_scroll.clone();
         let shell = cx.entity_id();
-        let margin = self.metrics().scale(spacing::TIGHT);
+        let margin = self.metrics().space(spacing::TIGHT);
         div().on_children_prepainted(move |children, _, app| {
             let Some(field) = children.first() else {
                 return;
@@ -978,8 +1013,7 @@ impl ShelluneView {
         if mods.alt || mods.control || mods.platform || !matches!(key, "tab" | "enter" | "space") {
             return false;
         }
-        if key != "tab" && (mods.shift || !self.batch_actions.iter().any(|h| h.is_focused(window)))
-        {
+        if key != "tab" && mods.shift {
             return false;
         }
         let reviewing = self.batch.review.is_some();
@@ -988,17 +1022,17 @@ impl ShelluneView {
         } else {
             vec![Save, Cancel]
         };
-        if !reviewing
-            && self.batch.target_count() > 0
-            && self.batch.second_run_refusal().is_none()
-            && self.unavailable_target().is_none()
-        {
-            actions.push(Confirm);
+        if !reviewing && self.batch.target_count() > 0 && self.unavailable_target().is_none() {
+            actions.push(if self.batch.is_watching() {
+                Queue
+            } else {
+                Confirm
+            });
         }
         if key != "tab" {
             let Some(action) = actions
                 .into_iter()
-                .find(|a| self.batch_actions[*a as usize].is_focused(window))
+                .find(|a| self.editor_handle(*a, cx).is_focused(window))
             else {
                 return false;
             };
@@ -1024,11 +1058,7 @@ impl ShelluneView {
                 stops.push(field.read(cx).focus_handle().clone());
             }
         }
-        stops.extend(
-            actions
-                .iter()
-                .map(|a| self.batch_actions[*a as usize].clone()),
-        );
+        stops.extend(actions.iter().map(|a| self.editor_handle(*a, cx).clone()));
         let next = stops.iter().position(|h| h.is_focused(window)).map_or_else(
             || if mods.shift { stops.len() - 1 } else { 0 },
             |i| crate::app::palette::step(i, if mods.shift { -1 } else { 1 }, stops.len()),
@@ -1061,11 +1091,35 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> bool {
         use crate::app::batch::BatchCenterView;
+        if self.mcp_focused_banner_stop_with_cx(window, cx).is_some() {
+            return false;
+        }
         if self.batch.template_browser.is_some() {
             return self.template_key(event, window, cx);
         }
         if self.workspace.destination() != crate::app::nav::Destination::Batch {
             return false;
+        }
+        if let Some(focus) = window.focused(cx)
+            && !self.is_page_focus(&focus)
+            && !self
+                .batch
+                .ui
+                .scope
+                .get()
+                .is_some_and(|scope| scope.contains_focused(window, cx))
+        {
+            return false;
+        }
+        if !event.keystroke.modifiers.modified()
+            && !event.is_held
+            && event.keystroke.key == "f5"
+            && self.reload_batch_list(cx)
+        {
+            return true;
+        }
+        if self.batch_scroll_key(event, window, cx) {
+            return true;
         }
         if (self.batch.view() == BatchCenterView::Editor
             || (self.batch.view() == BatchCenterView::ActiveRun && self.batch.review.is_some()))
@@ -1086,7 +1140,7 @@ impl ShelluneView {
         }
         if !event.keystroke.modifiers.modified() && event.keystroke.key == "f4" {
             match self.batch.view() {
-                BatchCenterView::Library => self.new_batch_from_templates(window, cx),
+                BatchCenterView::Library => return self.library_key(event, window, cx),
                 BatchCenterView::Editor
                     if !self.batch.is_retry() && self.batch.review.is_none() =>
                 {
@@ -1101,43 +1155,7 @@ impl ShelluneView {
                 false
             }
             BatchCenterView::Editor => self.target_key(event, window, cx),
-            BatchCenterView::Library => {
-                let query = self.batch_library_search.read(cx).text().to_owned();
-                let visible: Vec<_> = self
-                    .batch
-                    .library_filtered(&query)
-                    .into_iter()
-                    .map(shellune_core::BatchTask::id)
-                    .collect();
-                let count = visible.len();
-                let current = self.batch.library_selected().min(count.saturating_sub(1));
-                match event.keystroke.key.as_str() {
-                    "down" if count > 0 => {
-                        let next = crate::app::palette::step(current, 1, count);
-                        self.batch.select_library_row(next);
-                        self.batch_library_scroll
-                            .scroll_to_item(next, ScrollStrategy::Center);
-                        cx.notify();
-                        true
-                    }
-                    "up" if count > 0 => {
-                        let next = crate::app::palette::step(current, -1, count);
-                        self.batch.select_library_row(next);
-                        self.batch_library_scroll
-                            .scroll_to_item(next, ScrollStrategy::Center);
-                        cx.notify();
-                        true
-                    }
-                    "enter" if count > 0 => {
-                        let index = current.min(count - 1);
-                        if let Some(id) = visible.get(index).copied() {
-                            self.edit_saved_batch(id, cx);
-                        }
-                        true
-                    }
-                    _ => false,
-                }
-            }
+            BatchCenterView::Library => self.library_key(event, window, cx),
             BatchCenterView::ActiveRun => {
                 let query = self.batch_run_search.read(cx).text().to_owned();
                 match event.keystroke.key.as_str() {
@@ -1165,10 +1183,10 @@ impl ShelluneView {
                 }
             }
             BatchCenterView::History => {
+                if event.keystroke.modifiers.modified() {
+                    return false;
+                }
                 if let Some(id) = self.batch.stored_open() {
-                    if event.keystroke.modifiers.modified() {
-                        return false;
-                    }
                     return match event.keystroke.key.as_str() {
                         "escape" => {
                             self.back_to_history_list(cx);
@@ -1209,7 +1227,7 @@ impl ShelluneView {
                         _ => false,
                     };
                 }
-                if event.keystroke.key == "f7" && !event.keystroke.modifiers.modified() {
+                if event.keystroke.key == "f7" && !event.is_held {
                     let next = self
                         .batch
                         .history_filter()
@@ -1248,7 +1266,7 @@ impl ShelluneView {
                         cx.notify();
                         true
                     }
-                    "enter" if count > 0 => {
+                    "enter" if count > 0 && !event.is_held => {
                         let index = current.min(count - 1);
                         if let Some(id) = visible.get(index).copied() {
                             self.open_stored_batch(id, cx);
@@ -1346,6 +1364,20 @@ impl ShelluneView {
             .map(|browser| self.template_dialog(browser, window, cx))
     }
 
+    fn batch_sheet_width(&self) -> gpui::Pixels {
+        self.viewport_width
+            - self.workbench_left_inline_width()
+            - self.metrics().space(super::SESSION_SHEET_GUTTER) * 2.
+    }
+
+    fn batch_has_columns(&self) -> bool {
+        self.batch_sheet_width() >= self.metrics().scale(TWO_COLUMN_MIN_WIDTH)
+    }
+
+    fn batch_inline_tabs(&self) -> bool {
+        self.batch_sheet_width() >= self.metrics().scale(INLINE_TABS_MIN_WIDTH)
+    }
+
     /// Renders the non-blocking Batch workspace (`Destination::Batch`) inside the
     /// workspace inset sheet (R2).
     pub(super) fn batch_workspace_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -1358,6 +1390,8 @@ impl ShelluneView {
                 self.batch_library_dialog(window, cx)
             }
         };
+        let scope = self.batch.ui.scope.get_or_init(|| cx.focus_handle());
+        let surface = surface.id("batch.workspace.scope").track_focus(scope);
         super::workspace_inset_sheet(surface, true, Some("batch.workspace.sheet"), self.metrics())
     }
 
@@ -1367,11 +1401,12 @@ impl ShelluneView {
         &self,
         selector: &'static str,
         content: ModalContent,
-        scroll: Option<gpui::ScrollHandle>,
+        scroll: gpui::ScrollHandle,
     ) -> Div {
-        let metrics = self.metrics();
         let body_selector = format!("{selector}.body");
+        let bar = SharedString::from(format!("{selector}.scroll"));
         let body = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -1382,7 +1417,7 @@ impl ShelluneView {
                 div()
                     .id(SharedString::from(body_selector.clone()))
                     .debug_selector(move || body_selector.clone())
-                    .when_some(scroll, |el, handle| el.track_scroll(&handle))
+                    .track_scroll(&scroll)
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -1390,11 +1425,10 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(metrics.space(spacing::BASE))
-                    .pb(metrics.space(spacing::SNUG))
                     .children(content.subtitle)
                     .child(content.body),
-            );
+            )
+            .child(crate::app::scrollbar::bar(bar, scroll));
         div()
             .flex()
             .flex_col()
@@ -1407,7 +1441,12 @@ impl ShelluneView {
             .debug_selector(move || selector.to_owned())
             .child(content.header)
             .child(body)
-            .children(content.footer.map(|footer| footer.flex_none().w_full()))
+            .children(content.footer.map(|footer| {
+                footer
+                    .flex_none()
+                    .w_full()
+                    .debug_selector(move || format!("{selector}.footer"))
+            }))
     }
 
     /// The switch between the four surfaces, drawn at the top of each of them.
@@ -1515,19 +1554,19 @@ impl ShelluneView {
                     task.steps()
                         .first()
                         .and_then(|s| s.command().lines().next())
-                        .unwrap_or(ux.batch_title)
-                        .to_owned()
+                        .map(redact_batch_text)
+                        .unwrap_or_else(|| ux.batch_untitled.to_owned())
                 },
                 str::to_owned,
             );
-            let meta = copy::fill(
-                ux.batch_library_row_meta,
-                &[
-                    ("hosts", &task.targets().len().to_string()),
-                    ("steps", &task.steps().len().to_string()),
-                    ("concurrency", &task.concurrency().to_string()),
-                ],
+            let meta = labels::task_meta(
+                ux,
+                task.targets().len(),
+                task.steps().len(),
+                Some(task.concurrency()),
             );
+            let task_id = task.id();
+            let run_id = self.batch.active_run().map(|page| page.run().id());
             section = section.child(
                 div()
                     .flex()
@@ -1549,10 +1588,21 @@ impl ShelluneView {
                     )
                     .child(
                         components::compact_button(wb.batch_queue_remove, Variant::Ghost, metrics)
-                            .id(SharedString::from(format!("batch.queue.remove.{idx}")))
+                            .id(SharedString::from(format!(
+                                "batch.queue.remove.{run_id:?}.{idx}.{task_id}"
+                            )))
                             .debug_selector(move || format!("batch.queue.remove.{idx}"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.batch.remove_queued(idx);
+                                if this.batch.active_run().map(|page| page.run().id()) == run_id
+                                    && this
+                                        .batch
+                                        .queued_runs()
+                                        .get(idx)
+                                        .map(shellune_core::BatchTask::id)
+                                        == Some(task_id)
+                                {
+                                    this.batch.remove_queued(idx);
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1562,15 +1612,16 @@ impl ShelluneView {
     }
 
     /// The saved definitions: what is written down, what can be edited, and what goes.
-    fn batch_library_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn batch_library_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
+        let wide = self.batch_has_columns();
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             ux.batch_library_title.to_owned(),
             None,
-            wide.then(|| self.batch_surface_switch(cx).into_any_element()),
+            self.batch_inline_tabs()
+                .then(|| self.batch_surface_switch(cx).into_any_element()),
             "batch.library.close",
             cx,
             |this, cx| this.dismiss_batch(cx),
@@ -1579,29 +1630,30 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .pb(metrics.scale(spacing::LOOSE))
-            .pt(metrics.scale(spacing::TIGHT))
-            .when(!wide, |el| el.child(self.batch_surface_switch(cx)));
+            .gap(metrics.space(spacing::SNUG))
+            .px(metrics.space(spacing::LOOSE))
+            .pb(metrics.space(spacing::LOOSE))
+            .pt(metrics.space(spacing::TIGHT))
+            .when(!self.batch_inline_tabs(), |el| {
+                el.child(self.batch_surface_switch(cx))
+            });
         if let Some(problem) = self.batch.problem() {
             body = body.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "batch.library.problem".to_owned())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(problem.to_owned())),
+                    .child(SharedString::from(redact_batch_text(problem))),
             );
         }
         if let Some(problem) = self.batch.library().problem() {
-            body = body.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "batch.library.file_problem".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(problem.to_owned())),
-            );
+            body = body.child(self.batch_read_failure(
+                crate::app::batch::BatchCenterView::Library,
+                problem,
+                cx,
+            ));
         }
         let all_tasks = self.batch.library().tasks();
-        if all_tasks.is_empty() {
+        if all_tasks.is_empty() && self.batch.library().problem().is_none() {
             body = body.child(
                 components::state_card(
                     Tone::Accent,
@@ -1612,7 +1664,7 @@ impl ShelluneView {
                 )
                 .debug_selector(|| "batch.library.empty".to_owned()),
             );
-        } else {
+        } else if !all_tasks.is_empty() {
             let search = div()
                 .debug_selector(|| "batch.library.search".to_owned())
                 .child(self.batch_library_search.clone());
@@ -1692,11 +1744,11 @@ impl ShelluneView {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .when(wide, |pane| {
                         pane.w(metrics.scale(SIDEBAR_WIDTH))
                             .flex_none()
-                            .pr(metrics.scale(spacing::LOOSE))
+                            .pr(metrics.space(spacing::LOOSE))
                             .border_r_1()
                             .border_color(theme::swatch(palette::BORDER))
                     })
@@ -1716,42 +1768,63 @@ impl ShelluneView {
                 body = body.child(
                     div()
                         .flex()
-                        .gap(metrics.scale(spacing::LOOSE))
+                        .gap(metrics.space(spacing::LOOSE))
                         .when(!wide, |el| el.flex_col())
                         .child(list)
                         .child(preview.when(wide, |pane| pane.flex_1())),
                 );
             }
         }
-        let footer = components::modal_footer_noted(
-            div()
-                .debug_selector(|| "batch.library.note".to_owned())
-                .child(ux.batch_library_subtitle),
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .flex_none()
-                .gap(metrics.scale(spacing::TIGHT))
-                // The primary action is the last one, at the right edge (ADR-7).
-                .child(
-                    components::compact_button(ux.batch_close, Variant::Ghost, metrics)
-                        .id("batch.library.dismiss")
-                        .debug_selector(|| "batch.library.dismiss".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.dismiss_batch(cx);
-                        })),
-                )
-                .child(
-                    components::compact_button(ux.batch_library_new, Variant::Primary, metrics)
-                        .id("batch.library.new")
-                        .debug_selector(|| "batch.library.new".to_owned())
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.new_batch_from_templates(window, cx);
-                        })),
-                ),
-            metrics,
-        );
+        let footer = if let Some(change) = self.batch.ui.library.change {
+            self.change_draft_footer(change, cx)
+        } else {
+            components::modal_footer_noted(
+                div()
+                    .debug_selector(|| "batch.library.note".to_owned())
+                    .child(
+                        self.batch_label(
+                            "Tasks run only after confirmation.",
+                            "任务仅在确认后执行。",
+                        ),
+                    ),
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        self.library_button(
+                            components::compact_button(ux.batch_close, Variant::Ghost, metrics)
+                                .id("batch.library.dismiss")
+                                .debug_selector(|| "batch.library.dismiss".to_owned()),
+                            LibraryAction::Dismiss,
+                            None,
+                            cx,
+                        ),
+                    )
+                    .when(self.batch.delete_asked().is_none(), |actions| {
+                        actions.child(
+                            self.library_button(
+                                components::compact_button(
+                                    ux.batch_library_new,
+                                    Variant::Primary,
+                                    metrics,
+                                )
+                                .id("batch.library.new")
+                                .debug_selector(|| "batch.library.new".to_owned())
+                                .tooltip(components::tooltip(format!(
+                                    "{} · F4",
+                                    ux.batch_library_new
+                                ))),
+                                LibraryAction::New,
+                                None,
+                                cx,
+                            ),
+                        )
+                    }),
+                metrics,
+            )
+        };
         self.batch_workspace_card(
             "batch.library",
             ModalContent {
@@ -1760,7 +1833,7 @@ impl ShelluneView {
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
-            None,
+            self.batch.ui.library_scroll.clone(),
         )
     }
 
@@ -1775,9 +1848,10 @@ impl ShelluneView {
         let id = task.id();
         let mut row = div()
             .flex()
+            .flex_none()
             .items_center()
             .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT));
+            .gap(metrics.space(spacing::TIGHT));
         if self.batch.delete_asked() == Some(id) {
             row = row
                 .child(
@@ -1785,40 +1859,62 @@ impl ShelluneView {
                         .debug_selector(move || format!("batch.library.delete_ask.{index}")),
                 )
                 .child(
-                    components::compact_button(ux.batch_library_delete_no, Variant::Ghost, metrics)
-                        .id(("batch.library.delete_no", index))
-                        .debug_selector(move || format!("batch.library.delete_no.{index}"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.batch.cancel_delete_saved();
-                            cx.notify();
-                        })),
+                    self.library_button(
+                        components::compact_button(
+                            ux.batch_library_delete_no,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id(SharedString::from(format!("batch.library.delete_no.{id}")))
+                        .debug_selector(move || format!("batch.library.delete_no.{index}")),
+                        LibraryAction::Cancel,
+                        Some(id),
+                        cx,
+                    ),
                 )
                 .child(
-                    components::compact_button(
-                        ux.batch_library_delete_yes,
-                        Variant::Danger,
-                        metrics,
-                    )
-                    .id(("batch.library.delete_yes", index))
-                    .debug_selector(move || format!("batch.library.delete_yes.{index}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.delete_saved_batch(id, cx))),
+                    self.library_button(
+                        components::compact_button(
+                            ux.batch_library_delete_yes,
+                            Variant::Danger,
+                            metrics,
+                        )
+                        .id(SharedString::from(format!("batch.library.delete_yes.{id}")))
+                        .debug_selector(move || format!("batch.library.delete_yes.{index}")),
+                        LibraryAction::ConfirmDelete,
+                        Some(id),
+                        cx,
+                    ),
                 );
-        } else {
+        } else if self.batch.ui.library.change.is_none() {
             row = row
                 .child(
-                    components::compact_button(ux.batch_library_edit, Variant::Secondary, metrics)
-                        .id(("batch.library.edit", index))
-                        .debug_selector(move || format!("batch.library.edit.{index}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.edit_saved_batch(id, cx))),
+                    self.library_button(
+                        components::compact_button(
+                            ux.batch_library_edit,
+                            Variant::Secondary,
+                            metrics,
+                        )
+                        .id(SharedString::from(format!("batch.library.edit.{id}")))
+                        .debug_selector(move || format!("batch.library.edit.{index}")),
+                        LibraryAction::Edit,
+                        Some(id),
+                        cx,
+                    ),
                 )
                 .child(
-                    components::compact_button(ux.batch_library_delete, Variant::Ghost, metrics)
-                        .id(("batch.library.delete", index))
-                        .debug_selector(move || format!("batch.library.delete.{index}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.batch.ask_delete_saved(id);
-                            cx.notify();
-                        })),
+                    self.library_button(
+                        components::compact_button(
+                            ux.batch_library_delete,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id(SharedString::from(format!("batch.library.delete.{id}")))
+                        .debug_selector(move || format!("batch.library.delete.{index}")),
+                        LibraryAction::Delete,
+                        Some(id),
+                        cx,
+                    ),
                 );
         }
         let names = task
@@ -1834,22 +1930,25 @@ impl ShelluneView {
         } else {
             names
         };
+        let scroll = self.batch.ui.library_commands.for_item(id);
         let mut commands = div()
             .id(SharedString::from(format!("batch.library.code.{id}")))
+            .debug_selector(|| "batch.library.code".into())
+            .track_scroll(&scroll)
             .overflow_y_scroll()
             .max_h(metrics.scale(TASK_PREVIEW_MAX_HEIGHT))
             .rounded(px(radius::MEDIUM))
             .bg(theme::swatch(palette::SURFACE_SUNKEN))
-            .p(metrics.scale(spacing::SNUG))
+            .p(metrics.space(spacing::SNUG))
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT));
+            .gap(metrics.space(spacing::TIGHT));
         for (i, step) in task.steps().iter().enumerate() {
             commands = commands.child(
                 div()
                     .flex()
                     .flex_none()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::form_hint((i + 1).to_string(), metrics))
                     .child(
                         div()
@@ -1858,7 +1957,7 @@ impl ShelluneView {
                             .text_size(metrics.label_size())
                             .font_family(crate::app::terminal::monospace_family())
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(self.step_label(step)),
+                            .child(redact_batch_text(&self.step_label(step))),
                     ),
             );
         }
@@ -1870,17 +1969,23 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .debug_selector(|| "batch.library.preview".into())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .flex_wrap()
+                    .min_w_0()
                     .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
+                            .id("batch.library.title")
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(components::tooltip(
+                                task.name().unwrap_or(ux.batch_untitled).to_owned(),
+                            ))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(metrics.title_size())
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -1892,7 +1997,17 @@ impl ShelluneView {
                 format!("{}  ·  {names}", ux.batch_targets_section),
                 metrics,
             ))
-            .child(commands)
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .min_w_0()
+                    .child(commands)
+                    .child(crate::app::scrollbar::bar(
+                        "batch.library.code.scroll",
+                        scroll,
+                    )),
+            )
             .child(components::form_hint(
                 format!("{}  ·  {policy}", ux.batch_failure),
                 metrics,
@@ -1900,15 +2015,15 @@ impl ShelluneView {
     }
 
     /// The stored runs: a list to scan, and the detail of the one that was opened.
-    fn batch_history_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn batch_history_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             ux.batch_history_title.to_owned(),
             None,
-            wide.then(|| self.batch_surface_switch(cx).into_any_element()),
+            self.batch_inline_tabs()
+                .then(|| self.batch_surface_switch(cx).into_any_element()),
             "batch.history.close",
             cx,
             |this: &mut Self, cx: &mut Context<Self>| this.dismiss_batch(cx),
@@ -1916,25 +2031,26 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::LOOSE))
-            .pb(metrics.scale(spacing::SNUG))
-            .when(!wide, |el| el.child(self.batch_surface_switch(cx)));
+            .gap(metrics.space(spacing::SNUG))
+            .px(metrics.space(spacing::LOOSE))
+            .pb(metrics.space(spacing::SNUG))
+            .when(!self.batch_inline_tabs(), |el| {
+                el.child(self.batch_surface_switch(cx))
+            });
         if let Some(problem) = self.batch.problem() {
             body = body.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "batch.history.problem".to_owned())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(problem.to_owned())),
+                    .child(SharedString::from(redact_batch_text(problem))),
             );
         }
         if let Some(problem) = self.batch.history().problem() {
-            body = body.child(
-                components::banner(Tone::Danger, metrics)
-                    .debug_selector(|| "batch.history.file_problem".to_owned())
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(problem.to_owned())),
-            );
+            body = body.child(self.batch_read_failure(
+                crate::app::batch::BatchCenterView::History,
+                problem,
+                cx,
+            ));
         }
         body = body.child(match self.batch.stored_open() {
             Some(id) if self.batch.history().entry(id).is_some() => {
@@ -1946,16 +2062,22 @@ impl ShelluneView {
             div()
                 .debug_selector(|| "batch.history.note".to_owned())
                 .child(if self.batch.stored_open().is_some() {
-                    ux.batch_retry_confirm
+                    self.batch_label(
+                        "Retries run unfinished steps only. Completed changes stay in place.",
+                        "重试仅执行未完成的步骤，已执行的更改不会撤销。",
+                    )
                 } else {
-                    ux.batch_history_subtitle
+                    self.batch_label(
+                        "Runs are stored locally. Interrupted runs never resume automatically.",
+                        "运行记录保存在本机。中断的任务不会自动恢复。",
+                    )
                 }),
             div()
                 .flex()
                 .items_center()
                 .flex_wrap()
                 .flex_none()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .children(self.batch.stored_open().map(|_| {
                     components::compact_button(
                         ux.batch_diagnostics_copy,
@@ -1989,7 +2111,11 @@ impl ShelluneView {
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
-            None,
+            if self.batch.stored_open().is_some() {
+                self.batch.ui.history_detail_scroll.clone()
+            } else {
+                self.batch.ui.history_list_scroll.clone()
+            },
         )
     }
 
@@ -2036,13 +2162,13 @@ impl ShelluneView {
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::section_label(
                         format!("{} · F7", ux.batch_history_filter),
                         metrics,
@@ -2086,6 +2212,10 @@ impl ShelluneView {
             );
         }
         if entries.is_empty() {
+            if self.batch.history().problem().is_some() && self.batch.history().entries().is_empty()
+            {
+                return column;
+            }
             let has_filter = !query.trim().is_empty() || self.batch.history_filter().is_some();
             if has_filter && !self.batch.history().entries().is_empty() {
                 column = column.child(
@@ -2221,6 +2351,7 @@ impl ShelluneView {
             )],
         );
         let selected = self.batch.stored_host();
+        let retry_count = library::unfinished_hosts(run);
         let rows = self.batch.stored_rows();
         let failed: Vec<_> = rows
             .iter()
@@ -2242,17 +2373,20 @@ impl ShelluneView {
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.history.detail".to_owned())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .min_w_0()
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
-                            .flex_none()
+                            .id("batch.history.detail.title")
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(components::tooltip(name.clone()))
                             .text_size(metrics.label_size())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -2285,7 +2419,7 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         components::compact_button(ux.batch_history_back, Variant::Ghost, metrics)
                             .id("batch.history.back")
@@ -2362,27 +2496,38 @@ impl ShelluneView {
                         }))
                     }))
                     .child(
-                        components::compact_button(
-                            format!(
-                                "{} · {}",
-                                ux.batch_run_retry,
-                                run.hosts()
-                                    .iter()
-                                    .filter(|host| host.state() != HostState::Succeeded
-                                        && host.first_unfinished_step().is_some())
-                                    .count()
-                            ),
+                        components::button_with_state(
+                            format!("{} · {retry_count}", ux.batch_run_retry),
                             Variant::Secondary,
+                            if retry_count == 0 {
+                                ControlState::Disabled
+                            } else {
+                                ControlState::Resting
+                            },
                             metrics,
                         )
-                        .id("batch.history.retry")
+                        .h(metrics.compact_control_height())
+                        .px(metrics.space(spacing::SNUG))
+                        .text_size(metrics.caption_size())
+                        .id(SharedString::from(format!("batch.history.retry.{id}")))
                         .debug_selector(|| "batch.history.retry".to_owned())
-                        .tooltip(components::tooltip(
-                            self.batch_label("Preview retry (R)", "预览重试 (R)"),
-                        ))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.preview_history_retry(id, cx)),
-                        ),
+                        .tooltip(components::tooltip(if retry_count > 0 {
+                            self.batch_label("Preview retry (R)", "预览重试 (R)")
+                        } else if !run.state().is_finished() {
+                            self.batch_label("Wait for this run to finish.", "请等待本次运行结束。")
+                        } else {
+                            self.batch_label(
+                                "No unfinished steps to retry.",
+                                "所有步骤已完成，无需重试。",
+                            )
+                        }))
+                        .when(retry_count > 0, |button| {
+                            button.on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.preview_history_retry(id, cx)
+                                }),
+                            )
+                        }),
                     ),
             );
         column = column.children(selected.and_then(|host| run.host(host)).and_then(|record| {
@@ -2408,7 +2553,11 @@ impl ShelluneView {
             if let Some(code) = step.exit() {
                 label.push(copy::fill(ux.batch_exit, &[("code", &code.to_string())]));
             }
-            if let Some(reason) = step.detail().or_else(|| record.detail()) {
+            if let Some(reason) = step
+                .detail()
+                .filter(|reason| Some(*reason) != record.detail())
+                .or_else(|| results::failure_detail(record))
+            {
                 label.push(redact_batch_text(reason));
             }
             Some(
@@ -2432,7 +2581,7 @@ impl ShelluneView {
         }
         let row_height = metrics.scale(HISTORY_HOST_ROW_HEIGHT);
         let list_height =
-            (row_height * count as f32).min(metrics.scale(if self.batch_output_expanded {
+            (row_height * count as f32).min(metrics.scale(if self.batch.ui.history_expanded {
                 HOSTS_MAX_HEIGHT
             } else {
                 300.0
@@ -2449,30 +2598,15 @@ impl ShelluneView {
             for &index in &rows[range] {
                 let host = &run.hosts()[index];
                 let host_id = host.target().host_id();
-                let mut steps = div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .debug_selector(move || format!("batch.history.steps.{index}"));
-                for step in host.steps() {
-                    let exit = step
-                        .exit()
-                        .map(|code| copy::fill(ux.batch_exit, &[("code", &code.to_string())]))
-                        .unwrap_or_default();
-                    let label = if exit.is_empty() {
-                        step_state_text(step.state(), ux).to_owned()
-                    } else {
-                        format!("{} {exit}", step_state_text(step.state(), ux))
-                    };
-                    steps = steps.child(components::chip(
-                        label,
-                        step_state_tone(step.state()),
-                        metrics,
-                    ));
-                }
+                let shell = view.read(app);
+                let progress = shell.batch_step_progress(run, host);
+                let tooltip = format!(
+                    "{} · {}",
+                    host.target().label(),
+                    host.target().destination()
+                );
                 let weak_click = weak.clone();
-                let mut row = components::list_row_frame(
+                let row = components::list_row_frame(
                     if selected == Some(host_id) {
                         ControlState::Selected
                     } else {
@@ -2483,13 +2617,18 @@ impl ShelluneView {
                 .flex_col()
                 .items_start()
                 .justify_center()
-                .h(row_height - metrics.scale(spacing::HAIRLINE))
+                .py(metrics.space(spacing::HALF))
+                .h(row_height - metrics.space(spacing::HAIRLINE))
                 .overflow_hidden()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .id(SharedString::from(format!("batch.history.host.{index}")))
+                .gap(metrics.space(spacing::HAIRLINE))
+                .id(SharedString::from(format!(
+                    "batch.history.host.{}.{host_id}",
+                    run.id()
+                )))
                 .cursor_pointer()
+                .tooltip(components::tooltip(tooltip))
                 .debug_selector(move || format!("batch.history.host.{index}"))
-                .on_click(move |_event, _window, cx| {
+                .on_click(move |_, _, cx| {
                     let _ = weak_click.update(cx, |this, cx| {
                         this.select_stored_host(host_id, cx);
                     });
@@ -2498,47 +2637,23 @@ impl ShelluneView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .w_full()
                         .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(metrics.label_size())
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(host.target().label().to_owned())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(SharedString::from(host.target().destination())),
-                        )
-                        .child(components::chip(
-                            host_state_text(host.state(), ux),
-                            host_state_tone(host.state()),
-                            metrics,
-                        )),
+                        .child(results::host_identity(host.target(), metrics))
+                        .child(results::host_status(host.state(), metrics, ux)),
                 )
-                .child(steps);
-                if let Some(reason) = host.detail() {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(redact_batch_text(reason))),
-                    );
-                }
+                .child(shell.batch_result_line(
+                    "batch.history",
+                    index,
+                    progress,
+                    results::failure_detail(host).map(str::to_owned),
+                    metrics,
+                ));
                 items.push(
                     div()
                         .h(row_height)
-                        .pb(metrics.scale(spacing::HAIRLINE))
+                        .pb(metrics.space(spacing::HAIRLINE))
                         .child(row)
                         .into_any_element(),
                 );
@@ -2559,18 +2674,18 @@ impl ShelluneView {
                 &self.batch_history_hosts_scroll,
             ));
         let output = self.batch_history_output(run, cx);
-        column = column.child(if self.batch_output_expanded {
+        column = column.child(if self.batch.ui.history_expanded {
             div()
                 .flex()
                 .flex_col()
-                .gap(metrics.scale(spacing::SNUG))
+                .gap(metrics.space(spacing::SNUG))
                 .child(output)
                 .child(list.w_full())
         } else {
             div()
                 .flex()
                 .flex_wrap()
-                .gap(metrics.scale(spacing::SNUG))
+                .gap(metrics.space(spacing::SNUG))
                 .child(list.flex_1().min_w(metrics.scale(RUN_HOSTS_MIN_WIDTH)))
                 .child(output.flex_1().min_w(metrics.scale(RUN_SIDE_MIN_WIDTH)))
         });
@@ -2590,107 +2705,19 @@ impl ShelluneView {
                 .child(ux.batch_history_no_host);
         };
         let detail = self.batch.stored_detail_open();
-        let copy_text = detail
-            .map(|detail| {
-                detail
-                    .output
-                    .lines()
-                    .iter()
-                    .map(|line| redact_batch_text(&line.text))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .filter(|text| !text.is_empty());
-        let output_height = if self.batch_output_expanded {
-            metrics.scale(HISTORY_OUTPUT_EXPANDED_HEIGHT)
-        } else {
-            metrics.scale(OUTPUT_HEIGHT)
-        };
-        let mut output = div()
-            .id("batch.history.output")
-            .flex()
-            .flex_col()
-            .h(output_height)
-            .overflow_y_scroll()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SEGMENT_TRACK))
-            .font_family(crate::app::terminal::monospace_family())
-            .debug_selector(|| "batch.history.output".to_owned());
-        match detail.map(|detail| detail.output.lines()) {
-            Some(lines) if !lines.is_empty() => {
-                if let Some(dropped) = detail.map(|detail| detail.output.dropped())
-                    && dropped > 0
-                {
-                    output = output.child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "batch.history.output.dropped".to_owned())
-                            .child(copy::fill(
-                                ux.batch_run_output_dropped,
-                                &[("count", &dropped.to_string())],
-                            )),
-                    );
-                }
-                for line in lines {
-                    let text = if line.text.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        line.text.clone()
-                    };
-                    output = output.child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(if line.is_error() {
-                                palette::DANGER
-                            } else {
-                                palette::TEXT_SECONDARY
-                            }))
-                            .child(SharedString::from(redact_batch_text(&text))),
-                    );
-                }
-            }
-            // A log that was not read is not a log that printed nothing: the empty state
-            // says "no output", so a read that failed has to say so instead of borrowing
-            // it, or a damaged or missing run log would read as a quiet host.
-            None => {
-                let text = match self.batch.problem() {
-                    Some(problem) => copy::fill(
-                        ux.batch_history_output_unread_reason,
-                        &[("reason", &redact_batch_text(problem))],
-                    ),
-                    None => ux.batch_history_output_unread.to_owned(),
-                };
-                output = output.child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .debug_selector(|| "batch.history.output.unread".to_owned())
-                        .child(SharedString::from(text)),
-                );
-            }
-            Some(_) => {
-                output = output.child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "batch.history.output.empty".to_owned())
-                        .child(ux.batch_run_output_empty),
-                );
-            }
-        }
+        let (heading, output) = self.batch_output_sections(
+            results::OutputPane::History,
+            run.id(),
+            host,
+            detail.map(|detail| &detail.output),
+            cx,
+        );
         // The times come from the log, so the offsets are the run's own and not the
         // wall clock the page was opened at.
         let mut timeline = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "batch.history.timeline".to_owned())
             .child(components::section_label(ux.batch_run_timeline, metrics));
         let start = run.started_at_unix();
@@ -2714,102 +2741,18 @@ impl ShelluneView {
                         _ => String::new(),
                     })
                     .unwrap_or_default();
-                timeline = timeline.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(metrics.scale(spacing::TIGHT))
-                        .debug_selector(move || format!("batch.history.timeline.{index}"))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(copy::fill(
-                                    ux.batch_run_step,
-                                    &[("index", &(index + 1).to_string())],
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .child(SharedString::from(command)),
-                        )
-                        .child(components::chip(
-                            step_state_text(step.state(), ux),
-                            step_state_tone(step.state()),
-                            metrics,
-                        ))
-                        .when(!offsets.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                                    .child(SharedString::from(offsets)),
-                            )
-                        }),
-                );
+                timeline = timeline.child(self.batch_timeline_entry(
+                    "batch.history",
+                    step,
+                    command,
+                    offsets,
+                ));
             }
         }
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap(metrics.scale(spacing::HALF));
-        if let Some(copy_text) = copy_text {
-            actions = actions.child(
-                self.icon_text_button(
-                    SharedString::from("batch.history.output.copy"),
-                    Icon::Copy,
-                    ux.batch_output_copy,
-                    Variant::Ghost,
-                    cx,
-                    move |this, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
-                        this.toast(Tone::Positive, copy::ux().batch_output_copied, None, cx);
-                    },
-                )
-                .h(metrics.compact_control_height()),
-            );
-        }
-        actions = actions.child(
-            self.icon_text_button(
-                SharedString::from("batch.history.output.expand"),
-                if self.batch_output_expanded {
-                    Icon::Minimize
-                } else {
-                    Icon::Maximize
-                },
-                if self.batch_output_expanded {
-                    ux.batch_output_collapse
-                } else {
-                    ux.batch_output_expand
-                },
-                Variant::Ghost,
-                cx,
-                |this, cx| {
-                    this.batch_output_expanded = !this.batch_output_expanded;
-                    cx.notify();
-                },
-            )
-            .h(metrics.compact_control_height()),
-        );
-        let heading = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(components::section_label(ux.batch_run_output, metrics))
-            .child(actions);
         div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .when(detail.is_some_and(|detail| detail.partial), |el| {
                 el.child(
                     components::form_hint(
@@ -2835,7 +2778,7 @@ impl ShelluneView {
             }))
             .children(
                 run.host(host)
-                    .and_then(|record| record.detail())
+                    .and_then(results::failure_detail)
                     .map(|reason| components::form_hint(redact_batch_text(reason), metrics)),
             )
             .child(output)
@@ -2844,12 +2787,12 @@ impl ShelluneView {
 
     fn batch_preview_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         if let Some(task) = self.batch.review.as_ref() {
-            return self.review_maintenance(task, window, cx);
+            return self.review_maintenance(task, cx);
         }
         let ux = copy::ux();
         let metrics = self.metrics();
-        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
-        let inline_tabs = window.viewport_size().width >= metrics.scale(INLINE_TABS_MIN_WIDTH);
+        let wide = self.batch_has_columns();
+        let inline_tabs = self.batch_inline_tabs();
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             ux.batch_title.to_owned(),
@@ -2863,7 +2806,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::SNUG))
             .when(wide, |pane| pane.flex_1())
             .debug_selector(|| "batch.editor".into());
         if let Some(note) = self.batch.note() {
@@ -2886,12 +2829,13 @@ impl ShelluneView {
             .child(settings)
             .children(self.batch_queue_section(cx));
         let missing = self.unavailable_target();
+        let invalid = self.batch_draft_warning(cx);
         if let Some(problem) = missing.as_deref().or(self.batch.problem()) {
             editor = editor.child(
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "batch.problem".to_owned())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(problem.to_owned())),
+                    .child(SharedString::from(redact_batch_text(problem))),
             );
         }
         let targets = self
@@ -2899,7 +2843,7 @@ impl ShelluneView {
             .when(wide, |pane| {
                 pane.flex_none()
                     .w(metrics.scale(SIDEBAR_WIDTH))
-                    .pr(metrics.scale(spacing::LOOSE))
+                    .pr(metrics.space(spacing::LOOSE))
                     .border_r_1()
                     .border_color(theme::swatch(palette::BORDER))
             });
@@ -2907,39 +2851,43 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .flex_col()
-            .px(metrics.scale(spacing::LOOSE))
-            .pt(metrics.scale(spacing::TIGHT))
-            .pb(metrics.scale(spacing::LOOSE))
-            .gap(metrics.scale(spacing::SNUG))
+            .px(metrics.space(spacing::LOOSE))
+            .pt(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::LOOSE))
+            .gap(metrics.space(spacing::SNUG))
             .when(!inline_tabs, |el| el.child(self.batch_surface_switch(cx)))
             .child(
                 div()
                     .flex()
-                    .gap(metrics.scale(spacing::LOOSE))
+                    .gap(metrics.space(spacing::LOOSE))
                     .when(!wide, |el| el.flex_col())
                     .child(targets)
                     .child(editor),
             );
-        let summary = copy::fill(
-            ux.batch_library_row_meta,
-            &[
-                ("hosts", &self.batch.target_count().to_string()),
-                ("steps", &self.batch.steps().len().to_string()),
-                (
-                    "concurrency",
-                    self.batch.concurrency().map_or("–", |f| f.read(cx).text()),
-                ),
-            ],
+        let summary = labels::task_meta(
+            ux,
+            self.batch.target_count(),
+            self.batch.steps().len(),
+            self.batch.concurrency_value(cx).ok(),
         );
+        let can_queue =
+            self.batch.is_watching() && self.batch.target_count() > 0 && missing.is_none();
         let footer = components::modal_footer_noted(
             div()
                 .debug_selector(|| "batch.footer.note".to_owned())
-                .child(summary),
+                .child(summary)
+                .children(invalid.map(|issue| {
+                    div()
+                        .debug_selector(|| "batch.editor.invalid".into())
+                        .text_color(theme::swatch(palette::DANGER))
+                        .whitespace_normal()
+                        .child(issue)
+                })),
             div()
                 .flex()
                 .items_center()
                 .flex_none()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(
                     // Saving is the other half of the editor: it writes the
                     // definition and starts nothing, which is what makes a task
@@ -2965,24 +2913,24 @@ impl ShelluneView {
                         cx,
                     ),
                 )
-                .when(
-                    self.batch.second_run_refusal().is_some()
-                        && self.batch.target_count() > 0
-                        && missing.is_none(),
-                    |row| {
-                        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-                        row.child(
-                            components::button(wb.batch_queue_run, Variant::Primary, metrics)
+                .child(
+                    if can_queue {
+                        let label = if self.batch.maintenance() {
+                            self.batch_label("Review to queue", "核对后加入队列")
+                        } else {
+                            self.batch_queue_label(false)
+                        };
+                        self.editor_button(
+                            components::button(label, Variant::Primary, metrics)
                                 .id("batch.preview.queue")
                                 .debug_selector(|| "batch.preview.queue".to_owned())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.queue_batch_from_editor(cx);
-                                })),
+                                .tooltip(components::tooltip(self.batch_label(
+                                    "Another run is active. Queued tasks start in order when it finishes.",
+                                    "当前有任务运行，结束后会按顺序执行队列中的任务。",
+                                ))),
+                            EditorAction::Queue, cx,
                         )
-                    },
-                )
-                .child(
-                    if self.batch.second_run_refusal().is_some()
+                    } else if self.batch.second_run_refusal().is_some()
                         || self.batch.target_count() == 0
                         || missing.is_some()
                     {
@@ -2992,10 +2940,10 @@ impl ShelluneView {
                         components::button_with_state(
                             ux.batch_confirm,
                             Variant::Primary,
-                            components::ControlState::Disabled,
+                            ControlState::Disabled,
                             metrics,
                         )
-                        .id("batch.preview.confirm")
+                        .id("batch.preview.confirm.disabled")
                         .debug_selector(|| "batch.preview.confirm".to_owned())
                         .tooltip(components::tooltip(SharedString::from(
                             missing.unwrap_or_else(|| {
@@ -3036,7 +2984,7 @@ impl ShelluneView {
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
-            Some(self.batch_editor_scroll.clone()),
+            self.batch_editor_scroll.clone(),
         )
     }
 
@@ -3050,7 +2998,7 @@ impl ShelluneView {
             let mut review = div()
                 .flex()
                 .flex_col()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(components::section_label(ux.batch_steps_section, metrics));
             for (i, command) in self.batch.commands(cx).into_iter().enumerate() {
                 let command = self
@@ -3070,7 +3018,7 @@ impl ShelluneView {
         let mut fields = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.steps".to_owned());
         for (index, field) in self.batch.steps().iter().enumerate() {
             if let Some(op) = self.batch.operation(index) {
@@ -3194,25 +3142,45 @@ impl ShelluneView {
                             .child(SharedString::from(label)),
                     )
                     .child(
-                        components::compact_button(ux.batch_step_add, Variant::Secondary, metrics)
-                            .id("batch.step.add")
-                            .debug_selector(|| "batch.step.add".to_owned())
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                let _ = this.batch.add_step(cx);
-                                cx.notify();
-                            })),
+                        components::compact_button_with_state(
+                            ux.batch_step_add,
+                            Variant::Secondary,
+                            if count < shellune_core::MAX_BATCH_STEPS {
+                                ControlState::Resting
+                            } else {
+                                ControlState::Disabled
+                            },
+                            metrics,
+                        )
+                        .id("batch.step.add")
+                        .debug_selector(|| "batch.step.add".to_owned())
+                        .when(count >= shellune_core::MAX_BATCH_STEPS, |el| {
+                            el.tooltip(components::tooltip(self.batch_issue_label(
+                                &shellune_core::BatchProblem::TooManySteps {
+                                    max: shellune_core::MAX_BATCH_STEPS,
+                                    found: count + 1,
+                                },
+                            )))
+                        })
+                        .when(
+                            count < shellune_core::MAX_BATCH_STEPS,
+                            |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    if this.batch.add_step(cx).is_ok()
+                                        && let Some(step) = this.batch.steps().last()
+                                    {
+                                        this.batch_reveal_field(
+                                            step.read(cx).focus_handle().clone(),
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
+                            },
+                        ),
                     ),
             )
             .child(components::form_hint(wb.batch_multiline_hint, metrics))
-            .child(
-                div()
-                    .id("batch.steps.scroll")
-                    .flex()
-                    .flex_col()
-                    .max_h(metrics.scale(LIST_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .child(fields.flex_none()),
-            )
+            .child(fields.flex_none())
     }
 
     pub(super) fn insert_snippet_into_batch_step(
@@ -3264,8 +3232,8 @@ impl ShelluneView {
         div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
-            .pt(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
+            .pt(metrics.space(spacing::SNUG))
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "batch.limits".to_owned())
@@ -3274,7 +3242,7 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::section_label(ux.batch_failure, metrics))
                     .child(policies),
             )
@@ -3288,7 +3256,7 @@ impl ShelluneView {
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .children(concurrency.map(|field| {
                                 self.editor_field(field.read(cx).focus_handle(), cx)
                                     .flex()
@@ -3328,9 +3296,9 @@ impl ShelluneView {
     // The run
     // -----------------------------------------------------------------------
 
-    fn batch_run_dialog(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn batch_run_dialog(&self, _window: &Window, cx: &mut Context<Self>) -> Div {
         if let Some(task) = &self.batch.review {
-            return self.review_maintenance(task, window, cx);
+            return self.review_maintenance(task, cx);
         }
         let ux = copy::ux();
         let metrics = self.metrics();
@@ -3342,12 +3310,13 @@ impl ShelluneView {
             .task()
             .name()
             .map_or_else(|| ux.batch_title.to_owned(), str::to_owned);
-        let wide = window.viewport_size().width >= metrics.scale(TWO_COLUMN_MIN_WIDTH);
+        let wide = self.batch_has_columns();
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             title,
             None,
-            wide.then(|| self.batch_surface_switch(cx).into_any_element()),
+            self.batch_inline_tabs()
+                .then(|| self.batch_surface_switch(cx).into_any_element()),
             "batch.run.close",
             cx,
             |this: &mut Self, cx: &mut Context<Self>| this.dismiss_batch(cx),
@@ -3358,7 +3327,9 @@ impl ShelluneView {
             .gap(metrics.space(spacing::SNUG))
             .px(metrics.space(spacing::LOOSE))
             .pb(metrics.space(spacing::SNUG))
-            .when(!wide, |el| el.child(self.batch_surface_switch(cx)))
+            .when(!self.batch_inline_tabs(), |el| {
+                el.child(self.batch_surface_switch(cx))
+            })
             .child(self.batch_run_status(page, cx))
             .children(self.batch_queue_section(cx));
         if let Some(problem) = page.problem() {
@@ -3366,7 +3337,7 @@ impl ShelluneView {
                 components::banner(Tone::Danger, metrics)
                     .debug_selector(|| "batch.run.problem".to_owned())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(SharedString::from(problem.to_owned())),
+                    .child(SharedString::from(redact_batch_text(problem))),
             );
         }
         if let Some(problem) = self.batch.problem() {
@@ -3388,7 +3359,7 @@ impl ShelluneView {
             div()
                 .flex()
                 .flex_col()
-                .gap(metrics.scale(spacing::SNUG))
+                .gap(metrics.space(spacing::SNUG))
                 .child(self.batch_run_side(page, cx))
                 .child(self.batch_run_hosts(page, cx))
         } else {
@@ -3397,7 +3368,7 @@ impl ShelluneView {
                 .flex_row()
                 .flex_wrap()
                 .items_start()
-                .gap(metrics.scale(spacing::SNUG))
+                .gap(metrics.space(spacing::SNUG))
                 .child(self.batch_run_hosts(page, cx))
                 .child(self.batch_run_side(page, cx))
         });
@@ -3409,8 +3380,18 @@ impl ShelluneView {
                         "APT uses the local index · Select hosts to review upgrades",
                         "APT 使用本地索引 · 勾选主机后核对升级",
                     )
-                } else {
+                } else if page.state() == RunState::Running {
+                    self.batch_label(
+                        "Pausing stops new steps. Commands already running continue.",
+                        "暂停后不再启动新步骤，运行中的命令会继续执行。",
+                    )
+                } else if page.is_finished() {
                     ux.batch_no_rollback
+                } else {
+                    self.batch_label(
+                        "You can switch to another workspace and return from the top bar.",
+                        "可切换至其他工作区，之后从顶部状态栏返回。",
+                    )
                 }),
             self.batch_run_controls(page, cx),
             metrics,
@@ -3423,7 +3404,7 @@ impl ShelluneView {
                 body: body.into_any_element(),
                 footer: Some(footer),
             },
-            None,
+            self.batch.ui.run_scroll.clone(),
         )
     }
 
@@ -3433,31 +3414,21 @@ impl ShelluneView {
         let metrics = self.metrics();
         let tone = run_state_tone(page.state());
         let pending_trust = page.pending_trust_hosts();
-        let text = copy::fill(
-            ux.batch_run_progress,
-            &[
-                ("done", &page.finished_hosts().to_string()),
-                ("total", &page.total_hosts().to_string()),
-                ("running", &page.running_hosts().to_string()),
-                (
-                    "concurrency",
-                    &page.confirmed().task().concurrency().to_string(),
-                ),
-            ],
-        );
+        let failed = page.failed_hosts();
+        let text = self.batch_run_progress_label(page);
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.run.status".to_owned())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(components::chip(
-                        run_state_text(page.state(), ux),
+                        self.batch_run_label(page.state()),
                         tone,
                         metrics,
                     ))
@@ -3469,34 +3440,19 @@ impl ShelluneView {
                             .debug_selector(|| "batch.run.progress".to_owned())
                             .child(SharedString::from(text)),
                     )
-                    .child(components::chip(
-                        copy::fill(
-                            ux.batch_count_steps,
-                            &[("count", &page.confirmed().task().steps().len().to_string())],
-                        ),
-                        Tone::Neutral,
-                        metrics,
-                    ))
-                    .when(page.failed_hosts() > 0, |row| {
+                    .when(failed > 0, |row| {
+                        let label = copy::fill_count(
+                            self.batch_label("Review failures · {count}", "查看失败主机 · {count}"),
+                            failed,
+                        );
                         row.child(
-                            components::chip(
-                                format!("{} {}", page.failed_hosts(), ux.batch_host_failed),
-                                Tone::Danger,
-                                metrics,
-                            )
-                            .id("batch.run.failed")
-                            .cursor_pointer()
-                            .debug_selector(|| "batch.run.failed".into())
-                            .tooltip(components::tooltip(ux.batch_filter_failed))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.batch_run_search
-                                    .update(cx, |field, cx| field.set_text("", cx));
-                                this.batch
-                                    .set_run_host_filter(Some(BatchHostFilter::Failed));
-                                this.batch_run_hosts_scroll
-                                    .scroll_to_item(0, ScrollStrategy::Top);
-                                cx.notify();
-                            })),
+                            components::compact_button(label, Variant::Secondary, metrics)
+                                .id("batch.run.failed")
+                                .debug_selector(|| "batch.run.failed".into())
+                                .tooltip(components::tooltip(ux.batch_filter_failed))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.filter_batch_run(Some(BatchHostFilter::Failed), true, cx);
+                                })),
                         )
                     })
                     .when(pending_trust > 0, |row| {
@@ -3513,13 +3469,11 @@ impl ShelluneView {
                             .debug_selector(|| "batch.run.pending_trust".to_owned())
                             .on_click(cx.listener(
                                 |this, _event, _window, cx| {
-                                    this.batch_run_search
-                                        .update(cx, |field, cx| field.set_text("", cx));
-                                    if let Some(idx) = this.batch.jump_to_pending_trust() {
-                                        this.batch_run_hosts_scroll
-                                            .scroll_to_item(idx, ScrollStrategy::Top);
-                                    }
-                                    cx.notify();
+                                    this.filter_batch_run(
+                                        Some(BatchHostFilter::PendingTrust),
+                                        true,
+                                        cx,
+                                    );
                                 },
                             )),
                         )
@@ -3562,7 +3516,7 @@ impl ShelluneView {
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.run.controls".to_owned());
         if finished && page.is_update_check() {
             let count = page.upgrade_selection.len();
@@ -3585,7 +3539,11 @@ impl ShelluneView {
                 .debug_selector(|| "batch.upgrade.review".into())
                 .when(count > 0, |b| {
                     b.on_click(cx.listener(|this, _, _, cx| {
+                        this.batch.ui.queue_after = None;
+                        this.batch.ui.review_scroll.set_offset(Default::default());
+                        this.batch.ui.review_targets.set_offset(Default::default());
                         this.batch.review_upgrade();
+                        this.field_focus_pending = Some(this.root_focus.clone());
                         cx.notify();
                     }))
                 }),
@@ -3595,7 +3553,7 @@ impl ShelluneView {
             let cancelling = page.state() == RunState::Cancelling;
             if page.state() == RunState::Paused {
                 controls = controls.child(
-                    components::compact_button(ux.batch_run_resume, Variant::Primary, metrics)
+                    components::compact_button(ux.batch_run_resume, Variant::Secondary, metrics)
                         .id("batch.run.resume")
                         .debug_selector(|| "batch.run.resume".to_owned())
                         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -3615,7 +3573,7 @@ impl ShelluneView {
                         metrics,
                     )
                     .h(metrics.compact_control_height())
-                    .px(metrics.scale(spacing::SNUG))
+                    .px(metrics.space(spacing::SNUG))
                     .text_size(metrics.caption_size())
                     .id("batch.run.pause")
                     .debug_selector(|| "batch.run.pause".to_owned())
@@ -3629,7 +3587,7 @@ impl ShelluneView {
             controls = controls.child(
                 components::button_with_state(
                     if cancelling {
-                        run_state_text(RunState::Cancelling, ux)
+                        self.batch_run_label(RunState::Cancelling)
                     } else {
                         ux.batch_run_cancel
                     },
@@ -3642,7 +3600,7 @@ impl ShelluneView {
                     metrics,
                 )
                 .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::SNUG))
+                .px(metrics.space(spacing::SNUG))
                 .text_size(metrics.caption_size())
                 .id("batch.run.cancel")
                 .debug_selector(|| "batch.run.cancel".to_owned())
@@ -3653,7 +3611,7 @@ impl ShelluneView {
                 }),
             );
         }
-        if page.can_retry() {
+        if page.can_retry() && library::unfinished_hosts(page.run()) > 0 {
             controls = controls.child(
                 components::compact_button(ux.batch_run_retry, Variant::Secondary, metrics)
                     .id("batch.run.retry")
@@ -3702,15 +3660,19 @@ impl ShelluneView {
             // indicator brings this one back, with the chosen host and its output
             // still in place (R11, R13).
             controls = controls.child(
-                components::compact_button(ux.batch_run_background, Variant::Primary, metrics)
-                    .id("batch.run.background")
-                    .debug_selector(|| "batch.run.background".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(
-                        ux.batch_run_background_hint,
-                    )))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.background_batch(cx);
-                    })),
+                components::compact_button(
+                    self.batch_label("Run in background", "转入后台"),
+                    Variant::Primary,
+                    metrics,
+                )
+                .id("batch.run.background")
+                .debug_selector(|| "batch.run.background".to_owned())
+                .tooltip(components::tooltip(SharedString::from(
+                    ux.batch_run_background_hint,
+                )))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.background_batch(cx);
+                })),
             );
         }
         controls
@@ -3730,15 +3692,11 @@ impl ShelluneView {
                         choice: Option<BatchHostFilter>,
                         cx: &mut Context<Self>| {
                 components::segment(label, active_filter == choice, metrics)
+                    .px(metrics.space(spacing::NARROW))
                     .id(selector)
                     .debug_selector(move || selector.to_owned())
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.batch.set_run_host_filter(choice);
-                        this.batch
-                            .align_run_host(this.batch_run_search.read(cx).text());
-                        this.batch_run_hosts_scroll
-                            .scroll_to_item(0, ScrollStrategy::Top);
-                        cx.notify();
+                        this.filter_batch_run(choice, false, cx);
                     }))
             };
             let mut pills = components::segmented(metrics)
@@ -3785,10 +3743,7 @@ impl ShelluneView {
                         .id("batch.run.clear_filters")
                         .debug_selector(|| "batch.run.clear_filters".to_owned())
                         .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.batch_run_search
-                                .update(cx, |field, cx| field.set_text("", cx));
-                            this.batch.set_run_host_filter(None);
-                            cx.notify();
+                            this.filter_batch_run(None, true, cx);
                         }))
                         .into_any_element(),
                 ),
@@ -3816,44 +3771,13 @@ impl ShelluneView {
                     };
                     let question = page.question(id);
                     let is_selected = selected == Some(id);
-                    let tone = host_state_tone(host.state());
-                    let mut steps = div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(metrics.scale(spacing::HAIRLINE))
-                        .debug_selector(move || format!("batch.run.steps.{index}"));
                     let shell = view.read(app);
-                    for step in host.steps() {
-                        if let Some(kind) = page
-                            .run()
-                            .task()
-                            .steps()
-                            .get(step.index() as usize)
-                            .and_then(shellune_core::BatchStep::operation)
-                        {
-                            steps = steps.child(components::chip(
-                                shell.operation_short_name(kind),
-                                step_state_tone(step.state()),
-                                metrics,
-                            ));
-                            continue;
-                        }
-                        let exit = step
-                            .exit()
-                            .map(|code| copy::fill(ux.batch_exit, &[("code", &code.to_string())]))
-                            .unwrap_or_default();
-                        let label = if exit.is_empty() {
-                            step_state_text(step.state(), ux).to_owned()
-                        } else {
-                            format!("{} {exit}", step_state_text(step.state(), ux))
-                        };
-                        steps = steps.child(components::chip(
-                            label,
-                            step_state_tone(step.state()),
-                            metrics,
-                        ));
-                    }
+                    let progress = shell.batch_step_progress(page.run(), host);
+                    let tooltip = format!(
+                        "{} · {}",
+                        host.target().label(),
+                        host.target().destination()
+                    );
                     let changed = matches!(
                         question,
                         Some(crate::app::batch::BatchQuestion::HostKey {
@@ -3892,7 +3816,7 @@ impl ShelluneView {
                                 .to_owned(),
                         )
                     } else {
-                        host.detail()
+                        results::failure_detail(host)
                             .map(str::to_owned)
                             .or_else(|| question.as_ref().map(|q| q.text(ux)))
                             .or_else(|| active.map(|step| shell.step_label(step)))
@@ -3919,7 +3843,9 @@ impl ShelluneView {
                                 .batch_label("Count unknown · see output", "数量未知 · 查看输出")
                                 .to_owned(),
                         })
-                    } else if page.is_update_check() && host.state() == HostState::Failed {
+                    } else if host.state() == HostState::Failed
+                        && (page.is_update_check() || reason.is_none())
+                    {
                         page.output(id)
                             .and_then(|o| {
                                 o.lines()
@@ -3943,13 +3869,16 @@ impl ShelluneView {
                     let mut top_row = div()
                         .flex()
                         .items_center()
-                        .gap(metrics.scale(spacing::TIGHT))
+                        .gap(metrics.space(spacing::TIGHT))
                         .w_full()
                         .min_w_0()
                         .when(can_upgrade, |row| {
                             row.child(
                                 div()
-                                    .id(("batch.upgrade.select", index))
+                                    .id(SharedString::from(format!(
+                                        "batch.upgrade.select.{}.{id}",
+                                        page.run().id()
+                                    )))
                                     .debug_selector(move || format!("batch.upgrade.select.{index}"))
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
@@ -3964,42 +3893,10 @@ impl ShelluneView {
                                     )),
                             )
                         })
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(metrics.label_size())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(host.target().label().to_owned())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(SharedString::from(host.target().destination())),
-                        )
-                        .child(components::chip(
-                            host_state_text(host.state(), ux),
-                            tone,
-                            metrics,
-                        ))
-                        .when(host.target().starts_at() > 0, |row| {
-                            row.child(components::chip(
-                                copy::fill(
-                                    ux.batch_from_step,
-                                    &[(
-                                        "step",
-                                        &(host.target().starts_at() as usize + 1).to_string(),
-                                    )],
-                                ),
-                                Tone::Neutral,
-                                metrics,
-                            ))
-                        });
+                        .child(results::host_identity(host.target(), metrics))
+                        .child(results::host_status(host.state(), metrics, ux));
                     if question.is_some() && !changed {
+                        let request = TrustRequest::new(page, id);
                         let weak_accept = weak.clone();
                         let weak_decline = weak.clone();
                         top_row = top_row.child(
@@ -4007,7 +3904,7 @@ impl ShelluneView {
                                 .flex()
                                 .flex_none()
                                 .items_center()
-                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .gap(metrics.space(spacing::HAIRLINE))
                                 .debug_selector(move || format!("batch.run.question.{index}"))
                                 .child(
                                     components::compact_button(
@@ -4015,12 +3912,17 @@ impl ShelluneView {
                                         Variant::Secondary,
                                         metrics,
                                     )
-                                    .id(SharedString::from(format!("batch.run.accept.{index}")))
+                                    .id(request.button_id("batch.run.accept"))
                                     .debug_selector(move || format!("batch.run.accept.{index}"))
                                     .on_click(
                                         move |_event, _window, cx| {
+                                            cx.stop_propagation();
                                             let _ = weak_accept.update(cx, |this, cx| {
-                                                this.answer_batch_trust(id, true, cx);
+                                                this.answer_batch_trust(
+                                                    request,
+                                                    TrustAction::Accept,
+                                                    cx,
+                                                );
                                             });
                                         },
                                     ),
@@ -4031,19 +3933,24 @@ impl ShelluneView {
                                         Variant::Ghost,
                                         metrics,
                                     )
-                                    .id(SharedString::from(format!("batch.run.decline.{index}")))
+                                    .id(request.button_id("batch.run.decline"))
                                     .debug_selector(move || format!("batch.run.decline.{index}"))
                                     .on_click(
                                         move |_event, _window, cx| {
+                                            cx.stop_propagation();
                                             let _ = weak_decline.update(cx, |this, cx| {
-                                                this.answer_batch_trust(id, false, cx);
+                                                this.answer_batch_trust(
+                                                    request,
+                                                    TrustAction::Decline,
+                                                    cx,
+                                                );
                                             });
                                         },
                                     ),
                                 ),
                         );
                     }
-                    let mut row = components::list_row_frame(
+                    let row = components::list_row_frame(
                         if is_selected {
                             ControlState::Selected
                         } else {
@@ -4054,36 +3961,35 @@ impl ShelluneView {
                     .flex_col()
                     .items_start()
                     .justify_center()
-                    .h(row_height - metrics.scale(spacing::HAIRLINE))
+                    .py(metrics.space(spacing::HALF))
+                    .h(row_height - metrics.space(spacing::HAIRLINE))
                     .overflow_hidden()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .id(SharedString::from(format!("batch.run.host.{index}")))
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .id(SharedString::from(format!(
+                        "batch.run.host.{}.{id}",
+                        page.run().id()
+                    )))
                     .cursor_pointer()
+                    .tooltip(components::tooltip(tooltip))
                     .debug_selector(move || format!("batch.run.host.{index}"))
-                    .on_click(move |_event, _window, cx| {
+                    .on_click(move |_, _, cx| {
                         let _ = weak_select.update(cx, |this, cx| {
                             this.batch.select_host(id);
                             cx.notify();
                         });
                     })
                     .child(top_row)
-                    .child(steps);
-                    if let Some(reason) = reason {
-                        row = row.child(
-                            div()
-                                .debug_selector(move || format!("batch.run.summary.{index}"))
-                                .flex_none()
-                                .w_full()
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .child(SharedString::from(reason)),
-                        );
-                    }
+                    .child(shell.batch_result_line(
+                        "batch.run",
+                        index,
+                        progress,
+                        reason,
+                        metrics,
+                    ));
                     items.push(
                         div()
                             .h(row_height)
-                            .pb(metrics.scale(spacing::HAIRLINE))
+                            .pb(metrics.space(spacing::HAIRLINE))
                             .child(row)
                             .into_any_element(),
                     );
@@ -4111,7 +4017,7 @@ impl ShelluneView {
             .flex_col()
             .flex_1()
             .min_w(metrics.scale(RUN_HOSTS_MIN_WIDTH))
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .children(search_box)
             .children(filter_bar)
             .child(list_el)
@@ -4121,67 +4027,6 @@ impl ShelluneView {
     fn batch_run_side(&self, page: &BatchRunPage, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let copy_text = page
-            .selected()
-            .and_then(|host| page.output(host))
-            .map(|log| {
-                log.lines()
-                    .iter()
-                    .map(|line| redact_batch_text(&line.text))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .filter(|text| !text.is_empty());
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap(metrics.scale(spacing::HALF));
-        if let Some(copy_text) = copy_text {
-            actions = actions.child(
-                self.icon_text_button(
-                    SharedString::from("batch.run.output.copy"),
-                    Icon::Copy,
-                    ux.batch_output_copy,
-                    Variant::Ghost,
-                    cx,
-                    move |this, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_text.clone()));
-                        this.toast(Tone::Positive, copy::ux().batch_output_copied, None, cx);
-                    },
-                )
-                .h(metrics.compact_control_height()),
-            );
-        }
-        actions = actions.child(
-            self.icon_text_button(
-                SharedString::from("batch.run.output.expand"),
-                if self.batch_output_expanded {
-                    Icon::Minimize
-                } else {
-                    Icon::Maximize
-                },
-                if self.batch_output_expanded {
-                    ux.batch_output_collapse
-                } else {
-                    ux.batch_output_expand
-                },
-                Variant::Ghost,
-                cx,
-                |this, cx| {
-                    this.batch_output_expanded = !this.batch_output_expanded;
-                    cx.notify();
-                },
-            )
-            .h(metrics.compact_control_height()),
-        );
-        let heading = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(metrics.scale(spacing::TIGHT))
-            .child(components::section_label(ux.batch_run_output, metrics))
-            .child(actions);
         let mut column = div()
             .flex()
             .flex_col()
@@ -4189,11 +4034,20 @@ impl ShelluneView {
             .when(!self.batch_output_expanded, |el| {
                 el.flex_1().min_w(metrics.scale(RUN_SIDE_MIN_WIDTH))
             })
-            .gap(metrics.scale(spacing::TIGHT))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.run.side".to_owned());
         let Some(host) = page.selected() else {
-            return column.child(heading);
+            return column;
         };
+        let (heading, output) = self.batch_output_sections(
+            results::OutputPane::Live {
+                update_check: page.is_update_check(),
+            },
+            page.run().id(),
+            host,
+            page.output(host),
+            cx,
+        );
         let changed = matches!(
             page.question(host),
             Some(crate::app::batch::BatchQuestion::HostKey {
@@ -4217,7 +4071,7 @@ impl ShelluneView {
                 )
                 .debug_selector(|| "batch.run.output.host".into()),
             );
-            if let Some(reason) = record.detail() {
+            if let Some(reason) = results::failure_detail(record) {
                 column = column.child(components::form_hint(redact_batch_text(reason), metrics));
             }
         }
@@ -4229,15 +4083,23 @@ impl ShelluneView {
         }) = page.question(host)
         {
             column = column
-                .child(self.changed_key_review(host, label, previous, algorithm, fingerprint, cx))
+                .child(self.changed_key_review(
+                    TrustRequest::new(page, host),
+                    label,
+                    previous,
+                    algorithm,
+                    fingerprint,
+                    cx,
+                ))
                 .children(heading);
         } else if let Some(question) = page.question(host) {
+            let request = TrustRequest::new(page, host);
             column = column.child(
                 components::banner(Tone::Warning, metrics)
                     .debug_selector(|| "batch.run.side.question".to_owned())
                     .flex_col()
                     .items_start()
-                    .gap(metrics.scale(spacing::HALF))
+                    .gap(metrics.space(spacing::HALF))
                     .child(
                         div()
                             .whitespace_normal()
@@ -4249,18 +4111,18 @@ impl ShelluneView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(metrics.scale(spacing::TIGHT))
+                            .gap(metrics.space(spacing::TIGHT))
                             .child(
                                 components::compact_button(
                                     ux.batch_trust_accept,
                                     Variant::Secondary,
                                     metrics,
                                 )
-                                .id("batch.run.side.accept")
+                                .id(request.button_id("batch.run.side.accept"))
                                 .debug_selector(|| "batch.run.side.accept".to_owned())
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
-                                        this.answer_batch_trust(host, true, cx);
+                                        this.answer_batch_trust(request, TrustAction::Accept, cx);
                                     },
                                 )),
                             )
@@ -4270,91 +4132,22 @@ impl ShelluneView {
                                     Variant::Ghost,
                                     metrics,
                                 )
-                                .id("batch.run.side.decline")
+                                .id(request.button_id("batch.run.side.decline"))
                                 .debug_selector(|| "batch.run.side.decline".to_owned())
                                 .on_click(cx.listener(
                                     move |this, _event, _window, cx| {
-                                        this.answer_batch_trust(host, false, cx);
+                                        this.answer_batch_trust(request, TrustAction::Decline, cx);
                                     },
                                 )),
                             ),
                     ),
             );
         }
-        let output_height = if self.batch_output_expanded {
-            metrics.scale(RUN_OUTPUT_EXPANDED_HEIGHT)
-        } else {
-            metrics.scale(RUN_OUTPUT_HEIGHT)
-        };
-        let mut output = div()
-            .id("batch.run.output")
-            .flex()
-            .flex_col()
-            .h(output_height)
-            .overflow_y_scroll()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SEGMENT_TRACK))
-            .font_family(crate::app::terminal::monospace_family())
-            .debug_selector(|| "batch.run.output".to_owned());
-        match page.output(host) {
-            Some(log) if !log.lines().is_empty() => {
-                if log.dropped() > 0 {
-                    output = output.child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "batch.run.output.dropped".to_owned())
-                            .child(copy::fill(
-                                ux.batch_run_output_dropped,
-                                &[("count", &log.dropped().to_string())],
-                            )),
-                    );
-                }
-                for line in log.lines() {
-                    // The check result already appears on the host row.
-                    if page.is_update_check()
-                        && !line.is_error()
-                        && line.text.starts_with("SHELLUNE_UPDATES ")
-                    {
-                        continue;
-                    }
-                    let text = if line.text.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        line.text.clone()
-                    };
-                    output = output.child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(if line.is_error() {
-                                palette::DANGER
-                            } else {
-                                palette::TEXT_SECONDARY
-                            }))
-                            .child(SharedString::from(text)),
-                    );
-                }
-            }
-            _ => {
-                output = output.child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "batch.run.output.empty".to_owned())
-                        .child(ux.batch_run_output_empty),
-                );
-            }
-        }
         column = column.child(output).child(
             div()
                 .flex()
                 .flex_col()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .debug_selector(|| "batch.run.timeline".to_owned())
                 .child(components::section_label(ux.batch_run_timeline, metrics)),
         );
@@ -4380,46 +4173,7 @@ impl ShelluneView {
                 (Some(started), None) => offset_text(start, started),
                 _ => String::new(),
             };
-            column = column.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .debug_selector(move || format!("batch.run.timeline.{index}"))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(copy::fill(
-                                ux.batch_run_step,
-                                &[("index", &(index + 1).to_string())],
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(command)),
-                    )
-                    .child(components::chip(
-                        step_state_text(step.state(), ux),
-                        step_state_tone(step.state()),
-                        metrics,
-                    ))
-                    .when(!offsets.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(SharedString::from(offsets)),
-                        )
-                    }),
-            );
+            column = column.child(self.batch_timeline_entry("batch.run", step, command, offsets));
         }
         column
     }
@@ -4981,13 +4735,11 @@ fn batch_library_row_element(
 ) -> Div {
     let select = weak.clone();
     let name = task.name().unwrap_or(ux.batch_untitled).to_owned();
-    let meta = copy::fill(
-        ux.batch_library_row_meta,
-        &[
-            ("hosts", &task.targets().len().to_string()),
-            ("steps", &task.steps().len().to_string()),
-            ("concurrency", &task.concurrency().to_string()),
-        ],
+    let meta = labels::task_meta(
+        ux,
+        task.targets().len(),
+        task.steps().len(),
+        Some(task.concurrency()),
     );
     let row = components::list_row_frame(
         if selected {
@@ -4997,15 +4749,18 @@ fn batch_library_row_element(
         },
         metrics,
     )
-    .h(row_height - metrics.scale(spacing::HAIRLINE))
+    .h(row_height - metrics.space(spacing::HAIRLINE))
     .overflow_hidden()
-    .id(SharedString::from(format!("batch.library.row.{index}")))
+    .id(SharedString::from(format!(
+        "batch.library.row.{}",
+        task.id()
+    )))
     .debug_selector(move || format!("batch.library.row.{index}"))
     .cursor_pointer()
     .on_click(move |_, _, cx| {
         let _ = select.update(cx, |this, cx| {
             this.batch.select_library_row(index);
-            this.batch.cancel_delete_saved();
+            this.clear_library_prompt();
             cx.notify();
         });
     })
@@ -5015,7 +4770,7 @@ fn batch_library_row_element(
             .flex_col()
             .flex_1()
             .min_w_0()
-            .gap(metrics.scale(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE))
             .child(
                 div()
                     .flex_none()
@@ -5036,7 +4791,7 @@ fn batch_library_row_element(
     );
     div()
         .h(row_height)
-        .pb(metrics.scale(spacing::HAIRLINE))
+        .pb(metrics.space(spacing::HAIRLINE))
         .child(row)
 }
 
@@ -5062,9 +4817,9 @@ fn batch_history_row_element(
         },
         metrics,
     )
-    .h(row_height - metrics.scale(spacing::HAIRLINE))
+    .h(row_height - metrics.space(spacing::HAIRLINE))
     .overflow_hidden()
-    .id(SharedString::from(format!("batch.history.row.{index}")))
+    .id(SharedString::from(format!("batch.history.row.{id}")))
     .debug_selector(move || format!("batch.history.row.{index}"));
     let Some(run) = entry.summary() else {
         row = row.child(
@@ -5096,7 +4851,7 @@ fn batch_history_row_element(
         );
         return div()
             .h(row_height)
-            .pb(metrics.scale(spacing::HAIRLINE))
+            .pb(metrics.space(spacing::HAIRLINE))
             .child(row);
     };
     let name = run
@@ -5118,7 +4873,7 @@ fn batch_history_row_element(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .child(
                     div()
                         .flex_none()
@@ -5136,13 +4891,7 @@ fn batch_history_row_element(
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .child(SharedString::from(format!(
                             "{when} · {}",
-                            copy::fill(
-                                ux.batch_history_hosts,
-                                &[
-                                    ("done", &run.finished_hosts().to_string()),
-                                    ("total", &run.hosts().len().to_string()),
-                                ],
-                            )
+                            labels::finished_hosts(run, ux)
                         ))),
                 ),
         )
@@ -5153,7 +4902,7 @@ fn batch_history_row_element(
         ))
         .child(
             components::compact_button(ux.batch_history_open, Variant::Secondary, metrics)
-                .id(SharedString::from(format!("batch.history.open.{index}")))
+                .id(SharedString::from(format!("batch.history.open.{id}")))
                 .debug_selector(move || format!("batch.history.open.{index}"))
                 .on_click(move |_event, _window, cx| {
                     let _ = weak_open.update(cx, |this, cx| {
@@ -5164,6 +4913,6 @@ fn batch_history_row_element(
         );
     div()
         .h(row_height)
-        .pb(metrics.scale(spacing::HAIRLINE))
+        .pb(metrics.space(spacing::HAIRLINE))
         .child(row)
 }
