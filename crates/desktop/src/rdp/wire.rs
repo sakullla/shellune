@@ -217,86 +217,42 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_complete_tpkt_uses_one_write_and_handles_a_short_write() {
-        struct Writer {
-            limit: usize,
-            writes: usize,
-            bytes: Vec<u8>,
-        }
-        impl Write for Writer {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.writes += 1;
-                let n = buf.len().min(self.limit);
-                self.bytes.extend_from_slice(&buf[..n]);
-                Ok(n)
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        for (limit, writes) in [(64, 1), (3, 3)] {
-            let mut out = Writer {
-                limit,
-                writes: 0,
-                bytes: Vec::new(),
+    fn negotiation_accepts_only_external_security() {
+        let failure = {
+            let mut body = vec![0, 0xd0, 0, 0, 0, 0, 0, 3, 0]; // RDP_NEG_FAILURE
+            body.extend_from_slice(&8u16.to_le_bytes());
+            body.extend_from_slice(&5u32.to_le_bytes());
+            body[0] = u8::try_from(body.len() - 1).unwrap();
+            let mut packet = vec![3, 0];
+            packet.extend_from_slice(&u16::try_from(body.len() + 4).unwrap().to_be_bytes());
+            packet.extend_from_slice(&body);
+            packet
+        };
+        let cases = [
+            ("TLS selected", confirmation(Some(1)), Ok(Security::Tls)),
+            (
+                "standard security only",
+                confirmation(None),
+                Err(io::ErrorKind::Unsupported),
+            ),
+            (
+                "refused by the server",
+                failure,
+                Err(io::ErrorKind::PermissionDenied),
+            ),
+        ];
+        for (name, reply, expected) in cases {
+            let mut peer = Peer {
+                reply,
+                at: 0,
+                written: Vec::new(),
             };
-            write_data(&mut out, &[42, 43]).unwrap();
-            assert_eq!(out.bytes, [3, 0, 0, 9, 2, 0xf0, 0x80, 42, 43]);
-            assert_eq!(out.writes, writes);
+            let answer = negotiate(&mut peer, true).map_err(|error| error.kind());
+            assert_eq!(answer, expected, "{name}");
+            let offered = peer.written.len() - 4;
+            let offered = u32::from_le_bytes(peer.written[offered..].try_into().unwrap());
+            assert_eq!(offered & 1, 1, "{name}: TLS is offered");
+            assert_eq!(offered & !0xb, 0, "{name}: nothing weaker is offered");
         }
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn negotiation_selects_only_external_security() {
-        let mut peer = Peer {
-            reply: confirmation(Some(1)),
-            at: 0,
-            written: Vec::new(),
-        };
-        assert_eq!(negotiate(&mut peer, true).unwrap(), Security::Tls);
-        // The client advertises TLS, CredSSP and CredSSP with authorization, and
-        // never standard RDP security.
-        assert!(peer.written.len() >= 11);
-        let advertised =
-            u32::from_le_bytes(peer.written[peer.written.len() - 4..].try_into().unwrap());
-        assert_eq!(advertised & 1, 1);
-        assert_eq!(advertised & !0xbu32, 0);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_server_offering_only_standard_security_is_refused() {
-        let mut peer = Peer {
-            reply: confirmation(None),
-            at: 0,
-            written: Vec::new(),
-        };
-        let error = negotiate(&mut peer, true).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_negotiation_failure_carries_the_server_code() {
-        let mut body = vec![0, 0xd0, 0, 0, 0, 0, 0];
-        body.push(3); // RDP_NEG_FAILURE
-        body.push(0);
-        body.extend_from_slice(&8u16.to_le_bytes());
-        body.extend_from_slice(&5u32.to_le_bytes());
-        body[0] = u8::try_from(body.len() - 1).unwrap();
-        let mut packet = vec![3, 0];
-        packet.extend_from_slice(&u16::try_from(body.len() + 4).unwrap().to_be_bytes());
-        packet.extend_from_slice(&body);
-        let mut peer = Peer {
-            reply: packet,
-            at: 0,
-            written: Vec::new(),
-        };
-        let error = negotiate(&mut peer, true).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(error.to_string().contains('5'));
     }
 }

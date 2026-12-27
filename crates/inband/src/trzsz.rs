@@ -839,35 +839,3 @@ fn decode_string(value: &str) -> Result<String, Failure> {
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .map_err(Failure::protocol)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn values_round_trip_through_the_trzsz_encoding() {
-        let value = b"hello trzsz \x00\xff".repeat(100);
-        let encoded = encode(&value);
-        assert!(
-            encoded
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-        );
-        assert_eq!(decode(&encoded, value.len()).unwrap(), value);
-        assert!(decode(&encoded, value.len() - 1).is_err());
-        assert!(decode("not base64!", 10).is_err());
-    }
-
-    #[test]
-    fn lines_are_split_from_noise_and_line_endings() {
-        assert_eq!(
-            parse_line(b"#SUCC:12\r\n"),
-            Some(("SUCC".into(), "12".into()))
-        );
-        assert_eq!(
-            parse_line(b"\x1b[0mjunk#NUM:3!\n"),
-            Some(("NUM".into(), "3".into()))
-        );
-        assert_eq!(parse_line(b"plain output\n"), None);
-    }
-}

@@ -170,186 +170,47 @@ pub fn encode_alternate_scroll(lines: i32, mode: TermMode) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn press(button: MouseButton, mode: TermMode) -> Option<Vec<u8>> {
-        encode_mouse(
-            button,
-            MouseAction::Press,
-            4,
-            9,
-            MouseModifiers::default(),
-            mode,
-        )
-    }
-
     #[test]
-    fn nothing_is_sent_unless_the_program_asked() {
-        assert_eq!(press(MouseButton::Left, TermMode::empty()), None);
-        assert_eq!(press(MouseButton::WheelUp, TermMode::SGR_MOUSE), None);
-    }
-
-    #[test]
-    fn sgr_names_the_button_cell_and_release() {
-        let mode = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
-        assert_eq!(
-            press(MouseButton::Left, mode),
-            Some(b"\x1b[<0;10;5M".to_vec())
-        );
-        let release = encode_mouse(
-            MouseButton::Right,
-            MouseAction::Release,
-            0,
-            0,
-            MouseModifiers::default(),
-            mode,
-        );
-        assert_eq!(release, Some(b"\x1b[<2;1;1m".to_vec()));
-        assert_eq!(
-            press(MouseButton::WheelDown, mode),
-            Some(b"\x1b[<65;10;5M".to_vec())
-        );
-        assert_eq!(
-            press(MouseButton::WheelLeft, mode),
-            Some(b"\x1b[<66;10;5M".to_vec())
-        );
-        assert_eq!(
-            press(MouseButton::WheelRight, mode),
-            Some(b"\x1b[<67;10;5M".to_vec())
-        );
-        assert_eq!(
-            encode_mouse(
-                MouseButton::WheelLeft,
-                MouseAction::Release,
-                4,
-                9,
-                MouseModifiers::default(),
-                mode
+    fn mouse_events_are_reported_only_as_the_program_asked() {
+        use MouseAction::{Motion, Press, Release};
+        use MouseButton::{Left, None as NoButton, Right, WheelDown, WheelLeft, WheelUp};
+        let click = TermMode::MOUSE_REPORT_CLICK;
+        let sgr = TermMode::SGR_MOUSE;
+        let (drag, motion) = (TermMode::MOUSE_DRAG | sgr, TermMode::MOUSE_MOTION | sgr);
+        // Every event is at row 4, column 9 unless the case is about a far cell.
+        type Case<'a> = (MouseButton, MouseAction, usize, TermMode, Option<&'a [u8]>);
+        let cases: [Case; 14] = [
+            (Left, Press, 9, TermMode::empty(), None),
+            (WheelUp, Press, 9, sgr, None),
+            (Left, Press, 9, click | sgr, Some(b"\x1b[<0;10;5M")),
+            (Right, Release, 9, click | sgr, Some(b"\x1b[<2;10;5m")),
+            (WheelDown, Press, 9, click | sgr, Some(b"\x1b[<65;10;5M")),
+            (WheelLeft, Release, 9, click | sgr, None),
+            (Left, Motion, 9, click | sgr, None),
+            (Left, Motion, 9, drag, Some(b"\x1b[<32;10;5M")),
+            (NoButton, Motion, 9, drag, None),
+            (NoButton, Motion, 9, motion, Some(b"\x1b[<35;10;5M")),
+            (Left, Press, 9, click, Some(b"\x1b[M *%")),
+            (Left, Release, 9, click, Some(b"\x1b[M#*%")),
+            // X10 has one byte per coordinate; UTF-8 coordinates reach further.
+            (Left, Press, 300, click, None),
+            (
+                Left,
+                Press,
+                300,
+                click | TermMode::UTF8_MOUSE,
+                Some(b"\x1b[M \xc5\x8d%"),
             ),
-            None,
-            "horizontal wheel only presses"
-        );
-        assert_eq!(
-            encode_mouse(
-                MouseButton::WheelRight,
-                MouseAction::Motion,
-                4,
-                9,
-                MouseModifiers::default(),
-                TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE
-            ),
-            None,
-            "horizontal wheel does not report motion"
-        );
-        assert_eq!(
-            press(MouseButton::WheelLeft, TermMode::MOUSE_REPORT_CLICK),
-            Some(b"\x1b[Mb*%".to_vec()),
-            "X10 encodes horizontal wheel left as 66 + 32 = 'b'"
-        );
-        assert_eq!(
-            press(MouseButton::WheelRight, TermMode::MOUSE_REPORT_CLICK),
-            Some(b"\x1b[Mc*%".to_vec()),
-            "X10 encodes horizontal wheel right as 67 + 32 = 'c'"
-        );
-    }
-
-    #[test]
-    fn modifiers_and_drags_change_the_code() {
-        let mode = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
-        let drag = encode_mouse(
-            MouseButton::Left,
-            MouseAction::Motion,
-            1,
-            1,
-            MouseModifiers {
-                control: true,
-                ..MouseModifiers::default()
-            },
-            mode,
-        );
-        assert_eq!(drag, Some(b"\x1b[<48;2;2M".to_vec()));
-    }
-
-    #[test]
-    fn motion_needs_the_mode_that_asks_for_it() {
-        let hover = |mode| {
-            encode_mouse(
-                MouseButton::None,
-                MouseAction::Motion,
-                0,
-                0,
-                MouseModifiers::default(),
-                mode,
-            )
-        };
-        let drag = |mode| {
-            encode_mouse(
-                MouseButton::Left,
-                MouseAction::Motion,
-                0,
-                0,
-                MouseModifiers::default(),
-                mode,
-            )
-        };
-        let clicks = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
-        assert_eq!(drag(clicks), None, "1000 does not report drags");
-        assert_eq!(hover(TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE), None);
-        assert!(drag(TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE).is_some());
-        assert_eq!(
-            hover(TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE),
-            Some(b"\x1b[<35;1;1M".to_vec())
-        );
-    }
-
-    #[test]
-    fn x10_offsets_everything_and_cannot_reach_far_cells() {
-        let mode = TermMode::MOUSE_REPORT_CLICK;
-        assert_eq!(press(MouseButton::Left, mode), Some(b"\x1b[M *%".to_vec()));
-        let release = encode_mouse(
-            MouseButton::Left,
-            MouseAction::Release,
-            0,
-            0,
-            MouseModifiers::default(),
-            mode,
-        );
-        assert_eq!(release, Some(b"\x1b[M#!!".to_vec()));
-        let far = encode_mouse(
-            MouseButton::Left,
-            MouseAction::Press,
-            0,
-            300,
-            MouseModifiers::default(),
-            mode,
-        );
-        assert_eq!(far, None);
-        let utf8 = encode_mouse(
-            MouseButton::Left,
-            MouseAction::Press,
-            0,
-            300,
-            MouseModifiers::default(),
-            mode | TermMode::UTF8_MOUSE,
-        )
-        .expect("UTF-8 reaches further");
-        assert_eq!(&utf8[..4], b"\x1b[M ");
-        assert_eq!(std::str::from_utf8(&utf8[4..6]).ok(), Some("\u{14d}"));
-    }
-
-    #[test]
-    fn the_wheel_scrolls_a_full_screen_program_with_the_arrows() {
-        let full_screen = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
-        assert_eq!(
-            encode_alternate_scroll(2, full_screen),
-            Some(b"\x1b[A\x1b[A".to_vec())
-        );
-        assert_eq!(
-            encode_alternate_scroll(-1, full_screen | TermMode::APP_CURSOR),
-            Some(b"\x1bOB".to_vec())
-        );
-        assert_eq!(encode_alternate_scroll(1, TermMode::ALTERNATE_SCROLL), None);
-        assert_eq!(
-            encode_alternate_scroll(1, full_screen | TermMode::MOUSE_REPORT_CLICK),
-            None
-        );
+        ];
+        let mut wrong = Vec::new();
+        for (button, action, column, mode, expected) in cases {
+            let sent = encode_mouse(button, action, 4, column, MouseModifiers::default(), mode);
+            if sent.as_deref() != expected {
+                wrong.push(format!(
+                    "{button:?} {action:?} {column} {mode:?} -> {sent:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

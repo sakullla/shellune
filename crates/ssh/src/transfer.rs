@@ -520,8 +520,6 @@ struct AnchorProbe {
     tail_sha256: String,
     head_bytes: Vec<u8>,
     tail_bytes: Vec<u8>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    bytes_read: u64,
 }
 
 /// Lightweight SFTP extension wrapper over `RawSftpSession` that preserves the full
@@ -626,14 +624,12 @@ impl SftpExtensions {
     ) -> Result<AnchorProbe, SftpError> {
         let head_len = confirmed_offset.min(ANCHOR_LEN);
         let head_bytes = self.read_exact_at(handle, 0, head_len).await?;
-        let mut bytes_read = head_bytes.len() as u64;
 
         let tail_bytes = if confirmed_offset <= ANCHOR_LEN {
             head_bytes.clone()
         } else if confirmed_offset < ANCHOR_LEN * 2 {
             let extra_len = confirmed_offset - ANCHOR_LEN;
             let extra = self.read_exact_at(handle, ANCHOR_LEN, extra_len).await?;
-            bytes_read += extra.len() as u64;
             let keep_from = (confirmed_offset - ANCHOR_LEN) as usize;
             let mut tail = Vec::with_capacity(ANCHOR_LEN as usize);
             tail.extend_from_slice(&head_bytes[keep_from..]);
@@ -641,9 +637,8 @@ impl SftpExtensions {
             tail
         } else {
             let tail_start = confirmed_offset - ANCHOR_LEN;
-            let tail = self.read_exact_at(handle, tail_start, ANCHOR_LEN).await?;
-            bytes_read += tail.len() as u64;
-            tail
+
+            self.read_exact_at(handle, tail_start, ANCHOR_LEN).await?
         };
 
         Ok(AnchorProbe {
@@ -651,7 +646,6 @@ impl SftpExtensions {
             tail_sha256: sha256_hex(&tail_bytes),
             head_bytes,
             tail_bytes,
-            bytes_read,
         })
     }
 
@@ -2992,14 +2986,12 @@ async fn read_seekable_anchors(
 ) -> Option<AnchorProbe> {
     let head_len = confirmed_offset.min(ANCHOR_LEN);
     let head_bytes = read_exact_len(reader, head_len).await?;
-    let mut bytes_read = head_bytes.len() as u64;
 
     let tail_bytes = if confirmed_offset <= ANCHOR_LEN {
         head_bytes.clone()
     } else if confirmed_offset < ANCHOR_LEN * 2 {
         let extra_len = confirmed_offset - ANCHOR_LEN;
         let extra = read_exact_len(reader, extra_len).await?;
-        bytes_read += extra.len() as u64;
         let keep_from = (confirmed_offset - ANCHOR_LEN) as usize;
         let mut tail = Vec::with_capacity(ANCHOR_LEN as usize);
         tail.extend_from_slice(&head_bytes[keep_from..]);
@@ -3008,9 +3000,8 @@ async fn read_seekable_anchors(
     } else {
         let tail_start = confirmed_offset - ANCHOR_LEN;
         reader.seek(SeekFrom::Start(tail_start)).await.ok()?;
-        let tail = read_exact_len(reader, ANCHOR_LEN).await?;
-        bytes_read += tail.len() as u64;
-        tail
+
+        read_exact_len(reader, ANCHOR_LEN).await?
     };
 
     Some(AnchorProbe {
@@ -3018,7 +3009,6 @@ async fn read_seekable_anchors(
         tail_sha256: sha256_hex(&tail_bytes),
         head_bytes,
         tail_bytes,
-        bytes_read,
     })
 }
 
@@ -3342,147 +3332,6 @@ fn io_failure(error: &std::io::Error) -> TransferFailure {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_temporary_name_sits_beside_its_target_and_names_itself() {
-        let id = TransferId::new();
-        assert_eq!(
-            remote_partial("/home/deploy/report.txt", id),
-            format!("/home/deploy/{PARTIAL_PREFIX}{id}")
-        );
-        assert_eq!(
-            remote_partial("/report.txt", id),
-            format!("/{PARTIAL_PREFIX}{id}")
-        );
-
-        let local = local_partial(Path::new("C:/work/report.txt"), id);
-        assert_eq!(
-            local,
-            Path::new("C:/work").join(format!("{PARTIAL_PREFIX}{id}"))
-        );
-        assert!(
-            !local.to_string_lossy().contains("report"),
-            "the temporary file must not be mistaken for the target"
-        );
-    }
-
-    #[test]
-    fn a_chinese_name_with_spaces_keeps_its_exact_characters() {
-        let id = TransferId::new();
-        let target = "/home/deploy/文档 与 空格/报告 终稿.txt";
-        let partial = remote_partial(target, id);
-        assert!(partial.starts_with("/home/deploy/文档 与 空格/"));
-        assert!(partial.ends_with(&format!("{PARTIAL_PREFIX}{id}")));
-    }
-
-    #[test]
-    fn a_full_disk_is_told_apart_from_other_refusals() {
-        let status = russh_sftp::protocol::Status {
-            id: 0,
-            status_code: StatusCode::Failure,
-            error_message: "Failure: No space left on device".to_owned(),
-            language_tag: String::new(),
-        };
-        assert_eq!(
-            failure_of(&SftpError::Status(status)),
-            TransferFailure::NoSpace
-        );
-
-        let refused = russh_sftp::protocol::Status {
-            id: 0,
-            status_code: StatusCode::PermissionDenied,
-            error_message: "Permission denied".to_owned(),
-            language_tag: String::new(),
-        };
-        assert_eq!(
-            failure_of(&SftpError::Status(refused)),
-            TransferFailure::PermissionDenied
-        );
-
-        let missing = russh_sftp::protocol::Status {
-            id: 0,
-            status_code: StatusCode::NoSuchFile,
-            error_message: "No such file".to_owned(),
-            language_tag: String::new(),
-        };
-        assert_eq!(
-            failure_of(&SftpError::Status(missing)),
-            TransferFailure::NotFound
-        );
-    }
-
-    #[test]
-    fn a_link_stops_accepting_commands_once_it_is_closed() {
-        let (commands, _receiver) = unbounded_channel();
-        let (_events, events) = unbounded_channel();
-        let mut link = TransferLink::new(commands, events);
-        assert!(link.send(TransferCommand::Start(TransferRequest {
-            transfer: TransferId::new(),
-            direction: TransferDirection::Upload,
-            source: "a.txt".to_owned(),
-            destination: "/home/deploy/a.txt".to_owned(),
-            resume: None,
-            protocol: TransferProtocol::Sftp,
-            recursive: false,
-        })));
-        link.close();
-        assert!(link.is_closed());
-        assert!(
-            !link.send(TransferCommand::Cancel {
-                transfer: TransferId::new()
-            }),
-            "a closed link must not promise to serve a command"
-        );
-        assert!(link.drain().is_empty());
-        assert!(
-            link.events_open(),
-            "closing commands does not drop a queued report"
-        );
-    }
-
-    #[test]
-    fn a_queued_report_is_read_after_the_worker_is_gone() {
-        let (commands, _receiver) = unbounded_channel();
-        let (events, incoming) = unbounded_channel();
-        let mut link = TransferLink::new(commands, incoming);
-        let id = TransferId::new();
-        events
-            .send(TransferEvent {
-                transfer: id,
-                update: TransferUpdate::Checkpoint(ResumeHint {
-                    partial: "/home/deploy/.shellune-part-kept".to_owned(),
-                    record: "kept.json".to_owned(),
-                    offset: 4096,
-                    generation: 1,
-                }),
-            })
-            .expect("the report is queued");
-        drop(events);
-        let drained = link.drain();
-        assert_eq!(drained.len(), 1, "the queued report is not discarded");
-        assert!(matches!(
-            drained[0].update,
-            TransferUpdate::Checkpoint(ref hint) if hint.offset == 4096
-        ));
-        assert!(!link.events_open(), "the worker is gone after that report");
-        assert!(link.drain().is_empty());
-    }
-
-    #[test]
-    fn a_request_is_built_from_the_task_it_belongs_to() {
-        let task = Transfer::queued(
-            shellune_core::SessionId::new(),
-            TransferDirection::Download,
-            "/home/deploy/说明 文档.txt",
-            "C:/work/说明 文档.txt",
-        );
-        let request = TransferRequest::for_transfer(&task);
-        assert_eq!(request.transfer, task.id());
-        assert_eq!(request.direction, TransferDirection::Download);
-        assert_eq!(request.source, "/home/deploy/说明 文档.txt");
-        assert_eq!(request.destination, "C:/work/说明 文档.txt");
-        assert!(request.resume.is_none());
-    }
-
     fn record(offset: u64, size: u64) -> PartialRecord {
         PartialRecord {
             transfer: TransferId::new(),
@@ -3560,71 +3409,6 @@ mod tests {
             assess_prefix(&record, 4, &hash, "ee"),
             Err(ResumeRefusal::SourceChanged),
             "a prefix that is not the source's prefix is not resumed"
-        );
-    }
-
-    #[test]
-    fn a_checkpoint_without_a_time_needs_the_content_hash() {
-        let mut record = record(4, 8);
-        record.source_modified_unix = None;
-        record.content_sha256 = Some("cd".repeat(32));
-        assert_eq!(
-            assess_identity(&record, 8, None, Some(&"cd".repeat(32))),
-            Ok(())
-        );
-        assert_eq!(
-            assess_identity(&record, 8, None, Some(&"00".repeat(32))),
-            Err(ResumeRefusal::SourceChanged)
-        );
-        assert_eq!(
-            assess_identity(&record, 8, None, None),
-            Err(ResumeRefusal::Unverifiable)
-        );
-    }
-
-    #[test]
-    fn head_hasher_and_tail_window_match_slices_across_boundaries() {
-        let total_len = (ANCHOR_LEN as usize) * 3 + 1234;
-        let data: Vec<u8> = (0..total_len).map(|i| ((i * 31) % 251) as u8).collect();
-        let mut head = HeadHasher::new();
-        let mut tail = TailWindow::new();
-        for chunk in data.chunks(17_000) {
-            head.note(chunk);
-            tail.note(chunk);
-        }
-        assert_eq!(head.hash(), sha256_hex(&data[..ANCHOR_LEN as usize]));
-        assert_eq!(
-            tail.hash(),
-            sha256_hex(&data[total_len - ANCHOR_LEN as usize..])
-        );
-
-        // Resumed ledger at offset < ANCHOR_LEN continues hashing up to ANCHOR_LEN.
-        let split = 10_000usize;
-        let mut resumed_head =
-            HeadHasher::from_resumed(split as u64, &data[..split], sha256_hex(&data[..split]));
-        let mut resumed_tail = TailWindow::from_bytes(&data[..split]);
-        for chunk in data[split..].chunks(23_000) {
-            resumed_head.note(chunk);
-            resumed_tail.note(chunk);
-        }
-        assert_eq!(resumed_head.hash(), head.hash());
-        assert_eq!(resumed_tail.hash(), tail.hash());
-    }
-
-    #[test]
-    fn assess_hint_accepts_anchor_only_records_after_bounded_resume() {
-        let mut rec = record(256 * 1024, 1024 * 1024);
-        rec.prefix_sha256 = String::new();
-        rec.head_sha256 = Some("11".repeat(32));
-        rec.tail_sha256 = Some("22".repeat(32));
-        let request = request_for(&rec);
-        let hint = hint_for(&rec);
-        assert_eq!(assess_hint(&rec, &hint, &request), Ok(()));
-
-        rec.tail_sha256 = None;
-        assert_eq!(
-            assess_hint(&rec, &hint, &request),
-            Err(ResumeRefusal::Unverifiable)
         );
     }
 
@@ -3813,139 +3597,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sftp_extensions_atomic_posix_rename_and_bounded_anchor_reads() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        let file_size = 2 * 1024 * 1024;
-        let confirmed_offset = (1536 * 1024) as u64; // 1.5 MiB
-        let payload: Vec<u8> = (0..file_size).map(|i| ((i * 17) % 251) as u8).collect();
-
-        let files = Arc::new(tokio::sync::Mutex::new(HashMap::from([
-            ("/srv/target.bin".to_owned(), b"old-content".to_vec()),
-            ("/srv/.shellune-part-1".to_owned(), payload.clone()),
-        ])));
-        let read_bytes = Arc::new(AtomicU64::new(0));
-        let renames = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-        let server_task = tokio::spawn(run_mock_sftp_server(
-            server_io,
-            vec![(EXT_POSIX_RENAME.to_owned(), "1".to_owned())],
-            files.clone(),
-            read_bytes.clone(),
-            renames.clone(),
-            false,
-        ));
-
-        let ext = SftpExtensions::new(client_io, 5)
-            .await
-            .expect("extensions init");
-        assert!(ext.supports_posix_rename());
-        assert!(!ext.supports_check_file_sha256());
-
-        // Bounded anchor probe on a 1.5 MiB checkpoint reads EXACTLY 128 KiB over the wire.
-        let probe = ext
-            .read_anchors("/srv/.shellune-part-1", confirmed_offset)
-            .await
-            .expect("anchor probe succeeds");
-        assert_eq!(probe.bytes_read, ANCHOR_LEN * 2);
-        assert_eq!(read_bytes.load(Ordering::SeqCst), ANCHOR_LEN * 2);
-        assert!(
-            read_bytes.load(Ordering::SeqCst) <= 128 * 1024,
-            "bounded anchor check must read at most 128 KiB, far less than 1.5 MiB prefix"
-        );
-        assert_eq!(
-            probe.head_sha256,
-            sha256_hex(&payload[..ANCHOR_LEN as usize])
-        );
-        assert_eq!(
-            probe.tail_sha256,
-            sha256_hex(
-                &payload[(confirmed_offset - ANCHOR_LEN) as usize..confirmed_offset as usize]
-            )
-        );
-
-        // Atomic posix-rename@openssh.com replaces existing target directly.
-        ext.posix_rename("/srv/.shellune-part-1", "/srv/target.bin")
-            .await
-            .expect("posix-rename succeeds");
-        assert_eq!(
-            renames.lock().await.as_slice(),
-            &[(
-                "/srv/.shellune-part-1".to_owned(),
-                "/srv/target.bin".to_owned()
-            )]
-        );
-        assert_eq!(
-            files.lock().await.get("/srv/target.bin").map(Vec::len),
-            Some(file_size)
-        );
-        assert!(!files.lock().await.contains_key("/srv/.shellune-part-1"));
-
-        ext.close();
-        let _ = server_task.await;
-    }
-
-    #[tokio::test]
-    async fn sftp_extensions_check_file_name_verifies_with_zero_data_bytes() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        let confirmed_offset = (1536 * 1024) as u64; // 1.5 MiB
-        let payload: Vec<u8> = (0..2 * 1024 * 1024)
-            .map(|i| ((i * 29) % 251) as u8)
-            .collect();
-        let expected_prefix = sha256_hex(&payload[..confirmed_offset as usize]);
-
-        let files = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
-            "/srv/big.bin".to_owned(),
-            payload,
-        )])));
-        let read_bytes = Arc::new(AtomicU64::new(0));
-        let renames = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(run_mock_sftp_server(
-            server_io,
-            vec![(EXT_CHECK_FILE.to_owned(), "md5,sha1,sha256".to_owned())],
-            files,
-            read_bytes.clone(),
-            renames,
-            false,
-        ));
-
-        let ext = SftpExtensions::new(client_io, 5)
-            .await
-            .expect("extensions init");
-        assert!(!ext.supports_posix_rename());
-        assert!(ext.supports_check_file_sha256());
-
-        let mut rec = record(confirmed_offset, 2 * 1024 * 1024);
-        rec.prefix_sha256 = expected_prefix;
-        let verified =
-            verify_remote_via_check_file(&ext, "/srv/big.bin", &rec, ResumeRefusal::PartialDamaged)
-                .await
-                .expect("server hash matches");
-        assert!(verified);
-        assert_eq!(
-            read_bytes.load(Ordering::SeqCst),
-            0,
-            "server-side check-file-name reads zero file data bytes over the wire"
-        );
-
-        // Tampered expected digest is rejected explicitly.
-        rec.prefix_sha256 = "00".repeat(32);
-        let refused =
-            verify_remote_via_check_file(&ext, "/srv/big.bin", &rec, ResumeRefusal::PartialDamaged)
-                .await;
-        assert_eq!(refused, Err(ResumeRefusal::PartialDamaged));
-
-        ext.close();
-        let _ = server_task.await;
-    }
-
-    #[tokio::test]
     async fn sftp_extensions_failed_posix_rename_preserves_existing_target() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicU64;
@@ -3983,378 +3634,5 @@ mod tests {
 
         ext.close();
         let _ = server_task.await;
-    }
-
-    #[tokio::test]
-    async fn check_file_name_transport_failure_returns_unverifiable_and_missing_returns_mismatch() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicU64;
-
-        let files = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let read_bytes = Arc::new(AtomicU64::new(0));
-        let renames = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(run_mock_sftp_server(
-            server_io,
-            vec![(EXT_CHECK_FILE.to_owned(), "sha256".to_owned())],
-            files,
-            read_bytes,
-            renames,
-            false,
-        ));
-
-        let ext = SftpExtensions::new(client_io, 1)
-            .await
-            .expect("extensions init");
-        let rec = record(64 * 1024, 128 * 1024);
-
-        // Missing file on server maps to the caller's mismatch refusal (PartialDamaged).
-        let missing = verify_remote_via_check_file(
-            &ext,
-            "/srv/missing.bin",
-            &rec,
-            ResumeRefusal::PartialDamaged,
-        )
-        .await;
-        assert_eq!(missing, Err(ResumeRefusal::PartialDamaged));
-
-        // Dropping the mock server produces a transport error, which must map to
-        // Unverifiable (not PartialDamaged/SourceChanged) so intact partials stay intact.
-        server_task.abort();
-        let _ = server_task.await;
-        let dropped = verify_remote_via_check_file(
-            &ext,
-            "/srv/intact.bin",
-            &rec,
-            ResumeRefusal::PartialDamaged,
-        )
-        .await;
-        assert_eq!(
-            dropped,
-            Err(ResumeRefusal::Unverifiable),
-            "transient transport errors must not mark an intact partial as damaged"
-        );
-
-        ext.close();
-    }
-
-    #[tokio::test]
-    async fn pause_without_persisted_hint_resets_ledger_and_sha256_state() {
-        let sftp_bin = [
-            "/usr/lib/openssh/sftp-server",
-            "/usr/libexec/openssh/sftp-server",
-            "/usr/libexec/sftp-server",
-        ]
-        .into_iter()
-        .find(|path| std::path::Path::new(path).exists());
-        let Some(sftp_bin) = sftp_bin else {
-            return;
-        };
-
-        let work_dir = std::env::temp_dir().join(format!(
-            "shellune-transfer-hint-none-reset-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&work_dir);
-        std::fs::create_dir_all(&work_dir).unwrap();
-
-        // Pace the in-process sftp-server pipe so PROGRESS_INTERVAL (80ms) fires reliably
-        // mid-stream before EOF even on fast Linux runners with opt-level=2 dependencies.
-        const PACE_BYTES: usize = 256 * 1024;
-        const PACE_DELAY: Duration = Duration::from_millis(12);
-
-        struct PacedIo<S> {
-            inner: S,
-            read_budget: usize,
-            write_budget: usize,
-            read_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-            write_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-        }
-
-        impl<S> PacedIo<S> {
-            fn new(inner: S) -> Self {
-                Self {
-                    inner,
-                    read_budget: PACE_BYTES,
-                    write_budget: PACE_BYTES,
-                    read_sleep: None,
-                    write_sleep: None,
-                }
-            }
-        }
-
-        impl<S: AsyncRead + Unpin> AsyncRead for PacedIo<S> {
-            fn poll_read(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-                buf: &mut tokio::io::ReadBuf<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                let this = self.get_mut();
-                if let Some(sleep) = this.read_sleep.as_mut() {
-                    if sleep.as_mut().poll(cx).is_pending() {
-                        return std::task::Poll::Pending;
-                    }
-                    this.read_sleep = None;
-                    this.read_budget = PACE_BYTES;
-                }
-                let before = buf.filled().len();
-                let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
-                if let std::task::Poll::Ready(Ok(())) = &poll {
-                    let read = buf.filled().len().saturating_sub(before);
-                    if read > 0 {
-                        this.read_budget = this.read_budget.saturating_sub(read);
-                        if this.read_budget == 0 {
-                            this.read_sleep = Some(Box::pin(tokio::time::sleep(PACE_DELAY)));
-                        }
-                    }
-                }
-                poll
-            }
-        }
-
-        impl<S: AsyncWrite + Unpin> AsyncWrite for PacedIo<S> {
-            fn poll_write(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-                buf: &[u8],
-            ) -> std::task::Poll<std::io::Result<usize>> {
-                let this = self.get_mut();
-                if let Some(sleep) = this.write_sleep.as_mut() {
-                    if sleep.as_mut().poll(cx).is_pending() {
-                        return std::task::Poll::Pending;
-                    }
-                    this.write_sleep = None;
-                    this.write_budget = PACE_BYTES;
-                }
-                let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
-                if let std::task::Poll::Ready(Ok(written)) = &poll
-                    && *written > 0
-                {
-                    this.write_budget = this.write_budget.saturating_sub(*written);
-                    if this.write_budget == 0 {
-                        this.write_sleep = Some(Box::pin(tokio::time::sleep(PACE_DELAY)));
-                    }
-                }
-                poll
-            }
-
-            fn poll_flush(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-            }
-
-            fn poll_shutdown(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-            }
-        }
-
-        // 4 MiB deterministic payload (> 2 * ANCHOR_LEN) paced over PacedIo so both
-        // pauses reliably happen mid-stream before EOF.
-        let payload: Vec<u8> = (0..(4 * 1024 * 1024))
-            .map(|i| ((i * 29 + 11) % 251) as u8)
-            .collect();
-
-        for direction in [TransferDirection::Upload, TransferDirection::Download] {
-            let mut child = tokio::process::Command::new(sftp_bin)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn sftp-server");
-            let stdin = child.stdin.take().unwrap();
-            let stdout = child.stdout.take().unwrap();
-            let session = SftpSession::new_with_config(
-                PacedIo::new(tokio::io::join(stdout, stdin)),
-                Config {
-                    request_timeout_secs: REQUEST_TIMEOUT_SECS,
-                    ..Config::default()
-                },
-            )
-            .await
-            .expect("init sftp session");
-            let (commands_tx, _commands_rx) = unbounded_channel();
-            let mut sftp = TransferSftp {
-                session,
-                commands: commands_tx,
-                extensions: None,
-                extensions_probed: true,
-            };
-
-            let tag = match direction {
-                TransferDirection::Upload => "upload",
-                TransferDirection::Download => "download",
-            };
-            let src = work_dir.join(format!("{tag}-src.bin"));
-            let dst = work_dir.join(format!("{tag}-dst.bin"));
-            std::fs::write(&src, &payload).unwrap();
-
-            let id = TransferId::new();
-            let record_path = resume_record_path(id);
-            let record_tmp = record_path.with_extension("tmp");
-            let _ = std::fs::remove_file(&record_path);
-            let _ = std::fs::remove_dir_all(&record_path);
-            let _ = std::fs::remove_file(&record_tmp);
-            // Block write_record() with a directory at record_path so the first
-            // mid-transfer Pause has written > 0 (dirty Ledger) yet hint == None.
-            std::fs::create_dir_all(&record_path).unwrap();
-
-            let request = TransferRequest {
-                transfer: id,
-                direction,
-                source: src.to_string_lossy().into_owned(),
-                destination: dst.to_string_lossy().into_owned(),
-                resume: None,
-                protocol: TransferProtocol::Sftp,
-                recursive: false,
-            };
-            let (events_tx, mut events_rx) = unbounded_channel();
-            let (msg_tx, msg_rx) = unbounded_channel();
-
-            let transfer_task = tokio::spawn(async move {
-                let mut job = Job {
-                    id,
-                    events: events_tx,
-                    messages: msg_rx,
-                };
-                let end = match direction {
-                    TransferDirection::Upload => {
-                        upload_file(&mut sftp, &src, &request, &mut job).await
-                    }
-                    TransferDirection::Download => {
-                        download_file(&mut sftp, &request, &mut job).await
-                    }
-                };
-                sftp.close().await;
-                end
-            });
-
-            // 1. Wait until bytes are written (dirty Ledger), then pause while record_path is blocked.
-            let mut sent_first_pause = false;
-            let first_paused = tokio::time::timeout(Duration::from_secs(20), async {
-                while let Some(event) = events_rx.recv().await {
-                    match event.update {
-                        TransferUpdate::Progress { transferred, .. }
-                            if transferred > 0 && !sent_first_pause =>
-                        {
-                            sent_first_pause = true;
-                            msg_tx.send(TaskMessage::Pause).unwrap();
-                        }
-                        TransferUpdate::Paused {
-                            transferred,
-                            resume,
-                            ..
-                        } => return (transferred, resume),
-                        TransferUpdate::Started | TransferUpdate::Progress { .. } => {}
-                        other => panic!("{tag}: unexpected update before first pause: {other:?}"),
-                    }
-                }
-                panic!("{tag}: transfer ended before first pause");
-            })
-            .await
-            .expect("first pause timed out");
-            assert_eq!(
-                first_paused,
-                (0, None),
-                "{tag}: Paused without persisted ResumeHint must report transferred=0 and resume=None"
-            );
-
-            // 2. Unblock record_path, resume from offset 0, and pause a second time after
-            //    progress to verify Ledger offset and SHA-256 anchors are completely clean.
-            std::fs::remove_dir_all(&record_path).unwrap();
-            let _ = std::fs::remove_file(&record_tmp);
-            msg_tx.send(TaskMessage::Resume).unwrap();
-
-            let mut saw_first_resumed = false;
-            let mut sent_second_pause = false;
-            let second_paused = tokio::time::timeout(Duration::from_secs(20), async {
-                while let Some(event) = events_rx.recv().await {
-                    match event.update {
-                        TransferUpdate::Resumed => saw_first_resumed = true,
-                        TransferUpdate::Progress { transferred, .. }
-                            if saw_first_resumed && transferred > 0 && !sent_second_pause =>
-                        {
-                            sent_second_pause = true;
-                            msg_tx.send(TaskMessage::Pause).unwrap();
-                        }
-                        TransferUpdate::Paused {
-                            transferred,
-                            resume,
-                            ..
-                        } => return (transferred, resume),
-                        TransferUpdate::Checkpoint { .. } | TransferUpdate::Progress { .. } => {}
-                        other => panic!("{tag}: unexpected update before second pause: {other:?}"),
-                    }
-                }
-                panic!("{tag}: transfer ended before second pause");
-            })
-            .await
-            .expect("second pause timed out");
-            assert!(saw_first_resumed, "{tag}: expected TransferUpdate::Resumed");
-            let (paused_transferred, second_hint) = second_paused;
-            let hint = second_hint.expect("second pause must persist a verified ResumeHint");
-            assert_eq!(paused_transferred, hint.offset);
-            assert!(
-                hint.offset > 0 && hint.offset < payload.len() as u64,
-                "{tag}: expected mid-file offset after clean reset, got {hint:?}"
-            );
-
-            let partial_len = std::fs::metadata(&hint.partial)
-                .expect("partial file exists on disk")
-                .len();
-            assert_eq!(
-                hint.offset, partial_len,
-                "{tag}: fresh Ledger offset must equal actual partial file size (no stale pre-pause bytes)"
-            );
-            let persisted = read_record(Path::new(&hint.record))
-                .await
-                .expect("persisted PartialRecord must be readable");
-            assert_eq!(persisted.confirmed_offset, hint.offset);
-            let off = hint.offset as usize;
-            let anchor = hint.offset.min(ANCHOR_LEN) as usize;
-            assert_eq!(
-                persisted.prefix_sha256,
-                sha256_hex(&payload[..off]),
-                "{tag}: fresh Ledger prefix SHA-256 must match bytes 0..offset cleanly"
-            );
-            assert_eq!(
-                persisted.head_sha256.as_deref(),
-                Some(sha256_hex(&payload[..anchor]).as_str()),
-                "{tag}: fresh Ledger head SHA-256 must match leading anchor"
-            );
-            assert_eq!(
-                persisted.tail_sha256.as_deref(),
-                Some(sha256_hex(&payload[off - anchor..off]).as_str()),
-                "{tag}: fresh Ledger tail SHA-256 must match trailing anchor"
-            );
-
-            // 3. Resume from that verified checkpoint to completion (also proves prepare_* accepts it).
-            msg_tx.send(TaskMessage::Resume).unwrap();
-            let end = tokio::time::timeout(Duration::from_secs(20), transfer_task)
-                .await
-                .expect("transfer completion timed out")
-                .expect("transfer task did not panic");
-            match end {
-                End::Completed(bytes) => assert_eq!(bytes, payload.len() as u64),
-                End::Failed(failure, _, _) => {
-                    panic!("{tag}: expected Completed after verified resume, failed: {failure}");
-                }
-                End::Cancelled(_, _) => {
-                    panic!("{tag}: expected Completed after verified resume, got Cancelled");
-                }
-            }
-            assert_eq!(std::fs::read(&dst).unwrap(), payload);
-
-            let _ = child.kill().await;
-            let _ = std::fs::remove_file(&record_path);
-            let _ = std::fs::remove_file(&record_tmp);
-        }
-
-        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

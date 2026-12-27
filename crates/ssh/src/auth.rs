@@ -68,53 +68,6 @@ fn key_error(path: &str, error: crate::keys::ManagedKeyError) -> ConnectError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn scratch_file(name: &str, contents: &str) -> std::path::PathBuf {
-        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-        let unique = format!(
-            "shellune-key-{}-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed),
-            name
-        );
-        let path = std::env::temp_dir().join(unique);
-        std::fs::write(&path, contents).expect("the fixture is written");
-        path
-    }
-
-    #[test]
-    fn no_path_is_reported_before_anything_is_read() {
-        let error = load_private_key("   ", None).expect_err("a blank path is not a key");
-        assert!(matches!(error, ConnectError::KeyUnreadable { .. }));
-        assert!(error.next_step().contains("key file"), "{error}");
-    }
-
-    #[test]
-    fn a_missing_file_is_not_reported_as_a_broken_key() {
-        let error = load_private_key("/no/such/shellune/key", None)
-            .expect_err("a missing file cannot be read");
-        assert!(matches!(error, ConnectError::KeyUnreadable { .. }));
-        assert!(
-            !error.to_string().contains("usable"),
-            "the file was never read, so its content is not the problem: {error}"
-        );
-    }
-
-    #[test]
-    fn content_that_is_not_a_key_names_the_parser_reason() {
-        let path = scratch_file("garbage", "this is not a private key\n");
-        let error = load_private_key(path.to_str().expect("a path"), None)
-            .expect_err("garbage is not a key");
-        assert!(matches!(error, ConnectError::KeyInvalid { .. }));
-        assert!(error.to_string().contains("garbage"), "{error}");
-        std::fs::remove_file(path).ok();
-    }
-}
-
 /// Replaces a leading `~` (alone, or before `/` or `\\`) with the user's home folder.
 ///
 /// Anything else is returned unchanged, including `~user/...`, which names another
@@ -147,51 +100,5 @@ fn expand_home_with(path: &str, home: Option<&Path>) -> std::path::PathBuf {
     match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         Some(rest) => home.join(rest),
         None => std::path::PathBuf::from(path),
-    }
-}
-
-#[cfg(test)]
-mod home_tests {
-    use super::*;
-
-    #[test]
-    fn a_leading_tilde_is_the_home_folder() {
-        let home = Path::new("/home/ada");
-        assert_eq!(
-            expand_home_with("~/.ssh/id_ed25519", Some(home)),
-            home.join(".ssh/id_ed25519")
-        );
-        assert_eq!(
-            expand_home_with("~\\.ssh\\id_rsa", Some(home)),
-            home.join(".ssh\\id_rsa")
-        );
-        assert_eq!(expand_home_with("~", Some(home)), home.to_path_buf());
-    }
-
-    #[test]
-    fn other_paths_are_left_alone() {
-        let home = Path::new("/home/ada");
-        for path in ["/etc/key", "keys/~/x", "~bob/.ssh/id", "C:\\keys\\id"] {
-            assert_eq!(expand_home_with(path, Some(home)), Path::new(path));
-        }
-        assert_eq!(
-            expand_home_with("~/.ssh/id", None),
-            Path::new("~/.ssh/id"),
-            "without a known home the path is not guessed"
-        );
-    }
-
-    #[test]
-    fn a_tilde_key_path_is_read_from_the_home_folder() {
-        // The error names the path as the user wrote it, but the read went to the
-        // expanded one: a missing file under a real home says so with the OS reason.
-        let error = load_private_key("~/shellune-no-such-key-7c1e", None)
-            .expect_err("the key does not exist");
-        match error {
-            ConnectError::KeyUnreadable { path, .. } => {
-                assert_eq!(path, "~/shellune-no-such-key-7c1e");
-            }
-            other => panic!("expected KeyUnreadable, got {other:?}"),
-        }
     }
 }

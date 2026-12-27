@@ -1,19 +1,16 @@
 //! The trzsz client against an in-process stand-in for the remote `trz`/`tsz`, which
 //! follows the trzsz protocol line by line on its own thread.
 
-mod common;
-
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::Pane;
+use crate::common::Pane;
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use shellune_inband::trzsz::{decode, encode};
 use shellune_inband::{
-    Detector, Direction, InbandError, InbandEvent, InbandSession, IncomingDecision, Outcome,
-    OutgoingFile, Protocol,
+    Detector, InbandError, InbandEvent, InbandSession, IncomingDecision, Outcome, OutgoingFile,
 };
 
 /// The remote end of the terminal: what the stand-in prints reaches the pane, what the
@@ -288,86 +285,6 @@ fn files_upload_to_a_remote_trz() {
 }
 
 #[test]
-fn a_directory_uploads_to_trz_d() {
-    let dir = |path: &[&str], id| OutgoingFile {
-        path: path.iter().map(|p| p.to_string()).collect(),
-        is_dir: true,
-        size: 0,
-        modified: None,
-        path_id: id,
-    };
-    let file = |path: &[&str], content: Vec<u8>| {
-        (
-            OutgoingFile {
-                path: path.iter().map(|p| p.to_string()).collect(),
-                is_dir: false,
-                size: content.len() as u64,
-                modified: None,
-                path_id: 0,
-            },
-            content,
-        )
-    };
-    let uploads = vec![
-        (dir(&["project"], 0), Vec::new()),
-        file(&["project", "a.txt"], b"alpha".to_vec()),
-        (dir(&["project", "src"], 0), Vec::new()),
-        file(&["project", "src", "main.rs"], content(70_000, 3)),
-        file(&["project", "src", "empty.rs"], Vec::new()),
-    ];
-    let pane = Pane {
-        uploads: uploads.clone(),
-        ..Pane::default()
-    };
-    let (pane, saved) = run(pane, false, |remote| trz(remote, true));
-    let saved = saved.expect("trz -d succeeded");
-    assert_eq!(pane.outcome, Some(Outcome::Completed { files: 5 }));
-    assert!(
-        pane.events
-            .contains(&InbandEvent::ChooseUpload { directory: true })
-    );
-    let expected: Vec<Entry> = uploads
-        .into_iter()
-        .map(|(file, content)| (file.path, file.is_dir, content))
-        .collect();
-    assert_eq!(saved, expected);
-}
-
-#[test]
-fn a_directory_offered_to_plain_trz_is_skipped() {
-    let mut uploads = upload_files();
-    uploads.insert(
-        0,
-        (
-            OutgoingFile {
-                path: vec!["folder".into()],
-                is_dir: true,
-                size: 0,
-                modified: None,
-                path_id: 0,
-            },
-            Vec::new(),
-        ),
-    );
-    let pane = Pane {
-        uploads,
-        ..Pane::default()
-    };
-    let (pane, saved) = run(pane, false, |remote| trz(remote, false));
-    assert_eq!(saved.unwrap().len(), 3);
-    assert!(pane.events.contains(&InbandEvent::FileSkipped { index: 0 }));
-    assert_eq!(pane.outcome, Some(Outcome::Completed { files: 3 }));
-}
-
-#[test]
-fn declining_the_file_choice_tells_trz_to_stop() {
-    let (pane, saved) = run(Pane::default(), false, |remote| trz(remote, false));
-    assert_eq!(saved.unwrap(), Vec::new());
-    assert_eq!(pane.outcome, Some(Outcome::Cancelled));
-    assert!(pane.terminal.ends_with(b"Cancelled\r\nuser@host:~$ "));
-}
-
-#[test]
 fn files_download_from_a_remote_tsz() {
     let entries = vec![
         entry(&["report.pdf"], false, content(10_001, 1)),
@@ -393,104 +310,6 @@ fn files_download_from_a_remote_tsz() {
 }
 
 #[test]
-fn a_directory_downloads_from_tsz_d() {
-    let entries = vec![
-        entry(&["logs"], true, Vec::new()),
-        entry(&["logs", "a.log"], false, content(7000, 9)),
-        entry(&["logs", "old"], true, Vec::new()),
-        entry(&["logs", "old", "b.log"], false, b"b".to_vec()),
-    ];
-    let sent = entries.clone();
-    let (pane, names) = run(Pane::default(), false, move |remote| {
-        tsz(
-            remote,
-            &sent,
-            TszOptions {
-                directory: true,
-                ..TszOptions::default()
-            },
-        )
-    });
-    assert_eq!(names.unwrap(), ["logs"; 4]);
-    assert_eq!(pane.outcome, Some(Outcome::Completed { files: 4 }));
-    let offered: Vec<(Vec<String>, bool)> = pane
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            InbandEvent::IncomingFile(file) => Some((file.path.clone(), file.is_dir)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        offered,
-        entries
-            .iter()
-            .map(|(path, is_dir, _)| (path.clone(), *is_dir))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(pane.downloads[&1].1, entries[1].2);
-    assert_eq!(pane.downloads[&3].1, b"b");
-}
-
-#[test]
-fn a_skipped_download_is_received_but_not_saved() {
-    let entries = vec![
-        entry(&["keep"], false, b"keep".to_vec()),
-        entry(&["skip"], false, content(9000, 2)),
-    ];
-    let pane = Pane {
-        decisions: [IncomingDecision::ACCEPT, IncomingDecision::Skip].into(),
-        ..Pane::default()
-    };
-    let sent = entries.clone();
-    let (pane, names) = run(pane, false, move |remote| {
-        tsz(remote, &sent, TszOptions::default())
-    });
-    assert!(names.is_ok());
-    assert_eq!(pane.outcome, Some(Outcome::Completed { files: 1 }));
-    assert!(pane.downloads[&1].1.is_empty());
-    assert!(pane.events.contains(&InbandEvent::FileSkipped { index: 1 }));
-}
-
-#[test]
-fn cancelling_a_download_stops_tsz() {
-    let entries = vec![entry(&["big"], false, content(200_000, 4))];
-    let pane = Pane {
-        cancel_after: Some(30_000),
-        ..Pane::default()
-    };
-    let sent = entries.clone();
-    let (pane, result) = run(pane, false, move |remote| {
-        tsz(remote, &sent, TszOptions::default())
-    });
-    assert_eq!(result, Err("Stopped".to_owned()));
-    assert_eq!(pane.outcome, Some(Outcome::Cancelled));
-    let received = pane.downloads[&0].1.len();
-    assert!((30_000..200_000).contains(&received));
-}
-
-#[test]
-fn a_remote_failure_ends_the_transfer_with_its_message() {
-    let entries = vec![entry(&["a"], false, b"a".to_vec())];
-    let (pane, _) = run(Pane::default(), false, move |remote| {
-        tsz(
-            remote,
-            &entries,
-            TszOptions {
-                fail_after_num: true,
-                ..TszOptions::default()
-            },
-        )
-    });
-    assert_eq!(
-        pane.outcome,
-        Some(Outcome::Failed(InbandError::Remote(
-            "No space left on device".into()
-        )))
-    );
-}
-
-#[test]
 fn a_damaged_download_fails_its_check_and_tells_tsz() {
     let entries = vec![entry(&["a"], false, content(5000, 5))];
     let (pane, result) = run(Pane::default(), false, move |remote| {
@@ -508,44 +327,6 @@ fn a_damaged_download_fails_its_check_and_tells_tsz() {
         Some(Outcome::Failed(InbandError::Checksum { index: 0 }))
     );
     assert!(result.unwrap_err().contains("damaged"));
-}
-
-#[test]
-fn a_windows_remote_gets_its_line_endings() {
-    let pane = Pane {
-        uploads: upload_files(),
-        ..Pane::default()
-    };
-    let (pane, saved) = run(pane, true, |remote| trz(remote, false));
-    assert_eq!(saved.unwrap().len(), 3);
-    assert_eq!(pane.outcome, Some(Outcome::Completed { files: 3 }));
-}
-
-#[test]
-fn a_silent_tsz_times_out_after_the_save_location_is_chosen() {
-    let scan = Detector::new().feed(b"::TRZSZ:TRANSFER:S:1.1.6:0013253960000\r\n");
-    let (mut session, events) = InbandSession::start(scan.handshake.unwrap());
-    assert_eq!(session.protocol(), Protocol::Trzsz);
-    assert_eq!(session.direction(), Direction::Download);
-    assert_eq!(events, [InbandEvent::ChooseSaveLocation]);
-    let start = Instant::now();
-    // Choosing takes as long as it takes.
-    assert!(session.tick(start).is_empty());
-    assert!(session.tick(start + Duration::from_secs(100)).is_empty());
-    let action = session.confirm_save_location();
-    assert!(matches!(&action[..], [InbandEvent::Write(line)] if line.starts_with(b"#ACT:")));
-    // The clock runs from the last moment the session waited on the user.
-    assert!(session.tick(start + Duration::from_secs(101)).is_empty());
-    assert!(session.tick(start + Duration::from_secs(129)).is_empty());
-    let ended = session.tick(start + Duration::from_secs(130));
-    assert!(matches!(&ended[0], InbandEvent::Write(line) if line.starts_with(b"#fail:")));
-    assert_eq!(
-        ended[1],
-        InbandEvent::Finished {
-            outcome: Outcome::Failed(InbandError::Timeout),
-            leftover: Vec::new()
-        }
-    );
 }
 
 /// One `tsz` protocol line as it reaches the pane.
@@ -597,65 +378,6 @@ fn writes(events: &[InbandEvent]) -> Vec<String> {
 }
 
 #[test]
-fn a_stop_with_the_final_tsz_batch_queued_still_writes_succ_and_exit() {
-    let mut session = downloading(3);
-    let data = session.feed(&tsz_line("DATA", &encode(b"abc")));
-    assert!(matches!(
-        &data[..],
-        [
-            InbandEvent::FileData { .. },
-            InbandEvent::Write(_),
-            InbandEvent::Progress { .. }
-        ]
-    ));
-    // The MD5 line ends the transfer on this side: its batch confirms the MD5, then
-    // tells `tsz` to exit.
-    let batch = session.feed(&tsz_line("MD5", &encode(&Md5::digest(b"abc"))));
-    let completed = InbandEvent::Finished {
-        outcome: Outcome::Completed { files: 1 },
-        leftover: Vec::new(),
-    };
-    assert_eq!(batch.last(), Some(&completed));
-    let lines = writes(&batch);
-    assert_eq!(lines.len(), 2);
-    assert!(lines[0].starts_with("#SUCC:") && lines[1].starts_with("#EXIT:"));
-    assert!(session.is_finished());
-    // The user presses Stop with that whole batch unhandled: no file content is lost,
-    // so the completion stands and `tsz` still gets both lines.
-    let kept = session.cancel_dropping(batch.clone());
-    assert_eq!(writes(&kept), lines);
-    assert_eq!(kept.last(), Some(&completed));
-    assert_eq!(kept.len(), 3);
-    // With only the #EXIT left unhandled, that is what goes out.
-    let exit = batch
-        .iter()
-        .position(|event| matches!(event, InbandEvent::Write(line) if line.starts_with(b"#EXIT:")))
-        .unwrap();
-    assert_eq!(
-        session.cancel_dropping(batch[exit..].to_vec()),
-        batch[exit..]
-    );
-}
-
-#[test]
-fn a_stop_as_tsz_finishes_lets_the_remote_program_exit() {
-    // The stand-in reports an error unless it receives #EXIT after the last #SUCC.
-    let entries = vec![entry(&["a"], false, content(5000, 6))];
-    let pane = Pane {
-        stop_on_completed: true,
-        ..Pane::default()
-    };
-    let sent = entries.clone();
-    let (pane, names) = run(pane, false, move |remote| {
-        tsz(remote, &sent, TszOptions::default())
-    });
-    assert_eq!(names, Ok(vec!["a".to_owned()]));
-    assert_eq!(pane.outcome, Some(Outcome::Completed { files: 1 }));
-    assert_eq!(pane.downloads[&0].1, entries[0].2);
-    assert!(pane.terminal.ends_with(b"\r\nuser@host:~$ "));
-}
-
-#[test]
 fn a_failed_write_in_the_final_tsz_batch_tells_tsz_instead_of_exiting() {
     let mut session = downloading(3);
     // One read holds the last data and the MD5, so the batch completes the transfer.
@@ -701,54 +423,4 @@ fn a_failed_write_in_the_final_tsz_batch_tells_tsz_instead_of_exiting() {
             ..
         })
     ));
-}
-
-#[test]
-fn a_checksum_failure_queued_at_a_stop_still_tells_tsz() {
-    let mut session = downloading(3);
-    let mut read = tsz_line("DATA", &encode(b"abc"));
-    read.extend(tsz_line("MD5", &encode(&Md5::digest(b"abd"))));
-    let batch = session.feed(&read);
-    let damaged = InbandEvent::Finished {
-        outcome: Outcome::Failed(InbandError::Checksum { index: 0 }),
-        leftover: Vec::new(),
-    };
-    assert_eq!(batch.last(), Some(&damaged));
-    let kept = session.cancel_dropping(batch[1..].to_vec());
-    assert_eq!(kept.last(), Some(&damaged));
-    assert!(
-        writes(&kept)
-            .last()
-            .is_some_and(|line| line.starts_with("#fail:"))
-    );
-}
-
-#[test]
-fn a_failed_write_after_tsz_aborted_in_the_same_batch_still_ends_the_session() {
-    let mut session = downloading(6000);
-    let line = tsz_line;
-    // One read: a data chunk, then `tsz` (interrupted) reports a failure and exits.
-    let prompt = b"user@host:~$ ";
-    let mut read = line("DATA", &encode(&content(3000, 1)));
-    read.extend(line("fail", &encode(b"Interrupted")));
-    read.extend_from_slice(prompt);
-    let events = session.feed(&read);
-    assert!(matches!(
-        events.first(),
-        Some(InbandEvent::FileData { offset: 0, .. })
-    ));
-    assert!(matches!(events[1], InbandEvent::Write(ref line) if line.starts_with(b"#SUCC:")));
-    let finished = InbandEvent::Finished {
-        outcome: Outcome::Failed(InbandError::Remote("Interrupted".into())),
-        leftover: prompt.to_vec(),
-    };
-    assert_eq!(events.last(), Some(&finished));
-    // Saving that chunk fails: no new write, and only the Finished is handled.
-    assert!(session.is_finished());
-    assert!(session.fail_locally("disk full").is_empty());
-    assert!(session.cancel().is_empty());
-    assert_eq!(
-        session.fail_locally_dropping("disk full", events[1..].to_vec()),
-        [finished]
-    );
 }

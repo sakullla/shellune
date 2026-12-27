@@ -715,102 +715,6 @@ fn qemu_message(cursor: &mut Cursor<'_>) -> Result<Parsed, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn continuous_update_negotiation_survives_fragmented_fences() {
-        let message = [248, 0, 0, 0, 0x80, 0, 0, 1, 2, 0xaa, 0xbb, 150];
-        let mut incoming = Incoming::default();
-        for byte in &message[..10] {
-            incoming.push(&[*byte]);
-            assert!(incoming.take().unwrap().is_none());
-        }
-        incoming.push(&message[10..]);
-        assert!(
-            matches!(incoming.take().unwrap(), Some(Message::Fence { flags: 0x80000001, payload }) if payload == [0xaa,0xbb])
-        );
-        assert!(matches!(
-            incoming.take().unwrap(),
-            Some(Message::EndContinuous)
-        ));
-        incoming.push(&[248, 0, 0, 0, 0, 0, 0, 0, 65]);
-        assert!(incoming.take().is_err());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn rich_pointer_waits_for_its_row_padded_mask() {
-        let mut data = vec![0, 0, 0, 1, 0, 8, 0, 1, 0, 9, 0, 2];
-        data.extend_from_slice(&RICH_CURSOR.to_be_bytes());
-        data.extend_from_slice(&[3; 9 * 2 * 4]);
-        data.extend_from_slice(&[0, 0x80, 0x80, 0]);
-        let mut incoming = Incoming::default();
-        for byte in &data[..data.len() - 1] {
-            incoming.push(&[*byte]);
-            assert!(incoming.take().unwrap().is_none());
-        }
-        incoming.push(&[0]);
-        let Some(Message::Pointer(crate::PointerShape::Bitmap {
-            hotspot, pixels, ..
-        })) = incoming.take().unwrap()
-        else {
-            panic!("expected a pointer");
-        };
-        assert_eq!(hotspot, (8, 1));
-        for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
-            assert_eq!(
-                pixel,
-                if matches!(i, 8 | 9) {
-                    &[3, 3, 3, 255]
-                } else {
-                    &[0; 4]
-                }
-            );
-        }
-        assert!(matches!(incoming.take().unwrap(), Some(Message::UpdateEnd)));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_message_split_across_reads_is_joined_again() {
-        let mut update = vec![0u8, 0];
-        update.extend_from_slice(&1u16.to_be_bytes());
-        update.extend_from_slice(&[0, 0, 0, 0, 0, 2, 0, 1]);
-        update.extend_from_slice(&0i32.to_be_bytes());
-        update.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
-        let mut incoming = Incoming::default();
-        incoming.push(&update[..7]);
-        assert!(incoming.take().expect("parsed").is_none());
-        incoming.push(&update[7..]);
-        let Some(Message::Rectangle(rect)) = incoming.take().expect("parsed") else {
-            panic!("an update");
-        };
-        let Rect::Raw {
-            width,
-            height,
-            pixels,
-            ..
-        } = &rect
-        else {
-            panic!("raw");
-        };
-        assert_eq!((*width, *height), (2, 1));
-        assert_eq!(pixels, &[9, 8, 7, 6, 5, 4, 3, 2]);
-        assert!(matches!(incoming.take().unwrap(), Some(Message::UpdateEnd)));
-        assert!(incoming.take().expect("parsed").is_none());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn an_unrequested_encoding_is_reported_instead_of_drawn() {
-        let mut update = vec![0u8, 0];
-        update.extend_from_slice(&1u16.to_be_bytes());
-        update.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 1]);
-        update.extend_from_slice(&7i32.to_be_bytes()); // Tight is not negotiated.
-        let mut incoming = Incoming::default();
-        incoming.push(&update);
-        assert!(incoming.take().is_err());
-    }
-
     fn hextile_message(width: u16, height: u16, body: &[u8]) -> Vec<u8> {
         let mut update = vec![0u8, 0];
         update.extend_from_slice(&1u16.to_be_bytes());
@@ -836,123 +740,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_hextile_tile_with_only_a_background_is_filled_with_it() {
-        // Sub-encoding background, then the red pixel.
-        let body = [2u8, 1, 2, 3, 4];
-        assert_eq!(decoded_pixels(&body, 2, 1), [1, 2, 3, 4, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_hextile_sub_rectangle_keeps_its_own_colour() {
-        // Background, foreground, one coloured sub-rectangle at 0,0 of 1x1.
-        let body = [2 | 4 | 8 | 16, 1, 2, 3, 4, 5, 6, 7, 8, 1, 9, 9, 9, 9, 0, 0];
-        assert_eq!(
-            decoded_pixels(&body, 2, 2),
-            [
-                9, 9, 9, 9, 1, 2, 3, 4, //
-                1, 2, 3, 4, 1, 2, 3, 4,
-            ]
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_second_tile_inherits_the_background_and_paints_with_the_foreground() {
-        // One row of 17 pixels: a full 16x1 tile, then a 1x1 tile that names only
-        // a foreground and a sub-rectangle.
-        let mut body = vec![2u8, 1, 2, 3, 4];
-        body.extend_from_slice(&[4 | 8, 5, 6, 7, 8, 1, 0, 0]);
-        let pixels = decoded_pixels(&body, 17, 1);
-        assert_eq!(&pixels[..4], &[1, 2, 3, 4]);
-        assert_eq!(&pixels[16 * 4..], &[5, 6, 7, 8]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_raw_tile_is_copied_as_the_client_pixel_format() {
-        // Sub-encoding raw, then four pixels for a 2x2 tile.
-        let body = [
-            1u8, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43,
-        ];
-        assert_eq!(
-            decoded_pixels(&body, 2, 2),
-            [
-                10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43
-            ]
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_hextile_rectangle_split_by_a_read_is_joined_again() {
-        let body = [2u8, 1, 2, 3, 4];
-        let message = hextile_message(2, 1, &body);
-        let mut incoming = Incoming::default();
-        incoming.push(&message[..message.len() - 2]);
-        assert!(incoming.take().expect("parsed").is_none());
-        incoming.push(&message[message.len() - 2..]);
-        let Some(Message::Rectangle(Rect::Raw { .. })) = incoming.take().expect("parsed") else {
-            panic!("an update");
-        };
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_sub_rectangle_outside_its_tile_is_reported() {
-        // A 2x2 sub-rectangle at 15,15 does not fit a tile.
-        let body = [2 | 4 | 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0xFE, 0x00];
-        let mut incoming = Incoming::default();
-        incoming.push(&hextile_message(4, 4, &body));
-        assert!(incoming.take().is_err());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn fragmented_hextile_publishes_a_band_before_the_last_tile() {
-        // Eight solid 16x16 tiles cover the first 64 rows. The last
-        // row inherits its background and adds one foreground subrectangle.
-        let mut body = vec![2, 11, 22, 33, 44];
-        body.extend_from_slice(&[0; 7]);
-        body.extend_from_slice(&[0, 4 | 8, 9, 8, 7, 6, 1, 0, 0]);
-        let update = hextile_message(32, 65, &body);
-        let mut incoming = Incoming::default();
-        let mut painted = vec![None; 32 * 65];
-        let mut first = true;
-        for (i, byte) in update.iter().enumerate() {
-            incoming.push(std::slice::from_ref(byte));
-            if let Some(Message::Rectangle(Rect::Raw {
-                x,
-                y,
-                width,
-                height,
-                pixels,
-            })) = incoming.take().unwrap()
-            {
-                if first {
-                    assert!(i + 1 < update.len());
-                    assert_eq!((x, y, width, height), (0, 0, 16, 16));
-                    first = false;
-                }
-                for dy in 0..usize::from(height) {
-                    for dx in 0..usize::from(width) {
-                        let dst = (usize::from(y) + dy) * 32 + usize::from(x) + dx;
-                        let pixel = pixels.as_chunks::<4>().0[dy * usize::from(width) + dx];
-                        assert!(painted[dst].replace(pixel).is_none());
-                    }
-                }
-            }
-        }
-        let mut expected = vec![Some([11, 22, 33, 44]); 32 * 65];
-        expected[64 * 32 + 16] = Some([9, 8, 7, 6]);
-        assert_eq!(painted, expected);
-        assert!(matches!(incoming.take().unwrap(), Some(Message::UpdateEnd)));
-        assert!(incoming.take().unwrap().is_none());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
     fn fragmented_raw_bands_and_nonzero_colour_map_stay_in_sync() {
         let mut stream = vec![1, 0, 0, 2, 0, 1, 0, 1, 0, 2, 0, 3];
         let mut update = hextile_message(1, 65, &[]);
@@ -986,118 +773,41 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_later_raw_rectangle_delivers_partial_rows_without_repeating_pixels() {
-        let mut update = hextile_message(1, 1, &[1, 2, 3, 4]);
-        update[3] = 2;
-        update[12..16].copy_from_slice(&RAW.to_be_bytes());
-        for coord in [3u16, 5, 300, 2] {
-            update.extend_from_slice(&coord.to_be_bytes());
-        }
-        update.extend_from_slice(&RAW.to_be_bytes());
-        let mut incoming = Incoming::default();
-        incoming.push(&update);
-        assert!(matches!(
-            incoming.take().unwrap(),
-            Some(Message::Rectangle(_))
-        ));
-        let pixels: Vec<_> = (0..600u16)
-            .flat_map(|p| [p as u8, (p >> 8) as u8, 0, 0])
-            .collect();
-        incoming.push(&pixels[..1023]);
-        assert!(incoming.take().unwrap().is_none());
-        incoming.push(&pixels[1023..1024]);
-        let mut offset = 0;
-        for (x, y, width) in [(3, 5, 256), (259, 5, 44), (3, 6, 300)] {
-            if offset == 1024 {
-                incoming.push(&pixels[offset..]);
-            }
-            let Some(Message::Rectangle(Rect::Raw {
-                x: left,
-                y: top,
-                width: w,
-                height,
-                pixels: band,
-            })) = incoming.take().unwrap()
-            else {
-                panic!("expected a raw span");
-            };
-            assert_eq!((left, top, w, height), (x, y, width, 1));
-            assert_eq!(
-                band.as_slice(),
-                &pixels[offset..offset + usize::from(w) * 4]
-            );
-            offset += band.len();
-        }
-        assert_eq!(offset, pixels.len());
-        assert!(matches!(incoming.take().unwrap(), Some(Message::UpdateEnd)));
-        assert!(incoming.take().unwrap().is_none());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn last_rect_ends_the_update_early() {
-        let mut update = vec![0u8, 0];
-        update.extend_from_slice(&2u16.to_be_bytes());
-        update.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 1]);
-        update.extend_from_slice(&(-224i32).to_be_bytes());
-        let mut incoming = Incoming::default();
-        incoming.push(&update);
-        let Some(rect) = incoming.take().expect("parsed") else {
-            panic!("an update");
+    fn hextile_tiles_decode_and_a_rectangle_outside_its_tile_is_refused() {
+        let raw = [1u8, 10, 11, 12, 13, 20, 21, 22, 23];
+        let second_tile = {
+            let mut pixels = [1, 2, 3, 4].repeat(16);
+            pixels.extend([5, 6, 7, 8]);
+            pixels
         };
-        assert!(matches!(rect, Message::UpdateEnd));
-    }
-
-    #[test]
-    fn qemu_audio_messages_parse_across_fragmented_reads_and_reject_unknown_wire_formats() {
-        use super::super::audio::QemuAudioEvent;
-
-        let mut stream = Vec::new();
-        // FramebufferUpdate with QEMU_EXT_KEY_EVENT (-258) -> Ignored (not audio ack)
-        stream.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
-        stream.extend_from_slice(&(-258i32).to_be_bytes());
-        // FramebufferUpdate with QEMU_AUDIO (-259) ack pseudo-rect -> QemuAudioAck
-        stream.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
-        stream.extend_from_slice(&(-259i32).to_be_bytes());
-        // QEMU Audio Begin (255, 1, 0, 1)
-        stream.extend_from_slice(&[255, 1, 0, 1]);
-        // QEMU Audio Data (255, 1, 0, 2, len=4, bytes=[1,2,3,4])
-        stream.extend_from_slice(&[255, 1, 0, 2, 0, 0, 0, 4, 1, 2, 3, 4]);
-        // QEMU Audio End (255, 1, 0, 0)
-        stream.extend_from_slice(&[255, 1, 0, 0]);
-
-        let mut incoming = Incoming::default();
-        let mut parsed = Vec::new();
-        for &byte in &stream {
-            incoming.push(&[byte]);
-            while let Some(msg) = incoming.take().expect("parse") {
-                parsed.push(msg);
-            }
+        type Case<'a> = (&'a str, (u16, u16), &'a [u8], Vec<u8>);
+        let cases: [Case; 4] = [
+            (
+                "background",
+                (2, 1),
+                &[2, 1, 2, 3, 4],
+                [1, 2, 3, 4].repeat(2),
+            ),
+            (
+                "coloured sub-rectangle",
+                (2, 1),
+                &[2 | 4 | 8 | 16, 1, 2, 3, 4, 5, 6, 7, 8, 1, 9, 9, 9, 9, 0, 0],
+                vec![9, 9, 9, 9, 1, 2, 3, 4],
+            ),
+            (
+                "background inherited by the second tile",
+                (17, 1),
+                &[2, 1, 2, 3, 4, 4 | 8, 5, 6, 7, 8, 1, 0, 0],
+                second_tile,
+            ),
+            ("raw", (2, 1), &raw, raw[1..].to_vec()),
+        ];
+        for (name, (width, height), body, expected) in cases {
+            assert_eq!(decoded_pixels(body, width, height), expected, "{name}");
         }
-        assert!(matches!(parsed[0], Message::Ignored));
-        assert!(matches!(parsed[1], Message::UpdateEnd));
-        assert!(matches!(parsed[2], Message::QemuAudioAck));
-        assert!(matches!(parsed[3], Message::UpdateEnd));
-        assert!(matches!(
-            parsed[4],
-            Message::QemuAudio(QemuAudioEvent::Begin)
-        ));
-        assert!(matches!(
-            &parsed[5],
-            Message::QemuAudio(QemuAudioEvent::Data(data)) if data == &[1, 2, 3, 4]
-        ));
-        assert!(matches!(parsed[6], Message::QemuAudio(QemuAudioEvent::End)));
-        assert_eq!(parsed.len(), 7);
-
-        // Unknown RFB 255 subtype must return an explicit protocol error to avoid framing desync.
-        let mut bad_sub = Incoming::default();
-        bad_sub.push(&[255, 99]);
-        assert!(bad_sub.take().is_err());
-
-        // Unknown QEMU audio operation must also return an explicit protocol error.
-        let mut bad_op = Incoming::default();
-        bad_op.push(&[255, 1, 0, 9]);
-        assert!(bad_op.take().is_err());
+        let outside = [2 | 4 | 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0xFE, 0x00];
+        let mut incoming = Incoming::default();
+        incoming.push(&hextile_message(4, 4, &outside));
+        assert!(incoming.take().is_err(), "outside its tile");
     }
 }

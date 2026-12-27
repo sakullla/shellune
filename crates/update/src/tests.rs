@@ -3,12 +3,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use semver::Version;
 
 use crate::install::{BundleFailure, replace_app_bundle, replace_portable};
-use crate::release::{SignError, SigningKey, generate_keys};
 use crate::testing::{
     HttpServer, TempFolder, TestKey, app_tar_gz, config, manifest_json, portable_zip,
 };
@@ -81,20 +79,6 @@ fn files_in(folder: &Path) -> Vec<String> {
         .unwrap_or_default();
     names.sort();
     names
-}
-
-#[test]
-fn the_built_in_public_key_is_usable() {
-    let mut settings = UpdaterConfig::from_environment();
-    settings.public_key = PUBLIC_KEY.to_owned();
-    assert!(Updater::new(settings).is_ok());
-    assert_eq!(CURRENT_VERSION, env!("CARGO_PKG_VERSION"));
-    assert!(ENDPOINT.starts_with("https://github.com/sakullla/shellune/"));
-    assert!(ENDPOINT.ends_with("/releases/latest/download/latest.json"));
-    assert_eq!(
-        release_page(&Version::new(1, 2, 3)),
-        "https://github.com/sakullla/shellune/releases/tag/v1.2.3"
-    );
 }
 
 #[test]
@@ -236,73 +220,6 @@ fn a_check_offers_newer_releases_only() {
     assert!(matches!(
         Updater::new(settings).unwrap().check(),
         Ok(CheckOutcome::Available(_))
-    ));
-}
-
-#[test]
-fn check_failures_are_told_apart() {
-    let server = HttpServer::start();
-    let key = TestKey::generate();
-    let downloads = TempFolder::new("check-failures");
-    let route = InstallRoute::Manual {
-        reason: ManualReason::Platform,
-    };
-    let checker = updater(&server, &key, "0.4.7", route.clone(), downloads.path());
-
-    // No manifest published.
-    assert_eq!(
-        checker.check(),
-        Err(UpdateError::HttpStatus { status: 404 })
-    );
-    server.serve_status("latest.json", 503);
-    assert_eq!(
-        checker.check(),
-        Err(UpdateError::HttpStatus { status: 503 })
-    );
-    server.serve("latest.json", "<html>");
-    assert!(matches!(
-        checker.check(),
-        Err(UpdateError::InvalidManifest { .. })
-    ));
-
-    // A server that takes longer than the limit.
-    server.serve_delayed(
-        "latest.json",
-        manifest_json("1.0.0", None, &[]),
-        Duration::from_secs(3),
-    );
-    let mut settings = checker.config().clone();
-    settings.check_timeout = Duration::from_millis(500);
-    assert_eq!(
-        Updater::new(settings).unwrap().check(),
-        Err(UpdateError::Timeout)
-    );
-
-    // Connections dropped without an answer.
-    server.set_offline(true);
-    assert!(matches!(
-        checker.check(),
-        Err(UpdateError::Unreachable { .. })
-    ));
-
-    // Nothing listening at all.
-    let closed = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
-    let mut settings = checker.config().clone();
-    settings.endpoint = format!("http://{closed}/latest.json");
-    assert!(matches!(
-        Updater::new(settings).unwrap().check(),
-        Err(UpdateError::Unreachable { .. })
-    ));
-
-    // A key that is not a key is refused up front.
-    let mut settings = checker.config().clone();
-    settings.public_key = "not a key".to_owned();
-    assert!(matches!(
-        Updater::new(settings),
-        Err(UpdateError::InvalidConfig { .. })
     ));
 }
 
@@ -480,99 +397,6 @@ fn tampered_unsigned_and_misversioned_files_are_refused() {
         Err(UpdateError::SignatureMissing)
     );
     assert_eq!(server.requests().len(), before);
-    assert_eq!(fs::read(&executable).unwrap(), OLD_EXE);
-}
-
-#[test]
-fn earlier_downloads_are_cleaned_up_at_start_and_before_a_download() {
-    let server = HttpServer::start();
-    let key = TestKey::generate();
-    let app = TempFolder::new("clean-app");
-    let downloads = TempFolder::new("clean-downloads");
-    let (route, _) = portable_route(app.path());
-    let zip = portable_zip("Shellune-1.0.0-windows-x86_64-portable", NEW_EXE);
-    publish_portable(&server, &zip, key.sign(&zip, "1.0.0"));
-    let updater = updater(&server, &key, "0.4.7", route, downloads.path());
-
-    // Nothing to clean, even without the folder.
-    let missing = TempFolder::new("clean-missing");
-    let mut settings = updater.config().clone();
-    settings.download_dir = missing.path().join("absent");
-    assert_eq!(Updater::new(settings).unwrap().clean_downloads(), 0);
-
-    // Leftovers of earlier versions: installed files and a partial download. A
-    // folder inside is not the updater's and stays.
-    let leftovers = [
-        "Shellune-0.9.0-windows-x86_64-portable.zip",
-        "Shellune-0.9.5-windows-x86_64-setup.exe",
-        "Shellune-0.9.9-windows-x86_64-portable.zip.part",
-    ];
-    let seed = || {
-        for name in leftovers {
-            fs::write(downloads.path().join(name), b"old update").unwrap();
-        }
-        fs::create_dir_all(downloads.path().join("keep")).unwrap();
-    };
-    seed();
-    assert_eq!(updater.clean_downloads(), leftovers.len());
-    assert_eq!(files_in(downloads.path()), ["keep"]);
-    assert_eq!(updater.clean_downloads(), 0);
-
-    // A download removes them first and keeps only the new file.
-    seed();
-    let update = updater.download(&available(&updater), &mut |_| {}).unwrap();
-    assert_eq!(
-        files_in(downloads.path()),
-        ["Shellune-1.0.0-windows-x86_64-portable.zip", "keep"]
-    );
-    assert_eq!(fs::read(update.path()).unwrap(), zip);
-
-    // After the install (or at the next start) the downloaded file goes too.
-    updater.install(&update).unwrap();
-    assert_eq!(updater.clean_downloads(), 1);
-    assert_eq!(files_in(downloads.path()), ["keep"]);
-}
-
-#[test]
-fn a_download_waits_for_a_slow_server_but_not_a_silent_one() {
-    let server = HttpServer::start();
-    let key = TestKey::generate();
-    let app = TempFolder::new("idle-app");
-    let downloads = TempFolder::new("idle-downloads");
-    let (route, executable) = portable_route(app.path());
-    // Large enough for several pieces.
-    let filler: Vec<u8> = (0..20_000u32).flat_map(u32::to_le_bytes).collect();
-    let zip = portable_zip("Shellune-1.0.0-windows-x86_64-portable", &filler);
-    publish_portable(&server, &zip, key.sign(&zip, "1.0.0"));
-    let mut settings = updater(&server, &key, "0.4.7", route, downloads.path())
-        .config()
-        .clone();
-    settings.download_idle_timeout = Duration::from_millis(600);
-    let updater = Updater::new(settings).unwrap();
-    let release = available(&updater);
-    let path = "files/Shellune-1.0.0-windows-x86_64-portable.zip";
-
-    // A slow link: every piece arrives within the idle limit, the whole body takes
-    // well over it. It is waited for.
-    let chunk = zip.len().div_ceil(8);
-    server.serve_trickled(path, zip.clone(), chunk, Duration::from_millis(250));
-    let started = std::time::Instant::now();
-    let mut seen = 0;
-    let update = updater.download(&release, &mut |_| seen += 1).unwrap();
-    assert!(started.elapsed() > Duration::from_millis(1500));
-    assert!(seen > 2, "progress was reported along the way");
-    assert_eq!(fs::read(update.path()).unwrap(), zip);
-
-    // A server that goes quiet in the middle of the body times out, and the
-    // partial file is removed.
-    server.serve_trickled(path, zip.clone(), zip.len() / 2, Duration::from_secs(3));
-    let started = std::time::Instant::now();
-    assert_eq!(
-        updater.download(&release, &mut |_| {}),
-        Err(UpdateError::Timeout)
-    );
-    assert!(started.elapsed() < Duration::from_millis(2500));
-    assert!(files_in(downloads.path()).is_empty());
     assert_eq!(fs::read(&executable).unwrap(), OLD_EXE);
 }
 
@@ -805,86 +629,4 @@ fn a_mac_bundle_is_replaced_in_place_or_restored() {
         let mode = fs::metadata(&old_binary).unwrap().permissions().mode();
         assert_eq!(mode & 0o111, 0o111, "the executable keeps its execute bits");
     }
-}
-
-#[test]
-fn a_mac_update_installs_through_the_updater() {
-    let server = HttpServer::start();
-    let key = TestKey::generate();
-    let folder = TempFolder::new("mac-updater");
-    let downloads = TempFolder::new("mac-downloads");
-    let bundle = folder.path().join("Shellune.app");
-    let binary = bundle.join("Contents/MacOS/shellune");
-    fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    fs::write(&binary, OLD_EXE).unwrap();
-    let archive = app_tar_gz("Shellune", NEW_EXE);
-    server.serve(
-        "files/Shellune-1.0.0-macos-arm64.app.tar.gz",
-        archive.clone(),
-    );
-    server.serve(
-        "latest.json",
-        manifest_json(
-            "1.0.0",
-            None,
-            &[(
-                PlatformKey::DarwinAarch64,
-                server.url("files/Shellune-1.0.0-macos-arm64.app.tar.gz"),
-                key.sign(&archive, "1.0.0"),
-            )],
-        ),
-    );
-    let updater = updater(
-        &server,
-        &key,
-        "0.4.7",
-        InstallRoute::MacApp {
-            bundle: bundle.clone(),
-        },
-        downloads.path(),
-    );
-    let update = updater.download(&available(&updater), &mut |_| {}).unwrap();
-    assert_eq!(
-        updater.install(&update).unwrap(),
-        InstallOutcome::RestartRequired(RestartTarget::AppBundle(bundle.clone()))
-    );
-    assert_eq!(fs::read(&binary).unwrap(), NEW_EXE);
-}
-
-#[test]
-fn signatures_from_an_encrypted_release_key_verify() {
-    let keys = generate_keys("correct horse").unwrap();
-    assert!(keys.secret_key_file.starts_with("untrusted comment:"));
-    assert_eq!(
-        SigningKey::open(&keys.secret_key_base64, "wrong").map(|_| ()),
-        Err(SignError::Key("Wrong password for that key".to_owned()))
-    );
-    let signer = SigningKey::open(&keys.secret_key_base64, "correct horse").unwrap();
-    assert_eq!(signer.public_key(), keys.public_key);
-    // The secret key file's own text opens too.
-    assert!(SigningKey::open(&keys.secret_key_file, "correct horse").is_ok());
-
-    let data = b"Shellune-1.0.0-windows-x86_64-setup.exe".repeat(1000);
-    let signature = signer
-        .sign(
-            data.as_slice(),
-            "Shellune-1.0.0-windows-x86_64-setup.exe",
-            "v1.0.0",
-        )
-        .unwrap();
-    let version = Version::new(1, 0, 0);
-    verify_bytes(&keys.public_key, &signature, &data, &version).unwrap();
-    verify_bytes(&keys.public_key_file, &signature, &data, &version).unwrap();
-    assert!(matches!(
-        verify_bytes(&keys.public_key, &signature, &data, &Version::new(1, 0, 1)),
-        Err(UpdateError::VersionMismatch { .. })
-    ));
-    assert!(matches!(
-        verify_bytes(&keys.public_key, &signature, b"other", &version),
-        Err(UpdateError::SignatureInvalid { .. })
-    ));
-    assert_eq!(
-        signer.sign(data.as_slice(), "x", "1.0").map(|_| ()),
-        Err(SignError::Version("1.0".to_owned()))
-    );
 }

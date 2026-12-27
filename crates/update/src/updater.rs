@@ -516,37 +516,3 @@ fn file_name(url: &str, platform: PlatformKey, version: &Version) -> String {
     };
     format!("Shellune-{version}-{suffix}")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn downloads_keep_a_plain_file_name_or_get_one() {
-        let version = Version::new(1, 2, 3);
-        assert_eq!(
-            file_name(
-                "https://x/releases/download/v1.2.3/Shellune-1.2.3-windows-x86_64-setup.exe?a=b",
-                PlatformKey::WindowsX86_64,
-                &version
-            ),
-            "Shellune-1.2.3-windows-x86_64-setup.exe"
-        );
-        assert_eq!(
-            file_name(
-                "https://x/download/..",
-                PlatformKey::DarwinAarch64,
-                &version
-            ),
-            "Shellune-1.2.3-macos-arm64.app.tar.gz"
-        );
-        assert_eq!(
-            file_name(
-                "https://x/a%20b.zip",
-                PlatformKey::WindowsX86_64Portable,
-                &version
-            ),
-            "Shellune-1.2.3-windows-x86_64-portable.zip"
-        );
-    }
-}

@@ -123,33 +123,6 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn an_override_is_the_only_address_dialled_and_the_host_is_not_looked_up() {
-        let bridge: SocketAddr = "127.0.0.1:40123".parse().unwrap();
-        // `.invalid` never resolves (RFC 6761); a lookup would fail the call.
-        assert_eq!(
-            endpoints("desktop.invalid", 3389, Some(bridge)).unwrap(),
-            [bridge]
-        );
-        let v6: SocketAddr = "[::1]:5901".parse().unwrap();
-        assert_eq!(endpoints("desktop.invalid", 5900, Some(v6)).unwrap(), [v6]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn without_an_override_the_configured_host_and_port_are_dialled() {
-        assert_eq!(
-            endpoints("127.0.0.1", 3389, None).unwrap(),
-            ["127.0.0.1:3389".parse::<SocketAddr>().unwrap()]
-        );
-        assert_eq!(
-            endpoints("[::1]", 5900, None).unwrap(),
-            ["[::1]:5900".parse::<SocketAddr>().unwrap()]
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
     fn input_wakes_a_silent_connection_and_keeps_the_next_bytes() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -170,33 +143,5 @@ mod tests {
         result.recv_timeout(Duration::from_secs(2)).unwrap();
         peer.write_all(&[7]).unwrap();
         assert_eq!(thread.join().unwrap(), [7]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn cancellation_wakes_an_idle_poll_even_when_registration_races() {
-        for already_cancelled in [false, true] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let mut socket = PollingSocket::new(listener.accept().unwrap().0);
-            let control = crate::control::Control::default();
-            if already_cancelled {
-                control.stop();
-            }
-            control.wake_on_cancel(socket.poll_reads_every(Duration::from_secs(10)).unwrap());
-            let (woke, result) = mpsc::channel();
-            let thread = std::thread::spawn(move || {
-                woke.send(socket.read(&mut [0]).unwrap_err().kind())
-                    .unwrap();
-            });
-            if !already_cancelled {
-                control.stop();
-            }
-            assert_eq!(
-                result.recv_timeout(Duration::from_secs(2)).unwrap(),
-                io::ErrorKind::WouldBlock
-            );
-            thread.join().unwrap();
-        }
     }
 }

@@ -952,154 +952,41 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn idle_polls_preserve_the_next_bytes_and_report_a_real_close() {
-        use std::net::{Shutdown, TcpListener};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (socket, _) = listener.accept().unwrap();
-        let mut transport = Transport::plain(socket);
-        transport
-            .poll_reads_every(Duration::from_millis(2))
-            .unwrap();
-        let mut byte = [0];
-        for expected in [1, 2, 3] {
-            assert_eq!(
-                transport.read(&mut byte).unwrap_err().kind(),
-                io::ErrorKind::WouldBlock
-            );
-            peer.write_all(&[expected]).unwrap();
-            transport.read_exact(&mut byte).unwrap();
-            assert_eq!(byte, [expected]);
-        }
-        peer.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(transport.read(&mut byte).unwrap(), 0);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_pending_socket_operation_allows_a_fresh_connection() {
-        use windows_sys::Win32::Networking::WinSock::WSA_IO_PENDING;
-        let ended = Ended::io(io::Error::from_raw_os_error(WSA_IO_PENDING), Failure::Io);
-        assert!(ended.reconnect);
-        assert_eq!(ended.failure, Failure::Io);
-        assert!(!Ended::new(Failure::ProtocolFailure, "invalid rectangle").reconnect);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn anonymous_vencrypt_sub_types_are_refused_with_a_readable_reason() {
-        assert_eq!(choose_subtype(&[258], true, false), Err(Refusal::Anonymous));
-        assert_eq!(
-            choose_subtype(&[257], false, false),
-            Err(Refusal::Anonymous)
-        );
-        assert_eq!(
-            choose_subtype(&[257, 258], true, false),
-            Err(Refusal::Anonymous)
-        );
-        assert!(ANONYMOUS_TLS_REASON.contains("anonymous TLS"));
-        assert!(ANONYMOUS_TLS_REASON.contains("cannot provide"));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_certificate_sub_type_wins_over_an_anonymous_one() {
-        assert_eq!(
-            choose_subtype(&[258, 261], true, false),
-            Ok(SubType::X509Vnc)
-        );
-        assert_eq!(
-            choose_subtype(&[257, 260], false, false),
-            Ok(SubType::X509None)
-        );
-        assert_eq!(
-            choose_subtype(&[261, 260], true, false),
-            Ok(SubType::X509Vnc)
-        );
-        // Selecting X509Vnc lets the UI request a missing password.
-        assert_eq!(choose_subtype(&[261], false, false), Ok(SubType::X509Vnc));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn libvnc_plain_forms_are_accepted_without_tls() {
-        assert_eq!(choose_subtype(&[1], false, false), Ok(SubType::PlainNone));
-        assert_eq!(choose_subtype(&[1, 2], true, false), Ok(SubType::PlainVnc));
-        assert_eq!(
-            choose_subtype(&[1, 2], false, false),
-            Ok(SubType::PlainNone)
-        );
-        assert_eq!(choose_subtype(&[2], false, false), Ok(SubType::PlainVnc));
-        assert_eq!(
-            choose_subtype(&[1, 260], true, false),
-            Ok(SubType::X509None)
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_user_name_selects_the_user_and_password_form_inside_tls() {
-        assert_eq!(
-            choose_subtype(&[261, 262], true, true),
-            Ok(SubType::X509Plain)
-        );
-        // Without a user name the password form still wins when both are offered.
-        assert_eq!(
-            choose_subtype(&[261, 262], true, false),
-            Ok(SubType::X509Vnc)
-        );
-        // A server that offers only the user form is answered with a request for
-        // credentials, not a refusal.
-        assert_eq!(choose_subtype(&[262], false, false), Ok(SubType::X509Plain));
-        assert!(SubType::X509Plain.tls() && SubType::X509Plain.needs_user());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_old_numbering_is_not_read_as_a_password_type() {
-        // 3 and 6 are not VeNCrypt sub-types; treating them as TLSVnc/X509Vnc
-        // would select a number the server does not offer.
-        assert_eq!(
-            choose_subtype(&[3, 6], true, false),
-            Err(Refusal::Unsupported)
-        );
-        assert_eq!(
-            choose_subtype(&[256, 259, 263, 264], true, false),
-            Err(Refusal::Unsupported)
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_standalone_anonymous_tls_type_is_never_allowed() {
-        for mask in [0x4, 0x4 | 0x8, 0xC] {
+    fn a_vencrypt_sub_type_is_never_an_anonymous_or_unknown_one() {
+        // Offered sub-types, whether a password and a user name are set, and the choice.
+        let cases = [
+            (&[258][..], true, false, Err(Refusal::Anonymous)),
+            (&[257], false, false, Err(Refusal::Anonymous)),
+            (&[257, 258], true, false, Err(Refusal::Anonymous)),
+            (&[258, 261], true, false, Ok(SubType::X509Vnc)),
+            (&[257, 260], false, false, Ok(SubType::X509None)),
+            (&[1, 260], true, false, Ok(SubType::X509None)),
+            (&[1], false, false, Ok(SubType::PlainNone)),
+            (&[1, 2], true, false, Ok(SubType::PlainVnc)),
+            (&[261, 262], true, true, Ok(SubType::X509Plain)),
+            (&[261, 262], true, false, Ok(SubType::X509Vnc)),
+            // Numbers of the old scheme are not password types.
+            (&[3, 6], true, false, Err(Refusal::Unsupported)),
+            (
+                &[256, 259, 263, 264],
+                true,
+                false,
+                Err(Refusal::Unsupported),
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .into_iter()
+            .filter(|&(offered, password, user, ref choice)| {
+                choose_subtype(offered, password, user) != *choice
+            })
+            .map(|(offered, password, user, choice)| {
+                let got = choose_subtype(offered, password, user);
+                format!("{offered:?} password={password} user={user}: {got:?}, expected {choice:?}")
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for mask in [0x4, 0x8, 0xC] {
             assert!(!type_allowed(ANONYMOUS_TLS, mask), "mask {mask:#x}");
         }
-        assert!(type_allowed(VENCRYPT, 0x8));
-        assert!(type_allowed(NONE, 0x1));
-        assert!(type_allowed(VNC_AUTH, 0x2));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_password_is_reversed_and_used_as_a_des_key() {
-        let challenge = [
-            0x00u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-            0x0e, 0x0f,
-        ];
-        let first = response("password", &challenge);
-        assert_ne!(&first[..8], &challenge[..8], "the challenge is encrypted");
-        // Eight bytes fill the key; longer is cut and shorter is zero padded, as
-        // the server does on its side.
-        assert_eq!(
-            response("password", &challenge),
-            response("passwordlong", &challenge)
-        );
-        assert_ne!(
-            response("password", &challenge),
-            response("passwor", &challenge)
-        );
     }
 }

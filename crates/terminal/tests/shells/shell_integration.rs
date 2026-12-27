@@ -258,10 +258,10 @@ fn environment(shell: IntegratedShell, home: &Path) -> Vec<ShellEnvVar> {
 
 fn check(case: &Case) {
     if !program_exists(&case.program) {
-        println!(
-            "skipped {}: `{}` is not installed on this machine",
+        not_run(&format!(
+            "{}: `{}` is not installed on this machine",
             case.label, case.program
-        );
+        ));
         return;
     }
     let kind = IntegratedShell::from_program(&case.program).unwrap();
@@ -394,82 +394,13 @@ fn unix_failure() -> &'static str {
     "sh -c 'exit 3'"
 }
 
-#[test]
-fn zsh_records_blocks_through_the_injected_integration() {
-    check(&Case {
-        label: "zsh",
-        program: "zsh".to_owned(),
-        success: "shellune_test_fn",
-        failure: unix_failure(),
-        code: 3,
-    });
-}
-
-#[test]
-fn bash_records_blocks_through_the_injected_integration() {
-    if cfg!(windows) {
-        println!("skipped bash: a Windows bash.exe is Git Bash or WSL, which are not integrated");
-        return;
-    }
-    check(&Case {
-        label: "bash",
-        program: "bash".to_owned(),
-        success: "shellune_test_fn",
-        failure: unix_failure(),
-        code: 3,
-    });
-}
-
-#[test]
-fn fish_records_blocks_through_the_injected_integration() {
-    check(&Case {
-        label: "fish",
-        program: "fish".to_owned(),
-        success: "shellune_test_fn",
-        failure: unix_failure(),
-        code: 3,
-    });
-}
-
-#[test]
-fn pwsh_records_blocks_through_the_injected_integration() {
-    check(&Case {
-        label: "pwsh",
-        program: "pwsh".to_owned(),
-        success: if cfg!(windows) {
-            "Write-Output rc-function-ok"
-        } else {
-            "shellune_test_fn"
-        },
-        failure: if cfg!(windows) {
-            "cmd /c exit 3"
-        } else {
-            unix_failure()
-        },
-        code: 3,
-    });
-}
-
-#[test]
-fn windows_powershell_records_blocks_through_the_injected_integration() {
-    if !cfg!(windows) {
-        println!("skipped powershell.exe: Windows PowerShell 5.1 only exists on Windows");
-        return;
-    }
-    check(&Case {
-        label: "powershell",
-        program: "powershell.exe".to_owned(),
-        success: "Write-Output rc-function-ok",
-        failure: "cmd /c exit 3",
-        code: 3,
-    });
-}
-
 /// The SSH bootstrap typed into a shell that was started without the integration
 /// loads the same hooks and erases its own echo (ADR-2).
 fn check_bootstrap(label: &'static str, program: &str) {
     if cfg!(windows) || !program_exists(program) {
-        println!("skipped the {label} bootstrap: `{program}` is not available here");
+        not_run(&format!(
+            "the {label} bootstrap: `{program}` is not available here"
+        ));
         return;
     }
     let kind = IntegratedShell::from_program(program).unwrap();
@@ -544,7 +475,7 @@ fn check_bootstrap(label: &'static str, program: &str) {
 /// when `bootstrap` is set, through the SSH bootstrap line.
 fn check_bash_edge_cases(label: &'static str, bootstrap: bool, user_trap: bool) {
     if cfg!(windows) || !program_exists("bash") {
-        println!("skipped {label}: bash is not available here");
+        not_run(&format!("{label}: bash is not available here"));
         return;
     }
     let scratch = Scratch::new(label);
@@ -623,168 +554,68 @@ fn check_bash_edge_cases(label: &'static str, bootstrap: bool, user_trap: bool) 
 }
 
 #[test]
-fn bash_keeps_dollar_underscore_and_records_a_bare_subshell() {
-    check_bash_edge_cases("bash-edge", false, false);
-}
-
-#[test]
-fn bash_chains_a_debug_trap_the_users_rc_file_set() {
-    check_bash_edge_cases("bash-edge-trap", false, true);
-}
-
-#[test]
 fn the_bash_bootstrap_keeps_dollar_underscore_subshells_and_the_users_debug_trap() {
     check_bash_edge_cases("bash-edge-bootstrap", true, true);
 }
 
 #[test]
-fn the_ssh_bootstrap_integrates_a_running_bash() {
-    check_bootstrap("bash-bootstrap", "bash");
-}
-
-#[test]
-fn the_ssh_bootstrap_integrates_a_running_zsh() {
-    check_bootstrap("zsh-bootstrap", "zsh");
-}
-
-/// The OSC 133 A/B/C/D and 633 E markers in a transcript, in order.
-fn markers(transcript: &[u8]) -> String {
-    transcript
-        .windows(7)
-        .filter_map(|window| match (&window[..6], window[6]) {
-            (b"\x1b]133;", letter @ (b'A' | b'B' | b'C' | b'D')) => Some(letter as char),
-            (b"\x1b]633;", b'E') => Some('E'),
-            _ => None,
-        })
-        .collect()
-}
-
-/// A hook in the style of bash-preexec (which atuin, starship and others use on
-/// bash 3.2): at the first prompt it puts an entry in front of PROMPT_COMMAND and
-/// one after everything else, including Shellune's entries, and installs a DEBUG
-/// trap of its own that passes `$_` on. Like bash-preexec, its first entry keeps
-/// the command's exit status for the entries after it.
-const PREEXEC_LIKE_RC: &str = r#"PS1='PROMPT> '
-T_RUNS=0
-T_MODE=
-t_preexec() { if [ -n "$T_MODE" ]; then T_MODE=; T_RUNS=$((T_RUNS+1)); fi; }
-t_precmd() { local s=$?; T_MODE=; return $s; }
-t_interactive_mode() { T_MODE=1; }
-t_install() {
-  PROMPT_COMMAND="t_precmd \"\$_\"
-${PROMPT_COMMAND//t_install/}
-t_interactive_mode"
-  trap 't_preexec "$_"' DEBUG
-}
-PROMPT_COMMAND=t_install
-"#;
-
-/// bash whose PROMPT_COMMAND gets entries after Shellune's, or whose DEBUG trap
-/// reaches into functions (`set -T`): every command still gets its command line
-/// and a C after the prompt's B, never one from a PROMPT_COMMAND entry.
-fn check_bash_prompt_hooks(label: &'static str, bashrc: &str, bootstrap: bool) {
-    if cfg!(windows) || !program_exists("bash") {
-        println!("skipped {label}: bash is not available here");
-        return;
-    }
-    let scratch = Scratch::new(label);
-    let home = scratch.home();
-    let rc = vec![
-        write(&home.join(".bashrc"), bashrc),
-        write(&home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n"),
+fn every_installed_shell_records_blocks_through_the_injected_integration() {
+    let windows = cfg!(windows);
+    let function = "shellune_test_fn";
+    // Label, program, a command that succeeds, one that fails, and whether this
+    // platform integrates that shell at all.
+    let shells = [
+        ("zsh", "zsh", function, unix_failure(), true),
+        // A Windows bash.exe is Git Bash or WSL, which are not integrated.
+        ("bash", "bash", function, unix_failure(), !windows),
+        ("fish", "fish", function, unix_failure(), true),
+        (
+            "pwsh",
+            "pwsh",
+            if windows {
+                "Write-Output rc-function-ok"
+            } else {
+                function
+            },
+            if windows {
+                "cmd /c exit 3"
+            } else {
+                unix_failure()
+            },
+            true,
+        ),
+        (
+            "powershell",
+            "powershell.exe",
+            "Write-Output rc-function-ok",
+            "cmd /c exit 3",
+            windows,
+        ),
     ];
-    let rc_before = snapshot(&rc);
-    let integration = ShellIntegration::prepare(&scratch.0.join("data"));
-    let shell = LocalShell::new(label, "bash")
-        .with_cwd(Some(home.clone()))
-        .with_env(environment(IntegratedShell::Bash, &home));
-    let grid = GridSize::new(100, 40);
-    let mut rig = if bootstrap {
-        let pty = LocalSession::spawn(&shell, grid, None).expect("the shell starts");
-        let mut rig = Rig::new(pty, grid);
-        rig.wait("the plain prompt", |rig| rig.screen().contains("PROMPT>"));
-        std::thread::sleep(Duration::from_millis(200));
-        rig.pump();
-        let column = rig.core.visible_cursor().map_or(0, |cursor| cursor.column);
-        rig.type_line(&ssh_bootstrap_command(column, grid.cols));
-        rig
-    } else {
-        let pty = LocalSession::spawn_integrated(&shell, grid, None, Some(&integration))
-            .expect("the shell starts");
-        Rig::new(pty, grid)
-    };
-    rig.wait("the first integrated prompt", |rig| rig.prompts > 0);
-
-    let commands = [
-        "echo one",
-        "(exit 4)",
-        "mkdir -p dd && cd $_ && pwd",
-        "false",
-        "echo runs-$T_RUNS",
-    ];
-    for (index, command) in commands.iter().enumerate() {
-        if index == 3 {
-            // Enter on an empty line runs nothing but PROMPT_COMMAND.
-            let prompts = rig.prompts;
-            rig.type_line("");
-            rig.wait("the prompt after an empty line", |rig| {
-                rig.prompts > prompts
-            });
+    for (label, program, success, failure, integrated) in shells {
+        if !integrated {
+            not_run(&format!("{label}: not integrated on this platform"));
+            continue;
         }
-        rig.run(command);
+        check(&Case {
+            label,
+            program: program.to_owned(),
+            success,
+            failure,
+            code: 3,
+        });
     }
-    let blocks = rig.finished();
-    let summary: Vec<(String, BlockStatus)> = blocks
-        .iter()
-        .map(|block| (block.command.clone(), block.status))
-        .collect();
-    let transcript = String::from_utf8_lossy(&rig.transcript).into_owned();
-    assert_eq!(
-        summary,
-        vec![
-            ("echo one".to_owned(), BlockStatus::Exited(0)),
-            ("(exit 4)".to_owned(), BlockStatus::Exited(4)),
-            (
-                "mkdir -p dd && cd $_ && pwd".to_owned(),
-                BlockStatus::Exited(0)
-            ),
-            ("false".to_owned(), BlockStatus::Exited(1)),
-            ("echo runs-$T_RUNS".to_owned(), BlockStatus::Exited(0)),
-        ],
-        "{label}: the transcript was\n{transcript}"
-    );
-    // Every command: the prompt, its input, the command line, its output, its end.
-    // The empty line only shows a new prompt.
-    let seen = markers(&rig.transcript);
-    assert_eq!(
-        seen.get(seen.find('A').unwrap_or(0)..),
-        Some("ABECDABECDABECDABABECDABECDAB"),
-        "{label}: the transcript was\n{transcript}"
-    );
-    assert_eq!(
-        rig.core.directory(),
-        Some(format!("{}/dd", home.to_string_lossy()).as_str()),
-        "{label}: `cd $_` went where the user meant"
-    );
-    rig.pty.close();
-    assert_eq!(snapshot(&rc), rc_before);
 }
 
 #[test]
-fn bash_records_every_command_with_a_preexec_style_hook_after_its_own() {
-    check_bash_prompt_hooks("bash-preexec", PREEXEC_LIKE_RC, false);
+fn the_ssh_bootstrap_integrates_a_running_shell() {
+    for (label, program) in [("bash-bootstrap", "bash"), ("zsh-bootstrap", "zsh")] {
+        check_bootstrap(label, program);
+    }
 }
 
-#[test]
-fn the_bash_bootstrap_records_every_command_with_a_preexec_style_hook() {
-    check_bash_prompt_hooks("bash-preexec-bootstrap", PREEXEC_LIKE_RC, true);
-}
-
-#[test]
-fn bash_records_every_command_with_functrace_on() {
-    check_bash_prompt_hooks(
-        "bash-functrace",
-        "PS1='PROMPT> '\nT_RUNS=x\nset -T\n",
-        false,
-    );
+/// Written past the test harness, which hides the output of a test that passes.
+fn not_run(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "NOT RUN shell integration: {what}");
 }

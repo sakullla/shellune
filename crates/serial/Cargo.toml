@@ -33,3 +33,7 @@ windows-sys = { version = "0.61.2", features = [
 # writes, and a self-pipe polled beside the port so a close can wake a blocked
 # read without a signal.
 libc = "0.2.191"
+
+[dev-dependencies]
+# The integration tests drive the in-memory port double.
+shellune-serial = { path = ".", features = ["test-support"] }

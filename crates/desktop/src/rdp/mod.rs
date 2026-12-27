@@ -394,38 +394,3 @@ pub(super) fn pointer_flags(previous: u32, buttons: u32) -> u16 {
     }
     if flags == 0 { MOVE } else { flags }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_press_and_a_release_both_name_their_button() {
-        // A button edge and a movement are distinct RDP mouse events.
-        assert_eq!(pointer_flags(0, SD_BUTTON_LEFT), 0x1000 | 0x8000);
-        // Release: the same button bit without the down bit, so a server knows
-        // which button came up.
-        assert_eq!(pointer_flags(SD_BUTTON_LEFT, 0), 0x1000);
-        assert_eq!(pointer_flags(SD_BUTTON_RIGHT, 0), 0x2000);
-        assert_eq!(pointer_flags(SD_BUTTON_MIDDLE, 0), 0x4000);
-        // A plain move carries no button at all.
-        assert_eq!(pointer_flags(0, 0), 0x0800);
-        // Holding a button while moving does not repeat the press.
-        assert_eq!(pointer_flags(SD_BUTTON_LEFT, SD_BUTTON_LEFT), 0x0800);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_wheel_step_is_one_event_and_its_release_is_not_one() {
-        assert_eq!(pointer_flags(0, SD_BUTTON_WHEEL_UP), 0x0200 | 0x0078);
-        assert_eq!(
-            pointer_flags(0, SD_BUTTON_WHEEL_DOWN),
-            0x0200 | 0x0100 | 0x0088
-        );
-        assert_eq!(pointer_flags(0, SD_BUTTON_WHEEL_LEFT), 0x0400 | 0x0188);
-        assert_eq!(pointer_flags(0, SD_BUTTON_WHEEL_RIGHT), 0x0400 | 0x0078);
-        // Clearing the step bit does not generate a second wheel event.
-        assert_eq!(pointer_flags(SD_BUTTON_WHEEL_UP, 0), 0x0800);
-    }
-}

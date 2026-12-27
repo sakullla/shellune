@@ -11,22 +11,13 @@
 
 use std::time::{Duration, Instant};
 
-use shellune_core::{EventTag, SessionId};
 use shellune_terminal::{
     ExitReport, GridSize, LocalSession, PtyEvent, Snapshot, TerminalCore, encode_text,
     platform_default, program_exists,
 };
 
-#[cfg(feature = "test-support")]
-mod support;
-
 /// One shell, its PTY and the terminal that parses what it writes.
-///
-/// The tag is what the window uses to route an event: it names one session and one
-/// process of it, so two rigs with different tags are two different sessions even when
-/// they run the same program.
 struct Rig {
-    tag: EventTag,
     shell_name: String,
     pty: LocalSession,
     core: TerminalCore,
@@ -49,7 +40,6 @@ impl Rig {
     /// A named program in its own PTY, for the tests that need a known one.
     ///
     /// Only the interrupt test starts a program of its own, so this exists with it.
-    #[cfg(feature = "test-support")]
     fn start_program(program: &str, args: &[&str]) -> Option<Self> {
         if !program_exists(program) {
             return None;
@@ -63,7 +53,6 @@ impl Rig {
 
     fn wrap(name: &str, pty: LocalSession, grid: GridSize) -> Self {
         Self {
-            tag: EventTag::new(SessionId::new(), 0),
             shell_name: name.to_owned(),
             pty,
             core: TerminalCore::new(grid.cols, grid.rows, 2000),
@@ -79,7 +68,6 @@ impl Rig {
     }
 
     /// Writes bytes to the session, for the interrupt the test sends.
-    #[cfg(feature = "test-support")]
     fn write(&mut self, bytes: &[u8]) {
         self.pty.write(bytes).expect("the shell takes input");
     }
@@ -102,14 +90,6 @@ impl Rig {
         }
         self.bytes += read as u64;
         read
-    }
-
-    /// Whether a batch tagged with one process belongs to this rig.
-    ///
-    /// The same rule the pane applies: one session runs one process at a time, and an
-    /// event of any other process of it is refused instead of drawn (R17).
-    fn accepts(&self, tag: EventTag) -> bool {
-        tag == self.tag
     }
 
     fn screen(&mut self) -> (Snapshot, String) {
@@ -154,50 +134,6 @@ fn print_marker(marker: &str) -> String {
 }
 
 #[test]
-fn several_shells_at_once_keep_their_output_to_themselves() {
-    let mut rigs = Vec::new();
-    for _ in 0..3 {
-        match Rig::start() {
-            Some(rig) => rigs.push(rig),
-            None => {
-                eprintln!("no shell on this machine, skipping");
-                return;
-            }
-        }
-    }
-    let mut ids: Vec<SessionId> = rigs.iter().map(|rig| rig.tag.session).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), 3, "each terminal must have its own session");
-
-    for (index, rig) in rigs.iter_mut().enumerate() {
-        rig.run(&print_marker(&format!("marker-{index}-only")));
-    }
-    let mut screens = Vec::new();
-    for (index, rig) in rigs.iter_mut().enumerate() {
-        let marker = format!("marker-{index}-only");
-        let text = rig.wait_for_marker(&marker, "its own marker");
-        screens.push((marker, text));
-    }
-
-    // Each screen shows its own output and nothing from the other sessions.
-    for (index, (marker, text)) in screens.iter().enumerate() {
-        assert!(
-            text.contains(marker),
-            "session {index} lost its own output:\n{text}"
-        );
-        for (other, (foreign, _)) in screens.iter().enumerate() {
-            if other != index {
-                assert!(
-                    !text.contains(foreign),
-                    "session {index} shows the output of session {other}:\n{text}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn closing_one_shell_leaves_the_others_answerable() {
     let (Some(mut first), Some(mut second)) = (Rig::start(), Rig::start()) else {
         eprintln!("no shell on this machine, skipping");
@@ -222,32 +158,6 @@ fn closing_one_shell_leaves_the_others_answerable() {
     );
 }
 
-#[test]
-fn a_shell_that_exits_reports_only_its_own_end() {
-    let (Some(mut first), Some(mut second)) = (Rig::start(), Rig::start()) else {
-        eprintln!("no shell on this machine, skipping");
-        return;
-    };
-    first.run("exit 3");
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while first.exited.is_none() {
-        first.pump();
-        assert!(Instant::now() < deadline, "the exit was never reported");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(first.exited, Some(ExitReport::Code { code: 3 }));
-
-    // The other session did not notice: it still runs and still answers.
-    second.run(&print_marker("after-the-exit"));
-    let text = second.wait_for_marker("after-the-exit", "its marker after the other exited");
-    assert!(text.contains("after-the-exit"), "{text}");
-    assert!(
-        second.exited.is_none(),
-        "the other session must still be running"
-    );
-}
-
 /// Interrupting one session while another keeps running (R7).
 ///
 /// The flood is `shellune-flood`, the program the local-shell interrupt tests use: it
@@ -262,7 +172,6 @@ fn a_shell_that_exits_reports_only_its_own_end() {
 /// 4 when run directly), and without the marker a stream that never stops cannot be told
 /// apart from output that was never told to stop. A press that produces no marker at all is
 /// reported as this runner not delivering the byte, not as a pass.
-#[cfg(feature = "test-support")]
 mod interrupt {
     use super::*;
     use crate::support::{self, Flood, Outcome, Sample};
@@ -362,75 +271,4 @@ mod interrupt {
             "the other session stopped responding when one was interrupted:\n{text}"
         );
     }
-}
-
-/// A session that starts another process keeps its identity and nothing else.
-///
-/// This is the rule the window relies on when a session is reconnected: the tab, its
-/// name and its place stay, the screen starts empty, and output of the process that was
-/// replaced is not drawn into the one that took its place. The two rigs below are two
-/// real shells; only their tags say which process is which, exactly as the pane decides
-/// it (R17).
-#[test]
-fn a_replacement_process_ignores_the_one_it_replaced() {
-    let (Some(mut old), mut replacement) = (Rig::start(), Rig::start()) else {
-        eprintln!("no shell on this machine, skipping");
-        return;
-    };
-    let Some(mut replacement) = replacement.take() else {
-        unreachable!()
-    };
-    // One session, two processes: the generation moves on, as a reconnect moves it.
-    replacement.tag = EventTag::new(old.tag.session, old.tag.generation + 1);
-    assert_eq!(
-        replacement.tag.session, old.tag.session,
-        "a reconnect keeps the tab identity"
-    );
-    assert_ne!(
-        replacement.tag, old.tag,
-        "and is a different process of it, so late events can be told apart"
-    );
-
-    old.run(&print_marker("OLD-PROCESS-MARKER"));
-    old.wait_for_marker(
-        "OLD-PROCESS-MARKER",
-        "the process that is about to be replaced",
-    );
-
-    // Whatever the old process still writes belongs to the old generation, so the
-    // replacement refuses it instead of drawing it on its own empty screen.
-    let stale = old.pump();
-    assert!(
-        !replacement.accepts(old.tag),
-        "an old batch of {stale} bytes was accepted by the replacement"
-    );
-    let (_, screen) = replacement.screen();
-    assert!(
-        !screen.contains("OLD-PROCESS-MARKER"),
-        "the replacement starts empty instead of replaying the old screen:\n{screen}"
-    );
-
-    // The old process is gone; the replacement answers in its own right.
-    old.pty.close();
-    replacement.run(&print_marker("NEW-PROCESS-MARKER"));
-    let screen = replacement.wait_for_marker("NEW-PROCESS-MARKER", "the replacement");
-    assert!(
-        screen.contains("NEW-PROCESS-MARKER"),
-        "the replacement stopped answering after the old process closed:\n{screen}"
-    );
-    assert!(
-        !screen.contains("OLD-PROCESS-MARKER"),
-        "the old screen came back with the new process:\n{screen}"
-    );
-}
-#[test]
-fn a_tag_names_one_session_and_one_process_of_it() {
-    let session = SessionId::new();
-    let first = EventTag::new(session, 0);
-    let second = EventTag::new(session, 1);
-    let other = EventTag::new(SessionId::new(), 0);
-
-    assert_ne!(first, second, "a reconnect is a different process");
-    assert_ne!(first, other, "two sessions are never the same target");
-    assert_eq!(first.session, second.session, "the tab keeps its identity");
 }

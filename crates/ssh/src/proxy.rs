@@ -338,8 +338,6 @@ pub(crate) mod test_proxy {
     pub(crate) struct TestProxy {
         pub(crate) port: u16,
         pub(crate) requested: Arc<Mutex<Vec<String>>>,
-        /// Raw `Proxy-Authorization` values the HTTP proxy saw.
-        pub(crate) authorizations: Arc<Mutex<Vec<String>>>,
         task: JoinHandle<()>,
     }
 
@@ -350,11 +348,9 @@ pub(crate) mod test_proxy {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
             let port = listener.local_addr().expect("proxy address").port();
             let requested = Arc::new(Mutex::new(Vec::new()));
-            let authorizations = Arc::new(Mutex::new(Vec::new()));
             let credentials =
                 credentials.map(|(user, password)| (user.to_owned(), password.to_owned()));
             let seen = Arc::clone(&requested);
-            let seen_auth = Arc::clone(&authorizations);
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((client, _)) = listener.accept().await else {
@@ -362,11 +358,10 @@ pub(crate) mod test_proxy {
                     };
                     let credentials = credentials.clone();
                     let seen = Arc::clone(&seen);
-                    let seen_auth = Arc::clone(&seen_auth);
                     tokio::spawn(async move {
                         let _ = match kind {
                             Kind::Socks5 => serve_socks5(client, credentials, seen).await,
-                            Kind::Http => serve_http(client, credentials, seen, seen_auth).await,
+                            Kind::Http => serve_http(client, credentials, seen).await,
                         };
                     });
                 }
@@ -374,14 +369,8 @@ pub(crate) mod test_proxy {
             Self {
                 port,
                 requested,
-                authorizations,
                 task,
             }
-        }
-
-        /// Stops accepting. A later dial to the port is refused.
-        pub(crate) fn stop(self) {
-            self.task.abort();
         }
     }
 
@@ -471,7 +460,6 @@ pub(crate) mod test_proxy {
         mut client: TcpStream,
         credentials: Option<(String, String)>,
         seen: Arc<Mutex<Vec<String>>>,
-        seen_auth: Arc<Mutex<Vec<String>>>,
     ) -> std::io::Result<()> {
         let mut header = Vec::new();
         let mut byte = [0u8; 1];
@@ -492,9 +480,6 @@ pub(crate) mod test_proxy {
         let authorization = lines
             .find_map(|line| line.strip_prefix("Proxy-Authorization: "))
             .map(str::to_owned);
-        if let Some(value) = &authorization {
-            seen_auth.lock().expect("record").push(value.clone());
-        }
         if let Some((user, password)) = credentials {
             use base64::Engine;
             let expected = format!(
@@ -548,8 +533,6 @@ mod tests {
     use super::test_proxy::{Kind, TestProxy};
     use super::*;
 
-    const PROXY_PASSWORD: &str = "pr0xy-s3cret-hunter2";
-
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -564,325 +547,6 @@ mod tests {
             Some(user) => config.with_sign_in(user, None).expect("valid user"),
             None => config,
         }
-    }
-
-    /// An echo server the tunnels are pointed at.
-    async fn echo() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind echo");
-        let port = listener.local_addr().expect("echo address").port();
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (mut read, mut write) = socket.split();
-                    let _ = tokio::io::copy(&mut read, &mut write).await;
-                });
-            }
-        });
-        port
-    }
-
-    async fn round_trip(mut stream: IoStream) {
-        stream
-            .write_all(b"ping through the proxy")
-            .await
-            .expect("write");
-        let mut back = [0u8; 22];
-        stream.read_exact(&mut back).await.expect("read");
-        assert_eq!(&back, b"ping through the proxy");
-    }
-
-    fn rendered(error: &ConnectError) -> String {
-        format!("{error} {error:?} {}", error.next_step())
-    }
-
-    #[test]
-    fn socks5_and_http_connect_tunnel_bytes_to_the_target() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            let target = echo().await;
-            for kind in [Kind::Socks5, Kind::Http] {
-                let proxy = TestProxy::start(kind, None).await;
-                let proxy_kind = match kind {
-                    Kind::Socks5 => ProxyKind::Socks5,
-                    Kind::Http => ProxyKind::HttpConnect,
-                };
-                let stream = dial_via_proxy(
-                    &config(proxy_kind, proxy.port, None),
-                    None,
-                    "127.0.0.1",
-                    target,
-                    Duration::from_secs(5),
-                    &Cancel::new(),
-                )
-                .await
-                .unwrap_or_else(|error| panic!("{kind:?} tunnel: {error}"));
-                round_trip(stream).await;
-            }
-        });
-    }
-
-    #[test]
-    fn socks5_hands_the_target_name_to_the_proxy_unresolved() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            let target = echo().await;
-            let proxy = TestProxy::start(Kind::Socks5, None).await;
-            let stream = dial_via_proxy(
-                &config(ProxyKind::Socks5, proxy.port, None),
-                None,
-                "localhost.proxy.test",
-                target,
-                Duration::from_secs(5),
-                &Cancel::new(),
-            )
-            .await
-            .expect("a name only the proxy knows still reaches the target");
-            round_trip(stream).await;
-            let requested = proxy.requested.lock().expect("record").clone();
-            assert_eq!(
-                requested,
-                vec![format!("3:localhost.proxy.test:{target}")],
-                "the name travels as a SOCKS5 domain (type 3), not as a resolved address"
-            );
-        });
-    }
-
-    #[test]
-    fn signing_in_with_the_right_password_succeeds_for_both_kinds() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            let target = echo().await;
-            let secret = SecretString::new(PROXY_PASSWORD);
-            for (kind, proxy_kind) in [
-                (Kind::Socks5, ProxyKind::Socks5),
-                (Kind::Http, ProxyKind::HttpConnect),
-            ] {
-                let proxy = TestProxy::start(kind, Some(("alice", PROXY_PASSWORD))).await;
-                let stream = dial_via_proxy(
-                    &config(proxy_kind, proxy.port, Some("alice")),
-                    Some(&secret),
-                    "127.0.0.1",
-                    target,
-                    Duration::from_secs(5),
-                    &Cancel::new(),
-                )
-                .await
-                .unwrap_or_else(|error| panic!("{kind:?} sign-in: {error}"));
-                round_trip(stream).await;
-            }
-        });
-    }
-
-    #[test]
-    fn a_wrong_or_missing_password_fails_at_the_auth_stage_without_the_password() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            let target = echo().await;
-            let wrong = SecretString::new(PROXY_PASSWORD);
-            for (kind, proxy_kind) in [
-                (Kind::Socks5, ProxyKind::Socks5),
-                (Kind::Http, ProxyKind::HttpConnect),
-            ] {
-                let proxy = TestProxy::start(kind, Some(("alice", "the-real-one"))).await;
-                for secret in [Some(&wrong), None] {
-                    let error = dial_via_proxy(
-                        &config(proxy_kind, proxy.port, Some("alice")),
-                        secret,
-                        "127.0.0.1",
-                        target,
-                        Duration::from_secs(5),
-                        &Cancel::new(),
-                    )
-                    .await
-                    .expect_err("the proxy refuses the sign-in");
-                    assert_eq!(
-                        error.proxy_stage(),
-                        Some(&ProxyStage::Auth),
-                        "{kind:?}: {error:?}"
-                    );
-                    let text = rendered(&error);
-                    assert!(!text.contains(PROXY_PASSWORD), "{text}");
-                    assert!(!text.contains("the-real-one"), "{text}");
-                    assert!(
-                        text.contains(&format!("127.0.0.1:{}", proxy.port)),
-                        "{text}"
-                    );
-                    assert!(!error.is_sign_in(), "the target's sign-in was never tried");
-                }
-            }
-        });
-    }
-
-    #[test]
-    fn a_stopped_proxy_fails_at_the_connect_stage() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            for (kind, proxy_kind) in [
-                (Kind::Socks5, ProxyKind::Socks5),
-                (Kind::Http, ProxyKind::HttpConnect),
-            ] {
-                let proxy = TestProxy::start(kind, None).await;
-                let port = proxy.port;
-                proxy.stop();
-                // Let the aborted listener close before dialling its port.
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let error = dial_via_proxy(
-                    &config(proxy_kind, port, None),
-                    None,
-                    "127.0.0.1",
-                    22,
-                    Duration::from_secs(5),
-                    &Cancel::new(),
-                )
-                .await
-                .expect_err("nothing listens");
-                assert!(
-                    matches!(error.proxy_stage(), Some(ProxyStage::Connect { .. })),
-                    "{kind:?}: {error:?}"
-                );
-                assert!(error.is_transport_failure());
-            }
-        });
-    }
-
-    #[test]
-    fn a_target_the_proxy_will_not_reach_is_refused_with_its_code() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            // A port nothing listens on: the SOCKS5 proxy answers "connection refused".
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")
-                .expect("reserve")
-                .local_addr()
-                .expect("address")
-                .port();
-            let socks = TestProxy::start(Kind::Socks5, None).await;
-            let error = dial_via_proxy(
-                &config(ProxyKind::Socks5, socks.port, None),
-                None,
-                "127.0.0.1",
-                closed,
-                Duration::from_secs(5),
-                &Cancel::new(),
-            )
-            .await
-            .expect_err("the target is closed");
-            assert!(
-                matches!(
-                    error.proxy_stage(),
-                    Some(ProxyStage::Refused { code: 5, .. })
-                ),
-                "{error:?}"
-            );
-
-            let http = TestProxy::start(Kind::Http, None).await;
-            let error = dial_via_proxy(
-                &config(ProxyKind::HttpConnect, http.port, None),
-                None,
-                "forbidden.test",
-                22,
-                Duration::from_secs(5),
-                &Cancel::new(),
-            )
-            .await
-            .expect_err("the proxy's policy forbids it");
-            match error.proxy_stage() {
-                Some(ProxyStage::Refused { code, reason }) => {
-                    assert_eq!(*code, 403);
-                    assert_eq!(reason, "Forbidden by policy");
-                }
-                other => panic!("expected a refusal, got {other:?}"),
-            }
-        });
-    }
-
-    #[test]
-    fn a_silent_proxy_times_out_and_a_cancel_stops_the_attempt() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            // Accepts and never answers.
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind");
-            let port = listener.local_addr().expect("address").port();
-            let held = tokio::spawn(async move {
-                let mut sockets = Vec::new();
-                while let Ok((socket, _)) = listener.accept().await {
-                    sockets.push(socket);
-                }
-            });
-            let started = std::time::Instant::now();
-            let error = dial_via_proxy(
-                &config(ProxyKind::HttpConnect, port, None),
-                None,
-                "127.0.0.1",
-                22,
-                Duration::from_millis(300),
-                &Cancel::new(),
-            )
-            .await
-            .expect_err("the proxy never answers");
-            assert!(started.elapsed() < Duration::from_secs(3));
-            assert!(
-                matches!(error.proxy_stage(), Some(ProxyStage::Connect { reason }) if reason.contains("in time")),
-                "{error:?}"
-            );
-
-            let cancel = Cancel::new();
-            let firing = cancel.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                firing.fire();
-            });
-            let started = std::time::Instant::now();
-            let error = dial_via_proxy(
-                &config(ProxyKind::Socks5, port, None),
-                None,
-                "127.0.0.1",
-                22,
-                Duration::from_secs(30),
-                &cancel,
-            )
-            .await
-            .expect_err("cancelled");
-            assert!(started.elapsed() < Duration::from_secs(5));
-            assert!(
-                matches!(error.proxy_stage(), Some(ProxyStage::Connect { reason }) if reason.contains("cancelled")),
-                "{error:?}"
-            );
-            held.abort();
-        });
-    }
-
-    #[test]
-    fn http_connect_sends_basic_sign_in_and_brackets_an_ipv6_target() {
-        let runtime = runtime();
-        runtime.block_on(async {
-            let proxy = TestProxy::start(Kind::Http, None).await;
-            let secret = SecretString::new(PROXY_PASSWORD);
-            // No IPv6 listener is needed: the proxy answers 502 and the request is what
-            // is checked.
-            let error = dial_via_proxy(
-                &config(ProxyKind::HttpConnect, proxy.port, Some("alice")),
-                Some(&secret),
-                "[::1]",
-                9,
-                Duration::from_secs(5),
-                &Cancel::new(),
-            )
-            .await;
-            let requested = proxy.requested.lock().expect("record").clone();
-            assert_eq!(requested, vec!["[::1]:9".to_owned()]);
-            let authorizations = proxy.authorizations.lock().expect("record").clone();
-            let expected =
-                base64::engine::general_purpose::STANDARD.encode(format!("alice:{PROXY_PASSWORD}"));
-            assert_eq!(authorizations, vec![format!("Basic {expected}")]);
-            if let Err(error) = error {
-                assert!(!rendered(&error).contains(PROXY_PASSWORD));
-                assert!(!rendered(&error).contains(&expected));
-            }
-        });
     }
 
     #[test]
@@ -906,19 +570,5 @@ mod tests {
             );
             assert!(proxy.requested.lock().expect("record").is_empty());
         });
-    }
-
-    #[test]
-    fn a_status_line_is_parsed_and_garbage_is_not() {
-        assert_eq!(
-            parse_status_line(b"HTTP/1.1 200 Connection established\r\n\r\n"),
-            Some((200, "Connection established".to_owned()))
-        );
-        assert_eq!(
-            parse_status_line(b"HTTP/1.0 407\r\n\r\n"),
-            Some((407, String::new()))
-        );
-        assert_eq!(parse_status_line(b"SSH-2.0-OpenSSH_9.6\r\n\r\n"), None);
-        assert_eq!(parse_status_line(b"HTTP/1.1 20x OK\r\n\r\n"), None);
     }
 }

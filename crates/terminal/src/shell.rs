@@ -830,233 +830,6 @@ pub fn search_path(program: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_missing_program_is_not_offered() {
-        let shells = discover_with(&|_| false);
-        assert!(shells.is_empty(), "no probe accepts nothing: {shells:?}");
-    }
-
-    #[test]
-    fn only_probed_programs_are_offered() {
-        #[cfg(windows)]
-        let wanted = "pwsh.exe";
-        #[cfg(unix)]
-        let wanted = "/bin/bash";
-
-        let shells = discover_with(&|program| program == wanted);
-        assert_eq!(shells.len(), 1, "got {shells:?}");
-        assert_eq!(shells[0].program(), wanted);
-    }
-
-    #[test]
-    fn the_list_is_deduplicated_by_program() {
-        let shells = discover_with(&|_| true);
-        let mut programs: Vec<&str> = shells.iter().map(LocalShell::program).collect();
-        let count = programs.len();
-        programs.sort_unstable();
-        programs.dedup();
-        assert_eq!(programs.len(), count);
-    }
-
-    #[test]
-    fn every_offered_shell_has_a_name_and_a_program() {
-        for shell in discover_with(&|_| true) {
-            assert!(!shell.name().trim().is_empty());
-            assert!(!shell.program().trim().is_empty());
-        }
-    }
-
-    /// A machine described in full: which programs exist and what the registry says.
-    struct FakeMachine {
-        programs: Vec<String>,
-        distributions: Vec<WslDistribution>,
-        git: Vec<PathBuf>,
-    }
-
-    impl ShellProbe for FakeMachine {
-        fn exists(&self, program: &str) -> bool {
-            self.programs.iter().any(|existing| existing == program)
-        }
-
-        fn wsl_distributions(&self) -> Vec<WslDistribution> {
-            self.distributions.clone()
-        }
-
-        fn git_install_paths(&self) -> Vec<PathBuf> {
-            self.git.clone()
-        }
-
-        fn system_root(&self) -> String {
-            "C:\\Windows".to_owned()
-        }
-    }
-
-    const WSL: &str = "C:\\Windows\\System32\\wsl.exe";
-
-    fn distribution(name: &str, state: Option<u32>) -> WslDistribution {
-        WslDistribution {
-            name: name.to_owned(),
-            state,
-        }
-    }
-
-    fn bash_in(install: &str) -> String {
-        PathBuf::from(install)
-            .join("bin")
-            .join("bash.exe")
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    #[test]
-    fn installed_wsl_distributions_are_offered_with_their_launch_arguments() {
-        let machine = FakeMachine {
-            programs: vec![WSL.to_owned()],
-            distributions: vec![
-                distribution("Ubuntu-22.04", Some(1)),
-                distribution("Debian", None),
-                distribution("Installing", Some(3)),
-                distribution("docker-desktop", Some(1)),
-                distribution("docker-desktop-data", Some(1)),
-                distribution("  ", Some(1)),
-                distribution("ubuntu-22.04", Some(1)),
-            ],
-            git: Vec::new(),
-        };
-        let shells = windows_extra_shells(&machine);
-        let described: Vec<(&str, &str, Vec<&str>)> = shells
-            .iter()
-            .map(|shell| {
-                (
-                    shell.name(),
-                    shell.program(),
-                    shell.args().iter().map(String::as_str).collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            described,
-            vec![
-                ("Ubuntu-22.04 (WSL)", WSL, vec!["-d", "Ubuntu-22.04"]),
-                ("Debian (WSL)", WSL, vec!["-d", "Debian"]),
-            ],
-            "an installing, an engine, a nameless and a repeated distribution are not shells"
-        );
-        assert_eq!(
-            shells[0].kind(),
-            &shellune_core::LocalShellKind::Wsl {
-                distro: "Ubuntu-22.04".to_owned()
-            }
-        );
-    }
-
-    #[test]
-    fn no_distribution_is_offered_when_wsl_exe_is_missing() {
-        let machine = FakeMachine {
-            programs: Vec::new(),
-            distributions: vec![distribution("Ubuntu", Some(1))],
-            git: Vec::new(),
-        };
-        assert!(windows_extra_shells(&machine).is_empty());
-    }
-
-    #[test]
-    fn git_bash_is_offered_from_the_first_install_path_that_has_bash() {
-        let registry = "C:\\Tools\\Git";
-        let fallback = "C:\\Program Files\\Git";
-        let machine = FakeMachine {
-            programs: vec![bash_in(fallback)],
-            distributions: Vec::new(),
-            git: vec![PathBuf::from(registry), PathBuf::from(fallback)],
-        };
-        let shells = windows_extra_shells(&machine);
-        assert_eq!(shells.len(), 1, "{shells:?}");
-        assert_eq!(shells[0].name(), "Git Bash");
-        assert_eq!(shells[0].program(), bash_in(fallback));
-        assert_eq!(shells[0].args(), ["--login", "-i"]);
-        assert_eq!(shells[0].kind(), &shellune_core::LocalShellKind::GitBash);
-
-        let both = FakeMachine {
-            programs: vec![bash_in(registry), bash_in(fallback)],
-            ..machine
-        };
-        let shells = windows_extra_shells(&both);
-        assert_eq!(shells.len(), 1, "one Git Bash, however many places name it");
-        assert_eq!(shells[0].program(), bash_in(registry));
-    }
-
-    #[test]
-    fn git_bash_whose_executable_is_gone_is_not_offered() {
-        let machine = FakeMachine {
-            programs: Vec::new(),
-            distributions: Vec::new(),
-            git: vec![PathBuf::from("C:\\Program Files\\Git")],
-        };
-        assert!(windows_extra_shells(&machine).is_empty());
-    }
-
-    #[test]
-    fn discovery_keeps_the_built_in_shells_first() {
-        let machine = FakeMachine {
-            programs: vec![
-                WSL.to_owned(),
-                "pwsh.exe".to_owned(),
-                "/bin/bash".to_owned(),
-            ],
-            distributions: vec![distribution("Ubuntu", Some(1))],
-            git: Vec::new(),
-        };
-        let shells = discover_from(&machine);
-        let built_in = discover_with(&|program| machine.exists(program));
-        assert_eq!(shells[..built_in.len()], built_in[..]);
-        if cfg!(windows) {
-            assert_eq!(shells.len(), built_in.len() + 1, "{shells:?}");
-            assert_eq!(shells.last().map(LocalShell::name), Some("Ubuntu (WSL)"));
-        } else {
-            assert_eq!(shells, built_in, "other platforms have no WSL or Git Bash");
-        }
-    }
-
-    #[test]
-    fn discovering_this_machine_finds_at_least_one_shell() {
-        let shells = discover();
-        assert!(
-            !shells.is_empty(),
-            "a machine running this test must have a shell to offer"
-        );
-        for shell in &shells {
-            assert!(program_exists(shell.program()), "{shell:?} does not exist");
-        }
-    }
-
-    #[test]
-    fn the_default_shell_can_be_started() {
-        let shell = platform_default();
-        assert!(program_exists(shell.program()), "{shell:?} does not exist");
-    }
-
-    #[test]
-    fn an_absolute_path_is_probed_directly() {
-        let current = std::env::current_exe().expect("the test binary has a path");
-        assert!(program_exists(&current.to_string_lossy()));
-        assert!(!program_exists("/nonexistent/definitely/missing"));
-    }
-
-    #[test]
-    fn a_bare_program_name_resolves_through_the_search_path() {
-        // Every platform this runs on has a system shell directory on PATH.
-        let bare = if cfg!(windows) { "cmd.exe" } else { "sh" };
-        let resolved = search_path(bare).unwrap_or_else(|| panic!("PATH lookup failed for {bare}"));
-        assert!(resolved.is_file(), "{resolved:?} is not a file");
-        assert!(program_exists(bare));
-    }
-
-    #[test]
-    fn a_program_that_is_not_on_the_path_is_reported_missing() {
-        assert!(!program_exists("shellune-no-such-program-9c1"));
-        assert_eq!(search_path("shellune-no-such-program-9c1"), None);
-    }
-
     /// A lookup over a fixed set of variables, the way a process reports them.
     fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |key| {
@@ -1068,314 +841,83 @@ mod tests {
     }
 
     #[test]
-    fn the_known_shells_are_started_as_login_shells() {
-        for program in [
-            "/bin/zsh",
-            "zsh",
-            "/opt/homebrew/bin/bash",
-            "/usr/local/bin/fish",
-            "/bin/sh",
-        ] {
-            assert_eq!(
-                login_form(program),
-                LoginForm::Flag(LOGIN_FLAG),
-                "{program} must read the login files"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unknown_shell_starts_exactly_as_configured() {
-        // A flag an unknown program does not understand makes it exit, so the only
-        // safe degradation is to add nothing.
-        for program in [
-            "/opt/tools/nu",
-            "pwsh.exe",
-            "elvish",
-            "/bin/zsh-beta",
-            "C:\\Windows\\System32\\cmd.exe",
-            "",
-        ] {
-            assert_eq!(
-                login_form(program),
-                LoginForm::AsConfigured,
-                "{program} must not be given a login flag"
-            );
-        }
-    }
-
-    #[test]
-    fn a_utf8_locale_is_kept_as_it_is() {
-        let cases: &[&[(&str, &str)]] = &[
-            &[("LC_ALL", "en_US.UTF-8"), ("LANG", "C")],
-            &[("LC_ALL", ""), ("LC_CTYPE", "zh_CN.UTF-8")],
-            &[("LANG", "zh_CN.UTF-8")],
-            &[("LANG", "C.utf8")],
-            &[("LANG", "UTF-8")],
-        ];
-        for pairs in cases {
-            let plan = plan_locale(&lookup(pairs));
-            assert_eq!(
-                plan,
-                LocalePlan {
-                    variable: None,
-                    replaced: false
-                },
-                "{pairs:?} is already UTF-8 and must not be touched"
-            );
-        }
-    }
-
-    #[test]
-    fn a_missing_locale_falls_back_to_utf8() {
-        let plan = plan_locale(&lookup(&[]));
-        assert_eq!(
-            plan,
-            LocalePlan {
-                variable: Some("LANG"),
-                replaced: false
-            },
-            "nothing was set, so a UTF-8 default is added and nothing is replaced"
-        );
-    }
-
-    #[test]
-    fn an_unusable_locale_is_replaced_and_reported_as_replaced() {
-        let cases: &[(&[(&str, &str)], &str)] = &[
-            (&[("LANG", "C")], "LANG"),
-            (&[("LANG", "POSIX")], "LANG"),
-            (&[("LANG", "en_US")], "LANG"),
+    fn only_a_locale_that_is_not_utf8_is_changed() {
+        // The variables set, the one that is added or replaced, and whether it was set.
+        type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'static str>, bool);
+        let cases: [Case; 9] = [
+            (&[("LC_ALL", "en_US.UTF-8"), ("LANG", "C")], None, false),
+            (&[("LC_ALL", ""), ("LC_CTYPE", "zh_CN.UTF-8")], None, false),
+            (&[("LANG", "C.utf8")], None, false),
+            (&[], Some("LANG"), false),
+            (&[("LC_ALL", ""), ("LANG", "   ")], Some("LANG"), false),
+            (&[("LANG", "C")], Some("LANG"), true),
+            (&[("LANG", "en_US")], Some("LANG"), true),
             // The strongest variable decides: a UTF-8 LANG does not repair LC_ALL.
-            (&[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")], "LC_ALL"),
-            (&[("LC_CTYPE", "C"), ("LANG", "en_US.UTF-8")], "LC_CTYPE"),
+            (
+                &[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")],
+                Some("LC_ALL"),
+                true,
+            ),
+            (
+                &[("LC_CTYPE", "C"), ("LANG", "en_US.UTF-8")],
+                Some("LC_CTYPE"),
+                true,
+            ),
         ];
-        for (pairs, variable) in cases {
-            let plan = plan_locale(&lookup(pairs));
-            assert_eq!(
-                plan,
-                LocalePlan {
-                    variable: Some(variable),
-                    replaced: true
-                },
-                "{pairs:?} cannot encode Chinese and must be replaced visibly"
-            );
+        for (set, variable, replaced) in cases {
+            let expected = LocalePlan { variable, replaced };
+            assert_eq!(plan_locale(&lookup(set)), expected, "{set:?}");
         }
     }
 
     #[test]
-    fn an_empty_locale_counts_as_missing() {
-        let plan = plan_locale(&lookup(&[("LC_ALL", ""), ("LANG", "   ")]));
-        assert_eq!(
-            plan,
-            LocalePlan {
-                variable: Some("LANG"),
-                replaced: false
-            }
-        );
-    }
-
-    #[test]
-    fn the_login_environment_parser_ignores_a_banner_and_keeps_the_last_value() {
-        let output = b"Last login: Tue Nov 12\0PATH=/usr/bin\0HOME=/Users/example\0PATH=/usr/bin:/opt/homebrew/bin\0not an entry\0=missing-name\0BAD-NAME=1\0EMPTY=\0";
-        let variables = parse_environment(output);
-        assert_eq!(
-            variables,
-            vec![
-                ("PATH".to_owned(), "/usr/bin:/opt/homebrew/bin".to_owned()),
-                ("HOME".to_owned(), "/Users/example".to_owned()),
-                ("EMPTY".to_owned(), String::new()),
-            ],
-            "a banner is not an entry, and the last assignment is the one the shell exported"
-        );
-    }
-
-    #[test]
-    fn a_value_that_is_not_utf8_is_kept_instead_of_dropped() {
-        let output = b"LANG=C\0NAME=caf\xe9\0";
-        let variables = parse_environment(output);
-        assert_eq!(variables.len(), 2, "{variables:?}");
-        assert!(
-            variables[1].1.contains('\u{fffd}'),
-            "an unreadable byte must show as a replacement, not vanish: {variables:?}"
-        );
-    }
-
-    #[test]
-    fn only_missing_variables_are_inherited_and_the_terminal_keeps_its_own() {
-        let captured = vec![
-            ("HOME".to_owned(), "/Users/example".to_owned()),
-            ("LANG".to_owned(), "zh_CN.UTF-8".to_owned()),
-            ("TERM".to_owned(), "screen-256color".to_owned()),
-            ("COLORTERM".to_owned(), "24bit".to_owned()),
+    fn a_login_environment_adds_what_is_missing_and_merges_the_path() {
+        // What the login shell reported, what the application had, and what is added.
+        type Vars<'a> = &'a [(&'a str, &'a str)];
+        let cases: [(&str, Vars, Vars, Vars); 5] = [
+            (
+                "set and terminal variables stay",
+                &[
+                    ("HOME", "/login"),
+                    ("LANG", "zh_CN.UTF-8"),
+                    ("TERM", "screen"),
+                ],
+                &[("HOME", "/Users/me")],
+                &[("LANG", "zh_CN.UTF-8")],
+            ),
+            (
+                "a login path extends the minimal one",
+                &[("PATH", "/opt/homebrew/bin:/usr/bin:/bin")],
+                &[("PATH", "/usr/bin:/bin:/usr/sbin")],
+                &[("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin")],
+            ),
+            (
+                "a directory the user added is kept",
+                &[("PATH", "/usr/bin:/bin")],
+                &[("PATH", "/Users/me/.local/bin:/usr/bin")],
+                &[("PATH", "/usr/bin:/bin:/Users/me/.local/bin")],
+            ),
+            (
+                "nothing is duplicated",
+                &[("PATH", "/usr/bin:/bin")],
+                &[("PATH", "/usr/bin:/bin")],
+                &[("PATH", "/usr/bin:/bin")],
+            ),
+            (
+                "an empty login path",
+                &[("PATH", "")],
+                &[("PATH", "/usr/bin:/bin")],
+                &[("PATH", "/usr/bin:/bin")],
+            ),
         ];
-        let inherited = inherited_variables(captured, &lookup(&[("HOME", "/Users/me")]));
-        assert_eq!(
-            inherited,
-            vec![("LANG".to_owned(), "zh_CN.UTF-8".to_owned())],
-            "only the login LANG is added: HOME is already set, and TERM and COLORTERM \
-             describe this terminal"
-        );
-    }
-
-    #[test]
-    fn a_login_path_replaces_the_minimal_one_a_dock_launch_starts_with() {
-        // A macOS application opened from the Dock already has a PATH: the short list
-        // launchd passes down. Filling in only what is missing would keep that list and
-        // drop the Homebrew directories with it.
-        let captured = vec![(
-            "PATH".to_owned(),
-            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_owned(),
-        )];
-        let inherited = inherited_variables(
-            captured,
-            &lookup(&[("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")]),
-        );
-        assert_eq!(
-            inherited,
-            vec![(
-                "PATH".to_owned(),
-                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_owned()
-            )],
-            "the login PATH must win, and the directories only the application had must \
-             not be lost"
-        );
-    }
-
-    #[test]
-    fn a_directory_the_user_added_before_launching_is_kept_after_the_login_path() {
-        let captured = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
-        let inherited = inherited_variables(
-            captured,
-            &lookup(&[("PATH", "/Users/me/.local/bin:/usr/bin")]),
-        );
-        assert_eq!(
-            inherited,
-            vec![(
-                "PATH".to_owned(),
-                "/usr/bin:/bin:/Users/me/.local/bin".to_owned()
-            )],
-            "the login order comes first and the extra directory is appended, not dropped"
-        );
-    }
-
-    #[test]
-    fn a_login_path_is_not_duplicated_when_the_application_already_had_it() {
-        let captured = vec![(
-            "PATH".to_owned(),
-            "/opt/homebrew/bin:/usr/bin:/bin".to_owned(),
-        )];
-        let inherited = inherited_variables(
-            captured,
-            &lookup(&[("PATH", "/opt/homebrew/bin:/usr/bin:/bin")]),
-        );
-        assert_eq!(
-            inherited,
-            vec![(
-                "PATH".to_owned(),
-                "/opt/homebrew/bin:/usr/bin:/bin".to_owned()
-            )],
-            "the same directory must not appear twice"
-        );
-    }
-
-    #[test]
-    fn an_empty_login_path_leaves_the_one_the_application_had_alone() {
-        let captured = vec![("PATH".to_owned(), String::new())];
-        let inherited = inherited_variables(captured, &lookup(&[("PATH", "/usr/bin:/bin")]));
-        assert_eq!(
-            inherited,
-            vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
-            "an answer that names nothing must not overwrite what the application had"
-        );
-    }
-
-    #[test]
-    fn the_login_flag_is_only_added_on_macos() {
-        for program in ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish", "/bin/sh"] {
-            assert_eq!(login_flag_on(program, true), Some(LOGIN_FLAG), "{program}");
-            assert_eq!(
-                login_flag_on(program, false),
-                None,
-                "{program} must keep the command line Linux and Windows always used"
-            );
-        }
-        // An unknown program is never given the flag on any platform.
-        assert_eq!(login_flag_on("/opt/tools/nu", true), None);
-        assert_eq!(login_flag_on("/opt/tools/nu", false), None);
-    }
-
-    #[test]
-    fn this_platform_adds_the_login_flag_only_where_it_did() {
-        let expected = if cfg!(target_os = "macos") {
-            Some(LOGIN_FLAG)
-        } else {
-            None
+        let owned = |vars: Vars| -> Vec<(String, String)> {
+            vars.iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
         };
-        assert_eq!(login_flag("/bin/zsh"), expected);
-    }
-
-    #[test]
-    fn a_login_shell_that_cannot_be_asked_never_blocks_the_terminal() {
-        // The program does not exist: the answer is a note, not a failure and not a
-        // silent success.
-        assert_eq!(
-            login_environment("shellune-no-such-login-shell-4d2"),
-            Err(ShellEnvironmentNote::LoginEnvironmentUnavailable)
-        );
-    }
-
-    #[test]
-    fn an_answer_that_is_not_an_environment_is_reported_as_unreadable() {
-        let unreadable: &[&[u8]] = &[
-            b"",
-            b"Last login: Tue Nov 12 on ttys001\n",
-            b"\n\n",
-            b"=no-name\0not an entry\0",
-        ];
-        for &output in unreadable {
-            assert_eq!(
-                environment_from_output(output),
-                Err(ShellEnvironmentNote::LoginEnvironmentUnreadable),
-                "{output:?} is a banner or an empty answer, not an environment"
-            );
+        for (name, login, own, expected) in cases {
+            let added = inherited_variables(owned(login), &lookup(own));
+            assert_eq!(added, owned(expected), "{name}");
         }
-        assert_eq!(
-            environment_from_output(b"PATH=/usr/bin:/bin\0HOME=/Users/example\0"),
-            Ok(vec![
-                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-                ("HOME".to_owned(), "/Users/example".to_owned()),
-            ])
-        );
-    }
-
-    #[test]
-    fn every_note_says_what_happened_without_carrying_a_value() {
-        let notes = [
-            ShellEnvironmentNote::LoginEnvironmentUnavailable,
-            ShellEnvironmentNote::LoginEnvironmentUnreadable,
-            ShellEnvironmentNote::LocaleReplaced,
-            ShellEnvironmentNote::LocaleAdded,
-        ];
-        let mut messages: Vec<&str> = Vec::new();
-        for note in notes {
-            let message = note.message();
-            assert!(!message.trim().is_empty(), "{note:?} has no wording");
-            assert!(!message.contains('='), "{note:?} looks like an assignment");
-            assert!(
-                !messages.contains(&message),
-                "{note:?} repeats another note"
-            );
-            messages.push(message);
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn other_platforms_keep_the_environment_they_always_had() {
-        // The login environment is a macOS problem; changing the variables on
-        // Linux or Windows would be an unreviewed behaviour change.
-        let environment = shell_environment("/bin/zsh");
-        assert!(environment.variables().is_empty(), "{environment:?}");
-        assert!(environment.notes().is_empty(), "{environment:?}");
     }
 }

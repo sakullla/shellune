@@ -7,6 +7,22 @@ license.workspace = true
 description = "Terminal core, input encoding and local PTY for Shellune."
 publish = false
 
+[features]
+# Builds the test-only flood program in src/bin/shellune-flood.rs, which the interrupt
+# tests start. A build without this feature, including every release build, contains no
+# test program at all.
+test-support = []
+
+[[bin]]
+name = "shellune-flood"
+path = "src/bin/shellune-flood.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "interrupt"
+path = "tests/interrupt/main.rs"
+required-features = ["test-support"]
+
 [dependencies]
 shellune-core = { path = "../core" }
 alacritty_terminal = { workspace = true }
@@ -36,11 +52,13 @@ sysinfo = { version = "0.31.4", default-features = false, features = ["system", 
 # The shell is put into a kill-on-close Job Object so that closing a session
 # ends the whole process tree, which TerminateProcess on the shell alone does
 # not. The version is the one the other workspace crates already use.
+# Win32_System_Console is what the test-only flood program ignores Ctrl+C with.
 # Win32_System_Memory opens the named file mapping a Kitty `t=s` image is sent in.
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
+    "Win32_System_Console",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Threading",

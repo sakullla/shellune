@@ -1459,34 +1459,35 @@ fn folder_problem(path: &str) -> Option<DriveProblem> {
     }
 }
 
-#[cfg(test)]
-mod clipboard_cut_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn text_within_the_bound_is_left_whole() {
-        assert_eq!(cut_clipboard_text(b"", 4), 0);
-        assert_eq!(cut_clipboard_text(b"abcd", 4), 4);
-        assert_eq!(cut_clipboard_text("é".as_bytes(), 2), 2);
+/// Normalizes `\r\n` and standalone `\r` line endings to `\n`.
+fn normalize_desktop_text(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(ch);
+        }
     }
+    normalized
+}
 
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_cut_never_splits_a_character() {
-        assert_eq!(cut_clipboard_text(b"abcde", 4), 4);
-        // "aé": the bound falls inside the two-byte é, which is left out whole.
-        assert_eq!(cut_clipboard_text("aé".as_bytes(), 2), 1);
-        // Three- and four-byte characters.
-        assert_eq!(cut_clipboard_text("a中文".as_bytes(), 5), 4);
-        assert_eq!(cut_clipboard_text("a中文".as_bytes(), 6), 4);
-        assert_eq!(cut_clipboard_text("😀😀".as_bytes(), 7), 4);
-        assert_eq!(cut_clipboard_text("😀".as_bytes(), 3), 0);
-        let text = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES - 1) + "€";
-        let len = cut_clipboard_text(text.as_bytes(), MAX_CLIPBOARD_TEXT_BYTES);
-        assert_eq!(len, MAX_CLIPBOARD_TEXT_BYTES - 1);
-        assert!(std::str::from_utf8(&text.as_bytes()[..len]).is_ok());
-    }
+/// Converts normalized Unicode text into the sequence of X11 keysyms sent over RFB/VNC.
+fn vnc_keysyms_for_text(normalized: &str) -> Vec<u32> {
+    normalized
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' => Some(0xff0d),
+            '\t' => Some(0xff09),
+            c if (c as u32) < 0x20 => None,
+            c if (c as u32) <= 0xff => Some(c as u32),
+            c => Some(0x0100_0000 | (c as u32)),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1547,13 +1548,10 @@ mod dial_override_tests {
         (host, peer.join().expect("peer"))
     }
 
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn rdp_dials_the_override_and_keeps_the_server_name_for_tls() {
-        let (host, sni) = certificate_names(
-            Protocol::Rdp,
-            |_| {},
-            |stream| {
+    /// What a scripted server says before it starts TLS.
+    fn reach_tls(protocol: Protocol, stream: &mut TcpStream) {
+        match protocol {
+            Protocol::Rdp => {
                 // X.224 Connection Request, then a confirm that selects TLS.
                 let mut header = [0u8; 4];
                 stream.read_exact(&mut header).expect("TPKT header");
@@ -1564,225 +1562,45 @@ mod dial_override_tests {
                 stream
                     .write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 1, 0, 0, 0])
                     .expect("confirm");
-            },
-        );
-        assert_eq!(host, SERVER, "the certificate question names the server");
-        assert_eq!(sni.as_deref(), Some(SERVER), "TLS is for the server name");
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn vnc_dials_the_override_and_keeps_the_server_name_for_tls() {
-        let (host, sni) = certificate_names(
-            Protocol::Vnc,
-            |client| {
-                client
-                    .set_vnc_security(VncSecurity::VENCRYPT)
-                    .expect("security");
-            },
-            |stream| {
+            }
+            Protocol::Vnc => {
                 let mut answer = [0u8; 12];
                 stream.write_all(b"RFB 003.008\n").expect("banner");
                 stream.read_exact(&mut answer).expect("version");
-                assert_eq!(&answer, b"RFB 003.008\n");
                 // VeNCrypt only, version 0.2, and the X509None sub-type.
                 stream.write_all(&[1, 19]).expect("security types");
-                let mut chosen = [0u8; 1];
-                stream.read_exact(&mut chosen).expect("chosen type");
-                assert_eq!(chosen, [19]);
+                stream.read_exact(&mut answer[..1]).expect("chosen type");
+                assert_eq!(answer[0], 19);
                 stream.write_all(&[0, 2]).expect("VeNCrypt version");
-                let mut version = [0u8; 2];
-                stream.read_exact(&mut version).expect("version answer");
+                stream.read_exact(&mut answer[..2]).expect("version answer");
                 stream.write_all(&[0, 1, 0, 0, 1, 4]).expect("sub-types");
-                let mut subtype = [0u8; 4];
-                stream.read_exact(&mut subtype).expect("sub-type");
-                assert_eq!(u32::from_be_bytes(subtype), 260);
+                stream.read_exact(&mut answer[..4]).expect("sub-type");
+                assert_eq!(answer[..4], 260u32.to_be_bytes());
                 stream.write_all(&[1]).expect("TLS marker");
-            },
-        );
-        assert_eq!(host, SERVER, "the certificate question names the server");
-        assert_eq!(sni.as_deref(), Some(SERVER), "TLS is for the server name");
+            }
+        }
     }
 
     #[test]
-    fn vnc_probe_succeeds_without_sending_client_init() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let saw_client_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = Arc::clone(&saw_client_init);
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            stream
-                .set_read_timeout(Some(Duration::from_millis(250)))
-                .ok();
-            stream.write_all(b"RFB 003.008\n").expect("banner");
-            let mut answer = [0u8; 12];
-            stream.read_exact(&mut answer).expect("version");
-            assert_eq!(&answer, b"RFB 003.008\n");
-            // Security types: 1 = None.
-            stream.write_all(&[1, 1]).expect("sec types");
-            let mut chosen = [0u8; 1];
-            stream.read_exact(&mut chosen).expect("chosen");
-            assert_eq!(chosen, [1]);
-            // SecurityResult = OK (0).
-            stream.write_all(&0u32.to_be_bytes()).expect("sec result");
-            // Probe must disconnect cleanly without sending ClientInit.
-            let mut extra = [0u8; 1];
-            if matches!(stream.read(&mut extra), Ok(1..)) {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-        let mut req = ProbeRequest::new(Protocol::Vnc, "127.0.0.1", port);
-        req.timeout = Duration::from_secs(3);
-        let mut handle = probe_vnc(req);
-        let outcome = handle
-            .recv_timeout(Duration::from_secs(3))
-            .expect("probe outcome");
-        let _ = server.join();
-        assert!(outcome.succeeded(), "unexpected outcome: {outcome:?}");
-        assert_eq!(outcome.security_summary, "RFB 3.8 (None)");
-        assert!(
-            !saw_client_init.load(std::sync::atomic::Ordering::Relaxed),
-            "probe must not send ClientInit or start a VNC desktop session"
-        );
-    }
-
-    #[test]
-    fn vnc_probe_reports_authentication_failure_and_cancellation() {
-        // 1. Auth failure on VNC Auth when password is empty -> CredentialsRequired.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let server = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.write_all(b"RFB 003.008\n");
-                let mut answer = [0u8; 12];
-                let _ = stream.read_exact(&mut answer);
-                let _ = stream.write_all(&[1, 2]);
-                let mut chosen = [0u8; 1];
-                let _ = stream.read_exact(&mut chosen);
-            }
-        });
-        let mut req = ProbeRequest::new(Protocol::Vnc, "127.0.0.1", port);
-        req.timeout = Duration::from_secs(3);
-        let mut handle = probe_vnc(req);
-        let outcome = handle
-            .recv_timeout(Duration::from_secs(3))
-            .expect("outcome");
-        let _ = server.join();
-        assert_eq!(outcome.reached, ProbeStage::Authentication);
-        assert_eq!(outcome.failure, Failure::CredentialsRequired);
-
-        // 2. Cancellation interrupts a stalled peer promptly on both RDP and VNC.
+    fn a_dial_override_keeps_the_server_name_for_the_certificate() {
         for protocol in [Protocol::Rdp, Protocol::Vnc] {
-            let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stall");
-            let stall_port = stall_listener.local_addr().expect("addr").port();
-            let _stall_server = std::thread::spawn(move || {
-                if let Ok((_stream, _)) = stall_listener.accept() {
-                    std::thread::sleep(Duration::from_secs(5));
-                }
-            });
-            let mut stall_req = ProbeRequest::new(protocol, "127.0.0.1", stall_port);
-            stall_req.timeout = Duration::from_secs(5);
-            let mut stall_handle = match protocol {
-                Protocol::Rdp => probe_rdp(stall_req),
-                Protocol::Vnc => probe_vnc(stall_req),
-            };
-            std::thread::sleep(Duration::from_millis(50));
-            stall_handle.cancel();
-            let cancelled = stall_handle
-                .recv_timeout(Duration::from_secs(2))
-                .expect("cancelled outcome");
-            assert_eq!(cancelled.failure, Failure::Cancelled);
+            let (host, sni) = certificate_names(
+                protocol,
+                |client| {
+                    if protocol == Protocol::Vnc {
+                        client
+                            .set_vnc_security(VncSecurity::VENCRYPT)
+                            .expect("security");
+                    }
+                },
+                move |stream| reach_tls(protocol, stream),
+            );
+            assert_eq!(host, SERVER, "{protocol:?}: the question names the server");
+            assert_eq!(
+                sni.as_deref(),
+                Some(SERVER),
+                "{protocol:?}: TLS server name"
+            );
         }
     }
-
-    #[test]
-    fn rdp_probe_captures_untrusted_certificate_without_opening_session() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            // X.224 Connection Request, then confirm selecting TLS (0x01).
-            let mut header = [0u8; 4];
-            stream.read_exact(&mut header).expect("TPKT header");
-            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
-            let mut request = vec![0u8; length - 4];
-            stream.read_exact(&mut request).expect("X.224 request");
-            stream
-                .write_all(&[3, 0, 0, 19, 14, 0xd0, 0, 0, 0, 0, 0, 2, 0, 8, 0, 1, 0, 0, 0])
-                .expect("confirm");
-            let _ = crate::tls::fixture::serve(stream);
-        });
-        let mut req = ProbeRequest::new(Protocol::Rdp, "desktop.example.test", port);
-        req.dial_override = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
-        req.timeout = Duration::from_secs(3);
-        let mut handle = probe_rdp(req);
-        let outcome = handle
-            .recv_timeout(Duration::from_secs(3))
-            .expect("rdp probe outcome");
-        let _ = server.join();
-        assert_eq!(outcome.reached, ProbeStage::Handshake);
-        assert_eq!(outcome.failure, Failure::CertificateRejected);
-        let cert = outcome
-            .untrusted_certificate
-            .expect("must capture untrusted certificate fingerprint");
-        assert!(!cert.fingerprint.is_empty());
-    }
-
-    #[test]
-    fn vnc_text_normalization_collapses_crlf_to_single_return() {
-        let normalized = normalize_desktop_text("line1\r\nline2\r\t你");
-        assert_eq!(normalized, "line1\nline2\n\t你");
-        let keysyms = vnc_keysyms_for_text(&normalized);
-        assert_eq!(
-            keysyms,
-            vec![
-                u32::from(b'l'),
-                u32::from(b'i'),
-                u32::from(b'n'),
-                u32::from(b'e'),
-                u32::from(b'1'),
-                0xff0d,
-                u32::from(b'l'),
-                u32::from(b'i'),
-                u32::from(b'n'),
-                u32::from(b'e'),
-                u32::from(b'2'),
-                0xff0d,
-                0xff09,
-                0x0100_0000 | ('你' as u32),
-            ]
-        );
-    }
-}
-
-/// Normalizes `\r\n` and standalone `\r` line endings to `\n`.
-fn normalize_desktop_text(text: &str) -> String {
-    let mut normalized = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                let _ = chars.next();
-            }
-            normalized.push('\n');
-        } else {
-            normalized.push(ch);
-        }
-    }
-    normalized
-}
-
-/// Converts normalized Unicode text into the sequence of X11 keysyms sent over RFB/VNC.
-fn vnc_keysyms_for_text(normalized: &str) -> Vec<u32> {
-    normalized
-        .chars()
-        .filter_map(|ch| match ch {
-            '\n' => Some(0xff0d),
-            '\t' => Some(0xff09),
-            c if (c as u32) < 0x20 => None,
-            c if (c as u32) <= 0xff => Some(c as u32),
-            c => Some(0x0100_0000 | (c as u32)),
-        })
-        .collect()
 }

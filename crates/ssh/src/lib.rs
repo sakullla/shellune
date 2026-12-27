@@ -56,8 +56,6 @@ mod transport;
 pub mod x11;
 
 #[cfg(test)]
-mod direct_tests;
-#[cfg(test)]
 mod stability_tests;
 
 /// A disposable OpenSSH server, for the tests that need a real one.

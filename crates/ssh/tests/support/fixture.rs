@@ -37,6 +37,13 @@ pub const ATTEMPTS: u32 = 3;
 /// next attempt asks for one.
 pub const FIRST_PAUSE: Duration = Duration::from_millis(750);
 
+/// Says that a test did nothing, past the test harness: it hides what a passing test
+/// prints, and a check that did not run must not look like one that passed.
+pub fn not_run(what: &str, why: impl fmt::Display) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "NOT RUN {what}: {why}");
+}
+
 /// Why this host could not run a disposable server, and what every attempt said.
 #[derive(Debug, Clone)]
 pub struct Unavailable {

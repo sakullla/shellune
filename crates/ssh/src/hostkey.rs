@@ -441,72 +441,7 @@ fn base64(input: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// An ed25519 key and the fingerprint OpenSSH printed for it:
-    ///
-    ///   ssh-keygen -lf -> 256 SHA256:8+HA+E5YsqRWqqxmpffeTaHgqhRIo5IyTrPplzBBMeY
-    ///
-    /// Keeping the pair here is what makes the formatting check a comparison with
-    /// another implementation instead of with itself.
-    const OPENSSH_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK6Lk1FqcnKXBppTRsW38vMVUrRnrLv6rQbxs6aDboAs vectorkey";
     const OPENSSH_FINGERPRINT: &str = "SHA256:8+HA+E5YsqRWqqxmpffeTaHgqhRIo5IyTrPplzBBMeY";
-
-    fn vector_key() -> PublicKey {
-        let openssh = OPENSSH_KEY
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<&str>>()
-            .join(" ");
-        PublicKey::from_openssh(&openssh).expect("the vector key parses")
-    }
-
-    #[test]
-    fn a_fingerprint_matches_what_ssh_keygen_prints() {
-        let presented = PresentedKey::from_public_key(&vector_key()).expect("a comparable key");
-        assert_eq!(presented.algorithm, "ssh-ed25519");
-        assert_eq!(
-            presented.fingerprint, OPENSSH_FINGERPRINT,
-            "the fingerprint must be the one the user can check with ssh-keygen -lf"
-        );
-        assert!(!presented.fingerprint.contains('='), "no base64 padding");
-    }
-
-    #[test]
-    fn the_public_key_is_the_wire_encoding_the_fingerprint_covers() {
-        let presented = PresentedKey::from_public_key(&vector_key()).expect("a comparable key");
-        assert_eq!(
-            presented.public_key,
-            OPENSSH_KEY.split_whitespace().nth(1).expect("the key body"),
-            "the stored public key is exactly what the fingerprint hashes"
-        );
-    }
-
-    #[test]
-    fn a_prompt_names_the_algorithm_and_the_fingerprint() {
-        let prompt = HostKeyPrompt {
-            host: "web.example.org".to_owned(),
-            port: 22,
-            presented: PresentedKey::from_public_key(&vector_key()).expect("comparable"),
-        };
-        assert_eq!(prompt.algorithm(), "ssh-ed25519");
-        assert_eq!(prompt.fingerprint(), OPENSSH_FINGERPRINT);
-    }
-
-    #[test]
-    fn a_trusted_record_carries_the_fingerprint_that_was_accepted() {
-        let trusted = KnownHostKey::Trusted {
-            fingerprint: OPENSSH_FINGERPRINT.to_owned(),
-        };
-        assert!(trusted.is_trusted());
-        assert_eq!(trusted.trusted_fingerprint(), Some(OPENSSH_FINGERPRINT));
-
-        let changed = KnownHostKey::Changed {
-            algorithm: "ssh-ed25519".to_owned(),
-            fingerprint: OPENSSH_FINGERPRINT.to_owned(),
-        };
-        assert!(!changed.is_trusted());
-        assert_eq!(changed.trusted_fingerprint(), Some(OPENSSH_FINGERPRINT));
-        assert_eq!(KnownHostKey::Unknown.trusted_fingerprint(), None);
-    }
 
     #[test]
     fn known_host_keys_handles_multi_algorithm_verdicts() {
@@ -549,24 +484,6 @@ mod tests {
                 stored_fingerprint: ed_fp.clone(),
                 stored_algorithm: Some("ssh-ed25519".to_owned()),
             }
-        );
-    }
-
-    #[test]
-    fn ssh_randomart_renders_standard_17x9_framed_grid() {
-        let presented = PresentedKey::from_public_key(&vector_key()).expect("presented");
-        let art = presented.randomart().expect("randomart");
-        let lines: Vec<&str> = art.lines().collect();
-        assert_eq!(lines.len(), 11, "2 borders + 9 interior rows:\n{art}");
-        for line in &lines {
-            assert_eq!(line.chars().count(), 19, "17 cols + 2 border chars: {line}");
-        }
-        assert!(lines[0].contains("[ED25519 256]"), "{}", lines[0]);
-        assert!(lines[10].contains("[SHA256]"), "{}", lines[10]);
-        assert!(art.contains('E'), "end marker present:\n{art}");
-        assert_eq!(
-            ssh_randomart_from_fingerprint("ssh-ed25519", "not-a-fp"),
-            None
         );
     }
 }

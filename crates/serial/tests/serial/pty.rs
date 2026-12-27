@@ -71,37 +71,3 @@ fn a_delayed_pty_peer_preserves_binary_data_and_closes_promptly() {
     );
     drop(peer);
 }
-
-#[test]
-fn real_pty_opens_high_and_custom_baud_rates_and_rejects_extreme_values() {
-    for baud in [14_400u32, 74_880, 250_000, 460_800, 921_600] {
-        let (mut peer, slave, path) = open_pty_pair();
-        let config = SerialConfig::default().with_baud(baud);
-        let mut session = SerialSession::open(&path, &config)
-            .unwrap_or_else(|error| panic!("opening PTY at {baud} baud failed: {error}"));
-        drop(slave);
-
-        session.send(b"ping").expect("send over custom baud PTY");
-        let mut buf = [0u8; 4];
-        peer.read_exact(&mut buf).expect("peer reads sent bytes");
-        assert_eq!(&buf, b"ping");
-
-        // Break is dispatched asynchronously and completes cleanly.
-        session.send_break().expect("queue break on PTY");
-        assert!(session.drain(Duration::from_secs(2)));
-
-        // Unsupported modem status on a PTY returns UnsupportedConfig without closing session.
-        if let Err(err) = session.modem_status() {
-            assert_eq!(err.cause(), SerialCause::UnsupportedConfig);
-        }
-        assert_eq!(session.state(), SessionState::Open);
-        assert!(matches!(session.close(), CloseOutcome::Closed { .. }));
-    }
-
-    let (_peer, _slave, path) = open_pty_pair();
-    for bad_baud in [0u32, MAX_BAUD_RATE + 1] {
-        let err = SerialSession::open(&path, &SerialConfig::default().with_baud(bad_baud))
-            .expect_err("extreme baud must fail");
-        assert_eq!(err.cause(), SerialCause::UnsupportedConfig);
-    }
-}

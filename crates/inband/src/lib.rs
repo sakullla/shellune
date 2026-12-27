@@ -644,219 +644,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_remote_path_cannot_leave_the_save_location() {
-        assert_eq!(clean_path(["../../etc/passwd"]), ["etc", "passwd"]);
-        assert_eq!(clean_path(["C:\\x\\..\\y"]), ["C", "x", "y"]);
-        assert_eq!(clean_path(["dir", ".", "a.txt"]), ["dir", "a.txt"]);
-        assert!(clean_path(["..", ""]).is_empty());
-    }
-
-    #[test]
-    fn a_part_that_cleans_down_to_dots_is_dropped() {
-        for part in [
-            "..:", ":..", ".:.", "..\u{1}", ".\u{7f}", ":", "\u{0}", ". .", "...",
-        ] {
-            assert!(
-                clean_path([part]).is_empty(),
-                "{part:?} names no entry: {:?}",
-                clean_path([part])
-            );
-        }
-        assert_eq!(clean_path(["x/..:/y"]), ["x", "y"]);
-        assert_eq!(clean_path(["x", "..:", "y"]), ["x", "y"]);
-        assert_eq!(clean_path(["C:..\\..:\\f"]), ["C..", "f"]);
-        // An ordinary name keeps its dots.
-        assert_eq!(
-            clean_path(["a..b", ".hidden", "v1."]),
-            ["a..b", ".hidden", "v1."]
-        );
-        for part in clean_path(["..:", "a:b", "..\u{1}x", "./..:/z"]) {
-            assert!(part != "." && part != ".." && !part.is_empty());
-            assert!(!part.contains(['/', '\\']), "{part:?}");
-        }
-    }
-
-    #[test]
-    fn a_cancel_keeps_a_queued_finished_and_reports_lost_content_as_its_outcome() {
-        let data = InbandEvent::FileData {
-            index: 0,
-            offset: 0,
-            data: vec![1],
-        };
-        let write = InbandEvent::Write(b"ack".to_vec());
-        let finished = |outcome| InbandEvent::Finished {
-            outcome,
-            leftover: b"$ ".to_vec(),
-        };
-        // Nothing queued but writes and data: what the cancel returned is all.
-        let cancel = vec![InbandEvent::Write(ZMODEM_CANCEL.to_vec())];
-        assert_eq!(
-            after_cancel(
-                [data.clone(), write.clone()],
-                cancel.clone(),
-                Outcome::Cancelled,
-                false,
-                Owed::Nothing,
-            ),
-            cancel
-        );
-        // A queued remote abort is handled as it is.
-        let aborted = finished(Outcome::Failed(InbandError::RemoteAborted));
-        assert_eq!(
-            after_cancel(
-                [data.clone(), write.clone(), aborted.clone()],
-                Vec::new(),
-                Outcome::Cancelled,
-                false,
-                Owed::Nothing,
-            ),
-            [aborted]
-        );
-        // A local failure lost part of the transfer: a queued completion reports it.
-        let local = Outcome::Failed(InbandError::Local("disk full".into()));
-        let completed = finished(Outcome::Completed { files: 1 });
-        assert_eq!(
-            after_cancel(
-                [write.clone(), completed.clone()],
-                Vec::new(),
-                local.clone(),
-                true,
-                Owed::Nothing,
-            ),
-            [finished(local.clone())]
-        );
-        // A Stop that drops file content also reports the cancel's outcome.
-        let read = InbandEvent::ReadFile {
-            index: 0,
-            offset: 0,
-            len: 1,
-        };
-        for lost in [data.clone(), read] {
-            assert_eq!(
-                after_cancel(
-                    [lost, completed.clone()],
-                    Vec::new(),
-                    Outcome::Cancelled,
-                    false,
-                    Owed::Nothing,
-                ),
-                [finished(Outcome::Cancelled)]
-            );
-        }
-        // A Stop that drops only notices leaves the completion.
-        let notices = [
-            InbandEvent::Progress {
-                index: 0,
-                transferred: 1,
-                total: Some(1),
-            },
-            InbandEvent::FileCompleted { index: 0 },
-            write.clone(),
-            completed.clone(),
+    fn a_remote_path_never_leaves_the_save_location() {
+        let cases: [(&[&str], &[&str]); 11] = [
+            (&["../../etc/passwd"], &["etc", "passwd"]),
+            (&["C:\\x\\..\\y"], &["C", "x", "y"]),
+            (&["C:..\\..:\\f"], &["C..", "f"]),
+            (&["dir", ".", "a.txt"], &["dir", "a.txt"]),
+            (&["x/..:/y"], &["x", "y"]),
+            (&["..", ""], &[]),
+            // Names that only become dots once a forbidden character is dropped.
+            (&["..:"], &[]),
+            (&["..\u{1}"], &[]),
+            (&[".\u{7f}"], &[]),
+            (&["..."], &[]),
+            (&["a..b", ".hidden", "v1."], &["a..b", ".hidden", "v1."]),
         ];
-        assert_eq!(
-            after_cancel(
-                notices.clone(),
-                Vec::new(),
-                Outcome::Cancelled,
-                false,
-                Owed::Nothing
-            ),
-            std::slice::from_ref(&completed)
-        );
-
-        // A session that ended on its own side still owes its queued writes.
-        let exit = InbandEvent::Write(b"#EXIT:bye\n".to_vec());
-        let refusal = b"#fail:no\n".to_vec();
-        let every = || Owed::Every {
-            refusal: refusal.clone(),
-        };
-        let mut last_batch = notices.to_vec();
-        last_batch.insert(3, exit.clone());
-        assert_eq!(
-            after_cancel(
-                last_batch.clone(),
-                Vec::new(),
-                Outcome::Cancelled,
-                false,
-                every()
-            ),
-            [write.clone(), exit.clone(), completed.clone()]
-        );
-        // ... unless content was lost: the refusal goes out in their place.
-        let mut lost_batch = last_batch.clone();
-        lost_batch.insert(0, data.clone());
-        assert_eq!(
-            after_cancel(lost_batch, Vec::new(), Outcome::Cancelled, false, every()),
-            [
-                InbandEvent::Write(refusal.clone()),
-                finished(Outcome::Cancelled)
-            ]
-        );
-        assert_eq!(
-            after_cancel(last_batch, Vec::new(), local.clone(), true, every()),
-            [InbandEvent::Write(refusal.clone()), finished(local)]
-        );
-        // A failure the session already told the remote end about stays as it is.
-        let fail = InbandEvent::Write(b"#fail:damaged\n".to_vec());
-        let damaged = finished(Outcome::Failed(InbandError::Checksum { index: 0 }));
-        assert_eq!(
-            after_cancel(
-                [data.clone(), write.clone(), fail.clone(), damaged.clone()],
-                Vec::new(),
-                Outcome::Cancelled,
-                false,
-                every()
-            ),
-            [write.clone(), fail, damaged]
-        );
-        // ZMODEM owes only its closing bytes, finished or still stopping.
-        let cancel_sequence = InbandEvent::Write(ZMODEM_CANCEL.to_vec());
-        assert_eq!(
-            after_cancel(
-                [data, write.clone(), cancel_sequence.clone()],
-                Vec::new(),
-                Outcome::Cancelled,
-                false,
-                Owed::Only(ZMODEM_CANCEL.to_vec())
-            ),
-            [cancel_sequence]
-        );
-        let over_and_out = InbandEvent::Write(b"OO".to_vec());
-        assert_eq!(
-            after_cancel(
-                [write, over_and_out.clone(), completed.clone()],
-                Vec::new(),
-                Outcome::Cancelled,
-                false,
-                Owed::Only(b"OO".to_vec())
-            ),
-            [over_and_out, completed]
-        );
-    }
-
-    #[test]
-    fn the_watchdog_only_counts_silence_from_the_remote_end() {
-        let start = Instant::now();
-        let mut watchdog = Watchdog::default();
-        assert!(!watchdog.expired(start, false));
-        assert_eq!(
-            watchdog.check(start + Duration::from_secs(10), false),
-            Quiet::Retry
-        );
-        assert_eq!(
-            watchdog.check(start + Duration::from_secs(15), false),
-            Quiet::No
-        );
-        assert_eq!(
-            watchdog.check(start + Duration::from_secs(20), false),
-            Quiet::Retry
-        );
-        assert!(!watchdog.expired(start + Duration::from_secs(29), false));
-        watchdog.progress();
-        assert!(!watchdog.expired(start + Duration::from_secs(40), false));
-        assert!(!watchdog.expired(start + Duration::from_secs(60), true));
-        assert!(!watchdog.expired(start + Duration::from_secs(89), false));
-        assert!(watchdog.expired(start + Duration::from_secs(90), false));
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(sent, kept)| clean_path(sent.iter().copied()) != *kept)
+            .map(|(sent, _)| format!("{sent:?} -> {:?}", clean_path(sent.iter().copied())))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

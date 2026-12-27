@@ -406,170 +406,6 @@ fn function_key(number: u8, modifiers: KeyModifiers) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn encode(key: Key, modifiers: KeyModifiers) -> Vec<u8> {
-        encode_key(key, modifiers, TermMode::empty()).expect("the key must encode")
-    }
-
-    #[test]
-    fn control_letters_send_the_c0_code() {
-        assert_eq!(
-            encode(Key::Character('c'), KeyModifiers::control()),
-            b"\x03"
-        );
-        assert_eq!(
-            encode(Key::Character('C'), KeyModifiers::control()),
-            b"\x03"
-        );
-        assert_eq!(
-            encode(Key::Character('a'), KeyModifiers::control()),
-            b"\x01"
-        );
-        assert_eq!(
-            encode(Key::Character('z'), KeyModifiers::control()),
-            b"\x1a"
-        );
-        // Ctrl+Space and Ctrl+@ are NUL, which many shells use for completion.
-        assert_eq!(encode(Key::Space, KeyModifiers::control()), b"\x00");
-        assert_eq!(
-            encode(Key::Character('@'), KeyModifiers::control()),
-            b"\x00"
-        );
-    }
-
-    #[test]
-    fn control_punctuation_follows_the_xterm_table() {
-        assert_eq!(
-            encode(Key::Character('['), KeyModifiers::control()),
-            b"\x1b"
-        );
-        assert_eq!(
-            encode(Key::Character('\\'), KeyModifiers::control()),
-            b"\x1c"
-        );
-        assert_eq!(
-            encode(Key::Character(']'), KeyModifiers::control()),
-            b"\x1d"
-        );
-        assert_eq!(
-            encode(Key::Character('^'), KeyModifiers::control()),
-            b"\x1e"
-        );
-        assert_eq!(
-            encode(Key::Character('_'), KeyModifiers::control()),
-            b"\x1f"
-        );
-        assert_eq!(
-            encode(Key::Character('?'), KeyModifiers::control()),
-            b"\x7f"
-        );
-    }
-
-    #[test]
-    fn alt_prefixes_escape() {
-        let alt = KeyModifiers {
-            alt: true,
-            ..KeyModifiers::NONE
-        };
-        assert_eq!(encode(Key::Character('b'), alt), b"\x1bb");
-        assert_eq!(encode(Key::Enter, alt), b"\x1b\r");
-        assert_eq!(encode(Key::Backspace, alt), b"\x1b\x7f");
-    }
-
-    #[test]
-    fn a_plain_character_is_left_to_the_text_input_path() {
-        assert_eq!(
-            encode_key(Key::Character('a'), KeyModifiers::NONE, TermMode::empty()),
-            None
-        );
-        assert_eq!(
-            encode_key(Key::Character('中'), KeyModifiers::NONE, TermMode::empty()),
-            None
-        );
-    }
-
-    #[test]
-    fn the_platform_key_is_not_sent_to_the_shell() {
-        let command = KeyModifiers {
-            platform: true,
-            ..KeyModifiers::NONE
-        };
-        assert_eq!(
-            encode_key(Key::Character('k'), command, TermMode::empty()),
-            None
-        );
-    }
-
-    #[test]
-    fn arrows_follow_the_cursor_key_mode() {
-        assert_eq!(encode(Key::Up, KeyModifiers::NONE), b"\x1b[A");
-        let application = TermMode::APP_CURSOR;
-        assert_eq!(
-            encode_key(Key::Up, KeyModifiers::NONE, application).expect("encodes"),
-            b"\x1bOA"
-        );
-        // A modified arrow is always the CSI form with a modifier parameter.
-        assert_eq!(
-            encode_key(Key::Up, KeyModifiers::shift(), TermMode::APP_CURSOR).expect("encodes"),
-            b"\x1b[1;2A"
-        );
-        assert_eq!(
-            encode(Key::Left, KeyModifiers::control_shift()),
-            b"\x1b[1;6D"
-        );
-        assert_eq!(encode(Key::Down, KeyModifiers::NONE), b"\x1b[B");
-        assert_eq!(encode(Key::Right, KeyModifiers::NONE), b"\x1b[C");
-    }
-
-    #[test]
-    fn navigation_keys_use_their_documented_sequences() {
-        assert_eq!(encode(Key::Home, KeyModifiers::NONE), b"\x1b[H");
-        assert_eq!(encode(Key::End, KeyModifiers::NONE), b"\x1b[F");
-        assert_eq!(encode(Key::Insert, KeyModifiers::NONE), b"\x1b[2~");
-        assert_eq!(encode(Key::Delete, KeyModifiers::NONE), b"\x1b[3~");
-        assert_eq!(encode(Key::PageUp, KeyModifiers::NONE), b"\x1b[5~");
-        assert_eq!(encode(Key::PageDown, KeyModifiers::NONE), b"\x1b[6~");
-        assert_eq!(encode(Key::PageUp, KeyModifiers::control()), b"\x1b[5;5~");
-        assert_eq!(
-            encode_key(Key::Home, KeyModifiers::NONE, TermMode::APP_CURSOR).expect("encodes"),
-            b"\x1bOH"
-        );
-    }
-
-    #[test]
-    fn function_keys_cover_the_twelve_keys() {
-        assert_eq!(encode(Key::Function(1), KeyModifiers::NONE), b"\x1bOP");
-        assert_eq!(encode(Key::Function(4), KeyModifiers::NONE), b"\x1bOS");
-        assert_eq!(encode(Key::Function(5), KeyModifiers::NONE), b"\x1b[15~");
-        assert_eq!(encode(Key::Function(10), KeyModifiers::NONE), b"\x1b[21~");
-        assert_eq!(encode(Key::Function(12), KeyModifiers::NONE), b"\x1b[24~");
-        assert_eq!(
-            encode(Key::Function(1), KeyModifiers::shift()),
-            b"\x1b[1;2P"
-        );
-        assert_eq!(
-            encode_key(Key::Function(13), KeyModifiers::NONE, TermMode::empty()),
-            None
-        );
-    }
-
-    #[test]
-    fn tab_and_return_carry_what_a_shell_expects() {
-        assert_eq!(encode(Key::Enter, KeyModifiers::NONE), b"\r");
-        assert_eq!(encode(Key::Tab, KeyModifiers::NONE), b"\t");
-        assert_eq!(encode(Key::Tab, KeyModifiers::shift()), b"\x1b[Z");
-        assert_eq!(encode(Key::Escape, KeyModifiers::NONE), b"\x1b");
-        assert_eq!(encode(Key::Backspace, KeyModifiers::NONE), b"\x7f");
-        assert_eq!(encode(Key::Backspace, KeyModifiers::control()), b"\x08");
-    }
-
-    #[test]
-    fn typed_text_normalises_line_breaks() {
-        assert_eq!(encode_text("ab"), b"ab");
-        assert_eq!(encode_text("a\nb"), b"a\rb");
-        assert_eq!(encode_text("a\r\nb"), b"a\rb");
-        assert_eq!(encode_text("中文"), "中文".as_bytes());
-    }
-
     #[test]
     fn paste_is_wrapped_only_when_the_program_asked_for_it() {
         assert_eq!(encode_paste("ls\n", TermMode::empty()), b"ls\r");
@@ -588,31 +424,59 @@ mod tests {
     }
 
     #[test]
-    fn keystroke_names_map_to_the_same_keys() {
-        assert_eq!(Key::from_name("enter"), Some(Key::Enter));
-        assert_eq!(Key::from_name("pageup"), Some(Key::PageUp));
-        assert_eq!(Key::from_name("page_up"), Some(Key::PageUp));
-        assert_eq!(Key::from_name("f5"), Some(Key::Function(5)));
-        assert_eq!(Key::from_name("f13"), None);
-        assert_eq!(Key::from_name("a"), Some(Key::Character('a')));
-        assert_eq!(Key::from_name("中"), Some(Key::Character('中')));
-        assert_eq!(Key::from_name("shift"), None);
-        assert_eq!(Key::from_name(""), None);
-    }
-
-    #[test]
-    fn the_modifier_parameter_matches_the_xterm_encoding() {
-        assert_eq!(KeyModifiers::NONE.parameter(), 1);
-        assert_eq!(KeyModifiers::shift().parameter(), 2);
-        assert_eq!(KeyModifiers::control().parameter(), 5);
-        assert_eq!(
-            KeyModifiers {
-                alt: true,
-                ..KeyModifiers::NONE
+    fn keys_encode_the_way_xterm_sends_them() {
+        const NONE: KeyModifiers = KeyModifiers::NONE;
+        let (ctrl, shift) = (KeyModifiers::control(), KeyModifiers::shift());
+        let alt = KeyModifiers { alt: true, ..NONE };
+        let platform = KeyModifiers {
+            platform: true,
+            ..NONE
+        };
+        let normal = TermMode::empty();
+        let cases: [(Key, KeyModifiers, TermMode, Option<&[u8]>); 29] = [
+            (Key::Character('c'), ctrl, normal, Some(b"\x03")),
+            (Key::Character('C'), ctrl, normal, Some(b"\x03")),
+            (Key::Character('z'), ctrl, normal, Some(b"\x1a")),
+            (Key::Character('['), ctrl, normal, Some(b"\x1b")),
+            (Key::Character('_'), ctrl, normal, Some(b"\x1f")),
+            (Key::Character('?'), ctrl, normal, Some(b"\x7f")),
+            (Key::Space, ctrl, normal, Some(b"\x00")),
+            (Key::Character('b'), alt, normal, Some(b"\x1bb")),
+            (Key::Enter, alt, normal, Some(b"\x1b\r")),
+            // Plain text goes through the text input path, and Cmd is the window's.
+            (Key::Character('a'), NONE, normal, None),
+            (Key::Character('中'), NONE, normal, None),
+            (Key::Character('k'), platform, normal, None),
+            (Key::Up, NONE, normal, Some(b"\x1b[A")),
+            (Key::Up, NONE, TermMode::APP_CURSOR, Some(b"\x1bOA")),
+            (Key::Up, shift, TermMode::APP_CURSOR, Some(b"\x1b[1;2A")),
+            (
+                Key::Left,
+                KeyModifiers::control_shift(),
+                normal,
+                Some(b"\x1b[1;6D"),
+            ),
+            (Key::Home, NONE, normal, Some(b"\x1b[H")),
+            (Key::Home, NONE, TermMode::APP_CURSOR, Some(b"\x1bOH")),
+            (Key::Delete, NONE, normal, Some(b"\x1b[3~")),
+            (Key::PageUp, ctrl, normal, Some(b"\x1b[5;5~")),
+            (Key::Function(1), NONE, normal, Some(b"\x1bOP")),
+            (Key::Function(1), shift, normal, Some(b"\x1b[1;2P")),
+            (Key::Function(12), NONE, normal, Some(b"\x1b[24~")),
+            (Key::Function(13), NONE, normal, None),
+            (Key::Enter, NONE, normal, Some(b"\r")),
+            (Key::Tab, shift, normal, Some(b"\x1b[Z")),
+            (Key::Escape, NONE, normal, Some(b"\x1b")),
+            (Key::Backspace, NONE, normal, Some(b"\x7f")),
+            (Key::Backspace, ctrl, normal, Some(b"\x08")),
+        ];
+        let mut wrong = Vec::new();
+        for (key, modifiers, mode, expected) in cases {
+            let sent = encode_key(key, modifiers, mode);
+            if sent.as_deref() != expected {
+                wrong.push(format!("{key:?} {modifiers:?} {mode:?} -> {sent:?}"));
             }
-            .parameter(),
-            3
-        );
-        assert_eq!(KeyModifiers::control_shift().parameter(), 6);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

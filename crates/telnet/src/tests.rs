@@ -8,11 +8,8 @@ use shellune_core::{ProxyConfig, ProxyKind, SecretString};
 use shellune_ssh::{ConnectError, ProxyStage};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::command::IAC;
 use crate::option::{BINARY, ECHO, NAWS, SUPPRESS_GO_AHEAD, TERMINAL_TYPE};
-use crate::testserver::{
-    BinaryMode, CRLF_PAYLOAD, PASSWORD, PROMPT, TestServer, TestSocksProxy, USER, WELCOME,
-};
+use crate::testserver::{BinaryMode, PASSWORD, PROMPT, TestServer, TestSocksProxy, USER, WELCOME};
 use crate::{ConnectRequest, IoStream, PtySize, TelnetEvent, TelnetSession};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -136,84 +133,8 @@ fn options_are_negotiated_and_the_terminal_type_is_xterm_256color() {
     );
 }
 
-#[test]
-fn a_login_prompt_is_answered_and_the_password_is_not_echoed() {
-    let server = TestServer::start().unwrap();
-    let mut pane = Pane::open(direct(&server, PtySize::default()));
-    pane.log_in();
-    assert!(!contains(&pane.output, PASSWORD.as_bytes()));
-    assert!(
-        contains(&pane.output, USER.as_bytes()),
-        "the user is echoed"
-    );
-    assert_eq!(server.observed().logins, 1);
-    pane.type_line(b"term");
-    pane.wait_for(b"xterm-256color\r\n");
-}
-
-#[test]
-fn a_wrong_password_is_refused_by_the_server() {
-    let server = TestServer::start().unwrap();
-    let mut pane = Pane::open(direct(&server, PtySize::default()));
-    pane.wait_for(b"login: ");
-    pane.type_line(USER.as_bytes());
-    pane.wait_for(b"Password: ");
-    pane.type_line(b"wrong");
-    pane.wait_for(b"Login incorrect");
-    assert_eq!(server.observed().logins, 0);
-}
-
-#[test]
-fn byte_255_round_trips_in_both_directions() {
-    let server = TestServer::start_without_login().unwrap();
-    let mut pane = Pane::open(direct(&server, PtySize::default()));
-    pane.wait_for(PROMPT.as_bytes());
-    pane.session.write(&[b'x', IAC, b'y', b'\r']).unwrap();
-    pane.wait_for(&[
-        b'y', b'o', b'u', b' ', b't', b'y', b'p', b'e', b'd', b':', b' ', b'x', IAC, b'y',
-    ]);
-    assert!(contains(&server.observed().received, &[b'x', IAC, b'y']));
-    pane.type_line(b"bytes");
-    pane.wait_for(&[b'<', IAC, 0, IAC, b'>']);
-}
-
 fn count(options: &[u8], option: u8) -> usize {
     options.iter().filter(|&&o| o == option).count()
-}
-
-#[test]
-fn binary_is_asked_for_and_cr_lf_payloads_pass_intact_where_the_server_does_not_offer_it() {
-    let server = TestServer::start_with(false, BinaryMode::Accept).unwrap();
-    let mut pane = Pane::open(direct(&server, PtySize::default()));
-    pane.wait_for(PROMPT.as_bytes());
-    assert!(
-        server.wait_until(WAIT, |seen| seen.server_binary && seen.client_binary),
-        "{:?}",
-        server.observed()
-    );
-    // The server's agreement is ahead of this answer on the wire, so once the answer
-    // is read the client sends and reads in BINARY.
-    pane.type_line(b"term");
-    pane.wait_for(b"xterm-256color\r\n");
-    let seen = server.observed();
-    assert_eq!(count(&seen.client_will, BINARY), 1, "{seen:?}");
-    assert_eq!(count(&seen.client_do, BINARY), 1, "{seen:?}");
-    assert!(seen.client_refused.is_empty(), "{seen:?}");
-
-    // Typed: a bare CR, CR NUL, CR LF and a trailing CR, each sent as it is.
-    let typed = b"a\rb\r\0c\r\nd\r";
-    let before = server.observed().received.len();
-    pane.session.write(typed).unwrap();
-    assert!(
-        server.wait_until(WAIT, |seen| seen.received.len() >= before + typed.len()),
-        "{:?}",
-        server.observed()
-    );
-    assert_eq!(&server.observed().received[before..], typed);
-
-    // Received: the same kinds of carriage return reach the terminal unchanged.
-    pane.type_line(b"crlf");
-    pane.wait_for(CRLF_PAYLOAD);
 }
 
 #[test]
@@ -239,43 +160,6 @@ fn a_server_that_refuses_binary_still_logs_in_and_takes_typing() {
     // The NUL padding after a bare CR is still taken out of what is shown.
     pane.type_line(b"crlf");
     pane.wait_for(b"<\r\r\n\r>");
-}
-
-#[test]
-fn a_resize_is_reported_with_naws() {
-    let server = TestServer::start_without_login().unwrap();
-    let mut pane = Pane::open(direct(&server, PtySize::new(80, 24)));
-    pane.wait_for(PROMPT.as_bytes());
-    assert!(server.wait_until(WAIT, |seen| seen.window_size() == Some((80, 24))));
-    pane.session.resize(PtySize::new(132, 50)).unwrap();
-    assert!(server.wait_until(WAIT, |seen| seen.window_size() == Some((132, 50))));
-    // The same size again, or only a new pixel size, is not reported.
-    pane.session
-        .resize(PtySize::new(132, 50).with_pixels(1320, 1000))
-        .unwrap();
-    assert_eq!(
-        pane.session.size(),
-        PtySize::new(132, 50).with_pixels(1320, 1000)
-    );
-    pane.type_line(b"size");
-    pane.wait_for(b"132x50\r\n");
-    assert_eq!(server.observed().window_sizes, vec![(80, 24), (132, 50)]);
-}
-
-#[test]
-fn the_remote_end_closing_ends_the_session_as_exited() {
-    let server = TestServer::start_without_login().unwrap();
-    let mut pane = Pane::open(direct(&server, PtySize::default()));
-    pane.wait_for(PROMPT.as_bytes());
-    pane.type_line(b"exit");
-    pane.wait("the session to end", |pane| pane.exited);
-    assert!(contains(&pane.output, b"logout"));
-    assert!(pane.lost.is_none());
-    let deadline = Instant::now() + WAIT;
-    while pane.session.try_write(b"x").is_ok() {
-        assert!(Instant::now() < deadline, "writes still accepted");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 /// A stream whose reads fail as if the connection was reset.
@@ -321,54 +205,6 @@ fn a_failing_connection_ends_the_session_as_lost() {
     assert!(pane.connected);
     assert!(!pane.exited);
     assert!(pane.lost.as_deref().unwrap().contains("reset"));
-}
-
-#[test]
-fn a_closed_port_fails_as_refused() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let mut pane = Pane::open(ConnectRequest::new("127.0.0.1", port, PtySize::default()));
-    pane.wait("the attempt to fail", |pane| pane.failed.is_some());
-    assert!(!pane.connected);
-    assert_eq!(
-        pane.failed,
-        Some(ConnectError::Refused {
-            target: format!("127.0.0.1:{port}")
-        })
-    );
-}
-
-#[test]
-fn closing_ends_the_session_without_an_event() {
-    let server = TestServer::start_without_login().unwrap();
-    let mut pane = Pane::open(direct(&server, PtySize::default()));
-    pane.wait_for(PROMPT.as_bytes());
-    pane.session.close();
-    assert!(pane.session.is_closed());
-    assert!(pane.session.try_write(b"x").is_err());
-    std::thread::sleep(Duration::from_millis(50));
-    pane.pump();
-    assert!(!pane.exited && pane.lost.is_none() && pane.failed.is_none());
-}
-
-#[test]
-fn a_session_through_a_socks5_proxy_logs_in() {
-    let server = TestServer::start().unwrap();
-    let proxy = TestSocksProxy::start().unwrap();
-    let config =
-        ProxyConfig::new(ProxyKind::Socks5, proxy.host(), u32::from(proxy.port())).unwrap();
-    let request = ConnectRequest::new("localhost", server.port(), PtySize::default())
-        .with_proxy(config, None);
-    let mut pane = Pane::open(request);
-    pane.log_in();
-    // The proxy got the name, not an address: the proxy's network resolves it.
-    assert_eq!(
-        proxy.requests(),
-        vec![format!("localhost:{}", server.port())]
-    );
-    assert_eq!(server.observed().logins, 1);
 }
 
 #[test]

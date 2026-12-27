@@ -1,7 +1,7 @@
 //! The shell, its PTY and the terminal that parses what it writes.
 //!
-//! Two integration binaries drive a real shell: the terminal tests in local_shell.rs and
-//! the interrupt tests in local_interrupt.rs (R8). The rig lives here once, so both read
+//! Two integration binaries drive a real shell: the terminal tests in tests/shells and
+//! the interrupt tests in tests/interrupt (R8). The rig lives here once, so both read
 //! the same bytes through the same code instead of through two copies that can drift
 //! apart.
 //!

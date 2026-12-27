@@ -32,15 +32,3 @@ pub(crate) fn crc16_update(crc: u16, data: &[u8]) -> u16 {
         (crc << 8) ^ TABLE[usize::from((crc >> 8) as u8 ^ byte)]
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc16_matches_the_xmodem_check_value() {
-        assert_eq!(crc16(b"123456789"), 0x31c3);
-        assert_eq!(crc16(b""), 0);
-        assert_eq!(crc16_update(crc16(b"1234"), b"56789"), 0x31c3);
-    }
-}

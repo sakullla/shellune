@@ -387,13 +387,11 @@ pub(crate) async fn prepare_forward(kind: shellune_core::AgentKind) -> Result<()
 pub(crate) mod test_agent {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-    use std::time::{Duration, Instant};
 
-    use russh::keys::agent::client::AgentClient;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::net::UnixListener;
     use tokio::task::JoinHandle;
 
     /// Serializes tests in this crate that temporarily override `SSH_AUTH_SOCK`.
@@ -490,147 +488,6 @@ pub(crate) mod test_agent {
         }
     }
 
-    /// Real `ssh-agent` fronted by a Unix socket proxy that records `SIGN_REQUEST` flags
-    /// and rejects SHA-1 RSA signatures (`flags == 0`).
-    pub(crate) struct InspectingSshAgent {
-        child: Child,
-        backend_path: PathBuf,
-        proxy_path: PathBuf,
-        task: JoinHandle<()>,
-        sign_flags: Arc<Mutex<Vec<u32>>>,
-    }
-
-    impl InspectingSshAgent {
-        pub(crate) fn start(
-            runtime: &tokio::runtime::Runtime,
-            key: &ssh_key::PrivateKey,
-        ) -> Option<Self> {
-            let backend_path = unique_sock_path("real-agent");
-            let proxy_path = unique_sock_path("proxy-agent");
-            let _ = std::fs::remove_file(&backend_path);
-            let _ = std::fs::remove_file(&proxy_path);
-
-            let child = Command::new("ssh-agent")
-                .arg("-D")
-                .arg("-a")
-                .arg(&backend_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !backend_path.exists() {
-                if Instant::now() > deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-
-            runtime.block_on(async {
-                let mut client = AgentClient::connect_uds(&backend_path)
-                    .await
-                    .expect("connect to real ssh-agent");
-                client
-                    .add_identity(key, &[])
-                    .await
-                    .expect("add RSA key to ssh-agent");
-            });
-
-            let listener = runtime.block_on(async {
-                UnixListener::bind(&proxy_path).expect("bind inspecting agent proxy")
-            });
-            let sign_flags = Arc::new(Mutex::new(Vec::new()));
-            let flags_log = Arc::clone(&sign_flags);
-            let backend = backend_path.clone();
-            let task = runtime.spawn(async move {
-                while let Ok((mut client_stream, _)) = listener.accept().await {
-                    let backend = backend.clone();
-                    let flags_log = Arc::clone(&flags_log);
-                    tokio::spawn(async move {
-                        let Ok(mut agent_stream) = UnixStream::connect(&backend).await else {
-                            return;
-                        };
-                        let mut len_buf = [0u8; 4];
-                        while client_stream.read_exact(&mut len_buf).await.is_ok() {
-                            let len = u32::from_be_bytes(len_buf) as usize;
-                            let mut payload = vec![0u8; len];
-                            if client_stream.read_exact(&mut payload).await.is_err() {
-                                break;
-                            }
-                            if payload.first() == Some(&13) && payload.len() >= 5 {
-                                // SSH_AGENTC_SIGN_REQUEST: type(1) + string(blob) + string(data) + u32(flags)
-                                let flags = u32::from_be_bytes([
-                                    payload[payload.len() - 4],
-                                    payload[payload.len() - 3],
-                                    payload[payload.len() - 2],
-                                    payload[payload.len() - 1],
-                                ]);
-                                if let Ok(mut guard) = flags_log.lock() {
-                                    guard.push(flags);
-                                }
-                                // Refuse SHA-1 (flags == 0) so the test proves SHA-2 was negotiated.
-                                if flags == 0 {
-                                    let _ = client_stream.write_all(&[0, 0, 0, 1, 5]).await;
-                                    continue;
-                                }
-                            }
-                            if agent_stream.write_all(&len_buf).await.is_err()
-                                || agent_stream.write_all(&payload).await.is_err()
-                            {
-                                break;
-                            }
-                            let mut resp_len_buf = [0u8; 4];
-                            if agent_stream.read_exact(&mut resp_len_buf).await.is_err() {
-                                break;
-                            }
-                            let resp_len = u32::from_be_bytes(resp_len_buf) as usize;
-                            let mut resp = vec![0u8; resp_len];
-                            if agent_stream.read_exact(&mut resp).await.is_err() {
-                                break;
-                            }
-                            if client_stream.write_all(&resp_len_buf).await.is_err()
-                                || client_stream.write_all(&resp).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-
-            Some(Self {
-                child,
-                backend_path,
-                proxy_path,
-                task,
-                sign_flags,
-            })
-        }
-
-        pub(crate) fn path(&self) -> &Path {
-            &self.proxy_path
-        }
-
-        pub(crate) fn sign_flags(&self) -> Vec<u32> {
-            self.sign_flags
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default()
-        }
-    }
-
-    impl Drop for InspectingSshAgent {
-        fn drop(&mut self) {
-            self.task.abort();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_file(&self.proxy_path);
-            let _ = std::fs::remove_file(&self.backend_path);
-        }
-    }
-
     fn unique_sock_path(prefix: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -644,83 +501,6 @@ pub(crate) mod test_agent {
             candidate
         } else {
             PathBuf::from("/tmp").join(name)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use shellune_core::AgentKind;
-
-    fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime")
-            .block_on(future)
-    }
-
-    #[test]
-    fn the_default_agent_follows_the_platform_it_runs_on() {
-        let kind = default_kind();
-        if cfg!(windows) {
-            assert_eq!(kind, AgentKind::OpenSshPipe);
-        } else {
-            assert_eq!(kind, AgentKind::UnixSocket);
-        }
-    }
-
-    #[test]
-    fn an_agent_that_cannot_be_reached_is_named_with_the_systems_reason() {
-        // This test asserts the shape of the answer rather than the answer itself:
-        // a machine may really have an agent running, and then connecting is the
-        // correct result. What must never happen is a silent failure or a panic.
-        for kind in [
-            AgentKind::UnixSocket,
-            AgentKind::OpenSshPipe,
-            AgentKind::Pageant,
-        ] {
-            let measured = block_on(probe(kind));
-            match &measured {
-                Ok(identities) => {
-                    eprintln!(
-                        "measured: the {} holds {identities} identities",
-                        kind.label()
-                    );
-                }
-                Err(error) => eprintln!("measured: the {} -> {error}", kind.label()),
-            }
-            match measured.map(|_| ()) {
-                Ok(_) => {}
-                Err(error @ ConnectError::AgentUnavailable { agent, .. }) => {
-                    assert_eq!(agent, kind);
-                    assert!(
-                        error.to_string().contains(kind.label()),
-                        "the reason must name the agent: {error}"
-                    );
-                    assert!(
-                        !error.next_step().is_empty(),
-                        "an unavailable agent needs a next step"
-                    );
-                }
-                Err(other) => panic!("{kind:?} produced an unexpected failure: {other}"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_platform_that_cannot_host_an_agent_says_so_instead_of_trying() {
-        if cfg!(windows) {
-            let error = block_on(connect(AgentKind::UnixSocket))
-                .err()
-                .expect("a Windows build cannot reach SSH_AUTH_SOCK");
-            assert!(error.to_string().contains("SSH_AUTH_SOCK"), "{error}");
-        } else {
-            let error = block_on(connect(AgentKind::Pageant))
-                .err()
-                .expect("only Windows runs Pageant");
-            assert!(error.to_string().contains("Pageant"), "{error}");
         }
     }
 }

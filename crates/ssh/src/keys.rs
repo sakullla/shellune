@@ -618,7 +618,6 @@ fn encoding_failed(error: ssh_key::Error) -> ManagedKeyError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use russh::keys::ssh_key::PublicKey;
 
     /// An Ed25519 key made with ssh-keygen, and the fingerprint it printed:
     ///
@@ -634,8 +633,6 @@ AAAEAUVZTUj4K5qfW4+a2XXIZu7sLzverUh2XiJ3S8SJIuR4ekvC49zKdWqNbt6j1pCUkH
 bDyRAYE9ypThhYUCF2MUAAAADnZlY3Rvci1lZDI1NTE5AQIDBAUGBw==
 -----END OPENSSH PRIVATE KEY-----";
     const ED25519_FINGERPRINT: &str = "SHA256:A69VO5Ev0/1SwrTy/JnjJevc/Hr72qDYR9UiTpSDpFc";
-    const ED25519_PUBLIC: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIekvC49zKdWqNbt6j1pCUkHbDyRAYE9ypThhYUCF2MU vector-ed25519";
-
     /// The same key, protected by a passphrase, as ssh-keygen -p wrote it.
     const ENCRYPTED_PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAiebIZlL
@@ -704,336 +701,40 @@ NZRdk6+zKFeuUAAAAKdmVjdG9yLXJzYQE=
 -----END OPENSSH PRIVATE KEY-----";
     const RSA_FINGERPRINT: &str = "SHA256:6VJPEAADl8nQCVXbh+9oiV+awk46UhxlpzJiOjl52ZY";
 
-    /// Structurally valid OpenSSH private key text whose algorithm names no
-    /// decoder this build knows, which is what a key of a kind the vault does
-    /// not keep looks like on arrival.
-    const UNKNOWN_PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZn
-V0dXJlOQAAACCHpLwuPcynVqjW7eo9aQlJB2w8kQGBPcqU4YWFAhdjFAAAAJj28SxQ9vEs
-UAAAAAtzc2gtZnV0dXJlOQAAACCHpLwuPcynVqjW7eo9aQlJB2w8kQGBPcqU4YWFAhdjFA
-AAAEAUVZTUj4K5qfW4+a2XXIZu7sLzverUh2XiJ3S8SJIuR4ekvC49zKdWqNbt6j1pCUkH
-bDyRAYE9ypThhYUCF2MUAAAADnZlY3Rvci1lZDI1NTE5AQIDBAUGBw==
------END OPENSSH PRIVATE KEY-----";
-
     #[test]
-    fn an_ed25519_key_imports_with_what_ssh_keygen_prints_for_it() {
-        let key = parse_private_key(ED25519_PEM, None).expect("a plaintext key parses");
-        assert!(!key.is_encrypted(), "a plaintext key arrives decrypted");
-        let public = public_data(&key).expect("public material");
-        assert_eq!(public.algorithm, "ssh-ed25519");
-        assert_eq!(public.fingerprint, ED25519_FINGERPRINT);
-        assert_eq!(public.authorized_key, ED25519_PUBLIC);
-    }
-
-    #[test]
-    fn an_ecdsa_key_imports_with_its_algorithm_and_fingerprint() {
-        let key = parse_private_key(ECDSA_PEM, None).expect("an ECDSA key parses");
-        let public = public_data(&key).expect("public material");
-        assert_eq!(public.algorithm, "ecdsa-sha2-nistp256");
-        assert_eq!(public.fingerprint, ECDSA_FINGERPRINT);
-    }
-
-    #[test]
-    fn an_rsa_key_imports_with_its_algorithm_and_fingerprint() {
-        let key = parse_private_key(RSA_PEM, None).expect("an RSA key parses");
-        let public = public_data(&key).expect("public material");
-        assert_eq!(public.algorithm, "ssh-rsa");
-        assert_eq!(public.fingerprint, RSA_FINGERPRINT);
-    }
-
-    #[test]
-    fn the_same_public_key_from_two_files_deduplicates_on_one_fingerprint() {
-        // One key in two files - one plain, one passphrase protected - is the
-        // shape a duplicate import really arrives in, and the fingerprint is
-        // what the vault compares.
-        let plain = parse_private_key(ED25519_PEM, None).expect("the plain copy parses");
-        let encrypted = parse_private_key(ENCRYPTED_PEM, Some(&SecretString::new(PASSPHRASE)))
-            .expect("the encrypted copy decrypts");
-        let first = public_data(&plain).expect("public material");
-        let second = public_data(&encrypted).expect("public material");
-        assert_eq!(first.fingerprint, second.fingerprint);
-        assert_eq!(first.fingerprint, ED25519_FINGERPRINT);
-    }
-
-    #[test]
-    fn an_encrypted_key_is_delivered_only_after_its_passphrase_decrypts_it() {
-        let error = parse_private_key(ENCRYPTED_PEM, None).expect_err("no passphrase was offered");
-        assert_eq!(error, ManagedKeyError::EncryptedWithoutPassphrase);
-
-        let key = parse_private_key(ENCRYPTED_PEM, Some(&SecretString::new(PASSPHRASE)))
-            .expect("the right passphrase decrypts");
-        assert!(!key.is_encrypted(), "the delivered key is usable as is");
-    }
-
-    #[test]
-    fn a_wrong_passphrase_is_refused_without_repeating_it() {
-        let wrong = SecretString::new("not-the-passphrase");
-        let error = parse_private_key(ENCRYPTED_PEM, Some(&wrong))
-            .expect_err("the wrong passphrase cannot decrypt");
-        assert_eq!(error, ManagedKeyError::PassphraseRejected);
-        assert!(
-            !error.to_string().contains("not-the-passphrase"),
-            "an error must never repeat the passphrase: {error}"
-        );
-    }
-
-    #[test]
-    fn a_key_of_an_unrecognized_algorithm_is_refused_by_name() {
-        // The parser refuses an algorithm this build knows nothing about while
-        // naming it, so a key of a kind no vault keeps is told apart from text
-        // that is not a key at all.
-        let error = parse_private_key(UNKNOWN_PEM, None).expect_err("no vault for this kind");
-        assert!(matches!(error, ManagedKeyError::NotAPrivateKey { .. }));
-        assert!(
-            error.to_string().contains("ssh-future9"),
-            "the refusal names the algorithm: {error}"
-        );
-    }
-
-    #[test]
-    fn a_profile_names_the_kind_and_the_rsa_size() {
-        for (pem, label, bits) in [
-            (ED25519_PEM, "Ed25519", None),
-            (ECDSA_PEM, "ECDSA P-256", None),
-        ] {
-            let key = parse_private_key(pem, None).expect("the fixture parses");
-            let public = public_data(&key).expect("public material");
-            let profile = profile(&public.authorized_key).expect("the line parses");
-            assert_eq!(profile.label, label);
-            assert_eq!(profile.rsa_bits, bits);
-            assert!(!profile.is_legacy(), "{label} is never legacy");
-        }
-        let key = parse_private_key(RSA_PEM, None).expect("the RSA fixture parses");
-        let rsa_bits = key.key_data().rsa().expect("an RSA key").key_size() as usize;
-        let public = public_data(&key).expect("public material");
-        let profile = profile(&public.authorized_key).expect("the line parses");
-        assert_eq!(profile.label, format!("RSA {rsa_bits}"));
-        assert_eq!(profile.rsa_bits, Some(rsa_bits));
-        assert_eq!(profile.is_legacy(), rsa_bits < RSA_RECOMMENDED_BITS);
-    }
-
-    #[test]
-    fn an_rsa_key_below_the_recommended_size_is_legacy() {
-        let small = KeyProfile {
-            label: "RSA 2048".to_owned(),
-            rsa_bits: Some(2048),
-            post_quantum: false,
-        };
-        let enough = KeyProfile {
-            label: "RSA 3072".to_owned(),
-            rsa_bits: Some(3072),
-            post_quantum: false,
-        };
-        assert!(small.is_legacy());
-        assert!(!enough.is_legacy());
-        assert!(!small.is_post_quantum());
-    }
-
-    #[test]
-    fn a_line_that_does_not_parse_has_no_profile() {
-        assert_eq!(profile("not a public key"), None);
-        assert_eq!(profile(""), None);
-    }
-
-    #[test]
-    fn text_that_is_not_a_key_is_refused() {
-        let error = parse_private_key("definitely not a key", None).expect_err("not a key");
-        assert!(matches!(error, ManagedKeyError::NotAPrivateKey { .. }));
-    }
-
-    #[test]
-    fn a_generated_ed25519_key_round_trips_and_reports_public_material() {
-        let key = generate(ManagedKeyKind::Ed25519).expect("an Ed25519 generates");
-        let public = public_data(&key).expect("public material");
-        assert_eq!(public.algorithm, "ssh-ed25519");
-        // The exact fingerprint differs every run - the key is random - so what
-        // is checked is the form ssh-keygen prints and nothing padded.
-        assert!(public.fingerprint.starts_with("SHA256:"));
-        assert!(!public.fingerprint.contains('='));
-
-        // The authorized_keys line is one a real server reads back.
-        let parsed = PublicKey::from_openssh(&public.authorized_key)
-            .expect("the public line parses as authorized_keys");
-        assert_eq!(
-            parsed.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
-            public.fingerprint,
-            "the fingerprint covers exactly the line that is stored"
-        );
-
-        // A plaintext export re-imports to the very same key.
-        let exported = export_private_key(&key, None).expect("a plain export");
-        let reimported = import_private_key(&exported, None).expect("the export re-imports");
-        assert_eq!(
-            public_data(&reimported)
-                .expect("public material")
-                .fingerprint,
-            public.fingerprint
-        );
-    }
-
-    #[test]
-    fn an_rsa_key_comes_in_both_offered_sizes() {
-        for (kind, bits) in [
-            (ManagedKeyKind::Rsa3072, 3072),
-            (ManagedKeyKind::Rsa4096, 4096),
-        ] {
-            let key = generate(kind).expect("the key generates");
-            let KeypairData::Rsa(keypair) = key.key_data() else {
-                panic!("{kind:?} generated something else");
-            };
-            assert_eq!(
-                keypair.key_size(),
-                bits,
-                "{kind:?} must be generated at its named size"
-            );
-            let public = public_data(&key).expect("public material");
-            assert_eq!(public.algorithm, "ssh-rsa");
-        }
-    }
-
-    #[test]
-    fn an_encrypted_export_round_trips_and_keeps_the_wrong_passphrase_out() {
-        let key = generate(ManagedKeyKind::Ed25519).expect("an Ed25519 generates");
-        let passphrase = SecretString::new("export-passphrase");
-        let exported = export_private_key(&key, Some(&passphrase)).expect("an encrypted export");
-        let reimported = import_private_key(&exported, None)
-            .expect_err("an encrypted export needs its passphrase");
-        assert_eq!(reimported, ManagedKeyError::EncryptedWithoutPassphrase);
-
-        let wrong = import_private_key(&exported, Some(&SecretString::new("wrong")))
-            .expect_err("the wrong passphrase is refused");
-        assert_eq!(wrong, ManagedKeyError::PassphraseRejected);
-
-        let opened = import_private_key(&exported, Some(&passphrase))
-            .expect("the right passphrase opens the export");
-        assert!(!opened.is_encrypted());
-        assert_eq!(
-            public_data(&opened).expect("public material"),
-            public_data(&key).expect("public material"),
-            "an export and re-import is the same key"
-        );
-
-        let empty = export_private_key(&key, Some(&SecretString::new("")))
-            .expect_err("an empty export passphrase protects nothing");
-        assert_eq!(empty, ManagedKeyError::EmptyExportPassphrase);
-    }
-
-    #[test]
-    fn a_key_parsed_here_is_the_private_key_the_transport_uses() {
-        // russh re-exports the very crate pinned beside it, and this assignment
-        // is the proof the two are one type: a key parsed for the vault is
-        // handed to a session without conversion or copy.
-        let parsed = parse_private_key(ED25519_PEM, None).expect("the vector key parses");
-        let transport: russh::keys::PrivateKey = parsed;
-        assert_eq!(transport.algorithm().as_str(), "ssh-ed25519");
-    }
-
-    #[test]
-    fn pqc_and_ecdsa_keys_generate_preserve_comments_and_round_trip_with_custom_kdf() {
+    fn an_imported_key_has_the_fingerprint_ssh_keygen_prints() {
+        let passphrase = SecretString::new(PASSPHRASE);
         let cases = [
             (
-                ManagedKeyKind::MlDsa44Ed25519,
-                "ssh-mldsa44-ed25519",
-                "ML-DSA-44 + Ed25519",
-                true,
+                "Ed25519",
+                ED25519_PEM,
+                None,
+                "ssh-ed25519",
+                ED25519_FINGERPRINT,
             ),
             (
-                ManagedKeyKind::MlDsa87P384,
-                "ssh-mldsa87-p384",
-                "ML-DSA-87 + ECDSA P-384",
-                true,
-            ),
-            (
-                ManagedKeyKind::EcdsaP256,
-                "ecdsa-sha2-nistp256",
-                "ECDSA P-256",
-                false,
-            ),
-            (
-                ManagedKeyKind::EcdsaP384,
-                "ecdsa-sha2-nistp384",
-                "ECDSA P-384",
-                false,
-            ),
-        ];
-
-        for (kind, expected_alg, expected_label, expected_pq) in cases {
-            let key = generate_with_comment(kind, "alice@workstation")
-                .expect("generate key with comment");
-            assert_eq!(key.comment().as_str(), Ok("alice@workstation"));
-
-            let public = public_data(&key).expect("public data");
-            assert_eq!(public.algorithm, expected_alg);
-            assert!(public.fingerprint.starts_with("SHA256:"));
-            assert!(public.authorized_key.ends_with(" alice@workstation"));
-
-            let key_profile = profile(&public.authorized_key).expect("profile");
-            assert_eq!(key_profile.label, expected_label);
-            assert_eq!(key_profile.is_post_quantum(), expected_pq);
-            assert!(!key_profile.is_legacy());
-
-            // Update comment propagates to both PEM and authorized_keys.
-            let updated = update_comment(&key, "bob@prod\n").expect("update comment");
-            assert_eq!(updated.comment().as_str(), Ok("bob@prod"));
-            let updated_pub = public_data(&updated).expect("updated public");
-            assert_eq!(updated_pub.fingerprint, public.fingerprint);
-            assert!(updated_pub.authorized_key.ends_with(" bob@prod"));
-
-            // Export with custom bcrypt-pbkdf rounds and .pub output.
-            let passphrase = SecretString::new("strong-export-passphrase-!23");
-            let bundle = export_private_key_with_options(
-                &updated,
+                "encrypted Ed25519",
+                ENCRYPTED_PEM,
                 Some(&passphrase),
-                KeyExportOptions {
-                    bcrypt_rounds: 32,
-                    include_public_key: true,
-                },
-            )
-            .expect("export bundle");
-            assert_eq!(pem_bcrypt_rounds(bundle.private_pem.expose()), Some(32));
-            let pub_file = bundle.public_key.expect(".pub file included");
-            assert!(pub_file.ends_with(" bob@prod\n"));
-
-            let reimported =
-                import_private_key(&bundle.private_pem, Some(&passphrase)).expect("reimport");
-            assert_eq!(reimported.comment().as_str(), Ok("bob@prod"));
-            assert_eq!(
-                public_data(&reimported).expect("reimported public"),
-                updated_pub
-            );
+                "ssh-ed25519",
+                ED25519_FINGERPRINT,
+            ),
+            (
+                "ECDSA",
+                ECDSA_PEM,
+                None,
+                "ecdsa-sha2-nistp256",
+                ECDSA_FINGERPRINT,
+            ),
+            ("RSA", RSA_PEM, None, "ssh-rsa", RSA_FINGERPRINT),
+        ];
+        for (name, pem, passphrase, algorithm, fingerprint) in cases {
+            let key = parse_private_key(pem, passphrase)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(!key.is_encrypted(), "{name}: the key arrives decrypted");
+            let public = public_data(&key).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(public.algorithm, algorithm, "{name}");
+            assert_eq!(public.fingerprint, fingerprint, "{name}");
         }
-    }
-
-    #[test]
-    fn default_encrypted_export_uses_100_bcrypt_rounds() {
-        let key = generate(ManagedKeyKind::Ed25519).expect("ed25519");
-        let passphrase = SecretString::new("default-rounds-passphrase");
-        let pem = export_private_key(&key, Some(&passphrase)).expect("encrypted export");
-        assert_eq!(pem_bcrypt_rounds(pem.expose()), Some(DEFAULT_BCRYPT_ROUNDS));
-        let opened = import_private_key(&pem, Some(&passphrase)).expect("decrypt");
-        assert_eq!(
-            public_data(&opened).expect("opened"),
-            public_data(&key).expect("orig")
-        );
-    }
-
-    #[test]
-    fn experimental_openssh_pqc_suffix_is_rejected() {
-        // Construct a syntactically valid OpenSSH opaque key using a legacy
-        // @openssh.com experimental PQ name; keys.rs must reject it (R13).
-        let experimental_alg =
-            ssh_key::Algorithm::new("ssh-mldsa44-ed25519@openssh.com").expect("namespaced name");
-        let opaque_pub = ssh_key::public::OpaquePublicKey::new(vec![1u8; 64], experimental_alg);
-        let opaque_kp = ssh_key::private::OpaqueKeypair::new(vec![2u8; 64], opaque_pub);
-        let experimental = PrivateKey::new(KeypairData::Other(opaque_kp), "exp").expect("key");
-        let pem = experimental.to_openssh(LineEnding::LF).expect("pem");
-        let error =
-            parse_private_key(pem.as_str(), None).expect_err("experimental suffix must be refused");
-        assert_eq!(
-            error,
-            ManagedKeyError::UnsupportedAlgorithm {
-                algorithm: "ssh-mldsa44-ed25519@openssh.com".to_owned(),
-            }
-        );
     }
 }

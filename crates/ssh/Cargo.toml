@@ -53,3 +53,9 @@ zeroize = { workspace = true }
 # a session whose events are scripted. It is behind a feature so a release build of
 # the application carries none of it.
 test-support = []
+
+[dev-dependencies]
+# The integration tests use the disposable server harness, and record what they learn
+# the way the application does.
+shellune-ssh = { path = ".", features = ["test-support"] }
+shellune-storage = { path = "../storage" }

@@ -548,147 +548,79 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn wire_lengths_separate_padded_raw_and_compressed_rectangles() {
-        let mut wire = Vec::new();
-        for field in [0u16, 0, 0, 1, 1, 2, 24, 0, 8] {
-            wire.extend(field.to_le_bytes());
-        }
-        wire.extend([1, 2, 3, 0, 4, 5, 6, 0]);
-        for flags in [1, 0x401] {
-            let header = if flags == 1 { 8 } else { 0 };
-            for field in [1u16, 0, 1, 0, 1, 1, 24, flags, 4 + header] {
-                wire.extend(field.to_le_bytes());
+    fn compressed_bitmaps_decode_and_damaged_ones_are_refused() {
+        let run_across_rows = {
+            let mut rows = [0, 0, 0, 255].repeat(9);
+            for row in rows.as_chunks_mut::<12>().0 {
+                row[..4].copy_from_slice(&[1, 2, 3, 255]);
             }
-            if header != 0 {
-                wire.extend([0, 0, 4, 0, 4, 0, 4, 0]);
+            rows[4..8].copy_from_slice(&[255; 4]);
+            rows
+        };
+        let colour_run = {
+            let mut pixels = [9, 8, 7, 255].repeat(6);
+            pixels[8..12].copy_from_slice(&[1, 2, 3, 255]);
+            pixels
+        };
+        type Case<'a> = (&'a str, (u16, u16, u16), &'a [u8], Option<Vec<u8>>);
+        let cases: [Case; 10] = [
+            (
+                "legacy fill",
+                (4, 2, 32),
+                &[0x04, 0x04],
+                Some([0, 0, 0, 255].repeat(8)),
+            ),
+            (
+                "15-bit colour",
+                (1, 1, 15),
+                &[0x61, 0xe0, 0x03],
+                Some(vec![0, 255, 0, 255]),
+            ),
+            (
+                "16-bit colour",
+                (1, 1, 16),
+                &[0x61, 0xe0, 0x07],
+                Some(vec![0, 255, 0, 255]),
+            ),
+            (
+                "background run across rows",
+                (3, 3, 24),
+                &[0x61, 1, 2, 3, 0x06, 0x02],
+                Some(run_across_rows),
+            ),
+            (
+                "colour run across rows",
+                (3, 2, 24),
+                &[0x65, 9, 8, 7, 0x61, 1, 2, 3],
+                None,
+            ),
+            (
+                "planar run length",
+                (2, 1, 32),
+                &[0x10, 0x20, 10, 11, 0x20, 20, 21, 0x20, 30, 31, 0x20, 40, 41],
+                Some(vec![40, 30, 20, 255, 41, 31, 21, 255]),
+            ),
+            ("truncated copy", (4, 2, 32), &[0x84, 1, 2], None),
+            ("truncated plane", (2, 2, 32), &[0x10, 0x20, 1], None),
+            ("unsupported depth", (2, 2, 8), &[0x04], None),
+            ("nothing at all", (2, 2, 24), &[], None),
+        ];
+        let mut wrong = Vec::new();
+        for (name, (width, height, bpp), data, expected) in cases {
+            let decoded = decompress(&bitmap(width, height, bpp, data))
+                .ok()
+                .map(|(pixels, _)| pixels);
+            // The bottom-up picture of this case is only turned over by `pixels`.
+            let (decoded, expected) = if name == "colour run across rows" {
+                let shown = pixels(&bitmap(width, height, bpp, data), width, height).ok();
+                (shown, Some(colour_run.clone()))
+            } else {
+                (decoded, expected)
+            };
+            if decoded != expected {
+                wrong.push(format!("{name}: {decoded:?}, expected {expected:?}"));
             }
-            wire.extend([0x81, 7, 8, 9]);
         }
-        let mut p = Packet(&wire);
-        assert_eq!(
-            pixels(&rect(&mut p).unwrap(), 2, 2).unwrap(),
-            [4, 5, 6, 255, 1, 2, 3, 255]
-        );
-        for _ in 0..2 {
-            assert_eq!(
-                pixels(&rect(&mut p).unwrap(), 2, 2).unwrap(),
-                [7, 8, 9, 255]
-            );
-        }
-        assert!(p.0.is_empty());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_legacy_rle_fill_and_copy_decode() {
-        // Two rows of four black pixels: a fill order per row.
-        let (pixels, used) = decompress(&bitmap(4, 2, 32, &[0x04, 0x04])).unwrap();
-        assert_eq!(used, 2);
-        assert_eq!(pixels, [0, 0, 0, 0xff].repeat(8));
-
-        // One row of four copied pixels, then the same again for the next row.
-        let mut data = vec![0x84];
-        for value in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
-            data.push(value);
-        }
-        data.push(0x84);
-        for value in [13u8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
-            data.push(value);
-        }
-        let (pixels, _) = decompress(&bitmap(4, 2, 32, &data)).unwrap();
-        // The stream's first row is the bitmap's last one.
-        assert_eq!(&pixels[16..20], &[1, 2, 3, 0xff]);
-        assert_eq!(&pixels[0..4], &[13, 14, 15, 0xff]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_planar_rle_stream_decodes_its_four_planes() {
-        // 2x1, four planes in the order the protocol sends them: alpha, red,
-        // green, blue. A single row needs no deltas, so every byte is a value.
-        let mut data = vec![0x10];
-        for plane in [[10u8, 11], [20, 21], [30, 31], [40, 41]] {
-            data.push(0x20); // two literal pixels
-            data.push(plane[0]);
-            data.push(plane[1]);
-        }
-        let (pixels, used) = decompress(&bitmap(2, 1, 32, &data)).unwrap();
-        assert_eq!(used, data.len());
-        assert_eq!(&pixels[0..4], &[40, 30, 20, 0xff]);
-        assert_eq!(&pixels[4..8], &[41, 31, 21, 0xff]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_truncated_stream_is_an_error_not_a_guess() {
-        assert!(decompress(&bitmap(4, 2, 32, &[0x84, 1, 2])).is_err());
-        assert!(decompress(&bitmap(2, 2, 32, &[0x10, 0x20, 1])).is_err());
-        // A depth this client never asks for is refused rather than misread.
-        assert!(decompress(&bitmap(2, 2, 8, &[0x04])).is_err());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn clipped_patches_keep_the_top_left_pixels_from_bottom_up_scanlines() {
-        let raw = [9, 8, 7, 6, 5, 4, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0];
-        let rle = [0x84, 9, 8, 7, 6, 5, 4, 1, 2, 3, 4, 5, 6];
-        for (data, compressed) in [(raw.as_slice(), false), (rle.as_slice(), true)] {
-            let mut patch = bitmap(1, 1, 24, data);
-            patch.bitmaps = (2, 2);
-            patch.x = 639;
-            patch.y = 479;
-            patch.compressed = compressed;
-            assert_eq!(pixels(&patch, 640, 480).unwrap(), [1, 2, 3, 255]);
-            assert!(pixels(&patch, 639, 480).is_err());
-            assert!(pixels(&patch, 640, 479).is_err());
-        }
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn compressed_updates_cover_the_negotiated_color_depths() {
-        for (bpp, green) in [(15, 0x03e0_u16), (16, 0x07e0)] {
-            let [lo, hi] = green.to_le_bytes();
-            let bytes = [0x61, lo, hi]; // one color run
-            assert_eq!(
-                pixels(&bitmap(1, 1, bpp, &bytes), 1, 1).unwrap(),
-                [0, 255, 0, 255]
-            );
-        }
-        for header in [0, 0x20] {
-            let mut planes = vec![header];
-            if header == 0 {
-                planes.extend([255, 255]);
-            }
-            planes.extend([1, 2, 3, 4, 5, 6, 0]); // R, G, B planes and pad
-            assert_eq!(
-                pixels(&bitmap(1, 2, 32, &planes), 1, 2).unwrap(),
-                [6, 4, 2, 255, 5, 3, 1, 255]
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn background_runs_cross_rows_and_insert_one_mix_pixel() {
-        let data = [0x61, 1, 2, 3, 0x06, 0x02];
-        let (decoded, used) = decompress(&bitmap(3, 3, 24, &data)).unwrap();
-        assert_eq!(used, data.len());
-        let mut expected = [0, 0, 0, 255].repeat(9);
-        for row in expected.as_chunks_mut::<12>().0 {
-            row[..4].copy_from_slice(&[1, 2, 3, 255]);
-        }
-        expected[4..8].copy_from_slice(&[255; 4]);
-        assert_eq!(decoded, expected);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_color_run_can_cross_scanlines_and_end_before_the_next_order() {
-        let encoded = [0x65, 9, 8, 7, 0x61, 1, 2, 3];
-        let mut expected = [9, 8, 7, 255].repeat(6);
-        expected[8..12].copy_from_slice(&[1, 2, 3, 255]);
-        assert_eq!(pixels(&bitmap(3, 2, 24, &encoded), 3, 2).unwrap(), expected);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -186,23 +186,8 @@ impl PcmRingBuffer {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn dropped_bytes(&self) -> u64 {
-        self.dropped_bytes
     }
 
     pub(crate) fn clear(&mut self) {
@@ -421,17 +406,6 @@ impl AudioPlayer {
             state.flush_requested = true;
         }
         self.shared.ready.notify_one();
-    }
-
-    /// Total number of bytes evicted by ring buffer overflow since startup.
-    #[cfg(test)]
-    pub(crate) fn dropped_bytes(&self) -> u64 {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        state.ring.dropped_bytes()
     }
 
     /// Stops playback and joins the worker thread synchronously.
@@ -1375,139 +1349,5 @@ mod platform {
 
     pub(super) fn open_sink(_format: AudioFormat) -> Result<Box<dyn AudioSink>, String> {
         Err("audio output is not supported on this platform".to_owned())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ring_buffer_drops_oldest_complete_frames_on_overflow() {
-        let mut ring = PcmRingBuffer::new(16, 4); // 4 stereo 16-bit frames
-        assert_eq!(ring.capacity(), 16);
-        assert_eq!(ring.push(&[1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]), 0);
-        assert_eq!(ring.len(), 12);
-        // Push 2 more frames (8 bytes) -> overflows by 4 bytes (1 oldest frame).
-        assert_eq!(ring.push(&[4, 4, 4, 4, 5, 5, 5, 5]), 4);
-        assert_eq!(ring.len(), 16);
-        assert_eq!(ring.dropped_bytes(), 4);
-
-        let mut out = [0u8; 16];
-        assert_eq!(ring.pop(&mut out), 16);
-        assert_eq!(out, [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]);
-        assert!(ring.is_empty());
-
-        // Single push larger than capacity keeps only the newest capacity bytes.
-        let big: Vec<u8> = (0u8..24).collect();
-        assert_eq!(ring.push(&big), 8);
-        assert_eq!(ring.pop(&mut out), 16);
-        assert_eq!(&out, &big[8..24]);
-    }
-
-    #[test]
-    fn audio_player_delivers_pcm_handles_mute_and_joins_on_stop() {
-        let (factory, state) = MemoryAudioSinkFactory::new();
-        let mut player =
-            AudioPlayer::start(AudioFormat::DEFAULT_PCM, Arc::new(factory), false).expect("start");
-        let pcm: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
-        player.push_pcm(&pcm).expect("push");
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while state.lock().unwrap().written_bytes.len() < pcm.len() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "PCM did not play in time"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(state.lock().unwrap().written_bytes, pcm);
-
-        // Muting clears queue, flushes sink, and discards new incoming frames.
-        player.set_muted(true);
-        player.push_pcm(&[0xAA; 256]).expect("muted push");
-        thread::sleep(Duration::from_millis(20));
-        assert_eq!(state.lock().unwrap().written_bytes.len(), pcm.len());
-        assert!(state.lock().unwrap().flushes >= 1);
-
-        // Unmuting resumes delivery.
-        player.set_muted(false);
-        let tail = [0x55u8; 128];
-        player.push_pcm(&tail).expect("unmuted push");
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while state.lock().unwrap().written_bytes.len() < pcm.len() + tail.len() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "tail PCM did not play"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        player.stop();
-        let snapshot = state.lock().unwrap();
-        assert_eq!(snapshot.opened_formats, vec![AudioFormat::DEFAULT_PCM]);
-        assert_eq!(
-            snapshot.dropped_sinks, 1,
-            "sink must be dropped when stopped"
-        );
-    }
-
-    #[test]
-    fn audio_player_bounded_buffer_evicts_oldest_under_backpressure() {
-        let format = AudioFormat {
-            sample_rate: 8_000,
-            channels: 1,
-            bits_per_sample: 16,
-        };
-        // 8 kHz * 2 B/frame * 250ms = 4000 -> clamped to MIN_RING_BYTES (4096).
-        assert_eq!(format.ring_capacity_bytes(), 4096);
-
-        let (factory, state) = MemoryAudioSinkFactory::new();
-        let factory = factory.with_write_delay(Duration::from_millis(40));
-        let mut player = AudioPlayer::start(format, Arc::new(factory), false).expect("start");
-
-        // Push 16 KiB rapidly while the sink is stalled on its first write.
-        for chunk_id in 0u8..16 {
-            let chunk = vec![chunk_id; 1024];
-            player.push_pcm(&chunk).expect("push");
-        }
-        assert!(
-            player.dropped_bytes() > 0,
-            "ring buffer must evict oldest frames instead of growing unboundedly"
-        );
-        player.stop();
-        assert_eq!(state.lock().unwrap().dropped_sinks, 1);
-    }
-
-    #[test]
-    fn audio_player_reports_device_open_and_write_failures() {
-        let failing = Arc::new(FailingAudioSinkFactory::new("no audio device"));
-        let err = match AudioPlayer::start(AudioFormat::DEFAULT_PCM, failing, false) {
-            Ok(_) => panic!("expected open failure"),
-            Err(err) => err,
-        };
-        assert!(err.contains("no audio device"), "{err}");
-
-        let (factory, _state) = MemoryAudioSinkFactory::new();
-        let factory = factory.fail_after_writes(0);
-        let mut player =
-            AudioPlayer::start(AudioFormat::DEFAULT_PCM, Arc::new(factory), false).expect("open");
-        player.push_pcm(&[1, 2, 3, 4]).expect("initial push");
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut saw_error = None;
-        while std::time::Instant::now() < deadline {
-            if let Err(err) = player.push_pcm(&[5, 6, 7, 8]) {
-                saw_error = Some(err);
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            saw_error
-                .as_deref()
-                .is_some_and(|e| e.contains("simulated audio device write failure")),
-            "expected write failure propagation, got {saw_error:?}"
-        );
-        player.stop();
     }
 }

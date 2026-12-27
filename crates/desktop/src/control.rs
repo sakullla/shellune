@@ -219,7 +219,6 @@ pub(crate) fn publish(
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
     fn a_certificate_decision_or_cancellation_wakes_the_waiter() {
         for accept in [Some(true), Some(false), None] {
             let control = Arc::new(Control::default());

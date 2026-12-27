@@ -6542,9 +6542,7 @@ dependencies = [
  "gpui",
  "image",
  "indexmap",
- "libc",
  "notify-rust",
- "portable-pty",
  "raw-window-handle",
  "serde_json",
  "shellune-ai",
@@ -6641,6 +6639,7 @@ name = "shellune-serial"
 version = "0.9.2"
 dependencies = [
  "libc",
+ "shellune-serial",
  "windows-sys 0.61.2",
 ]
 
@@ -6657,6 +6656,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shellune-core",
+ "shellune-ssh",
+ "shellune-storage",
  "signature",
  "ssh-encoding",
  "ssh-key",

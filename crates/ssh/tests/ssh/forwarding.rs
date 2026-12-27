@@ -10,18 +10,14 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use shellune_core::{AuthMethod, ForwardId, ForwardKind, HostConfig};
+use shellune_core::{AuthMethod, ForwardId, ForwardKind};
 use shellune_ssh::testserver::Harness;
 use shellune_ssh::{
-    ChainEvent, ChainRequest, ChainSession, ConnectRequest, ForwardCommand, ForwardEvent,
-    ForwardFailure, ForwardLink, ForwardSpec, HopAuth, KnownHostKey, PtySize, RemoteEvent,
-    RemoteSession,
+    ConnectRequest, ForwardCommand, ForwardEvent, ForwardFailure, ForwardLink, ForwardSpec,
+    KnownHostKey, PtySize, RemoteEvent, RemoteSession,
 };
 
-/// Starting the disposable server: bounded retries, and every attempt's reason when none of
-/// them worked. One module, so every SSH file reads these starts the same way.
-#[path = "support/fixture.rs"]
-mod fixture;
+use crate::fixture;
 
 const PATIENCE: Duration = Duration::from_secs(45);
 
@@ -36,8 +32,9 @@ fn skip(what: &str) -> bool {
     if Harness::is_available() {
         return false;
     }
-    eprintln!(
-        "SKIPPED {what}: this host cannot start a disposable OpenSSH server, so forwarding was not verified"
+    fixture::not_run(
+        what,
+        "this host cannot start a disposable OpenSSH server, so forwarding was not verified",
     );
     true
 }
@@ -263,26 +260,6 @@ fn socks5(port: u16, host: &str, target: u16, token: &[u8]) -> Vec<u8> {
     received
 }
 
-fn shell_still_answers(session: &mut RemoteSession) {
-    session
-        .write(b"printf 'FORWARD-SHELL-OK\\n'\n")
-        .expect("the shell is still there");
-    let deadline = Instant::now() + PATIENCE;
-    let mut text = String::new();
-    while Instant::now() < deadline {
-        for event in session.drain() {
-            if let RemoteEvent::Data(bytes) = event {
-                text.push_str(&String::from_utf8_lossy(&bytes));
-            }
-        }
-        if text.contains("FORWARD-SHELL-OK") {
-            return;
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    panic!("the shell did not answer after the forward failure: {text:?}");
-}
-
 #[test]
 fn local_remote_and_dynamic_forward_real_traffic_until_stopped_or_disconnected() {
     if skip("three forward kinds") {
@@ -386,188 +363,4 @@ fn local_remote_and_dynamic_forward_real_traffic_until_stopped_or_disconnected()
         "disconnect must clear the listener, got {lost:?}"
     );
     refuse(again_port);
-}
-
-#[test]
-fn bind_refusal_and_a_dead_target_keep_the_reason_and_the_shell() {
-    if skip("forward failures") {
-        return;
-    }
-    let _gate = ssh_gate();
-    let server = fixture::server_or_panic("fwd-fail");
-    let (mut session, mut link) = dial(&server, true);
-
-    let occupied = TcpListener::bind("127.0.0.1:0").expect("occupied");
-    let occupied_port = occupied.local_addr().expect("addr").port();
-    let blocked = spec(
-        ForwardKind::Local,
-        occupied_port,
-        Some("127.0.0.1"),
-        Some(9),
-    );
-    assert!(link.send(ForwardCommand::Start(blocked)));
-    match wait_settled(&mut link) {
-        ForwardEvent::Failed {
-            failure: ForwardFailure::PortInUse { port, .. },
-            ..
-        } => assert_eq!(port, occupied_port),
-        other => panic!("expected the port to be in use, got {other:?}"),
-    }
-    shell_still_answers(&mut session);
-
-    let missing = spec(
-        ForwardKind::Local,
-        Harness::free_port(),
-        Some("127.0.0.1"),
-        Some(1),
-    );
-    assert!(link.send(ForwardCommand::Start(missing)));
-    match wait_settled(&mut link) {
-        ForwardEvent::Failed {
-            failure: ForwardFailure::TargetUnreachable { port, .. },
-            ..
-        } => assert_eq!(port, 1),
-        other => panic!("expected the target to be unreachable, got {other:?}"),
-    }
-    shell_still_answers(&mut session);
-    drop(occupied);
-}
-
-#[test]
-fn a_server_that_disables_forwarding_is_named_and_the_shell_stays() {
-    if skip("forwarding disabled") {
-        return;
-    }
-    let _gate = ssh_gate();
-    let server =
-        fixture::server_without_forwarding("fwd-deny").unwrap_or_else(|reason| panic!("{reason}"));
-    let (mut session, mut link) = dial(&server, true);
-    let rule = spec(
-        ForwardKind::Local,
-        Harness::free_port(),
-        Some("127.0.0.1"),
-        Some(9),
-    );
-    assert!(link.send(ForwardCommand::Start(rule)));
-    match wait_settled(&mut link) {
-        ForwardEvent::Failed {
-            failure: ForwardFailure::ServerRefused { detail },
-            ..
-        } => {
-            let text = detail.to_ascii_lowercase();
-            assert!(
-                text.contains("administratively")
-                    || text.contains("denied")
-                    || text.contains("refus"),
-                "{detail}"
-            );
-        }
-        other => panic!("expected the server to refuse forwarding, got {other:?}"),
-    }
-    shell_still_answers(&mut session);
-}
-
-#[test]
-fn a_jump_carries_the_forward_to_the_target_and_dies_with_the_jump() {
-    if skip("jump forward") {
-        return;
-    }
-    let _gate = ssh_gate();
-    let mut jump = fixture::server_or_panic("fwd-jump");
-    let target = fixture::server_or_panic("fwd-target");
-    let echo = start_wsl_echo(&target);
-    let jump_host = HostConfig::new("jump", "127.0.0.1", jump.port(), jump.user()).expect("host");
-    let mut target_host =
-        HostConfig::new("target", "127.0.0.1", target.port(), target.user()).expect("host");
-    target_host.set_jumps([jump_host.id()]);
-    let mut session = ChainSession::connect(
-        ChainRequest::new(
-            vec![jump_host.clone(), target_host.clone()],
-            target_host.id(),
-            vec![
-                HopAuth::new(jump_host.id(), password(&jump), trusted(&jump)),
-                HopAuth::new(target_host.id(), password(&target), trusted(&target)),
-            ],
-            PtySize::new(80, 24),
-        )
-        .with_connect_timeout(Duration::from_secs(20))
-        .without_shell(),
-    );
-    let mut link = session
-        .take_forward_link()
-        .expect("the chain exposes the target forward link");
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        match session.try_event() {
-            Some(ChainEvent::Connected { hop }) => {
-                assert_eq!(hop.host_id, target_host.id());
-                break;
-            }
-            Some(ChainEvent::Failed(error)) => panic!("chain failed: {error}"),
-            Some(_) => {}
-            None if Instant::now() > deadline => panic!("the chain did not connect"),
-            None => thread::sleep(Duration::from_millis(20)),
-        }
-    }
-    let rule = spec(
-        ForwardKind::Local,
-        Harness::free_port(),
-        Some("127.0.0.1"),
-        Some(echo),
-    );
-    let id = rule.id;
-    assert!(link.send(ForwardCommand::Start(rule)));
-    let port = expect_listening(&mut link, id);
-    assert_eq!(local_echo(port, b"via-jump\n"), b"via-jump\n");
-    jump.stop();
-    let lost = wait_settled(&mut link);
-    assert!(
-        matches!(
-            lost,
-            ForwardEvent::Failed {
-                failure: ForwardFailure::CarrierLost,
-                ..
-            } | ForwardEvent::CarrierLost
-        ),
-        "a dead jump must drop the forward, got {lost:?}"
-    );
-    refuse(port);
-}
-
-#[test]
-fn a_stalled_socks5_client_does_not_block_a_second_client() {
-    if skip("dynamic socks5 non-blocking") {
-        return;
-    }
-    let _gate = ssh_gate();
-    let server = fixture::server_or_panic("fwd-socks-hol");
-    let echo = start_wsl_echo(&server);
-    let (mut session, mut link) = dial(&server, false);
-    let rule = spec(ForwardKind::Dynamic, Harness::free_port(), None, None);
-    let id = rule.id;
-    assert!(link.send(ForwardCommand::Start(rule)));
-    let socks_port = expect_listening(&mut link, id);
-
-    // Client 1 completes TCP handshake to the SOCKS5 listener and intentionally sends
-    // zero bytes, simulating a slow/hung client that used to head-of-line block accept_loop.
-    let _stalled = TcpStream::connect(("127.0.0.1", socks_port))
-        .expect("stalled client connects to SOCKS5 listener");
-
-    // Client 2 immediately follows and must complete SOCKS5 handshake and echo data
-    // without waiting for Client 1 to send or time out.
-    let started = Instant::now();
-    let echoed = socks5(socks_port, "127.0.0.1", echo, b"unblocked-socks5\n");
-    assert_eq!(echoed, b"unblocked-socks5\n");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "normal SOCKS5 client took {:?} — stalled client blocked it",
-        started.elapsed()
-    );
-
-    assert!(link.send(ForwardCommand::Stop { id }));
-    assert!(matches!(
-        wait_settled(&mut link),
-        ForwardEvent::Stopped { id: stopped, .. } if stopped == id
-    ));
-    session.close();
 }

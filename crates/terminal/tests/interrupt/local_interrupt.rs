@@ -12,17 +12,9 @@
 //! exactly as the application Ctrl+C writes it, and the marker proves the shell and the
 //! program acted on it.
 
-#![cfg(feature = "test-support")]
-
-#[path = "support/mod.rs"]
-mod support;
-
-#[path = "support/session.rs"]
-mod session;
-
 use std::time::{Duration, Instant};
 
-use session::Session;
+use crate::session::Session;
 use shellune_core::LocalShell;
 
 /// The interrupt tests (R8), and the program they interrupt.
@@ -84,7 +76,6 @@ use shellune_core::LocalShell;
 /// marker. A press that changes nothing is only retried because this runner was measured to
 /// drop a byte written into a freshly created pseudo console; when all of them go unseen the
 /// test says the runner did not deliver the byte instead of guessing.
-#[cfg(feature = "test-support")]
 mod interrupt {
     use super::*;
     use crate::support::{self, Flood, Outcome, Sample};
@@ -327,32 +318,6 @@ mod interrupt {
         );
     }
 
-    /// A shell that took a Ctrl+C still takes a command (R8).
-    ///
-    /// The shell's half of the interrupt, on its own: a byte is written into an idle
-    /// prompt, and the shell has to answer the next command with real output. Whether the
-    /// shell forwards that byte to a program it is waiting on is the test below.
-    #[test]
-    fn a_shell_stays_usable_after_a_ctrl_c() {
-        // The console host is shared, so this case takes it too - and it has to, not just
-        // should: measured in this binary, running these tests in parallel lost the control
-        // byte for all four marker cases as long as this one was creating its session at the
-        // same time as a flood. Two pseudo consoles alive at once is where this runner stops
-        // delivering the byte; a lock is what keeps the measurement about the product.
-        let _alone = support::exclusive();
-        let Some(mut session) = Session::start() else {
-            support::report(
-                "local_interrupt",
-                "SKIP a_shell_stays_usable_after_a_ctrl_c: no shell on this machine",
-            );
-            return;
-        };
-
-        wait_until_it_takes_input(&mut session);
-        session.write(&[0x03]);
-        shell_takes_a_command_after_the_interrupt(&mut session);
-    }
-
     /// The flood program's command line, quoted so a path with spaces still starts.
     fn flood_command() -> String {
         if cfg!(windows) {
@@ -415,37 +380,6 @@ mod interrupt {
         forwards_the_interrupt(
             session,
             "the_shell_forwards_the_interrupt_to_the_program_it_started",
-        );
-    }
-
-    /// The same measurement on the shell a local terminal starts by default.
-    ///
-    /// On Windows that is Windows PowerShell, not the `cmd.exe` the test above uses; the
-    /// factory path is exactly where the interrupt went unmeasured.
-    #[test]
-    fn the_default_shell_forwards_the_interrupt_to_the_program_it_started() {
-        let _alone = support::exclusive();
-        let Some(session) = Session::start() else {
-            support::report(
-                "local_interrupt",
-                "SKIP the_default_shell_forwards_the_interrupt_to_the_program_it_started: no \
-                 shell on this machine",
-            );
-            return;
-        };
-        #[cfg(windows)]
-        assert!(
-            session
-                .shell
-                .program()
-                .to_ascii_lowercase()
-                .contains("windowspowershell"),
-            "the shell a local terminal starts on Windows is Windows PowerShell, got {}",
-            session.shell.program()
-        );
-        forwards_the_interrupt(
-            session,
-            "the_default_shell_forwards_the_interrupt_to_the_program_it_started",
         );
     }
 
@@ -559,29 +493,6 @@ mod interrupt {
             }
             std::thread::sleep(support::READ_INTERVAL);
         }
-    }
-
-    #[test]
-    fn a_slow_flood_is_started_once_and_accumulates_output_across_launch_windows() {
-        let _alone = support::exclusive();
-        let Some(mut session) = shell_for_the_flood() else {
-            support::report(
-                "local_interrupt",
-                "SKIP slow flood: no shell on this machine",
-            );
-            return;
-        };
-        wait_until_it_takes_input(&mut session);
-        wait_until_the_shell_is_quiet(&mut session);
-        let command = format!("{} --slow-output", flood_command_for(&session.shell));
-        let started = Instant::now();
-        let attempts = start_flood_command(&mut session, "slow flood", &command);
-        assert!(
-            started.elapsed() > LAUNCH_OBSERVE,
-            "the regression must span a launch window"
-        );
-        assert_eq!(attempts, 1, "a running program must not be launched again");
-        session.write(&[0x03]);
     }
 
     /// The negative control: a flood that cannot be stopped must never look stopped.

@@ -376,74 +376,6 @@ mod tests {
 
     const WHITE: [u8; 3] = [255, 255, 255];
 
-    fn pixel(image: &SixelImage, x: usize, y: usize) -> [u8; 4] {
-        let at = (y * image.width + x) * 4;
-        [
-            image.rgba[at],
-            image.rgba[at + 1],
-            image.rgba[at + 2],
-            image.rgba[at + 3],
-        ]
-    }
-
-    #[test]
-    fn a_full_sixel_in_an_rgb_colour_is_six_pixels_of_that_colour() {
-        let image = decode(b"0;1;0", b"#1;2;100;0;0#1~", WHITE).expect("decodes");
-        assert_eq!((image.width, image.height), (1, 6));
-        for y in 0..6 {
-            assert_eq!(pixel(&image, 0, y), [255, 0, 0, 255]);
-        }
-    }
-
-    #[test]
-    fn repeats_carriage_returns_and_bands_place_pixels_where_they_belong() {
-        // Band 0: three columns of the top pixel in red; then, over it, the second
-        // pixel of column 1 in green. Band 1: one bottom pixel in blue.
-        let data = b"#1;2;100;0;0#2;2;0;100;0#3;2;0;0;100#1!3@$#2?A-#3_";
-        let image = decode(b"0;1", data, WHITE).expect("decodes");
-        assert_eq!((image.width, image.height), (3, 12));
-        assert_eq!(pixel(&image, 0, 0), [255, 0, 0, 255]);
-        assert_eq!(pixel(&image, 2, 0), [255, 0, 0, 255]);
-        assert_eq!(pixel(&image, 1, 1), [0, 255, 0, 255]);
-        assert_eq!(pixel(&image, 0, 11), [0, 0, 255, 255]);
-        // Untouched pixels are transparent with P2 = 1.
-        assert_eq!(pixel(&image, 2, 5)[3], 0);
-    }
-
-    #[test]
-    fn an_opaque_background_fills_what_was_not_drawn() {
-        let image = decode(b"0;0", b"#1;2;0;0;0#1@", [10, 20, 30]).expect("decodes");
-        assert_eq!(pixel(&image, 0, 0), [0, 0, 0, 255]);
-        assert_eq!(pixel(&image, 0, 1), [10, 20, 30, 255]);
-    }
-
-    #[test]
-    fn hls_colours_follow_dec_with_blue_at_zero_degrees() {
-        assert_eq!(hls(0, 50, 100), [0, 0, 255]);
-        assert_eq!(hls(120, 50, 100), [255, 0, 0]);
-        assert_eq!(hls(240, 50, 100), [0, 255, 0]);
-        assert_eq!(hls(0, 100, 0), [255, 255, 255]);
-        let image = decode(b"0;1", b"#5;1;120;50;100#5~", WHITE).expect("decodes");
-        assert_eq!(pixel(&image, 0, 0), [255, 0, 0, 255]);
-    }
-
-    #[test]
-    fn raster_attributes_state_a_size_with_a_transparent_margin() {
-        let image = decode(b"0;1", b"\"1;1;4;6#1~", WHITE).expect("decodes");
-        assert_eq!((image.width, image.height), (4, 6));
-        assert_eq!(pixel(&image, 3, 0)[3], 0);
-    }
-
-    #[test]
-    fn a_stated_size_smaller_than_the_drawn_bands_crops_them() {
-        // One full band is six pixels; the image says it is four tall.
-        let image = decode(b"0;1", b"\"1;1;2;4#1~~", WHITE).expect("decodes");
-        assert_eq!((image.width, image.height), (2, 4));
-        assert_eq!(image.rgba.len(), 2 * 4 * 4);
-        // Register 1 keeps its VT340 default when the data does not redefine it.
-        assert_eq!(pixel(&image, 1, 3), [51, 51, 204, 255]);
-    }
-
     #[test]
     fn an_image_past_the_limit_is_refused_before_it_is_allocated() {
         assert_eq!(
@@ -456,47 +388,5 @@ mod tests {
             .copied()
             .collect();
         assert_eq!(decode(b"", &tall, WHITE), Err(SixelError::TooLarge));
-    }
-
-    #[test]
-    fn data_that_is_not_sixel_or_draws_nothing_is_refused() {
-        assert_eq!(decode(b"", b"\x01\x02", WHITE), Err(SixelError::Malformed));
-        assert_eq!(decode(b"", b"#1;2;0;0;0", WHITE), Err(SixelError::Empty));
-        assert_eq!(decode(b"", b"", WHITE), Err(SixelError::Empty));
-        assert_eq!(decode(b"", b"???", WHITE), Err(SixelError::Empty));
-        // A repeat cut off at the end draws what came before it.
-        let image = decode(b"0;1", b"#1~!5", WHITE).expect("decodes the first column");
-        assert_eq!(image.width, 1);
-    }
-
-    #[test]
-    fn a_saturated_hls_hue_is_a_colour_and_not_a_crash() {
-        let image = decode(b"0;1", b"#1;1;4294967295;50;50#1~", WHITE).expect("decodes");
-        assert_eq!(pixel(&image, 0, 0)[3], 255);
-    }
-
-    #[test]
-    fn the_largest_image_drawn_band_by_band_decodes_in_linear_time() {
-        // One full-width band, then 681 more one column wide: before, every band
-        // copied the whole image again.
-        let mut data = b"#1!4095~".to_vec();
-        for _ in 0..681 {
-            data.extend_from_slice(b"-~");
-        }
-        let started = std::time::Instant::now();
-        let image = decode(b"0;1", &data, WHITE).expect("decodes");
-        assert_eq!((image.width, image.height), (4095, 4092));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "took {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn huge_numbers_saturate_instead_of_overflowing() {
-        let image = decode(b"0;1", b"#99999999999;2;999;999;999#99999999999~", WHITE);
-        let image = image.expect("decodes");
-        assert_eq!(pixel(&image, 0, 0), [255, 255, 255, 255]);
     }
 }

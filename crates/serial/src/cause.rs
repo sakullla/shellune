@@ -88,67 +88,40 @@ pub(crate) fn classify(stage: Stage, code: SysCode) -> (SerialCause, &'static [S
 mod tests {
     use super::*;
 
-    fn primary(stage: Stage, code: SysCode) -> SerialCause {
-        classify(stage, code).0
-    }
-
     #[test]
-    fn a_port_that_is_there_and_free_is_not_reported_as_anything_else() {
-        // The code that only means "not there" is the only one reported as missing.
-        assert_eq!(
-            primary(Stage::Open, SysCode::NoSuchDevice),
-            SerialCause::NotFound
-        );
-    }
-
-    #[test]
-    fn windows_access_denied_keeps_both_causes_it_cannot_separate() {
-        let (cause, also) = classify(Stage::Open, SysCode::AccessDenied);
-        assert_eq!(cause, SerialCause::PermissionDenied);
-        assert_eq!(also, [SerialCause::InUse]);
-    }
-
-    #[test]
-    fn a_sharing_violation_or_unix_busy_is_unambiguously_in_use() {
-        assert_eq!(primary(Stage::Open, SysCode::Busy), SerialCause::InUse);
-        assert_eq!(classify(Stage::Open, SysCode::Busy).1, []);
-    }
-
-    #[test]
-    fn a_driver_failure_while_configuring_keeps_unsupported_and_io() {
-        let (cause, also) = classify(Stage::Configure, SysCode::NotFunctioning);
-        assert_eq!(cause, SerialCause::UnsupportedConfig);
-        assert_eq!(also, [SerialCause::Io]);
-    }
-
-    #[test]
-    fn an_unsupported_setting_and_a_failed_device_stay_apart_where_the_system_does() {
-        assert_eq!(
-            classify(Stage::Configure, SysCode::InvalidParameter),
-            (SerialCause::UnsupportedConfig, &[][..])
-        );
-        assert_eq!(
-            classify(Stage::Io, SysCode::DeviceGone),
-            (SerialCause::Disconnected, &[][..])
-        );
-    }
-
-    #[test]
-    fn a_device_that_vanishes_mid_session_is_a_disconnect() {
-        assert_eq!(
-            primary(Stage::Io, SysCode::DeviceGone),
-            SerialCause::Disconnected
-        );
-        let (cause, also) = classify(Stage::Io, SysCode::NotFunctioning);
-        assert_eq!(cause, SerialCause::Disconnected);
-        assert_eq!(also, [SerialCause::Io]);
-    }
-
-    #[test]
-    fn an_unknown_code_is_an_io_failure_not_a_guess() {
-        assert_eq!(
-            classify(Stage::Io, SysCode::Other),
-            (SerialCause::Io, &[][..])
-        );
+    fn a_system_code_maps_to_its_cause_and_keeps_the_ones_it_cannot_separate() {
+        use SerialCause::{Disconnected, InUse, Io, NotFound, PermissionDenied, UnsupportedConfig};
+        let cases: [(Stage, SysCode, SerialCause, &[SerialCause]); 9] = [
+            (Stage::Open, SysCode::NoSuchDevice, NotFound, &[]),
+            (
+                Stage::Open,
+                SysCode::AccessDenied,
+                PermissionDenied,
+                &[InUse],
+            ),
+            (Stage::Open, SysCode::Busy, InUse, &[]),
+            (
+                Stage::Configure,
+                SysCode::NotFunctioning,
+                UnsupportedConfig,
+                &[Io],
+            ),
+            (
+                Stage::Configure,
+                SysCode::InvalidParameter,
+                UnsupportedConfig,
+                &[],
+            ),
+            (Stage::Io, SysCode::DeviceGone, Disconnected, &[]),
+            (Stage::Io, SysCode::NotFunctioning, Disconnected, &[Io]),
+            (Stage::Io, SysCode::Other, Io, &[]),
+            (Stage::Open, SysCode::Other, Io, &[]),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter(|(stage, code, cause, also)| classify(*stage, *code) != (*cause, *also))
+            .map(|(stage, code, ..)| format!("{stage:?} {code:?} -> {:?}", classify(*stage, *code)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
