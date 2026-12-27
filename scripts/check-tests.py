@@ -9,6 +9,10 @@ it carries. An attribute counts when its path ends in "test" ("#[test]",
 Comments and string literals are not source. "#[test]" in a macro body counts once, not
 once per use of the macro. The root "vendor" directory is never read.
 
+Attributes and macros that turn one function into several tests ("#[rstest]",
+"#[test_case(..)]", "quickcheck!") are an error: their tests cannot be counted from the
+source, and they would be a way around the limit. Use a table inside one test.
+
 Usage:
 
     python3 scripts/check-tests.py                      # src, crates and tests, limit 500
@@ -29,7 +33,12 @@ from collections import defaultdict
 from pathlib import Path
 
 LIMIT = 500
-ROOTS = ("src", "crates", "tests")
+ROOTS = ("src", "crates")
+# The application may have no integration tests of its own.
+OPTIONAL_ROOTS = ("tests",)
+GENERATORS = {"rstest", "rstest_parametrize", "test_case", "test_matrix", "parameterized", "parameterized_test",
+              "quickcheck", "wasm_bindgen_test", "dir_test", "test_resources"}
+GENERATOR_MACRO = re.compile(r"\bquickcheck\s*!")
 
 # Everything that can hide or fake an attribute. A lifetime never matches the character
 # literal: it has no closing quote right after one character.
@@ -117,6 +126,8 @@ def names(attribute: str) -> set[str]:
 def count(source: str) -> tuple[int, int]:
     """The number of tests in a source file, and how many of them are ignored."""
     text = strip(source)
+    if GENERATOR_MACRO.search(text):
+        raise CountError("quickcheck! generates tests that cannot be counted; write a #[test] with a table")
     tests = ignored = position = 0
     while attribute := ATTRIBUTE.search(text, position):
         # All attributes in front of one item describe one test.
@@ -131,6 +142,9 @@ def count(source: str) -> tuple[int, int]:
             while position < len(text) and text[position].isspace():
                 position += 1
             attribute = ATTRIBUTE.match(text, position)
+        if generators := sorted(found & GENERATORS):
+            raise CountError(f"#[{generators[0]}] generates tests that cannot be counted; "
+                             "write a #[test] with a table")
         if "test" in found:
             tests += 1
             ignored += "ignore" in found
@@ -164,8 +178,10 @@ def group(file: Path) -> str:
     return file.parent.as_posix()
 
 
-def run(root: Path, paths: list[str], limit: int, per_file: bool) -> int:
+def run(root: Path, paths: list[str] | None, limit: int, per_file: bool) -> int:
     root = root.resolve()
+    if not paths:
+        paths = [*ROOTS, *(name for name in OPTIONAL_ROOTS if (root / name).exists())]
     rows: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     try:
         files = rust_files(root, paths)
@@ -225,9 +241,25 @@ CASES = [
     ("raw identifier", "fn r#type() {}\n#[test]\nfn r#match() {}", 1, 0),
 ]
 
+# Sources that must be refused instead of counted.
+REFUSED = [
+    ("rstest", "#[rstest]\n#[case(1)]\n#[case(2)]\nfn a(#[case] x: u8) {}"),
+    ("rstest with a path", "#[rstest::rstest]\nfn a() {}"),
+    ("test_case", "#[test_case(1; \"one\")]\n#[test_case(2)]\nfn a(x: u8) {}"),
+    ("test_case on a test", "#[test_case::test_case(1)]\n#[tokio::test]\nasync fn a(x: u8) {}"),
+    ("generator in cfg_attr", "#[cfg_attr(unix, test_matrix([1, 2]))]\nfn a(x: u8) {}"),
+    ("quickcheck macro", "quickcheck! { fn a(x: u8) -> bool { true } }"),
+    ("an open attribute", "#[test\nfn a() {}"),
+]
+
 
 def self_test() -> int:
     failures = []
+    for name, source in REFUSED:
+        try:
+            failures.append(f"{name}: expected an error, counted {count(source)}")
+        except CountError:
+            pass
     for name, source, tests, ignored in CASES:
         found = count(source)
         if found != (tests, ignored):
@@ -248,8 +280,8 @@ def self_test() -> int:
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(source, encoding="utf-8")
         for name, paths, limit, expected in [
-            ("at the limit", list(ROOTS), 3, 0),
-            ("above the limit", list(ROOTS), 2, 1),
+            ("at the limit", None, 3, 0),
+            ("above the limit", None, 2, 1),
             ("a path given twice", ["src", "src/app/tests.rs"], 1, 0),
             ("a missing directory", ["src", "gone"], 3, 2),
             ("no test at all", ["empty"], 3, 2),
@@ -258,6 +290,12 @@ def self_test() -> int:
             code = run(root, paths, limit, False)
             if code != expected:
                 failures.append(f"{name}: expected exit code {expected}, got {code}")
+        (root / "tests/ssh.rs").unlink()
+        (root / "tests").rmdir()
+        if run(root, None, 2, False) != 0:
+            failures.append("the application without a tests directory: expected exit code 0")
+        if run(root, ["src", "tests"], 2, False) != 2:
+            failures.append("a tests directory asked for by name: expected exit code 2")
 
     for failure in failures:
         print("self-test: " + failure, file=sys.stderr)
@@ -267,8 +305,9 @@ def self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Count the Rust tests and enforce the limit.")
-    parser.add_argument("paths", nargs="*", default=list(ROOTS),
-                        help="files or directories, relative to the repository (default: src crates tests)")
+    parser.add_argument("paths", nargs="*",
+                        help="files or directories, relative to the repository (default: src, crates and, "
+                             "if it exists, tests)")
     parser.add_argument("--limit", type=int, default=LIMIT, help="the most tests allowed (default: %(default)s)")
     parser.add_argument("--files", action="store_true", help="list every file instead of every directory")
     parser.add_argument("--self-test", action="store_true", help="check the counting rules and exit")

@@ -16,7 +16,8 @@
 # release never exists without its manifest.
 #
 # Release steps: set the version in Cargo.toml, write
-# docs/release/<version>-release-notes.md, merge, then push the tag v<version>. The
+# docs/release/<version>-release-notes.md, merge, wait until the ci workflow has passed
+# for that commit (this workflow builds, it runs no tests), then push the tag v<version>. The
 # version job refuses a tag that does not match Cargo.toml before anything is built.
 name: release
 

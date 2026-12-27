@@ -23,7 +23,8 @@ Nothing is compiled, for preparation or for a timed run, until the 1-minute load
 most half the cores. When that does not happen within --max-wait minutes the script gives
 up, removes what it created and exits with 3. A command that takes longer than
 --max-command minutes is ended. When other processes used more than that many cores during
-a run, the run is recorded as invalid. A median is given only when every run is valid.
+a run, the run is recorded as invalid, and so is a test run in which no test ran. A median
+is given only when every run is valid.
 
 Usage:
 
@@ -89,6 +90,28 @@ def git(repo: Path, *arguments: str) -> str:
     return done.stdout.strip()
 
 
+def processes() -> dict[int, tuple[int, str]]:
+    """The parent and the start time of every process."""
+    done = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True,
+                          env={**os.environ, "LC_ALL": "C"})
+    rows = (line.split(None, 2) for line in done.stdout.splitlines())
+    return {int(pid): (int(parent), started.strip()) for pid, parent, started in rows}
+
+
+def descendants(root: int) -> dict[int, str]:
+    """The processes started below root, in whatever session, with their start times."""
+    table = processes()
+    found: dict[int, str] = {}
+    waiting = [root]
+    while waiting:
+        parent = waiting.pop()
+        for pid, (its_parent, started) in table.items():
+            if its_parent == parent and pid not in found:
+                found[pid] = started
+                waiting.append(pid)
+    return found
+
+
 def other_cpu() -> float | None:
     """The cores used by processes this script did not start."""
     done = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pcpu="], capture_output=True, text=True,
@@ -132,13 +155,29 @@ class Sampler(threading.Thread):
 
 
 def terminate(process: subprocess.Popen) -> None:
-    """End a command and everything left in its process group."""
+    """End a command, its process group, and its descendants that left the group.
+
+    The shells a terminal test starts have a session of their own. They are found through
+    their parents, so they are collected before a parent is ended; the start time keeps a
+    process that got a reused number out of it.
+    """
+    detached: dict[int, str] = {}
     for number in (signal.SIGTERM, signal.SIGKILL):
+        detached |= descendants(process.pid)
+        for pid in list(detached):
+            detached |= descendants(pid)
         try:
             os.killpg(process.pid, number)
         except (ProcessLookupError, PermissionError):
             # macOS answers EPERM, not ESRCH, when the group holds only ended processes.
             pass
+        table = processes()
+        for pid, started in detached.items():
+            if table.get(pid, (0, ""))[1] == started:
+                try:
+                    os.kill(pid, number)
+                except (ProcessLookupError, PermissionError):
+                    pass
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -193,6 +232,14 @@ def cargo_settings() -> dict:
                      if key in ("incremental", "rustflags", "target", "rustc-wrapper")}
             return {"build": build, "profile": config.get("profile", {})}
     return {}
+
+
+def module_filter(file: Path) -> list[str]:
+    """The test filter for a file below src/: its module, or nothing for a crate root."""
+    parts = list(file.with_suffix("").parts)
+    if parts[-1] == "mod" or parts in (["lib"], ["main"]):
+        parts.pop()
+    return ["::".join(parts) + "::"] if parts else []
 
 
 class Commit:
@@ -258,10 +305,9 @@ class Commit:
             manifest = tomllib.loads((package / "Cargo.toml").read_text(encoding="utf-8"))
             name = manifest["package"]["name"]
             library = (package / "src/lib.rs").is_file()
-            module = "::".join(file.relative_to(package / "src").with_suffix("").parts) + "::"
             command = ["test", "-p", name, *(["--lib"] if library else ["--bin", name]),
                        "--all-features", *locked]
-            return file, [*command, "--no-run"], [*command, module]
+            return file, [*command, "--no-run"], [*command, *module_filter(file.relative_to(package / "src"))]
         return None, [], ["build", "--workspace", *locked]
 
     def measure(self, item: str, result: dict, save) -> None:
@@ -318,6 +364,8 @@ class Commit:
         output = self.output.read_text(errors="replace")
         if command[0] == "test":
             run["tests_run"] = sum(map(int, re.findall(r"^running (\d+) tests?$", output, re.M)))
+            if not run["tests_run"]:
+                problems.append("no test ran")
             run["tests_failed"] = sorted(set(re.findall(r"^test (.+) \.\.\. FAILED$", output, re.M)))
         # A failing test is reported, but its run took the full time. Anything else that
         # fails, such as a compiler error, did not do the work being timed.
@@ -459,6 +507,11 @@ def self_test() -> int:
         if not condition:
             failures.append(what)
 
+    for name, expected in [("app/transfers.rs", ["app::transfers::"]), ("transfers.rs", ["transfers::"]),
+                           ("app/files/mod.rs", ["app::files::"]), ("lib.rs", []), ("main.rs", []),
+                           ("app/lib.rs", ["app::lib::"])]:
+        expect(f"the module of src/{name}", module_filter(Path(name)) == expected)
+
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw).resolve()
         repo, work, out = root / "repo", root / "work", root / "out"
@@ -521,6 +574,11 @@ def self_test() -> int:
         expect("a failing test is named and its time kept", code == 0 and all(
             entry["tests_failed"] and entry["valid"] for entry in items["full"]["runs"]))
 
+        code, report = measure(after, "--items", "logic", "--logic-file", "crates/core/src/lib.rs")
+        expect("a run without a test is invalid", code == 1 and all(
+            entry["tests_run"] == 0 and entry["problems"] == ["no test ran"]
+            for entry in report["items"]["logic"]["runs"]) and report["items"]["logic"]["median_seconds"] is None)
+
         busy = subprocess.run(
             [sys.executable, __file__, before, "--repo", str(repo), "--max-load", "-1", "--max-wait", "0.02",
              "--work-dir", str(work), "--out", str(out / "busy")], capture_output=True, text=True, timeout=60)
@@ -552,11 +610,19 @@ def self_test() -> int:
                                     start_new_session=True, stdout=subprocess.PIPE)
         stubborn.stdout.readline()
         terminate(stubborn)
-        # The pipe closes when the last process holding it is gone.
-        reader = threading.Thread(target=stubborn.stdout.read, daemon=True)
-        reader.start()
-        reader.join(10)
-        expect("no process of an ended command survives", not reader.is_alive())
+        # A grandchild in a session of its own, as a terminal test starts its shells.
+        child = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 "print('ready', flush=True); time.sleep(600)")
+        parent = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}], start_new_session=True)"
+        detached = subprocess.Popen([sys.executable, "-c", parent], start_new_session=True, stdout=subprocess.PIPE)
+        detached.stdout.readline()
+        terminate(detached)
+        for name, process in [("group", stubborn), ("own session", detached)]:
+            # The pipe closes when the last process holding it is gone.
+            reader = threading.Thread(target=process.stdout.read, daemon=True)
+            reader.start()
+            reader.join(10)
+            expect(f"no process of an ended command survives ({name})", not reader.is_alive())
 
         code, report = measure(broken, "--items", "window", "clean")
         expect("a commit that does not compile has no median", code == 1 and all(

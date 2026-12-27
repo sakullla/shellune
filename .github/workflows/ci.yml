@@ -1,4 +1,5 @@
-# Formatting, static analysis and the test suite on the three target platforms.
+# Formatting, static analysis and the whole test suite on the three target platforms.
+# scripts/test-changed.py narrows the tests for daily work; this workflow never does.
 #
 # No native library is built before cargo runs: the RDP and VNC clients are part of
 # the shellune-desktop crate and link no third-party protocol library, so a checkout
@@ -18,6 +19,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scripts:
+    name: test count and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # At most 500 tests, counted from the source, so one platform is enough.
+      - name: Test count
+        run: python scripts/check-tests.py --limit 500
+      - name: Script self-tests
+        if: ${{ !cancelled() }}
+        run: |
+          python scripts/check-tests.py --self-test
+          python scripts/test-changed.py --self-test
+          python scripts/capture-ui.py --self-test
+
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -50,17 +69,27 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - id: toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
 
+      # Every step below runs even when an earlier one failed, so a lint never hides a
+      # failing test. Any failure still fails the job.
       - name: Format
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Test
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo test --workspace --all-features
+
+      # Everything above builds with all features; a release is built with the defaults.
+      - name: Check the default features
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo check --workspace

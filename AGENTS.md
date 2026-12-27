@@ -14,6 +14,10 @@ Run commands from the repository root using the toolchain pinned in `rust-toolch
 - `cargo run` launches the desktop application.
 - `cargo fmt --all -- --check` checks formatting. Use `cargo fmt --all` to apply it.
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings` runs the CI lint check.
+- `python3 scripts/test-changed.py` checks and tests what your uncommitted changes affect.
+- `python3 scripts/capture-ui.py --quick` takes screenshots. Add `--no-build` to reuse the last build.
+
+Pass `--all-features` to daily `check`, `clippy`, and `test` commands so they share build output. Releases use the default features, which CI checks once separately.
 
 ## Coding Style
 
@@ -21,9 +25,25 @@ Use four-space indentation and rustfmt. Use `snake_case` for modules and functio
 
 ## Testing
 
-Keep unit tests beside the implementation in `#[cfg(test)]` modules. Use the GPUI test harness for window interactions. Place integration tests in `tests/` or the owning crate’s `tests/` directory. Name files by feature, such as `tests/ssh_forwarding.rs`, and test functions by expected behavior, such as `a_blank_name_falls_back_to_the_program`.
+Keep unit tests beside the implementation in `#[cfg(test)]` modules. Use the GPUI test harness for window interactions. Place integration tests in the owning crate’s `tests/` directory, as a module of an existing test program where possible. Name files by feature, such as `crates/ssh/tests/ssh/forwarding.rs`, and test functions by expected behavior, such as `a_blank_name_falls_back_to_the_program`.
 
-Run `cargo test -p shellune-core` for focused model changes. CI runs `cargo test --workspace --all-features` on Windows, macOS, and Linux. RDP and VNC tests are opt-in. Use `cargo test -p shellune-desktop -- --ignored` for the protocol suite, or `cargo test --test rdp_vnc -- --ignored --nocapture` for configured real endpoints.
+For daily work, test only what a change affects:
+
+- `python3 scripts/test-changed.py --dry-run` shows the affected crates and the commands. Without `--dry-run` it runs them.
+- `python3 scripts/test-changed.py --base main` covers the whole branch.
+- `cargo test -p shellune-core --all-features` tests one crate.
+
+Run the full suite, `cargo test --workspace --all-features`, only before a delivery. CI always runs it on Windows, macOS, and Linux.
+
+The repository holds at most 500 tests, including ignored and platform-specific ones. `python3 scripts/check-tests.py` counts them, and CI fails above the limit. Cover new behavior by extending an existing test, for example with another named case in its table, before adding a new one.
+
+RDP and VNC protocol tests run by default. Only the tests against configured real endpoints are opt-in: `cargo test -p shellune-desktop --all-features --test endpoints -- --ignored --nocapture`. SSH tests that need a real `sshd` print `NOT RUN` when the machine cannot start one. Do not count those as passed.
+
+Before deleting code behind a platform `cfg`, or code that looks unused on your machine, search for its users on the other platforms. To check the Windows code of every crate except the application from another system, install the target with `rustup target add x86_64-pc-windows-gnu --toolchain stable` and a MinGW-w64 C compiler, then run:
+
+`cargo +stable check --target x86_64-pc-windows-gnu --tests --workspace --exclude shellune --all-features`
+
+This compiles without running anything. The application and Linux are checked in CI.
 
 ## Commits and Pull Requests
 

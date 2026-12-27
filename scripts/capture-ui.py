@@ -9,7 +9,8 @@ shot cannot prove.
 
 This script owns the rest of the command:
 
-* it builds the binary with the "ui-capture" feature;
+* it builds the binary with every feature of the workspace, as the checks and tests do,
+  or takes the one that is already built (--no-build, --bin);
 * it passes the filters through (--list, --quick, --theme, --size, --only) and captures
   into a staging directory;
 * a round publishes into a directory of its own: a full run into docs/verification/ui, a
@@ -28,6 +29,7 @@ Usage:
     python scripts/capture-ui.py --list
     python scripts/capture-ui.py --quick
     python scripts/capture-ui.py --only "home-*" --theme dark --size 1120
+    python scripts/capture-ui.py --no-build --quick
     python scripts/capture-ui.py
 
 "--self-test" checks the publishing rules without a window, a GPU or a build.
@@ -55,6 +57,8 @@ STAGING_PREFIX = ".staging-"
 FAILED_PREFIX = ".failed-"
 BACKUP_PREFIX = ".backup-"
 FULL_ROUND = "full"
+BUILD_COMMAND = ["cargo", "build", "--workspace", "--all-features", "--bin", "shellune"]
+CAPTURE_FLAG = b"--ui-capture"
 
 
 class RoundError(Exception):
@@ -129,6 +133,29 @@ def binary_path(root: Path) -> Path:
     return target_directory(root) / "debug" / name
 
 
+def reuse_problem(binary: Path) -> str | None:
+    """Why an existing program cannot take the shots, or None.
+
+    A program built without the capture entry ignores the flag and opens the real
+    application, with the user's own data, so it must not be started at all.
+    """
+    if not binary.is_file():
+        return "no capture binary at " + str(binary)
+    if CAPTURE_FLAG not in binary.read_bytes():
+        return str(binary) + " was built without the ui-capture feature"
+    return None
+
+
+def newer_source(root: Path, binary: Path):
+    """A source file changed after the program was built, or None."""
+    built = binary.stat().st_mtime
+    files = [root / "Cargo.toml", root / "Cargo.lock", root / "build.rs"]
+    for directory in ("src", "crates", "assets", "vendor"):
+        files += (root / directory).rglob("*")
+    return next((path for path in files
+                 if path.is_file() and not path.name.startswith(".") and path.stat().st_mtime > built), None)
+
+
 def build(root: Path) -> Path:
     """Builds the capture entry and returns where cargo put the executable.
 
@@ -136,8 +163,7 @@ def build(root: Path) -> Path:
     moved by a cargo config, and a script that assumed target/debug would then run an
     old binary or none at all.
     """
-    command = ["cargo", "build", "--features", "ui-capture", "--bin", "shellune",
-               "--message-format=json-render-diagnostics"]
+    command = [*BUILD_COMMAND, "--message-format=json-render-diagnostics"]
     print("building: " + " ".join(command[:-1]))
     completed = subprocess.run(command, cwd=root, check=True, stdout=subprocess.PIPE,
                                encoding="utf-8", errors="replace")
@@ -1017,6 +1043,22 @@ def self_test() -> int:
         clean_stale_staging(dest)
         assert not stale.exists(), "stale staging was not cleaned"
         assert (dest / "keep-me.txt").is_file()
+
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        binary = root / "shellune"
+        assert "no capture binary" in reuse_problem(binary)
+        binary.write_bytes(b"\0plain application\0")
+        assert "without the ui-capture feature" in reuse_problem(binary)
+        binary.write_bytes(b"\0--ui-capture\0")
+        assert reuse_problem(binary) is None
+        source = root / "src" / "main.rs"
+        source.parent.mkdir()
+        source.write_text("fn main() {}", encoding="utf-8")
+        os.utime(source, (1, 1))
+        assert newer_source(root, binary) is None
+        os.utime(source, (2 ** 31, 2 ** 31))
+        assert newer_source(root, binary) == source
     print("self-test ok")
     return 0
 
@@ -1042,7 +1084,7 @@ def main(argv) -> int:
     parser.add_argument("--bin", metavar="PATH",
                         help="the capture binary (default: target/debug/shellune)")
     parser.add_argument("--no-build", action="store_true",
-                        help="use the binary as it is, without building")
+                        help="reuse the binary that is already built; warns when a source is newer")
     parser.add_argument("--self-test", action="store_true",
                         help="check the publishing rules without a window or a build")
     arguments = parser.parse_args(argv)
@@ -1075,10 +1117,12 @@ def main(argv) -> int:
         binary = binary_path(root)
     else:
         binary = build(root)
-    if not binary.is_file():
-        print("no capture binary at " + str(binary) + "; build it with "
-              "cargo build --features ui-capture --bin shellune", file=sys.stderr)
+    if problem := reuse_problem(binary):
+        print(problem + "; build it with " + " ".join(BUILD_COMMAND), file=sys.stderr)
         return 2
+    if arguments.no_build and (newer := newer_source(root, binary)):
+        print("warning: " + str(newer.relative_to(root)) + " is newer than " + str(binary)
+              + "; the shots show the older build", file=sys.stderr)
 
     if arguments.list:
         # The tool is a GUI-subsystem program: its stdout is reliable only when it is a

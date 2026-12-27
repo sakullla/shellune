@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Runs Shellune's SSH integration tests against a real OpenSSH server.
 #
-# The tests in tests/ssh_openssh.rs start and stop disposable servers themselves
+# The tests in crates/ssh/tests/ssh/openssh.rs start and stop disposable servers themselves
 # through scripts/ssh-test-server.sh, so this script exists to run them the way a
-# reviewer would: show which OpenSSH is being used, run the file with one test at a
+# reviewer would: show which OpenSSH is being used, run them with one test at a
 # time (so a failure names the case that failed), and stop any server left behind.
 #
 # Requirements:
@@ -21,8 +21,8 @@ echo "== OpenSSH under WSL =="
 MSYS_NO_PATHCONV=1 wsl.exe -d Debian -u root -- /usr/sbin/sshd -V 2>&1 | head -3 || true
 
 echo
-echo "== cargo test --test ssh_openssh =="
-cargo test --test ssh_openssh -- --test-threads=1 --nocapture
+echo "== cargo test -p shellune-ssh --all-features --test ssh openssh:: =="
+cargo test -p shellune-ssh --all-features --test ssh openssh:: -- --test-threads=1 --nocapture
 status=$?
 
 echo
