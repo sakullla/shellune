@@ -108,10 +108,17 @@ pub enum FilesStop {
     /// The column itself: the listing, or the card that says why there is none. The
     /// keyboard arrives here and Page Up/Down turns what it holds.
     Body,
+    /// One command of the row the keyboard is on, counted from its left. The listing
+    /// offers them only while such a row exists, so a hidden command is never a stop.
+    RowAction(usize),
     /// The toolbar's upload entry (the typed local path).
     ToolbarUpload,
-    /// The toolbar's download entry, drawn where there is no listing to pick a row from.
+    /// The toolbar's download entry, drawn where a failed read left no row to pick.
     ToolbarDownload,
+    /// The toolbar's icon that unfolds the filter.
+    FilterToggle,
+    /// The toolbar's "⋯" menu, which holds what the two rows do not draw.
+    More,
     /// The failed read's typed-path upload entry.
     CardUpload,
     /// The failed read's typed-path download entry.

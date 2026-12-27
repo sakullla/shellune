@@ -1,6 +1,9 @@
-//! File workspace with a shared source switch and independent browser columns.
+//! File workspace with a shared command row and independent browser columns.
 mod list;
 mod question;
+pub(super) mod toolbar;
+
+pub(super) use list::RowCommand;
 
 use super::*;
 
@@ -44,17 +47,18 @@ impl ShelluneView {
             panes = panes.child(self.files_panel(id, FileSource::Remote, compact, cx));
         }
 
-        let integrated_tabs = (!in_drawer)
-            .then(|| self.right_dock_integrated_tabs(cx))
-            .flatten();
+        self.files_note_column(id, window, cx);
+        // In the drawer this row is part of the drawer's own header.
         let toolbar = (!in_drawer).then(|| {
+            let tabs = self.right_dock_integrated_tabs(cx);
+            let room = self.files_area_width() - metrics.space(spacing::SNUG) * 2.0;
             components::toolbar(metrics)
                 .when(compact, |el| {
                     el.min_h(metrics.compact_control_height())
                         .py(metrics.space(spacing::HAIRLINE))
                 })
                 .bg(theme::swatch(palette::CHROME))
-                .child(self.files_toolbar_controls(id, cx))
+                .child(self.files_toolbar_controls(id, tabs, room, cx))
         });
         let remote_edit_bar = self.files_remote_edit_bar(id, cx);
 
@@ -83,7 +87,6 @@ impl ShelluneView {
             .min_h_0()
             .overflow_hidden()
             .bg(theme::swatch(palette::CANVAS))
-            .children(integrated_tabs.map(|tabs| components::toolbar(metrics).child(tabs)))
             .children(toolbar)
             .children(remote_edit_bar)
             .children(transfers)
@@ -93,93 +96,6 @@ impl ShelluneView {
             })
             .when(self.files_col_drag.is_some(), |el| {
                 el.child(self.files_col_drag_canvas(cx))
-            })
-    }
-
-    /// The drawer already has a toolbar. Share the exact same source and placement
-    /// controls between that header and the standalone file browser.
-    pub(super) fn files_toolbar_controls(&self, id: SessionId, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let wide = self.files_side_by_side();
-        let shown = self.files.shown(id).unwrap_or(FileSource::Remote);
-        let segment = |selector: &'static str, label: &'static str, source: FileSource| {
-            components::segment(label, !wide && shown == source, metrics)
-                .id(selector)
-                .debug_selector(move || selector.to_owned())
-                .on_click(
-                    cx.listener(move |view, _event, _window, cx| view.files_show(id, source, cx)),
-                )
-        };
-        let switch = components::segmented(metrics)
-            .child(segment(
-                "files.show.local",
-                words.local_source,
-                FileSource::Local,
-            ))
-            .child(segment(
-                "files.show.remote",
-                strings.files_show_remote,
-                FileSource::Remote,
-            ))
-            .child(
-                components::segment(words.dual_source, wide, metrics)
-                    .id("files.layout.toggle")
-                    .debug_selector(|| "files.layout.toggle".to_owned())
-                    .tooltip(components::tooltip(if wide {
-                        words.single_hint
-                    } else {
-                        words.dual_hint
-                    }))
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_files_dual_pane(cx))),
-            );
-        let in_bottom_drawer = self.files_hosted_in_bottom_drawer();
-        let dock_layout_toggle = (!in_bottom_drawer)
-            .then(|| {
-                self.right_dock_layout_toggle_button(crate::app::workbench::DockTool::Files, cx)
-            })
-            .flatten();
-        let narrow_back = (!in_bottom_drawer)
-            .then(|| self.right_dock_back_to_terminal_button(cx))
-            .flatten();
-        let (dock_toggle_icon, dock_toggle_tip) = if in_bottom_drawer {
-            (Icon::SplitRight, words.dock_to_right)
-        } else {
-            (Icon::SplitDown, words.dock_to_bottom)
-        };
-        let dock_placement_toggle = components::icon_only_button(dock_toggle_icon, metrics)
-            .size(metrics.hit_target())
-            .id("files.dock.toggle")
-            .debug_selector(|| "files.dock.toggle".to_owned())
-            .tooltip(components::tooltip(dock_toggle_tip))
-            .on_click(cx.listener(|view, _, _, cx| view.toggle_files_dock_placement(cx)));
-        div()
-            .flex()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .when(!in_bottom_drawer, |row| row.flex_1().min_w_0())
-            .when(in_bottom_drawer, |row| row.flex_none())
-            .debug_selector(|| "files.toolbar".to_owned())
-            .child(switch)
-            .when(!in_bottom_drawer, |row| row.child(div().flex_1()))
-            .child(dock_placement_toggle)
-            .children(dock_layout_toggle)
-            .children(narrow_back)
-            .when(self.files_dock_capable(), |toolbar| {
-                let (key, label, icon) = if self.files_focused() {
-                    ("files.mode.dock", strings.files_mode_dock, Icon::Terminal)
-                } else {
-                    ("files.mode.focus", strings.files_mode_focus, Icon::Focus)
-                };
-                toolbar.child(
-                    components::icon_only_button(icon, metrics)
-                        .size(metrics.hit_target())
-                        .id(key)
-                        .debug_selector(move || key.to_owned())
-                        .tooltip(components::tooltip(label))
-                        .on_click(cx.listener(|view, _, _, cx| view.files_toggle_focus(cx))),
-                )
             })
     }
 
@@ -382,58 +298,6 @@ impl ShelluneView {
         card.child(actions)
     }
 
-    /// The switch that makes the remote column follow the shell's directory (R15).
-    ///
-    /// It is a small icon beside the column's refresh, on the accent tint while it
-    /// follows. What it is doing right now is in its tooltip, after its state: following
-    /// is on and waiting for the shell, following was turned off by browsing by hand, or
-    /// the directory the shell reported could not be read. Each of them is a state the
-    /// user can act on with this same switch, and none of them takes a row of its own
-    /// under the path.
-    fn files_follow_button(&self, id: SessionId, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let on = self.files.follows(id);
-        let note = self.files.follow_note(id);
-        let unreadable = matches!(note, Some(FollowNote::Unreadable { .. }));
-        let (label, variant) = if unreadable {
-            (sftp_ux.follow_pill_unreadable, Variant::Secondary)
-        } else if on {
-            (sftp_ux.follow_pill_following, Variant::Secondary)
-        } else {
-            (sftp_ux.follow_pill_manual, Variant::Ghost)
-        };
-        let tooltip = self.files_follow_tooltip(id);
-        components::icon_label_button_sized(
-            Icon::Follow,
-            label,
-            variant,
-            components::ButtonSize::Compact,
-            metrics,
-        )
-        .h(metrics.hit_target())
-        .when(unreadable, |btn| {
-            btn.border_1()
-                .border_color(theme::swatch(palette::WARNING))
-                .text_color(Tone::Warning.text())
-        })
-        .when(!unreadable && on, |btn| {
-            btn.border_1()
-                .border_color(theme::swatch(palette::ACCENT))
-                .text_color(theme::swatch(palette::ACCENT))
-        })
-        .id("files.follow")
-        .debug_selector(|| "files.follow".to_owned())
-        // The switch is a keyboard stop of the file view, so it draws the ring when
-        // it holds the keys (R4, R15).
-        .track_focus(&self.files_follow_focus)
-        .focus(files_focus_ring)
-        .tooltip(components::tooltip(SharedString::from(tooltip)))
-        .on_click(cx.listener(move |view, _event, _window, cx| {
-            view.files_set_follow(id, !on, cx);
-        }))
-    }
-
     /// What the follow switch's tooltip says: its state, then why the column is not
     /// showing the shell's directory when it is not (R15).
     fn files_follow_tooltip(&self, id: SessionId) -> String {
@@ -463,251 +327,6 @@ impl ShelluneView {
         self.files_follow_tooltip(id)
     }
 
-    /// Keep both identity rows and both tool rows aligned. The browser panes
-    /// can then be scanned across, even when one host name is very long.
-    fn files_source_header(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        browser: &shellune_core::FileBrowser,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let remote = source == FileSource::Remote;
-        let ready = browser.state().listing().is_some();
-        let (title, subtitle) = if remote {
-            (browser.host(), browser.target())
-        } else {
-            (copy::ux().files_this_computer, browser.host())
-        };
-        let inline = self.files_hosted_in_bottom_drawer();
-        let header_id = files_element_id(source, "header");
-        let source_id = files_element_id(source, "source");
-        let host_id = files_element_id(source, "host");
-        let mut identity = div()
-            .flex()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(
-                components::leading_icon(
-                    if remote { Icon::Server } else { Icon::Monitor },
-                    if remote { Tone::Accent } else { Tone::Neutral },
-                    metrics,
-                )
-                .size(if inline {
-                    metrics.hit_target()
-                } else {
-                    metrics.control_height()
-                })
-                .debug_selector(move || source_id.to_string()),
-            )
-            .child(
-                div()
-                    .id(host_id.clone())
-                    .flex()
-                    .when(inline, |row| {
-                        row.items_center().gap(metrics.space(spacing::TIGHT))
-                    })
-                    .when(!inline, |row| row.flex_col())
-                    .flex_1()
-                    .min_w_0()
-                    .tooltip(components::tooltip(SharedString::from(format!(
-                        "{title}\n{subtitle}"
-                    ))))
-                    .child(
-                        div()
-                            .truncate()
-                            .when(inline, |name| name.flex_none().max_w(gpui::relative(0.48)))
-                            .text_size(metrics.body_size())
-                            .font_weight(metrics.title_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(move || host_id.to_string())
-                            .child(SharedString::from(title.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .when(inline, |endpoint| endpoint.flex_1().min_w_0())
-                            .font_family(terminal::monospace_family())
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(SharedString::from(subtitle.to_owned())),
-                    ),
-            );
-        if remote {
-            identity = identity.child(
-                self.icon_text_button(
-                    SharedString::from("files.upload"),
-                    Icon::Upload,
-                    strings.transfers_upload,
-                    Variant::Secondary,
-                    cx,
-                    move |view, cx| view.files_ask_upload(id, cx),
-                )
-                .track_focus(&self.files_toolbar_upload_focus)
-                .focus(files_focus_ring),
-            );
-            if !ready {
-                identity = identity.child(
-                    self.icon_text_button(
-                        SharedString::from("files.download"),
-                        Icon::Download,
-                        strings.transfers_download,
-                        Variant::Secondary,
-                        cx,
-                        move |view, cx| view.files_ask_download(id, None, cx),
-                    )
-                    .track_focus(&self.files_toolbar_download_focus)
-                    .focus(files_focus_ring),
-                );
-            }
-        } else if ready {
-            identity = identity.child(
-                self.icon_text_button(
-                    files_element_id(source, "reveal"),
-                    Icon::FolderOpen,
-                    words.reveal_folder,
-                    Variant::Secondary,
-                    cx,
-                    move |view, cx| view.files_reveal_local(id, None, cx),
-                )
-                .tooltip(components::tooltip(strings.transfers_reveal)),
-            );
-        }
-        let unavailable = remote && self.files_failed_for_want_of_sftp(id);
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .min_w_0()
-            .w_full()
-            .pt(metrics.space(if inline {
-                spacing::TIGHT
-            } else {
-                spacing::SNUG
-            }))
-            .pb(metrics.space(if inline {
-                spacing::HALF
-            } else {
-                spacing::TIGHT
-            }))
-            .px(metrics.space(spacing::SNUG))
-            .gap(metrics.space(if inline {
-                spacing::HALF
-            } else {
-                spacing::TIGHT
-            }))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(move || header_id.to_string())
-            .child(identity)
-            .when(!unavailable, |header| {
-                header.child(self.files_directory_tools(id, source, ready, cx))
-            })
-    }
-
-    fn files_directory_tools(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        ready: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let strings = self.strings();
-        let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-        let ux = copy::ux();
-        let remote = source == FileSource::Remote;
-        let show_hidden = self.files.show_hidden(id, source);
-        let tools_id = files_element_id(source, "tools");
-        let mut tools = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(move || tools_id.to_string())
-            .child(self.row_icon_button(
-                files_element_id(source, "up"),
-                Icon::ArrowUp,
-                strings.files_up,
-                false,
-                cx,
-                move |view, cx| view.files_up(id, source, cx),
-            ))
-            .child(self.row_icon_button(
-                files_element_id(source, "refresh"),
-                Icon::Refresh,
-                strings.files_refresh,
-                false,
-                cx,
-                move |view, cx| view.files_refresh(id, source, cx),
-            ))
-            .when(remote, |row| row.child(self.files_follow_button(id, cx)))
-            .child(div().flex_1())
-            .child(self.row_icon_button(
-                files_element_id(source, "goto"),
-                Icon::FolderOpen,
-                ux.files_go_to_path,
-                false,
-                cx,
-                move |view, cx| view.files_ask_goto(id, source, cx),
-            ));
-        if ready {
-            tools = tools
-                .child(self.row_icon_button(
-                    files_element_id(source, "hidden"),
-                    if show_hidden { Icon::Eye } else { Icon::EyeOff },
-                    if show_hidden {
-                        ux.files_hide_hidden
-                    } else {
-                        ux.files_show_hidden
-                    },
-                    false,
-                    cx,
-                    move |view, cx| {
-                        view.files.toggle_show_hidden(id, source);
-                        view.persist_preferences();
-                        cx.notify();
-                    },
-                ))
-                .when(remote, |row| {
-                    row.child(self.row_icon_button(
-                        files_element_id(source, "cd"),
-                        Icon::Terminal,
-                        words.terminal_here,
-                        false,
-                        cx,
-                        move |view, cx| view.files_cd_in_terminal(id, None, cx),
-                    ))
-                })
-                .child(components::divider_vertical(metrics).mx(metrics.space(spacing::HALF)))
-                .child(self.row_icon_button(
-                    files_element_id(source, "new_file"),
-                    Icon::File,
-                    words.new_file,
-                    false,
-                    cx,
-                    move |view, cx| view.files_new_file(id, source, cx),
-                ))
-                .child(self.row_icon_button(
-                    files_element_id(source, "new"),
-                    Icon::FolderPlus,
-                    strings.files_new,
-                    false,
-                    cx,
-                    move |view, cx| view.files_new(id, source, cx),
-                ));
-        }
-        tools
-    }
-
     fn files_panel(
         &self,
         id: SessionId,
@@ -717,7 +336,6 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let strings = self.strings();
-        let ux = copy::ux();
         let Some(browser) = self.files.browser_in(id, source) else {
             return div().id(files_element_id(source, "panel"));
         };
@@ -761,127 +379,11 @@ impl ShelluneView {
         };
         let showing_search_results = active_search
             .is_some_and(|search| search.phase != crate::app::files::search::Phase::Confirm);
-        let header = self.files_source_header(id, source, browser, cx);
+        let header = self.files_path_bar(id, source, browser, cx);
         let path = browser.path().map(str::to_owned);
         let changing = browser.is_changing();
         let state = browser.state();
-        let shown_path = path
-            .as_deref()
-            .map(|path| display_path(source, path))
-            .unwrap_or_else(|| strings.files_unknown_path.to_owned());
-
-        let path_id = files_element_id(source, "path");
-        // The path, as breadcrumbs that each go back up to that folder: quiet words on
-        // the page rather than a field, the current folder in the primary ink (ADR-7).
-        //
-        // One line, always. A deep path keeps its root and the folders nearest the
-        // current one, and the ancestors between them fold into "…", which opens the
-        // path to edit; every segment is bounded and ends in an ellipsis, and carries
-        // its full path in a tooltip. A path that wrapped - one long folder name broken
-        // over two lines - pushed the listing down and read as two paths (R6, R8).
-        let crumbs = path.as_deref().map(path_crumbs).unwrap_or_default();
-        let mut crumb_row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .min_w_0()
-            .overflow_hidden()
-            .gap(metrics.space(spacing::HALF))
-            .debug_selector({
-                let path_id = path_id.clone();
-                move || path_id.to_string()
-            })
-            .child(self.row_icon_button(
-                files_element_id(source, "bookmarks"),
-                Icon::Star,
-                copy::file_search::for_locale(self.workspace.locale()).bookmarks_hint,
-                false,
-                cx,
-                move |view, cx| view.show_file_bookmarks(id, source, cx),
-            ));
-        let last = crumbs.len().saturating_sub(1);
-        let folded = if crumbs.len() > CRUMBS_SHOWN_WHOLE {
-            1..crumbs.len() - CRUMBS_KEPT_NEAR
-        } else {
-            0..0
-        };
-        for (index, crumb) in crumbs.iter().enumerate() {
-            if folded.contains(&index) {
-                if index == folded.start {
-                    let more_id = files_element_id(source, "crumb.more");
-                    let hidden = crumbs[folded.clone()]
-                        .last()
-                        .map(|crumb| crumb.path.clone())
-                        .unwrap_or_default();
-                    crumb_row = crumb_row.child(components::crumb_separator(metrics)).child(
-                        components::crumb(false, metrics)
-                            .id(more_id.clone())
-                            .debug_selector(move || more_id.to_string())
-                            .tooltip(components::tooltip(SharedString::from(hidden)))
-                            .on_click(cx.listener(move |view, _event, _window, cx| {
-                                view.files_ask_goto(id, source, cx);
-                            }))
-                            .child("…"),
-                    );
-                }
-                continue;
-            }
-            let crumb_path = crumb.path.clone();
-            let label = if index == 0 && source == FileSource::Local {
-                strings.files_local_root.to_owned()
-            } else {
-                crumb.label.clone()
-            };
-            let crumb_id = files_element_id(source, &format!("crumb.{index}"));
-            if index > 0 {
-                crumb_row = crumb_row.child(components::crumb_separator(metrics));
-            }
-            let crumb_tooltip = if index == last {
-                shown_path.clone()
-            } else {
-                crumb.path.clone()
-            };
-            crumb_row = crumb_row.child(
-                components::crumb(index == last, metrics)
-                    .id(crumb_id.clone())
-                    .debug_selector(move || crumb_id.to_string())
-                    .max_w(metrics.scale(CRUMB_ROOM))
-                    // The current folder gives way first when the line is short; the
-                    // ancestors keep their bounded room.
-                    .when(index == last, |crumb| crumb.flex_shrink())
-                    .tooltip(components::tooltip(SharedString::from(crumb_tooltip)))
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_go(id, source, &crumb_path, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(label)),
-                    ),
-            );
-        }
-        if path.is_some() {
-            let copy_path_text = shown_path.clone();
-            crumb_row = crumb_row.child(self.row_icon_button(
-                files_element_id(source, "path.copy"),
-                Icon::Copy,
-                ux.files_copy_path,
-                false,
-                cx,
-                move |view, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path_text.clone()));
-                    view.toast(
-                        Tone::Positive,
-                        copy::ux().toast_path_copied,
-                        Some(copy_path_text.clone()),
-                        cx,
-                    );
-                },
-            ));
-        }
-
+        let filter_shown = self.files_filter_shown(id, source);
         let asking = question.is_some();
         let body: gpui::AnyElement =
             if let Some(search) = active_search.filter(|_| showing_search_results) {
@@ -1009,14 +511,20 @@ impl ShelluneView {
                             .flex_col()
                             .flex_1()
                             .min_h(
-                                metrics.control_height()
-                                    + metrics.compact_control_height()
+                                metrics.compact_control_height()
+                                    + if filter_shown {
+                                        metrics.control_height()
+                                    } else {
+                                        px(0.0)
+                                    }
                                     + files_entry_height(metrics) * 2.0
                                     + metrics.space(spacing::HAIRLINE) * 2.0,
                             )
                             .overflow_hidden()
                             .gap(metrics.space(spacing::HAIRLINE))
-                            .child(self.files_filter_row(id, source, cx))
+                            .when(filter_shown, |column| {
+                                column.child(self.files_filter_row(id, source, cx))
+                            })
                             // The column header stays above the rows it sorts while they turn.
                             .child(self.files_list_header(id, source, cx))
                             .child(listed)
@@ -1140,11 +648,6 @@ impl ShelluneView {
             } else {
                 spacing::SNUG
             }))
-            .when(
-                path.is_some()
-                    && !(source == FileSource::Remote && self.files_failed_for_want_of_sftp(id)),
-                |content| content.child(crumb_row),
-            )
             .children(self.file_bookmarks_popover(id, source, cx))
             .children(active_search.map(|search| self.remote_search_inline_bar(id, search, cx)));
         let show_batch = listing

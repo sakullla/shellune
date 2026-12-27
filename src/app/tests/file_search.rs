@@ -284,7 +284,7 @@ async fn a_rotated_log_warns_without_selecting_its_replacement(cx: &mut TestAppC
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
     let answers = open_files(cx, &view, id);
-    click(cx, "files.search");
+    files_more(cx, "files.menu.search");
     type_into(cx, "files.search.input", "api.log");
     click(cx, "files.search.start");
     answers.reply(
@@ -372,8 +372,8 @@ async fn keyboard_search_keeps_the_filter_on_cancel_and_reveals_a_hidden_match(
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
     let answers = open_files(cx, &view, id);
-    click(cx, "files.hidden");
-    type_into(cx, "files.filter", "note");
+    files_more(cx, "files.menu.hidden");
+    filter_files(cx, "note");
     click(cx, "files.search");
     type_into(cx, "files.search.input", "unrelated");
     cx.simulate_keystrokes("escape");
@@ -430,7 +430,7 @@ async fn remote_search_confirms_before_listing_then_reveals_the_exact_hit(cx: &m
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
     let answers = open_files(cx, &view, id);
-    type_into(cx, "files.filter", "api");
+    filter_files(cx, "api");
     assert_eq!(answers.requests().len(), 1);
     click(cx, "files.search");
     assert_eq!(answers.requests().len(), 1);
@@ -605,7 +605,8 @@ async fn bookmarks_manage_and_navigate_only_on_explicit_open(cx: &mut TestAppCon
     let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
     let id = live_remote(cx, &view);
     let (remote, local) = open_both_sources(cx, &view, id, "/本机 目录", &[]);
-    click(cx, "files.local.bookmarks");
+    click(cx, "files.local.sort.name");
+    files_more(cx, "files.menu.bookmarks");
     click(cx, "bookmarks.add");
     click(cx, "bookmarks.save");
     click(cx, "bookmarks.close");
@@ -614,7 +615,8 @@ async fn bookmarks_manage_and_navigate_only_on_explicit_open(cx: &mut TestAppCon
         "/本机 目录"
     );
     assert_eq!(local.requests().len(), 1);
-    click(cx, "files.bookmarks");
+    click(cx, "files.sort.name");
+    files_more(cx, "files.menu.bookmarks");
     press_key(cx, "enter");
     clear_field(cx, "bookmarks.name", 6);
     press_key(cx, "enter");
@@ -653,7 +655,7 @@ async fn bookmarks_manage_and_navigate_only_on_explicit_open(cx: &mut TestAppCon
     );
     pump_files(cx, &view);
     assert_eq!(remote_path(cx, &view, id).as_deref(), Some("/home/deploy"));
-    click(cx, "files.bookmarks");
+    files_more(cx, "files.menu.bookmarks");
     click(cx, "bookmarks.remove");
     click(cx, "bookmarks.close");
     assert!(Bookmark::load(&dir.path(), &location).unwrap().is_empty());
@@ -666,7 +668,7 @@ async fn bookmarks_manage_and_navigate_only_on_explicit_open(cx: &mut TestAppCon
         if idx == 0 {
             fixture_bookmark(cx, &view, &dir);
         } else {
-            click(cx, "files.bookmarks");
+            files_more(cx, "files.menu.bookmarks");
             click(cx, "bookmarks.open");
         }
         let old = requested(&remote, "/other");
@@ -741,7 +743,7 @@ async fn bookmarks_check_the_saved_endpoint_and_localize_actions(cx: &mut TestAp
     let (view, cx) = hosts_view_at(cx, dir.store(), design_window());
     let id = live_remote(cx, &view);
     let remote = open_files(cx, &view, id);
-    click(cx, "files.bookmarks");
+    files_more(cx, "files.menu.bookmarks");
     let size = design_window();
     cx.simulate_resize(size);
     for (locale, choice) in [
@@ -816,7 +818,7 @@ fn fixture_bookmark(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, dir
         }),
     )
     .unwrap();
-    click(cx, "files.bookmarks");
+    files_more(cx, "files.menu.bookmarks");
     click(cx, "bookmarks.open");
 }
 
@@ -925,7 +927,7 @@ async fn t5_r6_inline_remote_search_streams_above_listing_and_bookmarks_use_path
     let remote = open_files(vcx, &view, id);
 
     // 1. Inline remote search opens above the listing WITHOUT hiding the path bar or showing a modal gate.
-    click(vcx, "files.search");
+    files_more(vcx, "files.menu.search");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(
@@ -973,7 +975,7 @@ async fn t5_r6_inline_remote_search_streams_above_listing_and_bookmarks_use_path
     );
 
     // 2. Bookmarks open as a non-blocking path-bar inline popover (no 580px modal or scrim).
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(
@@ -1014,14 +1016,14 @@ async fn t5_r6_inline_remote_search_streams_above_listing_and_bookmarks_use_path
     pump_files(vcx, &view);
     assert_eq!(remote_path(vcx, &view, id).as_deref(), Some("/home"));
 
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     click(vcx, "bookmarks.row.0");
     remote.reply(requested(&remote, "/home/deploy"), "/home/deploy", &[]);
     pump_files(vcx, &view);
     assert_eq!(remote_path(vcx, &view, id).as_deref(), Some("/home/deploy"));
 
     // 1-click inline row delete.
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     click(vcx, "bookmarks.row.0.remove");
     vcx.run_until_parked();
     assert!(Bookmark::load(&dir.path(), &location).unwrap().is_empty());
@@ -1037,7 +1039,7 @@ async fn t5_a2_p1_bookmarks_popover_never_hijacks_terminal_keys(cx: &mut TestApp
     redraw(vcx);
 
     // 1. Opening bookmarks focuses its own popover FocusHandle so Escape closes it immediately.
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.debug_bounds("bookmarks.popover").is_some());
@@ -1057,7 +1059,7 @@ async fn t5_a2_p1_bookmarks_popover_never_hijacks_terminal_keys(cx: &mut TestApp
 
     // 2. Re-open bookmarks popover, then focus the terminal pane.
     //    Normal typing, Ctrl+C, Ctrl+R, and Escape must reach the terminal unobstructed (R6, R10).
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
@@ -1106,7 +1108,7 @@ async fn t5_a2_p3_multi_tab_inline_search_preserves_per_session_subscriptions(
     redraw(vcx);
 
     // Open inline search in session 1.
-    click(vcx, "files.search");
+    files_more(vcx, "files.menu.search");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.debug_bounds("files.search.panel").is_some());
@@ -1116,7 +1118,7 @@ async fn t5_a2_p3_multi_tab_inline_search_preserves_per_session_subscriptions(
     let _remote2 = open_files(vcx, &view, id2);
     vcx.run_until_parked();
     redraw(vcx);
-    click(vcx, "files.search");
+    files_more(vcx, "files.menu.search");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.debug_bounds("files.search.panel").is_some());
@@ -1155,7 +1157,7 @@ async fn t5_a3_p2_bookmarks_popover_respects_blocking_modals_and_sftp_close(
     // 1. Open path-bar bookmarks popover, then open a blocking modal (Quick Connect).
     //    Escape must dismiss Quick Connect first without letting bookmarks steal Escape
     //    or focus behind the modal scrim.
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
@@ -1195,11 +1197,11 @@ async fn t5_a3_p2_bookmarks_popover_respects_blocking_modals_and_sftp_close(
 
     // 2. Re-open bookmarks, move focus onto SFTP filter field (outside popover),
     //    and press Escape: escape_files_inner_layer dismisses bookmarks without closing SFTP.
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
-    click(vcx, "files.filter");
+    click(vcx, "files.filter.toggle");
     vcx.run_until_parked();
     redraw(vcx);
     press_key(vcx, "escape");
@@ -1215,7 +1217,7 @@ async fn t5_a3_p2_bookmarks_popover_respects_blocking_modals_and_sftp_close(
     );
 
     // 3. Closing SFTP in Right Dock clears any open file_bookmarks state cleanly.
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
@@ -1238,7 +1240,7 @@ async fn t5_a3_p2_bookmarks_popover_respects_blocking_modals_and_sftp_close(
     click(vcx, "files.dock.toggle");
     vcx.run_until_parked();
     redraw(vcx);
-    click(vcx, "files.bookmarks");
+    files_more(vcx, "files.menu.bookmarks");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.update(|_, app| view.read(app).file_bookmarks_open_for_test()));
@@ -1286,6 +1288,7 @@ async fn files_split_aligns_headers_and_selection_keeps_both_first_rows_in_place
     let initial = bounds_of(cx, "files.panel").size.width;
     click(cx, "files.layout.toggle");
     assert!(bounds_of(cx, "files.layout.dual").size.width > initial);
+    click(cx, "files.filter.toggle");
     for (left, name) in [
         ("files.local.header", "files.header"),
         ("files.local.path", "files.path"),
@@ -1616,4 +1619,137 @@ async fn a_drawer_upload_keeps_the_destination_and_submit_action_visible(cx: &mu
     assert!(cx.debug_bounds("files.question").is_none());
     assert!(cx.debug_bounds("files.upload").is_some());
     assert!(cx.debug_bounds("drawer.files.body").is_some());
+}
+
+#[gpui::test]
+async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let _remote = open_files(cx, &view, id);
+    let header = bounds_of(cx, "files.header");
+    let toolbar = bounds_of(cx, "files.toolbar");
+    assert!(toolbar.bottom() <= header.top() + px(0.5));
+    let columns = bounds_of(cx, "files.sort.name");
+    assert!(
+        columns.top() - header.bottom() < px(16.0),
+        "nothing stands between the path row {header:?} and the columns {columns:?}"
+    );
+    for one_click in ["files.upload", "files.up", "files.refresh", "files.follow"] {
+        assert!(cx.debug_bounds(one_click).is_some(), "{one_click}");
+    }
+    assert!(cx.debug_bounds("files.filter").is_none());
+
+    // The shortcut unfolds it, an empty one folds on Escape, and one that hides names
+    // stays until it is cleared.
+    click(cx, "files.row.0");
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("files.filter").is_some());
+    press_key(cx, "escape");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.filter").is_none());
+    assert_eq!(
+        files_stop(cx, &view),
+        Some((FileSource::Remote, FilesStop::Body))
+    );
+    filter_files(cx, "note");
+    click(cx, "files.filter.toggle");
+    assert!(cx.debug_bounds("files.filter").is_some());
+    assert!(cx.debug_bounds("files.filter.count").is_some());
+    press_key(cx, "escape");
+    assert_eq!(column_rows(cx, &view, id, FileSource::Remote).len(), 2);
+    click(cx, "files.filter.toggle");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.filter").is_none());
+    assert!(cx.update(|_, app| view.read(app).files_open_for_test(id)));
+
+    // Commands and boxes are quiet until the pointer or the keyboard is on their row.
+    click(cx, "files.row.0");
+    for hidden in ["files.actions.1.hidden", "files.check.1.hidden"] {
+        assert!(cx.debug_bounds(hidden).is_some(), "{hidden}");
+    }
+    click(cx, "files.row.1");
+    for state in [
+        "files.actions.1.shown",
+        "files.check.1.shown",
+        "files.actions.0.hidden",
+        "files.check.0.hidden",
+    ] {
+        assert!(cx.debug_bounds(state).is_some(), "{state}");
+    }
+    let mut walk = Vec::new();
+    for _ in 0..4 {
+        press_key(cx, "tab");
+        walk.push(files_stop(cx, &view).expect("a stop").1);
+    }
+    assert_eq!(walk, (0..4).map(FilesStop::RowAction).collect::<Vec<_>>());
+    // The last command is delete: Enter asks, and the answer is still the user's.
+    press_key(cx, "enter");
+    assert!(cx.debug_bounds("files.question").is_some());
+    click(cx, "files.question.cancel");
+    click(cx, "files.row.1");
+    let mut walk = Vec::new();
+    for _ in 0..9 {
+        press_key(cx, "tab");
+        walk.push(files_stop(cx, &view).expect("a stop").1);
+    }
+    assert!(
+        !walk.contains(&FilesStop::Filter),
+        "a folded filter is not a stop: {walk:?}"
+    );
+    assert_eq!(
+        walk[4..],
+        [
+            FilesStop::Follow,
+            FilesStop::ToolbarUpload,
+            FilesStop::FilterToggle,
+            FilesStop::More,
+            FilesStop::Close,
+        ]
+    );
+    press_key(cx, "shift-tab");
+    press_key(cx, "enter");
+    assert!(cx.debug_bounds("files.menu").is_some());
+    for command in [
+        "files.menu.new_file",
+        "files.menu.new",
+        "files.menu.goto",
+        "files.menu.bookmarks",
+        "files.menu.search",
+        "files.menu.hidden",
+        "files.menu.copy_path",
+        "files.menu.cd_terminal",
+    ] {
+        assert!(cx.debug_bounds(command).is_some(), "{command}");
+    }
+    press_key(cx, "escape");
+    // One mark brings every box into view.
+    click(cx, "files.mark.0");
+    assert!(cx.debug_bounds("files.check.1.shown").is_some());
+    assert!(cx.debug_bounds("files.mark.all.shown").is_some());
+
+    // Narrowing the dock folds commands into the menu instead of cutting them off.
+    cx.simulate_resize(size(px(1280.0), px(800.0)));
+    for locale in [Locale::English, Locale::Chinese] {
+        for width in [340.0, 400.0, 460.0, 620.0] {
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_files_dock_width_for_test(Some(width), cx);
+                })
+            });
+            redraw(cx);
+            let panel = bounds_of(cx, "files.panel");
+            for control in ["files.upload", "files.filter.toggle", "files.more"] {
+                let control_bounds = bounds_of(cx, control);
+                assert!(
+                    control_bounds.left() >= panel.left()
+                        && control_bounds.right() <= panel.right(),
+                    "{control} at {width} in {locale:?}: {control_bounds:?} in {panel:?}"
+                );
+            }
+        }
+    }
 }

@@ -37,6 +37,7 @@ use shellune_storage::{
 };
 use shellune_terminal::GridSize;
 
+use self::file_browser::RowCommand;
 use self::overlays::{CommandHistoryModal, CustomHighlightsModal};
 use crate::app::actions::{
     CloseActiveTab, CycleTextSize, DismissNotice, FilesDownload, FilesUpload, FocusPaneDown,
@@ -719,18 +720,10 @@ fn files_entry_height(metrics: Metrics) -> gpui::Pixels {
     metrics.hit_target() + px(components::HAIRLINE_WIDTH) * 2.0
 }
 
-/// Width of the file actions shown over a hovered row.
-fn files_actions_width(metrics: Metrics, source: FileSource) -> gpui::Pixels {
-    // A remote file shows download, send back, rename and delete; a local file shows
-    // send, rename and delete. A folder shows only the last two, and keeps the slots
-    // of the wider rows so the columns stay in one place.
-    let slots = match source {
-        FileSource::Remote => 4.0,
-        FileSource::Local => 3.0,
-    };
-    let slot = f32::from(metrics.hit_target());
-    let gap = f32::from(metrics.space(spacing::HALF));
-    px(slot * slots + gap * (slots - 1.0))
+/// Width of a file row's commands.
+fn files_actions_width(metrics: Metrics, commands: usize) -> gpui::Pixels {
+    let slot = metrics.hit_target() + metrics.space(spacing::HALF);
+    slot * commands as f32 - metrics.space(spacing::HALF)
 }
 
 /// A debug id for one file source. The remote column keeps the ids the file view
@@ -1749,6 +1742,7 @@ pub struct ShelluneView {
     /// Each one is a real control the pointer can also press; the handles make them
     /// stops of the window's keyboard order, and their focus style draws the ring that
     /// says which one holds the keys.
+    files_bar: file_browser::toolbar::BarState,
     files_toolbar_upload_focus: FocusHandle,
     files_toolbar_download_focus: FocusHandle,
     files_card_upload_focus: FocusHandle,
@@ -3542,6 +3536,41 @@ impl ShelluneView {
         );
     }
 
+    /// The file view narrowed by a filter with following paused, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_files_filter(&mut self, id: SessionId, text: &str, cx: &mut Context<Self>) {
+        self.files_set_follow(id, false, cx);
+        self.ensure_files_filters(id, cx);
+        if let Some(field) = self.files_filter_fields.get(&(id, FileSource::Remote)) {
+            field
+                .clone()
+                .update(cx, |field, cx| field.set_text(text, cx));
+        }
+        self.files.set_filter(id, FileSource::Remote, text);
+        cx.notify();
+    }
+
+    /// The file view sharing one dock column with the AI chat, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_files_shared_dock(&mut self, cx: &mut Context<Self>) {
+        self.right_dock.open(DockTool::Ai);
+        self.right_dock.preferred_layout =
+            crate::app::workbench::RightDockModePreference::SingleTabbed;
+        self.right_dock.open(DockTool::Files);
+        cx.notify();
+    }
+
+    /// Opens the file toolbar's "⋯" menu, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_open_files_more(
+        &mut self,
+        id: SessionId,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_files_toolbar_menu(id, FileSource::Remote, position, cx);
+    }
+
     /// Opens the menu of the header's shell control, for a capture (R6).
     #[cfg(feature = "ui-capture")]
     pub fn capture_open_shell_menu(&mut self, cx: &mut Context<Self>) {
@@ -4906,6 +4935,7 @@ impl ShelluneView {
             files_remote_list_scroll: UniformListScrollHandle::new(),
             files_delete_scroll: UniformListScrollHandle::new(),
             files_search_scroll: UniformListScrollHandle::new(),
+            files_bar: file_browser::toolbar::BarState::new(cx),
             files_toolbar_upload_focus: cx.focus_handle(),
             files_toolbar_download_focus: cx.focus_handle(),
             files_card_upload_focus: cx.focus_handle(),
@@ -23806,10 +23836,17 @@ impl ShelluneView {
         for source in [FileSource::Remote, FileSource::Local] {
             if let Some(field) = self.files_filter_fields.get(&(id, source)).cloned()
                 && field.read(cx).focus_handle().is_focused(window)
-                && !field.read(cx).text().is_empty()
             {
-                field.update(cx, |f, cx| f.set_text("", cx));
-                self.files.set_filter(id, source, "");
+                if field.read(cx).text().is_empty() {
+                    // An empty filter folds away, and the keyboard returns to the list.
+                    if !self.files_bar.filter_open.remove(&id) {
+                        return false;
+                    }
+                    self.files_panel_focus_pending = Some(source);
+                } else {
+                    field.update(cx, |f, cx| f.set_text("", cx));
+                    self.files.set_filter(id, source, "");
+                }
                 cx.notify();
                 return true;
             }
@@ -24183,17 +24220,43 @@ impl ShelluneView {
         self.file_bookmarks = None;
     }
 
-    /// Whether one column draws its filter row (R14).
-    ///
-    /// A listing is what a filter narrows, so the row exists only while there is one:
-    /// the field that holds its text is created with the view, but a column showing a
-    /// failure card has nothing to filter and no row to put it in.
-    fn files_filter_shown(&self, id: SessionId, source: FileSource) -> bool {
+    /// Whether one column has a listing to filter (R14).
+    fn files_filter_available(&self, id: SessionId, source: FileSource) -> bool {
         self.files_filter_fields.contains_key(&(id, source))
             && self
                 .files
                 .browser_in(id, source)
                 .is_some_and(|browser| browser.state().listing().is_some())
+    }
+
+    /// Whether any column on screen could be filtered once it is read, so the toolbar's
+    /// icon keeps its place while a folder loads.
+    fn files_can_filter(&self, id: SessionId) -> bool {
+        self.files_sources_drawn(id).into_iter().any(|source| {
+            self.files
+                .browser_in(id, source)
+                .is_some_and(|browser| browser.state().failure().is_none())
+        })
+    }
+
+    /// Whether a filter narrows a column on screen.
+    fn files_filter_active(&self, id: SessionId) -> bool {
+        self.files_sources_drawn(id).into_iter().any(|source| {
+            self.files
+                .filter_of(id, source)
+                .is_some_and(|filter| !filter.trim().is_empty())
+        })
+    }
+
+    /// Whether the filters are unfolded: the user opened them, or one of them hides
+    /// names. Both columns unfold together, so their rows stay level (R5).
+    fn files_filter_expanded(&self, id: SessionId) -> bool {
+        self.files_bar.filter_open.contains(&id) || self.files_filter_active(id)
+    }
+
+    /// Whether one column draws its filter row (R14).
+    fn files_filter_shown(&self, id: SessionId, source: FileSource) -> bool {
+        self.files_filter_available(id, source) && self.files_filter_expanded(id)
     }
 
     /// Binds the filter field of each column of one session (R14).
@@ -24240,6 +24303,7 @@ impl ShelluneView {
     fn forget_files_filters(&mut self, id: SessionId) {
         self.files_search_subs.remove(&id);
         self.files_search_inputs.remove(&id);
+        self.files_bar.filter_open.remove(&id);
         self.files_filter_fields
             .retain(|(session, _), _| *session != id);
     }
@@ -28108,7 +28172,7 @@ impl ShelluneView {
             && !modifiers.alt
             && modifiers.shift
             && source == FileSource::Remote
-            && self.files_filter_shown(id, source)
+            && self.files_filter_available(id, source)
         {
             self.prepare_file_search(id, window, cx);
             return true;
@@ -28117,8 +28181,9 @@ impl ShelluneView {
             && (modifiers.control || modifiers.platform)
             && !modifiers.alt
             && !modifiers.shift
-            && self.files_filter_shown(id, source)
+            && self.files_filter_available(id, source)
         {
+            self.files_bar.filter_open.insert(id);
             self.files_focus_stop(source, FilesStop::Filter, window, cx);
             return true;
         }
@@ -28335,17 +28400,6 @@ impl ShelluneView {
         }
     }
 
-    /// Whether the remote column has no listing to pick a row from (R10).
-    ///
-    /// A server without an SFTP subsystem cannot be browsed at all, and a read that has
-    /// not answered yet is no listing either. In both cases the remote path is typed,
-    /// which is why the toolbar offers a download entry of its own there.
-    fn files_without_a_listing(&self, id: SessionId) -> bool {
-        self.files
-            .browser(id)
-            .is_some_and(|browser| browser.state().listing().is_none())
-    }
-
     /// Whether the remote column failed because the server has no SFTP subsystem (R10).
     fn files_failed_for_want_of_sftp(&self, id: SessionId) -> bool {
         self.files
@@ -28382,6 +28436,15 @@ impl ShelluneView {
                 continue;
             }
             stops.push((source, FilesStop::Body));
+            if self.files.search(id).is_none() || source == FileSource::Local {
+                // The commands of the keyboard's row, which that row keeps in view.
+                if let Some((_, kind)) = self.files_cursor_entry(id, source) {
+                    let commands = RowCommand::of(source, kind == FileKind::Directory);
+                    stops.extend(
+                        (0..commands.len()).map(|slot| (source, FilesStop::RowAction(slot))),
+                    );
+                }
+            }
             if source == FileSource::Remote
                 && let Some(search) = self.files.search(id)
             {
@@ -28390,24 +28453,28 @@ impl ShelluneView {
                 }
                 continue;
             }
-            // The filter sits directly under the path, so it comes before the toolbar's
-            // actions in reading order (R14). It is only a stop while a listing is on
-            // screen, because that is the only state in which the field is drawn: a
-            // failed read offers its typed entries instead, and a stop nothing drew
-            // would take the ring nowhere.
+            // The filter is only a stop while it is unfolded over a listing: a stop
+            // nothing drew would take the ring nowhere (R14).
             if self.files_filter_shown(id, source) {
                 stops.push((source, FilesStop::Filter));
             }
             if source == FileSource::Remote {
-                // The follow switch sits beside the column's refresh, before the
-                // toolbar's upload, and the keyboard reaches it in that order (R4, R15).
+                // The follow switch sits beside the column's refresh, before the shared
+                // row's commands, and the keyboard reaches it in that order (R4, R15).
                 if !self.files_failed_for_want_of_sftp(id) {
                     stops.push((source, FilesStop::Follow));
                 }
+            }
+            // The row both columns share follows the last of them.
+            if source == FileSource::Remote || !wide {
                 stops.push((source, FilesStop::ToolbarUpload));
-                if self.files_without_a_listing(id) {
+                if source == FileSource::Remote && self.files_remote_failed(id) {
                     stops.push((source, FilesStop::ToolbarDownload));
                 }
+                if self.files_can_filter(id) {
+                    stops.push((source, FilesStop::FilterToggle));
+                }
+                stops.push((source, FilesStop::More));
             }
             if let Some(dialog) = self
                 .files_dialog
@@ -28482,6 +28549,9 @@ impl ShelluneView {
     ) -> Option<FocusHandle> {
         Some(match stop {
             FilesStop::Body => self.files_panel_focus(source).clone(),
+            FilesStop::RowAction(slot) => self.files_bar.row_focus(source, slot).clone(),
+            FilesStop::FilterToggle => self.files_bar.filter_focus.clone(),
+            FilesStop::More => self.files_bar.more_focus.clone(),
             FilesStop::ToolbarUpload => self.files_toolbar_upload_focus.clone(),
             FilesStop::ToolbarDownload => self.files_toolbar_download_focus.clone(),
             FilesStop::CardUpload => self.files_card_upload_focus.clone(),
@@ -28543,6 +28613,21 @@ impl ShelluneView {
             return;
         };
         window.focus(&handle);
+        // A list draws only the rows in view, so the row whose command takes the keys is
+        // brought there first.
+        if matches!(stop, FilesStop::RowAction(_))
+            && let Some(id) = self.active
+        {
+            let index = self.files.selected(id, source).and_then(|name| {
+                self.files
+                    .rows(id, source)
+                    .iter()
+                    .position(|row| row.name() == name)
+            });
+            if let Some(index) = index {
+                self.files_select_row(id, source, index, cx);
+            }
+        }
         // Reveal the focused control, including its focus ring.
         self.files_reveal(source, stop, window, cx);
         cx.notify();
@@ -28550,8 +28635,7 @@ impl ShelluneView {
 
     /// Where one control of a column was drawn, if the column has drawn it (R4).
     ///
-    /// The toolbar shares the column's own header, which is the first row of the column's
-    /// content. A question's rows are known only from the frame that drew them, because
+    /// The path row is the first row of the column's content. A question's rows are known only from the frame that drew them, because
     /// the height of a row depends on the text, the problems and the choices it carries.
     fn files_row_of(
         &self,
@@ -28562,13 +28646,19 @@ impl ShelluneView {
             // The column itself is what a turn moves: it has no row inside itself, and a
             // listing taller than its own box turns its entries instead.
             FilesStop::Body => None,
-            // The switch back to the terminal is in the session bar above the column, so
-            // no slice of the column can hide it. The transfer strip is its own box.
-            FilesStop::Close | FilesStop::Transfers | FilesStop::Filter => None,
-            // The follow switch sits in the toolbar beside the refresh (R15).
-            FilesStop::Follow | FilesStop::ToolbarUpload | FilesStop::ToolbarDownload => {
-                self.files_panel_scroll(source).bounds_for_item(0)
-            }
+            // The shared row and the session bar are outside the column, so no slice of
+            // it can hide them. The transfer strip is its own box, and a row's commands
+            // are turned to by the listing.
+            FilesStop::Close
+            | FilesStop::Transfers
+            | FilesStop::Filter
+            | FilesStop::FilterToggle
+            | FilesStop::More
+            | FilesStop::RowAction(_)
+            | FilesStop::ToolbarUpload
+            | FilesStop::ToolbarDownload => None,
+            // The follow switch sits in the path row beside the refresh (R15).
+            FilesStop::Follow => self.files_panel_scroll(source).bounds_for_item(0),
             _ => self
                 .files_rows
                 .borrow()
@@ -28619,7 +28709,17 @@ impl ShelluneView {
             // The column itself is what a turn moves, and the way back to the terminal is
             // in the bar above it: neither is a row a turn could bring into the slice.
             // The transfer strip scrolls itself.
-            (FilesStop::Body | FilesStop::Close | FilesStop::Transfers, _) => {}
+            (
+                FilesStop::Body
+                | FilesStop::Close
+                | FilesStop::Transfers
+                | FilesStop::FilterToggle
+                | FilesStop::More
+                | FilesStop::RowAction(_)
+                | FilesStop::ToolbarUpload
+                | FilesStop::ToolbarDownload,
+                _,
+            ) => {}
             (FilesStop::CardUpload | FilesStop::CardDownload, _) => {
                 self.files_panel_scroll(source).scroll_to_bottom();
             }
@@ -28679,7 +28779,20 @@ impl ShelluneView {
     ) {
         match stop {
             FilesStop::Body => {}
-            FilesStop::ToolbarUpload | FilesStop::CardUpload => self.files_ask_upload(id, cx),
+            FilesStop::RowAction(slot) => {
+                if let Some((name, kind)) = self.files_cursor_entry(id, source)
+                    && let Some(command) =
+                        RowCommand::of(source, kind == FileKind::Directory).get(slot)
+                {
+                    // The list keeps the keyboard, unless the command asks something.
+                    self.files_focus_stop(source, FilesStop::Body, window, cx);
+                    self.files_run_row_command(id, source, &name, kind, *command, cx);
+                }
+            }
+            FilesStop::FilterToggle => self.files_toggle_filter(id, window, cx),
+            FilesStop::More => self.files_open_more(id, cx),
+            FilesStop::ToolbarUpload => self.files_bar_upload(id, cx),
+            FilesStop::CardUpload => self.files_ask_upload(id, cx),
             FilesStop::ToolbarDownload | FilesStop::CardDownload => {
                 self.files_ask_download(id, None, cx);
             }

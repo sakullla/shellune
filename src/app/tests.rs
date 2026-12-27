@@ -3826,6 +3826,19 @@ fn type_into(cx: &mut VisualTestContext, selector: &'static str, text: &str) {
     cx.run_until_parked();
 }
 
+/// Runs one command of the file view's "⋯" menu.
+fn files_more(cx: &mut VisualTestContext, command: &str) {
+    click(cx, "files.more");
+    click(cx, command);
+}
+
+/// Unfolds the file view's filter and types into it.
+fn filter_files(cx: &mut VisualTestContext, text: &str) {
+    click(cx, "files.filter.toggle");
+    cx.simulate_input(text);
+    cx.run_until_parked();
+}
+
 /// Empties a field from its end.
 ///
 /// The click that focuses the field also places the caret where it lands, which is
@@ -7691,8 +7704,8 @@ async fn the_file_view_names_its_host_and_shows_the_directory_the_server_listed(
     pump_files(cx, &view);
 
     assert!(
-        cx.debug_bounds("files.host").is_some(),
-        "the host is always named beside the path"
+        cx.debug_bounds("files.host").is_none(),
+        "one column reads its path without a name before it"
     );
     assert!(cx.debug_bounds("files.path").is_some());
     assert!(
@@ -7987,15 +8000,15 @@ fn press_files_focus(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, id
         click(cx, "session.more.files_focus");
     } else {
         let focus = cx
-            .debug_bounds("files.mode.focus")
-            .expect("a docked file view offers focus on the bar");
+            .debug_bounds("files.more")
+            .expect("a docked file view offers its menu on the bar");
         assert_inside_box(
             focus,
             bounds_of(cx, "files.toolbar"),
-            "file layout in file toolbar",
+            "file menu in file toolbar",
         );
         assert!(cx.debug_bounds("files.close").is_some());
-        click(cx, "files.mode.focus");
+        files_more(cx, "files.menu.focus");
     }
     cx.run_until_parked();
     assert!(
@@ -8034,7 +8047,7 @@ async fn sftp_directory_validation_stale_response_and_session_teardown(cx: &mut 
         let id = live_remote(cx, &view);
         let _answers = open_files(cx, &view, id);
 
-        type_into(cx, "files.filter", "no");
+        filter_files(cx, "no");
         assert_eq!(
             cx.update(|_window, app| view
                 .read(app)
@@ -8043,7 +8056,7 @@ async fn sftp_directory_validation_stale_response_and_session_teardown(cx: &mut 
             "what is typed into the filter is the column's filter"
         );
 
-        click(cx, "files.new");
+        files_more(cx, "files.menu.new");
         assert!(
             cx.debug_bounds("files.question").is_some(),
             "the question opens after the filter had the keyboard"
@@ -8063,7 +8076,7 @@ async fn sftp_directory_validation_stale_response_and_session_teardown(cx: &mut 
         let answers = open_files(cx, &view, id);
         let before = answers.requests().len();
 
-        click(cx, "files.new");
+        files_more(cx, "files.menu.new");
         type_into(cx, "files.question.input", "a/b");
         click(cx, "files.question.confirm");
         assert_eq!(
@@ -17167,6 +17180,7 @@ async fn the_file_view_follows_the_directory_the_shell_reports(cx: &mut TestAppC
         cx.debug_bounds("files.follow").is_some(),
         "the switch that says the view follows is on screen"
     );
+    assert!(cx.debug_bounds("files.follow.on").is_some());
     // R4: the switch is a small icon in the column's header, right after its refresh,
     // and nothing about following takes a row of its own under the path.
     let follow = bounds_of(cx, "files.follow");
@@ -17246,6 +17260,10 @@ async fn browsing_by_hand_stops_the_following_and_the_switch_takes_it_back(
     assert_eq!(
         cx.update(|_window, app| view.read(app).files_follow_note(id)),
         Some(crate::app::files::FollowNote::Manual)
+    );
+    assert!(
+        cx.debug_bounds("files.follow.paused").is_some(),
+        "a paused switch is told apart by its shape"
     );
 
     // A later cd must not take the path the user chose.
@@ -29752,7 +29770,7 @@ async fn t4_file_browser_ctrl_f_and_dotfiles_toggle(cx: &mut TestAppContext) {
             .files_row_names_for_test(id, crate::app::files::FileSource::Remote)
     });
     assert_eq!(initial_rows, vec!["docs", ".env", "notes.txt"]);
-    click(cx, "files.hidden");
+    files_more(cx, "files.menu.hidden");
     let hidden_rows = cx.update(|_window, app| {
         view.read(app)
             .files_row_names_for_test(id, crate::app::files::FileSource::Remote)
@@ -29762,7 +29780,7 @@ async fn t4_file_browser_ctrl_f_and_dotfiles_toggle(cx: &mut TestAppContext) {
         vec!["docs", "notes.txt"],
         "hiding dotfiles leaves only docs and notes.txt"
     );
-    click(cx, "files.hidden");
+    files_more(cx, "files.menu.hidden");
     let restored_rows = cx.update(|_window, app| {
         view.read(app)
             .files_row_names_for_test(id, crate::app::files::FileSource::Remote)
@@ -40851,8 +40869,11 @@ async fn t6_sftp_docking_at_760px_persistence_ops_and_terminal_cd(cx: &mut TestA
         });
     });
     vcx.run_until_parked();
-    click(vcx, "files.hidden");
-    click(vcx, "files.local.hidden");
+    files_more(vcx, "files.menu.hidden");
+    // The shared menu acts on the column that last held the keyboard.
+    click(vcx, "files.local.sort.name");
+    files_more(vcx, "files.menu.hidden");
+    click(vcx, "files.row.0");
     let written_prefs = vcx.update(|_window, app| view.read(app).current_preferences_for_test());
     let pref_store = shellune_storage::PreferencesStore::at(dir.path());
     pref_store.save(&written_prefs).expect("save preferences");
@@ -40863,7 +40884,7 @@ async fn t6_sftp_docking_at_760px_persistence_ops_and_terminal_cd(cx: &mut TestA
     assert_eq!(saved_prefs.local_show_hidden, Some(false));
 
     // 5. Create Empty File sends FileOpRequest::CreateEmptyFile and refreshes listing on reply.
-    click(vcx, "files.new_file");
+    files_more(vcx, "files.menu.new_file");
     vcx.simulate_input("touch.txt");
     vcx.run_until_parked();
     click(vcx, "files.question.confirm");
@@ -41021,7 +41042,7 @@ async fn t6_sftp_docking_at_760px_persistence_ops_and_terminal_cd(cx: &mut TestA
     pump_files(vcx, &view);
 
     // 7. Terminal `cd` sends POSIX-quoted command and skips when terminal is in alt-screen.
-    click(vcx, "files.cd");
+    files_more(vcx, "files.menu.cd_terminal");
     let sent = sent_text(vcx, &view, id);
     assert!(
         sent.contains("cd -- '/var/app'\\''s dir'\r"),
@@ -41033,7 +41054,7 @@ async fn t6_sftp_docking_at_760px_persistence_ops_and_terminal_cd(cx: &mut TestA
         pane.update(app, |pane, cx| pane.feed_for_test(b"\x1b[?1049h", cx));
     });
     vcx.run_until_parked();
-    click(vcx, "files.cd");
+    files_more(vcx, "files.menu.cd_terminal");
     let sent_after_alt = sent_text(vcx, &view, id).len();
     assert_eq!(
         sent_after_alt, sent_before_alt,

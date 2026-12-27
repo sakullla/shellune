@@ -9,6 +9,7 @@
 use gpui::prelude::*;
 use gpui::{Context, Div, FocusHandle, KeyDownEvent, Pixels, Point, Window, div};
 
+use super::file_browser::toolbar::SwitchFace;
 use super::{ShelluneView, overlay_layer};
 use crate::app::components;
 use crate::app::copy;
@@ -25,6 +26,9 @@ pub(super) struct FilesMenu {
     /// The item, or `None` for the empty part of the list.
     pub(super) entry: Option<MenuEntry>,
     pub(super) position: Point<Pixels>,
+    /// Whether the toolbar's "⋯" opened it: it then names its column and also offers
+    /// where the files are drawn.
+    pub(super) toolbar: bool,
     /// Index among actionable (non-divider) menu lines currently highlighted by keyboard.
     pub(super) selected: usize,
     /// Focus handle so arrow keys, Enter and Escape drive the open menu.
@@ -39,7 +43,7 @@ pub(super) struct MenuEntry {
 }
 
 /// What a line of the menu does.
-type Action = Box<dyn Fn(&mut ShelluneView, &mut Context<ShelluneView>)>;
+type Action = Box<dyn Fn(&mut ShelluneView, &mut Window, &mut Context<ShelluneView>)>;
 
 /// One line of the menu: what it says, its icon, whether it warns, its selector
 /// and what it does. `None` draws a separator.
@@ -77,11 +81,26 @@ impl ShelluneView {
             source,
             entry,
             position,
+            toolbar: false,
             selected: 0,
             focus: cx.focus_handle(),
         });
         self.files_menu_focus_pending = true;
         cx.notify();
+    }
+
+    /// Opens the toolbar's "⋯" for one column.
+    pub(super) fn open_files_toolbar_menu(
+        &mut self,
+        session: SessionId,
+        source: FileSource,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_files_menu(session, source, None, position, cx);
+        if let Some(menu) = &mut self.files_menu {
+            menu.toolbar = true;
+        }
     }
 
     pub(super) fn close_files_menu(&mut self, cx: &mut Context<Self>) {
@@ -221,7 +240,7 @@ impl ShelluneView {
                         Icon::FolderOpen,
                         false,
                         "files.menu.open",
-                        Box::new(move |view, cx| view.files_enter(id, source, &open, cx)),
+                        Box::new(move |view, _window, cx| view.files_enter(id, source, &open, cx)),
                     )));
                     let across = name.clone();
                     match source {
@@ -232,7 +251,7 @@ impl ShelluneView {
                                 Icon::ChevronLeft,
                                 false,
                                 "files.menu.to_local",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     let _ = view.files_transfer_folder_named(
                                         id,
                                         FileSource::Remote,
@@ -246,7 +265,7 @@ impl ShelluneView {
                                 Icon::Download,
                                 false,
                                 "files.menu.download",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_ask_download_folder(id, &download, cx)
                                 }),
                             )));
@@ -262,7 +281,7 @@ impl ShelluneView {
                                 Icon::Terminal,
                                 false,
                                 "files.menu.cd_terminal",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_cd_to_entry(id, &cd_name, cx);
                                 }),
                             )));
@@ -273,7 +292,7 @@ impl ShelluneView {
                                 Icon::Terminal,
                                 false,
                                 "files.menu.send_path_terminal",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_send_entry_path_to_terminal(id, &send_name, cx);
                                 }),
                             )));
@@ -285,7 +304,7 @@ impl ShelluneView {
                                 Icon::Upload,
                                 false,
                                 "files.menu.to_remote",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     let _ = view.files_transfer_folder_named(
                                         id,
                                         FileSource::Local,
@@ -299,7 +318,7 @@ impl ShelluneView {
                                 Icon::FolderOpen,
                                 false,
                                 "files.menu.reveal",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_reveal_local(id, Some(&reveal_name), cx);
                                 }),
                             )));
@@ -316,7 +335,7 @@ impl ShelluneView {
                                 Icon::Eye,
                                 false,
                                 "files.menu.view",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_open_remote_preview(id, &view_name, cx);
                                 }),
                             )));
@@ -330,7 +349,7 @@ impl ShelluneView {
                                 Icon::Pencil,
                                 false,
                                 "files.menu.edit_external",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_open_remote_external_edit(id, &edit_name, cx);
                                 }),
                             )));
@@ -340,7 +359,7 @@ impl ShelluneView {
                                 Icon::ChevronLeft,
                                 false,
                                 "files.menu.to_local",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     let _ = view.files_transfer_named(
                                         id,
                                         FileSource::Remote,
@@ -354,7 +373,7 @@ impl ShelluneView {
                                 Icon::Download,
                                 false,
                                 "files.menu.download",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_ask_download(id, Some(&download), cx)
                                 }),
                             )));
@@ -365,7 +384,7 @@ impl ShelluneView {
                                 Icon::Terminal,
                                 false,
                                 "files.menu.send_path_terminal",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_send_entry_path_to_terminal(id, &send_name, cx);
                                 }),
                             )));
@@ -378,7 +397,7 @@ impl ShelluneView {
                                     Icon::Sparkle,
                                     false,
                                     "files.menu.attach_ai",
-                                    Box::new(move |view, cx| {
+                                    Box::new(move |view, _window, cx| {
                                         view.files_attach_entry_to_ai(
                                             id,
                                             FileSource::Remote,
@@ -397,7 +416,7 @@ impl ShelluneView {
                                 Icon::Eye,
                                 false,
                                 "files.menu.view",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_open_local_preview(id, &view_name, cx);
                                 }),
                             )));
@@ -411,7 +430,7 @@ impl ShelluneView {
                                 Icon::Pencil,
                                 false,
                                 "files.menu.edit_external",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_open_local_external_edit(id, &edit_name, cx);
                                 }),
                             )));
@@ -421,7 +440,7 @@ impl ShelluneView {
                                 Icon::Upload,
                                 false,
                                 "files.menu.to_remote",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     let _ = view.files_transfer_named(
                                         id,
                                         FileSource::Local,
@@ -435,7 +454,7 @@ impl ShelluneView {
                                 Icon::FolderOpen,
                                 false,
                                 "files.menu.reveal",
-                                Box::new(move |view, cx| {
+                                Box::new(move |view, _window, cx| {
                                     view.files_reveal_local(id, Some(&reveal_name), cx);
                                 }),
                             )));
@@ -448,7 +467,7 @@ impl ShelluneView {
                                     Icon::Sparkle,
                                     false,
                                     "files.menu.attach_ai",
-                                    Box::new(move |view, cx| {
+                                    Box::new(move |view, _window, cx| {
                                         view.files_attach_entry_to_ai(
                                             id,
                                             FileSource::Local,
@@ -468,7 +487,9 @@ impl ShelluneView {
                     Icon::Pencil,
                     false,
                     "files.menu.rename",
-                    Box::new(move |view, cx| view.files_ask_rename(id, source, &rename, cx)),
+                    Box::new(move |view, _window, cx| {
+                        view.files_ask_rename(id, source, &rename, cx)
+                    }),
                 )));
                 if source == FileSource::Remote {
                     let chmod = name.clone();
@@ -477,7 +498,9 @@ impl ShelluneView {
                         Icon::Lock,
                         false,
                         "files.menu.chmod",
-                        Box::new(move |view, cx| view.files_ask_chmod(id, source, &chmod, cx)),
+                        Box::new(move |view, _window, cx| {
+                            view.files_ask_chmod(id, source, &chmod, cx)
+                        }),
                     )));
                 }
                 let copied = name.clone();
@@ -486,7 +509,9 @@ impl ShelluneView {
                     Icon::Copy,
                     false,
                     "files.menu.copy_path",
-                    Box::new(move |view, cx| view.copy_files_path(id, source, Some(&copied), cx)),
+                    Box::new(move |view, _window, cx| {
+                        view.copy_files_path(id, source, Some(&copied), cx)
+                    }),
                 )));
                 lines.push(None);
                 // A row the user marked is part of a batch, and deleting it must cover
@@ -499,7 +524,9 @@ impl ShelluneView {
                         Icon::Trash,
                         true,
                         "files.menu.delete",
-                        Box::new(move |view, cx| view.files_ask_delete_marked(id, source, cx)),
+                        Box::new(move |view, _window, cx| {
+                            view.files_ask_delete_marked(id, source, cx)
+                        }),
                     )));
                 } else {
                     lines.push(Some((
@@ -507,82 +534,275 @@ impl ShelluneView {
                         Icon::Trash,
                         true,
                         "files.menu.delete",
-                        Box::new(move |view, cx| {
+                        Box::new(move |view, _window, cx| {
                             view.files_ask_delete(id, source, &name, kind, cx)
                         }),
                     )));
                 }
             }
-            None => {
-                let zh = self.workspace.locale() == crate::app::copy::Locale::Chinese;
-                lines.push(Some((
-                    if zh { "新建文件" } else { "New File" },
-                    Icon::File,
-                    false,
-                    "files.menu.new_file",
-                    Box::new(move |view, cx| view.files_new_file(id, source, cx)),
-                )));
-                lines.push(Some((
-                    strings.files_new,
-                    Icon::FolderPlus,
-                    false,
-                    "files.menu.new",
-                    Box::new(move |view, cx| view.files_new(id, source, cx)),
-                )));
-                if source == FileSource::Remote {
-                    lines.push(Some((
-                        if zh {
-                            "在终端中 cd 至当前目录"
-                        } else {
-                            "cd here in Terminal"
-                        },
-                        Icon::Terminal,
-                        false,
-                        "files.menu.cd_terminal",
-                        Box::new(move |view, cx| view.files_cd_in_terminal(id, None, cx)),
-                    )));
-                    let sftp_ux = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
-                    lines.push(Some((
-                        sftp_ux.menu_send_path_terminal,
-                        Icon::Terminal,
-                        false,
-                        "files.menu.send_path_terminal",
-                        Box::new(move |view, cx| view.files_send_path_to_terminal(id, None, cx)),
-                    )));
-                    lines.push(Some((
-                        strings.transfers_upload,
-                        Icon::Upload,
-                        false,
-                        "files.menu.upload",
-                        Box::new(move |view, cx| view.files_ask_upload(id, cx)),
-                    )));
-                } else {
-                    lines.push(Some((
-                        strings.transfers_reveal,
-                        Icon::FolderOpen,
-                        false,
-                        "files.menu.reveal",
-                        Box::new(move |view, cx| view.files_reveal_local(id, None, cx)),
-                    )));
-                }
-                lines.push(Some((
-                    strings.files_refresh,
-                    Icon::Refresh,
-                    false,
-                    "files.menu.refresh",
-                    Box::new(move |view, cx| view.files_refresh(id, source, cx)),
-                )));
-                lines.push(None);
-                lines.push(Some((
-                    ux.files_copy_path,
-                    Icon::Copy,
-                    false,
-                    "files.menu.copy_path",
-                    Box::new(move |view, cx| view.copy_files_path(id, source, None, cx)),
-                )));
-            }
+            None => self.files_folder_lines(menu, &mut lines),
         }
         lines
+    }
+
+    /// What can be done in the folder on screen. The empty part of a list and the
+    /// toolbar's "⋯" share it; "⋯" adds what the toolbar had no room for.
+    fn files_folder_lines(&self, menu: &FilesMenu, lines: &mut Vec<Line>) {
+        let strings = self.strings();
+        let ux = copy::ux();
+        let locale = self.workspace.locale();
+        let zh = locale == crate::app::copy::Locale::Chinese;
+        let words = copy::sftp_ux::sftp_ux_for(locale);
+        let search = copy::file_search::for_locale(locale);
+        let id = menu.session;
+        let source = menu.source;
+        let remote = source == FileSource::Remote;
+        let unavailable = remote && self.files_failed_for_want_of_sftp(id);
+        let listed = self
+            .files
+            .browser_in(id, source)
+            .is_some_and(|browser| browser.state().listing().is_some());
+        let push = |lines: &mut Vec<Line>, label, icon, selector, action: Action| {
+            lines.push(Some((label, icon, false, selector, action)));
+        };
+        if listed {
+            push(
+                lines,
+                words.new_file,
+                Icon::File,
+                "files.menu.new_file",
+                Box::new(move |view, _window, cx| view.files_new_file(id, source, cx)),
+            );
+            push(
+                lines,
+                strings.files_new,
+                Icon::FolderPlus,
+                "files.menu.new",
+                Box::new(move |view, _window, cx| view.files_new(id, source, cx)),
+            );
+        }
+        // The toolbar already draws upload, refresh, and a failed column's download.
+        if remote && !menu.toolbar {
+            push(
+                lines,
+                strings.transfers_upload,
+                Icon::Upload,
+                "files.menu.upload",
+                Box::new(move |view, _window, cx| view.files_ask_upload(id, cx)),
+            );
+        }
+        if !lines.is_empty() {
+            lines.push(None);
+        }
+        if !unavailable {
+            push(
+                lines,
+                ux.files_go_to_path,
+                Icon::ArrowRight,
+                "files.menu.goto",
+                Box::new(move |view, _window, cx| view.files_ask_goto(id, source, cx)),
+            );
+            push(
+                lines,
+                search.bookmarks_hint,
+                Icon::Star,
+                "files.menu.bookmarks",
+                Box::new(move |view, _window, cx| view.show_file_bookmarks(id, source, cx)),
+            );
+        }
+        if listed {
+            if remote {
+                push(
+                    lines,
+                    search.title,
+                    Icon::Search,
+                    "files.menu.search",
+                    Box::new(move |view, window, cx| view.prepare_file_search(id, window, cx)),
+                );
+            }
+            let hidden_shown = self.files.show_hidden(id, source);
+            push(
+                lines,
+                if hidden_shown {
+                    ux.files_hide_hidden
+                } else {
+                    ux.files_show_hidden
+                },
+                if hidden_shown {
+                    Icon::EyeOff
+                } else {
+                    Icon::Eye
+                },
+                "files.menu.hidden",
+                Box::new(move |view, _window, cx| {
+                    view.files.toggle_show_hidden(id, source);
+                    view.persist_preferences();
+                    cx.notify();
+                }),
+            );
+            if !self.files.rows(id, source).is_empty() {
+                push(
+                    lines,
+                    strings.files_mark_all,
+                    Icon::Check,
+                    "files.menu.mark_all",
+                    Box::new(move |view, _window, cx| {
+                        view.files.mark_all(id, source, true);
+                        cx.notify();
+                    }),
+                );
+            }
+        }
+        if !menu.toolbar {
+            push(
+                lines,
+                strings.files_refresh,
+                Icon::Refresh,
+                "files.menu.refresh",
+                Box::new(move |view, _window, cx| view.files_refresh(id, source, cx)),
+            );
+        }
+        if listed {
+            lines.push(None);
+            push(
+                lines,
+                ux.files_copy_path,
+                Icon::Copy,
+                "files.menu.copy_path",
+                Box::new(move |view, _window, cx| view.copy_files_path(id, source, None, cx)),
+            );
+            if remote {
+                push(
+                    lines,
+                    if zh {
+                        "在终端中 cd 至当前目录"
+                    } else {
+                        "cd here in Terminal"
+                    },
+                    Icon::Terminal,
+                    "files.menu.cd_terminal",
+                    Box::new(move |view, _window, cx| view.files_cd_in_terminal(id, None, cx)),
+                );
+                push(
+                    lines,
+                    words.menu_send_path_terminal,
+                    Icon::Terminal,
+                    "files.menu.send_path_terminal",
+                    Box::new(move |view, _window, cx| {
+                        view.files_send_path_to_terminal(id, None, cx);
+                    }),
+                );
+            } else {
+                push(
+                    lines,
+                    strings.transfers_reveal,
+                    Icon::FolderOpen,
+                    "files.menu.reveal",
+                    Box::new(move |view, _window, cx| view.files_reveal_local(id, None, cx)),
+                );
+            }
+        }
+        if menu.toolbar {
+            self.files_layout_lines(id, lines);
+        }
+    }
+
+    /// Where the files are drawn, as far as the toolbar does not already offer it.
+    fn files_layout_lines(&self, id: SessionId, lines: &mut Vec<Line>) {
+        let strings = self.strings();
+        let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
+        let fit = self.files_bar.fit.get();
+        let mut layout: Vec<(&'static str, Icon, &'static str, Action)> = Vec::new();
+        if fit.switch == SwitchFace::Toggle {
+            layout.push(if self.files_side_by_side() {
+                (
+                    words.single_hint,
+                    Icon::Folder,
+                    "files.menu.single",
+                    Box::new(|view, _window, cx| view.toggle_files_dual_pane(cx)),
+                )
+            } else {
+                (
+                    words.dual_hint,
+                    Icon::SplitRight,
+                    "files.menu.dual",
+                    Box::new(|view, _window, cx| view.toggle_files_dual_pane(cx)),
+                )
+            });
+        }
+        if fit.dock_folded {
+            let (label, icon) = if self.files_hosted_in_bottom_drawer() {
+                (words.dock_to_right, Icon::SplitRight)
+            } else {
+                (words.dock_to_bottom, Icon::SplitDown)
+            };
+            layout.push((
+                label,
+                icon,
+                "files.menu.dock",
+                Box::new(|view, _window, cx| view.toggle_files_dock_placement(cx)),
+            ));
+        }
+        if fit.layout_folded {
+            layout.push((
+                words.dock_layout,
+                Icon::Layers,
+                "files.menu.dock_layout",
+                Box::new(|view, _window, cx| {
+                    let available = (view.viewport_width - view.workbench_left_inline_width())
+                        .max(gpui::px(0.0));
+                    let metrics = view.metrics();
+                    view.right_dock
+                        .cycle_layout(available, view.viewport_height, metrics);
+                    cx.notify();
+                }),
+            ));
+        }
+        if self.files_dock_capable() {
+            let (label, icon) = if self.files_focused() {
+                (strings.files_mode_dock, Icon::Terminal)
+            } else {
+                (strings.files_mode_focus, Icon::Focus)
+            };
+            layout.push((
+                label,
+                icon,
+                "files.menu.focus",
+                Box::new(|view, _window, cx| view.files_toggle_focus(cx)),
+            ));
+        }
+        if fit.close_folded {
+            layout.push((
+                words.close_panel,
+                Icon::Close,
+                "files.menu.close",
+                Box::new(move |view, window, cx| view.files_bar_close(id, window, cx)),
+            ));
+        }
+        if !layout.is_empty() {
+            if !lines.is_empty() {
+                lines.push(None);
+            }
+            lines.extend(layout.into_iter().map(|(label, icon, selector, action)| {
+                Some((label, icon, false, selector, action))
+            }));
+        }
+    }
+
+    /// Runs a line of the menu. The column takes the keyboard back first, so an action
+    /// that opens a field or gives the keys to the terminal has the last word.
+    fn run_files_menu_line(
+        &mut self,
+        source: FileSource,
+        action: &Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_menu = None;
+        self.files_menu_focus_pending = false;
+        window.focus(self.files_panel_focus(source));
+        action(self, window, cx);
+        cx.notify();
     }
 
     pub(super) fn files_menu_key(
@@ -648,14 +868,7 @@ impl ShelluneView {
             "enter" | "space" if !modifiers.modified() => {
                 let index = menu.selected.min(count - 1);
                 let source = menu.source;
-                self.files_menu = None;
-                self.files_menu_focus_pending = false;
-                actions[index](self, cx);
-                if self.files_dialog.is_none() {
-                    let focus = self.files_panel_focus(source).clone();
-                    window.focus(&focus);
-                }
-                cx.notify();
+                self.run_files_menu_line(source, &actions[index], window, cx);
                 true
             }
             "escape" => {
@@ -695,6 +908,25 @@ impl ShelluneView {
                     cx.stop_propagation();
                 }
             }));
+        // With both columns on screen the shared "⋯" says which one it acts on.
+        if menu.toolbar
+            && self.files_side_by_side()
+            && let Some(browser) = self.files.browser_in(menu.session, menu.source)
+        {
+            let name = match menu.source {
+                FileSource::Local => copy::ux().files_this_computer.to_owned(),
+                FileSource::Remote => browser.host().to_owned(),
+            };
+            list = list.child(
+                div()
+                    .debug_selector(|| "files.menu.source".to_owned())
+                    .px(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::HAIRLINE))
+                    .truncate()
+                    .child(components::section_label(name, metrics)),
+            );
+        }
+        let source = menu.source;
         let mut action_index = 0usize;
         for line in lines {
             let Some((label, icon, danger, selector, action)) = line else {
@@ -718,11 +950,8 @@ impl ShelluneView {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_menu = None;
-                        view.files_menu_focus_pending = false;
-                        action(view, cx);
-                        cx.notify();
+                    .on_click(cx.listener(move |view, _event, window, cx| {
+                        view.run_files_menu_line(source, &action, window, cx);
                     })),
             );
         }

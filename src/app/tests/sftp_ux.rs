@@ -1799,7 +1799,7 @@ async fn t5_a2_p1_bottom_drawer_sftp_pref_restore_remote_jump_and_escape_layerin
 
     // 3. Pressing Escape inside bottom-drawer inline remote search dismisses inline search first
     //    WITHOUT closing the bottom drawer or SFTP.
-    click(vcx, "files.search");
+    files_more(vcx, "files.menu.search");
     vcx.run_until_parked();
     redraw(vcx);
     assert!(

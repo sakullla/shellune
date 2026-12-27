@@ -6501,6 +6501,37 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: empty_files_ready,
     },
     Scenario {
+        id: "files-filter",
+        title: "文件 · 筛选与暂停跟随",
+        category: Category::Terminal,
+        fixture: "one simulated remote session answered from fixture listings, with a filter typed by the build",
+        evidence: "shows an active filter, its count and the paused follow switch; no server was read",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            let id = view.active_session().ok_or("missing file session")?;
+            view.capture_files_filter(id, "部署", cx);
+            Ok(())
+        },
+        ready: files_ready,
+    },
+    Scenario {
+        id: "files-shared-dock",
+        title: "文件 · 与 AI 共用停靠列",
+        category: Category::Terminal,
+        fixture: "one simulated remote session answered from fixture listings beside an idle AI panel",
+        evidence: "shows the dock's tool names inside the file toolbar; no server or model was contacted",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            view.capture_files_shared_dock(cx);
+            Ok(())
+        },
+        ready: files_ready,
+    },
+    Scenario {
         id: "files-drawer",
         title: "文件 · 底部目录",
         category: Category::Terminal,
@@ -8495,6 +8526,26 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_hosts,
         install: show_host_menu,
         ready: host_menu_ready,
+    },
+    Scenario {
+        id: "menu-files-more",
+        title: "菜单 · 文件工具栏更多",
+        category: Category::Overlay,
+        fixture: "one simulated remote session answered from fixture listings, with the toolbar menu opened by the build",
+        evidence: "shows the commands the two rows above the list leave to the menu; none of them ran",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            let id = view.active_session().ok_or("missing file session")?;
+            view.capture_open_files_more(
+                id,
+                gpui::point(gpui::px(FILES_MENU_AT.0), gpui::px(FILES_MENU_AT.1)),
+                cx,
+            );
+            Ok(())
+        },
+        ready: files_menu_ready,
     },
     Scenario {
         id: "menu-files",

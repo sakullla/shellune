@@ -1,7 +1,90 @@
 //! Virtual directory listing, sorting, selection and row actions.
 use super::*;
 
+/// The hover group of the column header, which reveals its "select all".
+const HEADER_GROUP: &str = "files-list-header";
+/// The most commands one row has.
+pub(super) const ROW_COMMANDS_MAX: usize = 4;
+
+/// A command drawn on a row. The row's menu offers every one of them as well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app::view) enum RowCommand {
+    Download,
+    ToLocal,
+    ToRemote,
+    Rename,
+    Delete,
+}
+
+impl RowCommand {
+    /// The commands of a row, left to right. Only a file has content to copy; a folder
+    /// button would promise a transfer the connection cannot do.
+    pub(in crate::app::view) fn of(source: FileSource, folder: bool) -> &'static [Self] {
+        match (source, folder) {
+            (_, true) => &[Self::Rename, Self::Delete],
+            (FileSource::Remote, false) => {
+                &[Self::Download, Self::ToLocal, Self::Rename, Self::Delete]
+            }
+            (FileSource::Local, false) => &[Self::ToRemote, Self::Rename, Self::Delete],
+        }
+    }
+}
+
 impl ShelluneView {
+    /// The entry the keyboard is on, while the list draws it.
+    pub(in crate::app::view) fn files_cursor_entry(
+        &self,
+        id: SessionId,
+        source: FileSource,
+    ) -> Option<(String, FileKind)> {
+        let name = self.files.selected(id, source)?;
+        self.files
+            .rows(id, source)
+            .iter()
+            .find(|entry| entry.name() == name)
+            .map(|entry| (name.to_owned(), entry.kind()))
+    }
+
+    /// Runs one command of a row, from the pointer or the keyboard.
+    pub(in crate::app::view) fn files_run_row_command(
+        &mut self,
+        id: SessionId,
+        source: FileSource,
+        name: &str,
+        kind: FileKind,
+        command: RowCommand,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            RowCommand::Download => self.files_ask_download(id, Some(name), cx),
+            RowCommand::ToLocal | RowCommand::ToRemote => {
+                // The reason a refused copy could not start is stated beside the list.
+                let _ = self.files_transfer_named(id, source, name, cx);
+            }
+            RowCommand::Rename => self.files_ask_rename(id, source, name, cx),
+            RowCommand::Delete => self.files_ask_delete(id, source, name, kind, cx),
+        }
+    }
+
+    /// How much of a name its row's commands reach. They float over the row's end, where
+    /// a press meant for the name never lands, and the size and time they stand on are in
+    /// the row's tooltip.
+    fn files_name_covered(&self, source: FileSource, commands: gpui::Pixels) -> gpui::Pixels {
+        let metrics = self.metrics();
+        let widths = &self.files_column_widths;
+        let mut metadata = metrics.space(spacing::SNUG);
+        for (shown, width) in [
+            (true, widths.size),
+            (self.files_modified_shown(), widths.modified),
+            (self.files_permissions_shown(source), widths.permissions),
+        ] {
+            if shown {
+                metadata += metrics.scale(width) + metrics.space(spacing::TIGHT);
+            }
+        }
+        (metrics.space(spacing::NARROW) + commands - metadata).max(px(0.0))
+    }
+
     pub(super) fn files_empty_list(
         &self,
         id: SessionId,
@@ -168,6 +251,7 @@ impl ShelluneView {
         // and padding) and the exact same column widths and gaps, with column resize
         // handles positioned out-of-flow on the left edge of each resizable column (R4).
         div()
+            .group(HEADER_GROUP)
             .flex()
             .flex_none()
             .items_center()
@@ -179,7 +263,15 @@ impl ShelluneView {
             .text_size(metrics.caption_size())
             .font_weight(metrics.medium_weight())
             .text_color(theme::swatch(palette::TEXT_MUTED))
-            .child(self.files_mark_all_button(id, source, cx))
+            .child(components::RevealedActions::new(
+                files_element_id(source, "mark.all"),
+                HEADER_GROUP,
+                components::Attention {
+                    selected: !self.files.marked(id, source).is_empty(),
+                    ..components::Attention::default()
+                },
+                self.files_mark_all_button(id, source, cx),
+            ))
             .child(self.files_sort_cell(id, source, SortKey::Name, cx))
             .when(self.files_permissions_shown(source), |header| {
                 header.child(
@@ -686,10 +778,6 @@ impl ShelluneView {
         let kind = entry.kind();
         let openable = entry.is_directory();
         let select_name = name.to_owned();
-        let rename = name.to_owned();
-        let delete = name.to_owned();
-        let download = name.to_owned();
-        let transfer_name = name.to_owned();
         let prefix = match source {
             FileSource::Remote => "files",
             FileSource::Local => "files.local",
@@ -724,10 +812,24 @@ impl ShelluneView {
         // A dotfile is listed like any other entry, but quieter: in a home directory
         // they are most of the rows and rarely what a reader came for.
         let hidden = name.starts_with('.');
+        let selected = self.files.selected(id, source) == Some(name);
+        // The mark is what a batch acts on, so it is drawn on the row itself and its box
+        // is a target of its own: a click there changes the mark and nothing else (R14).
+        let marks = self.files.marked(id, source);
+        let marked = marks.contains(name);
+        let commands = RowCommand::of(source, openable);
+        let actions_width = files_actions_width(metrics, commands.len());
+        let covered = self.files_name_covered(source, actions_width);
         let mut entry_row = div()
             .id(SharedString::from(entry_selector.clone()))
             .debug_selector(move || entry_selector.clone())
-            .tooltip(components::tooltip(SharedString::from(name.to_owned())))
+            .tooltip(components::tooltip(SharedString::from(
+                [name, &modified_text, &size_text]
+                    .into_iter()
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )))
             .flex()
             .flex_1()
             .min_w_0()
@@ -750,6 +852,9 @@ impl ShelluneView {
                     .min_w_0()
                     .items_center()
                     .gap(metrics.space(spacing::HAIRLINE))
+                    // The keyboard's row keeps its commands in view, so its name ends
+                    // before them rather than under them.
+                    .when(selected || marked, |cell| cell.pr(covered))
                     .child(
                         div()
                             .min_w_0()
@@ -852,84 +957,7 @@ impl ShelluneView {
             );
         }
 
-        let mut actions = div()
-            .absolute()
-            .right(metrics.space(spacing::NARROW))
-            .top_0()
-            .bottom_0()
-            .rounded(metrics.radius_small())
-            .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::CANVAS))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_end()
-            .w(files_actions_width(metrics, source))
-            .gap(metrics.space(spacing::HALF));
-        // Only a file has content to copy; a folder button would promise a transfer
-        // the connection cannot do. Dragging a file does the same.
-        if !openable {
-            if source == FileSource::Remote {
-                actions = actions
-                    .child(self.files_action(
-                        SharedString::from(format!("files.download.{index}")),
-                        Icon::Download,
-                        strings.transfers_download,
-                        false,
-                        cx,
-                        move |view, cx| view.files_ask_download(id, Some(&download), cx),
-                    ))
-                    .child(self.files_action(
-                        SharedString::from(format!("files.to_local.{index}")),
-                        Icon::ChevronLeft,
-                        strings.files_to_local,
-                        false,
-                        cx,
-                        move |view, cx| {
-                            let _ = view.files_transfer_named(
-                                id,
-                                FileSource::Remote,
-                                &transfer_name,
-                                cx,
-                            );
-                        },
-                    ));
-            } else {
-                actions = actions.child(self.files_action(
-                    SharedString::from(format!("files.local.to_remote.{index}")),
-                    Icon::ChevronRight,
-                    strings.files_to_remote,
-                    false,
-                    cx,
-                    move |view, cx| {
-                        let _ =
-                            view.files_transfer_named(id, FileSource::Local, &transfer_name, cx);
-                    },
-                ));
-            }
-        }
-        actions = actions
-            .child(self.files_action(
-                SharedString::from(format!("{prefix}.rename.{index}")),
-                Icon::Pencil,
-                strings.files_rename,
-                false,
-                cx,
-                move |view, cx| view.files_ask_rename(id, source, &rename, cx),
-            ))
-            .child(self.files_action(
-                SharedString::from(format!("{prefix}.delete.{index}")),
-                Icon::Trash,
-                strings.files_delete,
-                true,
-                cx,
-                move |view, cx| view.files_ask_delete(id, source, &delete, kind, cx),
-            ));
-
         let row_selector = format!("{prefix}.row.{index}");
-        let selected = self.files.selected(id, source) == Some(name);
-        // The mark is what a batch acts on, so it is drawn on the row itself and its box
-        // is a target of its own: a click there changes the mark and nothing else (R14).
-        let marked = self.files.is_marked(id, source, name);
         let mark_id = format!("{prefix}.mark.{index}");
         let mark_label = if marked {
             ux.files_unmark_row
@@ -963,12 +991,70 @@ impl ShelluneView {
                     cx.notify();
                 }),
             );
-        // Float the actions over the metadata while the pointer is on the
-        // row. The name and size columns retain their full width at rest.
-        let row_group = SharedString::from(format!("{prefix}.group.{index}"));
-        let actions = actions
-            .opacity(0.0)
-            .group_hover(row_group.clone(), |style| style.opacity(1.0));
+        let attention = components::Attention {
+            selected: marked,
+            cursor: selected,
+            menu_open: self.files_menu.as_ref().is_some_and(|menu| {
+                menu.session == id
+                    && menu.source == source
+                    && menu.entry.as_ref().is_some_and(|entry| entry.name == name)
+            }),
+        };
+        // The box follows the same rule, and every box is in view while a batch is built.
+        let mark_box = components::RevealedActions::new(
+            format!("{prefix}.check.{index}"),
+            components::ROW_GROUP,
+            components::Attention {
+                selected: !marks.is_empty(),
+                ..attention
+            },
+            div().child(mark_box),
+        );
+        let actions = commands.iter().enumerate().fold(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h_full()
+                .w(actions_width)
+                .gap(metrics.space(spacing::HALF)),
+            |actions, (slot, command)| {
+                actions.child(self.files_row_action(
+                    id,
+                    source,
+                    (index, slot),
+                    *command,
+                    (name, kind),
+                    selected,
+                    cx,
+                ))
+            },
+        );
+        let actions = div()
+            .absolute()
+            .right(metrics.space(spacing::NARROW))
+            .top_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .rounded(metrics.radius_small())
+            .child(components::RevealedActions::new(
+                format!("{prefix}.actions.{index}"),
+                components::ROW_GROUP,
+                attention,
+                actions
+                    .rounded(metrics.radius_small())
+                    .bg(theme::swatch_over(
+                        if selected {
+                            palette::SURFACE_SELECTED
+                        } else if marked {
+                            palette::ACCENT_TINT
+                        } else {
+                            palette::SURFACE_HOVER
+                        },
+                        palette::CANVAS,
+                    )),
+            ));
         let menu_entry = files_menu::MenuEntry {
             name: name.to_owned(),
             kind,
@@ -987,7 +1073,6 @@ impl ShelluneView {
             .h(files_entry_height(metrics))
             .id(SharedString::from(row_selector.clone()))
             .debug_selector(move || row_selector.clone())
-            .group(row_group)
             .when(source == FileSource::Remote, |row| {
                 row.on_mouse_down(
                     gpui::MouseButton::Middle,
@@ -1041,18 +1126,59 @@ impl ShelluneView {
             .child(actions)
     }
 
-    /// A small icon action of a file row.
-    fn files_action(
+    /// One command of a file row. On the keyboard's row it is a stop of the column.
+    #[allow(clippy::too_many_arguments)]
+    fn files_row_action(
         &self,
-        id: SharedString,
-        icon: Icon,
-        label: &'static str,
-        danger: bool,
+        id: SessionId,
+        source: FileSource,
+        (index, slot): (usize, usize),
+        command: RowCommand,
+        (name, kind): (&str, FileKind),
+        cursor: bool,
         cx: &mut Context<Self>,
-        click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
-        self.row_icon_button(id, icon, label, danger, cx, click)
+        let strings = self.strings();
+        let (suffix, icon, label) = match command {
+            RowCommand::Download => ("download", Icon::Download, strings.transfers_download),
+            RowCommand::ToLocal => ("to_local", Icon::ChevronLeft, strings.files_to_local),
+            RowCommand::ToRemote => ("to_remote", Icon::ChevronRight, strings.files_to_remote),
+            RowCommand::Rename => ("rename", Icon::Pencil, strings.files_rename),
+            RowCommand::Delete => ("delete", Icon::Trash, strings.files_delete),
+        };
+        let selector = files_element_id(source, &format!("{suffix}.{index}"));
+        let name = name.to_owned();
+        let button = if command == RowCommand::Delete {
+            components::danger_icon_button(icon, metrics)
+        } else {
+            components::icon_only_button(icon, metrics)
+        };
+        button
             .size(metrics.hit_target())
+            .id(selector.clone())
+            .debug_selector(move || selector.to_string())
+            .tooltip(components::tooltip(label))
+            .when(cursor, |button| {
+                button
+                    .track_focus(self.files_bar.row_focus(source, slot))
+                    .focus(files_focus_ring)
+            })
+            // A press leaves the keyboard with the list, as it does on any other row.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |view, _event, window, _cx| {
+                    window.focus(view.files_panel_focus(source));
+                    window.prevent_default();
+                }),
+            )
+            .on_click(
+                cx.listener(move |view, event: &gpui::ClickEvent, _window, cx| {
+                    // The column answers Enter and Space on its own stops.
+                    if !event.is_keyboard() {
+                        view.files_run_row_command(id, source, &name, kind, command, cx);
+                    }
+                }),
+            )
     }
 }

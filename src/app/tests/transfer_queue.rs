@@ -195,7 +195,7 @@ async fn file_drawer_keeps_listing_visible_and_reveals_the_exact_transfer(cx: &m
     }
     assert!(bounds_of(cx, "drawer.tab.files").right() <= bounds_of(cx, "files.show.local").left());
     click(cx, "files.show.remote");
-    type_into(cx, "files.filter", "note");
+    filter_files(cx, "note");
     let before = bounds_of(cx, "files.row.0");
     let jobs = enqueue(
         cx,

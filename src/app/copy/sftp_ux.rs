@@ -33,9 +33,7 @@ locale_table! {
         view_job: "View in queue", "查看任务";
         resolve_conflict: "Review conflict", "处理同名文件";
         transfer_failures: "Failed ({count})", "失败 {count} 项";
-        reveal_folder: "Show folder", "打开位置";
         new_file: "New file", "新建文件";
-        terminal_here: "Open this folder in the terminal", "让终端切换到当前目录";
         // External edit auto-upload watcher (R3)
         edit_title: "Editing externally: {path}", "外部编辑中：{path}";
         edit_watching: "Auto-upload on save", "保存自动回传";
@@ -113,9 +111,12 @@ locale_table! {
         col_resize_tip: "Drag to resize column; double-click to reset", "拖拽调整列宽，双击恢复默认";
         dock_to_bottom: "Dock SFTP in bottom drawer", "将 SFTP 停靠至底部抽屉";
         dock_to_right: "Dock SFTP in right panel", "将 SFTP 停靠至右侧面板";
-        follow_pill_following: "Following", "跟随终端";
-        follow_pill_manual: "Manual", "手动目录";
-        follow_pill_unreadable: "Unreadable", "目录不可读";
+        show_local: "Show local files", "显示本机文件";
+        show_remote: "Show remote files", "显示远程文件";
+        filter_toggle: "Filter by name (Ctrl+F)", "按名称筛选 (Ctrl+F)";
+        more_actions: "More file actions", "更多文件操作";
+        dock_layout: "Switch dock layout", "切换停靠栏布局";
+        close_panel: "Close files", "关闭文件面板";
         local_preview_reveal: "Reveal in Folder", "在文件夹中显示";
         local_opened_external: "Opened local file in external editor", "已在外部编辑器中打开本地文件";
         local_file_missing: "Local file could not be read", "无法读取本地文件";

@@ -435,6 +435,22 @@ async fn r3_concurrent_right_dock_degrades_responsively_and_preserves_state(
     assert!(cx.debug_bounds("right_dock.tabs").is_some());
     click(cx, "right_dock.tab.files");
     redraw(cx);
+    // The shared column's names are part of the file toolbar, so the list still has two
+    // rows above it, and every command of the first stays inside the panel.
+    let toolbar = bounds_of(cx, "files.toolbar");
+    let panel = bounds_of(cx, "files.panel");
+    for part in [
+        "right_dock.tabs",
+        "files.show.local",
+        "files.upload",
+        "files.filter.toggle",
+        "files.more",
+    ] {
+        assert_stays_inside_box(bounds_of(cx, part), toolbar, part);
+        assert!(bounds_of(cx, part).right() <= panel.right(), "{part}");
+    }
+    let header = bounds_of(cx, "files.header");
+    assert!(header.top() - toolbar.bottom() < px(16.0));
     click(cx, "right_dock.tab.ai");
     redraw(cx);
     assert_eq!(

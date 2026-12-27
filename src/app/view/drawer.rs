@@ -11,6 +11,7 @@ mod blocks;
 pub(super) use blocks::DrawerBlocks;
 
 use super::ShelluneView;
+use super::file_browser::toolbar::compact_button_room;
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::icons::Icon;
@@ -437,10 +438,76 @@ impl ShelluneView {
             .flex()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE))
-            .min_w_0();
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden();
+
+        // The Files page puts its commands in this same row. When the names of the pages
+        // would not leave room for them, the other pages keep only their icons, so the
+        // header stays one row whichever page is open.
+        let icon_room = metrics.hit_target() + metrics.space(spacing::HAIRLINE);
+        let gap = metrics.space(spacing::HAIRLINE);
+        let named = |label: &str, badge: usize| {
+            let text = if badge > 0 {
+                format!("{label} ({badge})")
+            } else {
+                label.to_owned()
+            };
+            compact_button_room(&text, metrics) + gap
+        };
+        let frame = icon_room * 2.0
+            + metrics.space(spacing::TIGHT) * 2.0
+            + metrics.space(spacing::HALF) * 2.0
+            + gap * 2.0;
+        let width = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0)) - frame;
+        let all_named = tabs_meta.iter().fold(px(0.0), |sum, (_, _, label, badge)| {
+            sum + named(label, *badge)
+        });
+        let browsable = self.active.filter(|id| self.files.can_browse(*id));
+        let commands = browsable.map_or(px(0.0), |id| self.files_drawer_bar_room(id));
+        let icons_only = all_named + commands > width;
+        let tabs_width = tabs_meta
+            .iter()
+            .fold(px(0.0), |sum, (tab, _, label, badge)| {
+                sum + if icons_only && *tab != active {
+                    if *badge > 0 {
+                        named(&badge.to_string(), 0)
+                    } else {
+                        icon_room
+                    }
+                } else {
+                    named(label, *badge)
+                }
+            });
 
         for (tab, icon, label, badge) in tabs_meta {
             let selected = tab == active;
+            if icons_only && !selected {
+                let selector = format!("drawer.tab.{}", tab.id());
+                let button = if badge > 0 {
+                    components::icon_label_button_sized(
+                        icon,
+                        SharedString::from(badge.to_string()),
+                        Variant::Ghost,
+                        components::ButtonSize::Compact,
+                        metrics,
+                    )
+                } else {
+                    components::icon_only_button(icon, metrics).w(metrics.hit_target())
+                };
+                tab_strip = tab_strip.child(
+                    button
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .flex_none()
+                        .h(metrics.hit_target())
+                        .tooltip(components::tooltip(label))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_bottom_drawer_tab(tab, cx);
+                        })),
+                );
+                continue;
+            }
             let text = if badge > 0 {
                 format!("{label} ({badge})")
             } else {
@@ -478,15 +545,13 @@ impl ShelluneView {
         } else {
             wb.drawer_maximize
         };
-        let files = self
-            .active
-            .filter(|id| active == BottomDrawerTab::Files && self.files.can_browse(*id))
-            .map(|id| self.files_toolbar_controls(id, cx));
+        let files = browsable
+            .filter(|_| active == BottomDrawerTab::Files)
+            .map(|id| self.files_toolbar_controls(id, None, width - tabs_width, cx));
 
         div()
             .flex()
             .flex_none()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .w_full()
