@@ -5,8 +5,11 @@ use super::*;
 mod actions;
 mod auth;
 mod identity;
+mod method;
 pub(super) use identity::endpoint as trust_endpoint;
 mod review;
+
+pub(super) use method::MethodForm;
 
 pub(crate) use review::IdentityReview;
 
@@ -140,6 +143,9 @@ impl ShelluneView {
         }
         if key.key != "tab" {
             return false;
+        }
+        if self.method_menu_key(MethodForm::Remote, event, window, cx) {
+            return true;
         }
         let controls = &self.remote_controls;
         if window

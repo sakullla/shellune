@@ -43,6 +43,8 @@ impl ShelluneView {
         let (mode, query) = palette::parse_query(&self.palette_query);
         let results = &self.palette_matches.entries;
         let selected = results.get(self.palette_selected);
+        let search_state =
+            components::field_state(field.read(cx).focus_handle().is_focused(window), false);
         let panel = components::popover_surface()
             .id("palette")
             .debug_selector(|| "palette".to_owned())
@@ -61,27 +63,20 @@ impl ShelluneView {
             }))
             .child(
                 div()
-                    .flex()
                     .flex_none()
-                    .items_center()
-                    .gap(metrics.space(spacing::SNUG))
-                    .h(metrics.scale(48.0))
-                    .px(metrics.space(spacing::BASE))
-                    .child(icons::icon(
-                        Icon::Search,
-                        metrics.icon_size(),
-                        theme::swatch(colors::TEXT_SECONDARY),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .debug_selector(|| "palette.field".to_owned())
-                            .child(field),
-                    ),
+                    .w_full()
+                    .min_w_0()
+                    .p(metrics.space(spacing::SNUG))
+                    .debug_selector(|| "palette.field".to_owned())
+                    .child(components::search_field(
+                        field.into_any_element(),
+                        None,
+                        None,
+                        search_state,
+                        metrics,
+                    )),
             )
             .child(self.palette_scopes(mode, cx))
-            .child(components::form_rule())
             .child(self.palette_list(mode, !query.trim().is_empty(), cx))
             .child(crate::app::scrollbar::bar(
                 "palette.scrollbar",
@@ -293,39 +288,17 @@ impl ShelluneView {
         let strings = self.strings();
         let wb = workbench_ux_for(self.workspace.locale());
         let ux = copy::ux();
-        let hint = |keys: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE + 1.0))
-                .child(components::kbd(keys, metrics))
-                .child(label)
-        };
+        let hint = |keys: &'static str, label: &'static str| key_hint(keys, label, metrics);
         let total = self.palette_matches.total;
         let shown = self.palette_matches.entries.len();
-        let count = if total > shown {
+        // How many there are is said only when some are left out.
+        let count = (total > shown).then(|| {
             copy::fill(
                 wb.palette_limited,
                 &[("shown", &shown.to_string()), ("total", &total.to_string())],
             )
-        } else if total == 1 {
-            wb.palette_single.to_owned()
-        } else {
-            copy::fill(wb.palette_total, &[("count", &total.to_string())])
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::BASE))
-            .h(metrics.large_control_height())
-            .px(metrics.space(spacing::BASE))
-            .border_t_1()
-            .border_color(theme::swatch(colors::BORDER))
-            .bg(theme::swatch(colors::CHROME))
-            .rounded_b(metrics.radius_xlarge() - px(components::HAIRLINE_WIDTH))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(colors::TEXT_MUTED))
+        });
+        picker_footer(metrics)
             .when(shown > 1, |bar| {
                 bar.child(hint("↑↓", strings.palette_key_move))
             })
@@ -361,11 +334,11 @@ impl ShelluneView {
             })
             .child(hint("Esc", strings.palette_key_close))
             .child(div().flex_1())
-            .child(
+            .children(count.map(|count| {
                 div()
                     .debug_selector(|| "palette.count".to_owned())
-                    .child(count),
-            )
+                    .child(count)
+            }))
     }
 
     fn palette_row(
@@ -410,19 +383,17 @@ impl ShelluneView {
             _ if entry.title.chars().count() > 36 || quick => Some(entry.title.clone()),
             _ => None,
         };
-        div()
+        let state = if selected {
+            components::ControlState::Selected
+        } else {
+            components::ControlState::Resting
+        };
+        components::list_row_frame(state, metrics)
             .id(("palette.item", index))
             .debug_selector(move || format!("palette.item.{index}"))
             .when_some(tip, |row, text| row.tooltip(components::tooltip(text)))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::TIGHT + 2.0))
-            .rounded(metrics.radius_medium())
             .cursor_pointer()
             .text_size(metrics.label_size())
-            .when(selected, |row| row.bg(theme::swatch(colors::ACCENT_TINT)))
             .on_mouse_move(
                 cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
                     // GPUI can re-dispatch a move at the same physical location
@@ -526,6 +497,7 @@ impl ShelluneView {
                 entry
                     .shortcut
                     .clone()
+                    .filter(|_| selected)
                     .map(|shortcut| components::kbd(shortcut, metrics)),
             )
     }

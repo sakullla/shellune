@@ -3401,7 +3401,9 @@ pub fn form_cell(share: f32, min_width: f32, metrics: Metrics) -> Div {
         .min_w(metrics.scale(min_width))
         .max_w_full()
         .gap(metrics.space(spacing::NARROW));
-    cell.style().flex_grow = Some(share.max(f32::EPSILON));
+    // Shares are scaled well above one: a row whose shares add up to less than one once
+    // a cell stands on its floor would leave part of its room empty.
+    cell.style().flex_grow = Some((share * 100.0).max(f32::EPSILON));
     cell
 }
 
@@ -3452,14 +3454,6 @@ pub fn form_group(icon: Icon, title: impl Into<SharedString>, metrics: Metrics) 
                 ))
                 .child(form_section(title, metrics).flex_1().min_w_0()),
         )
-}
-
-/// The hairline between two groups of a dialog's form.
-pub fn form_rule() -> Div {
-    div()
-        .flex_none()
-        .h(px(HAIRLINE_WIDTH))
-        .bg(theme::swatch(palette::BORDER))
 }
 
 /// The head of a folded part of a form - "Advanced" - (ADR-7): a chevron that says

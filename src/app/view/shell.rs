@@ -3756,31 +3756,21 @@ impl ShelluneView {
             || self.snippet_panel.folder_filter().is_some()
             || self.snippet_panel.tag_filter().is_some()
             || !self.snippet_panel.query().trim().is_empty();
-        let info = (count > 0 && !editing).then(|| {
-            let number = if filtering {
-                format!("{results} / {count}")
-            } else {
-                count.to_string()
-            };
+        let info = (count > 0 && !editing && filtering).then(|| {
             div()
                 .flex()
                 .items_center()
                 .gap(metrics.space(spacing::SNUG))
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(SharedString::from(copy::fill(
-                    ux.snippet_count,
-                    &[("count", &number)],
-                )))
-                .when(filtering, |info| {
-                    info.child(self.text_button(
-                        "snippets.clear.filters".into(),
-                        labels.reset_all,
-                        Variant::Ghost,
-                        cx,
-                        Self::clear_command_filters,
-                    ))
-                })
+                .child(SharedString::from(format!("{results} / {count}")))
+                .child(self.text_button(
+                    "snippets.clear.filters".into(),
+                    labels.reset_all,
+                    Variant::Ghost,
+                    cx,
+                    Self::clear_command_filters,
+                ))
                 .into_any_element()
         });
         let (header, hint) = self.modal_header_with_trailing(
@@ -3939,6 +3929,11 @@ impl ShelluneView {
                     platform,
                 )
             };
+            let new_button = new_button.tooltip(components::tooltip(format!(
+                "{} ({})",
+                ux.snippet_new,
+                key("n")
+            )));
             let hint_text = if self.snippet_panel.pending_delete().is_some() {
                 labels.confirm_keys
             } else if self.snippet_panel.expanded_filter.is_some() {
@@ -3967,14 +3962,9 @@ impl ShelluneView {
             components::modal_footer(metrics)
                 .justify_between()
                 .child(
-                    div()
+                    super::overlays::key_hints(&hint, metrics)
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "snippets.keys.hint".to_owned())
-                        .child(SharedString::from(hint)),
+                        .debug_selector(|| "snippets.keys.hint".to_owned()),
                 )
                 .child(new_button)
         });
@@ -4316,6 +4306,12 @@ pub(crate) enum PickerKind {
     VaultFilter,
     /// The context menu of one record of the vault.
     VaultRow,
+    /// How to sign in, in the host form.
+    HostMethod,
+    /// How to sign in, in quick connect.
+    QuickMethod,
+    /// How to sign in, in the connection card.
+    RemoteMethod,
     /// The picker the tests drive directly.
     #[cfg(test)]
     Probe,

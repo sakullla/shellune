@@ -248,20 +248,11 @@ impl ShelluneView {
                 self.command_unavailable(target.as_ref(), cx).is_some(),
             ),
         };
-        let tally = div()
-            .debug_selector(|| "snippet.picker.count".to_owned())
-            .text_size(metrics.label_size())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .child(SharedString::from(if picker.query.trim().is_empty() {
-                total.to_string()
-            } else {
-                format!("{count} / {total}")
-            }));
-        let (header, _) = self.modal_header_with_trailing(
+        let (header, _) = self.modal_header_with(
             Some(if step { Icon::Layers } else { Icon::Play }),
             labels.picker_title.to_owned(),
             None,
-            Some(tally.into_any_element()),
+            None,
             "snippet.picker.close",
             cx,
             Self::close_snippet_picker,
@@ -369,19 +360,10 @@ impl ShelluneView {
             platform,
         );
         let hint = |keys: SharedString, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::NARROW))
-                .child(components::kbd(keys, metrics))
-                .child(label)
+            super::super::overlays::key_hint(keys, label, metrics)
         };
-        let footer = components::modal_footer(metrics)
+        let footer = super::super::overlays::picker_footer(metrics)
             .debug_selector(|| "snippet.picker.footer".to_owned())
-            .justify_start()
-            .gap(metrics.space(spacing::BASE))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .when(count > 0, |bar| {
                 bar.child(hint("↑↓".into(), self.strings().palette_key_move))
                     .when(!unavailable, |bar| {

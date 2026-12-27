@@ -17,11 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
-    App, AvailableSpace, Bounds, BoxShadow, ClipboardItem, Context, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, ScrollHandle, SharedString, Size, Style, TextAlign, TextRun, UTF16Selection,
-    Window, WrappedLine, div, fill, point, px, relative, size,
+    App, AvailableSpace, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, GlobalElementId, Hsla, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle,
+    SharedString, Size, Style, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, div, fill,
+    point, px, relative, size,
 };
 
 use crate::app::components;
@@ -29,7 +29,7 @@ use crate::app::copy::Locale;
 use crate::app::nav::Platform;
 use crate::app::scrollbar;
 use crate::app::text_field::LineModel;
-use crate::app::theme::{self, palette, radius, spacing};
+use crate::app::theme::{self, palette, spacing};
 
 /// Width of the caret.
 const CARET_WIDTH: f32 = 1.5;
@@ -37,9 +37,6 @@ const CARET_WIDTH: f32 = 1.5;
 /// The least width a selected line break is drawn with, so a selection that runs over
 /// an empty line still shows that line is in it.
 const BREAK_MARK_WIDTH: f32 = 4.0;
-
-/// Soft focus ring drawn outside the border while the area has the keyboard.
-const FOCUS_HALO: f32 = 3.0;
 
 /// Minimum width of the right-click context menu in logical pixels.
 const AREA_MENU_MIN_WIDTH: f32 = 168.0;
@@ -1407,9 +1404,24 @@ impl Render for TextArea {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = theme::metrics();
         let focused = self.focus.is_focused(window);
-        let accent = theme::swatch(palette::ACCENT);
-        let danger = theme::swatch(palette::DANGER);
         let invalid = self.invalid;
+        let state = components::field_state(focused, invalid);
+        let inset = |space: f32| {
+            let space = metrics.scale(space);
+            if self.frameless {
+                space
+            } else {
+                components::field_inset(state, space)
+            }
+        };
+        let (inset_x, inset_y) = (
+            inset(spacing::TIGHT),
+            inset(if self.frameless {
+                spacing::TIGHT
+            } else {
+                spacing::HALF + 2.0
+            }),
+        );
         let scrollbar_id = SharedString::from(format!("{}.scrollbar", self.id));
         let fills = self.fills_height;
         let max_height = self.max_height;
@@ -1431,40 +1443,14 @@ impl Render for TextArea {
             })
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            // The frame of a `TextField`, so one-line and longer inputs match.
             .when(!frameless, |area| {
-                area.rounded(px(radius::MEDIUM))
-                    .map(|area| {
-                        if invalid {
-                            area.border_2().border_color(danger)
-                        } else {
-                            area.border_1().border_color(if focused {
-                                accent
-                            } else {
-                                theme::swatch(palette::BORDER_STRONG)
-                            })
-                        }
-                    })
-                    .when(focused, |area| {
-                        let halo = if invalid { danger } else { accent };
-                        area.shadow(vec![BoxShadow {
-                            color: theme::faded(halo, 0.22).into(),
-                            offset: point(px(0.0), px(0.0)),
-                            blur_radius: px(0.0),
-                            spread_radius: px(FOCUS_HALO),
-                        }])
-                    })
-                    .when(!focused && !invalid, |area| {
-                        let hover = theme::swatch(palette::TEXT_MUTED);
-                        area.hover(move |style| style.border_color(hover))
-                    })
-                    .bg(theme::swatch(palette::CANVAS))
+                components::field_surface(area, state, metrics).when(focused && invalid, |area| {
+                    area.shadow(components::focus_glow(palette::DANGER))
+                })
             })
-            .px(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(if frameless {
-                spacing::TIGHT
-            } else {
-                spacing::HALF + 2.0
-            }))
+            .px(inset_x)
+            .py(inset_y)
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .track_focus(&self.focus)
             .when(self.is_composing(), |area| {

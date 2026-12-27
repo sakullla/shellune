@@ -92,7 +92,7 @@ impl ShelluneView {
                 .child(button(
                     "remote.challenge.cancel",
                     strings.remote_challenge_cancel,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     Self::cancel_auth_challenge,
                 ))
                 .child(button(
@@ -230,7 +230,7 @@ impl ShelluneView {
                     row.child(button(
                         "remote.cancel",
                         strings.host_cancel,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         Self::close_remote,
                     ))
                     .child(button(selector, label, Variant::Primary, run))

@@ -1609,6 +1609,13 @@ impl HostDraft {
         }
     }
 
+    /// What the record would refuse about the login script or the triggers. They have no
+    /// field of their own, so [`Self::first_problem`] cannot name one.
+    #[must_use]
+    pub fn automation_problem(&self) -> Option<shellune_core::AutomationProblem> {
+        refused_automation(&self.login_script, &self.triggers)
+    }
+
     /// Writes the login script and the host's own triggers (R3).
     ///
     /// A refusal is worded in the window's language, like the automation editors say it.
@@ -5616,6 +5623,12 @@ impl ProtocolDraft {
         self.has_saved_secret = false;
     }
 
+    /// What the record would refuse about the login script or the triggers.
+    #[must_use]
+    pub fn automation_problem(&self) -> Option<shellune_core::AutomationProblem> {
+        refused_automation(&self.login_script, &self.triggers)
+    }
+
     /// The record this form would save, or the reason it cannot be saved.
     ///
     /// Nothing is dialled, opened or written here: this builds the record the caller
@@ -5868,6 +5881,15 @@ impl std::fmt::Display for ConnectionProblem {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Formatter::write_str(formatter, &self.reason)
     }
+}
+
+fn refused_automation(
+    steps: &[shellune_core::LoginStep],
+    triggers: &[shellune_core::Trigger],
+) -> Option<shellune_core::AutomationProblem> {
+    shellune_core::check_login_script(steps)
+        .and_then(|()| shellune_core::check_triggers(triggers))
+        .err()
 }
 
 /// Names the field a domain refusal belongs to, with a localized message.

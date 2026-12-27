@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, BoxShadow, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, GlobalElementId, KeyDownEvent, LayoutId, MouseButton,
+    App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, GlobalElementId, KeyDownEvent, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, px,
     relative, size,
@@ -34,7 +34,7 @@ use crate::app::components;
 use crate::app::copy::Locale;
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Platform;
-use crate::app::theme::{self, palette, radius, spacing};
+use crate::app::theme::{self, palette, spacing};
 
 /// Mark only the focused composition. Window-level shortcuts run before
 /// field listeners, so they need to know which keys belong to the platform.
@@ -67,9 +67,6 @@ const CARET_INSET: f32 = 2.0;
 
 /// The thickness of the line under text being composed by an input method.
 const COMPOSITION_UNDERLINE: f32 = 1.0;
-
-/// The soft ring outside a field that has the keyboard.
-const FOCUS_HALO: f32 = 3.0;
 
 /// The narrowest a field's own menu (cut, copy, paste) becomes, in logical pixels
 /// before zoom.
@@ -733,7 +730,8 @@ impl TabStop {
         matches!(self, Self::Control(entry) if entry == handle)
     }
 
-    fn handle(&self, app: &App) -> FocusHandle {
+    /// What has the keyboard while it is on this stop.
+    pub(crate) fn handle(&self, app: &App) -> FocusHandle {
         match self {
             Self::Field(field) => field.read(app).focus_handle().clone(),
             Self::Control(handle) => handle.clone(),
@@ -1675,8 +1673,6 @@ impl Render for TextField {
         let trailing = clear || reveal || self.browse.is_some();
         let bare = self.bare;
         let invalid = self.invalid;
-        let danger = theme::swatch(palette::DANGER);
-        let search = !bare && self.leading.is_some();
         let state = components::field_state(focused, invalid);
         let inset = spacing::SNUG - spacing::HALF;
 
@@ -1689,9 +1685,9 @@ impl Render for TextField {
             .flex_1()
             .min_w_0()
             .when(bare, |field| field.h_full())
-            // A search box draws the surface `components::search_field` draws, so the two
-            // kinds look the same wherever they stand.
-            .when(search, |field| {
+            // One surface for every input: the one `components::search_field` and the
+            // multi-line `TextArea` draw.
+            .when(!bare, |field| {
                 components::field_surface(
                     field
                         .h(metrics.control_height())
@@ -1699,27 +1695,11 @@ impl Render for TextField {
                     state,
                     metrics,
                 )
-                // A rejected search that has the keyboard still glows, in the colour of
+                // A rejected field that has the keyboard still glows, in the colour of
                 // the rejection.
                 .when(focused && invalid, |field| {
                     field.shadow(components::focus_glow(palette::DANGER))
                 })
-            })
-            .when(!bare && !search, |field| {
-                let field = field
-                    .h(metrics.control_height())
-                    .pl(metrics.scale(inset))
-                    .rounded(px(radius::MEDIUM))
-                    .bg(theme::swatch(palette::CANVAS));
-                if invalid {
-                    field.border_2().border_color(danger)
-                } else {
-                    field.border_1().border_color(if focused {
-                        accent
-                    } else {
-                        theme::swatch(palette::BORDER_STRONG)
-                    })
-                }
             })
             .pr({
                 let end = metrics.scale(if trailing || bare {
@@ -1727,26 +1707,11 @@ impl Render for TextField {
                 } else {
                     inset
                 });
-                if search {
-                    components::field_inset(state, end)
-                } else {
+                if bare {
                     end
+                } else {
+                    components::field_inset(state, end)
                 }
-            })
-            // A soft ring outside the border marks the field that has the keyboard,
-            // so it reads at a glance without the border alone carrying it.
-            .when(focused && !bare && !search, |field| {
-                let halo = if invalid { danger } else { accent };
-                field.shadow(vec![BoxShadow {
-                    color: theme::faded(halo, 0.22).into(),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(0.0),
-                    spread_radius: px(FOCUS_HALO),
-                }])
-            })
-            .when(!focused && !invalid && !bare && !search, |field| {
-                let hover = theme::swatch(palette::TEXT_MUTED);
-                field.hover(move |style| style.border_color(hover))
             })
             .text_size(metrics.label_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))

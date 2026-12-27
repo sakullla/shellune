@@ -23,6 +23,7 @@ use shellune_core::{
     VncSecurity, X11Forwarding,
 };
 
+use super::connection::MethodForm;
 use super::proxy_form::{ProxyForm, StopKey};
 use super::shell::{ModalBehaviour, ModalContent};
 use super::{HostFields, ShelluneView};
@@ -43,7 +44,6 @@ use crate::app::components::checkbox;
 
 mod chrome;
 mod controls;
-use controls::HOST_METHODS;
 pub(super) use controls::{HostEditorControls, HostSwitch};
 
 /// The modal both forms of the host editor are drawn in.
@@ -79,7 +79,8 @@ const HOST_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Polling interval while driving a background Test Connection probe (R3).
 const HOST_TEST_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Segmented tabs of the SSH Host Editor replacing the 10-section Advanced accordion (R3).
+/// The pages of the SSH form's Advanced part. What a host needs before it can be dialled
+/// is on the form itself; everything optional is on one of these (R9, ADR-10).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum HostEditorTab {
     #[default]
@@ -118,30 +119,32 @@ impl HostEditorTab {
         }
     }
 
-    pub(super) fn for_problem(which: Result<HostField, ConnectionField>) -> Self {
+    /// The page that holds a refused field, or `None` for one of the first screen.
+    fn for_problem(which: Result<HostField, ConnectionField>) -> Option<Self> {
         match which {
-            Err(_) => Self::NetworkJump,
+            Err(_) => Some(Self::NetworkJump),
             Ok(
                 HostField::Name
                 | HostField::Address
                 | HostField::Port
                 | HostField::User
-                | HostField::Group
-                | HostField::Tags,
-            ) => Self::General,
-            Ok(HostField::IdentityFile | HostField::Secret) => Self::AuthSecurity,
+                | HostField::IdentityFile
+                | HostField::Secret,
+            ) => None,
+            Ok(HostField::Group | HostField::Tags) => Some(Self::General),
             Ok(
                 HostField::ProxyCommand
                 | HostField::ProxyHost
                 | HostField::ProxyPort
                 | HostField::ProxyUser,
-            ) => Self::NetworkJump,
-            Ok(HostField::StartupCommand) => Self::Automation,
+            ) => Some(Self::NetworkJump),
+            Ok(HostField::StartupCommand) => Some(Self::Automation),
         }
     }
 }
 
-/// Segmented tabs of the non-SSH Connection Editor (RDP, VNC, Serial, Telnet) (R3).
+/// The pages of the Advanced part of the other protocols' forms (RDP, VNC, Serial,
+/// Telnet).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ConnectionEditorTab {
     #[default]
@@ -191,18 +194,18 @@ impl ConnectionEditorTab {
         }
     }
 
-    pub(super) fn for_field(field: ConnectionFormField) -> Self {
-        match field {
+    /// The page that holds `field`, or `None` for one of the first screen.
+    fn for_field(field: ConnectionFormField) -> Option<Self> {
+        Some(match field {
+            ConnectionFormField::Group | ConnectionFormField::Tags => Self::General,
             ConnectionFormField::Name
-            | ConnectionFormField::Group
-            | ConnectionFormField::Tags
             | ConnectionFormField::Address
             | ConnectionFormField::Port
             | ConnectionFormField::User
             | ConnectionFormField::Domain
             | ConnectionFormField::Secret
             | ConnectionFormField::Device
-            | ConnectionFormField::Baud => Self::General,
+            | ConnectionFormField::Baud => return None,
             ConnectionFormField::Certificate
             | ConnectionFormField::Security
             | ConnectionFormField::Clipboard
@@ -216,7 +219,7 @@ impl ConnectionEditorTab {
             ConnectionFormField::ProxyHost
             | ConnectionFormField::ProxyPort
             | ConnectionFormField::ProxyUser => Self::Network,
-        }
+        })
     }
 }
 
@@ -528,7 +531,6 @@ impl ShelluneView {
     #[cfg(feature = "ui-capture")]
     pub fn capture_host_auth_editor(&mut self, method: AuthMethodKind, cx: &mut Context<Self>) {
         self.open_create_host(cx);
-        self.host_editor_tab = HostEditorTab::AuthSecurity;
         self.set_host_auth(method, cx);
         self.focus_host_dialog = false;
         if let Some(fields) = &self.host_fields {
@@ -1392,7 +1394,7 @@ impl ShelluneView {
 
     /// This form can store a credential. The connection prompt's one-time
     /// password hint is only accurate when the user turned remembering off.
-    fn host_auth_hint(&self, draft: &HostDraft, method: MethodChoice) -> &'static str {
+    pub(super) fn host_auth_hint(&self, draft: &HostDraft, method: MethodChoice) -> &'static str {
         let strings = self.strings();
         match method {
             MethodChoice::Password if draft.credential_id().is_some() => {
@@ -1418,42 +1420,41 @@ impl ShelluneView {
         let ux = copy::ux();
         let auth = draft.auth();
         let mut column = div().flex().flex_col().gap(metrics.scale(spacing::SNUG));
-
         let keyboard = &self.host_editor_controls;
-        let focused = keyboard.methods.is_focused(window);
-        if !focused {
-            keyboard.method_cursor.set(None);
-        }
-        let selected = controls::method_index(auth);
-        let pointed = keyboard.method_cursor.get().unwrap_or(selected);
-        let mut methods = components::segmented(metrics)
-            .w_full()
-            .track_focus(&keyboard.methods)
-            .debug_selector(|| "hosts.auth".to_owned());
-        for (idx, choice) in HOST_METHODS.into_iter().enumerate() {
-            methods = methods.child(
-                components::segment(choice.label(strings), idx == selected, metrics)
-                    .flex_grow()
-                    .justify_center()
-                    .px(metrics.space(spacing::NARROW))
-                    .id(choice.debug_selector())
-                    .debug_selector(move || format!("hosts.auth.{}", choice.debug_selector()))
-                    .when(focused && pointed == idx, |option| {
-                        option.border_color(theme::swatch(palette::ACCENT))
-                    })
-                    .tooltip(components::tooltip(self.host_auth_hint(draft, choice)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.host_editor_controls.methods);
-                        this.choose_host_method(choice, cx);
-                    })),
-            );
-        }
+        let (secret_label, remember_label) = if auth.needs_passphrase() {
+            (
+                strings.host_secret_passphrase,
+                strings.host_remember_passphrase,
+            )
+        } else if auth == AuthMethodKind::Auto {
+            (ux.host_password_optional, strings.host_remember_password)
+        } else {
+            (strings.auth_password, strings.host_remember_password)
+        };
+        // What the method asks for stands beside the choice; a method that asks for
+        // nothing leaves the place empty, so the choice keeps its width.
+        let needs_key = auth.needs_key_path();
+        let beside = if needs_key {
+            self.dialog_field(fields, HostField::IdentityFile, None, 1.0)
+        } else if draft.needs_secret() {
+            self.dialog_field(fields, HostField::Secret, Some(secret_label), 1.0)
+        } else {
+            components::form_cell(1.0, components::FORM_FIELD_MIN_WIDTH, metrics)
+        };
         column = column.child(
             div()
                 .flex()
                 .flex_col()
                 .gap(metrics.scale(spacing::NARROW))
-                .child(div().flex().child(methods))
+                .child(
+                    components::form_row(metrics)
+                        .child(
+                            self.method_cell(MethodForm::Host, MethodChoice::from_kind(auth), cx)
+                                .relative()
+                                .child(self.host_control_anchor("methods", &keyboard.methods)),
+                        )
+                        .child(beside),
+                )
                 .child(
                     div()
                         .text_size(metrics.caption_size())
@@ -1511,7 +1512,7 @@ impl ShelluneView {
                                 } else {
                                     security.lock_unlock
                                 },
-                                components::Variant::Primary,
+                                components::Variant::Secondary,
                                 metrics,
                             )
                             .id("hosts.auth.vault.unlock")
@@ -1779,7 +1780,7 @@ impl ShelluneView {
                                 } else {
                                     security.lock_unlock
                                 },
-                                components::Variant::Primary,
+                                components::Variant::Secondary,
                                 metrics,
                             )
                             .id("hosts.auth.vault.unlock")
@@ -2008,12 +2009,11 @@ impl ShelluneView {
             }
         }
 
-        if auth.needs_key_path() {
+        if needs_key {
             let has_passphrase = auth.needs_passphrase();
             let identity_path = draft.text(HostField::IdentityFile).trim();
             let missing_key = !identity_path.is_empty() && self.key_presence.missing(identity_path);
             column = column
-                .child(self.dialog_field(fields, HostField::IdentityFile, None, 1.0))
                 .when(missing_key, |col| {
                     let backup = copy::backup_for(self.workspace.locale());
                     let tip = copy::fill(backup.host_key_missing_tip, &[("path", identity_path)]);
@@ -2128,18 +2128,15 @@ impl ShelluneView {
                 );
         }
         if draft.needs_secret() {
-            let (label, remember_label) = if auth.needs_passphrase() {
-                (
-                    strings.host_secret_passphrase,
-                    strings.host_remember_passphrase,
-                )
-            } else if auth == AuthMethodKind::Auto {
-                (ux.host_password_optional, strings.host_remember_password)
-            } else {
-                (strings.auth_password, strings.host_remember_password)
-            };
             column = column
-                .child(self.dialog_field(fields, HostField::Secret, Some(label), 1.0))
+                .when(needs_key, |column| {
+                    column.child(self.dialog_field(
+                        fields,
+                        HostField::Secret,
+                        Some(secret_label),
+                        1.0,
+                    ))
+                })
                 .child(
                     div()
                         .flex()
@@ -2426,12 +2423,9 @@ impl ShelluneView {
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(ops.host_tags_label),
                     )
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(ops.host_tags_hint),
-                    ),
+                    .when(focused || problem.is_some(), |row| {
+                        row.child(components::form_hint(ops.host_tags_hint, metrics))
+                    }),
             )
             .when(!current_tags.is_empty(), |col| col.child(chips_row))
             .child(
@@ -2548,27 +2542,7 @@ impl ShelluneView {
             let edit = match draft.build(saved.as_ref()) {
                 Ok(edit) => edit,
                 Err(reason) => {
-                    let problem = draft.first_problem(saved.as_ref());
-                    let located = problem.as_ref().map(|(which, _)| *which);
-                    let banner_reason = problem.map(|(_, text)| text).unwrap_or(reason);
-                    self.clear_all_host_field_invalids(cx);
-                    self.last_invalid_host_field = located;
-                    if let Some(which) = located {
-                        self.host_editor_tab = HostEditorTab::for_problem(which);
-                        self.set_host_field_invalid(which, true, cx);
-                        self.field_focus_pending = match which {
-                            Ok(field) => self
-                                .host_fields
-                                .as_ref()
-                                .map(|f| f.get(field).read(cx).focus_handle().clone()),
-                            Err(field) => self
-                                .host_connection_fields
-                                .as_ref()
-                                .map(|f| f.get(field).read(cx).focus_handle().clone()),
-                        };
-                    }
-                    self.hosts.set_message(banner_reason, true);
-                    cx.notify();
+                    self.show_host_refusal(&draft, saved.as_ref(), reason, cx);
                     return;
                 }
             };
@@ -2599,19 +2573,7 @@ impl ShelluneView {
         let edit = match draft.build() {
             Ok(edit) => edit,
             Err(problem) => {
-                let bad_field = problem.field();
-                self.connection_editor_tab = ConnectionEditorTab::for_field(bad_field);
-                self.clear_all_protocol_field_invalids(cx);
-                self.last_invalid_protocol_field = Some(bad_field);
-                self.set_protocol_field_invalid(bad_field, true, cx);
-                self.field_focus_pending = self
-                    .protocol_fields
-                    .as_ref()
-                    .and_then(|f| f.get(bad_field))
-                    .map(|f| f.read(cx).focus_handle().clone());
-                let label = bad_field.label(self.strings());
-                self.hosts.set_message(format!("{label}: {problem}"), true);
-                cx.notify();
+                self.show_protocol_refusal(&draft, &problem, cx);
                 return;
             }
         };
@@ -3808,7 +3770,6 @@ impl ShelluneView {
             },
         );
         self.host_switch_section(
-            Icon::Transfer,
             copy::ux_for(self.workspace.locale()).host_group_transfer,
             row,
         )
@@ -3860,7 +3821,7 @@ impl ShelluneView {
                 }
             },
         );
-        self.host_switch_section(Icon::Monitor, strings.x11_label, row)
+        self.host_switch_section(strings.x11_label, row)
             .debug_selector(|| "hosts.group.x11".to_owned())
             .child(
                 div()
@@ -3907,7 +3868,7 @@ impl ShelluneView {
                 }
             },
         );
-        self.host_switch_section(Icon::Key, strings.agent_forward_label, row)
+        self.host_switch_section(strings.agent_forward_label, row)
             .debug_selector(|| "hosts.group.agent_forward".to_owned())
             .child(
                 div()
@@ -3954,7 +3915,7 @@ impl ShelluneView {
                 }
             },
         );
-        self.host_switch_section(Icon::Terminal, strings.host_shell_integration_label, row)
+        self.host_switch_section(strings.host_shell_integration_label, row)
             .debug_selector(|| "hosts.group.shell_integration".to_owned())
             .child(
                 div()
@@ -4678,11 +4639,12 @@ impl ShelluneView {
 
         let ux = copy::ux();
         let wb = workbench_ux_for(self.workspace.locale());
-        let group = |icon: Icon, title: &'static str| self.host_section(icon, title);
+        let group = |title: &'static str| self.host_section(title);
 
         // Count configured non-default options per tab to show subtle badge counts.
-        let auth_count = usize::from(draft.auth() != AuthMethodKind::Auto)
-            + usize::from(draft.security_profile().is_some())
+        let general_count = usize::from(!draft.text(HostField::Group).trim().is_empty())
+            + self.current_draft_tags(true).len();
+        let auth_count = usize::from(draft.security_profile().is_some())
             + usize::from(draft.forward_agent())
             + usize::from(draft.x11() != X11Forwarding::Off);
         let network_count = draft.jumps().len()
@@ -4697,25 +4659,18 @@ impl ShelluneView {
                 + draft.login_script().len()
                 + draft.triggers().len();
 
-        let tabs_bar = self.editor_tab_bar(
-            "hosts.editor.tabs",
-            HostEditorTab::ALL
-                .into_iter()
-                .map(|tab| {
-                    let count = match tab {
-                        HostEditorTab::General => 0,
-                        HostEditorTab::AuthSecurity => auth_count,
-                        HostEditorTab::NetworkJump => network_count,
-                        HostEditorTab::Automation => automation_count,
-                    };
-                    (tab, tab.selector(), tab.label(wb), count)
-                })
-                .collect(),
-            self.host_editor_tab,
-            Self::choose_host_section,
-            window,
-            cx,
-        );
+        let pages = HostEditorTab::ALL
+            .into_iter()
+            .map(|tab| {
+                let count = match tab {
+                    HostEditorTab::General => general_count,
+                    HostEditorTab::AuthSecurity => auth_count,
+                    HostEditorTab::NetworkJump => network_count,
+                    HostEditorTab::Automation => automation_count,
+                };
+                (tab, tab.selector(), tab.label(wb), count)
+            })
+            .collect();
 
         let mut body = div()
             .flex()
@@ -4743,100 +4698,96 @@ impl ShelluneView {
             })
             .flatten();
 
-        match self.host_editor_tab {
-            HostEditorTab::General => {
-                body = body.child(
-                    self.host_basic_fields()
-                        .debug_selector(|| "hosts.group.basic".to_owned())
-                        .child(
-                            components::form_row(metrics)
-                                .child(self.dialog_field(fields, HostField::Address, None, 0.5))
-                                .child(self.dialog_field(fields, HostField::Port, None, 0.18))
-                                .child(self.dialog_field(fields, HostField::User, None, 0.32)),
-                        )
-                        .child(
-                            components::form_row(metrics)
-                                .child(self.dialog_field(
-                                    fields,
-                                    HostField::Name,
-                                    Some(ux.host_name_optional),
-                                    0.5,
-                                ))
-                                .child(self.dialog_field_with(
-                                    fields,
-                                    HostField::Group,
-                                    Some(ux.host_group_optional),
-                                    0.5,
-                                    self.group_dropdown("hosts", true, window, cx),
-                                )),
-                        )
-                        .child(self.tag_chips_editor(
-                            "hosts",
-                            true,
-                            fields.tags.clone(),
-                            tags_invalid,
-                            tags_problem,
-                            window,
-                            cx,
-                        ))
-                        .child(self.host_auth_summary(&draft, cx)),
-                );
-            }
-            HostEditorTab::AuthSecurity => {
-                body = body
+        body = body
+            .child(
+                self.host_basic_fields()
+                    .debug_selector(|| "hosts.group.basic".to_owned())
                     .child(
-                        group(Icon::Key, strings.host_auth_title)
-                            .debug_selector(|| "hosts.group.auth".to_owned())
-                            .child(self.sign_in_fields(fields, &draft, window, cx)),
-                    )
-                    .child(
-                        group(Icon::Lock, self.security_strings().ssh_profile_title)
-                            .debug_selector(|| "hosts.group.security_profile".to_owned())
-                            .child(self.ssh_security_profile_section(&draft, window, cx)),
-                    )
-                    .child(self.agent_forward_section(&draft, window, strings, cx))
-                    .child(self.x11_section(&draft, window, strings, cx));
-            }
-            HostEditorTab::NetworkJump => {
-                body = body
-                    .child(
-                        group(Icon::Forward, ux.host_group_route)
-                            .debug_selector(|| "hosts.group.route".to_owned())
-                            .child(self.jump_section(fields, &draft, window, cx)),
-                    )
-                    .child(
-                        group(Icon::Clock, ux.host_connection_title)
-                            .debug_selector(|| "hosts.group.keepalive".to_owned())
-                            .child(self.connection_section(&draft, window, cx))
-                            .child(self.ssh_auto_reconnect_section(&draft, window, cx)),
-                    )
-                    .child(self.copy_protocol_section(&draft, window, strings, cx));
-            }
-            HostEditorTab::Automation => {
-                body = body
-                    .child(
-                        group(Icon::Terminal, strings.host_startup_label)
-                            .debug_selector(|| "hosts.group.startup".to_owned())
-                            .child(
-                                div()
-                                    .flex()
-                                    .w_full()
-                                    .debug_selector(|| {
-                                        HostField::StartupCommand.debug_selector().to_owned()
-                                    })
-                                    .relative()
-                                    .child(self.host_field_anchor(&fields.startup))
-                                    .child(fields.startup.clone()),
-                            )
-                            .child(components::form_hint(strings.host_startup_note, metrics)),
-                    )
-                    .child(self.shell_integration_section(&draft, window, cx))
-                    .child(self.login_script_section(super::automation::Scope::Host, cx))
-                    .child(self.triggers_section(super::automation::Scope::Host, cx));
-            }
-        }
+                        components::form_row(metrics)
+                            .child(self.dialog_field(fields, HostField::Address, None, 0.5))
+                            .child(self.dialog_field(fields, HostField::Port, None, 0.18))
+                            .child(self.dialog_field(fields, HostField::User, None, 0.32)),
+                    ),
+            )
+            .child(
+                self.sign_in_fields(fields, &draft, window, cx)
+                    .debug_selector(|| "hosts.group.auth".to_owned()),
+            )
+            .child(self.dialog_field(fields, HostField::Name, Some(ux.host_name_optional), 1.0));
 
-        Some(self.host_form_dialog(window, ProtocolKind::Ssh, editing, tabs_bar, body, cx))
+        let page = self.host_basic_fields().gap(metrics.space(spacing::BASE));
+        let page = match self.host_editor_tab {
+            HostEditorTab::General => page
+                .child(self.dialog_field_with(
+                    fields,
+                    HostField::Group,
+                    Some(ux.host_group_optional),
+                    1.0,
+                    self.group_dropdown("hosts", true, window, cx),
+                ))
+                .child(self.tag_chips_editor(
+                    "hosts",
+                    true,
+                    fields.tags.clone(),
+                    tags_invalid,
+                    tags_problem,
+                    window,
+                    cx,
+                )),
+            HostEditorTab::AuthSecurity => page
+                .child(
+                    group(self.security_strings().ssh_profile_title)
+                        .debug_selector(|| "hosts.group.security_profile".to_owned())
+                        .child(self.ssh_security_profile_section(&draft, window, cx)),
+                )
+                .child(self.agent_forward_section(&draft, window, strings, cx))
+                .child(self.x11_section(&draft, window, strings, cx)),
+            HostEditorTab::NetworkJump => page
+                .child(
+                    group(ux.host_group_route)
+                        .debug_selector(|| "hosts.group.route".to_owned())
+                        .child(self.jump_section(fields, &draft, window, cx)),
+                )
+                .child(
+                    group(ux.host_connection_title)
+                        .debug_selector(|| "hosts.group.keepalive".to_owned())
+                        .child(self.connection_section(&draft, window, cx))
+                        .child(self.ssh_auto_reconnect_section(&draft, window, cx)),
+                )
+                .child(self.copy_protocol_section(&draft, window, strings, cx)),
+            HostEditorTab::Automation => page
+                .child(
+                    group(strings.host_startup_label)
+                        .debug_selector(|| "hosts.group.startup".to_owned())
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .debug_selector(|| {
+                                    HostField::StartupCommand.debug_selector().to_owned()
+                                })
+                                .relative()
+                                .child(self.host_field_anchor(&fields.startup))
+                                .child(fields.startup.clone()),
+                        )
+                        .child(components::form_hint(strings.host_startup_note, metrics)),
+                )
+                .child(self.shell_integration_section(&draft, window, cx))
+                .child(self.login_script_section(super::automation::Scope::Host, cx))
+                .child(self.triggers_section(super::automation::Scope::Host, cx)),
+        };
+        let advanced = self.host_advanced(
+            "hosts",
+            pages,
+            self.host_editor_tab,
+            Self::choose_host_section,
+            page,
+            window,
+            cx,
+        );
+        let body = body.child(advanced);
+
+        Some(self.host_form_dialog(window, ProtocolKind::Ssh, editing, body, cx))
     }
 
     // -----------------------------------------------------------------------
@@ -5010,29 +4961,24 @@ impl ShelluneView {
             }
             _ => 0,
         };
+        let general_count = usize::from(!draft.text(ConnectionFormField::Group).trim().is_empty())
+            + self.current_draft_tags(false).len();
         let network_count = usize::from(draft.proxy().is_set()) + draft.jumps().len();
         let automation_count = draft.login_script().len() + draft.triggers().len();
 
-        let tabs_bar = self.editor_tab_bar(
-            "connection.editor.tabs",
-            available_tabs
-                .iter()
-                .copied()
-                .map(|tab| {
-                    let count = match tab {
-                        ConnectionEditorTab::General => 0,
-                        ConnectionEditorTab::Options => options_count,
-                        ConnectionEditorTab::Network => network_count,
-                        ConnectionEditorTab::Automation => automation_count,
-                    };
-                    (tab, tab.selector(), tab.label(protocol, wb), count)
-                })
-                .collect(),
-            active_tab,
-            Self::choose_connection_section,
-            window,
-            cx,
-        );
+        let pages = available_tabs
+            .iter()
+            .copied()
+            .map(|tab| {
+                let count = match tab {
+                    ConnectionEditorTab::General => general_count,
+                    ConnectionEditorTab::Options => options_count,
+                    ConnectionEditorTab::Network => network_count,
+                    ConnectionEditorTab::Automation => automation_count,
+                };
+                (tab, tab.selector(), tab.label(protocol, wb), count)
+            })
+            .collect();
 
         // Two fields side by side that stack when the dialog is too narrow (ADR-7).
         let line = |left: Div, right: Div| components::form_row(metrics).child(left).child(right);
@@ -5055,7 +5001,7 @@ impl ShelluneView {
 
         // Telnet says what it is before anything is typed into it: everything a
         // session sends crosses the network as plain text (R6).
-        if draft.protocol() == ProtocolKind::Telnet && active_tab == ConnectionEditorTab::General {
+        if draft.protocol() == ProtocolKind::Telnet {
             body = body.child(
                 components::banner(Tone::Warning, metrics)
                     .debug_selector(|| "connection.telnet.warning".to_owned())
@@ -5068,16 +5014,17 @@ impl ShelluneView {
             );
         }
 
-        // Two titled groups (ADR-7): where and who, then what this protocol lets the
-        // user choose. Only the fields this protocol has: no identity file, no secret, no jump chain
+        // Where and who come first; what this protocol lets the user choose is under
+        // Advanced (R9). Only the fields this protocol has: no identity file, no secret, no jump chain
         // and no forwarding appears for a connection that cannot use them.
         let ux = copy::ux();
         let mut basic = self
             .host_basic_fields()
             .debug_selector(|| "connection.group.basic".to_owned());
         let mut options = self
-            .host_section(Icon::Settings, ux.host_group_options)
+            .host_section(ux.host_group_options)
             .debug_selector(|| "connection.group.options".to_owned());
+        let mut organize = self.host_basic_fields();
         let mut has_options = false;
         let mut proxy_group: Option<Div> = None;
         for field in draft.fields() {
@@ -5123,38 +5070,36 @@ impl ShelluneView {
                         .flex_col()
                         .gap(metrics.scale(spacing::HAIRLINE))
                         .debug_selector(|| "connection.auth.credential.picker".to_owned());
+                    let mut remember = None;
                     if draft.needs_secret() {
                         // The password a RDP or VNC server asks for, typed here
                         // because the record has nowhere to keep it and the attempt
                         // starts after the form closes. The box decides whether it is
                         // kept in the store.
                         let remembered = draft.remember();
-                        basic = basic.child(
-                            self.protocol_field_sized(ConnectionFormField::Secret, 1.0, None)
-                                .child(
-                                    checkbox(
-                                        "connection.field.remember",
-                                        strings.host_remember_password,
-                                        remembered,
-                                        metrics,
-                                    )
-                                    .track_focus(&self.host_editor_controls.remember)
-                                    .when(
-                                        self.host_editor_controls.remember.is_focused(window),
-                                        |control| {
-                                            control.text_color(theme::swatch(palette::ACCENT))
-                                        },
-                                    )
-                                    .tooltip(components::tooltip(strings.host_remember_note))
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            window.focus(&this.host_editor_controls.remember);
-                                            this.toggle_connection_remember(cx)
-                                        },
-                                    )),
-                                ),
+                        remember = Some(
+                            checkbox(
+                                "connection.field.remember",
+                                strings.host_remember_password,
+                                remembered,
+                                metrics,
+                            )
+                            .track_focus(&self.host_editor_controls.remember)
+                            .when(
+                                self.host_editor_controls.remember.is_focused(window),
+                                |control| control.text_color(theme::swatch(palette::ACCENT)),
+                            )
+                            .tooltip(components::tooltip(strings.host_remember_note))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    window.focus(&this.host_editor_controls.remember);
+                                    this.toggle_connection_remember(cx)
+                                },
+                            )),
                         );
                     }
+                    let mut new_password = None;
+                    let mut show_picker = chosen.is_some() || self.vault_locked();
                     if self.vault_locked() {
                         let locked_note = if chosen.is_some() {
                             security.host_vault_locked_bound_credential
@@ -5185,7 +5130,7 @@ impl ShelluneView {
                                         } else {
                                             security.lock_unlock
                                         },
-                                        components::Variant::Primary,
+                                        components::Variant::Secondary,
                                         metrics,
                                     )
                                     .id("connection.auth.vault.unlock")
@@ -5220,6 +5165,7 @@ impl ShelluneView {
                             })
                             .unwrap_or_default();
                         shared.sort_by(|a, b| a.name().cmp(b.name()));
+                        show_picker |= !shared.is_empty();
                         if !shared.is_empty() {
                             let ux = copy::ux();
                             let query = self.host_cred_search.read(cx).text().trim().to_lowercase();
@@ -5384,26 +5330,28 @@ impl ShelluneView {
                                 ));
                             }
                         }
-                        picker = picker.child(
-                            div().flex().items_center().child(
-                                components::compact_button(
-                                    security.new_password,
-                                    components::Variant::Secondary,
-                                    metrics,
-                                )
-                                .id("connection.auth.credential.new")
-                                .debug_selector(|| "connection.auth.credential.new".to_owned())
-                                .on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.security_open_inline(
-                                        super::security::SecurityAction::NewCredential,
-                                        super::security::PendingVaultBind::DesktopSharedCredential,
-                                        cx,
-                                    );
-                                    },
-                                )),
-                            ),
-                        );
+                        let create = components::compact_button(
+                            security.new_password,
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("connection.auth.credential.new")
+                        .debug_selector(|| "connection.auth.credential.new".to_owned())
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.security_open_inline(
+                                    super::security::SecurityAction::NewCredential,
+                                    super::security::PendingVaultBind::DesktopSharedCredential,
+                                    cx,
+                                );
+                            },
+                        ));
+                        if remember.is_some() {
+                            new_password = Some(create);
+                        } else {
+                            show_picker = true;
+                            picker = picker.child(div().flex().child(create));
+                        }
                     }
                     if chosen.is_some() {
                         picker = picker.child(
@@ -5427,7 +5375,23 @@ impl ShelluneView {
                             )),
                         );
                     }
-                    basic = basic.child(picker);
+                    if let Some(remember) = remember {
+                        basic = basic.child(
+                            self.protocol_field_sized(ConnectionFormField::Secret, 1.0, None)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .child(remember)
+                                        .children(new_password),
+                                ),
+                        );
+                    }
+                    if show_picker {
+                        basic = basic.child(picker);
+                    }
                 }
                 ConnectionFormField::Certificate => {
                     let mut choices = components::segmented(metrics);
@@ -5752,21 +5716,20 @@ impl ShelluneView {
                     ));
                 }
                 ConnectionFormField::Name => {
-                    basic = basic.child(line(
-                        self.protocol_field_sized(
-                            ConnectionFormField::Name,
-                            0.5,
-                            Some(ux.host_name_optional),
-                        ),
-                        self.protocol_field_with(
-                            ConnectionFormField::Group,
-                            0.5,
-                            Some(ux.host_group_optional),
-                            self.group_dropdown("connection", false, window, cx),
-                        ),
+                    basic = basic.child(self.protocol_field_sized(
+                        ConnectionFormField::Name,
+                        1.0,
+                        Some(ux.host_name_optional),
                     ));
                 }
-                ConnectionFormField::Group => {}
+                ConnectionFormField::Group => {
+                    organize = organize.child(self.protocol_field_with(
+                        ConnectionFormField::Group,
+                        1.0,
+                        Some(ux.host_group_optional),
+                        self.group_dropdown("connection", false, window, cx),
+                    ));
+                }
                 ConnectionFormField::Tags => {
                     if let Some(tags_entity) = self
                         .protocol_fields
@@ -5785,7 +5748,7 @@ impl ShelluneView {
                                 .map(|m| m.text().to_owned())
                         })
                         .flatten();
-                        basic = basic.child(self.tag_chips_editor(
+                        organize = organize.child(self.tag_chips_editor(
                             "connection",
                             false,
                             tags_entity,
@@ -5800,46 +5763,42 @@ impl ShelluneView {
                 // own, after the protocol's options (R5).
                 ConnectionFormField::ProxyHost => {
                     proxy_group = Some(
-                        self.host_section(
-                            Icon::Forward,
-                            copy::proxy_for(self.workspace.locale()).section,
-                        )
-                        .debug_selector(|| "connection.group.proxy".to_owned())
-                        .child(self.proxy_section(
-                            ProxyForm::Connection,
-                            false,
-                            [
-                                self.protocol_field_sized(
-                                    ConnectionFormField::ProxyHost,
-                                    0.72,
-                                    None,
-                                ),
-                                self.protocol_field_sized(
-                                    ConnectionFormField::ProxyPort,
-                                    0.28,
-                                    None,
-                                ),
-                                self.protocol_field_sized(
-                                    ConnectionFormField::ProxyUser,
-                                    1.0,
-                                    None,
-                                ),
-                            ],
-                            window,
-                            cx,
-                        )),
+                        self.host_section(copy::proxy_for(self.workspace.locale()).section)
+                            .debug_selector(|| "connection.group.proxy".to_owned())
+                            .child(self.proxy_section(
+                                ProxyForm::Connection,
+                                false,
+                                [
+                                    self.protocol_field_sized(
+                                        ConnectionFormField::ProxyHost,
+                                        0.72,
+                                        None,
+                                    ),
+                                    self.protocol_field_sized(
+                                        ConnectionFormField::ProxyPort,
+                                        0.28,
+                                        None,
+                                    ),
+                                    self.protocol_field_sized(
+                                        ConnectionFormField::ProxyUser,
+                                        1.0,
+                                        None,
+                                    ),
+                                ],
+                                window,
+                                cx,
+                            )),
                     );
                 }
                 ConnectionFormField::ProxyPort | ConnectionFormField::ProxyUser => {}
             }
         }
+        let mut page = self.host_basic_fields().gap(metrics.space(spacing::BASE));
         match active_tab {
-            ConnectionEditorTab::General => {
-                body = body.child(basic);
-            }
+            ConnectionEditorTab::General => page = organize,
             ConnectionEditorTab::Options => {
                 if has_options {
-                    body = body.child(options);
+                    page = options;
                 }
             }
             ConnectionEditorTab::Network => {
@@ -5848,27 +5807,29 @@ impl ShelluneView {
                         proxy_group =
                             proxy_group.child(self.telnet_jump_section(&draft, window, cx));
                     }
-                    body = body.child(proxy_group);
+                    page = proxy_group;
                 }
             }
             ConnectionEditorTab::Automation => {
                 if draft.has_automation() {
-                    body = body
+                    page = page
                         .child(self.login_script_section(super::automation::Scope::Connection, cx))
                         .child(self.triggers_section(super::automation::Scope::Connection, cx));
                 }
             }
         }
-
-        body = body.child(
-            div()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(|| "connection.not_started".to_owned())
-                .child(strings.connection_not_started_note),
+        let advanced = self.host_advanced(
+            "connection",
+            pages,
+            active_tab,
+            Self::choose_connection_section,
+            page,
+            window,
+            cx,
         );
+        let body = body.child(basic).child(advanced);
 
-        Some(self.host_form_dialog(window, protocol, editing, tabs_bar, body, cx))
+        Some(self.host_form_dialog(window, protocol, editing, body, cx))
     }
 }
 

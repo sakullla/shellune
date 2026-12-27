@@ -607,6 +607,38 @@ impl ShelluneView {
     // The step form
     // -----------------------------------------------------------------------
 
+    /// Puts the script step a save refused in its form with `reason`, or points at the
+    /// list the refusal is about. Returns what should hold the keyboard.
+    pub(super) fn reveal_automation_problem(
+        &mut self,
+        scope: Scope,
+        problem: &shellune_core::AutomationProblem,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
+        use shellune_core::AutomationProblem as Problem;
+        let (step, spot) = match problem {
+            Problem::EmptyExpect { step } | Problem::ExpectTooLong { step, .. } => {
+                (*step, FormSpot::Pattern)
+            }
+            Problem::TimeoutOutOfRange { step, .. } => (*step, FormSpot::Number),
+            Problem::TooManySteps { .. } | Problem::SendTooLong { .. } => {
+                return self.list_focus(scope, ListKind::Script);
+            }
+            _ => return self.list_focus(scope, ListKind::Triggers),
+        };
+        let first = self.fill_step_editor(scope, step.checked_sub(1), cx);
+        let Some(editor) = self.automation_ui.step.as_mut() else {
+            return first;
+        };
+        editor.error = Some((spot, reason.to_owned()));
+        if spot == FormSpot::Number {
+            editor.timeout.read(cx).focus_handle().clone()
+        } else {
+            first
+        }
+    }
+
     /// Opens the step form, empty for a new step or filled with step `index`.
     pub(super) fn open_step_editor(
         &mut self,
@@ -615,6 +647,17 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let first = self.fill_step_editor(scope, index, cx);
+        window.focus(&first);
+    }
+
+    /// Builds the step form and returns its first field's handle.
+    fn fill_step_editor(
+        &mut self,
+        scope: Scope,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> FocusHandle {
         let strings = copy::automation_for(self.workspace.locale());
         let form = index
             .and_then(|index| self.scope_steps(scope).get(index).map(StepForm::of))
@@ -629,7 +672,7 @@ impl ShelluneView {
         self.automation_ui.trigger = None;
         self.automation_ui.options_cursor = None;
         self.automation_ui.actions_cursor = None;
-        window.focus(expect.read(cx).focus_handle());
+        let first = expect.read(cx).focus_handle().clone();
         self.automation_ui.step = Some(StepEditor {
             scope,
             index,
@@ -642,6 +685,7 @@ impl ShelluneView {
             error: None,
         });
         cx.notify();
+        first
     }
 
     /// Enter in a field saves the form; Tab walks the form's own ring.
@@ -1260,6 +1304,19 @@ impl ShelluneView {
             .copied()
     }
 
+    /// One group of a dialog's editors: a heading over its list, with no card of its own
+    /// inside the dialog.
+    fn automation_group(&self, title: &'static str) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.space(spacing::TIGHT))
+            .w_full()
+            .min_w_0()
+            .child(components::form_section(title, metrics))
+    }
+
     /// The "Login script" group of a dialog.
     pub(super) fn login_script_section(&self, scope: Scope, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
@@ -1403,7 +1460,8 @@ impl ShelluneView {
                 cx,
             )));
         }
-        let mut group = components::form_group(Icon::Play, strings.script_title, metrics)
+        let mut group = self
+            .automation_group(strings.script_title)
             .debug_selector(move || format!("{prefix}.script"))
             .child(components::form_hint(strings.script_hint, metrics))
             .child(list);
@@ -1830,7 +1888,7 @@ impl ShelluneView {
                 .debug_selector(move || prefix.to_owned())
                 .child(list)
         } else {
-            components::form_group(Icon::Search, strings.triggers_title, metrics)
+            self.automation_group(strings.triggers_title)
                 .debug_selector(move || format!("{prefix}.triggers"))
                 .child(components::form_hint(strings.triggers_hint_host, metrics))
                 .child(list)

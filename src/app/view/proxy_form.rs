@@ -506,7 +506,7 @@ impl ShelluneView {
                             } else {
                                 security.lock_unlock
                             },
-                            components::Variant::Primary,
+                            components::Variant::Secondary,
                             metrics,
                         )
                         .id(SharedString::from(format!("{prefix}.vault.unlock")))

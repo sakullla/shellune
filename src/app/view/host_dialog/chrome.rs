@@ -17,85 +17,101 @@ impl ShelluneView {
             .gap(self.metrics().space(spacing::SNUG))
     }
 
-    fn host_heading(&self, icon: Icon, label: &'static str) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .items_center()
-            .w_full()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(icons::icon(
-                icon,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_SECONDARY),
-            ))
-            .child(components::form_section(label, metrics))
-            .child(components::form_rule().flex_1())
-    }
-
-    pub(super) fn host_section(&self, icon: Icon, label: &'static str) -> Div {
+    pub(super) fn host_section(&self, label: &'static str) -> Div {
         self.host_basic_fields()
-            .child(self.host_heading(icon, label))
+            .child(components::form_section(label, self.metrics()))
     }
 
     /// Short choices share the heading line, leaving room for the full risk note.
-    pub(super) fn host_switch_section(&self, icon: Icon, label: &'static str, row: Div) -> Div {
-        self.host_basic_fields()
-            .gap(self.metrics().space(spacing::NARROW))
-            .child(self.host_heading(icon, label).child(row))
-    }
-
-    pub(super) fn host_auth_summary(
-        &self,
-        draft: &HostDraft,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn host_switch_section(&self, label: &'static str, row: Div) -> Div {
         let metrics = self.metrics();
-        let strings = self.strings();
-        let method = MethodChoice::from_kind(draft.auth());
-        let label = method.label(strings);
-        div()
-            .id("hosts.auth.summary")
-            .debug_selector(|| "hosts.auth.summary".to_owned())
-            .flex()
-            .items_center()
-            .min_h(metrics.compact_control_height())
-            .gap(metrics.space(spacing::TIGHT))
-            .w_full()
-            .min_w_0()
-            .cursor_pointer()
-            .text_size(metrics.label_size())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .tooltip(components::tooltip(self.host_auth_hint(draft, method)))
-            .hover(|s| s.text_color(theme::swatch(palette::ACCENT)))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.choose_host_section(HostEditorTab::AuthSecurity, cx);
-                window.focus(&this.host_editor_controls.methods);
-            }))
-            .child(icons::icon(
-                Icon::Key,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
-            ))
-            .child(strings.host_auth_title)
-            .child(div().flex_1().min_w_0())
+        self.host_basic_fields()
+            .gap(metrics.space(spacing::NARROW))
             .child(
                 div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(label),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(components::form_section(label, metrics))
+                    .child(row),
             )
-            .child(icons::icon(
-                Icon::ChevronRight,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
-            ))
     }
 
-    pub(super) fn editor_tab_bar<T: Copy + Eq + 'static>(
+    /// The folded part of a host form: one line that says how much of it is set, then
+    /// the pages of optional settings (R9, ADR-10).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn host_advanced<T: Copy + Eq + 'static>(
         &self,
-        bar_selector: &'static str,
+        prefix: &'static str,
+        pages: Vec<(T, &'static str, &'static str, usize)>,
+        active: T,
+        on_select: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
+        page: Div,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let wb = workbench_ux_for(self.workspace.locale());
+        let controls = &self.host_editor_controls;
+        let open = controls.advanced_open.get();
+        let set: usize = pages.iter().map(|(_, _, _, count)| count).sum();
+        let inside = if open {
+            String::new()
+        } else {
+            pages
+                .iter()
+                .map(|(_, _, label, _)| *label)
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        let head = components::disclosure(open, wb.form_advanced, inside, metrics)
+            .relative()
+            .px(metrics.space(spacing::HAIRLINE))
+            .border_color(theme::clear())
+            .when(set > 0, |head| {
+                head.child(
+                    div()
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(move || format!("{prefix}.editor.advanced.count"))
+                        .child(SharedString::from(copy::fill(
+                            wb.form_advanced_set,
+                            &[("count", &set.to_string())],
+                        ))),
+                )
+            })
+            .id(SharedString::from(format!("{prefix}.editor.advanced")))
+            .debug_selector(move || format!("{prefix}.editor.advanced"))
+            .track_focus(&controls.advanced)
+            .on_mouse_down(gpui::MouseButton::Left, self.hold_host_control("advanced"))
+            .when(controls.advanced.is_focused(window), |head| {
+                head.border_color(theme::swatch(palette::ACCENT))
+            })
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                // The dialog's own key handler answers Enter and Space.
+                if !event.is_keyboard() {
+                    window.focus(&this.host_editor_controls.advanced);
+                    this.toggle_host_advanced(cx);
+                }
+            }))
+            .child(self.host_control_anchor("advanced", &controls.advanced));
+        self.host_basic_fields()
+            .relative()
+            .child(self.host_advanced_reveal())
+            .child(head)
+            .when(open, |part| {
+                part.child(self.editor_tab_bar(prefix, pages, active, on_select, window, cx))
+                    .child(page)
+            })
+    }
+
+    fn editor_tab_bar<T: Copy + Eq + 'static>(
+        &self,
+        prefix: &'static str,
         tabs: Vec<(T, &'static str, &'static str, usize)>,
         active: T,
         on_select: impl Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
@@ -111,12 +127,14 @@ impl ShelluneView {
             .flex_wrap()
             .w_full()
             .min_w_0()
+            .relative()
             .gap(metrics.space(spacing::TIGHT))
-            .px(metrics.space(spacing::LOOSE))
             .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .track_focus(focus)
-            .debug_selector(move || bar_selector.to_owned());
+            .on_mouse_down(gpui::MouseButton::Left, self.hold_host_control("tabs"))
+            .debug_selector(move || format!("{prefix}.editor.tabs"))
+            .child(self.host_control_anchor("tabs", focus));
 
         for (tab, selector, label, count) in tabs {
             let selected = tab == active;
@@ -224,7 +242,6 @@ impl ShelluneView {
         window: &Window,
         protocol: ProtocolKind,
         editing: bool,
-        tabs: Div,
         body: Div,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -261,13 +278,6 @@ impl ShelluneView {
                 }
             },
         );
-        let header = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .child(header)
-            .child(tabs);
         let footer = self.host_form_footer(ssh, window, cx);
         self.modal_with(
             window,
@@ -335,10 +345,14 @@ impl ShelluneView {
                 move |this, cx| this.host_editor_action(ssh, controls::SAVE_ACTION, cx),
             )
             .h(metrics.control_height())
-            .tooltip(components::tooltip(format!(
-                "{} (Enter)",
-                strings.host_save
-            )));
+            .tooltip(components::tooltip(if ssh {
+                format!("{} (Enter)", strings.host_save)
+            } else {
+                format!(
+                    "{} (Enter) · {}",
+                    strings.host_save, strings.connection_not_started_note
+                )
+            }));
         let connect = self
             .icon_text_button(
                 SharedString::from(format!("{prefix}.save_connect")),

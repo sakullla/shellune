@@ -29,6 +29,39 @@ fn choice_rows(items: &[PickerItem], visible: &[usize]) -> Vec<ChoiceRow> {
 }
 
 impl ShelluneView {
+    /// [`Self::toggle_picker`] for a drop-down with one value in force: the list opens
+    /// with the mark on it, as a native one does.
+    pub(crate) fn toggle_select(
+        &mut self,
+        kind: PickerKind,
+        count: usize,
+        chosen: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_picker(kind, count, window, cx);
+        if let Some(picker) = self.open_picker.as_mut().filter(|open| open.kind == kind) {
+            picker.highlight = chosen;
+        }
+    }
+
+    /// Before a frame is built: drops the list of sign-in methods whose form went away
+    /// under it, so the keys do not stay on a list nobody can see.
+    pub(crate) fn settle_method_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gone = self.open_picker.as_ref().is_some_and(|picker| {
+            matches!(
+                picker.kind,
+                PickerKind::HostMethod | PickerKind::QuickMethod | PickerKind::RemoteMethod
+            ) && !picker.was_drawn()
+        });
+        if gone
+            && let Some(picker) = self.open_picker.take()
+            && picker.focus.is_focused(window)
+        {
+            self.restore_focus(window, cx);
+        }
+    }
+
     /// The picker of `kind`, when it is the open one: a card under the element it is
     /// placed after, over a backdrop that closes it on a press anywhere else. The
     /// caller puts it in a `relative` container right after its trigger.

@@ -140,6 +140,11 @@ fn a_remembered_password_lives_in_the_vault_until_it_is_unticked_or_its_host_goe
     assert_eq!(stored(cx, id).as_deref(), Some("first"), "remembered");
 
     edit(cx);
+    let shown = cx.update(|_, app| {
+        let draft = view.read(app).hosts_state().draft().expect("the form");
+        draft.text(crate::app::hosts::HostField::Secret).to_owned()
+    });
+    assert_eq!(shown, "", "a saved password is not put back in its field");
     click(cx, "hosts.remember");
     click(cx, "hosts.save");
     assert_eq!(stored(cx, id), None, "unticked: the secret is gone");

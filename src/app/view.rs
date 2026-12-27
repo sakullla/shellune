@@ -3320,7 +3320,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.open_create_host(cx);
-        self.host_editor_tab = host_dialog::HostEditorTab::NetworkJump;
+        self.open_host_section(host_dialog::HostEditorTab::NetworkJump);
         let ids: Vec<HostId> = self
             .book
             .hosts()
@@ -3392,7 +3392,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.open_edit_host(host, cx);
-        self.host_editor_tab = host_dialog::HostEditorTab::NetworkJump;
+        self.open_host_section(host_dialog::HostEditorTab::NetworkJump);
         self.set_host_connection_choice(choice, cx);
     }
 
@@ -7486,6 +7486,12 @@ impl ShelluneView {
     #[must_use]
     pub fn hosts_state(&self) -> &HostsPanel {
         &self.hosts
+    }
+
+    /// The open form, for a test that puts in it what its own editors would refuse.
+    #[cfg(test)]
+    pub fn hosts_mut_for_test(&mut self) -> &mut HostsPanel {
+        &mut self.hosts
     }
 
     /// The saved shortcut commands, for the tests that check what a restart reads (R6).
@@ -12802,6 +12808,7 @@ impl ShelluneView {
         self.protocol_fields = None;
         self.automation_ui.close_dialog_forms();
         self.host_editor_tab = host_dialog::HostEditorTab::General;
+        self.host_editor_controls.fold_advanced();
         self.cancel_host_connection_test();
         // The form is built before anything is typed, so this is where the numbers an
         // override starts from are read from the defaults in force (R20).
@@ -12981,25 +12988,27 @@ impl ShelluneView {
         };
         let controls = &self.host_editor_controls;
         let mut visible = controls.navigation(draft.editing().is_none());
+        visible.push(TabStop::Field(fields.address.clone()));
+        visible.push(TabStop::Field(fields.port.clone()));
+        visible.push(TabStop::Field(fields.user.clone()));
+        visible.push(TabStop::Control(controls.methods.clone()));
+        if draft.auth().needs_key_path() {
+            visible.push(TabStop::Field(fields.identity.clone()));
+            visible.push(TabStop::Control(controls.passphrase.clone()));
+        }
+        if draft.needs_secret() {
+            visible.push(TabStop::Field(fields.secret.clone()));
+            visible.push(TabStop::Control(controls.remember.clone()));
+        }
+        visible.push(TabStop::Field(fields.name.clone()));
+        visible.extend(controls.advanced_stops());
         match self.host_editor_tab {
+            _ if !controls.advanced_shown() => {}
             host_dialog::HostEditorTab::General => {
-                visible.push(TabStop::Field(fields.address.clone()));
-                visible.push(TabStop::Field(fields.port.clone()));
-                visible.push(TabStop::Field(fields.user.clone()));
-                visible.push(TabStop::Field(fields.name.clone()));
                 visible.push(TabStop::Field(fields.group.clone()));
                 visible.push(TabStop::Field(fields.tags.clone()));
             }
             host_dialog::HostEditorTab::AuthSecurity => {
-                visible.push(TabStop::Control(controls.methods.clone()));
-                if draft.auth().needs_key_path() {
-                    visible.push(TabStop::Field(fields.identity.clone()));
-                    visible.push(TabStop::Control(controls.passphrase.clone()));
-                }
-                if draft.needs_secret() {
-                    visible.push(TabStop::Field(fields.secret.clone()));
-                    visible.push(TabStop::Control(controls.remember.clone()));
-                }
                 visible.push(controls.switch_stop(HostSwitch::Profile));
                 visible.push(controls.switch_stop(HostSwitch::Agent));
                 visible.push(controls.switch_stop(HostSwitch::X11));
@@ -13055,18 +13064,34 @@ impl ShelluneView {
         };
         let controls = &self.host_editor_controls;
         let mut visible = controls.navigation(draft.editing().is_none());
+        let organizes = |field: &ConnectionFormField| {
+            matches!(
+                field,
+                ConnectionFormField::Group | ConnectionFormField::Tags
+            )
+        };
+        for field in draft.fields() {
+            if field.is_text()
+                && field.is_basic()
+                && !organizes(field)
+                && (*field != ConnectionFormField::Secret || draft.needs_secret())
+                && let Some(entity) = fields.get(*field)
+            {
+                visible.push(TabStop::Field(entity.clone()));
+                if *field == ConnectionFormField::Secret {
+                    visible.push(TabStop::Control(controls.remember.clone()));
+                }
+            }
+        }
+        visible.extend(controls.advanced_stops());
         match self.connection_editor_tab {
+            _ if !controls.advanced_shown() => {}
             host_dialog::ConnectionEditorTab::General => {
                 for field in draft.fields() {
-                    if field.is_text()
-                        && field.is_basic()
-                        && (*field != ConnectionFormField::Secret || draft.needs_secret())
+                    if organizes(field)
                         && let Some(entity) = fields.get(*field)
                     {
                         visible.push(TabStop::Field(entity.clone()));
-                        if *field == ConnectionFormField::Secret {
-                            visible.push(TabStop::Control(controls.remember.clone()));
-                        }
                     }
                 }
             }
@@ -13214,6 +13239,7 @@ impl ShelluneView {
         self.invalid_protocol_fields.clear();
         self.automation_ui.close_dialog_forms();
         self.connection_editor_tab = host_dialog::ConnectionEditorTab::General;
+        self.host_editor_controls.fold_advanced();
         self.cancel_host_connection_test();
         let Some(draft) = self.hosts.protocol_draft().cloned() else {
             self.protocol_fields = None;
@@ -13747,25 +13773,9 @@ impl ShelluneView {
         let edit = match draft.build() {
             Ok(edit) => edit,
             Err(problem) => {
-                // The reason names the field it came from, so the form switches to its
-                // tab, highlights it, and says which field to change.
-                let bad_field = problem.field();
-                self.connection_editor_tab = host_dialog::ConnectionEditorTab::for_field(bad_field);
-                self.clear_all_protocol_field_invalids(cx);
-                self.last_invalid_protocol_field = Some(bad_field);
-                self.set_protocol_field_invalid(bad_field, true, cx);
-                if let Some(entity) = self
-                    .protocol_fields
-                    .as_ref()
-                    .and_then(|fields| fields.get(bad_field))
-                {
-                    self.field_focus_pending = Some(entity.read(cx).focus_handle().clone());
-                }
-                let label = bad_field.label(self.strings());
-                self.hosts.set_message(format!("{label}: {problem}"), true);
+                self.show_protocol_refusal(&draft, &problem, cx);
                 self.host_body_scroll
                     .set_offset(gpui::point(px(0.0), px(0.0)));
-                cx.notify();
                 return None;
             }
         };
@@ -13847,34 +13857,9 @@ impl ShelluneView {
         let edit = match draft.build(saved.as_ref()) {
             Ok(edit) => edit,
             Err(reason) => {
-                // The form stays open with what the user typed, switches to the tab
-                // containing the invalid field, and names the refusal.
-                let problem = draft.first_problem(saved.as_ref());
-                let located = problem.as_ref().map(|(which, _)| *which);
-                let banner_reason = problem.map(|(_, text)| text).unwrap_or(reason);
-                self.clear_all_host_field_invalids(cx);
-                self.last_invalid_host_field = located;
-                if let Some(which) = located {
-                    self.host_editor_tab = host_dialog::HostEditorTab::for_problem(which);
-                    self.set_host_field_invalid(which, true, cx);
-                    let focus = match which {
-                        Ok(field) => self
-                            .host_fields
-                            .as_ref()
-                            .map(|fields| fields.get(field).read(cx).focus_handle().clone()),
-                        Err(field) => self
-                            .host_connection_fields
-                            .as_ref()
-                            .map(|fields| fields.get(field).read(cx).focus_handle().clone()),
-                    };
-                    if let Some(handle) = focus {
-                        self.field_focus_pending = Some(handle);
-                    }
-                }
+                self.show_host_refusal(&draft, saved.as_ref(), reason, cx);
                 self.host_body_scroll
                     .set_offset(gpui::point(px(0.0), px(0.0)));
-                self.hosts.set_message(banner_reason, true);
-                cx.notify();
                 return None;
             }
         };
@@ -30816,6 +30801,8 @@ impl Render for ShelluneView {
             self.return_to_models = false;
             self.restore_model_selector(window, cx);
         }
+        self.settle_method_menu(window, cx);
+        self.settle_host_form_focus(window, cx);
         // The open picker says again whether it is on screen in this frame.
         if let Some(picker) = self.open_picker.as_ref() {
             picker.begin_frame();
@@ -30961,7 +30948,11 @@ impl Render for ShelluneView {
         if std::mem::take(&mut self.focus_host_dialog) {
             // The first field of whichever form is open gets the keyboard: address for SSH,
             // RDP and VNC, and device for Serial (R7).
-            let handle = if self.hosts.draft().is_some() {
+            // A form that comes back from a vault dialog goes on where that was opened: at
+            // the choice of how to sign in.
+            let handle = if self.hosts.draft().is_some() && self.focus_host_dialog_keep_return {
+                Some(self.host_editor_controls.methods.clone())
+            } else if self.hosts.draft().is_some() {
                 self.host_fields
                     .as_ref()
                     .map(|fields| fields.address.read(cx).focus_handle().clone())

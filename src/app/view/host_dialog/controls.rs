@@ -3,14 +3,6 @@
 
 use super::*;
 
-pub(super) const HOST_METHODS: [MethodChoice; 5] = [
-    MethodChoice::Auto,
-    MethodChoice::Password,
-    MethodChoice::KeyFile,
-    MethodChoice::Agent,
-    MethodChoice::ManagedKey,
-];
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::view) enum HostSwitch {
     Profile,
@@ -40,17 +32,22 @@ impl HostSwitch {
 enum HostFocus {
     Field(gpui::EntityId),
     Switch(HostSwitch),
+    Control(&'static str),
 }
 
 pub(in crate::app::view) struct HostEditorControls {
     pub(super) protocols: FocusHandle,
     pub(super) tabs: FocusHandle,
+    /// The line that folds the Advanced part.
+    pub(super) advanced: FocusHandle,
+    pub(super) advanced_open: Cell<bool>,
+    /// Whether the next frame scrolls the Advanced part to the top of the form.
+    reveal_advanced: Rc<Cell<bool>>,
     pub(in crate::app::view) methods: FocusHandle,
     pub(in crate::app::view) passphrase: FocusHandle,
     pub(in crate::app::view) remember: FocusHandle,
     pub(in crate::app::view) actions: FocusHandle,
     pub(super) protocol_cursor: Cell<Option<usize>>,
-    pub(super) method_cursor: Cell<Option<usize>>,
     pub(super) action_cursor: Cell<Option<usize>>,
     pub(super) discard: Cell<bool>,
     pub(super) diagnostics: ScrollHandle,
@@ -64,12 +61,14 @@ impl HostEditorControls {
         Self {
             protocols: cx.focus_handle(),
             tabs: cx.focus_handle(),
+            advanced: cx.focus_handle(),
+            advanced_open: Cell::new(false),
+            reveal_advanced: Rc::new(Cell::new(false)),
             methods: cx.focus_handle(),
             passphrase: cx.focus_handle(),
             remember: cx.focus_handle(),
             actions: cx.focus_handle(),
             protocol_cursor: Cell::new(None),
-            method_cursor: Cell::new(None),
             action_cursor: Cell::new(None),
             discard: Cell::new(false),
             diagnostics: ScrollHandle::new(),
@@ -83,6 +82,7 @@ impl HostEditorControls {
         [
             &self.protocols,
             &self.tabs,
+            &self.advanced,
             &self.methods,
             &self.passphrase,
             &self.remember,
@@ -96,13 +96,33 @@ impl HostEditorControls {
         TabStop::Control(self.switches[switch as usize].clone())
     }
 
+    /// The stop above the fields: the protocol of a new record.
     pub(in crate::app::view) fn navigation(&self, creating: bool) -> Vec<TabStop> {
-        let mut stops = Vec::new();
         if creating {
-            stops.push(TabStop::Control(self.protocols.clone()));
+            vec![TabStop::Control(self.protocols.clone())]
+        } else {
+            Vec::new()
         }
-        stops.push(TabStop::Control(self.tabs.clone()));
+    }
+
+    /// The stops after the first screen: the line that folds the Advanced part and,
+    /// while it is open, its pages.
+    pub(in crate::app::view) fn advanced_stops(&self) -> Vec<TabStop> {
+        let mut stops = vec![TabStop::Control(self.advanced.clone())];
+        if self.advanced_open.get() {
+            stops.push(TabStop::Control(self.tabs.clone()));
+        }
         stops
+    }
+
+    pub(in crate::app::view) fn advanced_shown(&self) -> bool {
+        self.advanced_open.get()
+    }
+
+    /// Folds the Advanced part, as a form that was just opened has it.
+    pub(in crate::app::view) fn fold_advanced(&self) {
+        self.advanced_open.set(false);
+        self.reveal_advanced.set(false);
     }
 }
 
@@ -117,13 +137,19 @@ impl ShelluneView {
             .map_or(ProtocolKind::Ssh, |draft| draft.protocol());
         // Selecting the same segment must not rebuild the form and lose e.g. a custom port.
         if protocol != current {
+            // Someone comparing protocols keeps the part they opened.
+            let open = self.host_editor_controls.advanced_open.get();
             self.switch_form_protocol(protocol, cx);
+            self.host_editor_controls.advanced_open.set(open);
         }
         self.host_editor_controls.protocol_cursor.set(None);
     }
 
-    pub(super) fn choose_host_method(&mut self, choice: MethodChoice, cx: &mut Context<Self>) {
-        self.host_editor_controls.method_cursor.set(None);
+    pub(in crate::app::view) fn choose_host_method(
+        &mut self,
+        choice: MethodChoice,
+        cx: &mut Context<Self>,
+    ) {
         let kind = choice.kind();
         if choice == MethodChoice::KeyFile
             && self
@@ -169,11 +195,162 @@ impl ShelluneView {
 
     fn reset_editor_section(&mut self, cx: &mut Context<Self>) {
         self.jump_picker = None;
-        self.host_body_scroll.set_offset(gpui::Point::default());
-        self.host_editor_controls.method_cursor.set(None);
+        self.host_editor_controls.reveal_advanced.set(true);
         self.host_editor_controls.switch_cursor.set(None);
-        self.host_editor_controls.revealed.set(None);
         cx.notify();
+    }
+
+    pub(super) fn toggle_host_advanced(&mut self, cx: &mut Context<Self>) {
+        let open = !self.host_editor_controls.advanced_open.get();
+        self.host_editor_controls.advanced_open.set(open);
+        self.reset_editor_section(cx);
+    }
+
+    /// Unfolds one page of the SSH form's Advanced part.
+    pub(in crate::app::view) fn open_host_section(&mut self, tab: HostEditorTab) {
+        self.host_editor_tab = tab;
+        self.host_editor_controls.advanced_open.set(true);
+    }
+
+    /// Keeps the SSH form open with why it was refused: the field at fault is marked,
+    /// brought on screen from whatever part it is folded in, and takes the keyboard.
+    pub(in crate::app::view) fn show_host_refusal(
+        &mut self,
+        draft: &HostDraft,
+        saved: Option<&HostConfig>,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let problem = draft.first_problem(saved);
+        let located = problem.as_ref().map(|(which, _)| *which);
+        let reason = problem.map_or(reason, |(_, text)| text);
+        self.clear_all_host_field_invalids(cx);
+        self.last_invalid_host_field = located;
+        self.host_editor_controls.revealed.set(None);
+        if let Some(which) = located {
+            if let Some(tab) = HostEditorTab::for_problem(which) {
+                self.open_host_section(tab);
+            }
+            self.set_host_field_invalid(which, true, cx);
+            let entity = match which {
+                Ok(field) => self.host_fields.as_ref().map(|fields| fields.get(field)),
+                Err(field) => self
+                    .host_connection_fields
+                    .as_ref()
+                    .map(|fields| fields.get(field)),
+            };
+            self.field_focus_pending = entity.map(|field| field.read(cx).focus_handle().clone());
+        } else if let Some(refused) = draft.automation_problem() {
+            self.show_automation_problem(&refused, &reason, cx);
+        }
+        self.hosts.set_message(reason, true);
+        cx.notify();
+    }
+
+    /// [`Self::show_host_refusal`] for the form of another protocol.
+    pub(in crate::app::view) fn show_protocol_refusal(
+        &mut self,
+        draft: &crate::app::hosts::ProtocolDraft,
+        problem: &crate::app::hosts::ConnectionProblem,
+        cx: &mut Context<Self>,
+    ) {
+        let field = problem.field();
+        self.clear_all_protocol_field_invalids(cx);
+        self.host_editor_controls.revealed.set(None);
+        // Scripts and triggers have no field: the domain answers for them on the name.
+        if field == ConnectionFormField::Name
+            && let Some(refused) = draft.automation_problem()
+        {
+            self.last_invalid_protocol_field = None;
+            self.show_automation_problem(&refused, problem.reason(), cx);
+            self.hosts.set_message(problem.to_string(), true);
+            cx.notify();
+            return;
+        }
+        if let Some(tab) = ConnectionEditorTab::for_field(field) {
+            self.connection_editor_tab = tab;
+            self.host_editor_controls.advanced_open.set(true);
+        }
+        self.last_invalid_protocol_field = Some(field);
+        self.set_protocol_field_invalid(field, true, cx);
+        self.field_focus_pending = self
+            .protocol_fields
+            .as_ref()
+            .and_then(|fields| fields.get(field))
+            .map(|field| field.read(cx).focus_handle().clone());
+        let label = field.label(self.strings());
+        self.hosts.set_message(format!("{label}: {problem}"), true);
+        cx.notify();
+    }
+
+    /// Unfolds the login scripts and triggers of the open form and puts the keyboard on
+    /// the one that was refused.
+    fn show_automation_problem(
+        &mut self,
+        problem: &shellune_core::AutomationProblem,
+        reason: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = if self.host_fields.is_some() {
+            self.open_host_section(HostEditorTab::Automation);
+            super::super::automation::Scope::Host
+        } else {
+            self.connection_editor_tab = ConnectionEditorTab::Automation;
+            self.host_editor_controls.advanced_open.set(true);
+            super::super::automation::Scope::Connection
+        };
+        self.host_editor_controls.reveal_advanced.set(true);
+        let focus = self.reveal_automation_problem(scope, problem, reason, cx);
+        self.field_focus_pending = Some(focus);
+    }
+
+    /// Before a frame is built: moves the keyboard off a control of the open form that
+    /// is not drawn any more - its page was folded, or another choice took its field
+    /// away - to one that is.
+    pub(in crate::app::view) fn settle_host_form_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ssh = self.host_fields.is_some();
+        if (!ssh && self.protocol_fields.is_none())
+            || self.host_confirm_discard
+            || self.palette.is_some()
+        {
+            return;
+        }
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        let owned = self.host_editor_controls.owns(&focused)
+            || self
+                .host_fields
+                .as_ref()
+                .is_some_and(|fields| fields.owns_focus(&focused, cx))
+            || self
+                .host_connection_fields
+                .as_ref()
+                .is_some_and(|fields| fields.owns_focus(&focused, cx))
+            || self
+                .protocol_fields
+                .as_ref()
+                .is_some_and(|fields| fields.owns_focus(&focused, cx));
+        if !owned {
+            return;
+        }
+        let stops = if ssh {
+            self.host_dialog_tab_stops()
+        } else {
+            self.protocol_dialog_tab_stops()
+        };
+        if !stops.iter().any(|stop| stop.handle(cx) == focused) {
+            let controls = &self.host_editor_controls;
+            window.focus(if ssh {
+                &controls.methods
+            } else {
+                &controls.advanced
+            });
+        }
     }
 
     pub(super) fn toggle_connection_remember(&mut self, cx: &mut Context<Self>) {
@@ -232,6 +409,10 @@ impl ShelluneView {
             return;
         }
         let ssh = self.host_fields.is_some();
+        if self.method_menu_key(MethodForm::Host, event, window, cx) {
+            return;
+        }
+        let controls = &self.host_editor_controls;
         if event.keystroke.key == "enter"
             && event.keystroke.modifiers.number_of_modifiers() == 1
             && event.keystroke.modifiers.secondary()
@@ -248,6 +429,7 @@ impl ShelluneView {
         let Some(handle) = [
             &controls.protocols,
             &controls.tabs,
+            &controls.advanced,
             &controls.methods,
             &controls.remember,
             &controls.passphrase,
@@ -309,19 +491,12 @@ impl ShelluneView {
                     .set(Some(key.moved(at, choices.len())));
             }
         } else if handle == &controls.methods {
-            let Some(draft) = self.hosts.draft() else {
-                return;
-            };
-            let at = controls
-                .method_cursor
-                .get()
-                .unwrap_or_else(|| method_index(draft.auth()));
+            if matches!(key, StopKey::Choose | StopKey::Next | StopKey::Previous) {
+                self.toggle_method_menu(MethodForm::Host, window, cx);
+            }
+        } else if handle == &controls.advanced {
             if key == StopKey::Choose {
-                self.choose_host_method(HOST_METHODS[at], cx);
-            } else {
-                controls
-                    .method_cursor
-                    .set(Some(key.moved(at, HOST_METHODS.len())));
+                self.toggle_host_advanced(cx);
             }
         } else if handle == &controls.actions {
             let at = controls.action_cursor.get().unwrap_or(SAVE_ACTION);
@@ -372,6 +547,10 @@ impl ShelluneView {
         let mut row = components::segmented(metrics)
             .relative()
             .track_focus(focus)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                self.hold_host_focus(HostFocus::Switch(switch)),
+            )
             .debug_selector(move || switch.selector().to_owned())
             .child(
                 self.host_anchor(HostFocus::Switch(switch), move |window, _| {
@@ -432,6 +611,63 @@ impl ShelluneView {
         })
     }
 
+    /// [`Self::host_field_anchor`] for a control of the form that is not a field.
+    pub(super) fn host_control_anchor(
+        &self,
+        name: &'static str,
+        control: &FocusHandle,
+    ) -> impl IntoElement + use<> {
+        let control = control.clone();
+        self.host_anchor(HostFocus::Control(name), move |window, _| {
+            control.is_focused(window)
+        })
+    }
+
+    /// Scrolls the form so its Advanced part starts at the top, once after it was
+    /// unfolded or turned to another page.
+    pub(super) fn host_advanced_reveal(&self) -> impl IntoElement + use<> {
+        let wanted = self.host_editor_controls.reveal_advanced.clone();
+        let open = self.host_editor_controls.advanced_open.get();
+        let scroll = self.host_body_scroll.clone();
+        canvas(
+            move |bounds, window, cx| {
+                if !wanted.replace(false) || !open {
+                    return;
+                }
+                let mut offset = scroll.offset();
+                let lowest = -scroll.max_offset().height.max(px(0.));
+                let y = (offset.y + scroll.bounds().top() - bounds.top()).clamp(lowest, px(0.));
+                if y != offset.y {
+                    offset.y = y;
+                    scroll.set_offset(offset);
+                    // The new offset is drawn by the next frame.
+                    let shell = window.current_view();
+                    cx.defer(move |cx| cx.notify(shell));
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// For the press on a control that is only partly on screen: the form stays where it
+    /// is, or the control would move from under the pointer before it is released.
+    pub(in crate::app::view) fn hold_host_control(
+        &self,
+        name: &'static str,
+    ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
+        self.hold_host_focus(HostFocus::Control(name))
+    }
+
+    fn hold_host_focus(
+        &self,
+        id: HostFocus,
+    ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
+        let revealed = self.host_editor_controls.revealed.clone();
+        move |_, _, _| revealed.set(Some(id))
+    }
+
     fn host_anchor<F: Fn(&Window, &App) -> bool + 'static>(
         &self,
         id: HostFocus,
@@ -465,22 +701,15 @@ impl ShelluneView {
                     .y
                     .clamp(-scroll.max_offset().height.max(px(0.)), px(0.));
                 scroll.set_offset(offset);
-                window.refresh();
+                // The new offset is drawn by the next frame.
+                let shell = window.current_view();
+                cx.defer(move |cx| cx.notify(shell));
             },
             |_, (), _, _| {},
         )
         .absolute()
         .inset_0()
     }
-}
-
-pub(super) fn method_index(auth: AuthMethodKind) -> usize {
-    HOST_METHODS
-        .iter()
-        .position(|choice| {
-            choice.kind() == auth || (*choice == MethodChoice::KeyFile && auth.needs_key_path())
-        })
-        .unwrap_or_default()
 }
 
 pub(super) const SAVE_ACTION: usize = 2;

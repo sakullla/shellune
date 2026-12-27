@@ -255,7 +255,64 @@ fn new_default_shell(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+/// Does what a person does before pressing a part of a host form that is not in sight:
+/// opens the list of sign-in methods, unfolds Advanced, scrolls the form.
+fn reach_form_control(cx: &mut VisualTestContext, selector: &str) {
+    if cx.debug_bounds(selector).is_none() {
+        let list = selector
+            .split_once(".method.")
+            .and_then(|(form, _)| match form {
+                "hosts.auth.remote" => Some("hosts.auth"),
+                "quick" => Some("quick.methods"),
+                "remote" => Some("remote.methods"),
+                _ => None,
+            });
+        let folded = ["editor.tab.", "field.group", "field.tags"]
+            .iter()
+            .any(|part| selector.contains(part));
+        if let Some(list) = list {
+            click(cx, list);
+        } else if folded && selector.starts_with("hosts.") {
+            click(cx, "hosts.editor.advanced");
+        } else if folded && selector.starts_with("connection.") {
+            click(cx, "connection.editor.advanced");
+        }
+        return;
+    }
+    let in_form = !selector.contains(".method.")
+        && [
+            "hosts.auth",
+            "hosts.field.",
+            "hosts.key.",
+            "hosts.remember",
+            "hosts.editor.advanced",
+            "connection.field.",
+            "connection.auth.",
+            "connection.editor.advanced",
+        ]
+        .iter()
+        .any(|part| selector.starts_with(part));
+    if in_form && let Some(form) = cx.debug_bounds("hosts.editor.body") {
+        let row = bounds_of(cx, selector);
+        let shift = if row.top() < form.top() {
+            form.top() - row.top()
+        } else {
+            (form.bottom() - row.bottom()).min(px(0.0))
+        };
+        if shift != px(0.0) {
+            cx.simulate_mouse_move(form.center(), None, Modifiers::default());
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: form.center(),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.0), shift)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+    }
+}
+
 fn click(cx: &mut VisualTestContext, selector: &str) {
+    reach_form_control(cx, selector);
     let bounds = bounds_of(cx, selector);
     let center = bounds.center();
     cx.simulate_click(point(center.x, center.y), Modifiers::default());

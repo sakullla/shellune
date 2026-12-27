@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::app::hosts::HostField;
+use shellune_core::{LoginStep, MAX_LOGIN_STEPS, SendText, Trigger, TriggerAction};
 
 fn editor_window<'a>(
     cx: &'a mut TestAppContext,
@@ -31,12 +32,14 @@ async fn invalid_test_and_save_focus_the_problem_and_escape_keeps_a_draft_by_def
     click(vcx, "hosts.more.0");
     click(vcx, "host.menu.edit");
     assert!(vcx.debug_bounds("connection.protocol").is_none());
-    click(vcx, "hosts.auth.summary");
-    assert!(vcx.debug_bounds("hosts.group.auth").is_some());
+    assert!(
+        vcx.debug_bounds("hosts.editor.advanced.count").is_some(),
+        "a saved host says how many optional settings it has"
+    );
     click(vcx, "hosts.cancel");
 
     click(vcx, "hosts.new");
-    type_into(vcx, "hosts.field.user", "ops");
+    assert!(vcx.debug_bounds("hosts.editor.tabs").is_none());
     click(vcx, "hosts.editor.tab.network");
     // No address is supplied, so validation must stop before any network operation.
     click(vcx, "hosts.editor.test");
@@ -49,7 +52,22 @@ async fn invalid_test_and_save_focus_the_problem_and_escape_keeps_a_draft_by_def
     );
     type_here(vcx, "192.0.2.5");
     assert!(vcx.debug_bounds("hosts.message").is_none());
-    clear_field(vcx, "hosts.field.port", 2);
+    // A user name is asked for, never guessed.
+    click(vcx, "hosts.save");
+    assert!(vcx.update(|_, app| view.read(app).host_field_invalid_for_test(HostField::User)));
+    type_here(vcx, "ops");
+    // `user@host:port` in the address fills the fields that are still blank.
+    clear_field(vcx, "hosts.field.user", 3);
+    clear_field(vcx, "hosts.field.address", "192.0.2.5".len());
+    vcx.write_to_clipboard(ClipboardItem::new_string("ops@192.0.2.5:2222".to_owned()));
+    press_key(vcx, "secondary-v");
+    vcx.update(|_, app| {
+        let draft = view.read(app).hosts_state().draft().expect("the draft");
+        assert_eq!(draft.text(HostField::Address), "192.0.2.5");
+        assert_eq!(draft.text(HostField::User), "ops");
+        assert_eq!(draft.text(HostField::Port), "2222");
+    });
+    clear_field(vcx, "hosts.field.port", 4);
     type_here(vcx, "0");
     click(vcx, "hosts.editor.tab.automation");
     click(vcx, "hosts.save");
@@ -57,6 +75,42 @@ async fn invalid_test_and_save_focus_the_problem_and_escape_keeps_a_draft_by_def
     press_key(vcx, "end");
     press_key(vcx, "backspace");
     type_here(vcx, "2200");
+    // A refused optional setting unfolds its page and takes the keyboard.
+    click(vcx, "hosts.editor.tab.network");
+    let body = "hosts.editor.body";
+    scroll_wholly_into_view(vcx, body, "hosts.editor.connection.override");
+    click(vcx, "hosts.editor.connection.override");
+    let misses = "hosts.connection.keepalive-misses";
+    scroll_wholly_into_view(vcx, body, misses);
+    clear_field(vcx, misses, 2);
+    type_here(vcx, "0");
+    click(vcx, "hosts.editor.advanced");
+    assert!(vcx.debug_bounds("hosts.editor.tabs").is_none());
+    click(vcx, "hosts.save");
+    assert_inside_bounds(
+        bounds_of(vcx, misses),
+        bounds_of(vcx, body),
+        "refused optional setting",
+    );
+    press_key(vcx, "end");
+    press_key(vcx, "backspace");
+    type_here(vcx, "3");
+    assert!(vcx.debug_bounds("hosts.message").is_none());
+    // So does a refused trigger list, which has no field of its own.
+    let trigger = Trigger::new("prompt", "$", TriggerAction::Notify).expect("a trigger");
+    vcx.update(|_, app| {
+        view.update(app, |view, _| {
+            let draft = view.hosts_mut_for_test().draft_mut().expect("the draft");
+            draft.set_triggers(vec![trigger.clone(), trigger.clone()]);
+        });
+    });
+    refused_list_takes_the_keyboard(vcx, "hosts", "hosts.automation.list");
+    vcx.update(|_, app| {
+        view.update(app, |view, _| {
+            let draft = view.hosts_mut_for_test().draft_mut().expect("the draft");
+            draft.set_triggers(Vec::new());
+        });
+    });
     press_key(vcx, "escape");
     assert!(vcx.debug_bounds("hosts.discard.confirm").is_some());
     press_key(vcx, "enter");
@@ -71,4 +125,41 @@ async fn invalid_test_and_save_focus_the_problem_and_escape_keeps_a_draft_by_def
     press_key(vcx, "enter");
     assert!(vcx.debug_bounds("hosts.editor").is_none());
     assert_eq!(dir.store().load().unwrap().hosts().len(), 1);
+
+    // The form of another protocol points at its login script the same way.
+    click(vcx, "hosts.new");
+    click(vcx, "connection.protocol.telnet");
+    type_into(vcx, "connection.field.address", "192.0.2.6");
+    let send = SendText::Text { text: "ops".into() };
+    let step = LoginStep::new("login:", send, 5).expect("a step");
+    vcx.update(|_, app| {
+        view.update(app, |view, _| {
+            let panel = view.hosts_mut_for_test();
+            let draft = panel.protocol_draft_mut().expect("the draft");
+            draft.set_login_script(vec![step; MAX_LOGIN_STEPS + 1]);
+        });
+    });
+    refused_list_takes_the_keyboard(vcx, "connection", "connection.automation.script.list");
+    assert_eq!(dir.store().load().unwrap().connections().len(), 0);
+}
+
+/// Saves the form of `prefix` with its Advanced part folded, and expects the automation
+/// page to unfold with the keyboard on `list`, in sight.
+fn refused_list_takes_the_keyboard(cx: &mut VisualTestContext, prefix: &str, list: &'static str) {
+    let tabs: &'static str = format!("{prefix}.editor.tabs").leak();
+    if cx.debug_bounds(tabs).is_some() {
+        click(cx, &format!("{prefix}.editor.advanced"));
+    }
+    assert!(cx.debug_bounds(tabs).is_none());
+    click(cx, &format!("{prefix}.save"));
+    redraw(cx);
+    bounds_of(cx, &format!("{prefix}.message"));
+    let list = bounds_of(cx, list);
+    let focused = cx.update(|window, app| window.focused_bounds(app).expect("focus"));
+    assert_eq!(focused, list, "the refused list holds the keyboard");
+    let body = bounds_of(cx, "hosts.editor.body");
+    assert!(
+        list.top() >= body.top() && list.top() < body.bottom(),
+        "{list:?} starts outside {body:?}"
+    );
 }

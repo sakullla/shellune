@@ -30,50 +30,38 @@ impl ShelluneView {
             );
         }
 
-        let mut methods = components::segmented(metrics)
-            .flex_col()
-            .flex_nowrap()
-            .w_full()
-            .debug_selector(|| "remote.methods".to_owned());
-        for choices in MethodChoice::ALL.chunks(3) {
-            let mut row = div().flex().w_full().gap(metrics.space(spacing::HALF));
-            for &choice in choices {
-                let selector = choice.debug_selector();
-                let option = components::segment(choice.label(strings), choice == method, metrics)
-                    .flex_1()
-                    .min_w_0()
-                    .px(metrics.space(spacing::NARROW))
-                    .justify_center()
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .tooltip(components::tooltip(choice.hint(strings)))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        if let Some(panel) = this.remote.as_mut() {
-                            panel.select_method(choice);
-                        }
-                        let field = if choice.takes_password() {
-                            Some(&this.remote_fields.password)
-                        } else if choice.needs_key_path() {
-                            Some(&this.remote_fields.key_path)
-                        } else {
-                            None
-                        };
-                        if let Some(field) = field {
-                            this.field_focus_pending = Some(field.read(cx).focus_handle().clone());
-                        }
-                        cx.notify();
-                    }));
-                row = row.child(components::tab_button(option));
-            }
-            methods = methods.child(row);
-        }
+        let beside = if method.takes_password() {
+            Some(self.remote_field(
+                SharedString::from("remote.password"),
+                if method == MethodChoice::Auto {
+                    copy::ux().host_password_optional
+                } else {
+                    strings.auth_password
+                },
+                self.remote_fields.password.clone(),
+            ))
+        } else if method.needs_key_path() {
+            Some(self.remote_field(
+                SharedString::from("remote.key"),
+                strings.auth_key,
+                self.remote_fields.key_path.clone(),
+            ))
+        } else {
+            None
+        };
         form = form.child(
             div()
                 .flex()
                 .flex_col()
                 .gap(metrics.space(spacing::NARROW))
-                .child(components::section_label(strings.host_auth_title, metrics))
-                .child(methods)
+                .child(
+                    components::form_row(metrics)
+                        .child(self.method_cell(MethodForm::Remote, method, cx))
+                        .child(
+                            components::form_cell(1.0, components::FORM_FIELD_MIN_WIDTH, metrics)
+                                .children(beside),
+                        ),
+                )
                 .child(caption_line(method.hint(strings).to_owned(), metrics)),
         );
         if method == MethodChoice::ManagedKey {
@@ -102,24 +90,6 @@ impl ShelluneView {
             );
         }
 
-        if method.takes_password() {
-            form = form.child(self.remote_field(
-                SharedString::from("remote.password"),
-                if method == MethodChoice::Auto {
-                    copy::ux().host_password_optional
-                } else {
-                    strings.auth_password
-                },
-                self.remote_fields.password.clone(),
-            ));
-        }
-        if method.needs_key_path() {
-            form = form.child(self.remote_field(
-                SharedString::from("remote.key"),
-                strings.auth_key,
-                self.remote_fields.key_path.clone(),
-            ));
-        }
         if method.needs_passphrase() {
             form = form.child(self.remote_field(
                 SharedString::from("remote.passphrase"),

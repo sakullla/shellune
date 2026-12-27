@@ -240,8 +240,11 @@ locale_table! {
         monitor_background_polling_badge: "Sampling in background", "后台持续采样中";
 
         // R3 redesign: Host Editor tabs, tag chips, and non-destructive Test Connection
-        host_tab_general: "General", "基础连接";
-        host_tab_auth: "Auth & Security", "认证与安全";
+        host_tab_general: "Group & Tags", "分组与标签";
+        host_tab_auth: "Security", "安全";
+        /// The folded optional part of a host form, and how many of its settings are set.
+        form_advanced: "Advanced", "高级";
+        form_advanced_set: "{count} set", "已设置 {count} 项";
         host_tab_network: "Network & Jump", "网络与跳板";
         host_tab_automation: "Automation", "自动化";
         connection_tab_display_devices: "Display & Devices", "显示与设备";
@@ -288,8 +291,6 @@ locale_table! {
         palette_mode_commands: "Commands", "命令";
         palette_mode_connections: "Hosts & sessions", "主机与会话";
         palette_mode_library: "Snippets & notes", "片段与笔记";
-        palette_total: "{count} results", "共 {count} 项";
-        palette_single: "1 result", "共 1 项";
         palette_limited: "Showing {shown} of {total}", "显示 {shown} / {total} 项";
         palette_scope_reset: "Search all categories", "在全部分类中搜索";
         palette_clear_query: "Clear search", "清空搜索";
@@ -320,7 +321,6 @@ locale_table! {
         quick_conflicting_port: "The ports differ. Remove the port from the address or clear Port.", "地址里的端口与端口栏不一致，请清空其中一处。";
         quick_split_right: "SSH · Split right", "SSH · 向右分屏";
         quick_split_down: "SSH · Split below", "SSH · 向下分屏";
-        quick_session: "Temporary SSH", "临时 SSH";
         remote_host_changed: "Server identity has changed", "服务器身份已变化";
         remote_verify_first: "Check the new fingerprint with the server administrator before reconnecting.", "重新连接前，请先向服务器管理员核对新指纹。";
         remote_replace_question: "Remove the saved {algorithm} key for {server}?", "确认移除 {server} 已保存的 {algorithm} 密钥？";

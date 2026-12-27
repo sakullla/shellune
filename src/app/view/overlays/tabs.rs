@@ -387,21 +387,19 @@ impl ShelluneView {
         let total = self.workspace.layout().tabs().len();
         let count = rows.len();
         let filtering = !list.query(cx).is_empty();
-        let number = if filtering {
-            format!("{count} / {total}")
-        } else {
-            total.to_string()
-        };
-        let tally = div()
-            .debug_selector(|| "tabs.list.count".to_owned())
-            .text_size(metrics.label_size())
-            .text_color(theme::swatch(colors::TEXT_SECONDARY))
-            .child(SharedString::from(number));
+        let tally = filtering.then(|| {
+            div()
+                .debug_selector(|| "tabs.list.count".to_owned())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                .child(SharedString::from(format!("{count} / {total}")))
+                .into_any_element()
+        });
         let (header, _) = self.modal_header_with_trailing(
             Some(Icon::Layers),
             strings.tab_list_title.to_owned(),
             None,
-            Some(tally.into_any_element()),
+            tally,
             "tabs.list.close",
             cx,
             |view, cx| {
@@ -514,20 +512,9 @@ impl ShelluneView {
                     .debug_selector(|| "tabs.list".to_owned())
                     .child(results),
             );
-        let hint = |keys: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::NARROW))
-                .child(components::kbd(keys, metrics))
-                .child(label)
-        };
-        let footer = components::modal_footer(metrics)
+        let hint = |keys: &'static str, label: &'static str| key_hint(keys, label, metrics);
+        let footer = picker_footer(metrics)
             .debug_selector(|| "tabs.list.footer".to_owned())
-            .justify_start()
-            .gap(metrics.space(spacing::BASE))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(colors::TEXT_SECONDARY))
             .when(count > 0, |row| {
                 row.child(hint("↑↓", strings.palette_key_move))
                     .child(hint("↵", labels.switch))

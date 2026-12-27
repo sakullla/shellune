@@ -39,6 +39,59 @@ mod history;
 mod rename;
 pub(super) mod tabs;
 
+/// The bottom line of a searchable list - the palette, the shortcut commands and their
+/// chooser: what the keys do here, over the same rule (R9).
+pub(super) fn picker_footer(metrics: Metrics) -> Div {
+    components::modal_footer(metrics)
+        .justify_start()
+        .gap(metrics.space(spacing::BASE))
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(colors::TEXT_SECONDARY))
+}
+
+/// One key of a [`picker_footer`] and what it does.
+pub(super) fn key_hint(
+    keys: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    metrics: Metrics,
+) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.space(spacing::NARROW))
+        .child(components::kbd(keys, metrics))
+        .child(label.into())
+}
+
+/// A sentence of keys, "↑↓ select · Enter fill in", drawn as [`key_hint`]s. What does
+/// not fit is left out whole.
+pub(super) fn key_hints(text: &str, metrics: Metrics) -> Div {
+    let named = |word: &str| {
+        matches!(word, "Tab" | "Esc" | "F2")
+            || word.ends_with("Enter")
+            || word.contains('+')
+            || !word.chars().any(|c| c.is_alphanumeric())
+            || word.starts_with('⌘')
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .min_w_0()
+        .h(metrics.compact_control_height())
+        .overflow_hidden()
+        .gap(metrics.space(spacing::SNUG))
+        .text_size(metrics.caption_size())
+        .text_color(theme::swatch(colors::TEXT_SECONDARY))
+        .children(text.split('·').map(|part| {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            let keys = words.iter().take_while(|word| named(word)).count();
+            key_hint(words[..keys].join(" "), words[keys..].join(" "), metrics)
+                .h(metrics.compact_control_height())
+        }))
+}
+
 /// A template preview temporarily covers the palette. Keep its actual field so
 /// the query, selection and caret survive while the result catalogue is refreshed.
 pub(super) struct PaletteReturn {

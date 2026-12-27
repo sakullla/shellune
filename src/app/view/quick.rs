@@ -1,6 +1,7 @@
 //! Temporary SSH connections. A successful handoff moves just the chosen
 //! credentials into the attempt and clears the form before it can be reused.
 
+use super::connection::MethodForm;
 use super::shell::{ModalBehaviour, ModalContent};
 use super::*;
 use crate::app::hosts::{QuickTargetParse, parse_quick_target_detailed, quick_form_endpoint};
@@ -277,7 +278,7 @@ impl ShelluneView {
         true
     }
 
-    fn clear_quick_issue(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_quick_issue(&mut self, cx: &mut Context<Self>) {
         if let Some(issue) = self.quick_error.take() {
             issue
                 .field
@@ -379,19 +380,6 @@ fn apply_quick_auth(host: &mut HostConfig, method: MethodChoice, key_path: &str)
     }
 }
 
-/// Debug selector of one quick-connection method, distinct from the remote form.
-fn quick_method_selector(choice: MethodChoice) -> &'static str {
-    match choice {
-        MethodChoice::Auto => "quick.method.auto",
-        MethodChoice::Password => "quick.method.password",
-        MethodChoice::KeyFile => "quick.method.key",
-        MethodChoice::EncryptedKeyFile => "quick.method.key-passphrase",
-        MethodChoice::Agent => "quick.method.agent",
-        // Not selectable from the quick form until the vault wiring lands.
-        MethodChoice::ManagedKey => "quick.method.managed-key",
-    }
-}
-
 impl ShelluneView {
     pub(super) fn bind_quick_fields(&mut self, cx: &mut Context<Self>) {
         for field in [
@@ -462,6 +450,9 @@ impl ShelluneView {
                 field: self.quick_address.clone(),
                 message: reason,
             });
+        }
+        if self.method_menu_key(MethodForm::Quick, event, window, cx) {
+            return true;
         }
         let controls = &self.quick_controls;
         if window
@@ -536,15 +527,17 @@ impl ShelluneView {
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         let metrics = self.metrics();
         let destination = match self.quick_split_axis {
-            Some(SplitAxis::LeftRight) => wb.quick_split_right,
-            Some(SplitAxis::TopBottom) => wb.quick_split_down,
-            None => wb.quick_session,
+            Some(SplitAxis::LeftRight) => Some(wb.quick_split_right),
+            Some(SplitAxis::TopBottom) => Some(wb.quick_split_down),
+            None => None,
         };
         let (header, subtitle) = self.modal_header_with_trailing(
             Some(Icon::Plug),
             strings.quick_connect_title.to_owned(),
-            Some(wb.quick_address_hint.to_owned()),
-            Some(components::chip(destination, Tone::Neutral, metrics).into_any_element()),
+            None,
+            destination.map(|destination| {
+                components::chip(destination, Tone::Neutral, metrics).into_any_element()
+            }),
             "quick.close",
             cx,
             Self::cancel_quick_connect,
@@ -571,7 +564,7 @@ impl ShelluneView {
                     .child(copy::ux().quick_hint),
             )
             .child(components::tab_button(
-                components::button(strings.host_cancel, Variant::Secondary, metrics)
+                components::button(strings.host_cancel, Variant::Ghost, metrics)
                     .id("quick.cancel")
                     .tab_index(2)
                     .debug_selector(|| "quick.cancel".to_owned())
@@ -629,63 +622,48 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let method = self.quick_method;
-        let mut methods = components::segmented(metrics)
-            .w_full()
-            .debug_selector(|| "quick.methods".to_owned());
-        for choice in MethodChoice::ALL
-            .into_iter()
-            .filter(|&m| m != MethodChoice::ManagedKey)
-        {
-            let selector = quick_method_selector(choice);
-            methods = methods.child(components::tab_button(
-                components::segment(choice.label(strings), choice == method, metrics)
-                    .id(selector)
-                    // The common Tab path stays address, port, user, secret.
-                    .tab_index(1)
-                    .flex_grow()
-                    .justify_center()
-                    .px(metrics.space(spacing::TIGHT))
-                    .debug_selector(move || selector.to_owned())
-                    .tooltip(components::tooltip(choice.hint(strings)))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        if !view.quick_open || view.quick_method == choice {
-                            return;
-                        }
-                        view.quick_method = choice;
-                        view.clear_quick_issue(cx);
-                        let next = if choice.takes_password() {
-                            Some(&view.quick_password)
-                        } else if choice.needs_key_path() {
-                            Some(&view.quick_key)
-                        } else {
-                            None
-                        };
-                        if let Some(next) = next {
-                            window.focus(next.read(cx).focus_handle());
-                        }
-                        cx.notify();
-                    })),
-            ));
-        }
-        let fields = div()
-            .flex()
-            .items_start()
-            .gap(metrics.space(spacing::SNUG))
-            .child(div().flex_1().min_w_0().child(self.remote_field(
-                "quick.address".into(),
-                strings.host_field_address,
-                self.quick_address.clone(),
-            )))
+        let short = components::FORM_SHORT_FIELD_MIN_WIDTH;
+        let account = components::form_row(metrics)
             .child(
-                div()
-                    .flex_none()
-                    .w(metrics.scale(108.0))
+                components::form_cell(1.0, components::FORM_FIELD_MIN_WIDTH, metrics)
+                    .id("quick.address.cell")
+                    .tooltip(components::tooltip(
+                        copy::workbench_ux::workbench_ux_for(self.workspace.locale())
+                            .quick_address_hint,
+                    ))
                     .child(self.remote_field(
-                        "quick.port".into(),
-                        strings.host_field_port,
-                        self.quick_port.clone(),
+                        "quick.address".into(),
+                        strings.host_field_address,
+                        self.quick_address.clone(),
                     )),
+            )
+            .child(
+                components::form_cell(0.3, short, metrics).child(self.remote_field(
+                    "quick.port".into(),
+                    strings.host_field_port,
+                    self.quick_port.clone(),
+                )),
+            )
+            .child(
+                components::form_cell(0.6, short, metrics).child(self.remote_field(
+                    "quick.user".into(),
+                    strings.host_field_user,
+                    self.quick_user.clone(),
+                )),
             );
+        let beside = if method.takes_password() {
+            let label = if method == MethodChoice::Auto {
+                copy::ux().host_password_optional
+            } else {
+                strings.auth_password
+            };
+            Some(self.quick_field("quick.password", label, &self.quick_password))
+        } else if method.needs_key_path() {
+            Some(self.quick_field("quick.key", strings.auth_key, &self.quick_key))
+        } else {
+            None
+        };
+        let group = || div().flex().flex_col().gap(metrics.space(spacing::NARROW));
         let mut form = div()
             .flex()
             .flex_col()
@@ -693,35 +671,28 @@ impl ShelluneView {
             .gap(metrics.space(spacing::SNUG))
             .debug_selector(|| "quick.panel".to_owned())
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.space(spacing::NARROW))
-                    .child(fields)
+                group()
+                    .child(account)
                     .children(self.quick_message(&self.quick_address))
-                    .children(self.quick_message(&self.quick_port)),
+                    .children(self.quick_message(&self.quick_port))
+                    .children(self.quick_message(&self.quick_user)),
             )
-            .child(self.quick_field("quick.user", strings.host_field_user, &self.quick_user))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.space(spacing::NARROW))
-                    .child(components::section_label(strings.host_auth_title, metrics))
-                    .child(methods)
+                group()
+                    .child(
+                        components::form_row(metrics)
+                            .child(self.method_cell(MethodForm::Quick, method, cx))
+                            .child(
+                                components::form_cell(
+                                    1.0,
+                                    components::FORM_FIELD_MIN_WIDTH,
+                                    metrics,
+                                )
+                                .children(beside),
+                            ),
+                    )
                     .child(caption_line(method.hint(strings).to_owned(), metrics)),
             );
-        if method.takes_password() {
-            let label = if method == MethodChoice::Auto {
-                copy::ux().host_password_optional
-            } else {
-                strings.auth_password
-            };
-            form = form.child(self.quick_field("quick.password", label, &self.quick_password));
-        }
-        if method.needs_key_path() {
-            form = form.child(self.quick_field("quick.key", strings.auth_key, &self.quick_key));
-        }
         if method.needs_passphrase() {
             form = form.child(self.quick_field(
                 "quick.passphrase",
