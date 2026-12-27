@@ -82,6 +82,110 @@ fn chart_summary(metrics: Metrics) -> Div {
         .gap(metrics.space(spacing::HAIRLINE))
 }
 
+/// Draws one normalized series and the light area under it. A missing sample breaks the
+/// line instead of drawing a zero.
+fn paint_series(
+    bounds: Bounds<Pixels>,
+    positions: &[f32],
+    points: &[Option<f32>],
+    color: gpui::Rgba,
+    window: &mut Window,
+) {
+    let inner_w = (f32::from(bounds.size.width) - CHART_PAD * 2.0).max(1.0);
+    let inner_h = (f32::from(bounds.size.height) - CHART_PAD * 2.0).max(1.0);
+    let baseline = bounds.origin.y + px(CHART_PAD + inner_h);
+    let drawn: Vec<Option<gpui::Point<Pixels>>> = positions
+        .iter()
+        .zip(points)
+        .map(|(x, value)| {
+            value.map(|value| {
+                point(
+                    bounds.origin.x + px(CHART_PAD + x * inner_w),
+                    baseline - px(inner_h * value.clamp(0.0, 1.0)),
+                )
+            })
+        })
+        .collect();
+    for segment in drawn.split(Option::is_none) {
+        let segment: Vec<_> = segment.iter().flatten().copied().collect();
+        let (Some(first), Some(last)) = (segment.first(), segment.last()) else {
+            continue;
+        };
+        if segment.len() == 1 {
+            let mut dot = PathBuilder::stroke(px(MONITOR_SPARKLINE_DOT_STROKE));
+            dot.move_to(point(first.x - px(MONITOR_SPARKLINE_DOT_HALF), first.y));
+            dot.line_to(point(first.x + px(MONITOR_SPARKLINE_DOT_HALF), first.y));
+            if let Ok(path) = dot.build() {
+                window.paint_path(path, color);
+            }
+            continue;
+        }
+        let mut area = PathBuilder::fill();
+        area.move_to(point(first.x, baseline));
+        let mut line = PathBuilder::stroke(px(MONITOR_SPARKLINE_LINE_STROKE));
+        line.move_to(*first);
+        for at in &segment {
+            area.line_to(*at);
+            line.line_to(*at);
+        }
+        area.line_to(point(last.x, baseline));
+        area.close();
+        if let Ok(path) = area.build() {
+            window.paint_path(path, theme::faded(color, 0.10));
+        }
+        if let Ok(path) = line.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// The small trend of a folded section: the same lines as the full chart, without its
+/// scale and its readout. Nothing until there are two samples.
+fn sparkline(positions: Vec<f32>, series: Vec<(Vec<Option<f32>>, gpui::Rgba)>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            for (points, color) in &series {
+                paint_series(bounds, &positions, points, *color, window);
+            }
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
+pub(super) fn percent_sparkline(series: &TrendSeriesF32, color: gpui::Rgba) -> Option<AnyElement> {
+    let points: Vec<_> = series
+        .iter()
+        .map(|(_, value)| value.filter(|v| v.is_finite()).map(|v| v / 100.0))
+        .collect();
+    (points.iter().flatten().count() > 1)
+        .then(|| sparkline(sample_positions(series), vec![(points, color)]))
+}
+
+pub(super) fn rate_sparkline(
+    (first, second): &(TrendSeriesF64, TrendSeriesF64),
+    colors: (gpui::Rgba, gpui::Rgba),
+) -> Option<AnyElement> {
+    let valid = |value: &Option<f64>| value.filter(|v| v.is_finite() && *v >= 0.0);
+    let top = first
+        .iter()
+        .chain(second)
+        .filter_map(|(_, value)| valid(value))
+        .fold(1024.0_f64, f64::max);
+    let points = |series: &TrendSeriesF64| -> Vec<Option<f32>> {
+        series
+            .iter()
+            .map(|(_, value)| valid(value).map(|v| (v / top) as f32))
+            .collect()
+    };
+    let lines = vec![(points(first), colors.0), (points(second), colors.1)];
+    lines
+        .iter()
+        .any(|(line, _)| line.iter().flatten().count() > 1)
+        .then(|| sparkline(sample_positions(first), lines))
+}
+
 impl ShelluneView {
     /// Interactive `0..=100%` chart with Y-axis scale labels, `Now / Peak / Avg` summary,
     /// `None` gap breaks, and mouse-hover crosshair + timestamp/value tooltip (R8).
@@ -328,68 +432,7 @@ impl ShelluneView {
                         }
 
                         for (points, color) in &series {
-                            let area_color = theme::faded(*color, 0.10);
-                            let mut segment: Vec<gpui::Point<Pixels>> = Vec::new();
-                            let flush =
-                                |segment: &mut Vec<gpui::Point<Pixels>>, window: &mut Window| {
-                                    if segment.len() >= 2 {
-                                        let mut area = PathBuilder::fill();
-                                        area.move_to(point(segment[0].x, baseline_y));
-                                        for pt in segment.iter() {
-                                            area.line_to(*pt);
-                                        }
-                                        if let Some(last) = segment.last() {
-                                            area.line_to(point(last.x, baseline_y));
-                                        }
-                                        area.close();
-                                        if let Ok(path) = area.build() {
-                                            window.paint_path(path, area_color);
-                                        }
-
-                                        let mut builder =
-                                            PathBuilder::stroke(px(MONITOR_SPARKLINE_LINE_STROKE));
-                                        builder.move_to(segment[0]);
-                                        for pt in segment.iter().skip(1) {
-                                            builder.line_to(*pt);
-                                        }
-                                        if let Ok(path) = builder.build() {
-                                            window.paint_path(path, *color);
-                                        }
-                                    } else if segment.len() == 1 {
-                                        let pt = segment[0];
-                                        let mut builder =
-                                            PathBuilder::stroke(px(MONITOR_SPARKLINE_DOT_STROKE));
-                                        builder.move_to(point(
-                                            pt.x - px(MONITOR_SPARKLINE_DOT_HALF),
-                                            pt.y,
-                                        ));
-                                        builder.line_to(point(
-                                            pt.x + px(MONITOR_SPARKLINE_DOT_HALF),
-                                            pt.y,
-                                        ));
-                                        if let Ok(path) = builder.build() {
-                                            window.paint_path(path, *color);
-                                        }
-                                    }
-                                    segment.clear();
-                                };
-
-                            for (idx, value) in points.iter().enumerate() {
-                                match value {
-                                    Some(norm) => {
-                                        let x =
-                                            bounds.origin.x + px(pad + positions[idx] * inner_w);
-                                        let y = bounds.origin.y
-                                            + px(pad + inner_h * (1.0 - norm.clamp(0.0, 1.0)));
-                                        segment.push(point(x, y));
-                                    }
-                                    None => {
-                                        // Explicit gap: break polyline instead of drawing 0.
-                                        flush(&mut segment, window);
-                                    }
-                                }
-                            }
-                            flush(&mut segment, window);
+                            paint_series(bounds, &positions, points, *color, window);
                         }
 
                         // Hover vertical crosshair + active point markers.

@@ -49,6 +49,17 @@ fn local_tab(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> Sessio
     id
 }
 
+fn assert_fits_inside_bounds(part: gpui::Bounds<Pixels>, whole: gpui::Bounds<Pixels>, what: &str) {
+    assert!(
+        part.size.width > px(0.0)
+            && part.left() >= whole.left() - px(0.5)
+            && part.right() <= whole.right() + px(0.5)
+            && part.top() >= whole.top() - px(0.5)
+            && part.bottom() <= whole.bottom() + px(0.5),
+        "{what}: {part:?} leaves {whole:?}"
+    );
+}
+
 fn toggle_monitor_from_bar(vcx: &mut VisualTestContext) {
     click(vcx, "session.monitor");
     redraw(vcx);
@@ -125,6 +136,14 @@ fn snapshot(at_ms: u64) -> ResourceSnapshot {
             tx_bytes_per_sec: None,
         }],
     }
+}
+
+/// Opens the details of one resource section.
+fn open_section(vcx: &mut VisualTestContext, section: &str) {
+    let head: &'static str = format!("monitor.section.{section}").leak();
+    scroll_wholly_into_view(vcx, "monitor.resources", head);
+    click(vcx, head);
+    redraw(vcx);
 }
 
 /// Monitor is a Tools entry for SSH and local terminal tabs and absent for serial; it
@@ -532,7 +551,8 @@ async fn local_containers_have_no_sudo_and_explain_a_missing_engine(cx: &mut Tes
         });
     });
     redraw(vcx);
-    click(vcx, "monitor.ctr.logs");
+    assert!(vcx.debug_bounds("monitor.ctr.logs").is_none());
+    click(vcx, "monitor.ctr.quick.logs.abc123def456");
     redraw(vcx);
     let (launches, notice) = vcx.update(|_window, app| {
         let v = view.read(app);
@@ -761,6 +781,20 @@ async fn the_monitor_fits_the_desktop_in_both_languages(cx: &mut TestAppContext)
                     );
                 }
                 if tab == "monitor.tab.resources" {
+                    // All four values and the host stand in the docked panel unscrolled.
+                    let page = bounds_of(vcx, "monitor.resources");
+                    for section in ["cpu", "memory", "disk", "network"] {
+                        let value = bounds_of(vcx, &format!("monitor.section.{section}.value"));
+                        assert_fits_inside_bounds(value, page, &format!("{what}: {section}"));
+                        assert!(
+                            vcx.debug_bounds(format!("monitor.chart.{section}").leak())
+                                .is_none(),
+                            "{what}: {section} is folded"
+                        );
+                    }
+                    assert_fits_inside_bounds(bounds_of(vcx, "monitor.host"), page, &what);
+                    open_section(vcx, "cpu");
+                    open_section(vcx, "network");
                     let y_top = bounds_of(vcx, "monitor.chart.cpu.yaxis.top");
                     let y_bot = bounds_of(vcx, "monitor.chart.cpu.yaxis.bottom");
                     assert!(
@@ -924,6 +958,8 @@ async fn expanding_and_docking_keep_the_monitor_as_it_was(cx: &mut TestAppContex
             toggle_monitor_from_bar(vcx);
         }
         seed_monitor(vcx, &view, id, 120);
+        open_section(vcx, "memory");
+        assert!(vcx.debug_bounds("monitor.chart.memory").is_some());
         click(vcx, "monitor.tab.processes");
         vcx.update(|_window, app| {
             view.update(app, |v, cx| {
@@ -984,6 +1020,27 @@ async fn expanding_and_docking_keep_the_monitor_as_it_was(cx: &mut TestAppContex
         assert_eq!(state(vcx), before, "docking keeps everything");
         assert_eq!(scroll(vcx, false), px(-200.0));
     }
+
+    // Full screen opens every section; what the user folds or opened stays so on both.
+    click(vcx, "monitor.tab.resources");
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    for section in ["cpu", "memory", "disk", "network"] {
+        let chart = format!("monitor.chart.{section}").leak();
+        assert!(vcx.debug_bounds(chart).is_some(), "{section}");
+    }
+    open_section(vcx, "cpu");
+    click(vcx, "monitor.fullscreen.dock");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.chart.memory").is_some());
+    assert!(vcx.debug_bounds("monitor.chart.cpu").is_none());
+    click(vcx, "monitor.side.expand");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.chart.cpu").is_none());
+    assert!(vcx.debug_bounds("monitor.chart.disk").is_some());
+    click(vcx, "monitor.fullscreen.dock");
+    click(vcx, "monitor.tab.processes");
+    redraw(vcx);
 
     // Unpause local and verify moving never samples again, preserves in-flight probes,
     // keeps timer across moves, and stops on background / page switch / disable.
@@ -1437,9 +1494,7 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     assert!(expanded(vcx));
     assert!(vcx.debug_bounds("monitor.host.details").is_some());
 
-    // Round to the first stops: ask the AI, then dock back.
-    press_key(vcx, "tab");
-    redraw(vcx);
+    // Round to the first stop, which docks back.
     press_key(vcx, "tab");
     redraw(vcx);
     enter(vcx);
@@ -1471,6 +1526,169 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     redraw(vcx);
     assert!(!fullscreen(vcx, &view));
     assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
+
+    if !monitor_open(vcx, &view) {
+        toggle_monitor_from_bar(vcx);
+    }
+    the_monitor_keeps_the_keyboard_when_the_control_that_had_it_goes(vcx, &view, id);
+}
+
+/// Every way a focused control of the docked monitor leaves the screen hands the keyboard
+/// to the monitor, and nothing typed next reaches the shell beside it. Ends closed.
+fn the_monitor_keeps_the_keyboard_when_the_control_that_had_it_goes(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+) {
+    use crate::app::monitor::{MonitorFailure, SessionMonitorState};
+    use shellune_core::monitor::{
+        MonitorModuleStatus, NetworkPortEntry, ServiceManagerKind, ServiceState, SocketProtocol,
+        SystemServiceEntry, SystemServiceOverview,
+    };
+
+    let pane = vcx.update(|_, app| view.read(app).pane_of(id).expect("a terminal").clone());
+    let sent = sent_bytes(&pane, vcx);
+    let change = |vcx: &mut VisualTestContext, edit: &dyn Fn(&mut SessionMonitorState)| {
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                edit(v.monitor_state_mut_for_test(id));
+                cx.notify();
+            })
+        });
+        redraw(vcx);
+    };
+    let kept = |vcx: &mut VisualTestContext, why: &str| {
+        redraw(vcx);
+        assert!(
+            vcx.update(|window, app| {
+                view.read(app)
+                    .destination_focus(Destination::Monitor)
+                    .is_focused(window)
+            }),
+            "{why}"
+        );
+        for key in ["x", "enter", "space"] {
+            press_key(vcx, key);
+        }
+        assert_eq!(sent_bytes(&pane, vcx), sent, "{why}");
+    };
+    let rows = |pids: &[u32]| -> Vec<ProcessEntry> {
+        pids.iter()
+            .map(|&pid| process(pid, "worker", Some(pid as f32)))
+            .collect()
+    };
+
+    // The process whose command has the keyboard is no longer the chosen one, or is gone.
+    change(vcx, &|st| {
+        st.select_tab(MonitorTab::Processes);
+        st.apply_processes(rows(&[1, 2, 3]));
+        st.selected_pid = Some(3);
+    });
+    click(vcx, "monitor.process.copy_pid");
+    press_key(vcx, "down");
+    kept(vcx, "another process was chosen");
+    click(vcx, "monitor.process.copy_pid");
+    change(vcx, &|st| st.apply_processes(rows(&[1, 3])));
+    assert!(vcx.debug_bounds("monitor.process.details").is_none());
+    kept(vcx, "the process ended");
+
+    // A question answered, a menu picked from, a notice acted on.
+    change(vcx, &|st| {
+        let entry = process(3, "worker", Some(3.0));
+        st.confirm_process(&entry, ProcessAction::Terminate, false);
+    });
+    click(vcx, "monitor.confirm.cancel");
+    kept(vcx, "the question was answered");
+    click(vcx, "monitor.interval");
+    redraw(vcx);
+    click(vcx, "monitor.interval.option.5");
+    kept(vcx, "the interval was picked");
+    change(vcx, &|st| {
+        st.apply_failure(MonitorFailure::Transient("timed out".into()), 1_000);
+    });
+    click(vcx, "monitor.retry");
+    kept(vcx, "the failure was retried");
+    click(vcx, "monitor.pause");
+    redraw(vcx);
+    click(vcx, "monitor.paused.resume");
+    kept(vcx, "sampling went on");
+
+    // The other tables choose rows with the arrows and lose them the same way.
+    let port = NetworkPortEntry {
+        protocol: SocketProtocol::Tcp,
+        local_address: "127.0.0.1".into(),
+        local_port: 80,
+        peer_address: None,
+        peer_port: None,
+        state: "LISTEN".into(),
+        pid: Some(7),
+        process_name: None,
+    };
+    change(vcx, &|st| {
+        st.select_tab(MonitorTab::Ports);
+        let mut next = port.clone();
+        next.local_port = 81;
+        // Two sockets that share an address and an owner are one row to step over.
+        st.apply_ports(MonitorModuleStatus::Available(vec![
+            port.clone(),
+            port.clone(),
+            next,
+        ]));
+        assert_eq!(st.port_list.len(), 2);
+    });
+    press_key(vcx, "down");
+    press_key(vcx, "down");
+    vcx.update(|_, app| {
+        let st = view.read(app).monitor_state_for_test(id).expect("state");
+        assert_eq!(st.selected_port_row(), Some(1));
+    });
+    redraw(vcx);
+    click(vcx, "monitor.port.details.copy");
+    change(vcx, &|st| {
+        st.apply_ports(MonitorModuleStatus::Available(Vec::new()));
+    });
+    kept(vcx, "the port closed");
+    change(vcx, &|st| {
+        st.select_tab(MonitorTab::Services);
+        st.apply_services(MonitorModuleStatus::Available(SystemServiceOverview {
+            manager: ServiceManagerKind::Systemd,
+            services: ["a.service", "b.service"]
+                .map(|name| SystemServiceEntry {
+                    name: name.into(),
+                    state: ServiceState::Active,
+                    sub_state: String::new(),
+                    load_state: None,
+                    description: String::new(),
+                    pid: None,
+                })
+                .into(),
+        }));
+    });
+    press_key(vcx, "down");
+    redraw(vcx);
+    click(vcx, "monitor.service.stop.0");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    escape(vcx);
+    press_key(vcx, "down");
+    assert!(vcx.debug_bounds("monitor.service.stop.0").is_none());
+    kept(vcx, "another service was chosen");
+
+    // A hidden command is a stop that shows itself, and the only ones are drawn.
+    let mut shown = false;
+    for _ in 0..40 {
+        press_key(vcx, "tab");
+        redraw(vcx);
+        shown |= vcx.debug_bounds("monitor.service.quick.0.shown").is_some();
+    }
+    assert!(shown, "Tab reaches and reveals a row's own commands");
+    assert_eq!(sent_bytes(&pane, vcx), sent);
+
+    // Closing the panel is what gives the terminal its keys back.
+    click(vcx, "monitor.service.1");
+    escape(vcx);
+    assert!(!monitor_open(vcx, view));
+    assert!(terminal_has_keys(vcx, view, id));
 }
 
 /// Where the containers need more rights, both ways on - Retry and sudo - are reached with
@@ -1697,7 +1915,11 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
     );
 
     // Interactive chart anatomy: time windows, Y-axis labels, Now/Peak/Avg stats, and None gap.
-    assert!(vcx.debug_bounds("monitor.window.bar").is_some());
+    assert!(vcx.debug_bounds("monitor.section.cpu.trend").is_some());
+    for section in ["network", "memory", "cpu"] {
+        open_section(vcx, section);
+    }
+    assert!(vcx.debug_bounds("monitor.section.cpu.trend").is_none());
     assert!(vcx.debug_bounds("monitor.chart.cpu.yaxis").is_some());
     assert!(vcx.debug_bounds("monitor.chart.cpu.stats").is_some());
     assert!(vcx.debug_bounds("monitor.chart.memory.yaxis").is_some());
@@ -1711,6 +1933,8 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
             .cpu_series()
             .len()
     });
+    click(vcx, "monitor.interval");
+    redraw(vcx);
     click(vcx, "monitor.window.5m");
     redraw(vcx);
     let len_5m = vcx.update(|_w, app| {
@@ -1720,6 +1944,8 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
             .cpu_series()
             .len()
     });
+    click(vcx, "monitor.interval");
+    redraw(vcx);
     click(vcx, "monitor.window.15m");
     redraw(vcx);
     let series_15m = vcx.update(|_w, app| {
@@ -1728,6 +1954,7 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
             .expect("state")
             .cpu_series()
     });
+    assert!(vcx.debug_bounds("monitor.interval.menu").is_none());
     assert!(len_5m >= len_1m);
     assert!(
         series_15m.len() > len_5m,
@@ -1743,6 +1970,7 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
     // Continuous multi-point horizontal hover sweep across the CPU chart canvas:
     // plot origin.y must NEVER shift (no vertical jitter) and distinct X positions track
     // distinct sample indices while keeping the tooltip visible.
+    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.chart.cpu.canvas");
     let canvas_before = bounds_of(vcx, "monitor.chart.cpu.canvas");
     let hover_y = canvas_before.center().y;
     let mut seen_indices = Vec::new();
@@ -1900,9 +2128,9 @@ async fn extended_monitor_views_per_core_disk_io_tree_ports_containers_services_
     });
     redraw(vcx);
 
-    // Expand per-core CPU bars and verify Disk I/O card renders.
-    click(vcx, "monitor.cpu.cores.toggle");
-    redraw(vcx);
+    // The details of the CPU name each core, and the disk's its throughput.
+    open_section(vcx, "cpu");
+    open_section(vcx, "disk");
     assert!(vcx.debug_bounds("monitor.cpu.cores.grid").is_some());
     assert!(vcx.debug_bounds("monitor.cpu.core.0").is_some());
     assert!(vcx.debug_bounds("monitor.cpu.core.1").is_some());
@@ -2040,6 +2268,8 @@ async fn extended_monitor_views_per_core_disk_io_tree_ports_containers_services_
             cx.notify();
         });
     });
+    redraw(vcx);
+    click(vcx, "monitor.ctr.row.ctr123456789");
     redraw(vcx);
     assert!(vcx.debug_bounds("monitor.ctr.stats.ctr123456789").is_some());
     assert!(vcx.debug_bounds("monitor.ctr.ports.ctr123456789").is_some());
@@ -2233,7 +2463,10 @@ async fn cross_module_linkage_ai_sftp_mount_and_ssh_port_forwarding(cx: &mut Tes
     redraw(vcx);
 
     // 2) Disk mount -> Open in SFTP opens SFTP directly at `/var`.
+    assert!(vcx.debug_bounds("monitor.disk.open_sftp").is_none());
+    open_section(vcx, "disk");
     sftp_remote.0.lock().expect("lock").sent.clear();
+    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.disk.open_sftp");
     click(vcx, "monitor.disk.open_sftp");
     redraw(vcx);
     assert!(vcx.update(|_w, app| {
@@ -2283,6 +2516,8 @@ async fn cross_module_linkage_ai_sftp_mount_and_ssh_port_forwarding(cx: &mut Tes
 
     // 4) SSH Container Port -> Forward Port prefills Forwards bottom drawer for port 9090.
     click(vcx, "monitor.tab.containers");
+    redraw(vcx);
+    click(vcx, "monitor.ctr.row.api112233445");
     redraw(vcx);
     click(vcx, "monitor.ctr.port.forward.api112233445.9090");
     redraw(vcx);
@@ -2378,7 +2613,10 @@ async fn cross_module_linkage_ai_sftp_mount_and_ssh_port_forwarding(cx: &mut Tes
     });
     redraw(lvcx);
     assert!(
-        lvcx.debug_bounds("monitor.disk.open_sftp").is_none(),
+        {
+            open_section(lvcx, "disk");
+            lvcx.debug_bounds("monitor.disk.open_sftp").is_none()
+        },
         "local session hides Open in SFTP"
     );
     click(lvcx, "monitor.tab.ports");
@@ -2389,6 +2627,8 @@ async fn cross_module_linkage_ai_sftp_mount_and_ssh_port_forwarding(cx: &mut Tes
         "local session hides SSH Forward Port on listening ports"
     );
     click(lvcx, "monitor.tab.containers");
+    redraw(lvcx);
+    click(lvcx, "monitor.ctr.row.loc112233445");
     redraw(lvcx);
     assert!(
         lvcx.debug_bounds("monitor.ctr.ports.loc112233445")
@@ -2481,6 +2721,10 @@ async fn t6_monitor_services_confirmed_lifecycle_permission_diagnostics_and_comp
     // 2. Services lifecycle action requires explicit confirmation, executes on confirm,
     // triggers post-action probe refresh, and surfaces permission diagnostics on failure.
     click(vcx, "monitor.tab.services");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.service.restart.0").is_some());
+    assert!(vcx.debug_bounds("monitor.service.reload.0").is_none());
+    click(vcx, "monitor.service.0");
     redraw(vcx);
     assert!(vcx.debug_bounds("monitor.service.restart.0").is_some());
     assert!(vcx.debug_bounds("monitor.service.reload.0").is_some());
@@ -2676,8 +2920,11 @@ async fn monitoring_paused_before_the_first_sample_has_a_one_shot_refresh(cx: &m
     });
     redraw(vcx);
     click(vcx, "monitor.pause");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.paused").is_some());
     click(vcx, "monitor.tab.processes");
     redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.paused").is_none());
     assert!(vcx.debug_bounds("monitor.paused.empty").is_some());
     assert_eq!(
         vcx.update(|_, app| view
@@ -2717,7 +2964,8 @@ async fn monitoring_paused_before_the_first_sample_has_a_one_shot_refresh(cx: &m
         60
     );
     assert_eq!(probes(vcx, &view), before + 1);
-    click(vcx, "monitor.pause");
+    redraw(vcx);
+    click(vcx, "monitor.paused.resume");
     assert!(probes(vcx, &view) > before + 1);
 }
 
@@ -2749,7 +2997,7 @@ async fn disk_pressure_shortcut_selects_the_fullest_other_mount_and_its_own_tren
         })
     });
     redraw(vcx);
-    scroll_wholly_into_view(vcx, "monitor.resources", "monitor.disk.other_high");
+    assert!(vcx.debug_bounds("monitor.disk.low").is_none());
     click(vcx, "monitor.disk.other_high");
     redraw(vcx);
     vcx.update(|_, app| {
@@ -2761,6 +3009,20 @@ async fn disk_pressure_shortcut_selects_the_fullest_other_mount_and_its_own_tren
         );
         assert!(state.open_dropdown.is_none());
     });
+    assert!(
+        vcx.debug_bounds("monitor.disk.low").is_some(),
+        "the mount shown is low itself, and the folded section says so"
+    );
+    // Paused and with every warning on, the four values still need no scrolling.
+    click(vcx, "monitor.pause");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.paused.resume").is_some());
+    assert!(vcx.debug_bounds("monitor.disk.other_high").is_some());
+    let page = bounds_of(vcx, "monitor.resources");
+    for section in ["cpu", "memory", "disk", "network"] {
+        let value = bounds_of(vcx, &format!("monitor.section.{section}.value"));
+        assert_fits_inside_bounds(value, page, section);
+    }
 }
 
 #[gpui::test]
@@ -2997,7 +3259,15 @@ async fn container_actions_follow_the_id_and_clear_when_the_target_changes(
             container("abcd11223344", "web"),
             container("efab55667788", "worker"),
         ],
-        images: vec![],
+        images: ["1", "2"]
+            .map(|tag| shellune_core::monitor::ContainerImage {
+                id: "sha256:9999".into(),
+                repository: "demo".into(),
+                tag: tag.into(),
+                size: "7.8 MB".into(),
+                created: "2 weeks ago".into(),
+            })
+            .into(),
         networks: vec![],
         volumes: vec![],
     };
@@ -3018,7 +3288,7 @@ async fn container_actions_follow_the_id_and_clear_when_the_target_changes(
     redraw(vcx);
     let before = probes(vcx, &view);
     assert!(vcx.debug_bounds("monitor.ctr.remove").is_none());
-    click(vcx, "monitor.ctr.manage.abcd11223344");
+    press_key(vcx, "down");
     redraw(vcx);
     assert!(
         vcx.debug_bounds("monitor.ctr.actions.abcd11223344")
@@ -3042,6 +3312,40 @@ async fn container_actions_follow_the_id_and_clear_when_the_target_changes(
         vcx.debug_bounds("monitor.ctr.actions.abcd11223344")
             .is_some()
     );
+    // Two tags of one image are two rows: each is chosen and removed by its own name.
+    click(vcx, "monitor.containers.sub.images");
+    redraw(vcx);
+    press_key(vcx, "down");
+    press_key(vcx, "down");
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.monitor_state_mut_for_test(id)
+                .apply_containers_with_runtime((overview.clone(), runtime.clone()));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    let (first, second) = (
+        bounds_of(vcx, "monitor.img.demo:1"),
+        bounds_of(vcx, "monitor.img.demo:2"),
+    );
+    assert!(second.top() - first.bottom() < px(1.0), "only one is open");
+    click(vcx, "monitor.img.remove");
+    redraw(vcx);
+    vcx.update(|_, app| {
+        let st = view.read(app).monitor_state_for_test(id).expect("state");
+        assert!(matches!(
+            &st.pending_confirm,
+            Some(crate::app::monitor::MonitorConfirm::ImageRemove { reference, .. })
+                if reference == "demo:2"
+        ));
+    });
+    click(vcx, "monitor.confirm.cancel");
+    click(vcx, "monitor.containers.sub.containers");
+    redraw(vcx);
+    press_key(vcx, "down");
+    press_key(vcx, "down");
+    redraw(vcx);
     scroll_wholly_into_view(vcx, "monitor.containers.list", "monitor.ctr.remove");
     click(vcx, "monitor.ctr.remove");
     redraw(vcx);
@@ -3049,7 +3353,7 @@ async fn container_actions_follow_the_id_and_clear_when_the_target_changes(
     click(vcx, "monitor.containers.engine.podman");
     redraw(vcx);
     assert!(vcx.debug_bounds("monitor.confirm").is_none());
-    assert!(vcx.debug_bounds("monitor.ctr.card.abcd11223344").is_none());
+    assert!(vcx.debug_bounds("monitor.ctr.row.abcd11223344").is_none());
     assert!(vcx.debug_bounds("monitor.paused.empty").is_some());
     assert!(vcx.debug_bounds("monitor.header.updated").is_none());
     vcx.update(|_, app| {
@@ -3166,10 +3470,41 @@ async fn capped_services_can_be_filtered_and_privilege_changes_cancel_confirmati
     click(vcx, "monitor.tab.services");
     redraw(vcx);
     let row = bounds_of(vcx, "monitor.service.0");
-    let identity = bounds_of(vcx, "monitor.service.identity.0");
-    let actions = bounds_of(vcx, "monitor.service.actions.0");
-    assert!(identity.bottom() <= actions.top() + px(1.0));
-    assert!(actions.right() <= row.right() + px(1.0) && actions.bottom() <= row.bottom() + px(1.0));
+    for (tab, header) in [
+        ("processes", "monitor.processes.header"),
+        ("ports", "monitor.ports.header"),
+        ("services", "monitor.services.header"),
+    ] {
+        if tab == "ports" {
+            vcx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    let st = v.monitor_state_mut_for_test(id);
+                    st.apply_ports(MonitorModuleStatus::Available(vec![
+                        shellune_core::monitor::NetworkPortEntry {
+                            protocol: shellune_core::monitor::SocketProtocol::Tcp,
+                            local_address: "::1".into(),
+                            local_port: 80,
+                            peer_address: None,
+                            peer_port: None,
+                            state: String::new(),
+                            pid: None,
+                            process_name: None,
+                        },
+                    ]));
+                    cx.notify();
+                });
+            });
+        }
+        click(vcx, &format!("monitor.tab.{tab}"));
+        redraw(vcx);
+        let heading = bounds_of(vcx, header);
+        assert_eq!(
+            heading.left(),
+            row.left(),
+            "{tab}: the heading is over its rows"
+        );
+        assert_eq!(heading.size.width, row.size.width, "{tab}");
+    }
     assert!(vcx.debug_bounds("monitor.services.cap").is_some());
     click(vcx, "monitor.services.filter.failed");
     redraw(vcx);
@@ -3422,7 +3757,6 @@ async fn port_search_and_paging_keep_the_same_socket_between_surfaces(cx: &mut T
             .monitor_state_for_test(id)
             .expect("monitor state");
         assert_eq!(st.port_list.len(), 4096);
-        assert_eq!(st.port_list.count(PortScope::Tcp), 2048);
         assert_eq!(st.port_list.scope(), PortScope::All);
         assert_eq!(st.port_list.query(), "");
     });

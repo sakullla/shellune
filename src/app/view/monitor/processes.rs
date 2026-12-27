@@ -4,7 +4,6 @@ use super::*;
 
 const PROCESS_TOOLBAR_WIDTH: f32 = 700.0;
 const COMMAND_EXTRA_WIDTH: f32 = 96.0;
-const PROCESS_FACT_MAX_WIDTH: f32 = 154.0;
 const COMMAND_LINE_MAX_HEIGHT: f32 = 112.0;
 
 impl ShelluneView {
@@ -27,21 +26,11 @@ impl ShelluneView {
         let sort_desc = state.is_none_or(|s| s.process_sort_desc);
         let columns = self.monitor_process_columns(metrics);
 
-        let mut root = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .p(metrics.scale(spacing::SNUG))
-            .gap(metrics.scale(spacing::TIGHT))
-            .debug_selector(|| "monitor.processes".to_owned());
+        let mut root = table::page("monitor.processes", metrics);
 
         let wide = self.monitor_surface_width(metrics) >= metrics.scale(PROCESS_TOOLBAR_WIDTH);
-        let mut toolbar = div()
+        let mut toolbar = table::margin(metrics)
             .flex()
-            .flex_none()
-            .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
             .when(wide, |row| row.items_center())
             .when(!wide, |row| row.flex_col());
@@ -56,14 +45,15 @@ impl ShelluneView {
         }
 
         if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
-            root = root.child(problem);
+            root = root.child(table::margin(metrics).child(problem));
         }
 
         let Some(st) = state else {
-            return root.child(monitor_placeholders(6, metrics));
+            return root.child(table::margin(metrics).child(monitor_placeholders(6, metrics)));
         };
         if let Some((tone, msg)) = st.process_notice.as_ref() {
-            root = root.child(monitor_notice_strip(*tone, msg, metrics));
+            root =
+                root.child(table::margin(metrics).child(monitor_notice_strip(*tone, msg, metrics)));
         }
 
         let list_data = st.process_list();
@@ -115,10 +105,7 @@ impl ShelluneView {
             .justify_between()
             .gap(metrics.scale(spacing::HAIRLINE))
             .debug_selector(|| "monitor.processes.presets".to_owned());
-        let mut preset_chips = div()
-            .flex()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
+        let mut preset_chips = monitor_choices(metrics);
         for preset in ProcessFilterPreset::ALL {
             let label = match preset {
                 ProcessFilterPreset::All => ux.process_filter_all,
@@ -144,14 +131,8 @@ impl ShelluneView {
             preset_chips = preset_chips.child(chip);
         }
 
-        let mut mode_chips = div()
-            .flex()
-            .flex_none()
+        let mut mode_chips = monitor_choices(metrics)
             .ml_auto()
-            .rounded(metrics.radius_small())
-            .bg(theme::swatch(palette::CANVAS))
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
             .debug_selector(|| "monitor.processes.view_mode".to_owned());
         for mode in [ProcessViewMode::Table, ProcessViewMode::Tree] {
             let label = match mode {
@@ -175,25 +156,28 @@ impl ShelluneView {
         }
         preset_row = preset_row.child(preset_chips).child(mode_chips);
 
-        root = root.child(toolbar.child(preset_row)).child(
-            div()
-                .flex_none()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .debug_selector(move || {
-                    if capped {
-                        "monitor.processes.cap".to_owned()
-                    } else {
-                        "monitor.processes.count".to_owned()
-                    }
-                })
-                .child(count_line),
-        );
+        // The total says nothing by itself; what a filter, the cap or a zombie changes
+        // does.
+        let counted = capped || st.process_filter_active() || zombie_count > 0;
+        root = root
+            .child(toolbar.child(preset_row))
+            .children(counted.then(|| {
+                table::margin(metrics)
+                    .whitespace_normal()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(move || {
+                        if capped {
+                            "monitor.processes.cap".to_owned()
+                        } else {
+                            "monitor.processes.count".to_owned()
+                        }
+                    })
+                    .child(count_line)
+            }));
 
-        root = root.child(
-            self.monitor_process_header(session_id, sort_key, sort_desc, columns, metrics, cx),
-        );
+        let heading =
+            self.monitor_process_header(session_id, sort_key, sort_desc, columns, metrics, cx);
 
         let mut list = div()
             .id("monitor.processes.list")
@@ -262,32 +246,21 @@ impl ShelluneView {
                 metrics,
                 cx,
             );
-            // A selected row and its expanded details occupy one scroll slot. The
-            // keyboard and the list therefore agree on the index of every process.
-            if selected {
-                list = list.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .min_w_0()
-                        .child(row)
-                        .child(self.monitor_process_details(
-                            session_id,
-                            kind,
-                            proc,
-                            can_act,
-                            actions_open,
-                            metrics,
-                            cx,
-                        )),
-                );
-            } else {
-                list = list.child(row);
-            }
+            let details = selected.then(|| {
+                self.monitor_process_details(
+                    session_id,
+                    kind,
+                    proc,
+                    can_act,
+                    actions_open,
+                    metrics,
+                    cx,
+                )
+            });
+            list = list.child(table::slot(row, details));
         }
 
-        root.child(list)
+        root.child(table::frame(metrics).child(heading).child(list))
     }
 
     fn monitor_process_header(
@@ -311,26 +284,15 @@ impl ShelluneView {
             } else {
                 ""
             };
-            let mut cell = div()
-                .truncate()
-                .text_size(metrics.caption_size())
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
+            let mut cell = table::cell(width, metrics)
+                .when(active, |cell| {
+                    cell.font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
                 })
-                .text_color(theme::swatch(if active {
-                    palette::ACCENT_ON_TINT
-                } else {
-                    palette::TEXT_SECONDARY
-                }))
-                .child(format!("{label}{arrow}"));
-            cell = match width {
-                Some(w) => cell.flex_none().w(metrics.scale(w)),
-                None => cell.flex_1().min_w_0().when(key.is_none(), |cell| {
+                .when(width.is_none() && key.is_none(), |cell| {
                     cell.flex_basis(metrics.scale(COMMAND_EXTRA_WIDTH))
-                }),
-            };
+                })
+                .child(format!("{label}{arrow}"));
             if right {
                 cell = cell.text_right();
             }
@@ -405,15 +367,7 @@ impl ShelluneView {
                 true,
             ));
         }
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::TIGHT))
-            .min_h(metrics.hit_target())
-            .rounded(metrics.radius_small())
-            .bg(theme::swatch(palette::SURFACE_HOVER))
+        table::heading(metrics)
             .debug_selector(|| "monitor.processes.header".to_owned())
             .children(cells)
     }
@@ -432,15 +386,7 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let ux = monitor_ux_for(self.workspace.locale());
         let pid = proc.pid;
-        let number = |text: String, width: f32| {
-            div()
-                .flex_none()
-                .w(metrics.scale(width))
-                .truncate()
-                .text_right()
-                .font_family(crate::app::terminal::monospace_family())
-                .child(text)
-        };
+        let number = |text: String, width: f32| table::figure(text, width, metrics);
         let user = if proc.user.trim().is_empty() {
             ux.metric_unavailable.to_owned()
         } else {
@@ -451,9 +397,7 @@ impl ShelluneView {
             |kib| format_bytes(kib.saturating_mul(1024)),
         );
         let ancestor_only = tree_row.is_some_and(|r| !r.is_direct_match);
-        let name_color = if is_selected {
-            palette::ACCENT_ON_TINT
-        } else if ancestor_only {
+        let name_color = if ancestor_only {
             palette::TEXT_MUTED
         } else {
             palette::TEXT_PRIMARY
@@ -529,26 +473,9 @@ impl ShelluneView {
                 .child(proc.command.clone()),
         );
 
-        let mut row = div()
+        let mut row = table::row(is_selected, metrics)
             .id(SharedString::from(format!("monitor.process.{pid}")))
             .debug_selector(move || format!("monitor.process.{pid}"))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::TIGHT))
-            .min_h(metrics.control_height())
-            .rounded(metrics.radius_small())
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .cursor_pointer()
-            .when(is_selected, |row| {
-                row.bg(theme::swatch(palette::ACCENT_TINT))
-                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-            })
-            .when(!is_selected, |row| {
-                row.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            })
             .on_click(cx.listener(move |view, _, _, cx| {
                 let st = view.monitor.ensure(session_id, &view.monitor_prefs);
                 st.selected_pid = if st.selected_pid == Some(pid) {
@@ -684,51 +611,14 @@ impl ShelluneView {
                 ),
             ),
         ];
-        let mut grid = div()
-            .flex()
-            .flex_wrap()
-            .min_w_0()
-            .gap_x(metrics.space(spacing::BASE))
-            .gap_y(metrics.space(spacing::HAIRLINE))
-            .text_size(metrics.caption_size())
+        let facts = table::facts("monitor.process.fact", pairs, metrics)
             .debug_selector(|| "monitor.process.details".to_owned());
-        for (index, (key, value)) in pairs.into_iter().enumerate() {
-            grid = grid.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.space(spacing::NARROW))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(key),
-                    )
-                    .child(
-                        div()
-                            .id(("monitor.process.fact", index))
-                            .flex_none()
-                            .max_w(metrics.scale(PROCESS_FACT_MAX_WIDTH))
-                            .truncate()
-                            .tooltip(components::tooltip(value.clone()))
-                            .debug_selector(move || format!("monitor.process.fact.{index}"))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(value),
-                    ),
-            );
-        }
 
         let command_line = proc.command_line.clone();
         let cmd_for_copy = command_line.clone();
         let pid_key = format!("monitor.pid.{session_id:?}.{pid}");
         let cmd_key = format!("monitor.cmd.{session_id:?}.{pid}");
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+        let mut actions = table::commands(metrics)
             .child(
                 self.monitor_stop(
                     components::compact_button(
@@ -856,28 +746,14 @@ impl ShelluneView {
             }
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(metrics.scale(spacing::TIGHT))
-            .mb(metrics.space(spacing::HAIRLINE))
-            .p(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_small())
-            .border_l_2()
-            .border_color(theme::swatch(palette::ACCENT))
-            .bg(theme::swatch(palette::CANVAS))
-            .child(grid)
+        table::details(metrics)
+            .child(facts)
             .child(
                 div()
                     .id(("monitor.process.cmdline", pid as usize))
                     .max_h(metrics.scale(COMMAND_LINE_MAX_HEIGHT))
                     .overflow_scroll()
                     .whitespace_normal()
-                    .p(metrics.scale(spacing::HAIRLINE))
-                    .rounded(px(radius::SMALL))
-                    .bg(theme::swatch(palette::SURFACE))
-                    .text_size(metrics.caption_size())
                     .font_family(crate::app::terminal::monospace_family())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .debug_selector(|| "monitor.process.cmdline".to_owned())

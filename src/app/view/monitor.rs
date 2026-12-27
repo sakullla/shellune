@@ -71,6 +71,7 @@ mod ports;
 mod processes;
 mod resources;
 mod runtime;
+mod table;
 mod telemetry;
 
 fn monitor_runtime() -> Result<&'static tokio::runtime::Runtime, MonitorError> {
@@ -172,10 +173,10 @@ const MAX_CONTAINER_MOUNT_INSPECT: usize = 32;
 /// Per-depth horizontal indentation for Process Tree rows (R9).
 const TREE_INDENT_STEP: f32 = 12.0;
 
-/// Height of individual per-core CPU bars inside the CPU card (R9).
+/// Height of individual per-core CPU bars among the CPU's details (R9).
 const PER_CORE_BAR_HEIGHT: f32 = 4.0;
 
-/// Width of protocol pill in the Ports tab (R9).
+/// Width of the protocol column in the Ports tab (R9).
 const PORT_PROTO_WIDTH: f32 = 40.0;
 
 /// Width below which the process table drops its secondary columns, so that the process
@@ -188,7 +189,8 @@ const PROCESS_REGULAR_MIN_WIDTH: f32 = 500.0;
 const CONTAINER_FILTER_FULL_LABEL_MIN_WIDTH: f32 = 650.0;
 const CONFIRM_DETAILS_MAX_HEIGHT: f32 = 96.0;
 
-/// Width from which the resource and container cards stand in two columns (R8).
+/// Width from which the resource sections stand in two columns and the port, container and
+/// service tables show their secondary columns (R8).
 const MONITOR_TWO_COLUMN_WIDTH: f32 = 760.0;
 
 /// Width from which the process table also shows the command line, state and run time (R8).
@@ -200,8 +202,8 @@ const MONITOR_WARNING_USAGE_PERCENT: f32 = 75.0;
 /// CPU, memory, swap or disk usage at or above which a value is flagged as high (R3).
 const MONITOR_HIGH_USAGE_PERCENT: f32 = 90.0;
 
-/// Mount usage threshold at which secondary mounts are flagged on the disk card.
-const MONITOR_OTHER_DISK_WARN_PERCENT: f32 = 85.0;
+/// Mount usage from which a disk is called low on space, whichever mount is shown.
+const MONITOR_LOW_DISK_PERCENT: f32 = 85.0;
 
 /// Quick priming delay after the initial baseline sample so CPU% and network rates appear promptly.
 #[cfg(not(test))]
@@ -475,9 +477,7 @@ impl ShelluneView {
         let Some(state) = self.active.and_then(|id| self.monitor.get_mut(id)) else {
             return false;
         };
-        let closed = state.pending_confirm.take().is_some()
-            || state.open_dropdown.take().is_some()
-            || state.container_actions_for.take().is_some();
+        let closed = state.pending_confirm.take().is_some() || state.open_dropdown.take().is_some();
         if closed {
             cx.notify();
         }
@@ -2100,7 +2100,7 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Up and Down move the selected process, and the find shortcut goes to the filter,
+    /// Up and Down move the chosen row of a table, and the find shortcut goes to the filter,
     /// when no field took the key.
     fn monitor_list_key(
         &mut self,
@@ -2152,10 +2152,14 @@ impl ShelluneView {
             }
             return;
         }
-        if modifiers.number_of_modifiers() != 0
-            || state.active_tab != MonitorTab::Processes
-            || !matches!(key, "up" | "down")
-        {
+        if modifiers.number_of_modifiers() != 0 || !matches!(key, "up" | "down") {
+            return;
+        }
+        if state.active_tab != MonitorTab::Processes {
+            if state.step_selection(key == "down", fullscreen) {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
         let (row, pid) = {
@@ -2313,10 +2317,8 @@ impl ShelluneView {
         // monitor's rendering and never grants a probe or action permission.
         #[cfg(feature = "ui-capture")]
         let connected = connected || self.monitor.frozen;
-        let interval_secs = self.monitor_prefs.interval_secs();
         let state = self.monitor.ensure(session_id, &self.monitor_prefs);
         let active_tab = state.active_tab;
-        let interval_open = state.open_dropdown == Some(MonitorDropdown::Interval);
         let pending_confirm = state.pending_confirm.clone();
         let header =
             self.monitor_panel_header(Some((session_id, kind)), connected, fullscreen, metrics, cx);
@@ -2340,13 +2342,18 @@ impl ShelluneView {
         };
 
         let mut panel = panel.child(header);
-        if interval_open {
-            panel = panel.child(
-                div()
-                    .px(metrics.scale(spacing::SNUG))
-                    .pt(metrics.scale(spacing::HAIRLINE))
-                    .child(self.monitor_interval_menu(session_id, interval_secs, metrics, cx)),
-            );
+        if let Some(state) = self.monitor.get(session_id) {
+            if state.open_dropdown == Some(MonitorDropdown::Interval) {
+                panel = panel.child(self.monitor_timing_menu(session_id, state, metrics, cx));
+            }
+            // Without a sample the tab itself says why it is empty.
+            if connected
+                && state.paused
+                && state.last_error.is_none()
+                && state.sampled_at_ms(active_tab).is_some()
+            {
+                panel = panel.child(self.monitor_paused_note(metrics, cx));
+            }
         }
         if let Some(confirm) = pending_confirm {
             panel =
@@ -2370,6 +2377,111 @@ impl ShelluneView {
                 .min_h_0()
                 .child(body),
         )
+    }
+
+    /// Says that what is shown stands still, with the way on beside it (R7).
+    fn monitor_paused_note(&self, metrics: Metrics, cx: &mut Context<Self>) -> Div {
+        let ux = monitor_ux_for(self.workspace.locale());
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::SNUG))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .debug_selector(|| "monitor.paused".to_owned())
+            .child(div().flex_1().min_w_0().child(ux.paused_note))
+            .child(
+                self.monitor_stop(
+                    components::compact_button(ux.resume, Variant::Secondary, metrics)
+                        .id("monitor.paused.resume"),
+                )
+                .debug_selector(|| "monitor.paused.resume".to_owned())
+                .on_click(cx.listener(|view, _, _, cx| view.monitor_toggle_pause(cx))),
+            )
+    }
+
+    /// The assistant's offer among the commands of a chosen row.
+    fn monitor_ask_ai_button(
+        &self,
+        selector: String,
+        hint: &'static str,
+        metrics: Metrics,
+    ) -> Stateful<Div> {
+        let ux = monitor_ux_for(self.workspace.locale());
+        self.monitor_stop(
+            components::icon_label_button_sized(
+                Icon::Sparkle,
+                ux.ask_ai,
+                Variant::Ghost,
+                components::ButtonSize::Compact,
+                metrics,
+            )
+            .id(SharedString::from(selector.clone())),
+        )
+        .debug_selector(move || selector.clone())
+        .tooltip(components::tooltip(hint))
+    }
+
+    /// Notes, before a frame is built, whether the monitor holds the keyboard.
+    ///
+    /// Any of its controls can be missing from the coming frame: the process it acted on
+    /// ended or another was chosen, a menu closed, a question was answered. By the time
+    /// the window reports the loss, nothing says where the keyboard was.
+    pub(super) fn monitor_note_keyboard(&mut self, window: &Window, cx: &gpui::App) {
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        let surface = self.destination_focus(Destination::Monitor);
+        if surface.contains(&focused, window) {
+            // Read from the last frame, which was drawn for the tab still in front.
+            let id = self.workspace.layout().active_session();
+            self.monitor.keyboard = id.map(|id| (id, focused));
+        } else if self
+            .monitor
+            .keyboard
+            .as_ref()
+            .is_some_and(|(_, held)| *held != focused)
+        {
+            self.monitor.keyboard = None;
+        }
+    }
+
+    /// Keeps the keyboard in the monitor when the control that had it is gone, and
+    /// answers whether it did. Left to the page, the keyboard would go to the terminal,
+    /// and keys meant for a list would be typed into the shell.
+    pub(super) fn monitor_keep_keyboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((id, _)) = self.monitor.keyboard.take() else {
+            return false;
+        };
+        if self.workspace.layout().active_session() != Some(id)
+            || self.palette.is_some()
+            || self.has_blocking_modal(cx)
+        {
+            return false;
+        }
+        let handle = if self.active == Some(id) && self.monitor_drawn() {
+            self.destination_focus(Destination::Monitor)
+        } else if self.right_dock.contains(DockTool::Monitor)
+            && !self.focus_mode
+            && self.shows_terminal(self.workspace.destination())
+        {
+            // Another tool of the dock is in front, or a reconnect took the panel with
+            // the pane for a while.
+            &self.root_focus
+        } else {
+            return false;
+        }
+        .clone();
+        window.focus(&handle);
+        cx.notify();
+        true
     }
 
     /// Opens the AI side panel with a redacted structured `@monitor` host diagnostic chip
@@ -2845,18 +2957,7 @@ impl ShelluneView {
                     .child(body),
             );
 
-        div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .gap(metrics.scale(spacing::TIGHT))
-            .mx(metrics.scale(spacing::SNUG))
-            .mt(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::DANGER))
-            .bg(theme::swatch(palette::DANGER_TINT))
+        let question = components::inline_form(Tone::Danger, metrics)
             .debug_selector(|| "monitor.confirm".to_owned())
             .child(details)
             .when_some(target_privilege, |bar, privilege| {
@@ -2925,7 +3026,12 @@ impl ShelluneView {
                                     }))
                             }),
                     ),
-            )
+            );
+        div()
+            .flex_none()
+            .px(metrics.space(spacing::SNUG))
+            .pt(metrics.space(spacing::TIGHT))
+            .child(question)
     }
 
     /// The one place a failed or stopped probe is explained, with Retry (R3): a temporary
@@ -3051,24 +3157,8 @@ impl ShelluneView {
         }
 
         let stopped = state.polling_stopped;
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(if stopped {
-                palette::DANGER
-            } else {
-                palette::WARNING
-            }))
-            .bg(theme::swatch(if stopped {
-                palette::DANGER_TINT
-            } else {
-                palette::WARNING_TINT
-            }))
+        let tone = if stopped { Tone::Danger } else { Tone::Warning };
+        components::banner(tone, metrics)
             .debug_selector(move || {
                 if stopped {
                     "monitor.error.stopped".to_owned()
@@ -3256,6 +3346,8 @@ impl ShelluneView {
         state.selected_pid = Some(4242);
         capture_monitor_module(state, tab)?;
         if fullscreen {
+            // The wide tables also show what a chosen row offers.
+            state.step_selection(true, true);
             self.open_fullscreen_destination(Destination::Monitor, cx);
             if !self.monitor_fullscreen_drawn() {
                 return Err("the monitor did not expand to full screen".to_owned());
@@ -3684,39 +3776,25 @@ fn monitor_dropdown_trigger(
     open: bool,
     metrics: Metrics,
 ) -> Stateful<Div> {
-    div()
-        .id(selector)
-        .debug_selector(move || selector.to_owned())
-        .flex()
-        .flex_none()
-        .items_center()
-        .max_w_full()
-        .min_w_0()
-        .gap(metrics.scale(spacing::HAIRLINE))
-        .h(metrics.hit_target())
-        .px(metrics.scale(spacing::TIGHT))
-        .rounded(px(radius::SMALL))
-        .border_1()
-        .border_color(theme::swatch(if open {
-            palette::ACCENT
-        } else {
-            palette::BORDER
-        }))
-        .bg(theme::swatch(palette::CANVAS))
-        .text_size(metrics.caption_size())
-        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-        .cursor_pointer()
-        .hover(|s| s.text_color(theme::swatch(palette::TEXT_PRIMARY)))
-        .child(div().min_w_0().truncate().child(label))
-        .child(icons::icon(
-            if open {
-                Icon::ChevronUp
-            } else {
-                Icon::ChevronDown
-            },
-            metrics.small_icon_size(),
-            theme::swatch(palette::TEXT_MUTED),
-        ))
+    components::select_trigger(
+        label,
+        None,
+        open,
+        true,
+        components::TriggerShape {
+            quiet: true,
+            ..Default::default()
+        },
+        metrics,
+    )
+    .text_size(metrics.caption_size())
+    .id(selector)
+    .debug_selector(move || selector.to_owned())
+}
+
+/// The track a group of [`monitor_choice`]s sits in.
+fn monitor_choices(metrics: Metrics) -> Div {
+    components::segmented(metrics)
 }
 
 /// A single short option in an inline group, using one shared selection style.
@@ -3726,36 +3804,14 @@ fn monitor_choice(
     active: bool,
     metrics: Metrics,
 ) -> Stateful<Div> {
-    let label: SharedString = label.into();
-    div()
+    components::segment(label, active, metrics)
+        .h(metrics.hit_target().min(px(theme::HIT_TARGET)))
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
-        .flex()
-        .flex_none()
-        .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .h(metrics.hit_target())
         .px(metrics.space(spacing::TIGHT))
-        .rounded(metrics.radius_small())
         .text_size(metrics.caption_size())
-        .cursor_pointer()
-        .when(active, |option| {
-            option
-                .bg(theme::swatch(palette::ACCENT_TINT))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-        })
-        .when(!active, |option| {
-            option
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .hover(|style| {
-                    style
-                        .bg(theme::swatch(palette::SURFACE_HOVER))
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                })
-        })
-        .child(label)
 }
 
 /// A paused tab with no samples will stay empty until a deliberate user action.
@@ -3791,42 +3847,6 @@ fn monitor_placeholders(rows: usize, metrics: Metrics) -> Div {
         );
     }
     column
-}
-
-/// `cards` one under another, or two to a row when there is room (R8).
-fn monitor_card_rows(cards: Vec<Div>, two_columns: bool, metrics: Metrics) -> Vec<Div> {
-    if !two_columns {
-        return cards;
-    }
-    let mut rows = Vec::with_capacity(cards.len().div_ceil(2));
-    let mut cards = cards.into_iter();
-    while let Some(left) = cards.next() {
-        let right = cards.next().unwrap_or_else(div);
-        rows.push(
-            div()
-                .flex()
-                .flex_none()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
-                .child(left.flex_1().min_w_0())
-                .child(right.flex_1().min_w_0()),
-        );
-    }
-    rows
-}
-
-fn monitor_card(metrics: Metrics) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap(metrics.scale(spacing::HAIRLINE))
-        .p(metrics.scale(spacing::SNUG))
-        .rounded(px(radius::MEDIUM))
-        .border_1()
-        .border_color(theme::swatch(palette::BORDER))
-        .bg(theme::swatch(palette::CANVAS))
 }
 
 fn monitor_state_label(label: impl Into<SharedString>, tone: Tone, metrics: Metrics) -> Div {
@@ -3906,16 +3926,7 @@ fn usage_fill(percent: f32, calm: gpui::Rgba) -> gpui::Rgba {
 }
 
 fn monitor_disconnected_card(ux: &MonitorUxStrings, metrics: Metrics) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap(metrics.scale(spacing::HAIRLINE))
-        .p(metrics.scale(spacing::SNUG))
-        .rounded(px(radius::MEDIUM))
-        .border_1()
-        .border_color(theme::swatch(palette::BORDER))
-        .bg(theme::swatch(palette::CANVAS))
+    components::banner(Tone::Warning, metrics)
         .debug_selector(|| "monitor.disconnected".to_owned())
         .child(
             div()
@@ -3945,21 +3956,8 @@ fn monitor_disconnected_card(ux: &MonitorUxStrings, metrics: Metrics) -> Div {
 }
 
 fn monitor_notice_strip(tone: Tone, text: &str, metrics: Metrics) -> Div {
-    let (border, bg) = match tone {
-        Tone::Danger => (palette::DANGER, palette::DANGER_TINT),
-        Tone::Warning => (palette::WARNING, palette::WARNING_TINT),
-        Tone::Positive => (palette::POSITIVE, palette::POSITIVE_TINT),
-        Tone::Accent => (palette::ACCENT, palette::ACCENT_TINT),
-        Tone::Neutral | Tone::Info | Tone::Planned => (palette::BORDER, palette::CANVAS),
-    };
-    div()
-        .flex_none()
-        .px(metrics.scale(spacing::SNUG))
-        .py(metrics.scale(spacing::HAIRLINE))
-        .rounded(px(radius::SMALL))
-        .border_1()
-        .border_color(theme::swatch(border))
-        .bg(theme::swatch(bg))
+    components::banner(tone, metrics)
+        .py(metrics.space(spacing::NARROW))
         .whitespace_normal()
         .text_size(metrics.caption_size())
         .text_color(theme::swatch(palette::TEXT_PRIMARY))

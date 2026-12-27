@@ -1,8 +1,8 @@
 //! Container overview, engine selection, statistics and lifecycle controls.
 
 use super::*;
+use crate::app::monitor::image_key;
 
-const CONTAINER_CARD_WIDE_MIN_WIDTH: f32 = 500.0;
 /// Commands and the displayed details use the same sampled container and privilege.
 struct ContainerRow<'a> {
     session_id: SessionId,
@@ -15,6 +15,7 @@ struct ContainerRow<'a> {
     connected: bool,
     can_act: bool,
     expanded: bool,
+    wide: bool,
     metrics: Metrics,
 }
 
@@ -25,6 +26,10 @@ impl ContainerRow<'_> {
         } else {
             &self.item.name
         }
+    }
+
+    fn running(&self) -> bool {
+        self.item.state.eq_ignore_ascii_case("running")
     }
 }
 
@@ -43,33 +48,211 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
+        let wb = workbench_ux_for(self.workspace.locale());
         let state = self.monitor.get(session_id);
         let header = self.monitor_container_header(session_id, kind, metrics, cx);
-        let mut root = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .p(metrics.space(spacing::SNUG))
-            .gap(metrics.space(spacing::TIGHT))
-            .debug_selector(|| "monitor.containers".to_owned())
-            .child(header);
+        let mut root =
+            table::page("monitor.containers", metrics).child(table::margin(metrics).child(header));
 
         if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
-            root = root.child(problem);
+            root = root.child(table::margin(metrics).child(problem));
         }
 
         let Some(st) = state else {
-            return root.child(monitor_placeholders(3, metrics));
+            return root.child(table::margin(metrics).child(monitor_placeholders(3, metrics)));
         };
 
         if let Some((tone, msg)) = st.container_notice.as_ref() {
-            root = root.child(monitor_notice_strip(*tone, msg, metrics));
+            root =
+                root.child(table::margin(metrics).child(monitor_notice_strip(*tone, msg, metrics)));
         }
 
+        let Some(overview) = st.container_overview.as_ref() else {
+            if connected && st.last_error.is_none() {
+                root =
+                    root.child(table::margin(metrics).child(monitor_waiting(st, 3, ux, metrics)));
+            }
+            return root;
+        };
+
+        let engine = overview.engine;
+        let privilege = overview.privilege;
+        let connected = connected && !st.sample_predates_connection(MonitorTab::Containers);
+        let can_act = connected && !st.container_action_busy;
+        let wide = self.monitor_two_columns(metrics);
+        let chosen = st.container_actions_for.as_deref();
         let sub_tab = st.container_sub_tab;
-        let mut list = div()
+        // A column's heading and its cells are given together, so they cannot drift.
+        let plain = |label: &'static str| table::cell(None, metrics).child(label);
+
+        let (heading, rows): (Vec<Div>, Vec<Div>) = match sub_tab {
+            ContainerSubTab::Containers => {
+                if let Some(reason) = st.container_runtime.stats.reason() {
+                    root = root.child(
+                        table::margin(metrics)
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .debug_selector(|| "monitor.containers.stats.unavailable".to_owned())
+                            .child(format!("{}: {reason}", wb.monitor_container_stats_label)),
+                    );
+                }
+                let mut heading = vec![plain(ux.process_name)];
+                if wide {
+                    heading.push(plain(ux.image_label));
+                }
+                for label in [SORT_CPU, ux.sort_mem] {
+                    heading.push(
+                        table::cell(Some(COL_PCT_WIDTH), metrics)
+                            .text_right()
+                            .child(label),
+                    );
+                }
+                heading.push(
+                    table::cell(Some(table::COL_WORD_WIDTH), metrics).child(ux.process_state),
+                );
+                let rows = st
+                    .filtered_containers()
+                    .into_iter()
+                    .map(|item| {
+                        let row = ContainerRow {
+                            session_id,
+                            kind,
+                            engine,
+                            privilege,
+                            item,
+                            stats: st.container_runtime.stats_for(&item.id),
+                            mounts: st.container_runtime.mounts_for(&item.id),
+                            connected,
+                            can_act,
+                            expanded: chosen == Some(item.id.as_str()),
+                            wide,
+                            metrics,
+                        };
+                        self.monitor_container_row(&row, cx)
+                    })
+                    .collect();
+                (heading, rows)
+            }
+            ContainerSubTab::Images => {
+                let mut heading = vec![plain(ux.image_label)];
+                if wide {
+                    heading.push(plain(ux.image_created));
+                }
+                heading.push(
+                    table::cell(Some(COL_RSS_WIDTH), metrics)
+                        .text_right()
+                        .child(ux.image_size),
+                );
+                let rows = st
+                    .filtered_images()
+                    .into_iter()
+                    .map(|image| {
+                        let reference = format!("{}:{}", image.repository, image.tag);
+                        let pick = image_key(image);
+                        let selected = chosen == Some(pick.as_str());
+                        let selector = format!("monitor.img.{reference}");
+                        let row = table::row(selected, metrics)
+                            .id(SharedString::from(format!("monitor.img.{pick}")))
+                            .debug_selector(move || selector.clone())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                                st.container_actions_for = (!selected).then(|| pick.clone());
+                                cx.notify();
+                            }))
+                            .child(table::name(reference.clone(), metrics))
+                            .when(wide, |row| {
+                                row.child(table::cell(None, metrics).child(image.created.clone()))
+                            })
+                            .child(table::figure(image.size.clone(), COL_RSS_WIDTH, metrics));
+                        let details = selected.then(|| {
+                            let remove = components::compact_button(
+                                ux.action_remove,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .text_color(theme::swatch(palette::DANGER))
+                            .id("monitor.img.remove")
+                            .debug_selector(|| "monitor.img.remove".to_owned())
+                            .when(!can_act, |b| b.opacity(0.45).cursor_default())
+                            .when(can_act, |b| {
+                                let id = image.id.clone();
+                                self.monitor_stop(b)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        let st =
+                                            view.monitor.ensure(session_id, &view.monitor_prefs);
+                                        st.pending_confirm = Some(MonitorConfirm::ImageRemove {
+                                            engine,
+                                            privilege,
+                                            id: id.clone(),
+                                            reference: reference.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                            });
+                            table::details(metrics)
+                                .child(table::facts(
+                                    "monitor.img.fact",
+                                    [
+                                        ("ID", image.id.clone()),
+                                        (ux.image_created, image.created.clone()),
+                                    ],
+                                    metrics,
+                                ))
+                                .child(table::commands(metrics).child(remove))
+                        });
+                        table::slot(row, details)
+                    })
+                    .collect();
+                (heading, rows)
+            }
+            ContainerSubTab::Networks => (
+                vec![
+                    plain(ux.process_name),
+                    plain(ux.network_driver),
+                    plain(ux.network_scope),
+                ],
+                st.filtered_networks()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, net)| {
+                        table::slot(
+                            table::row(false, metrics)
+                                .cursor_default()
+                                .id(("monitor.network", index))
+                                .tooltip(components::tooltip(format!("{} · {}", net.name, net.id)))
+                                .child(table::name(net.name.clone(), metrics))
+                                .child(table::cell(None, metrics).child(net.driver.clone()))
+                                .child(table::cell(None, metrics).child(net.scope.clone())),
+                            None,
+                        )
+                    })
+                    .collect(),
+            ),
+            ContainerSubTab::Volumes => (
+                vec![plain(ux.process_name), plain(ux.volume_mountpoint)],
+                st.filtered_volumes()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, volume)| {
+                        table::slot(
+                            table::row(false, metrics)
+                                .cursor_default()
+                                .id(("monitor.volume", index))
+                                .tooltip(components::tooltip(format!(
+                                    "{} · {}\n{}",
+                                    volume.name, volume.driver, volume.mountpoint
+                                )))
+                                .child(table::name(volume.name.clone(), metrics))
+                                .child(table::cell(None, metrics).child(volume.mountpoint.clone())),
+                            None,
+                        )
+                    })
+                    .collect(),
+            ),
+        };
+
+        let list = div()
             .id("monitor.containers.list")
             .debug_selector(|| "monitor.containers.list".to_owned())
             .flex()
@@ -79,155 +262,25 @@ impl ShelluneView {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(st.container_scrolls[sub_tab as usize].handle(fullscreen))
-            .gap(metrics.space(spacing::TIGHT));
-        let two_columns = self.monitor_two_columns(metrics);
-        let card_width = self.monitor_surface_width(metrics) / if two_columns { 2.0 } else { 1.0 };
-        let mut cards: Vec<Div> = Vec::new();
-
-        let Some(overview) = st.container_overview.as_ref() else {
-            if connected && st.last_error.is_none() {
-                list = list.child(monitor_waiting(st, 3, ux, metrics));
-            }
-            return root.child(list);
-        };
-
-        let engine = overview.engine;
-        let active_priv = overview.privilege;
-        let connected = connected && !st.sample_predates_connection(MonitorTab::Containers);
-        let can_act = connected && !st.container_action_busy;
-
-        match sub_tab {
-            ContainerSubTab::Containers => {
-                let wb = workbench_ux_for(self.workspace.locale());
-                if let Some(reason) = st.container_runtime.stats.reason() {
-                    list = list.child(
-                        div()
-                            .px(metrics.scale(spacing::TIGHT))
-                            .py(metrics.scale(spacing::HAIRLINE))
-                            .rounded(px(radius::SMALL))
-                            .border_1()
-                            .border_color(theme::swatch(palette::BORDER))
-                            .bg(theme::swatch(palette::CANVAS))
-                            .whitespace_normal()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(|| "monitor.containers.stats.unavailable".to_owned())
-                            .child(format!("{}: {reason}", wb.monitor_container_stats_label)),
-                    );
-                }
-                let items = st.filtered_containers();
-                if items.is_empty() {
-                    list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                }
-                for item in items {
-                    let row = ContainerRow {
-                        session_id,
-                        kind,
-                        engine,
-                        privilege: active_priv,
-                        item,
-                        stats: st.container_runtime.stats_for(&item.id),
-                        mounts: st.container_runtime.mounts_for(&item.id),
-                        connected,
-                        can_act,
-                        expanded: st.container_actions_for.as_deref() == Some(item.id.as_str()),
-                        metrics,
-                    };
-                    cards.push(self.monitor_container_card(&row, card_width, cx));
-                }
-            }
-            ContainerSubTab::Images => {
-                let items = st.filtered_images();
-                if items.is_empty() {
-                    list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                }
-                for img in items {
-                    let reference = format!("{}:{}", img.repository, img.tag);
-                    let img_id = img.id.clone();
-                    let ref_clone = reference.clone();
-                    let mut remove_btn =
-                        components::compact_button(ux.action_remove, Variant::Ghost, metrics)
-                            .text_color(theme::swatch(palette::DANGER))
-                            .id(SharedString::from(format!("monitor.img.remove.{img_id}")));
-                    if can_act {
-                        remove_btn = self.monitor_stop(remove_btn).on_click(cx.listener(
-                            move |view, _, _, cx| {
-                                let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                                st.pending_confirm = Some(MonitorConfirm::ImageRemove {
-                                    engine,
-                                    privilege: active_priv,
-                                    id: img_id.clone(),
-                                    reference: ref_clone.clone(),
-                                });
-                                cx.notify();
-                            },
-                        ));
-                    } else {
-                        remove_btn = remove_btn.opacity(0.45).cursor_default();
-                    }
-                    cards.push(
-                        monitor_card(metrics)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(metrics.scale(spacing::TIGHT))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(metrics.caption_size())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                            .child(reference),
-                                    )
-                                    .child(remove_btn),
-                            )
-                            .child(monitor_detail_line(
-                                format!("{} · {} · {}", img.id, img.size, img.created),
-                                metrics,
-                            )),
-                    );
-                }
-            }
-            ContainerSubTab::Networks => {
-                let items = st.filtered_networks();
-                if items.is_empty() {
-                    list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                }
-                for net in items {
-                    cards.push(
-                        monitor_card(metrics)
-                            .child(monitor_title_line(net.name.clone(), metrics))
-                            .child(monitor_detail_line(
-                                format!("{} · {} · {}", net.driver, net.scope, net.id),
-                                metrics,
-                            )),
-                    );
-                }
-            }
-            ContainerSubTab::Volumes => {
-                let items = st.filtered_volumes();
-                if items.is_empty() {
-                    list = list.child(monitor_empty_row(ux.container_empty, metrics));
-                }
-                for vol in items {
-                    cards.push(
-                        monitor_card(metrics)
-                            .child(monitor_title_line(vol.name.clone(), metrics))
-                            .child(monitor_detail_line(
-                                format!("{} · {}", vol.driver, vol.mountpoint),
-                                metrics,
-                            )),
-                    );
-                }
-            }
-        }
-
-        root.child(list.children(monitor_card_rows(cards, two_columns, metrics)))
+            .when(rows.is_empty(), |list| {
+                list.child(
+                    div()
+                        .px(metrics.space(spacing::SNUG))
+                        .child(monitor_empty_row(ux.container_empty, metrics)),
+                )
+            })
+            .children(rows);
+        root.child(
+            table::frame(metrics)
+                .child(
+                    table::heading(metrics)
+                        .debug_selector(|| "monitor.containers.columns".to_owned())
+                        .children(heading),
+                )
+                .child(list),
+        )
     }
+
     fn monitor_container_header(
         &self,
         session_id: SessionId,
@@ -264,12 +317,7 @@ impl ShelluneView {
             ux.privilege_sudo
         };
 
-        let mut engines = div()
-            .flex()
-            .flex_wrap()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE));
+        let mut engines = monitor_choices(metrics);
         for (pref, label, tag) in [
             (ContainerEnginePreference::Auto, ux.engine_auto, "auto"),
             (ContainerEnginePreference::Docker, docker_label, "docker"),
@@ -309,13 +357,9 @@ impl ShelluneView {
             .child(engines);
         // Local sessions always use the current user.
         if !local {
-            let mut privileges = div()
+            let mut privileges = monitor_choices(metrics)
                 .id("monitor.containers.priv.group")
                 .debug_selector(|| "monitor.containers.priv.group".to_owned())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE))
                 .tooltip(components::tooltip(ux.privilege_hint));
             for (choice, label, tag) in [
                 (ContainerPrivilege::CurrentUser, user_label, "user"),
@@ -345,12 +389,7 @@ impl ShelluneView {
             engine_bar = engine_bar.child(privileges);
         }
 
-        let mut sub_tabs = div()
-            .flex()
-            .flex_wrap()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE));
+        let mut sub_tabs = monitor_choices(metrics);
         for tab in ContainerSubTab::ALL {
             let active = tab == sub_tab;
             let label = match tab {
@@ -399,9 +438,7 @@ impl ShelluneView {
 
         div()
             .flex()
-            .flex_none()
             .flex_col()
-            .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "monitor.containers.header".to_owned())
@@ -409,62 +446,102 @@ impl ShelluneView {
             .child(sub_row)
     }
 
-    fn monitor_container_card(
-        &self,
-        row: &ContainerRow<'_>,
-        card_width: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// One container. Its log and shell are at hand while the row is pointed at; choosing
+    /// it shows its image, traffic, ports, mounts and everything it offers.
+    fn monitor_container_row(&self, row: &ContainerRow<'_>, cx: &mut Context<Self>) -> Div {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let (metrics, session_id, item) = (row.metrics, row.session_id, row.item);
+        let cid = item.id.clone();
+        let selected = row.expanded;
+        let percent = |value: Option<f32>| {
+            table::figure(
+                format_percent(value, ux.metric_unavailable),
+                COL_PCT_WIDTH,
+                metrics,
+            )
+        };
+        let pick = cid.clone();
+        let selector = cid.clone();
+        let line = table::row(selected, metrics)
+            .id(SharedString::from(format!("monitor.ctr.row.{cid}")))
+            .debug_selector(move || format!("monitor.ctr.row.{selector}"))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                st.container_actions_for = (!selected).then(|| pick.clone());
+                cx.notify();
+            }))
+            .child(
+                table::name(row.name().to_owned(), metrics)
+                    .id(SharedString::from(format!("monitor.ctr.name.{cid}")))
+                    .tooltip(components::tooltip(format!(
+                        "{} · {cid}\n{} · {}",
+                        row.name(),
+                        item.image,
+                        item.status
+                    ))),
+            )
+            .when(row.wide, |line| {
+                line.child(
+                    table::cell(None, metrics).child(format!("{} · {}", item.image, item.status)),
+                )
+            })
+            .child(percent(row.stats.and_then(|stats| stats.cpu_percent)))
+            .child(percent(row.stats.and_then(|stats| stats.mem_percent)))
+            .child(container_state_label(&item.state, ux, metrics))
+            .when(!selected, |line| {
+                line.child(table::quick(
+                    format!("monitor.ctr.quick.{cid}"),
+                    self.monitor_container_terminals(row, "quick.", cx),
+                    metrics,
+                ))
+            });
+        table::slot(
+            line,
+            selected.then(|| self.monitor_container_details(row, cx)),
+        )
+    }
+
+    fn monitor_container_details(&self, row: &ContainerRow<'_>, cx: &mut Context<Self>) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
         let wb = workbench_ux_for(self.workspace.locale());
-        let item = row.item;
-        let cid = &item.id;
-        let cname = row.name();
-        let (metrics, live_stats, mounts) = (row.metrics, row.stats, row.mounts);
-        let card_id = cid.clone();
-        let mut card = monitor_card(metrics)
-            .debug_selector(move || format!("monitor.ctr.card.{card_id}"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .id(SharedString::from(format!("monitor.ctr.name.{cid}")))
-                            .tooltip(components::tooltip(format!("{cname} · {cid}")))
-                            .text_size(metrics.label_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(cname.to_owned()),
-                    )
-                    .child(container_state_label(&item.state, ux, metrics)),
-            )
-            .child(
-                monitor_detail_line(format!("{} · {}", item.image, item.status), metrics)
-                    .id(SharedString::from(format!("monitor.ctr.image.{cid}")))
-                    .tooltip(components::tooltip(format!(
-                        "{} · {}",
-                        item.image, item.status
-                    ))),
+        let (metrics, item) = (row.metrics, row.item);
+        let cid = item.id.clone();
+        let mut facts = vec![
+            (ux.image_label, item.image.clone()),
+            (ux.process_state, item.status.clone()),
+        ];
+        if let Some(stats) = row.stats {
+            let used = stats.mem_used_bytes.map(format_bytes);
+            facts.extend(
+                [
+                    (
+                        ux.memory_label,
+                        if stats.mem_usage_text.is_empty() {
+                            used.unwrap_or_default()
+                        } else {
+                            stats.mem_usage_text.clone()
+                        },
+                    ),
+                    (ux.network_label, stats.net_io_text.clone()),
+                    (ux.block_io_label, stats.block_io_text.clone()),
+                ]
+                .into_iter()
+                .filter(|(_, value)| !value.is_empty()),
             );
-
-        if let Some(stats) = live_stats {
-            card = card.child(container_stats(cid, stats, card_width, ux, metrics));
         }
-
-        card = card.children(self.monitor_container_ports(row, cx));
-        if let Some(mounts) = mounts
+        let stats_id = cid.clone();
+        let measured = row.stats.is_some();
+        let mut details = table::details(metrics).child(
+            table::facts("monitor.ctr.fact", facts, metrics).when(measured, |facts| {
+                facts.debug_selector(move || format!("monitor.ctr.stats.{stats_id}"))
+            }),
+        );
+        details = details.children(self.monitor_container_ports(row, cx));
+        if let Some(mounts) = row.mounts
             && !mounts.is_empty()
         {
-            let mounts_cid = cid.clone();
             let summary = mounts
                 .iter()
-                .take(3)
                 .map(|m| {
                     let mode = if m.read_only == Some(true) {
                         " (ro)"
@@ -473,135 +550,82 @@ impl ShelluneView {
                     };
                     format!("{} → {}{mode}", m.source, m.destination)
                 })
-                .collect::<Vec<_>>()
-                .join(" · ");
-            card = card.child(
+                .collect::<Vec<_>>();
+            let mounts_id = cid.clone();
+            details = details.child(
                 div()
+                    .id(SharedString::from(format!("monitor.ctr.mounts.{cid}")))
+                    .debug_selector(move || format!("monitor.ctr.mounts.{mounts_id}"))
                     .min_w_0()
                     .truncate()
                     .font_family(crate::app::terminal::monospace_family())
-                    .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(move || format!("monitor.ctr.mounts.{mounts_cid}"))
-                    .id(SharedString::from(format!("monitor.ctr.mounts.{cid}")))
-                    .tooltip(components::tooltip(summary.clone()))
-                    .child(format!("{} · {summary}", wb.monitor_container_mounts_label)),
+                    .tooltip(components::tooltip(summary.join("\n")))
+                    .child(format!(
+                        "{} · {}",
+                        wb.monitor_container_mounts_label,
+                        summary.join(" · ")
+                    )),
             );
         }
-
-        card.child(self.monitor_container_actions(row, cx))
-            .when(row.expanded, |card| {
-                card.child(self.monitor_container_lifecycle(row, cx))
-            })
+        details.child(self.monitor_container_commands(row, cx))
     }
 
-    fn monitor_container_actions(&self, row: &ContainerRow<'_>, cx: &mut Context<Self>) -> Div {
+    /// The container's log and, while it runs, its shell: both open in a terminal.
+    fn monitor_container_terminals(
+        &self,
+        row: &ContainerRow<'_>,
+        place: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let ux = monitor_ux_for(self.workspace.locale());
-        let wb = workbench_ux_for(self.workspace.locale());
-        let (session_id, kind, metrics) = (row.session_id, row.kind, row.metrics);
-        let (connected, can_act) = (row.connected, row.can_act);
-        let (engine, active_priv) = (row.engine, row.privilege);
-        let (item, live_stats, mounts) = (row.item, row.stats, row.mounts);
-        let running = item.state.eq_ignore_ascii_case("running");
-        let cid = &item.id;
-        let mut actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE));
-
-        let mut terminal_actions = vec![(true, ux.action_logs, "logs")];
-        if running {
-            terminal_actions.push((false, ux.action_shell, "shell"));
+        let (session_id, metrics, connected) = (row.session_id, row.metrics, row.connected);
+        let (engine, privilege) = (row.engine, row.privilege);
+        let cid = &row.item.id;
+        let mut offers = vec![(true, ux.action_logs, "logs")];
+        if row.running() {
+            offers.push((false, ux.action_shell, "shell"));
         }
-        for (logs, label, tag) in terminal_actions {
-            let open_cid = cid.clone();
-            let open_name = row.name().to_owned();
-            actions = actions.child(
+        offers
+            .into_iter()
+            .map(|(logs, label, tag)| {
+                let open_cid = cid.clone();
+                let open_name = row.name().to_owned();
+                let key = cid.clone();
                 components::compact_button(label, Variant::Ghost, metrics)
-                    .id(SharedString::from(format!("monitor.ctr.{tag}.{cid}")))
-                    .debug_selector(move || format!("monitor.ctr.{tag}"))
+                    .px(metrics.space(spacing::TIGHT))
+                    .id(SharedString::from(format!(
+                        "monitor.ctr.{place}{tag}.{cid}"
+                    )))
+                    .debug_selector(move || {
+                        if place.is_empty() {
+                            format!("monitor.ctr.{tag}")
+                        } else {
+                            format!("monitor.ctr.{place}{tag}.{key}")
+                        }
+                    })
                     .when(!connected, |b| b.opacity(0.45).cursor_default())
                     .when(connected, |b| {
                         self.monitor_stop(b)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.monitor_open_container_command(
-                                    session_id,
-                                    engine,
-                                    active_priv,
-                                    &open_cid,
-                                    &open_name,
-                                    logs,
-                                    cx,
+                                    session_id, engine, privilege, &open_cid, &open_name, logs, cx,
                                 );
                             }))
-                    }),
-            );
-        }
-
-        let expanded = row.expanded;
-        let manage_cid = cid.clone();
-        let manage = monitor_choice(
-            format!("monitor.ctr.manage.{cid}"),
-            ux.action_manage,
-            expanded,
-            metrics,
-        )
-        .child(icons::icon(
-            if expanded {
-                Icon::ChevronUp
-            } else {
-                Icon::ChevronDown
-            },
-            metrics.small_icon_size(),
-            theme::swatch(palette::TEXT_SECONDARY),
-        ))
-        .gap(metrics.space(spacing::HAIRLINE))
-        .when(!can_act, |btn| btn.opacity(0.45).cursor_default())
-        .when(can_act, |btn| {
-            self.monitor_stop(btn)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                    st.container_actions_for = (!expanded).then(|| manage_cid.clone());
-                    cx.notify();
-                }))
-        });
-        actions = actions.child(manage);
-        if self.ai_enabled {
-            let item_for_ai = item.clone();
-            let stats_for_ai = live_stats.cloned();
-            let mounts_for_ai = mounts.map(<[ContainerMountSummary]>::to_vec);
-            let ask_cid = cid.clone();
-            actions = actions.child(
-                self.monitor_stop(
-                    components::icon_only_button(Icon::Sparkle, metrics)
-                        .id(SharedString::from(format!("monitor.ctr.ask_ai.{cid}"))),
-                )
-                .debug_selector(move || format!("monitor.ctr.ask_ai.{ask_cid}"))
-                .tooltip(components::tooltip(wb.monitor_ask_ai_container))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.monitor_ask_ai_about_container(
-                        session_id,
-                        kind,
-                        &item_for_ai,
-                        stats_for_ai.as_ref(),
-                        mounts_for_ai.as_deref(),
-                        cx,
-                    );
-                })),
-            );
-        }
-
-        actions
+                    })
+                    .into_any_element()
+            })
+            .collect()
     }
 
-    fn monitor_container_lifecycle(&self, row: &ContainerRow<'_>, cx: &mut Context<Self>) -> Div {
+    fn monitor_container_commands(&self, row: &ContainerRow<'_>, cx: &mut Context<Self>) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
-        let (session_id, metrics, can_act) = (row.session_id, row.metrics, row.can_act);
-        let (engine, active_priv) = (row.engine, row.privilege);
-        let running = row.item.state.eq_ignore_ascii_case("running");
+        let wb = workbench_ux_for(self.workspace.locale());
+        let (session_id, kind, metrics, can_act) =
+            (row.session_id, row.kind, row.metrics, row.can_act);
+        let (engine, privilege) = (row.engine, row.privilege);
         let cid = &row.item.id;
-        let lifecycle: &[(ContainerAction, &str, &str)] = if running {
+        let lifecycle: &[(ContainerAction, &str, &str)] = if row.running() {
             &[
                 (ContainerAction::Stop, ux.action_stop, "stop"),
                 (ContainerAction::Restart, ux.action_restart, "restart"),
@@ -618,16 +642,10 @@ impl ShelluneView {
                 (ContainerAction::Remove, ux.action_remove, "remove"),
             ]
         };
-        let menu_id = cid.clone();
-        let mut controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .pt(metrics.space(spacing::TIGHT))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(move || format!("monitor.ctr.actions.{menu_id}"));
+        let key = cid.clone();
+        let mut commands = table::commands(metrics)
+            .debug_selector(move || format!("monitor.ctr.actions.{key}"))
+            .children(self.monitor_container_terminals(row, "", cx));
         for &(action, label, tag) in lifecycle {
             let act_cid = cid.clone();
             let act_cname = row.name().to_owned();
@@ -645,7 +663,7 @@ impl ShelluneView {
                             view.monitor_request_container_action(
                                 session_id,
                                 engine,
-                                active_priv,
+                                privilege,
                                 action,
                                 act_cid.clone(),
                                 act_cname.clone(),
@@ -653,10 +671,31 @@ impl ShelluneView {
                             );
                         }))
                 });
-            controls = controls.child(btn);
+            commands = commands.child(btn);
         }
-
-        controls
+        if self.ai_enabled {
+            let item_for_ai = row.item.clone();
+            let stats_for_ai = row.stats.cloned();
+            let mounts_for_ai = row.mounts.map(<[ContainerMountSummary]>::to_vec);
+            commands = commands.child(
+                self.monitor_ask_ai_button(
+                    format!("monitor.ctr.ask_ai.{cid}"),
+                    wb.monitor_ask_ai_container,
+                    metrics,
+                )
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.monitor_ask_ai_about_container(
+                        session_id,
+                        kind,
+                        &item_for_ai,
+                        stats_for_ai.as_ref(),
+                        mounts_for_ai.as_deref(),
+                        cx,
+                    );
+                })),
+            );
+        }
+        commands
     }
 
     fn monitor_container_ports(
@@ -758,70 +797,5 @@ fn container_state_label(state: &str, ux: &MonitorUxStrings, metrics: Metrics) -
         "dead" => (ux.state_dead, Tone::Danger),
         _ => (state, Tone::Neutral),
     };
-    monitor_state_label(label.to_owned(), tone, metrics)
-}
-
-/// Group each value with its unit and label. The current memory usage and
-/// percentage stay visible while the full limit remains available on hover.
-fn container_stats(
-    id: &str,
-    stats: &ContainerLiveStats,
-    card_width: Pixels,
-    ux: &MonitorUxStrings,
-    metrics: Metrics,
-) -> Div {
-    let percent = format_percent(stats.mem_percent, ux.metric_unavailable);
-    let memory = match stats.mem_used_bytes {
-        Some(used) if stats.mem_percent.is_some() => format!("{} · {percent}", format_bytes(used)),
-        Some(used) => format_bytes(used),
-        None if !stats.mem_usage_text.is_empty() => stats.mem_usage_text.clone(),
-        None => percent.clone(),
-    };
-    let mut values = vec![
-        (
-            ux.process_cpu,
-            format_percent(stats.cpu_percent, ux.metric_unavailable),
-        ),
-        (ux.memory_label, memory),
-    ];
-    if !stats.net_io_text.is_empty() {
-        values.push((ux.network_label, stats.net_io_text.clone()));
-    }
-    if !stats.block_io_text.is_empty() {
-        values.push((ux.block_io_label, stats.block_io_text.clone()));
-    }
-    let wide = card_width >= metrics.scale(CONTAINER_CARD_WIDE_MIN_WIDTH);
-    let key = id.to_owned();
-    let mut block = div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .gap(metrics.space(spacing::TIGHT))
-        .py(metrics.space(spacing::TIGHT))
-        .debug_selector(move || format!("monitor.ctr.stats.{key}"));
-    for chunk in values.chunks(if wide { 4 } else { 2 }) {
-        let mut row = div().flex().min_w_0().gap(metrics.space(spacing::TIGHT));
-        for (label, value) in chunk {
-            let hint = if *label == ux.memory_label && !stats.mem_usage_text.is_empty() {
-                format!("{label} · {} · {percent}", stats.mem_usage_text)
-            } else {
-                format!("{label} · {value}")
-            };
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "monitor.ctr.stats.{id}.{label}"
-                    )))
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .tooltip(components::tooltip(hint))
-                    .child(monitor_detail_line((*label).to_owned(), metrics))
-                    .child(monitor_title_line(value.clone(), metrics)),
-            );
-        }
-        block = block.child(row);
-    }
-    block
+    table::state(label.to_owned(), tone, metrics)
 }

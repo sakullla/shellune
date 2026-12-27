@@ -36,7 +36,7 @@ use crate::app::copy::Locale;
 use crate::app::theme::Tone;
 
 mod ports;
-pub use ports::{PortList, PortScope};
+pub use ports::{PortKey, PortList, PortScope, port_key};
 
 /// Number of consecutive transient probe failures before polling stops automatically (R1).
 pub const MAX_CONSECUTIVE_FAILURES: u8 = 3;
@@ -539,7 +539,7 @@ impl MonitorFailure {
 /// Which inline dropdown of the monitor panel is open (R3, R9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MonitorDropdown {
-    /// The refresh interval picker in the toolbar.
+    /// The time range and refresh interval in the toolbar.
     Interval,
     /// The disk mount picker on the Resources tab.
     DiskMount,
@@ -596,8 +596,12 @@ pub struct SessionMonitorState {
     pub time_window: MonitorTimeWindow,
     /// Currently hovered `(chart, sample_index)` for crosshair + tooltip readout (R8).
     pub chart_hover: Option<(MonitorChartKind, usize)>,
-    /// Whether the per-core CPU bar grid is expanded inside the CPU card (R9).
-    pub cpu_cores_expanded: bool,
+    /// What the user folded or unfolded, by [`MonitorChartKind`]. An untouched section
+    /// is a summary beside the terminal and whole in full screen (R7).
+    section_open: [Option<bool>; 5],
+    /// Whether the per-core bars are shown in the CPU's details; untouched, they are
+    /// while there are few enough to read at a glance (R9).
+    pub cpu_cores_expanded: Option<bool>,
     /// Latest isolated per-core CPU utilization snapshot (R9).
     pub latest_cpu_cores: MonitorModuleStatus<Vec<CpuCoreUsage>>,
     /// Latest isolated block-device disk I/O throughput snapshot (R9).
@@ -629,6 +633,8 @@ pub struct SessionMonitorState {
     // --- Listening Ports & Connections (R9, R10) ---
     pub ports: MonitorModuleStatus<Vec<NetworkPortEntry>>,
     pub port_list: PortList,
+    /// The port whose details are shown. Rows can reorder on every probe.
+    pub selected_port: Option<PortKey>,
 
     // --- Containers (R2, R9, R10) ---
     pub container_sub_tab: ContainerSubTab,
@@ -637,7 +643,8 @@ pub struct SessionMonitorState {
     pub container_filter: String,
     pub container_overview: Option<ContainerOverview>,
     pub container_runtime: ContainerRuntimeDetails,
-    /// The container whose lifecycle controls are expanded. Rows can reorder on every probe.
+    /// The container, by id, or the image, by [`image_key`], whose details and actions
+    /// are shown. Rows can reorder on every probe.
     pub container_actions_for: Option<String>,
     pub container_action_busy: bool,
     pub container_notice: Option<(Tone, String)>,
@@ -648,6 +655,8 @@ pub struct SessionMonitorState {
     pub services: MonitorModuleStatus<SystemServiceOverview>,
     pub services_filter: String,
     pub service_state_filter: ServiceFilterState,
+    /// The service whose details and actions are shown.
+    pub selected_service: Option<String>,
     pub service_privilege: ServicePrivilege,
     pub service_action_busy: bool,
     pub service_notice: Option<(Tone, String)>,
@@ -672,6 +681,87 @@ impl SessionMonitorState {
             process_sort_desc: true,
             ..Self::default()
         }
+    }
+
+    /// Whether a resource section shows its details on this surface (R7).
+    #[must_use]
+    pub fn section_open(&self, section: MonitorChartKind, fullscreen: bool) -> bool {
+        self.section_open[section as usize].unwrap_or(fullscreen)
+    }
+
+    /// Folds or unfolds a resource section. What the user chose holds on both surfaces;
+    /// folding one beside the terminal is no more than its summary there, so the full
+    /// screen still opens whole.
+    pub fn toggle_section(&mut self, section: MonitorChartKind, fullscreen: bool) {
+        let open = !self.section_open(section, fullscreen);
+        self.section_open[section as usize] = (open || fullscreen).then_some(open);
+        self.chart_hover = None;
+        self.open_dropdown = None;
+    }
+
+    /// Moves the chosen row of the port, container, image or service table by one and
+    /// brings it into view. Answers whether there was a row to choose.
+    pub fn step_selection(&mut self, down: bool, fullscreen: bool) -> bool {
+        let next = |current: Option<usize>, count: usize| {
+            let last = count.checked_sub(1)?;
+            Some(match current {
+                None => 0,
+                Some(row) if down => (row + 1).min(last),
+                Some(row) => row.saturating_sub(1),
+            })
+        };
+        match self.active_tab {
+            MonitorTab::Ports => {
+                let Some(row) = next(self.selected_port_row(), self.port_list.len()) else {
+                    return false;
+                };
+                self.selected_port = self.port_at(row).map(port_key);
+                self.port_list
+                    .scroll(fullscreen)
+                    .scroll_to_item(row, gpui::ScrollStrategy::Center);
+            }
+            MonitorTab::Services => {
+                let names: Vec<_> = self
+                    .filtered_services()
+                    .into_iter()
+                    .take(MAX_PROCESS_ROWS)
+                    .map(|service| service.name.clone())
+                    .collect();
+                let current = names
+                    .iter()
+                    .position(|name| Some(name) == self.selected_service.as_ref());
+                let Some(row) = next(current, names.len()) else {
+                    return false;
+                };
+                self.selected_service = names.into_iter().nth(row);
+                self.services_scroll.handle(fullscreen).scroll_to_item(row);
+            }
+            MonitorTab::Containers => {
+                let ids: Vec<String> = match self.container_sub_tab {
+                    ContainerSubTab::Containers => self
+                        .filtered_containers()
+                        .into_iter()
+                        .map(|item| item.id.clone())
+                        .collect(),
+                    ContainerSubTab::Images => {
+                        self.filtered_images().into_iter().map(image_key).collect()
+                    }
+                    ContainerSubTab::Networks | ContainerSubTab::Volumes => return false,
+                };
+                let current = ids
+                    .iter()
+                    .position(|id| Some(id) == self.container_actions_for.as_ref());
+                let Some(row) = next(current, ids.len()) else {
+                    return false;
+                };
+                self.container_actions_for = ids.into_iter().nth(row);
+                self.container_scrolls[self.container_sub_tab as usize]
+                    .handle(fullscreen)
+                    .scroll_to_item(row);
+            }
+            MonitorTab::Resources | MonitorTab::Processes => return false,
+        }
+        true
     }
 
     /// Cancels any in-flight probe and advances the generation token so late results are ignored.
@@ -1056,10 +1146,10 @@ impl SessionMonitorState {
             previous.engine != overview.engine || previous.privilege != overview.privilege
         });
         if changed
-            || self
-                .container_actions_for
-                .as_deref()
-                .is_some_and(|id| !overview.containers.iter().any(|item| item.id == id))
+            || self.container_actions_for.as_deref().is_some_and(|id| {
+                !overview.containers.iter().any(|item| item.id == id)
+                    && !overview.images.iter().any(|item| image_key(item) == id)
+            })
         {
             self.container_actions_for = None;
         }
@@ -1572,6 +1662,13 @@ impl SessionMonitorState {
     }
 }
 
+/// What tells one image row from another: an image with several tags is several rows
+/// that share its id.
+#[must_use]
+pub fn image_key(image: &ContainerImage) -> String {
+    format!("{} {}:{}", image.id, image.repository, image.tag)
+}
+
 /// Window-wide container for per-session remote monitor state.
 #[derive(Debug, Default)]
 pub struct MonitorCenter {
@@ -1590,6 +1687,9 @@ pub struct MonitorCenter {
     pub fullscreen_session: Option<SessionId>,
     /// Holds the shown data still: no probe is dispatched (capture fixtures only).
     pub frozen: bool,
+    /// The session and the control of the monitor that had the keyboard in the last
+    /// frame, for when that control is gone from the next one.
+    pub keyboard: Option<(SessionId, gpui::FocusHandle)>,
     /// The collector of this machine, created the first time a local tab is monitored
     /// and shared by every local session of the window (R2).
     local: Option<Arc<LocalMonitor>>,
@@ -1683,6 +1783,17 @@ impl MonitorCenter {
             state
                 .scrolls_mut()
                 .for_each(MonitorScroll::leave_fullscreen);
+            // A picker of a section that is a summary there would stay open unseen.
+            let section = match state.open_dropdown {
+                Some(MonitorDropdown::DiskMount | MonitorDropdown::DiskIoDevice) => {
+                    Some(MonitorChartKind::Disk)
+                }
+                Some(MonitorDropdown::NetIface) => Some(MonitorChartKind::Network),
+                _ => None,
+            };
+            if section.is_some_and(|section| !state.section_open(section, false)) {
+                state.open_dropdown = None;
+            }
             state.port_list.leave_fullscreen();
         }
     }

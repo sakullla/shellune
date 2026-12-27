@@ -42,6 +42,9 @@ locale_table! {
         status_waiting: "Waiting for data", "等待采样";
         status_retrying: "Retrying", "重试中";
         paused_empty: "Sampling is paused. Refresh once or resume to see this view.", "采样已暂停。可单次刷新，或继续自动采样以查看此页。";
+        paused_note: "Sampling is paused. The last data is kept.", "采样已暂停，显示最后一次的数据。";
+        time_range: "Time range", "时间范围";
+        interval_seconds: "Interval (s)", "间隔（秒）";
         refresh_once: "Take one sample while paused", "采样一次，保持暂停";
         status_stopped: "Stopped · {reason}", "已停止 · {reason}";
         reason_disconnected: "disconnected", "连接已断开";
@@ -60,7 +63,7 @@ locale_table! {
         cpu_breakdown: "User {user} · Sys {sys} · I/O {iowait}", "用户 {user} · 系统 {sys} · I/O {iowait}";
         memory_available: "Avail {avail}", "可用 {avail}";
         memory_cached: "Cache {cache}", "缓存 {cache}";
-        disk_other_high: "{count} other mount(s) ≥85%", "另有 {count} 个挂载点 ≥85%";
+        disk_other_high: "{count} other mount(s) low on space (≥85%)", "另有 {count} 个挂载点空间不足（≥85%）";
         diagnose_with_ai: "Diagnose with AI", "AI 诊断";
         diagnose_with_ai_hint: "Add redacted metrics and the top CPU processes to your AI draft.", "将脱敏后的资源摘要和 CPU 占用靠前的进程附到 AI 草稿。";
         diagnose_metrics_hint: "Add redacted metrics to your AI draft. No recent process sample is available.", "将脱敏后的资源摘要附到 AI 草稿。暂无近期进程样本。";
@@ -123,9 +126,9 @@ locale_table! {
         unsupported_title: "Host does not support this probe", "当前主机不支持此探测";
 
         // Resources
-        trends: "Trends", "资源趋势";
-        sample_count: "{count} samples", "{count} 次采样";
-        trend_waiting: "Requires two samples", "至少需要两次采样";
+        section_show: "Show details", "显示详情";
+        section_hide: "Hide details", "收起详情";
+        disk_low: "Low on space · {free} left", "空间不足 · 仅剩 {free}";
         disk_jump: "Show the fullest mount · {mount} ({usage})", "查看占用最高的其他挂载点 · {mount}（{usage}）";
         disk_available: "{free} free", "可用 {free}";
         host_info: "Host", "主机信息";
@@ -188,7 +191,13 @@ locale_table! {
         state_created: "Created", "已创建";
         state_restarting: "Restarting", "重启中";
         state_removing: "Removing", "删除中";
-        action_manage: "Manage", "管理";
+        service_description: "Description", "说明";
+        image_label: "Image", "镜像";
+        image_size: "Size", "大小";
+        image_created: "Created", "创建时间";
+        network_driver: "Driver", "驱动";
+        network_scope: "Scope", "范围";
+        volume_mountpoint: "Mount point", "挂载位置";
         block_io_label: "Disk I/O", "磁盘读写";
 
         // Containers tab

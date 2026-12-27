@@ -1601,6 +1601,9 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     assert!(vcx.debug_bounds("monitor.resources.trends").is_none());
     // Mount point and interface are single dropdowns (R3).
     assert!(vcx.debug_bounds("monitor.disk.mount.1").is_none());
+    click(vcx, "monitor.section.network");
+    click(vcx, "monitor.section.disk");
+    redraw(vcx);
     scroll_wholly_into_view(vcx, "monitor.resources", "monitor.disk.picker");
     click(vcx, "monitor.disk.picker");
     redraw(vcx);

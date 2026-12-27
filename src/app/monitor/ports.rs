@@ -2,6 +2,7 @@
 
 use super::{NetworkPortEntry, SessionMonitorState, format_socket_endpoint};
 use gpui::{Pixels, ScrollStrategy, UniformListScrollHandle};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PortScope {
@@ -18,8 +19,6 @@ pub struct PortList {
     query: String,
     scope: PortScope,
     rows: Vec<usize>,
-    tcp: usize,
-    udp: usize,
     side: UniformListScrollHandle,
     full: UniformListScrollHandle,
     entered_on: usize,
@@ -42,15 +41,6 @@ impl PortList {
         self.rows.is_empty()
     }
 
-    /// Counts include the text search, independently of the selected protocol.
-    pub fn count(&self, scope: PortScope) -> usize {
-        match scope {
-            PortScope::All => self.tcp + self.udp,
-            PortScope::Tcp => self.tcp,
-            PortScope::Udp => self.udp,
-        }
-    }
-
     pub fn scroll(&self, fullscreen: bool) -> &UniformListScrollHandle {
         if fullscreen { &self.full } else { &self.side }
     }
@@ -62,7 +52,7 @@ impl PortList {
         }
     }
 
-    /// The dock stacks each entry on two lines. Carry the visible row across
+    /// The details of a chosen port shorten the list. Carry the visible row across
     /// surfaces, since copying the same pixel offset would jump to another port.
     fn first_row(&self, fullscreen: bool) -> usize {
         let scroll = self.scroll(fullscreen).0.borrow();
@@ -98,6 +88,18 @@ impl PortList {
     }
 }
 
+/// What tells one listening socket from another between samples.
+pub type PortKey = (&'static str, String, u16, Option<u32>);
+
+pub fn port_key(entry: &NetworkPortEntry) -> PortKey {
+    (
+        entry.protocol.label(),
+        entry.local_address.clone(),
+        entry.local_port,
+        entry.pid,
+    )
+}
+
 impl SessionMonitorState {
     pub fn set_port_filter(&mut self, query: String, scope: PortScope) {
         if self.port_list.query == query && self.port_list.scope == scope {
@@ -113,16 +115,24 @@ impl SessionMonitorState {
         self.ports.data()?.get(*self.port_list.rows.get(row)?)
     }
 
+    /// The row of the chosen port, while the filter shows it.
+    pub fn selected_port_row(&self) -> Option<usize> {
+        let key = self.selected_port.as_ref()?;
+        (0..self.port_list.len())
+            .find(|&row| self.port_at(row).is_some_and(|port| port_key(port) == *key))
+    }
+
     pub(super) fn index_ports(&mut self) {
         let list = &mut self.port_list;
         list.rows.clear();
-        list.tcp = 0;
-        list.udp = 0;
         let Some(snapshot) = self.ports.data() else {
             return;
         };
         let query = list.query.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
+        // Sockets sharing one address and owner (`SO_REUSEPORT`) read exactly alike: one row
+        // stands for them, so a chosen row is always a single one.
+        let mut seen = HashSet::new();
         for (index, entry) in snapshot.iter().enumerate() {
             if !words.is_empty() {
                 let text = format!(
@@ -139,13 +149,12 @@ impl SessionMonitorState {
                 }
             }
             let scope = if entry.protocol.is_tcp() {
-                list.tcp += 1;
                 PortScope::Tcp
             } else {
-                list.udp += 1;
                 PortScope::Udp
             };
-            if list.scope == PortScope::All || list.scope == scope {
+            if (list.scope == PortScope::All || list.scope == scope) && seen.insert(port_key(entry))
+            {
                 list.rows.push(index);
             }
         }

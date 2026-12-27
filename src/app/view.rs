@@ -31748,6 +31748,7 @@ impl Render for ShelluneView {
                 if !view.files_keep_keyboard(window, cx)
                     && !view.vault_keep_keyboard(window, cx)
                     && !view.side_panel_keep_keyboard(window, cx)
+                    && !view.monitor_keep_keyboard(window, cx)
                 {
                     view.reclaim_focus(window, cx);
                 }
@@ -31755,6 +31756,7 @@ impl Render for ShelluneView {
         }
         self.files_note_keyboard(window, cx);
         self.side_panel_note_keyboard(window, cx);
+        self.monitor_note_keyboard(window, cx);
         self.files_settle_parked(window, cx);
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;

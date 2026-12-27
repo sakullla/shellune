@@ -102,42 +102,6 @@ impl ShelluneView {
         if inline {
             title_row = title_row.children(status.take());
         }
-        let diagnose = target.and_then(|(session_id, kind)| {
-            let state = self.monitor.get(session_id)?;
-            if !self.ai_enabled
-                || !self.monitor_prefs.resources_enabled()
-                || state.latest_resource.is_none()
-            {
-                return None;
-            }
-            let hint = if !self.monitor_prefs.processes_enabled() {
-                ux.diagnose_metrics_only_hint
-            } else if state.can_rank_processes(now_unix_ms(), &self.monitor_prefs) {
-                ux.diagnose_with_ai_hint
-            } else {
-                ux.diagnose_metrics_hint
-            };
-            let action = if inline {
-                components::icon_label_button_sized(
-                    Icon::Sparkle,
-                    ux.diagnose_with_ai,
-                    Variant::Ghost,
-                    components::ButtonSize::Compact,
-                    metrics,
-                )
-            } else {
-                components::icon_only_button(Icon::Sparkle, metrics)
-            };
-            Some(
-                self.monitor_stop(action.flex_none().id("monitor.diagnose_ai"))
-                    .debug_selector(|| "monitor.diagnose_ai".to_owned())
-                    .tooltip(components::tooltip(hint))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.monitor_diagnose_host_with_ai(session_id, kind, cx);
-                    }))
-                    .into_any_element(),
-            )
-        });
 
         let head = if fullscreen {
             div()
@@ -148,7 +112,6 @@ impl ShelluneView {
                 .px(metrics.scale(spacing::SNUG))
                 .py(metrics.scale(spacing::TIGHT))
                 .child(title_row)
-                .children(diagnose)
                 .child(
                     self.monitor_stop(
                         components::icon_only_button(Icon::SplitRight, metrics)
@@ -165,7 +128,7 @@ impl ShelluneView {
             self.side_panel_header_row(
                 SessionSidePanel::Monitor,
                 title_row.into_any_element(),
-                diagnose,
+                None,
                 cx,
             )
         };
@@ -177,21 +140,40 @@ impl ShelluneView {
             .debug_selector(|| "monitor.header".to_owned())
             .child(head);
 
-        if let Some((session_id, _)) = target
+        if let Some((session_id, kind)) = target
             && let Some(state) = self.monitor.get(session_id)
         {
-            header = header
-                .child(self.monitor_sub_tab_bar(session_id, state, connected, status, metrics, cx));
+            let tabs = self.monitor_sub_tab_bar(state, status.is_some(), metrics, cx);
+            let controls =
+                self.monitor_controls(session_id, kind, state, connected, inline, metrics, cx);
+            // The tabs keep their whole names; where all does not fit in one row, what
+            // is left goes to a second one (R7).
+            header = header.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .items_center()
+                    .px(metrics.scale(spacing::SNUG))
+                    .when(status.is_some(), |row| {
+                        row.pb(metrics.space(spacing::HAIRLINE))
+                            .gap_y(metrics.space(spacing::HAIRLINE))
+                    })
+                    .border_b_1()
+                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
+                    .debug_selector(|| "monitor.tab_row".to_owned())
+                    .child(tabs)
+                    .children(status)
+                    .child(controls),
+            );
         }
         header
     }
 
     fn monitor_sub_tab_bar(
         &self,
-        session_id: SessionId,
         state: &SessionMonitorState,
-        connected: bool,
-        status: Option<Div>,
+        stacked: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -199,11 +181,6 @@ impl ShelluneView {
         let ux = monitor_ux_for(locale);
         let wb = workbench_ux_for(locale);
         let active_tab = state.active_tab;
-        let paused = state.paused;
-        let in_flight = state.in_flight;
-        let interval_open = state.open_dropdown == Some(MonitorDropdown::Interval);
-        let interval_secs = self.monitor_prefs.interval_secs();
-        let stacked = status.is_some();
         let compact = stacked
             && locale == copy::Locale::English
             && self.monitor_surface_width(metrics) < metrics.scale(ENGLISH_TABS_MIN_WIDTH);
@@ -272,36 +249,46 @@ impl ShelluneView {
             tabs = tabs.child(btn);
         }
 
-        let pill_on = self.monitor_prefs.status_pill_enabled();
-        let pill_btn = self
-            .monitor_stop(
-                components::icon_only_button(
-                    if pill_on { Icon::Eye } else { Icon::EyeOff },
-                    metrics,
-                )
-                .id("monitor.pill.toggle"),
-            )
-            .debug_selector(|| "monitor.pill.toggle".to_owned())
-            .tooltip(components::tooltip(format!(
-                "{}\n{}",
-                wb.monitor_pill_toggle_label, wb.monitor_pill_toggle_hint
-            )))
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.set_monitor_status_pill_enabled(!pill_on, cx);
-            }));
+        tabs
+    }
 
-        let interval_text = copy::fill(
+    /// The one group that says how the monitor samples: the time range and interval in
+    /// one menu, pause, a single refresh, and the assistant (R7, ADR-8).
+    #[allow(clippy::too_many_arguments)]
+    fn monitor_controls(
+        &self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        state: &SessionMonitorState,
+        connected: bool,
+        inline: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let paused = state.paused;
+        let in_flight = state.in_flight;
+        let resources = state.active_tab == MonitorTab::Resources;
+        let every = copy::fill(
             ux.settings_interval_unit,
-            &[("secs", &interval_secs.to_string())],
+            &[("secs", &self.monitor_prefs.interval_secs().to_string())],
         );
-        let interval = self
+        let (label, hint) = if resources {
+            (
+                format!("{} · {every}", self.monitor_window_label(state.time_window)),
+                format!("{} · {}", ux.time_range, ux.settings_interval_label),
+            )
+        } else {
+            (every, ux.settings_interval_label.to_owned())
+        };
+        let timing = self
             .monitor_stop(monitor_dropdown_trigger(
                 "monitor.interval",
-                interval_text,
-                interval_open,
+                label,
+                state.open_dropdown == Some(MonitorDropdown::Interval),
                 metrics,
             ))
-            .tooltip(components::tooltip(ux.settings_interval_label))
+            .tooltip(components::tooltip(hint))
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.monitor_toggle_dropdown(session_id, MonitorDropdown::Interval, cx);
             }));
@@ -343,66 +330,157 @@ impl ShelluneView {
                     .on_click(cx.listener(|view, _, _, cx| view.monitor_refresh_now(cx)))
             });
 
-        // The tabs keep their whole names; where both do not fit in one row the controls
-        // go to a second one (R7).
+        let offered = self.ai_enabled
+            && self.monitor_prefs.resources_enabled()
+            && state.latest_resource.is_some();
+        let diagnose = offered.then(|| {
+            let hint = if !self.monitor_prefs.processes_enabled() {
+                ux.diagnose_metrics_only_hint
+            } else if state.can_rank_processes(now_unix_ms(), &self.monitor_prefs) {
+                ux.diagnose_with_ai_hint
+            } else {
+                ux.diagnose_metrics_hint
+            };
+            let action = if inline {
+                components::icon_label_button_sized(
+                    Icon::Sparkle,
+                    ux.diagnose_with_ai,
+                    Variant::Ghost,
+                    components::ButtonSize::Compact,
+                    metrics,
+                )
+            } else {
+                components::icon_only_button(Icon::Sparkle, metrics)
+            };
+            self.monitor_stop(action.flex_none().id("monitor.diagnose_ai"))
+                .debug_selector(|| "monitor.diagnose_ai".to_owned())
+                .tooltip(components::tooltip(hint))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.monitor_diagnose_host_with_ai(session_id, kind, cx);
+                }))
+        });
+
         div()
+            .debug_selector(|| "monitor.tab_controls".to_owned())
             .flex()
             .flex_none()
-            .flex_wrap()
+            .ml_auto()
             .items_center()
-            .px(metrics.scale(spacing::SNUG))
-            .when(stacked, |row| {
-                row.pb(metrics.space(spacing::HAIRLINE))
-                    .gap_y(metrics.space(spacing::HAIRLINE))
-            })
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .debug_selector(|| "monitor.tab_row".to_owned())
-            .child(tabs)
-            .children(status)
-            .child(
-                div()
-                    .debug_selector(|| "monitor.tab_controls".to_owned())
-                    .flex()
-                    .flex_none()
-                    .ml_auto()
-                    .items_center()
-                    .gap(metrics.scale(spacing::HAIRLINE))
-                    .child(pill_btn)
-                    .child(interval)
-                    .child(pause_btn)
-                    .child(refresh_btn),
-            )
+            .gap(metrics.scale(spacing::HAIRLINE))
+            .child(timing)
+            .child(pause_btn)
+            .child(refresh_btn)
+            .children(diagnose)
     }
 
-    pub(super) fn monitor_interval_menu(
+    fn monitor_window_label(&self, window: MonitorTimeWindow) -> &'static str {
+        let wb = workbench_ux_for(self.workspace.locale());
+        match window {
+            MonitorTimeWindow::OneMinute => wb.monitor_window_1m,
+            MonitorTimeWindow::FiveMinutes => wb.monitor_window_5m,
+            MonitorTimeWindow::FifteenMinutes => wb.monitor_window_15m,
+        }
+    }
+
+    /// What the timing control opens: how far back the trends go, how often a sample is
+    /// taken, and whether the bar under the terminal goes on watching.
+    pub(super) fn monitor_timing_menu(
         &self,
         session_id: SessionId,
-        current: u16,
+        state: &SessionMonitorState,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
-        let ux = monitor_ux_for(self.workspace.locale());
-        let mut menu = div()
-            .flex()
-            .flex_wrap()
-            .justify_end()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "monitor.interval.menu".to_owned());
-        for &secs in MONITOR_INTERVAL_PRESETS {
-            let label = copy::fill(ux.settings_interval_unit, &[("secs", &secs.to_string())]);
-            let selector = format!("monitor.interval.option.{secs}");
-            let item = self
-                .monitor_stop(monitor_choice(selector, label, secs == current, metrics))
+        let locale = self.workspace.locale();
+        let ux = monitor_ux_for(locale);
+        let wb = workbench_ux_for(locale);
+        let group = |label: &'static str, choices: Vec<Stateful<Div>>| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .child(label),
+                )
+                .child(monitor_choices(metrics).children(choices))
+        };
+        let range = (state.active_tab == MonitorTab::Resources).then(|| {
+            let choices = MonitorTimeWindow::ALL.into_iter().map(|window| {
+                self.monitor_stop(monitor_choice(
+                    format!("monitor.window.{}", window.label()),
+                    self.monitor_window_label(window),
+                    window == state.time_window,
+                    metrics,
+                ))
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    if let Some(state) = view.monitor.get_mut(session_id) {
-                        state.open_dropdown = None;
-                    }
-                    view.set_monitor_interval_secs(secs, cx);
-                }));
-            menu = menu.child(item);
-        }
-        menu
+                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                    st.time_window = window;
+                    st.chart_hover = None;
+                    st.open_dropdown = None;
+                    cx.notify();
+                }))
+            });
+            group(ux.time_range, choices.collect())
+        });
+        let current = self.monitor_prefs.interval_secs();
+        let intervals = MONITOR_INTERVAL_PRESETS.iter().map(|&secs| {
+            self.monitor_stop(
+                monitor_choice(
+                    format!("monitor.interval.option.{secs}"),
+                    secs.to_string(),
+                    secs == current,
+                    metrics,
+                )
+                .min_w(metrics.hit_target()),
+            )
+            .tooltip(components::tooltip(copy::fill(
+                ux.settings_interval_unit,
+                &[("secs", &secs.to_string())],
+            )))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                if let Some(state) = view.monitor.get_mut(session_id) {
+                    state.open_dropdown = None;
+                }
+                view.set_monitor_interval_secs(secs, cx);
+            }))
+        });
+        let intervals = group(ux.interval_seconds, intervals.collect());
+        let watching = self.monitor_prefs.status_pill_enabled();
+        let watch = self
+            .monitor_stop(
+                components::icon_label_button_sized(
+                    if watching { Icon::Check } else { Icon::EyeOff },
+                    wb.monitor_pill_toggle_label,
+                    Variant::Ghost,
+                    components::ButtonSize::Compact,
+                    metrics,
+                )
+                .id("monitor.pill.toggle"),
+            )
+            .debug_selector(|| "monitor.pill.toggle".to_owned())
+            .tooltip(components::tooltip(wb.monitor_pill_toggle_hint))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.set_monitor_status_pill_enabled(!watching, cx);
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(metrics.space(spacing::NARROW))
+            .px(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::TIGHT))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .debug_selector(|| "monitor.interval.menu".to_owned())
+            .children(range)
+            .child(intervals)
+            .child(div().flex().ml(-metrics.space(spacing::TIGHT)).child(watch))
     }
 }
 
