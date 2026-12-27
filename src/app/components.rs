@@ -1467,14 +1467,30 @@ pub fn field_state(focused: bool, invalid: bool) -> ControlState {
     }
 }
 
-/// Draws the one surface of every search box on `base`: the [`field_face`] fill, edge and focus ring, the
-/// medium corner, and the stronger edge under the pointer.
+/// The face of a search box in one state: a [`field_face`] on the fill where its hint
+/// reads best, the window's floor in a dark palette and the card in a light one. An
+/// unavailable one keeps the disabled fill.
+#[must_use]
+pub fn search_face(state: ControlState) -> ControlFace {
+    let face = field_face(state);
+    if state == ControlState::Disabled {
+        face
+    } else {
+        face.with_fill(match theme::appearance() {
+            theme::Appearance::Dark => palette::CANVAS,
+            theme::Appearance::Light => palette::CARD,
+        })
+    }
+}
+
+/// Draws the one surface of every search box on `base`: the [`search_face`] fill, edge
+/// and focus ring, the medium corner, and the stronger edge under the pointer.
 pub fn field_surface<E: InteractiveElement + Styled>(
     base: E,
     state: ControlState,
     metrics: Metrics,
 ) -> E {
-    let base = painted(base.rounded(metrics.radius_medium()), field_face(state));
+    let base = painted(base.rounded(metrics.radius_medium()), search_face(state));
     if state == ControlState::Resting {
         let hover = theme::swatch(palette::BORDER_STRONG);
         base.hover(move |style| style.border_color(hover))
@@ -1487,7 +1503,7 @@ pub fn field_surface<E: InteractiveElement + Styled>(
 /// focused or rejected field is wider, and the words must not move when it is drawn.
 #[must_use]
 pub fn field_inset(state: ControlState, inset: Pixels) -> Pixels {
-    let wider = field_face(state).border_width_px() - HAIRLINE_WIDTH;
+    let wider = search_face(state).border_width_px() - HAIRLINE_WIDTH;
     (inset - px(wider)).max(px(0.0))
 }
 
@@ -4099,6 +4115,18 @@ pub fn sidebar_item(
     sidebar_item_in(icon, label, count, selected, None, metrics)
 }
 
+/// The ink of what trails a sidebar entry's label: its count or its status word.
+///
+/// On the chosen entry it is the primary ink. The secondary one would read worse there
+/// than the accent pair it replaced in Tokyo Night and Catppuccin Latte.
+fn sidebar_trailing_ink(selected: bool) -> Token {
+    if selected {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_MUTED
+    }
+}
+
 /// A sidebar entry with a short trailing status word (such as "Locked") instead of a numeric count.
 pub fn sidebar_item_status(
     icon: Icon,
@@ -4111,7 +4139,7 @@ pub fn sidebar_item_status(
         div()
             .flex_none()
             .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .text_color(theme::swatch(sidebar_trailing_ink(selected)))
             .child(line_text(status)),
     )
 }
@@ -4171,7 +4199,7 @@ pub fn sidebar_item_with(
             div()
                 .flex_none()
                 .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .text_color(theme::swatch(sidebar_trailing_ink(selected)))
                 .when_some(yields_to, |count, group| {
                     count.group_hover(group, |style| style.invisible())
                 })
@@ -5672,6 +5700,7 @@ mod tests {
     fn the_field_row_and_menu_faces_cover_every_state() {
         for (name, faces) in [
             ("field", every_state(field_face)),
+            ("search box", every_state(search_face)),
             ("row", every_state(row_face)),
             ("menu item", every_state(menu_item_face)),
             ("list row", every_state(list_row_face)),
@@ -5761,6 +5790,91 @@ mod tests {
                 .into_any_element()
         });
         assert!(cx.debug_bounds("chosen.mark").is_none());
+    }
+
+    /// Runs `check` in each of the seven palettes a window can be drawn in.
+    fn in_every_palette(check: impl Fn(&str)) {
+        use crate::app::theme::{Appearance, UiThemePreset};
+
+        for preset in UiThemePreset::ALL {
+            for appearance in [Appearance::Dark, Appearance::Light] {
+                if preset
+                    .fixed_appearance()
+                    .is_some_and(|fixed| fixed != appearance)
+                {
+                    continue;
+                }
+                theme::set_ui_theme_preset(preset);
+                theme::set_appearance(appearance);
+                check(&format!("{} {appearance:?}", preset.id()));
+            }
+        }
+        theme::set_ui_theme_preset(UiThemePreset::Default);
+        theme::set_appearance(Appearance::Dark);
+    }
+
+    /// The contrast of two opaque colours as they are drawn.
+    fn drawn_ratio(ink: Rgba, fill: Rgba) -> f64 {
+        let hex = |color: Rgba| {
+            assert!((color.a - 1.0).abs() < f32::EPSILON, "{color:?} is a veil");
+            [color.r, color.g, color.b]
+                .into_iter()
+                .fold(0, |hex, channel| {
+                    (hex << 8) | (channel * 255.0).round() as u32
+                })
+        };
+        contrast::ratio(hex(ink), hex(fill))
+    }
+
+    #[test]
+    fn a_chosen_sidebar_entry_reads_no_worse_than_the_accent_pair_it_replaced() {
+        in_every_palette(|name| {
+            let before = drawn_ratio(
+                theme::swatch(palette::ACCENT_ON_TINT),
+                theme::swatch(palette::ACCENT_TINT),
+            );
+            // The sidebars stand on the chrome, which is the panel layer.
+            for layer in [palette::CHROME, palette::SURFACE] {
+                let after = drawn_ratio(
+                    theme::swatch(sidebar_trailing_ink(true)),
+                    theme::swatch_over(palette::SURFACE_SELECTED, layer),
+                );
+                assert!(after >= before, "{name}: {after:.2}:1, was {before:.2}:1");
+            }
+        });
+        assert_eq!(sidebar_trailing_ink(false), palette::TEXT_MUTED);
+    }
+
+    #[test]
+    fn a_search_box_reads_no_worse_than_either_box_it_replaced() {
+        in_every_palette(|name| {
+            // One kind of box stood on the canvas and the other on the card.
+            let [canvas, card] = [palette::CANVAS, palette::CARD].map(theme::swatch);
+            let fill = match theme::appearance() {
+                theme::Appearance::Dark => canvas,
+                theme::Appearance::Light => card,
+            };
+            for state in [
+                ControlState::Resting,
+                ControlState::Focused,
+                ControlState::Invalid,
+            ] {
+                let field = div().into_any_element();
+                let mut drawn = search_field(field, None, None, state, Metrics::default());
+                assert_eq!(
+                    drawn.style().background,
+                    Some(gpui::Fill::from(fill)),
+                    "{name} {state:?}"
+                );
+            }
+            for ink in [palette::TEXT_PLACEHOLDER, palette::TEXT_PRIMARY].map(theme::swatch) {
+                let after = drawn_ratio(ink, fill);
+                assert!(after >= GRAPHIC, "{name}: {after:.2}:1");
+                for before in [canvas, card].map(|fill| drawn_ratio(ink, fill)) {
+                    assert!(after >= before, "{name}: {after:.2}:1, was {before:.2}:1");
+                }
+            }
+        });
     }
 
     /// One row whose command follows [`RevealedActions`], between two other tab stops.

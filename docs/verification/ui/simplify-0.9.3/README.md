@@ -30,3 +30,36 @@ shellune --ui-capture --theme both --language zh --viewport 1120x720 --only <场
 | 任意页面的 90%、115% 文字缩放 | 命令行没有缩放参数，仅个别场景自带 | 布局测试 |
 | 悬停、Tab 聚焦后的行操作 | 静态画面没有指针和按键 | 组件测试；设计清单页画出悬停底色 |
 | Windows、Linux 外观 | 只在 macOS 拍摄 | CI 行为测试 |
+
+## T1 前后的文字对比度
+
+按 `theme.rs` 的色值计算（WCAG，单位 :1）。
+
+侧栏选中项的计数与「已锁定」：改动前为 `ACCENT_ON_TINT`/`ACCENT_TINT`，改动后为
+`TEXT_PRIMARY`/`SURFACE_SELECTED`（叠在 `CHROME` 上）。`TEXT_SECONDARY` 在 Tokyo Night
+和 Catppuccin Latte 中低于改动前，因此没有采用。
+
+| 配色 | 改动前 | 改动后 | 若用 `TEXT_SECONDARY` |
+| --- | --- | --- | --- |
+| 默认深色 | 8.79 | 12.31 | 9.17 |
+| 默认浅色 | 7.35 | 13.43 | 8.10 |
+| Obsidian | 9.50 | 13.57 | 10.25 |
+| Warm Paper | 7.77 | 13.45 | 8.19 |
+| Tokyo Night | 8.83 | 11.32 | 8.61 |
+| Catppuccin Mocha | 8.58 | 10.71 | 8.62 |
+| Catppuccin Latte | 8.01 | 11.61 | 7.34 |
+
+搜索框占位文字：两类搜索框现在共用一种底色，深色配色为 `CANVAS`，浅色配色为 `CARD`，
+因此都不低于改动前。A 类是自带搜索图标的 `TextField`
+（设置、文件、密码库、监控、笔记、AI 等），改动前就是 `CANVAS`；B 类是
+`components::search_field`（主机页、标签列表、快捷命令选择器），改动前是 `CARD`。
+
+| 配色 | A 类 前 → 后 | B 类 前 → 后 |
+| --- | --- | --- |
+| 默认深色 | 5.00 → 5.00 | 4.33 → 5.00 |
+| 默认浅色 | 3.76 → 3.86 | 3.86 → 3.86 |
+| Obsidian | 4.72 → 4.72 | 4.45 → 4.72 |
+| Warm Paper | 3.90 → 4.13 | 4.13 → 4.13 |
+| Tokyo Night | 4.87 → 4.87 | 4.63 → 4.87 |
+| Catppuccin Mocha | 5.00 → 5.00 | 4.67 → 5.00 |
+| Catppuccin Latte | 3.65 → 4.13 | 4.13 → 4.13 |
