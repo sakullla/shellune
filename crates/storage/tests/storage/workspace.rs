@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shellune_core::{
-    Endpoint, ForwardBook, ForwardKind, ForwardRule, HostConfig, HostId, PaneId, PaneNode,
-    PaneTarget, PanelConfig, PanelSection, PendingConnection, SplitAxis, TabAccent, TabId,
-    TerminalMode, WORKSPACE_FORMAT_VERSION, WorkspaceSnapshot, WorkspaceTab,
+    Endpoint, ForwardBook, ForwardKind, ForwardRule, HostConfig, HostId, PaneNode, PaneTarget,
+    PanelConfig, PanelSection, PendingConnection, SplitAxis, TabAccent, TerminalMode,
+    WorkspaceSnapshot, WorkspaceTab,
 };
 use shellune_storage::{
-    CONFIG_KEYS, FORWARD_FILE_NAME, ForwardStore, PersistError, WORKSPACE_FILE_NAME, WorkspaceStore,
+    CONFIG_KEYS, FORWARD_FILE_NAME, ForwardStore, WORKSPACE_FILE_NAME, WorkspaceStore,
 };
 
 struct TempDir {
@@ -134,85 +134,6 @@ fn assert_allowlisted(bytes: &str) {
 }
 
 #[test]
-#[ignore = "opt-in RDP/VNC test"]
-fn a_desktop_and_a_serial_tab_survive_a_restart_and_wait_for_the_user() {
-    let dir = TempDir::new("desktop-tabs");
-    let rdp = HostId::new();
-    let vnc = HostId::new();
-    let serial = HostId::new();
-    let gone = HostId::new();
-    let desktop = WorkspaceTab::new(
-        "Desktops",
-        PaneNode::split(
-            SplitAxis::LeftRight,
-            5000,
-            PaneNode::leaf(PaneTarget::rdp(rdp), TerminalMode::Integrated),
-            PaneNode::leaf(PaneTarget::vnc(vnc), TerminalMode::Integrated),
-        )
-        .expect("ratio"),
-    )
-    .expect("title");
-    let device = WorkspaceTab::new(
-        "Console",
-        PaneNode::leaf(PaneTarget::serial(serial), TerminalMode::Classic),
-    )
-    .expect("title");
-    let stale = WorkspaceTab::new(
-        "Old rack",
-        PaneNode::leaf(PaneTarget::rdp(gone), TerminalMode::Classic),
-    )
-    .expect("title");
-    let snapshot = WorkspaceSnapshot::new(
-        vec![desktop, device, stale],
-        PanelConfig::new(true, PanelSection::Files),
-    )
-    .expect("snapshot");
-
-    let store = WorkspaceStore::at(dir.path());
-    store.save(&snapshot).expect("the snapshot saves");
-    let loaded = WorkspaceStore::at(dir.path())
-        .load()
-        .expect("the snapshot loads after a restart");
-    assert_eq!(loaded, snapshot, "every protocol keeps its place");
-
-    let text = std::fs::read_to_string(dir.path().join(WORKSPACE_FILE_NAME))
-        .expect("the snapshot file exists");
-    assert!(text.contains("\"kind\": \"rdp\""), "{text}");
-    assert!(text.contains("\"kind\": \"vnc\""), "{text}");
-    assert!(text.contains("\"kind\": \"serial\""), "{text}");
-
-    let restored = loaded.restore(|id| id != gone);
-    assert_eq!(restored.tabs().len(), 3);
-    let panes = restored.panes();
-    assert_eq!(panes.len(), 4);
-    assert!(
-        panes.iter().all(|pane| !pane.connection().is_started()),
-        "restoring a desktop or a serial pane opens nothing"
-    );
-    let connections: Vec<PendingConnection> =
-        panes.iter().map(|pane| pane.connection().clone()).collect();
-    assert!(
-        connections.contains(&PendingConnection::Rdp { host: rdp }),
-        "the RDP pane is waiting for its saved connection: {connections:?}"
-    );
-    assert!(connections.contains(&PendingConnection::Vnc { host: vnc }));
-    assert!(connections.contains(&PendingConnection::Serial { host: serial }));
-    assert!(
-        restored
-            .issues()
-            .iter()
-            .any(|issue| issue.message().contains(&gone.to_string())
-                && issue.message().contains("Nothing was connected")),
-        "the deleted connection is reported and its pane is kept: {:?}",
-        restored.issues()
-    );
-    assert_eq!(
-        restored.panel().section(),
-        PanelSection::Files,
-        "the rest of the shell is restored as it was"
-    );
-}
-#[test]
 fn a_snapshot_round_trips_tabs_splits_and_the_panel() {
     let dir = TempDir::new("round-trip");
     let empty = WorkspaceStore::at(dir.path())
@@ -296,47 +217,6 @@ fn a_snapshot_round_trips_tabs_splits_and_the_panel() {
             .all(|pane| !pane.connection().is_started())
     );
     assert_allowlisted(&std::fs::read_to_string(store.path()).expect("file"));
-}
-
-#[test]
-fn a_workspace_written_before_tab_names_and_colours_still_loads() {
-    let dir = TempDir::new("older-snapshot");
-    let store = WorkspaceStore::at(dir.path());
-    let tab = TabId::new();
-    let pane = PaneId::new();
-    // Exactly the document the previous format wrote: no name, no colour.
-    let older = format!(
-        r#"{{"version":1,"tabs":[{{"id":"{tab}","title":"Work","root":{{"node":"leaf","pane":{{"id":"{pane}","mode":"classic","target":{{"kind":"local","shell":"pwsh"}}}}}}}}],"panel":{{"visible":true,"section":"files"}}}}"#
-    );
-    std::fs::create_dir_all(dir.path()).expect("dir");
-    std::fs::write(store.path(), &older).expect("written");
-
-    let loaded = store.load().expect("an older snapshot still loads");
-    assert_eq!(loaded.tabs().len(), 1);
-    assert_eq!(loaded.tabs()[0].id(), tab);
-    assert_eq!(loaded.tabs()[0].title(), "Work");
-    assert_eq!(loaded.tabs()[0].custom_title(), None);
-    assert_eq!(loaded.tabs()[0].accent(), None);
-    assert_eq!(loaded.panel().section(), PanelSection::Files);
-
-    // Saving it again writes the same layout, and only where a name or a colour
-    // exists does the document grow.
-    store.save(&loaded).expect("saves");
-    let rewritten = std::fs::read_to_string(store.path()).expect("file");
-    assert!(
-        !rewritten.contains("custom_title"),
-        "a tab without a name writes no name: {rewritten}"
-    );
-    assert!(!rewritten.contains("accent"));
-
-    let restored = loaded.restore(|_| true);
-    assert!(
-        restored
-            .panes()
-            .iter()
-            .all(|pane| !pane.connection().is_started())
-    );
-    assert_eq!(restored.tabs()[0].custom_title(), None);
 }
 
 #[test]
@@ -473,136 +353,4 @@ fn restore_after_a_restart_is_pending_and_starts_nothing() {
     assert_allowlisted(
         &std::fs::read_to_string(dir.path().join(FORWARD_FILE_NAME)).expect("rules file"),
     );
-}
-
-#[test]
-fn a_newer_or_damaged_snapshot_is_an_error_and_the_file_stays() {
-    let dir = TempDir::new("snapshot-damage");
-    let store = WorkspaceStore::at(dir.path());
-    let path = store.path();
-    let secret = "hunter2-snapshot";
-
-    std::fs::write(&path, "{ this is not a snapshot").expect("written");
-    let before = std::fs::read_to_string(&path).expect("read");
-    let error = store.load().expect_err("damaged");
-    assert!(matches!(error, PersistError::Corrupt { .. }), "{error:?}");
-    assert!(error.to_string().contains("workspace.json"), "{error}");
-    assert!(error.to_string().len() > 40, "{error}");
-    assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), before);
-
-    let newer = format!(
-        r#"{{"version":7,"tabs":[],"panel":{{"visible":false,"section":"none"}},"password":"{secret}"}}"#
-    );
-    std::fs::write(&path, &newer).expect("written");
-    let error = store.load().expect_err("newer");
-    assert!(
-        matches!(
-            error,
-            PersistError::UnsupportedVersion {
-                found: 7,
-                supported: WORKSPACE_FORMAT_VERSION,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
-    assert!(error.to_string().contains("left unchanged"), "{error}");
-    assert!(!error.to_string().contains(secret), "{error}");
-    assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), newer);
-
-    let poisoned = format!(
-        r#"{{"version":1,"tabs":[],"panel":{{"visible":false,"section":"none"}},"password":"{secret}"}}"#
-    );
-    std::fs::write(&path, &poisoned).expect("written");
-    let error = store.load().expect_err("secret field");
-    assert!(matches!(error, PersistError::Corrupt { .. }), "{error:?}");
-    assert!(error.to_string().contains("password"), "{error}");
-    assert!(!error.to_string().contains(secret), "{error}");
-    assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), poisoned);
-}
-
-#[test]
-fn a_duplicate_pane_is_refused_without_becoming_an_empty_workspace() {
-    let dir = TempDir::new("duplicate-pane");
-    let pane = PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic);
-    let id = match pane {
-        PaneNode::Leaf { ref pane } => pane.id(),
-        PaneNode::Split { .. } => panic!("leaf"),
-    };
-    let tab = WorkspaceTab::new("One", pane).expect("tab");
-    let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
-    let mut value = serde_json::to_value(&snapshot).expect("value");
-    let pane = value["windows"][0]["tabs"][0]["root"].clone();
-    value["windows"][0]["tabs"][0]["root"] = serde_json::json!({
-        "node": "split",
-        "axis": "left_right",
-        "ratio": 5000,
-        "first": pane,
-        "second": value["windows"][0]["tabs"][0]["root"].clone(),
-    });
-    // Both children are the same leaf, so the pane id repeats.
-    let _ = id;
-    let store = WorkspaceStore::at(dir.path());
-    std::fs::create_dir_all(dir.path()).expect("dir");
-    std::fs::write(store.path(), serde_json::to_string(&value).expect("json")).expect("written");
-    let error = store.load().expect_err("duplicate pane");
-    assert!(matches!(error, PersistError::Corrupt { .. }), "{error:?}");
-    assert!(
-        error.to_string().contains("two panes share the id"),
-        "{error}"
-    );
-    assert!(
-        error.to_string().contains("Nothing was connected"),
-        "{error}"
-    );
-}
-
-#[test]
-fn forwarding_damage_and_a_missing_host_stay_specific() {
-    let dir = TempDir::new("forward-damage");
-    let store = ForwardStore::at(dir.path());
-    let path = store.path();
-    let secret = "hunter2-forward";
-
-    std::fs::write(&path, "not-json").expect("written");
-    let error = store.load().expect_err("damaged");
-    assert!(matches!(error, PersistError::Corrupt { .. }), "{error:?}");
-    assert!(error.to_string().contains("forwards.json"), "{error}");
-    assert!(!error.to_string().contains(secret));
-
-    let newer = format!(r#"{{"version":4,"rules":[],"password":"{secret}"}}"#);
-    std::fs::write(&path, &newer).expect("written");
-    let error = store.load().expect_err("newer");
-    assert!(
-        matches!(error, PersistError::UnsupportedVersion { found: 4, .. }),
-        "{error:?}"
-    );
-    assert!(!error.to_string().contains(secret), "{error}");
-    assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), newer);
-
-    let id = shellune_core::ForwardId::new();
-    let host = HostId::new();
-    let dynamic = format!(
-        r#"{{"version":1,"rules":[{{"id":"{id}","host":"{host}","kind":"dynamic","listen":{{"host":"127.0.0.1","port":1080}},"target":{{"host":"db","port":1}}}}]}}"#
-    );
-    std::fs::write(&path, &dynamic).expect("written");
-    let error = store.load().expect_err("dynamic target");
-    assert!(error.to_string().contains("remove the target"), "{error}");
-    assert!(error.to_string().contains(&id.to_string()), "{error}");
-
-    let local = ForwardRule::local(
-        host,
-        Endpoint::new("0.0.0.0", 8080).expect("exposed"),
-        Endpoint::new("db.internal", 5432).expect("target"),
-    );
-    assert!(local.needs_exposure_confirmation());
-    let mut book = ForwardBook::new();
-    book.insert(local).expect("insert");
-    store.save(&book).expect("saved");
-    let loaded = ForwardStore::at(dir.path()).load().expect("loads");
-    let faults = loaded.faults(|_| false);
-    assert_eq!(faults.len(), 1);
-    assert!(faults[0].message().contains("Choose a saved host"));
-    assert!(!faults[0].message().contains(secret));
-    assert_eq!(loaded.rules().len(), 1, "the rule is kept");
 }

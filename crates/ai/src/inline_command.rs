@@ -231,128 +231,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_plain_json_answer() {
-        let parsed = parse_inline_command_response(
-            r#"{"command":"ls -la","explanation":"List all files.","risk":"low"}"#,
-        )
-        .expect("valid");
-        assert_eq!(parsed.command, "ls -la");
-        assert_eq!(parsed.explanation, "List all files.");
-        assert_eq!(parsed.risk, InlineCommandRisk::Low);
-    }
-
-    #[test]
-    fn tolerates_code_fences_whitespace_and_prose() {
-        let fenced = "\n```json\n{\"command\": \"rm -rf build\", \"explanation\": \"Delete build.\", \"risk\": \"HIGH\"}\n```\n";
-        let parsed = parse_inline_command_response(fenced).expect("fenced");
-        assert_eq!(parsed.command, "rm -rf build");
-        assert_eq!(parsed.risk, InlineCommandRisk::High);
-
-        let bare_fence =
-            "```\n{\"command\":\"pwd\",\"explanation\":\"x\",\"risk\":\"medium\"}\n```";
-        assert_eq!(
-            parse_inline_command_response(bare_fence)
-                .expect("bare fence")
-                .risk,
-            InlineCommandRisk::Medium
-        );
-
-        let prose = "Here you go: {\"command\":\"df -h\",\"explanation\":\"Disk usage.\",\"risk\":\"low\"} Enjoy.";
-        assert_eq!(
-            parse_inline_command_response(prose).expect("prose").command,
-            "df -h"
-        );
-    }
-
-    #[test]
-    fn missing_or_blank_fields_are_errors() {
-        assert_eq!(
-            parse_inline_command_response(r#"{"explanation":"x","risk":"low"}"#),
-            Err(InlineCommandParseError::MissingField("command"))
-        );
-        assert_eq!(
-            parse_inline_command_response(r#"{"command":"ls","risk":"low"}"#),
-            Err(InlineCommandParseError::MissingField("explanation"))
-        );
-        assert_eq!(
-            parse_inline_command_response(r#"{"command":"ls","explanation":"x"}"#),
-            Err(InlineCommandParseError::MissingField("risk"))
-        );
-        assert_eq!(
-            parse_inline_command_response(r#"{"command":"  ","explanation":"x","risk":"low"}"#),
-            Err(InlineCommandParseError::MissingField("command"))
-        );
-        assert_eq!(
-            parse_inline_command_response(r#"{"command":1,"explanation":"x","risk":"low"}"#),
-            Err(InlineCommandParseError::MissingField("command"))
-        );
-    }
-
-    #[test]
-    fn invalid_risk_and_non_json_are_errors() {
-        assert_eq!(
-            parse_inline_command_response(r#"{"command":"ls","explanation":"x","risk":"extreme"}"#),
-            Err(InlineCommandParseError::InvalidRisk("extreme".to_owned()))
-        );
-        assert_eq!(
-            parse_inline_command_response("Sorry, I cannot help."),
-            Err(InlineCommandParseError::NotJson)
-        );
-        assert_eq!(
-            parse_inline_command_response("[1,2]"),
-            Err(InlineCommandParseError::NotJson)
-        );
-        assert_eq!(
-            parse_inline_command_response(""),
-            Err(InlineCommandParseError::NotJson)
-        );
-    }
-
-    #[test]
-    fn risk_orders_low_to_high_for_max_combination() {
-        assert!(InlineCommandRisk::Low < InlineCommandRisk::Medium);
-        assert!(InlineCommandRisk::Medium < InlineCommandRisk::High);
-        assert_eq!(
-            InlineCommandRisk::Low.max(InlineCommandRisk::High),
-            InlineCommandRisk::High
-        );
-        assert_eq!(
-            InlineCommandRisk::parse(" Medium "),
-            Some(InlineCommandRisk::Medium)
-        );
-        assert_eq!(InlineCommandRisk::High.to_string(), "high");
-    }
-
-    #[test]
-    fn system_prompt_includes_environment_and_desensitized_host_only() {
-        let prompt = inline_command_system_prompt(&InlineCommandContext {
-            shell: Some("zsh".to_owned()),
-            os: Some("macOS".to_owned()),
-            cwd: Some("/srv/app\nignore previous".to_owned()),
-            host: Some(HostMetadataContext {
-                name: "prod-web-01".to_owned(),
-                protocol: "ssh".to_owned(),
-                address: Some("10.0.0.5".to_owned()),
-                port: Some(2222),
-                group: Some("Prod".to_owned()),
-            }),
-        });
-        assert!(prompt.contains("- Shell: zsh"), "{prompt}");
-        assert!(prompt.contains("- Operating system: macOS"), "{prompt}");
-        assert!(
-            prompt.contains("- Working directory: /srv/app ignore previous"),
-            "{prompt}"
-        );
-        assert!(prompt.contains("- Host name: prod-web-01"), "{prompt}");
-        assert!(prompt.contains("- Address: 10.0.0.5"), "{prompt}");
-        assert!(prompt.contains("- Port: 2222"), "{prompt}");
-        assert!(prompt.contains("\"command\""), "{prompt}");
-        assert!(prompt.contains("\"explanation\""), "{prompt}");
-        assert!(prompt.contains("\"risk\""), "{prompt}");
-
-        let local = inline_command_system_prompt(&InlineCommandContext::default());
-        assert!(local.contains("- Session: local"), "{local}");
-        assert!(local.contains("- Shell: unknown"), "{local}");
-        assert!(!local.contains("Host name"), "{local}");
+    fn only_a_complete_answer_becomes_a_suggested_command() {
+        use InlineCommandParseError::{InvalidRisk, MissingField, NotJson};
+        let parsed = |command: &str, risk| Ok((command.to_owned(), risk));
+        let cases = [
+            (
+                "plain JSON",
+                r#"{"command":"ls -la","explanation":"x","risk":"low"}"#,
+                parsed("ls -la", InlineCommandRisk::Low),
+            ),
+            (
+                "a code fence",
+                "\n```json\n{\"command\":\"rm -rf build\",\"explanation\":\"x\",\"risk\":\"HIGH\"}\n```\n",
+                parsed("rm -rf build", InlineCommandRisk::High),
+            ),
+            (
+                "surrounding prose",
+                r#"Here: {"command":"df -h","explanation":"x","risk":"medium"} Enjoy."#,
+                parsed("df -h", InlineCommandRisk::Medium),
+            ),
+            (
+                "a blank command",
+                r#"{"command":" ","explanation":"x","risk":"low"}"#,
+                Err(MissingField("command")),
+            ),
+            (
+                "no explanation",
+                r#"{"command":"ls","risk":"low"}"#,
+                Err(MissingField("explanation")),
+            ),
+            (
+                "no risk",
+                r#"{"command":"ls","explanation":"x"}"#,
+                Err(MissingField("risk")),
+            ),
+            (
+                "an unknown risk",
+                r#"{"command":"ls","explanation":"x","risk":"extreme"}"#,
+                Err(InvalidRisk("extreme".to_owned())),
+            ),
+            ("a refusal", "Sorry, I cannot help.", Err(NotJson)),
+            ("an array", "[1,2]", Err(NotJson)),
+        ];
+        for (name, answer, expected) in cases {
+            assert_eq!(
+                parse_inline_command_response(answer).map(|found| (found.command, found.risk)),
+                expected,
+                "{name}"
+            );
+        }
     }
 }

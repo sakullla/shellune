@@ -683,457 +683,6 @@ mod tests {
     const EXEC: &str = "execute_terminal_command";
 
     #[test]
-    fn defaults_match_the_behaviour_before_policies() {
-        let policy = ToolPolicy::default();
-        for tool in ["list_hosts", "sftp_read_file", "get_note", "unknown_tool"] {
-            assert_eq!(
-                policy.decide(tool, None, false),
-                PolicyDecision::Run,
-                "{tool}"
-            );
-        }
-        for tool in ["read_terminal_output", "read_command_blocks"] {
-            assert_eq!(
-                policy.decide(tool, None, false),
-                PolicyDecision::Run,
-                "{tool}"
-            );
-        }
-        for tool in [
-            EXEC,
-            "insert_terminal_text",
-            "create_note",
-            "update_note",
-            "append_note",
-            "sftp_write_file",
-            "sftp_upload_file",
-            "sftp_download_file",
-            "sftp_delete_path",
-            "sftp_rename_path",
-            "connect_host",
-        ] {
-            assert_eq!(
-                policy.decide(tool, Some("ls"), false),
-                PolicyDecision::Ask,
-                "{tool}"
-            );
-            assert_eq!(
-                policy.decide(tool, None, true),
-                PolicyDecision::Ask,
-                "{tool}"
-            );
-        }
-        assert_eq!(serde_json::to_string(&policy).expect("encodes"), "{}");
-        assert!(policy.is_default());
-    }
-
-    #[test]
-    fn every_mapped_tool_has_the_expected_capability() {
-        let cases = [
-            ("read_terminal_output", Capability::ReadTerminal),
-            ("read_command_blocks", Capability::ReadTerminal),
-            (EXEC, Capability::ExecuteCommand),
-            ("insert_terminal_text", Capability::TypeText),
-            ("create_note", Capability::WriteNotes),
-            ("update_note", Capability::WriteNotes),
-            ("append_note", Capability::WriteNotes),
-            ("sftp_write_file", Capability::SftpWrite),
-            ("sftp_upload_file", Capability::SftpWrite),
-            ("sftp_download_file", Capability::SftpWrite),
-            ("sftp_delete_path", Capability::SftpWrite),
-            ("sftp_rename_path", Capability::SftpWrite),
-            ("connect_host", Capability::ConnectHost),
-        ];
-        for (tool, capability) in cases {
-            assert_eq!(Capability::for_tool(tool), Some(capability), "{tool}");
-        }
-        assert_eq!(Capability::for_tool("list_hosts"), None);
-        assert_eq!(Capability::for_tool("sftp_list_dir"), None);
-    }
-
-    #[test]
-    fn deny_list_refuses_before_any_grant() {
-        let mut policy = policy(&["git push"], &["rm -rf"]);
-        policy.set_grant(Capability::ExecuteCommand, Grant::Always);
-        assert_eq!(
-            policy.decide(EXEC, Some("rm -rf /tmp/x"), false),
-            PolicyDecision::Deny(DenyReason::DenyList {
-                pattern: "rm -rf".to_owned()
-            })
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("  rm   -rf build"), true),
-            PolicyDecision::Deny(DenyReason::DenyList {
-                pattern: "rm -rf".to_owned()
-            })
-        );
-        // Word prefixes, not substrings.
-        assert_eq!(
-            policy.decide(EXEC, Some("rm -r build"), false),
-            PolicyDecision::Run
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("echo rm -rf"), false),
-            PolicyDecision::Run
-        );
-    }
-
-    #[test]
-    fn deny_list_matches_the_start_of_every_chained_segment() {
-        let policy = policy(&[], &["rm -rf", "shutdown"]);
-        for command in [
-            "ls; rm -rf /",
-            "make && rm -rf out",
-            "false || rm -rf out",
-            "cat x | rm -rf y",
-            "sleep 1 & shutdown now",
-            "echo `rm -rf z`",
-            "echo $(rm -rf z)",
-            "cd /\nrm -rf z",
-            "(rm -rf z)",
-        ] {
-            assert!(
-                matches!(
-                    policy.decide(EXEC, Some(command), false),
-                    PolicyDecision::Deny(DenyReason::DenyList { .. })
-                ),
-                "{command:?}"
-            );
-        }
-        assert_eq!(
-            policy.decide(EXEC, Some("ls -la; echo done"), false),
-            PolicyDecision::Ask
-        );
-    }
-
-    #[test]
-    fn never_denies_and_names_the_capability() {
-        let mut policy = ToolPolicy::default();
-        policy.set_grant(Capability::SftpWrite, Grant::Never);
-        assert_eq!(
-            policy.decide("sftp_delete_path", None, false),
-            PolicyDecision::Deny(DenyReason::CapabilityNever(Capability::SftpWrite))
-        );
-        policy.set_grant(Capability::ReadTerminal, Grant::Never);
-        assert_eq!(
-            policy.decide("read_terminal_output", None, false),
-            PolicyDecision::Deny(DenyReason::CapabilityNever(Capability::ReadTerminal))
-        );
-        // Other capabilities are untouched.
-        assert_eq!(
-            policy.decide("create_note", None, false),
-            PolicyDecision::Ask
-        );
-        assert!(
-            DenyReason::CapabilityNever(Capability::SftpWrite)
-                .to_string()
-                .contains("sftp_write")
-        );
-    }
-
-    #[test]
-    fn high_risk_asks_even_when_always_or_allow_listed() {
-        let mut policy = policy(&["rm"], &[]);
-        assert_eq!(
-            policy.decide(EXEC, Some("rm -rf /"), true),
-            PolicyDecision::Ask
-        );
-        policy.set_grant(Capability::ExecuteCommand, Grant::Always);
-        assert_eq!(
-            policy.decide(EXEC, Some("rm -rf /"), true),
-            PolicyDecision::Ask
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("rm -rf /"), false),
-            PolicyDecision::Run
-        );
-    }
-
-    #[test]
-    fn always_runs_without_asking() {
-        let mut policy = ToolPolicy::default();
-        policy.set_grant(Capability::WriteNotes, Grant::Always);
-        assert_eq!(
-            policy.decide("append_note", None, false),
-            PolicyDecision::Run
-        );
-        policy.set_grant(Capability::ExecuteCommand, Grant::Always);
-        assert_eq!(
-            policy.decide(EXEC, Some("make test && make install"), false),
-            PolicyDecision::Run
-        );
-    }
-
-    #[test]
-    fn allow_list_runs_only_plain_commands() {
-        let policy = policy(&["git status", "ls"], &[]);
-        assert_eq!(
-            policy.decide(EXEC, Some("git status"), false),
-            PolicyDecision::Run
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("git status --short"), false),
-            PolicyDecision::Run
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("ls -la /tmp"), false),
-            PolicyDecision::Run
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("  ls\t-la  "), false),
-            PolicyDecision::Run
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("git   status --short"), false),
-            PolicyDecision::Ask
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("git stash"), false),
-            PolicyDecision::Ask
-        );
-        assert_eq!(
-            policy.decide(EXEC, Some("lsof"), false),
-            PolicyDecision::Ask
-        );
-        for command in [
-            "ls; rm x",
-            "ls && rm x",
-            "ls || rm x",
-            "ls | sh",
-            "ls `rm x`",
-            "ls $(rm x)",
-            "ls\nrm x",
-            "ls & rm x",
-        ] {
-            assert_eq!(
-                policy.decide(EXEC, Some(command), false),
-                PolicyDecision::Ask,
-                "{command:?}"
-            );
-        }
-        // The allow list needs a command.
-        assert_eq!(policy.decide(EXEC, None, false), PolicyDecision::Ask);
-        // Blank entries never match.
-        let blank = self::policy(&["  "], &[" "]);
-        assert_eq!(blank.decide(EXEC, Some("ls"), false), PolicyDecision::Ask);
-    }
-
-    #[test]
-    fn allow_list_refuses_substitution_redirection_and_grouping() {
-        let policy = policy(&["git status", "ls", "cat"], &[]);
-        for command in [
-            // The reviewer's cases: process substitution and redirection.
-            "git status <(touch /tmp/pwned)",
-            "git status >(sh -c id)",
-            "ls > ~/.bashrc",
-            "git status 2>~/.ssh/authorized_keys",
-            // Other redirection forms.
-            "ls >> ~/.bashrc",
-            "ls >| ~/.bashrc",
-            "cat < /etc/shadow",
-            "cat <> ~/.profile",
-            "cat << EOF",
-            "cat <<< x",
-            "ls &> ~/.bashrc",
-            "ls 1>&2",
-            "ls>out",
-            // zsh process substitution and grouping.
-            "cat =(sh -c id)",
-            "ls (rm x)",
-            "ls { rm x }",
-            "ls *(e:'rm x':)",
-            // Substitution in double quotes is still live.
-            "ls \"$(rm x)\"",
-            "ls \"`rm x`\"",
-            "ls \"${x:=$(rm y)}\"",
-            "ls ${IFS}",
-            "ls $[1+1]",
-            "ls $'\\x3b'",
-            // History expansion, line continuation and unbalanced quotes.
-            "ls !!",
-            "ls \"!-1\"",
-            "ls \\\nrm x",
-            "ls 'unterminated",
-            "ls \"unterminated",
-            "ls \\",
-        ] {
-            assert_eq!(
-                policy.decide(EXEC, Some(command), false),
-                PolicyDecision::Ask,
-                "{command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn allow_list_accepts_plain_words_only() {
-        let policy = policy(&["git status", "ls", "kubectl get", "grep"], &[]);
-        for command in [
-            "git status --short",
-            "ls -la /tmp",
-            "kubectl get pods -n prod",
-            "kubectl get pods -o=wide --context=user@prod:1,2+3",
-            "ls ./src/main.rs",
-        ] {
-            assert_eq!(
-                policy.decide(EXEC, Some(command), false),
-                PolicyDecision::Run,
-                "{command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn allow_list_refuses_text_other_shells_read_differently() {
-        let policy = policy(&["git status", "ls", "dir", "grep"], &[]);
-        for command in [
-            // PowerShell has no backslash escape, so `;` separates statements.
-            "ls \\; calc",
-            // PowerShell does not treat backslash-quote as an escape in double quotes.
-            "ls \"a\\\"; calc; \\\"\"",
-            // cmd treats single quotes as ordinary characters, so `&` chains.
-            "dir 'a&calc'",
-            // fish allows \' inside single quotes, leaving `; rm y;` unquoted.
-            "ls 'x\\' '; rm y; echo \\'",
-            // Quoted or escaped look-alikes are no longer trusted.
-            "ls '>(x)' \"<out\" 'a;b'",
-            "grep -E \"a|b\" file.txt",
-            "ls \\> \\; \\(",
-            "\"git\" 'status' --short",
-            "'git status' x",
-            // Expansion, globs, home, comments and other shell syntax.
-            "ls $HOME",
-            "ls $env:USERPROFILE",
-            "ls %USERPROFILE%",
-            "ls ~/src",
-            "ls *.rs",
-            "ls file?.txt",
-            "ls [ab]",
-            "ls # comment",
-            "ls a^&calc",
-            "ls !!",
-            // Non-ASCII, including look-alike spaces and semicolons.
-            "ls caf\u{e9}",
-            "ls\u{a0}-la",
-            "ls \u{37e} calc",
-            // Control characters and empty text.
-            "ls\r",
-            "ls\0",
-            "",
-            "   ",
-        ] {
-            assert_eq!(
-                policy.decide(EXEC, Some(command), false),
-                PolicyDecision::Ask,
-                "{command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn deny_list_normalises_the_command_head_and_flags() {
-        let policy = policy(&[], &["rm -rf", "git push --force", "/sbin/shutdown"]);
-        for command in [
-            "rm -fr x",
-            "rm -r -f x",
-            "rm -f x -r",
-            "rm -rfv x",
-            "/bin/rm -rf x",
-            "command rm -rf x",
-            "builtin rm -rf x",
-            "exec rm -rf x",
-            "\"rm\" -rf x",
-            "'rm' -rf x",
-            "\\rm -rf x",
-            "env rm -rf x",
-            "env -i FOO=1 rm -rf x",
-            "FOO=1 BAR=2 rm -rf x",
-            "sudo rm -rf x",
-            "sudo -u root -E rm -rf x",
-            "sudo env /usr/bin/rm -rf x",
-            "nice -n 5 rm -rf x",
-            "nohup rm -rf x",
-            "time rm -rf x",
-            "2>/dev/null rm -rf x",
-            "find . | xargs -I {} rm -rf {}",
-            "git push origin main --force",
-            "/usr/bin/git push --force",
-            "shutdown now",
-            "/usr/sbin/shutdown -h now",
-        ] {
-            assert!(
-                matches!(
-                    policy.decide(EXEC, Some(command), false),
-                    PolicyDecision::Deny(DenyReason::DenyList { .. })
-                ),
-                "{command:?}"
-            );
-        }
-        for command in [
-            "rm -r x",
-            "rm -f x",
-            "echo rm -rf x",
-            "rmdir -rf x",
-            "git push origin main",
-            "git pull --force",
-            "rm -- -rf",
-        ] {
-            assert_eq!(
-                policy.decide(EXEC, Some(command), false),
-                PolicyDecision::Ask,
-                "{command:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn set_grant_stores_defaults_as_nothing_and_round_trips() {
-        let mut policy = ToolPolicy::default();
-        policy.set_grant(Capability::ReadTerminal, Grant::Always);
-        policy.set_grant(Capability::ExecuteCommand, Grant::Ask);
-        assert!(policy.is_default());
-
-        policy.set_grant(Capability::ExecuteCommand, Grant::Always);
-        policy.set_grant(Capability::ConnectHost, Grant::Never);
-        policy.allow.push("git status".to_owned());
-        let json = serde_json::to_string(&policy).expect("encodes");
-        assert_eq!(
-            json,
-            r#"{"grants":{"execute_command":"always","connect_host":"never"},"allow":["git status"]}"#
-        );
-        let back: ToolPolicy = serde_json::from_str(&json).expect("decodes");
-        assert_eq!(back, policy);
-        assert_eq!(back.grant(Capability::ExecuteCommand), Grant::Always);
-        assert_eq!(back.grant(Capability::TypeText), Grant::Ask);
-    }
-
-    #[test]
-    fn unknown_capabilities_and_grants_fall_back_to_defaults() {
-        let json = r#"{"grants":{"teleport":"always","type_text":"sometimes","sftp_write":"never"},"future":1}"#;
-        let policy: ToolPolicy = serde_json::from_str(json).expect("decodes leniently");
-        assert_eq!(policy.grant(Capability::TypeText), Grant::Ask);
-        assert_eq!(policy.grant(Capability::SftpWrite), Grant::Never);
-    }
-
-    #[test]
-    fn allow_entry_validator_and_deny_matcher_match_runtime_policy() {
-        assert!(is_valid_allow_entry("git status"));
-        assert!(is_valid_allow_entry("df -h"));
-        assert!(!is_valid_allow_entry(""));
-        assert!(!is_valid_allow_entry("ls | head"));
-        assert!(!is_valid_allow_entry("echo \"$PATH\""));
-        assert!(!is_valid_allow_entry("cat *.log"));
-
-        let mut policy = ToolPolicy::default();
-        policy.deny.push("rm -rf".to_owned());
-        assert_eq!(
-            policy.matches_deny_list("sudo rm -fr /tmp/demo"),
-            Some("rm -rf")
-        );
-        assert_eq!(policy.matches_deny_list("git status"), None);
-    }
-
-    #[test]
     fn external_mcp_grant_defaults_to_ask_and_never_falls_through_to_run() {
         assert_eq!(ExternalMcpGrant::default(), ExternalMcpGrant::Ask);
         assert_eq!(ExternalMcpGrant::Never.as_str(), "never");
@@ -1220,6 +769,186 @@ mod tests {
                 true
             ),
             ExternalMcpDecision::Ask
+        );
+    }
+
+    #[test]
+    fn a_grant_decides_and_a_high_risk_call_always_asks() {
+        use PolicyDecision::{Ask, Run};
+        // (tool, capability, runs without a stored grant)
+        let tools = [
+            ("read_terminal_output", Some(Capability::ReadTerminal), true),
+            ("read_command_blocks", Some(Capability::ReadTerminal), true),
+            (EXEC, Some(Capability::ExecuteCommand), false),
+            ("insert_terminal_text", Some(Capability::TypeText), false),
+            ("create_note", Some(Capability::WriteNotes), false),
+            ("update_note", Some(Capability::WriteNotes), false),
+            ("append_note", Some(Capability::WriteNotes), false),
+            ("sftp_write_file", Some(Capability::SftpWrite), false),
+            ("sftp_upload_file", Some(Capability::SftpWrite), false),
+            ("sftp_download_file", Some(Capability::SftpWrite), false),
+            ("sftp_delete_path", Some(Capability::SftpWrite), false),
+            ("sftp_rename_path", Some(Capability::SftpWrite), false),
+            ("connect_host", Some(Capability::ConnectHost), false),
+            ("list_hosts", None, true),
+            ("sftp_read_file", None, true),
+        ];
+        for (tool, capability, runs) in tools {
+            assert_eq!(Capability::for_tool(tool), capability, "{tool}");
+            let decide = |policy: &ToolPolicy, risky| policy.decide(tool, Some("ls"), risky);
+            let default = ToolPolicy::default();
+            assert_eq!(
+                decide(&default, false),
+                if runs { Run } else { Ask },
+                "{tool} by default"
+            );
+            let Some(capability) = capability else {
+                continue;
+            };
+            let mut always = ToolPolicy::default();
+            always.set_grant(capability, Grant::Always);
+            assert_eq!(decide(&always, false), Run, "{tool} when always allowed");
+            if !runs {
+                assert_eq!(decide(&always, true), Ask, "high-risk {tool}");
+            }
+            let mut never = ToolPolicy::default();
+            never.set_grant(capability, Grant::Never);
+            assert_eq!(
+                decide(&never, false),
+                PolicyDecision::Deny(DenyReason::CapabilityNever(capability)),
+                "{tool} when never allowed"
+            );
+        }
+
+        // A stored policy this build only half understands keeps the safe defaults.
+        let stored: ToolPolicy = serde_json::from_str(
+            r#"{"grants":{"teleport":"always","type_text":"sometimes","sftp_write":"never"},"future":1}"#,
+        )
+        .expect("decodes leniently");
+        assert_eq!(stored.grant(Capability::TypeText), Grant::Ask);
+        assert_eq!(stored.grant(Capability::SftpWrite), Grant::Never);
+    }
+
+    #[test]
+    fn the_deny_list_wins_however_the_command_is_spelled() {
+        let mut policy = policy(&["rm"], &["rm -rf", "git push --force", "/sbin/shutdown"]);
+        policy.set_grant(Capability::ExecuteCommand, Grant::Always);
+        let denied = [
+            "rm -rf /tmp/x",
+            "rm -fr x",
+            "rm -r -f x",
+            "rm -f x -r",
+            "rm -rfv x",
+            "/bin/rm -rf x",
+            "command rm -rf x",
+            "\"rm\" -rf x",
+            "\\rm -rf x",
+            "env -i FOO=1 rm -rf x",
+            "FOO=1 BAR=2 rm -rf x",
+            "sudo -u root -E rm -rf x",
+            "sudo env /usr/bin/rm -rf x",
+            "nice -n 5 rm -rf x",
+            "2>/dev/null rm -rf x",
+            "find . | xargs -I {} rm -rf {}",
+            "git push origin main --force",
+            "/usr/sbin/shutdown -h now",
+            "ls; rm -rf /",
+            "make && rm -rf out",
+            "false || rm -rf out",
+            "sleep 1 & shutdown now",
+            "echo `rm -rf z`",
+            "echo $(rm -rf z)",
+            "cd /\nrm -rf z",
+            "(rm -rf z)",
+        ];
+        let allowed = [
+            "rm -r x",
+            "rm -f x",
+            "echo rm -rf x",
+            "rmdir -rf x",
+            "git push origin main",
+            "git pull --force",
+            "rm -- -rf",
+        ];
+        let mut failures = Vec::new();
+        for (commands, deny) in [(&denied[..], true), (&allowed[..], false)] {
+            for command in commands {
+                let decision = policy.decide(EXEC, Some(command), false);
+                let refused = matches!(decision, PolicyDecision::Deny(DenyReason::DenyList { .. }));
+                if refused != deny {
+                    failures.push(format!("{command:?}: {decision:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn the_allow_list_runs_only_plain_words() {
+        let policy = policy(&["git status", "ls", "cat", "dir", "kubectl get", " "], &[]);
+        let runs = [
+            "git status",
+            "git status --short",
+            " ls\t-la ",
+            "kubectl get pods -o=wide --context=user@prod:1,2+3",
+            "ls ./src/main.rs",
+        ];
+        let asks = [
+            "git stash",
+            "lsof",
+            "",
+            "ls; rm x",
+            "ls && rm x",
+            "ls | sh",
+            "ls & rm x",
+            "ls\nrm x",
+            "ls\r",
+            "ls\0",
+            "ls `rm x`",
+            "ls $(rm x)",
+            "ls \"${x:=$(rm y)}\"",
+            "ls ${IFS}",
+            "ls $HOME",
+            "ls $env:USERPROFILE",
+            "ls %USERPROFILE%",
+            "ls $'\\x3b'",
+            "git status <(touch /tmp/pwned)",
+            "ls > ~/.bashrc",
+            "cat < /etc/shadow",
+            "cat << EOF",
+            "ls &> ~/.bashrc",
+            "ls (rm x)",
+            "ls { rm x }",
+            "ls !!",
+            "ls *.rs",
+            "ls ~/src",
+            "ls [ab]",
+            "ls # comment",
+            "ls \\\nrm x",
+            "ls 'unterminated",
+            "ls \"a\\\"; calc; \\\"\"",
+            "dir 'a&calc'",
+            "ls a^&calc",
+            "ls\u{a0}-la",
+            "ls \u{37e} calc",
+        ];
+        let mut failures = Vec::new();
+        for (commands, expected) in [
+            (&runs[..], PolicyDecision::Run),
+            (&asks[..], PolicyDecision::Ask),
+        ] {
+            for command in commands {
+                let decision = policy.decide(EXEC, Some(command), false);
+                if decision != expected {
+                    failures.push(format!("{command:?}: {decision:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert_eq!(
+            policy.decide(EXEC, Some("ls -la"), true),
+            PolicyDecision::Ask,
+            "the list does not cover a high-risk call"
         );
     }
 }

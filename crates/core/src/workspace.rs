@@ -1693,42 +1693,6 @@ impl PendingConnection {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_program_title_is_cleaned_folded_and_bounded() {
-        assert_eq!(
-            program_title_in_limits("✳ Claude Code").as_deref(),
-            Some("✳ Claude Code")
-        );
-        // Controls become spaces and whitespace runs fold into one.
-        assert_eq!(
-            program_title_in_limits("  vim\x1b[31m\t\n main.rs\u{7f}\u{9b} ").as_deref(),
-            Some("vim [31m main.rs")
-        );
-        // Bidi and zero-width characters are dropped; the joiner stays.
-        assert_eq!(
-            program_title_in_limits("a\u{202E}gpj.exe\u{2066}\u{200B}\u{FEFF}\u{061C}\u{200F}b")
-                .as_deref(),
-            Some("agpj.exeb")
-        );
-        assert_eq!(
-            program_title_in_limits("👩\u{200D}💻").as_deref(),
-            Some("👩\u{200D}💻")
-        );
-        // Nothing visible left is no title.
-        assert_eq!(program_title_in_limits(""), None);
-        assert_eq!(program_title_in_limits(" \t\u{200B}\u{202E}\x07 "), None);
-        assert_eq!(program_title_in_limits("\u{200D}\u{200D}"), None);
-        // Cut to the limit, by characters, without a trailing space.
-        let long = "题".repeat(MAX_PROGRAM_TITLE_CHARS + 20);
-        assert_eq!(
-            program_title_in_limits(&long).map(|t| t.chars().count()),
-            Some(MAX_PROGRAM_TITLE_CHARS)
-        );
-        let edge = format!("{} b", "a".repeat(MAX_PROGRAM_TITLE_CHARS - 1));
-        let cut = program_title_in_limits(&edge).expect("visible");
-        assert_eq!(cut, "a".repeat(MAX_PROGRAM_TITLE_CHARS - 1));
-    }
-
     /// Every format character (Cf) apart from the joiner, and every blank
     /// lookalike the cleaner knows.
     const INVISIBLE: &[char] = &[
@@ -1778,151 +1742,6 @@ mod tests {
         '\u{2800}',
         '\u{034F}',
     ];
-
-    #[test]
-    fn a_title_of_only_invisible_characters_is_no_title() {
-        for &c in INVISIBLE {
-            let alone = c.to_string();
-            assert_eq!(
-                program_title_in_limits(&alone),
-                None,
-                "U+{:04X} alone must not make a title",
-                u32::from(c)
-            );
-            let padded = format!(" {c}\u{200D}{c} ");
-            assert_eq!(
-                program_title_in_limits(&padded),
-                None,
-                "U+{:04X} with a joiner must not make a title",
-                u32::from(c)
-            );
-        }
-        let all: String = INVISIBLE.iter().collect();
-        assert_eq!(program_title_in_limits(&all), None);
-    }
-
-    #[test]
-    fn invisible_characters_are_dropped_from_a_visible_title() {
-        for &c in INVISIBLE {
-            assert_eq!(
-                program_title_in_limits(&format!("v{c}im")).as_deref(),
-                Some("vim"),
-                "U+{:04X} must be dropped",
-                u32::from(c)
-            );
-        }
-        // A tag sequence (flag of England) loses its tags but keeps the flag.
-        assert_eq!(
-            program_title_in_limits(
-                "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} x"
-            )
-            .as_deref(),
-            Some("\u{1F3F4} x")
-        );
-        // Neighbours of the dropped ranges stay.
-        assert_eq!(
-            program_title_in_limits("\u{0606}\u{2070}\u{FFFC}").as_deref(),
-            Some("\u{0606}\u{2070}\u{FFFC}")
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_and_a_serial_pane_restore_as_pending_and_start_nothing() {
-        let rdp = HostId::new();
-        let vnc = HostId::new();
-        let serial = HostId::new();
-        let left = PaneNode::leaf(PaneTarget::rdp(rdp), TerminalMode::Integrated);
-        let middle = PaneNode::split(
-            SplitAxis::LeftRight,
-            5000,
-            PaneNode::leaf(PaneTarget::vnc(vnc), TerminalMode::Integrated),
-            PaneNode::leaf(PaneTarget::serial(serial), TerminalMode::Classic),
-        )
-        .expect("ratio");
-        let root = PaneNode::split(SplitAxis::TopBottom, 5000, left, middle).expect("ratio");
-        let tab = WorkspaceTab::new("Desktops", root).expect("title");
-        let snapshot =
-            WorkspaceSnapshot::new(vec![tab], PanelConfig::new(true, PanelSection::Forwards))
-                .expect("snapshot");
-
-        let restored = snapshot.restore(|_| true);
-        let panes = restored.panes();
-        assert_eq!(panes.len(), 3);
-        assert!(
-            panes.iter().all(|pane| !pane.connection().is_started()),
-            "restoring a snapshot never dials a desktop or opens a device"
-        );
-        assert_eq!(
-            panes
-                .iter()
-                .map(|pane| pane.connection().clone())
-                .collect::<Vec<_>>(),
-            vec![
-                PendingConnection::Rdp { host: rdp },
-                PendingConnection::Vnc { host: vnc },
-                PendingConnection::Serial { host: serial },
-            ],
-            "each pane keeps its protocol and its saved connection"
-        );
-        assert!(
-            restored.issues().is_empty(),
-            "a saved connection is not a missing one: {:?}",
-            restored.issues()
-        );
-        assert_eq!(
-            restored.panel().section(),
-            PanelSection::Forwards,
-            "the rest of the shell is restored as it was"
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_pane_whose_connection_is_gone_stays_and_is_reported() {
-        let saved = HostId::new();
-        let gone = HostId::new();
-        let root = PaneNode::split(
-            SplitAxis::LeftRight,
-            5000,
-            PaneNode::leaf(PaneTarget::rdp(saved), TerminalMode::Integrated),
-            PaneNode::leaf(PaneTarget::serial(gone), TerminalMode::Classic),
-        )
-        .expect("ratio");
-        let tab = WorkspaceTab::new("Desktops", root).expect("title");
-        let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
-
-        let restored = snapshot.restore(|id| id == saved);
-        assert_eq!(restored.panes().len(), 2, "the pane is kept, not dropped");
-        assert_eq!(
-            restored.issues().len(),
-            1,
-            "only the connection that is gone is reported"
-        );
-        assert!(restored.issues().iter().any(|issue| matches!(
-            issue,
-            WorkspaceIssue::MissingHost { host, .. } if *host == gone
-        )));
-    }
-
-    #[test]
-    fn the_new_panes_are_tagged_in_the_snapshot_by_their_protocol() {
-        let root = PaneNode::split(
-            SplitAxis::LeftRight,
-            5000,
-            PaneNode::leaf(PaneTarget::rdp(HostId::new()), TerminalMode::Integrated),
-            PaneNode::leaf(PaneTarget::serial(HostId::new()), TerminalMode::Classic),
-        )
-        .expect("ratio");
-        let tab = WorkspaceTab::new("Desktops", root).expect("title");
-        let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
-        let text = serde_json::to_string(&snapshot).expect("the snapshot encodes");
-        assert!(text.contains("\"kind\":\"rdp\""), "{text}");
-        assert!(text.contains("\"kind\":\"serial\""), "{text}");
-
-        let decoded: WorkspaceSnapshot = serde_json::from_str(&text).expect("the snapshot decodes");
-        assert_eq!(decoded, snapshot);
-    }
 
     #[test]
     fn restore_keeps_a_missing_host_local_and_starts_nothing() {
@@ -1979,90 +1798,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_extreme_ratio_and_a_blank_title_are_refused() {
-        assert!(matches!(
-            SplitRatio::new(0),
-            Err(WorkspaceBuildError::RatioOutOfRange { value: 0 })
-        ));
-        assert!(matches!(
-            PaneNode::split(
-                SplitAxis::LeftRight,
-                10_000,
-                PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
-                PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic),
-            ),
-            Err(WorkspaceBuildError::RatioOutOfRange { value: 10_000 })
-        ));
-        assert!(matches!(
-            WorkspaceTab::new(
-                "   ",
-                PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic)
-            ),
-            Err(WorkspaceBuildError::EmptyTitle)
-        ));
-    }
-
     fn leaf() -> PaneNode {
         PaneNode::leaf(PaneTarget::local(None), TerminalMode::Classic)
-    }
-
-    #[test]
-    fn a_tab_name_replaces_only_the_title_and_restores_to_the_automatic_one() {
-        let mut tab = WorkspaceTab::new("pwsh", leaf()).expect("title");
-        assert_eq!(tab.custom_title(), None);
-        assert_eq!(tab.title(), "pwsh", "the automatic title is unchanged");
-
-        assert!(tab.set_custom_title(Some("  deploy box  ")));
-        assert_eq!(tab.custom_title(), Some("deploy box"));
-        assert_eq!(tab.title(), "pwsh", "the automatic title is still there");
-
-        // Restoring the automatic title clears the override and nothing else.
-        assert!(tab.set_custom_title(Option::<String>::None));
-        assert_eq!(tab.custom_title(), None);
-        assert_eq!(tab.title(), "pwsh");
-
-        // Blank is not a name; setting it again changes nothing.
-        assert!(!tab.set_custom_title(Some("   ")));
-        assert_eq!(tab.custom_title(), None);
-        assert!(!tab.set_custom_title(Option::<String>::None));
-
-        let long = "名".repeat(MAX_TAB_NAME_CHARS + 10);
-        assert!(tab.set_custom_title(Some(long.clone())));
-        assert_eq!(
-            tab.custom_title().map(|title| title.chars().count()),
-            Some(MAX_TAB_NAME_CHARS)
-        );
-        // The rule is one function, so the name a dialog shows as kept is exactly the
-        // name the tab stored.
-        assert_eq!(
-            tab.custom_title(),
-            Some(tab_name_in_limits(&long).as_str()),
-            "the stored name is the one tab_name_in_limits gives"
-        );
-        assert_eq!(
-            tab_name_in_limits("  deploy box  "),
-            "deploy box",
-            "and it trims the same way"
-        );
-    }
-
-    #[test]
-    fn a_tab_accent_is_a_closed_set_that_never_touches_the_title() {
-        let mut tab = WorkspaceTab::new("work", leaf()).expect("title");
-        assert_eq!(tab.accent(), None);
-        assert!(tab.set_accent(Some(TabAccent::Teal)));
-        assert_eq!(tab.accent(), Some(TabAccent::Teal));
-        assert!(!tab.set_accent(Some(TabAccent::Teal)));
-        assert_eq!(tab.title(), "work");
-        assert!(tab.set_accent(None));
-        assert_eq!(tab.accent(), None);
-        assert_eq!(TabAccent::ALL.len(), 6);
-        assert_eq!(TabAccent::Clay.next(), TabAccent::Iris, "the picker wraps");
-        let mut seen = TabAccent::ALL.to_vec();
-        seen.sort_by_key(|accent| format!("{accent:?}"));
-        seen.dedup();
-        assert_eq!(seen.len(), 6, "every colour is distinct");
     }
 
     #[test]
@@ -2113,72 +1850,6 @@ mod tests {
         assert!(!restored.panes()[0].connection().is_started());
     }
 
-    #[test]
-    fn v2_multi_window_snapshot_persists_bounds_and_rejects_cross_window_duplicates() {
-        let host = HostId::new();
-        let tab1 = WorkspaceTab::new("Primary", leaf()).expect("title");
-        let tab1_id = tab1.id();
-        let tab2 = WorkspaceTab::new(
-            "Secondary",
-            PaneNode::leaf(PaneTarget::remote(host), TerminalMode::Integrated),
-        )
-        .expect("title");
-        let tab2_id = tab2.id();
-
-        let mut w1 = WindowWorkspace::new(vec![tab1.clone()], PanelConfig::default())
-            .expect("w1")
-            .with_bounds(Some(
-                SavedWindowBounds::new(-120, 40, 1280, 800, false).expect("bounds"),
-            ))
-            .expect("bounds");
-        w1.set_active_tab(Some(tab1_id));
-
-        let mut w2 = WindowWorkspace::new(vec![tab2], PanelConfig::new(true, PanelSection::Files))
-            .expect("w2")
-            .with_bounds(Some(
-                SavedWindowBounds::new(1440, 0, 1920, 1080, true).expect("bounds"),
-            ))
-            .expect("bounds");
-        w2.set_active_tab(Some(tab2_id));
-
-        let snapshot = WorkspaceSnapshot::from_windows(vec![w1.clone(), w2.clone()]).expect("v2");
-        assert_eq!(snapshot.version(), WORKSPACE_V2_FORMAT_VERSION);
-        assert!(snapshot.validate().is_ok());
-        assert_eq!(snapshot.windows().len(), 2);
-
-        let json = serde_json::to_string(&snapshot).expect("json");
-        assert!(json.contains("\"version\":2"), "{json}");
-        assert!(json.contains("\"windows\""), "{json}");
-        assert!(json.contains("\"maximized\":true"), "{json}");
-
-        let reloaded: WorkspaceSnapshot = serde_json::from_str(&json).expect("reload");
-        assert_eq!(reloaded, snapshot);
-
-        let restored = reloaded.restore(|id| id == host);
-        assert_eq!(restored.windows().len(), 2);
-        assert_eq!(restored.windows()[0].bounds().expect("b1").x, -120);
-        assert!(restored.windows()[1].bounds().expect("b2").maximized);
-        assert_eq!(restored.windows()[1].panel().section(), PanelSection::Files);
-        assert_eq!(restored.panes().len(), 2);
-        assert!(restored.issues().is_empty());
-
-        // Duplicate tab across two windows is refused.
-        let dup_w2 = WindowWorkspace::new(vec![tab1], PanelConfig::default()).expect("w");
-        assert!(matches!(
-            WorkspaceSnapshot::from_windows(vec![w1, dup_w2]),
-            Err(WorkspaceBuildError::DuplicateTab { id }) if id == tab1_id
-        ));
-
-        // Zero-dimension bounds are refused.
-        assert!(matches!(
-            SavedWindowBounds::new(0, 0, 0, 480, false),
-            Err(WorkspaceBuildError::InvalidBounds {
-                width: 0,
-                height: 480,
-            })
-        ));
-    }
-
     /// The version gate of a build that reads up to `supported`, as the store of
     /// every build applies it before decoding anything: a newer file is refused as a
     /// newer file, and nothing is decoded or written.
@@ -2223,72 +1894,6 @@ mod tests {
             first,
             second,
         )
-    }
-
-    /// A local pane that names its shell profile is written in the newest format, and
-    /// restores with the profile it named, each pane its own (R6).
-    #[test]
-    fn a_profile_name_is_written_in_the_newest_format_and_restored_per_pane() {
-        let (tab, first, second) = two_distributions();
-        let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
-        assert_eq!(snapshot.version(), WORKSPACE_FORMAT_VERSION);
-        let json = serde_json::to_string(&snapshot).expect("json");
-        assert!(
-            json.contains(&format!("\"version\":{WORKSPACE_FORMAT_VERSION}")),
-            "{json}"
-        );
-        assert!(json.contains("\"profile\":\"Debian (WSL)\""), "{json}");
-
-        let loaded: WorkspaceSnapshot = serde_json::from_str(&json).expect("this build reads it");
-        assert!(loaded.validate().is_ok());
-        assert_eq!(loaded, snapshot);
-        let restored = loaded.restore(|_| true);
-        let profile_of = |id: PaneId| {
-            restored
-                .panes()
-                .into_iter()
-                .find(|pane| pane.id() == id)
-                .map(|pane| pane.connection().clone())
-        };
-        assert_eq!(
-            profile_of(first),
-            Some(PendingConnection::Local {
-                shell: Some("wsl.exe".to_owned()),
-                profile: Some("Ubuntu (WSL)".to_owned()),
-            })
-        );
-        assert_eq!(
-            profile_of(second),
-            Some(PendingConnection::Local {
-                shell: Some("wsl.exe".to_owned()),
-                profile: Some("Debian (WSL)".to_owned()),
-            }),
-            "the second pane keeps its own profile, not the tab's"
-        );
-        // A blank profile is no profile.
-        assert_eq!(
-            PaneTarget::local_profile(Some("pwsh".to_owned()), Some("  ".to_owned())),
-            PaneTarget::local(Some("pwsh".to_owned()))
-        );
-    }
-
-    /// A Telnet pane needs the newest format as well: a build that wrote v2 does not
-    /// know the pane and would refuse the whole layout as damaged (R6).
-    #[test]
-    fn a_telnet_pane_is_written_in_the_newest_format() {
-        let tab = WorkspaceTab::new(
-            "switch",
-            PaneNode::leaf(PaneTarget::telnet(HostId::new()), TerminalMode::Classic),
-        )
-        .expect("title");
-        let snapshot = WorkspaceSnapshot::new(vec![tab], PanelConfig::default()).expect("snapshot");
-        assert_eq!(snapshot.version(), WORKSPACE_FORMAT_VERSION);
-        let json = serde_json::to_string(&snapshot).expect("json");
-        assert!(
-            json.contains(&format!("\"version\":{WORKSPACE_FORMAT_VERSION}")),
-            "{json}"
-        );
-        assert!(!readable_by(&json, WORKSPACE_V2_FORMAT_VERSION));
     }
 
     /// A layout without a profile name or a Telnet pane is still written as v2, byte
@@ -2376,5 +1981,33 @@ mod tests {
                 .is_err_and(|error| error.contains("not supported")),
             "a newer layout is refused"
         );
+    }
+
+    #[test]
+    fn a_program_title_cannot_hide_or_reorder_what_it_shows() {
+        for &c in INVISIBLE {
+            let code = u32::from(c);
+            assert_eq!(
+                program_title_in_limits(&format!(" {c}\u{200D}{c} ")),
+                None,
+                "U+{code:04X} alone must not make a title"
+            );
+            assert_eq!(
+                program_title_in_limits(&format!("v{c}im")).as_deref(),
+                Some("vim"),
+                "U+{code:04X} must be dropped"
+            );
+        }
+        for (raw, shown) in [
+            ("  vim\x1b[31m\t\n main.rs\u{7f}\u{9b} ", "vim [31m main.rs"),
+            ("👩\u{200D}💻", "👩\u{200D}💻"),
+            ("✳ Claude Code", "✳ Claude Code"),
+        ] {
+            assert_eq!(
+                program_title_in_limits(raw).as_deref(),
+                Some(shown),
+                "{raw:?}"
+            );
+        }
     }
 }

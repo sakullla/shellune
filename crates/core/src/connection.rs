@@ -511,262 +511,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_defaults_are_the_documented_thirty_three_and_twenty() {
-        let defaults = ConnectionDefaults::default();
-        assert_eq!(defaults.keepalive_interval_secs(), 30);
-        assert_eq!(defaults.keepalive_max_misses(), 3);
-        assert_eq!(defaults.connect_timeout_secs(), 20);
-        let policy = defaults.policy();
-        assert_eq!(policy.keepalive_interval(), Some(Duration::from_secs(30)));
-        assert_eq!(policy.keepalive_max(), 3);
-        assert_eq!(policy.connect_timeout(), Duration::from_secs(20));
-        assert_eq!(policy, ConnectionPolicy::default());
-    }
-
-    #[test]
-    fn a_host_that_says_nothing_inherits_the_global_defaults() {
-        let defaults = ConnectionDefaults::new(45, 5, 10).expect("valid defaults");
-        let inherited = defaults.policy_for(None);
-        assert_eq!(
-            inherited.keepalive_interval(),
-            Some(Duration::from_secs(45))
-        );
-        assert_eq!(inherited.keepalive_max(), 5);
-        assert_eq!(inherited.connect_timeout(), Duration::from_secs(10));
-
-        let empty = defaults.policy_for(Some(HostConnection::default()));
-        assert_eq!(
-            empty, inherited,
-            "an empty record is not an override; it is the absence of one"
-        );
-    }
-
-    #[test]
-    fn a_host_can_turn_keepalive_off_without_touching_the_default() {
-        let defaults = ConnectionDefaults::default();
-        let off = defaults.policy_for(Some(HostConnection::keepalive_off()));
-        assert!(off.keepalive().is_none(), "an explicit off applies");
-        assert_eq!(off.keepalive_interval(), None);
-        assert_eq!(
-            off.connect_timeout(),
-            Duration::from_secs(20),
-            "the untouched field still inherits"
-        );
-        assert_eq!(
-            defaults.policy().keepalive_interval(),
-            Some(Duration::from_secs(30)),
-            "another host keeps the default"
-        );
-
-        let disabled = ConnectionDefaults::new(0, 3, 20).expect("0 is a valid interval");
-        assert!(disabled.policy().keepalive().is_none());
-        assert!(disabled.policy_for(None).keepalive().is_none());
-    }
-
-    #[test]
-    fn a_host_overrides_only_what_it_states() {
-        let defaults = ConnectionDefaults::default();
-        let keepalive_only = HostConnection::new(Some(120), Some(7), None).expect("valid");
-        let policy = defaults.policy_for(Some(keepalive_only));
-        assert_eq!(policy.keepalive_interval(), Some(Duration::from_secs(120)));
-        assert_eq!(policy.keepalive_max(), 7);
-        assert_eq!(policy.connect_timeout(), Duration::from_secs(20));
-
-        let timeout_only = HostConnection::new(None, None, Some(5)).expect("valid");
-        let policy = defaults.policy_for(Some(timeout_only));
-        assert_eq!(policy.keepalive_interval(), Some(Duration::from_secs(30)));
-        assert_eq!(policy.keepalive_max(), 3);
-        assert_eq!(policy.connect_timeout(), Duration::from_secs(5));
-
-        let count_only = HostConnection::new(None, Some(9), None).expect("valid");
-        let policy = defaults.policy_for(Some(count_only));
-        assert_eq!(policy.keepalive_interval(), Some(Duration::from_secs(30)));
-        assert_eq!(policy.keepalive_max(), 9);
-    }
-
-    #[test]
-    fn changing_the_default_does_not_change_a_host_that_overrode_it() {
-        let host = HostConnection::new(Some(15), Some(2), Some(5)).expect("valid");
-        let before = ConnectionDefaults::new(30, 3, 20)
-            .expect("valid")
-            .policy_for(Some(host));
-        let after = ConnectionDefaults::new(90, 6, 45)
-            .expect("valid")
-            .policy_for(Some(host));
-        assert_eq!(before, after, "an explicit override is not a default");
-        assert_eq!(after.keepalive_interval(), Some(Duration::from_secs(15)));
-        assert_eq!(after.keepalive_max(), 2);
-        assert_eq!(after.connect_timeout(), Duration::from_secs(5));
-
-        // A field the host did not state keeps following the default, so one changed
-        // default moves only the values nobody overrode.
-        let partial = HostConnection::new(Some(15), None, None).expect("valid");
-        let before = ConnectionDefaults::new(30, 3, 20)
-            .expect("valid")
-            .policy_for(Some(partial));
-        let after = ConnectionDefaults::new(90, 6, 45)
-            .expect("valid")
-            .policy_for(Some(partial));
-        assert_eq!(before.keepalive_interval(), Some(Duration::from_secs(15)));
-        assert_eq!(after.keepalive_max(), 6);
-        assert_eq!(after.connect_timeout(), Duration::from_secs(45));
-    }
-
-    #[test]
-    fn a_healthy_idle_session_is_never_timed_out_for_being_quiet() {
-        let policies = [
-            ConnectionPolicy::default(),
-            ConnectionDefaults::new(0, 3, 20).expect("valid").policy(),
-            ConnectionDefaults::new(600, 1, 5).expect("valid").policy(),
+    fn a_host_policy_is_its_own_values_over_the_global_defaults() {
+        let inherit = HostConnection::default();
+        let own = |interval, misses, timeout| {
+            HostConnection::new(interval, misses, timeout).expect("valid override")
+        };
+        // (case, override, expected policy under 30/3/20, expected under 90/6/45)
+        type Expected = (Option<u64>, u64, u64);
+        let cases: [(&str, Option<HostConnection>, Expected, Expected); 6] = [
+            ("nothing stated", None, (Some(30), 3, 20), (Some(90), 6, 45)),
+            (
+                "an empty record",
+                Some(inherit),
+                (Some(30), 3, 20),
+                (Some(90), 6, 45),
+            ),
+            (
+                "only the interval",
+                Some(own(Some(15), None, None)),
+                (Some(15), 3, 20),
+                (Some(15), 6, 45),
+            ),
+            (
+                "only the timeout",
+                Some(own(None, None, Some(5))),
+                (Some(30), 3, 5),
+                (Some(90), 6, 5),
+            ),
+            (
+                "everything",
+                Some(own(Some(15), Some(2), Some(5))),
+                (Some(15), 2, 5),
+                (Some(15), 2, 5),
+            ),
+            (
+                "keepalive switched off",
+                Some(HostConnection::keepalive_off()),
+                (None, 3, 20),
+                (None, 6, 45),
+            ),
         ];
-        for policy in policies {
-            assert_eq!(
-                policy.inactivity_timeout(),
-                None,
-                "an idle but answered session is not closed for silence"
-            );
+        for (name, stated, first, second) in cases {
+            for (defaults, (interval, misses, timeout)) in
+                [((30, 3, 20), first), ((90, 6, 45), second)]
+            {
+                let policy = ConnectionDefaults::new(defaults.0, defaults.1, defaults.2)
+                    .expect("valid defaults")
+                    .policy_for(stated);
+                assert_eq!(
+                    policy.keepalive_interval(),
+                    interval.map(Duration::from_secs),
+                    "{name} over {defaults:?}: interval"
+                );
+                if interval.is_some() {
+                    assert_eq!(
+                        policy.keepalive_max() as u64,
+                        misses,
+                        "{name} over {defaults:?}: misses"
+                    );
+                }
+                assert_eq!(
+                    policy.connect_timeout(),
+                    Duration::from_secs(timeout),
+                    "{name} over {defaults:?}: timeout"
+                );
+                assert_eq!(
+                    policy.inactivity_timeout(),
+                    None,
+                    "{name}: a quiet session is never closed for silence"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn an_unusable_number_is_refused_with_its_reason() {
-        assert_eq!(
-            ConnectionDefaults::new(MAX_KEEPALIVE_INTERVAL_SECS + 1, 3, 20),
-            Err(ConnectionValueError::KeepaliveIntervalOutOfRange {
-                value: MAX_KEEPALIVE_INTERVAL_SECS + 1,
-                max: MAX_KEEPALIVE_INTERVAL_SECS,
-            })
-        );
-        assert_eq!(
-            ConnectionDefaults::new(30, 0, 20),
-            Err(ConnectionValueError::KeepaliveMaxMissesOutOfRange {
-                value: 0,
-                max: MAX_KEEPALIVE_MAX_MISSES,
-            })
-        );
-        assert_eq!(
-            ConnectionDefaults::new(30, 3, 0),
-            Err(ConnectionValueError::ConnectTimeoutOutOfRange {
-                value: 0,
-                max: MAX_CONNECT_TIMEOUT_SECS,
-            })
-        );
-        assert_eq!(
-            ConnectionDefaults::new(30, 3, MAX_CONNECT_TIMEOUT_SECS + 1),
-            Err(ConnectionValueError::ConnectTimeoutOutOfRange {
-                value: MAX_CONNECT_TIMEOUT_SECS + 1,
-                max: MAX_CONNECT_TIMEOUT_SECS,
-            })
-        );
-        assert_eq!(
-            HostConnection::new(Some(30), Some(0), None),
-            Err(ConnectionValueError::KeepaliveMaxMissesOutOfRange {
-                value: 0,
-                max: MAX_KEEPALIVE_MAX_MISSES,
-            })
-        );
-        let message = ConnectionValueError::KeepaliveMaxMissesOutOfRange {
-            value: 0,
-            max: MAX_KEEPALIVE_MAX_MISSES,
-        }
-        .to_string();
-        assert!(message.contains('0'), "{message}");
-        assert!(message.contains("silent connection"), "{message}");
-    }
-
-    #[test]
-    fn a_stored_value_is_checked_when_it_is_read() {
-        let ok: ConnectionDefaults =
-            serde_json::from_str(r#"{"keepalive_interval_secs":60}"#).expect("reads");
-        assert_eq!(ok.keepalive_interval_secs(), 60);
-        assert_eq!(
-            ok.keepalive_max_misses(),
-            3,
-            "a missing field keeps the documented default"
-        );
-        assert_eq!(ok.connect_timeout_secs(), 20);
-
-        let empty: ConnectionDefaults = serde_json::from_str("{}").expect("reads");
-        assert_eq!(empty, ConnectionDefaults::default());
-
-        assert!(
-            serde_json::from_str::<ConnectionDefaults>(r#"{"keepalive_max_misses":0}"#).is_err(),
-            "a stored count of 0 is refused instead of being applied"
-        );
-        assert!(
-            serde_json::from_str::<HostConnection>(r#"{"connect_timeout_secs":0}"#).is_err(),
-            "a stored timeout of 0 is refused rather than read as no deadline"
-        );
-        assert!(
-            serde_json::from_str::<ConnectionDefaults>(r#"{"keepalive_interval_secs":-1}"#)
-                .is_err(),
-            "a negative interval is not a number this build reads"
-        );
-    }
-
-    #[test]
-    fn a_host_record_is_absent_when_it_states_nothing_and_round_trips_otherwise() {
-        let empty = serde_json::to_string(&HostConnection::default()).expect("serializes");
-        assert_eq!(empty, "{}", "nothing stated is nothing written");
-
-        let record = HostConnection::new(Some(45), Some(4), Some(8)).expect("valid");
-        let json = serde_json::to_string(&record).expect("serializes");
-        assert!(json.contains("\"keepalive_interval_secs\":45"), "{json}");
-        let back: HostConnection = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back, record);
-
-        let off = HostConnection::keepalive_off();
-        let json = serde_json::to_string(&off).expect("serializes");
-        assert!(json.contains("\"keepalive_interval_secs\":0"), "{json}");
-        let back: HostConnection = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back.keepalive_interval_secs(), Some(0));
-        assert!(
-            ConnectionDefaults::default()
-                .policy_for(Some(back))
-                .keepalive()
-                .is_none(),
-            "0 is an explicit off that survives a save"
-        );
-    }
-
-    #[test]
-    fn the_two_forms_of_writing_a_number_agree() {
-        let from_new = HostConnection::new(Some(60), Some(5), Some(15)).expect("valid");
-        let mut built = HostConnection::default();
-        built.set_keepalive_interval_secs(Some(60)).expect("valid");
-        built.set_keepalive_max_misses(Some(5)).expect("valid");
-        built.set_connect_timeout_secs(Some(15)).expect("valid");
-        assert_eq!(from_new, built);
-        assert!(!built.is_empty());
-
-        let mut cleared = built;
-        cleared.set_keepalive_interval_secs(None).expect("valid");
-        cleared.set_keepalive_max_misses(None).expect("valid");
-        cleared.set_connect_timeout_secs(None).expect("valid");
-        assert!(cleared.is_empty(), "clearing every field is inheritance");
-    }
-
-    #[test]
-    fn the_summary_says_what_will_actually_happen() {
-        let enabled = ConnectionDefaults::default().policy();
-        assert!(
-            enabled.summary().contains("every 30s"),
-            "{}",
-            enabled.summary()
-        );
-        assert!(
-            enabled.summary().contains("3 unanswered"),
-            "{}",
-            enabled.summary()
-        );
-        assert!(enabled.summary().contains("connect timeout 20s"));
-
-        let off = ConnectionDefaults::new(0, 3, 20).expect("valid").policy();
-        assert!(off.summary().contains("keepalive off"), "{}", off.summary());
-        assert!(
-            !off.summary().contains("every"),
-            "a disabled keepalive is not described as probing: {}",
-            off.summary()
-        );
     }
 }

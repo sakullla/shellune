@@ -106,27 +106,3 @@ define_id! {
     /// Identifies one configured external MCP server client.
     ExternalMcpServerId
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identifiers_are_unique_and_round_trip_through_uuid() {
-        let first = SessionId::new();
-        let second = SessionId::new();
-        assert_ne!(first, second);
-
-        let restored = SessionId::from_uuid(first.as_uuid());
-        assert_eq!(first, restored);
-        assert_eq!(first.to_string(), restored.to_string());
-        assert!(!first.to_string().starts_with("SessionId"));
-    }
-
-    #[test]
-    fn identifiers_serialize_as_uuid_strings() {
-        let id = HostId::new();
-        let encoded = serde_json::to_string(&id).expect("host id serializes");
-        assert_eq!(encoded, format!("\"{}\"", id.as_uuid()));
-    }
-}

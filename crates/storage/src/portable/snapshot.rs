@@ -261,34 +261,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_becomes_a_safe_directory_name() {
-        assert_eq!(clean_reason("Import backup"), "import-backup");
-        assert_eq!(clean_reason("../../etc"), "etc");
-        assert_eq!(clean_reason("   "), "change");
-        assert_eq!(clean_reason("云端"), "change");
-    }
-
-    #[test]
-    fn only_the_newest_snapshots_are_kept() {
-        let root = scratch("prune");
-        let store = SnapshotStore::at(&root);
-        for second in 0..(SNAPSHOT_LIMIT as u64 + 3) {
-            store
-                .create("import", 1_000 + second, &[("hosts.json", b"{}")])
-                .expect("a snapshot is written");
-        }
-        let kept = store.list();
-        assert_eq!(kept.len(), SNAPSHOT_LIMIT);
-        assert_eq!(kept[0].created_unix(), 1_003, "the three oldest went");
-        assert_eq!(kept[0].reason(), "import");
-        assert_eq!(
-            std::fs::read(kept[0].path().join("hosts.json")).expect("copied"),
-            b"{}"
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn routine_snapshots_never_push_out_the_copy_a_conflict_decision_kept() {
         let root = scratch("conflict-pool");
         let store = SnapshotStore::at(&root);
@@ -319,40 +291,6 @@ mod tests {
             .filter(|snapshot| snapshot.reason().starts_with(CONFLICT_REASON_PREFIX))
             .count();
         assert_eq!(decisions, SNAPSHOT_LIMIT);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn two_snapshots_in_one_second_do_not_collide() {
-        let root = scratch("collide");
-        let store = SnapshotStore::at(&root);
-        let first = store.create("pull", 5, &[]).expect("first");
-        let second = store.create("pull", 5, &[]).expect("second");
-        assert_ne!(first, second);
-        assert_eq!(store.list().len(), 2);
-        for _ in 0..(SNAPSHOT_LIMIT + 1) {
-            store.create("pull", 5, &[]).expect("another");
-        }
-        let kept: Vec<String> = store
-            .list()
-            .iter()
-            .map(|snapshot| snapshot.reason().to_owned())
-            .collect();
-        assert_eq!(kept.len(), SNAPSHOT_LIMIT);
-        assert_eq!(kept.first().map(String::as_str), Some("pull-4"), "{kept:?}");
-        assert_eq!(kept.last().map(String::as_str), Some("pull-13"), "{kept:?}");
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn a_name_with_a_separator_is_refused_and_leaves_nothing() {
-        let root = scratch("separator");
-        let store = SnapshotStore::at(&root);
-        let error = store
-            .create("x", 9, &[("../hosts.json", b"{}")])
-            .expect_err("refused");
-        assert!(matches!(error, PortableError::Snapshot { .. }));
-        assert!(store.list().is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 }

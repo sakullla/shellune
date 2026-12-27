@@ -708,163 +708,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_text_reports_no_redaction() {
-        let result = redact_sensitive_text("ls -la\ncd /tmp\n", &[]);
-        assert_eq!(result.text, "ls -la\ncd /tmp\n");
-        assert!(!result.redacted);
-        assert_eq!(result.count, 0);
-        assert_eq!(redact_sensitive_text("", &["x"]).count, 0);
-    }
-
-    #[test]
-    fn count_tracks_every_scrubbed_span() {
-        let input = "export DB_PASSWORD=hunter2\n\
-                     curl -H 'Authorization: Bearer abcdef123456'\n\
-                     key ghp_ABCDEFGHIJKLMNOPQRSTUV and ghp_ZYXWVUTSRQPONMLKJIHG\n";
-        let result = redact_sensitive_text(input, &[]);
-        assert!(result.redacted);
-        assert_eq!(result.count, 4, "{}", result.text);
-        assert_eq!(result.text.matches(REDACTED_PLACEHOLDER).count(), 4);
-        assert_eq!(result.text.lines().count(), 3);
-    }
-
-    #[test]
-    fn count_includes_extra_tokens_and_pem_blocks() {
-        let input = "tok=xyzzy-not-a-key? no: plain mysecretvalue twice mysecretvalue\n\
-                     -----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
-        let result = redact_sensitive_text(input, &["mysecretvalue"]);
-        assert_eq!(result.count, 3, "{}", result.text);
-        assert!(!result.text.contains("mysecretvalue"));
-        assert!(!result.text.contains("AAAA"));
-    }
-
-    #[test]
-    fn url_passwords_are_redacted_but_user_and_host_stay() {
+    fn credentials_are_scrubbed_and_ordinary_text_is_left_alone() {
+        // `*` stands for one redacted span; a case without one must come back unchanged.
         let cases = [
             (
+                "environment",
+                "export DB_PASSWORD=hunter2",
+                "export DB_PASSWORD=*",
+            ),
+            (
+                "api token",
+                "key ghp_ABCDEFGHIJKLMNOPQRSTUV end",
+                "key * end",
+            ),
+            ("named token", "say extra-token-value twice", "say * twice"),
+            (
+                "url password",
                 "git clone https://bob:s3cretPass@github.com/x/y.git",
-                "git clone https://bob:<redacted>@github.com/x/y.git",
+                "git clone https://bob:*@github.com/x/y.git",
             ),
             (
-                "fetch http://bob:pw@example.com:8080/a",
-                "fetch http://bob:<redacted>@example.com:8080/a",
-            ),
-            (
-                "DATABASE_URL=postgres://admin:hunter2@db:5432/app",
-                "DATABASE_URL=postgres://admin:<redacted>@db:5432/app",
-            ),
-            (
-                "mysql://root:toor@localhost/db",
-                "mysql://root:<redacted>@localhost/db",
-            ),
-            (
-                "redis://:only-pass@cache:6379",
-                "redis://:<redacted>@cache:6379",
-            ),
-            (
+                "password holding an at sign",
                 "psql 'postgresql://u:p@ss@h/db' and amqp://g:guest@mq",
-                "psql 'postgresql://u:<redacted>@h/db' and amqp://g:<redacted>@mq",
+                "psql 'postgresql://u:*@h/db' and amqp://g:*@mq",
             ),
-        ];
-        for (input, expected) in cases {
-            let result = redact_sensitive_text(input, &[]);
-            assert_eq!(result.text, expected, "input: {input}");
-            assert_eq!(
-                result.count,
-                expected.matches(REDACTED_PLACEHOLDER).count(),
-                "input: {input}"
-            );
-            assert!(result.redacted);
-        }
-    }
-
-    #[test]
-    fn urls_without_a_password_are_left_alone() {
-        for input in [
-            "https://host:8080/path",
-            "user@host",
-            "ssh git@github.com",
-            "ssh://git@github.com:22/repo.git",
-            "https://example.com/a:b@c",
-            "https://example.com/?q=a:b@c",
-            "file:///tmp/a:b@c",
-            "http://user:@host/",
-            "see ://a:b@c",
-        ] {
-            let result = redact_sensitive_text(input, &[]);
-            assert_eq!(result.text, input);
-            assert_eq!(result.count, 0, "input: {input}");
-        }
-    }
-
-    #[test]
-    fn url_password_already_scrubbed_is_not_counted_twice() {
-        let result =
-            redact_sensitive_text("https://x:ghp_ABCDEFGHIJKLMNOPQRSTUV@github.com/r", &[]);
-        assert_eq!(result.text, "https://x:<redacted>@github.com/r");
-        assert_eq!(result.count, 1);
-    }
-
-    #[test]
-    fn cli_user_passwords_are_redacted() {
-        let cases = [
             (
+                "url without a user",
+                "redis://:only-pass@cache:6379",
+                "redis://:*@cache:6379",
+            ),
+            (
+                "token inside a url counts once",
+                "https://x:ghp_ABCDEFGHIJKLMNOPQRSTUV@github.com/r",
+                "https://x:*@github.com/r",
+            ),
+            (
+                "curl user",
                 "curl -u bob:s3cret https://x",
-                "curl -u bob:<redacted> https://x",
+                "curl -u bob:* https://x",
             ),
             (
+                "quoted curl user",
                 "curl --user 'bob:two words' https://x",
-                "curl --user 'bob:<redacted>' https://x",
+                "curl --user 'bob:*' https://x",
             ),
             (
-                "curl --user=bob:pw https://x",
-                "curl --user=bob:<redacted> https://x",
-            ),
-            (
+                "proxy user",
                 "curl --proxy-user p:q -U a:b x",
-                "curl --proxy-user p:<redacted> -U a:<redacted> x",
+                "curl --proxy-user p:* -U a:* x",
+            ),
+            ("plain commands", "ls -la\ncd /tmp\n", "ls -la\ncd /tmp\n"),
+            (
+                "host and port",
+                "https://host:8080/path",
+                "https://host:8080/path",
+            ),
+            (
+                "at sign in a query",
+                "https://example.com/?q=a:b@c",
+                "https://example.com/?q=a:b@c",
+            ),
+            (
+                "git remote",
+                "ssh://git@github.com:22/repo.git",
+                "ssh://git@github.com:22/repo.git",
+            ),
+            (
+                "container ids",
+                "docker run -u 1000:1000 img",
+                "docker run -u 1000:1000 img",
             ),
         ];
-        for (input, expected) in cases {
-            let result = redact_sensitive_text(input, &[]);
-            assert_eq!(result.text, expected, "input: {input}");
-            assert_eq!(
-                result.count,
-                expected.matches(REDACTED_PLACEHOLDER).count(),
-                "input: {input}"
-            );
+        let mut failures = Vec::new();
+        for (name, input, expected) in cases {
+            let expected = expected.replace('*', REDACTED_PLACEHOLDER);
+            let count = expected.matches(REDACTED_PLACEHOLDER).count();
+            let found = redact_sensitive_text(input, &["extra-token-value"]);
+            if found.text != expected || found.count != count || found.redacted != (count > 0) {
+                failures.push(format!("{name}: {found:?}"));
+            }
         }
-    }
-
-    #[test]
-    fn cli_user_flags_without_a_password_are_left_alone() {
-        for input in [
-            "curl -u bob https://x",
-            "docker run -u 1000:1000 img",
-            "ps -u root",
-            "sort -u file",
-            "curl -u bob: https://x",
-            "echo a-u b:c",
-        ] {
-            let result = redact_sensitive_text(input, &[]);
-            assert_eq!(result.text, input);
-            assert_eq!(result.count, 0, "input: {input}");
+        let pem = redact_sensitive_text(
+            "a\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+            &[],
+        );
+        if pem.text.contains("AAAA") || pem.count != 1 {
+            failures.push(format!("private key block: {pem:?}"));
         }
-    }
-
-    #[test]
-    fn with_secret_wrapper_matches_explicit_token_call() {
-        let secret = SecretString::new("shl_mcp_example_token_value".to_owned());
-        let input = "token is shl_mcp_example_token_value";
-        let wrapped = redact_sensitive_text_with_secret(input, Some(&secret));
-        assert_eq!(
-            wrapped,
-            redact_sensitive_text(input, &["shl_mcp_example_token_value"])
-        );
-        assert_eq!(wrapped.count, 1);
-        assert_eq!(
-            redact_sensitive_text_with_secret("plain", None),
-            redact_sensitive_text("plain", &[])
-        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

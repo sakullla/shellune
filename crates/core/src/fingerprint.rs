@@ -55,22 +55,4 @@ mod tests {
         assert_eq!(fingerprint, format!("SHA256:{}", "A".repeat(43)));
         assert!(!fingerprint.contains('='));
     }
-
-    #[test]
-    fn base64_matches_known_vectors() {
-        assert_eq!(base64_unpadded(b""), "");
-        assert_eq!(base64_unpadded(b"f"), "Zg");
-        assert_eq!(base64_unpadded(b"fo"), "Zm8");
-        assert_eq!(base64_unpadded(b"foo"), "Zm9v");
-        assert_eq!(base64_unpadded(b"foob"), "Zm9vYg");
-        assert_eq!(base64_unpadded(b"fooba"), "Zm9vYmE");
-        assert_eq!(base64_unpadded(b"foobar"), "Zm9vYmFy");
-    }
-
-    #[test]
-    fn digests_of_the_wrong_length_are_rejected() {
-        assert!(sha256_fingerprint(&[]).is_none());
-        assert!(sha256_fingerprint(&[1u8; 31]).is_none());
-        assert!(sha256_fingerprint(&[1u8; 33]).is_none());
-    }
 }

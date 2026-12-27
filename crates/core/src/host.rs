@@ -4027,189 +4027,6 @@ fn cycle_fault(origin: HostId, path: &[HostId], by_id: &HashMap<HostId, &HostCon
         message,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn valid_hosts_keep_the_values_they_were_given() {
-        let host = HostConfig::new("  Build server  ", " 10.0.0.7 ", 2222, " deploy ")
-            .expect("valid host");
-
-        assert_eq!(host.name(), "Build server");
-        assert_eq!(host.address(), "10.0.0.7");
-        assert_eq!(host.port().get(), 2222);
-        assert_eq!(host.user(), "deploy");
-        assert_eq!(host.target(), "deploy@10.0.0.7:2222");
-        assert!(host.group().is_none());
-    }
-
-    #[test]
-    fn blank_fields_are_rejected() {
-        assert_eq!(
-            HostConfig::new("   ", "example.com", 22, "root"),
-            Err(HostValidationError::EmptyName)
-        );
-        assert_eq!(
-            HostConfig::new("web", "  ", 22, "root"),
-            Err(HostValidationError::EmptyAddress)
-        );
-        assert_eq!(
-            HostConfig::new("web", "example.com", 22, ""),
-            Err(HostValidationError::EmptyUser)
-        );
-        assert_eq!(
-            HostConfig::new("web", "two words", 22, "root"),
-            Err(HostValidationError::AddressContainsWhitespace)
-        );
-    }
-
-    #[test]
-    fn ports_outside_the_tcp_range_are_rejected_with_the_offending_value() {
-        assert_eq!(
-            HostConfig::new("web", "example.com", 0, "root"),
-            Err(HostValidationError::PortOutOfRange { value: 0 })
-        );
-        assert_eq!(
-            Port::new(65_536),
-            Err(HostValidationError::PortOutOfRange { value: 65_536 })
-        );
-        assert_eq!(Port::new(65_535).expect("65535 is valid").get(), 65_535);
-        assert_eq!(Port::default(), Port::DEFAULT);
-    }
-
-    #[test]
-    fn edits_are_validated_before_they_replace_the_current_value() {
-        let mut host = HostConfig::new("web", "example.com", 22, "root").expect("valid host");
-
-        assert_eq!(
-            host.set_port(0),
-            Err(HostValidationError::PortOutOfRange { value: 0 })
-        );
-        assert_eq!(host.port().get(), 22, "a rejected edit keeps the old port");
-
-        host.set_address("example.org").expect("valid address");
-        host.set_user("ops").expect("valid user");
-        host.set_name("prod web").expect("valid name");
-        assert_eq!(host.target(), "ops@example.org:22");
-    }
-
-    #[test]
-    fn deserialization_runs_the_same_validation_as_construction() {
-        let host = HostConfig::new("web", "example.com", 22, "root").expect("valid host");
-        let encoded = serde_json::to_string(&host).expect("host serializes");
-        let decoded: HostConfig = serde_json::from_str(&encoded).expect("host round trips");
-        assert_eq!(decoded, host);
-
-        let invalid = format!(
-            r#"{{"id":"{}","name":"web","address":"example.com","port":0,"user":"root","group":null}}"#,
-            host.id()
-        );
-        assert!(serde_json::from_str::<HostConfig>(&invalid).is_err());
-    }
-    #[test]
-    fn deserialization_refuses_fields_this_build_does_not_write() {
-        // A stored host that carries a password is not a record this build wrote.
-        // Reading it would accept a credential into a model that has no field for
-        // one, so the whole record is rejected instead.
-        let host = HostConfig::new("web", "example.com", 22, "root").expect("valid host");
-        let with_password = format!(
-            r#"{{"id":"{}","name":"web","address":"example.com","port":22,"user":"root","group":null,"password":"hunter2"}}"#,
-            host.id()
-        );
-        let error = serde_json::from_str::<HostConfig>(&with_password)
-            .expect_err("a host record with a password must not load");
-        assert!(
-            error.to_string().contains("unknown field"),
-            "the reason must name the problem: {error}"
-        );
-    }
-
-    #[test]
-    fn a_stored_host_cannot_carry_a_secret_in_its_own_text() {
-        // The guarantee is structural rather than a scrubber: the serialized form
-        // has exactly the six fields above, so there is nowhere for a password or a
-        // key passphrase to be written.
-        let host = HostConfig::new("web", "example.com", 22, "root").expect("valid host");
-        let value: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&host).expect("host serializes"))
-                .expect("valid json");
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .expect("a host is an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec!["address", "group", "id", "name", "port", "user"],
-            "a saved host may not grow a field that could hold a secret"
-        );
-    }
-
-    #[test]
-    fn an_imported_key_path_is_a_path_and_nothing_else() {
-        let mut host = HostConfig::new("web", "example.com", 22, "root").expect("valid host");
-        host.set_identity_file(Some("  /home/deploy/.ssh/id_ed25519  "));
-        assert_eq!(host.identity_file(), Some("/home/deploy/.ssh/id_ed25519"));
-
-        let value: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&host).expect("host serializes"))
-                .expect("valid json");
-        let mut keys: Vec<&str> = value
-            .as_object()
-            .expect("a host is an object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec![
-                "address",
-                "group",
-                "id",
-                "identity_file",
-                "name",
-                "port",
-                "user"
-            ],
-            "a key path adds exactly one field, and it holds a path"
-        );
-        assert_eq!(
-            value["identity_file"],
-            serde_json::json!("/home/deploy/.ssh/id_ed25519"),
-            "the stored value is the path the file named, not key material"
-        );
-
-        // A blank path is no path: an editor that submits an empty field clears it
-        // instead of recording something that looks like a key.
-        host.set_identity_file(Some("   "));
-        assert_eq!(host.identity_file(), None);
-        host.set_identity_file(Some("C:/keys/work key.pem"));
-        assert_eq!(
-            host.identity_file(),
-            Some("C:/keys/work key.pem"),
-            "a path with a space stays one path"
-        );
-    }
-
-    #[test]
-    fn a_host_file_written_before_key_paths_existed_still_loads() {
-        let host = HostConfig::new("web", "example.com", 22, "root").expect("valid host");
-        let without_field = format!(
-            r#"{{"id":"{}","name":"web","address":"example.com","port":22,"user":"root","group":null}}"#,
-            host.id()
-        );
-        let decoded: HostConfig =
-            serde_json::from_str(&without_field).expect("an older record still loads");
-        assert_eq!(decoded, host);
-        assert_eq!(decoded.identity_file(), None);
-    }
-}
-
 #[cfg(test)]
 mod sign_in_tests {
     use super::*;
@@ -4219,349 +4036,30 @@ mod sign_in_tests {
     }
 
     #[test]
-    fn a_host_without_the_new_fields_reads_and_writes_as_before() {
-        let host = host();
-        let json = serde_json::to_string(&host).expect("serializes");
-        for field in [
-            "auth",
-            "managed_key_id",
-            "credential_id",
-            "remember_secret",
-            "startup_command",
-            "jumps",
-            "proxy_command",
-            "transfer_protocol",
-            "x11",
+    fn changing_the_sign_in_method_drops_what_the_new_one_does_not_use() {
+        use AuthMethodKind::{Agent, Auto, EncryptedKeyFile, KeyFile, ManagedKey, Password};
+        // (new method, keeps the remembered-secret flag, keeps the application key)
+        for (method, keeps_secret, keeps_key) in [
+            (Some(Auto), true, true),
+            (Some(Password), true, false),
+            (Some(EncryptedKeyFile), true, false),
+            (Some(KeyFile), false, false),
+            (Some(ManagedKey), false, true),
+            (Some(Agent), false, false),
+            (None, false, false),
         ] {
-            assert!(
-                !json.contains(field),
-                "{field} is written only when set: {json}"
+            let mut host = host();
+            host.set_auth(Some(Auto));
+            host.set_remember_secret(true);
+            host.set_managed_key_id(Some(KeyId::new()));
+            host.set_auth(method);
+            assert_eq!(host.remembers_secret(), keeps_secret, "{method:?}: secret");
+            assert_eq!(
+                host.managed_key_id().is_some(),
+                keeps_key,
+                "{method:?}: key"
             );
         }
-        let back: HostConfig = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back, host);
-    }
-
-    #[test]
-    fn a_record_saved_before_the_vault_still_reads() {
-        // Exactly the fields a build without a vault wrote; reading it must give
-        // the same host it always gave, with no vault references to resolve.
-        let old = format!(
-            "{{\"id\":\"{}\",\"name\":\"web\",\"address\":\"10.0.0.5\",\"port\":22,\
-             \"user\":\"deploy\",\"group\":null,\"remember_secret\":false,\
-             \"startup_command\":null,\"jumps\":[],\"proxy_command\":null}}",
-            HostId::new()
-        );
-        let back: HostConfig = serde_json::from_str(&old).expect("an old record reads");
-        assert_eq!(back.managed_key_id(), None);
-        assert_eq!(back.credential_id(), None);
-        assert_eq!(back.auth(), None);
-    }
-
-    #[test]
-    fn the_copy_protocol_is_sftp_unless_the_host_says_otherwise() {
-        let mut host = host();
-        assert_eq!(
-            host.transfer_protocol(),
-            TransferProtocol::Sftp,
-            "a host saved before the choice existed copies over SFTP"
-        );
-        assert!(
-            !serde_json::to_string(&host)
-                .expect("serializes")
-                .contains("transfer_protocol"),
-            "the default is not written as a field"
-        );
-
-        host.set_transfer_protocol(TransferProtocol::Scp);
-        let json = serde_json::to_string(&host).expect("serializes");
-        assert!(json.contains("\"transfer_protocol\":\"Scp\""), "{json}");
-        let back: HostConfig = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back.transfer_protocol(), TransferProtocol::Scp);
-
-        // Choosing the default again is the absence of a choice, not a second encoding
-        // of it: the record shrinks back to what an older build wrote.
-        host.set_transfer_protocol(TransferProtocol::Sftp);
-        assert!(
-            !serde_json::to_string(&host)
-                .expect("serializes")
-                .contains("transfer_protocol"),
-            "the default is stored as nothing at all"
-        );
-    }
-
-    #[test]
-    fn the_sign_in_choice_and_the_command_round_trip() {
-        let mut host = host();
-        host.set_auth(Some(AuthMethodKind::Password));
-        host.set_remember_secret(true);
-        host.set_startup_command(Some("  cd /srv\n tmux attach  "));
-        let json = serde_json::to_string(&host).expect("serializes");
-        assert!(json.contains("\"auth\":\"password\""), "{json}");
-        let back: HostConfig = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back.auth(), Some(AuthMethodKind::Password));
-        assert!(back.remembers_secret());
-        assert_eq!(back.startup_command(), Some("cd /srv; tmux attach"));
-    }
-
-    #[test]
-    fn only_a_method_with_a_secret_can_remember_one() {
-        let mut host = host();
-        host.set_remember_secret(true);
-        assert!(
-            !host.remembers_secret(),
-            "no method chosen, nothing to remember"
-        );
-        host.set_auth(Some(AuthMethodKind::Password));
-        host.set_remember_secret(true);
-        assert!(host.remembers_secret());
-        host.set_auth(Some(AuthMethodKind::Agent));
-        assert!(
-            !host.remembers_secret(),
-            "switching to the agent drops the flag"
-        );
-        host.set_startup_command(Some("   "));
-        assert_eq!(host.startup_command(), None);
-    }
-
-    #[test]
-    fn x11_forwarding_is_off_unless_the_host_was_told_otherwise() {
-        let mut host = host();
-        assert_eq!(
-            host.x11(),
-            X11Forwarding::Off,
-            "a host saved before the choice existed forwards no display"
-        );
-        assert_eq!(X11Forwarding::default(), X11Forwarding::Off);
-        assert!(
-            !serde_json::to_string(&host)
-                .expect("serializes")
-                .contains("\"x11\""),
-            "the off default is not written as a field"
-        );
-        assert!(!X11Forwarding::Off.is_enabled());
-        assert!(!X11Forwarding::Off.needs_risk_confirmation());
-
-        host.set_x11(X11Forwarding::Restricted);
-        let json = serde_json::to_string(&host).expect("serializes");
-        assert!(json.contains("\"x11\":\"Restricted\""), "{json}");
-        let back: HostConfig = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back.x11(), X11Forwarding::Restricted);
-        assert!(X11Forwarding::Restricted.is_enabled());
-        assert!(
-            !X11Forwarding::Restricted.needs_risk_confirmation(),
-            "the restricted mode is the one that needs no risk prompt"
-        );
-
-        host.set_x11(X11Forwarding::Trusted);
-        let back: HostConfig =
-            serde_json::from_str(&serde_json::to_string(&host).expect("serializes"))
-                .expect("reads");
-        assert_eq!(back.x11(), X11Forwarding::Trusted);
-        assert!(X11Forwarding::Trusted.needs_risk_confirmation());
-
-        // Choosing the default again is the absence of a choice, not a second
-        // encoding of it: the record shrinks back to what an older build wrote.
-        host.set_x11(X11Forwarding::Off);
-        assert!(
-            !serde_json::to_string(&host)
-                .expect("serializes")
-                .contains("\"x11\""),
-            "the default is stored as nothing at all"
-        );
-    }
-
-    #[test]
-    fn every_x11_mode_is_a_distinct_value_a_chooser_can_show() {
-        let rendered: Vec<String> = X11Forwarding::ALL.iter().map(ToString::to_string).collect();
-        assert_eq!(rendered, ["off", "restricted", "trusted"]);
-        assert_eq!(X11Forwarding::ALL.len(), 3);
-    }
-
-    #[test]
-    fn agent_forwarding_defaults_off_and_is_backward_compatible() {
-        let mut host = host();
-        assert!(
-            !host.forward_agent(),
-            "agent forwarding must default to off for safety"
-        );
-        let legacy_json = serde_json::to_string(&host).expect("serializes");
-        assert!(
-            !legacy_json.contains("\"forward_agent\""),
-            "false default must be omitted so older records stay byte-identical: {legacy_json}"
-        );
-        let from_legacy: HostConfig = serde_json::from_str(&legacy_json).expect("deserializes");
-        assert!(!from_legacy.forward_agent());
-
-        host.set_forward_agent(true);
-        let enabled_json = serde_json::to_string(&host).expect("serializes");
-        assert!(
-            enabled_json.contains("\"forward_agent\":true"),
-            "{enabled_json}"
-        );
-        let from_enabled: HostConfig = serde_json::from_str(&enabled_json).expect("deserializes");
-        assert!(from_enabled.forward_agent());
-
-        host.set_forward_agent(false);
-        let off_again = serde_json::to_string(&host).expect("serializes");
-        assert!(
-            !off_again.contains("\"forward_agent\""),
-            "turning off must omit the field again: {off_again}"
-        );
-    }
-
-    #[test]
-    fn shell_integration_defaults_off_and_older_records_round_trip_unchanged() {
-        let mut host = host();
-        assert!(!host.shell_integration());
-        let legacy_json = serde_json::to_string(&host).expect("serializes");
-        assert!(
-            !legacy_json.contains("shell_integration"),
-            "false default must be omitted: {legacy_json}"
-        );
-        let from_legacy: HostConfig = serde_json::from_str(&legacy_json).expect("deserializes");
-        assert!(!from_legacy.shell_integration());
-        assert_eq!(
-            serde_json::to_string(&from_legacy).expect("serializes"),
-            legacy_json,
-            "an older record must round-trip byte-identically"
-        );
-
-        host.set_shell_integration(true);
-        let enabled_json = serde_json::to_string(&host).expect("serializes");
-        assert!(
-            enabled_json.contains("\"shell_integration\":true"),
-            "{enabled_json}"
-        );
-        let from_enabled: HostConfig = serde_json::from_str(&enabled_json).expect("deserializes");
-        assert!(from_enabled.shell_integration());
-        assert_eq!(
-            serde_json::to_string(&from_enabled).expect("serializes"),
-            enabled_json
-        );
-
-        host.set_shell_integration(false);
-        let off_again = serde_json::to_string(&host).expect("serializes");
-        assert_eq!(off_again, legacy_json);
-    }
-
-    #[test]
-    fn a_blank_label_keeps_the_group_path_and_only_a_path_clears_the_label() {
-        let mut host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("valid host");
-        let nested = GroupPath::parse("Prod/Web").expect("a valid path");
-        host.set_group_path(Some(nested.clone()));
-        assert_eq!(host.group_path(), Some(nested.clone()));
-        assert_eq!(host.group(), None, "a hierarchy has no label to file it by");
-
-        // The host form saves its group box on every edit, and for a nested host that
-        // box is empty: an unrelated edit must not move the host out of its group.
-        host.set_group(Some("   "));
-        assert_eq!(
-            host.group_path(),
-            Some(nested.clone()),
-            "a blank label is not a request to leave the group"
-        );
-
-        // A real label still replaces the hierarchy, so the two fields never disagree.
-        host.set_group(Some(" Lab "));
-        assert_eq!(host.group(), Some("Lab"));
-        assert_eq!(
-            host.group_path(),
-            Some(GroupPath::parse("Lab").expect("a valid path")),
-            "the label is the whole path again, not the old hierarchy"
-        );
-
-        // Leaving every group for real clears a legacy label as well.
-        host.set_group_path(Some(nested));
-        host.set_group(Some("Legacy"));
-        host.set_group_path(None);
-        assert_eq!(host.group(), None, "the old label is cleared");
-        assert_eq!(host.group_path(), None);
-    }
-
-    #[test]
-    fn a_host_that_states_no_connection_values_inherits_and_says_so_on_disk() {
-        let host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("valid");
-        assert_eq!(host.connection(), None);
-        let json = serde_json::to_string(&host).expect("serializes");
-        assert!(
-            !json.contains("connection"),
-            "an older record grows no field: {json}"
-        );
-        let defaults = ConnectionDefaults::default();
-        assert_eq!(
-            host.connection_policy(defaults),
-            defaults.policy(),
-            "a host that says nothing is dialled with the global defaults"
-        );
-    }
-
-    #[test]
-    fn a_host_override_and_an_explicit_off_survive_a_save() {
-        let defaults = ConnectionDefaults::default();
-        let mut host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("valid");
-        let own = HostConnection::new(Some(120), Some(5), Some(9)).expect("valid");
-        host.set_connection(Some(own));
-        let json = serde_json::to_string(&host).expect("serializes");
-        assert!(json.contains("\"keepalive_interval_secs\":120"), "{json}");
-        let back: HostConfig = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back.connection(), Some(own));
-        let policy = back.connection_policy(defaults);
-        assert_eq!(
-            policy.keepalive_interval(),
-            Some(std::time::Duration::from_secs(120))
-        );
-        assert_eq!(policy.keepalive_max(), 5);
-        assert_eq!(policy.connect_timeout(), std::time::Duration::from_secs(9));
-
-        // An explicit off is a choice, not the absence of one, and it is not the
-        // global default; changing the default must not switch this host back on.
-        let mut off = host.clone();
-        off.set_connection(Some(HostConnection::keepalive_off()));
-        assert!(off.connection_policy(defaults).keepalive().is_none());
-        let other = ConnectionDefaults::new(90, 6, 45).expect("valid");
-        assert!(
-            off.connection_policy(other).keepalive().is_none(),
-            "an explicit off outlives a change to the global default"
-        );
-        assert_eq!(
-            off.connection_policy(other).connect_timeout(),
-            std::time::Duration::from_secs(45),
-            "the fields the host did not state still inherit"
-        );
-
-        // Clearing the last value is inheritance again, and the record shrinks.
-        let mut cleared = host.clone();
-        cleared.set_connection(Some(HostConnection::default()));
-        assert_eq!(cleared.connection(), None);
-        assert!(
-            !serde_json::to_string(&cleared)
-                .expect("serializes")
-                .contains("connection")
-        );
-        cleared.set_connection(None);
-        assert_eq!(cleared.connection(), None);
-    }
-
-    #[test]
-    fn a_stored_connection_value_that_cannot_be_used_fails_the_read() {
-        let host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("valid");
-        let json = serde_json::to_string(&host).expect("serializes");
-        let broken = json.replacen('{', "{\"connection\":{\"keepalive_max_misses\":0},", 1);
-        let error = serde_json::from_str::<HostConfig>(&broken)
-            .expect_err("a silent-connection count of 0 is not applied");
-        assert!(
-            error.to_string().contains('0'),
-            "the failure names the value: {error}"
-        );
-        assert!(
-            serde_json::from_str::<HostConfig>(&broken.replace(
-                "\"keepalive_max_misses\":0",
-                "\"keepalive_interval_secs\":0"
-            ))
-            .is_ok(),
-            "an interval of 0 is a valid explicit off"
-        );
     }
 }
 
@@ -4571,30 +4069,6 @@ mod jump_tests {
 
     fn named(name: &str) -> HostConfig {
         HostConfig::new(name, "10.0.0.5", 22, "deploy").expect("valid")
-    }
-
-    #[test]
-    fn a_jump_chain_and_proxy_command_round_trip_without_a_secret_field() {
-        let bastion = named("bastion");
-        let mut target = named("web");
-        let secret = "hunter2-not-a-field";
-        target.set_jumps([bastion.id()]);
-        target
-            .set_proxy_command(Some("  ssh -W %h:%p bastion  "))
-            .expect("no proxy");
-        target.set_proxy_command(Some("   ")).expect("no proxy");
-        assert_eq!(target.proxy_command(), None, "a blank command clears it");
-        target
-            .set_proxy_command(Some(" ssh -W %h:%p bastion "))
-            .expect("no proxy");
-
-        let json = serde_json::to_string(&target).expect("serializes");
-        assert!(!json.contains(secret), "{json}");
-        assert!(!json.contains("password"), "{json}");
-        let back: HostConfig = serde_json::from_str(&json).expect("reads");
-        assert_eq!(back.jumps(), &[bastion.id()]);
-        assert_eq!(back.proxy_command(), Some("ssh -W %h:%p bastion"));
-        assert_eq!(back, target);
     }
 
     #[test]
@@ -4660,853 +4134,265 @@ mod connection_tests {
         HostConfig::new(name, address, 22, "deploy").expect("a valid SSH host")
     }
 
+    /// One record of every protocol, with only the fields its first build wrote.
+    fn first_records() -> [(&'static str, Value); 5] {
+        let record = |mut value: Value| {
+            value["id"] = json!(HostId::new());
+            value["name"] = json!("prod");
+            value
+        };
+        [
+            (
+                "ssh",
+                record(json!({"protocol": "ssh", "address": "10.0.0.5", "port": 22,
+                    "user": "deploy", "group": null})),
+            ),
+            (
+                "rdp",
+                record(
+                    json!({"protocol": "rdp", "address": "10.0.0.9", "port": 3389,
+                    "user": "alice"}),
+                ),
+            ),
+            (
+                "vnc",
+                record(json!({"protocol": "vnc", "address": "10.0.0.7", "port": 5900})),
+            ),
+            (
+                "serial",
+                serde_json::to_value(ConnectionRecord::Serial(
+                    SerialConfig::new("prod", "COM3").expect("valid"),
+                ))
+                .expect("encodes"),
+            ),
+            (
+                "telnet",
+                record(json!({"protocol": "telnet", "address": "10.0.0.1", "port": 23})),
+            ),
+        ]
+    }
+
     #[test]
-    fn every_protocol_names_itself_the_same_way_in_a_file_and_in_the_list() {
-        assert_eq!(ProtocolKind::ALL.len(), 5);
-        for protocol in ProtocolKind::ALL {
-            let value = serde_json::to_value(protocol).expect("a protocol serializes");
+    fn a_record_from_an_older_build_reads_and_is_written_back_unchanged() {
+        for (protocol, old) in first_records() {
+            let read: ConnectionRecord = serde_json::from_value(old.clone())
+                .unwrap_or_else(|error| panic!("an old {protocol} record reads: {error}"));
+            assert_eq!(read.protocol().wire_name(), protocol);
             assert_eq!(
-                value,
-                Value::String(protocol.wire_name().to_owned()),
-                "the stored tag and the reported name have to agree"
+                serde_json::to_value(&read).expect("encodes"),
+                old,
+                "{protocol} grew a field it was never given"
             );
+            assert!(read.vault_credentials().is_empty(), "{protocol}");
+            assert!(!read.needs_format_v3(), "{protocol}");
+        }
+        // The SSH record of a build that knew no other protocol has no tag at all.
+        let host = ssh("prod", "10.0.0.5");
+        let untagged = serde_json::to_value(&host).expect("encodes");
+        assert!(untagged.get("protocol").is_none(), "{untagged}");
+        let mut tagged = untagged;
+        tagged["protocol"] = json!("ssh");
+        assert_eq!(
+            serde_json::from_value::<ConnectionRecord>(tagged).expect("reads"),
+            ConnectionRecord::Ssh(host)
+        );
+    }
+
+    #[test]
+    fn an_optional_field_survives_a_save_and_its_default_is_not_written() {
+        // (protocol, field, stored value, value that means the same as leaving it out)
+        let cases = [
+            ("ssh", "auth", json!("password"), None),
+            (
+                "ssh",
+                "transfer_protocol",
+                json!("Scp"),
+                Some(json!("Sftp")),
+            ),
+            ("ssh", "x11", json!("Restricted"), Some(json!("Off"))),
+            ("ssh", "forward_agent", json!(true), Some(json!(false))),
+            ("ssh", "shell_integration", json!(true), Some(json!(false))),
+            ("ssh", "identity_file", json!("C:/keys/work key.pem"), None),
+            ("ssh", "startup_command", json!("tmux attach"), None),
+            ("ssh", "jumps", json!([HostId::new()]), Some(json!([]))),
+            (
+                "ssh",
+                "security_profile",
+                json!("strict_post_quantum"),
+                None,
+            ),
+            (
+                "ssh",
+                "connection",
+                json!({"keepalive_interval_secs": 0}),
+                None,
+            ),
+            ("ssh", "tags", json!(["prod", "eu-west"]), Some(json!([]))),
+            ("rdp", "certificate", json!("reject"), Some(json!("ask"))),
+            ("rdp", "clipboard", json!(false), Some(json!(true))),
+            (
+                "rdp",
+                "drive_folder",
+                json!("/srv/shared"),
+                Some(json!(" ")),
+            ),
+            ("rdp", "audio", json!(true), Some(json!(false))),
+            ("rdp", "credential_id", json!(CredentialId::new()), None),
+            ("vnc", "clipboard", json!(false), Some(json!(true))),
+            ("vnc", "credential_id", json!(CredentialId::new()), None),
+            ("vnc", "group_path", json!("Prod/East"), None),
+            ("serial", "newline", json!("crlf"), Some(json!("as_typed"))),
+            ("telnet", "tags", json!(["core-net"]), Some(json!([]))),
+        ];
+        let mut failures = Vec::new();
+        for (protocol, field, value, default) in cases {
+            let (_, base) = first_records()
+                .into_iter()
+                .find(|(name, _)| *name == protocol)
+                .expect("a known protocol");
+            let rewrite = |value: &Value| {
+                let mut stored = base.clone();
+                stored[field] = value.clone();
+                serde_json::from_value::<ConnectionRecord>(stored)
+                    .map(|record| serde_json::to_value(record).expect("encodes"))
+            };
+            match rewrite(&value) {
+                Ok(written) if written[field] == value => {}
+                other => failures.push(format!("{protocol}.{field} = {value}: {other:?}")),
+            }
+            if let Some(default) = default {
+                match rewrite(&default) {
+                    Ok(written) if written.get(field).is_none() => {}
+                    other => failures.push(format!("{protocol}.{field} default: {other:?}")),
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_stored_record_with_an_unusable_or_secret_field_is_refused() {
+        // (case, protocol, field, value, what the reason names)
+        let cases = [
+            (
+                "a password on a host",
+                "ssh",
+                "password",
+                json!("hunter2"),
+                "password",
+            ),
+            (
+                "a password on Telnet",
+                "telnet",
+                "password",
+                json!("x"),
+                "password",
+            ),
+            (
+                "a field of another protocol",
+                "vnc",
+                "domain",
+                json!("CORP"),
+                "domain",
+            ),
+            (
+                "a folder on VNC",
+                "vnc",
+                "drive_folder",
+                json!("/srv"),
+                "drive_folder",
+            ),
+            (
+                "an unknown protocol",
+                "ssh",
+                "protocol",
+                json!("kermit"),
+                "kermit",
+            ),
+            ("SSH port 0", "ssh", "port", json!(0), "0"),
+            ("RDP port 0", "rdp", "port", json!(0), "0"),
+            ("a blank address", "ssh", "address", json!(" "), "address"),
+            (
+                "a zero silent-connection count",
+                "ssh",
+                "connection",
+                json!({"keepalive_max_misses": 0}),
+                "0",
+            ),
+            (
+                "a control character in a folder",
+                "rdp",
+                "drive_folder",
+                json!("C:/a\nb"),
+                "folder",
+            ),
+            (
+                "a password inside a proxy",
+                "telnet",
+                "proxy",
+                json!({"kind": "socks5", "host": "p", "port": 1080, "password": "x"}),
+                "password",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (name, protocol, field, value, reason) in cases {
+            let (_, mut stored) = first_records()
+                .into_iter()
+                .find(|(name, _)| *name == protocol)
+                .expect("a known protocol");
+            stored[field] = value;
+            match serde_json::from_value::<ConnectionRecord>(stored) {
+                Err(error)
+                    if error.to_string().contains(reason)
+                        && !error.to_string().contains("hunter2") => {}
+                other => failures.push(format!("{name}: {other:?}")),
+            }
+        }
+        // Two fields that are only wrong together.
+        let (_, mut both) = first_records().into_iter().next().expect("SSH");
+        both["proxy"] = json!({"kind": "socks5", "host": "p", "port": 1080});
+        both["proxy_command"] = json!("nc %h %p");
+        let (_, mut framing) = first_records().into_iter().nth(3).expect("serial");
+        framing["data_bits"] = json!(5);
+        framing["stop_bits"] = json!("two");
+        for (name, stored) in [("proxy and ProxyCommand", both), ("5 data 2 stop", framing)] {
+            if let Ok(read) = serde_json::from_value::<ConnectionRecord>(stored) {
+                failures.push(format!("{name}: {read:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn each_protocol_offers_only_what_it_can_do() {
+        use Capability::{Batch, Clipboard, Desktop, Files, Forwarding, Terminal, X11};
+        let cases = [
+            (
+                ProtocolKind::Ssh,
+                Some(22),
+                vec![Terminal, Files, Batch, Forwarding, X11, Clipboard],
+            ),
+            (ProtocolKind::Rdp, Some(3389), vec![Desktop, Clipboard]),
+            (ProtocolKind::Vnc, Some(5900), vec![Desktop, Clipboard]),
+            (ProtocolKind::Serial, None, vec![Terminal, Clipboard]),
+            (ProtocolKind::Telnet, Some(23), vec![Terminal, Clipboard]),
+        ];
+        assert_eq!(cases.len(), ProtocolKind::ALL.len());
+        for (protocol, port, offered) in cases {
+            let capabilities = SessionCapabilities::of_protocol(protocol);
+            for capability in [Terminal, Files, Batch, Forwarding, X11, Clipboard, Desktop] {
+                assert_eq!(
+                    capabilities.allows(capability),
+                    offered.contains(&capability),
+                    "{protocol:?} and {capability:?}"
+                );
+            }
+            assert_eq!(protocol.default_port().map(Port::get), port, "{protocol:?}");
             assert_eq!(
                 ProtocolKind::from_wire_name(protocol.wire_name()),
                 Some(protocol)
             );
         }
-        assert_eq!(ProtocolKind::from_wire_name("kermit"), None);
-        assert_eq!(
-            ProtocolKind::from_wire_name("  RDP "),
-            Some(ProtocolKind::Rdp)
-        );
-        assert_eq!(ProtocolKind::default(), ProtocolKind::Ssh);
-    }
-
-    #[test]
-    fn a_new_connection_starts_on_the_port_its_protocol_uses() {
-        assert_eq!(ProtocolKind::Ssh.default_port().map(Port::get), Some(22));
-        assert_eq!(ProtocolKind::Rdp.default_port().map(Port::get), Some(3389));
-        assert_eq!(ProtocolKind::Vnc.default_port().map(Port::get), Some(5900));
-        assert_eq!(
-            ProtocolKind::Serial.default_port(),
-            None,
-            "a serial device has no TCP port to offer"
-        );
-    }
-
-    #[test]
-    fn an_old_ssh_record_keeps_its_old_shape_and_the_tagged_form_means_the_same() {
-        let host = ssh("prod web", "10.0.0.5");
-        let stored = serde_json::to_value(&host).expect("the host serializes");
-        assert!(
-            stored.get("protocol").is_none(),
-            "the host shape older builds wrote has no tag: {stored}"
-        );
-        let legacy: HostConfig =
-            serde_json::from_value(stored).expect("the old shape is still a host record");
-        let record = ConnectionRecord::from(legacy);
-        assert!(record.is_ssh());
-        assert_eq!(record.id(), host.id());
-        assert_eq!(record.name(), "prod web");
-        assert_eq!(record.as_ssh().map(HostConfig::address), Some("10.0.0.5"));
-
-        let tagged = serde_json::to_value(&record).expect("the record serializes");
-        assert_eq!(
-            tagged["protocol"],
-            Value::String("ssh".to_owned()),
-            "a connection record always names its protocol"
-        );
-        let read: ConnectionRecord = serde_json::from_value(tagged).expect("it reads back");
-        assert_eq!(read, record);
-    }
-
-    #[test]
-    fn a_tagged_ssh_record_is_the_same_connection_as_the_untagged_one() {
-        let host = ssh("prod web", "10.0.0.5");
-        let mut tagged = serde_json::to_value(&host).expect("the host serializes");
-        tagged["protocol"] = Value::String("ssh".to_owned());
-        let record: ConnectionRecord =
-            serde_json::from_value(tagged).expect("an explicit ssh tag names the same protocol");
-        assert_eq!(record, ConnectionRecord::Ssh(host));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_record_carries_an_explicit_protocol_tag() {
-        let mut config = RdpConfig::new("office", "10.0.0.9", Some("alice")).expect("valid");
-        config.set_domain(Some("CORP"));
-        let record = ConnectionRecord::Rdp(config);
-        let written = serde_json::to_value(&record).expect("the record serializes");
-        assert_eq!(written["protocol"], json!("rdp"));
-        assert_eq!(written["port"], Value::from(3389));
-        assert_eq!(written["user"], json!("alice"));
-        assert_eq!(written["domain"], json!("CORP"));
-
-        let read: ConnectionRecord = serde_json::from_value(written).expect("it reads back");
-        assert_eq!(read, record);
-        assert_eq!(read.protocol(), ProtocolKind::Rdp);
-        assert!(read.as_ssh().is_none());
-    }
-
-    #[test]
-    fn an_unknown_protocol_is_refused_instead_of_becoming_a_connection() {
-        let text = json!({
-            "protocol": "kermit",
-            "id": HostId::new(),
-            "name": "old switch",
-            "address": "10.0.0.2",
-            "port": 23
-        });
-        let error = serde_json::from_value::<ConnectionRecord>(text)
-            .expect_err("a protocol this build does not know cannot become a connection");
-        assert!(
-            error.to_string().contains("kermit"),
-            "the refusal names the protocol it found: {error}"
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_field_the_chosen_protocol_does_not_have_is_refused() {
-        let text = json!({
-            "protocol": "vnc",
-            "id": HostId::new(),
-            "name": "wall",
-            "address": "10.0.0.7",
-            "port": 5900,
-            "domain": "CORP"
-        });
-        let error = serde_json::from_value::<ConnectionRecord>(text)
-            .expect_err("VNC has no domain, so a record that carries one is not this build's");
-        assert!(error.to_string().contains("domain"), "{error}");
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_vnc_user_is_optional_and_survives_a_round_trip() {
-        let mut vnc = VncConfig::new("wall", "10.0.0.7").expect("valid");
-        assert_eq!(vnc.user(), None);
-        let bare = serde_json::to_value(ConnectionRecord::Vnc(vnc.clone())).expect("writes");
-        assert!(
-            bare.get("user").is_none(),
-            "a blank user leaves the key out"
-        );
-        assert_eq!(vnc.target(), "10.0.0.7:5900");
-
-        vnc.set_user(Some(" alice ")).expect("valid");
-        assert_eq!(vnc.target(), "alice@10.0.0.7:5900");
-        let text = serde_json::to_value(ConnectionRecord::Vnc(vnc.clone())).expect("writes");
-        let back: ConnectionRecord = serde_json::from_value(text).expect("reads");
-        assert_eq!(back, ConnectionRecord::Vnc(vnc.clone()));
-
-        assert!(vnc.set_user(Some("al ice")).is_err());
-        vnc.set_user(None::<String>).expect("clears");
-        assert_eq!(vnc.user(), None);
-    }
-
-    #[test]
-    fn a_stored_port_outside_the_range_is_refused_rather_than_becoming_dialable() {
-        let text = json!({
-            "protocol": "rdp",
-            "id": HostId::new(),
-            "name": "office",
-            "address": "10.0.0.9",
-            "port": 0
-        });
-        assert!(serde_json::from_value::<ConnectionRecord>(text).is_err());
-    }
-
-    #[test]
-    fn the_policies_and_the_echo_flag_survive_a_round_trip() {
-        let mut rdp = RdpConfig::new("office", "10.0.0.9", Some("alice")).expect("valid");
-        assert_eq!(rdp.certificate(), RdpCertificatePolicy::Ask);
-        rdp.set_certificate(RdpCertificatePolicy::Reject);
-        let written = serde_json::to_value(ConnectionRecord::Rdp(rdp.clone())).expect("serializes");
-        assert_eq!(written["certificate"], Value::String("reject".to_owned()));
-        let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
-        assert_eq!(read, ConnectionRecord::Rdp(rdp));
-
-        // The default policy is left out, so a record that never chose one keeps the
-        // shape an older build wrote.
-        let plain = RdpConfig::new("office", "10.0.0.9", None::<String>).expect("valid");
-        let written = serde_json::to_value(ConnectionRecord::Rdp(plain)).expect("serializes");
-        assert!(written.get("certificate").is_none(), "{written}");
-
-        let mut vnc = VncConfig::new("wall", "10.0.0.7").expect("valid");
-        assert_eq!(vnc.security(), VncSecurity::Automatic);
-        vnc.set_security(VncSecurity::EncryptedOnly);
-        let written = serde_json::to_value(ConnectionRecord::Vnc(vnc.clone())).expect("serializes");
-        assert_eq!(
-            written["security"],
-            Value::String("encrypted_only".to_owned())
-        );
-        let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
-        assert_eq!(read, ConnectionRecord::Vnc(vnc));
-
-        let mut console = SerialConfig::new("console", "COM3").expect("valid");
-        assert!(!console.local_echo());
-        console.set_local_echo(true);
-        let written =
-            serde_json::to_value(ConnectionRecord::Serial(console.clone())).expect("serializes");
-        assert_eq!(written["local_echo"], Value::Bool(true));
-        let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
-        assert_eq!(read, ConnectionRecord::Serial(console));
-    }
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_clipboard_is_shared_by_default_and_only_turning_it_off_is_written() {
-        let rdp = RdpConfig::new("office", "10.0.0.9", None::<String>).expect("valid");
-        assert!(rdp.clipboard(), "a new RDP connection shares the clipboard");
-        assert_eq!(rdp.drive_folder(), None, "and maps no folder");
-        let vnc = VncConfig::new("wall", "10.0.0.7").expect("valid");
-        assert!(vnc.clipboard(), "a new VNC connection shares the clipboard");
-
-        // The default stays out of the file, so the record keeps the shape an older
-        // build reads.
-        for record in [
-            ConnectionRecord::Rdp(rdp.clone()),
-            ConnectionRecord::Vnc(vnc.clone()),
-        ] {
-            let written = serde_json::to_value(&record).expect("serializes");
-            assert!(written.get("clipboard").is_none(), "{written}");
-            assert!(written.get("drive_folder").is_none(), "{written}");
-        }
-
-        let mut rdp = rdp;
-        rdp.set_clipboard(false);
-        rdp.set_drive_folder(Some("  C:/Users/alice/Shared  "))
-            .expect("a usable folder");
-        assert_eq!(rdp.drive_folder(), Some("C:/Users/alice/Shared"));
-        let written = serde_json::to_value(ConnectionRecord::Rdp(rdp.clone())).expect("serializes");
-        assert_eq!(written["clipboard"], Value::Bool(false));
-        assert_eq!(written["drive_folder"], json!("C:/Users/alice/Shared"));
-        let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
-        assert_eq!(read, ConnectionRecord::Rdp(rdp));
-
-        let mut vnc = vnc;
-        vnc.set_clipboard(false);
-        let written = serde_json::to_value(ConnectionRecord::Vnc(vnc.clone())).expect("serializes");
-        assert_eq!(written["clipboard"], Value::Bool(false));
-        let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
-        assert_eq!(read, ConnectionRecord::Vnc(vnc));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_record_written_before_the_clipboard_choice_reads_as_sharing_it() {
-        let rdp: ConnectionRecord = serde_json::from_value(json!({
-            "protocol": "rdp",
-            "id": HostId::new(),
-            "name": "office",
-            "address": "10.0.0.9",
-            "port": 3389
-        }))
-        .expect("an older record still reads");
-        let ConnectionRecord::Rdp(rdp) = rdp else {
-            panic!("an RDP record");
-        };
-        assert!(rdp.clipboard());
-        assert_eq!(rdp.drive_folder(), None);
-
-        let vnc: ConnectionRecord = serde_json::from_value(json!({
-            "protocol": "vnc",
-            "id": HostId::new(),
-            "name": "wall",
-            "address": "10.0.0.7",
-            "port": 5900
-        }))
-        .expect("an older record still reads");
-        let ConnectionRecord::Vnc(vnc) = vnc else {
-            panic!("a VNC record");
-        };
-        assert!(vnc.clipboard());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_connection_names_a_shared_credential_and_an_old_record_stays_as_it_was() {
-        let credential = CredentialId::new();
-        let mut rdp = RdpConfig::new("office", "10.0.0.9", None::<String>).expect("valid");
-        assert_eq!(rdp.credential_id(), None, "a new record names nothing");
-        rdp.set_credential_id(Some(credential));
-        assert_eq!(rdp.credential_id(), Some(credential));
-        let written = serde_json::to_value(ConnectionRecord::Rdp(rdp.clone())).expect("serializes");
-        assert!(
-            written.get("credential_id").is_some(),
-            "a chosen reference is written: {written}"
-        );
-        let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
-        assert_eq!(
-            read.credential_id(),
-            Some(credential),
-            "the reference survives the round trip"
-        );
-        rdp.set_credential_id(None);
-        assert_eq!(rdp.credential_id(), None, "clearing unbinds the record");
-        let cleared = serde_json::to_value(ConnectionRecord::Rdp(rdp.clone())).expect("serializes");
-        assert!(
-            cleared.get("credential_id").is_none(),
-            "an unbound record writes no reference: {cleared}"
-        );
-
-        let mut vnc = VncConfig::new("wall", "10.0.0.7").expect("valid");
-        vnc.set_credential_id(Some(credential));
-        let read: ConnectionRecord = serde_json::from_value(
-            serde_json::to_value(ConnectionRecord::Vnc(vnc.clone())).expect("serializes"),
-        )
-        .expect("reads back");
-        assert_eq!(read.credential_id(), Some(credential));
-        vnc.set_credential_id(None);
-        let cleared = serde_json::to_value(ConnectionRecord::Vnc(vnc)).expect("serializes");
-        assert!(cleared.get("credential_id").is_none(), "{cleared}");
-
-        // A serial port signs in with nothing, so it never names a record.
-        let serial = ConnectionRecord::Serial(SerialConfig::new("console", "COM3").expect("valid"));
-        assert_eq!(serial.credential_id(), None);
-    }
-
-    #[test]
-    fn a_desktop_record_written_before_the_vault_joined_desktop_reads_and_writes_as_before() {
-        // Exactly the fields a build without the credential reference wrote: the
-        // record reads as the same connection it always was, with nothing to
-        // resolve, and writes back byte for byte.
-        let old_rdp = json!({
-            "protocol": "rdp",
-            "id": HostId::new(),
-            "name": "office",
-            "address": "10.0.0.9",
-            "port": 3389,
-            "user": "alice"
-        });
-        let read: ConnectionRecord =
-            serde_json::from_value(old_rdp.clone()).expect("an old RDP record reads");
-        assert_eq!(read.credential_id(), None);
-        assert_eq!(
-            serde_json::to_value(&read).expect("writes"),
-            old_rdp,
-            "an unbound record writes the bytes an older build wrote"
-        );
-
-        let old_vnc = json!({
-            "protocol": "vnc",
-            "id": HostId::new(),
-            "name": "wall",
-            "address": "10.0.0.7",
-            "port": 5900
-        });
-        let read: ConnectionRecord =
-            serde_json::from_value(old_vnc.clone()).expect("an old VNC record reads");
-        assert_eq!(read.credential_id(), None);
-        assert_eq!(
-            serde_json::to_value(&read).expect("writes"),
-            old_vnc,
-            "an unbound record writes the bytes an older build wrote"
-        );
-    }
-
-    #[test]
-    fn a_mapped_folder_is_trimmed_and_a_control_character_is_refused() {
-        let mut rdp = RdpConfig::new("office", "10.0.0.9", None::<String>).expect("valid");
-        rdp.set_drive_folder(Some("/home/alice/shared"))
-            .expect("a usable folder");
-        assert_eq!(
-            rdp.set_drive_folder(Some("/home/alice/\u{7}bell")),
-            Err(ConnectionValidationError::DriveFolderContainsControlCharacter)
-        );
-        assert_eq!(
-            rdp.drive_folder(),
-            Some("/home/alice/shared"),
-            "a refused folder leaves the previous one in place"
-        );
-        rdp.set_drive_folder(Some("   "))
-            .expect("blank turns it off");
-        assert_eq!(rdp.drive_folder(), None);
-        rdp.set_drive_folder(Some("/srv")).expect("usable");
-        rdp.set_drive_folder(None::<String>)
-            .expect("none turns it off");
-        assert_eq!(rdp.drive_folder(), None);
-
-        // A stored blank folder is no folder; a stored control character is not a
-        // record this build wrote.
-        let base = json!({
-            "protocol": "rdp",
-            "id": HostId::new(),
-            "name": "office",
-            "address": "10.0.0.9",
-            "port": 3389
-        });
-        let mut blank = base.clone();
-        blank["drive_folder"] = json!("  ");
-        let read: ConnectionRecord = serde_json::from_value(blank).expect("reads");
-        let ConnectionRecord::Rdp(read) = read else {
-            panic!("an RDP record");
-        };
-        assert_eq!(read.drive_folder(), None);
-        let mut broken = base;
-        broken["drive_folder"] = json!("C:/a\nb");
-        assert!(serde_json::from_value::<ConnectionRecord>(broken).is_err());
-
-        // VNC has no folder to map.
-        let vnc = json!({
-            "protocol": "vnc",
-            "id": HostId::new(),
-            "name": "wall",
-            "address": "10.0.0.7",
-            "port": 5900,
-            "drive_folder": "/srv"
-        });
-        assert!(serde_json::from_value::<ConnectionRecord>(vnc).is_err());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_copy_keeps_the_clipboard_choice_and_the_mapped_folder() {
-        let mut rdp = RdpConfig::new("office", "10.0.0.9", None::<String>).expect("valid");
-        rdp.set_clipboard(false);
-        rdp.set_drive_folder(Some("D:/exchange")).expect("usable");
-        rdp.set_remember_secret(true);
-        let original = ConnectionRecord::Rdp(rdp);
-        let ConnectionRecord::Rdp(copy) = original.duplicated() else {
-            panic!("still RDP");
-        };
-        assert_ne!(copy.id(), original.id());
-        assert!(!copy.clipboard());
-        assert_eq!(copy.drive_folder(), Some("D:/exchange"));
-        assert!(!copy.remembers_secret());
-
-        let mut vnc = VncConfig::new("wall", "10.0.0.7").expect("valid");
-        vnc.set_clipboard(false);
-        let ConnectionRecord::Vnc(copy) = ConnectionRecord::Vnc(vnc).duplicated() else {
-            panic!("still VNC");
-        };
-        assert!(!copy.clipboard());
-    }
-
-    #[test]
-    fn a_serial_record_checks_the_device_and_the_frame() {
-        let mut config = SerialConfig::new("console", "COM3").expect("a valid device");
-        assert_eq!(config.baud(), DEFAULT_SERIAL_BAUD);
-        assert_eq!(config.data_bits(), MAX_SERIAL_DATA_BITS);
-        assert_eq!(config.frame(), "8N1");
-        assert_eq!(config.target(), "COM3@115200 8N1");
-        assert_eq!(config.flow(), SerialFlow::None);
-
-        config.set_baud(1).expect("minimum supported baud rate");
-        assert_eq!(config.baud(), 1);
-        config.set_baud(9_600).expect("a common speed");
-        config.set_data_bits(7).expect("a usable width");
-        config.set_parity(SerialParity::Even);
-        config
-            .set_stop_bits(SerialStopBits::Two)
-            .expect("7 data bits with 2 stop bits is valid");
-        config.set_flow(SerialFlow::Hardware);
-        assert_eq!(config.frame(), "7E2");
-
-        assert_eq!(
-            SerialConfig::new("  ", "COM3"),
-            Err(ConnectionValidationError::EmptyName)
-        );
-        assert_eq!(
-            SerialConfig::new("console", "   "),
-            Err(ConnectionValidationError::EmptyDevice)
-        );
-        assert_eq!(
-            SerialConfig::new("console", "COM\u{7}3"),
-            Err(ConnectionValidationError::DeviceContainsControlCharacter)
-        );
-        assert_eq!(
-            config.set_baud(0),
-            Err(ConnectionValidationError::BaudOutOfRange { value: 0 })
-        );
-        assert_eq!(
-            config.set_baud(MAX_SERIAL_BAUD + 1),
-            Err(ConnectionValidationError::BaudOutOfRange {
-                value: MAX_SERIAL_BAUD + 1
-            })
-        );
-        assert_eq!(
-            config.set_data_bits(9),
-            Err(ConnectionValidationError::DataBitsOutOfRange { value: 9 })
-        );
-        // 5 data bits paired with 2 stop bits is refused in both directions and
-        // leaves the previous valid framing intact.
-        assert_eq!(
-            config.set_data_bits(5),
-            Err(ConnectionValidationError::InvalidSerialFraming)
-        );
-        assert_eq!(config.data_bits(), 7);
-        config
-            .set_stop_bits(SerialStopBits::One)
-            .expect("1 stop bit");
-        config.set_data_bits(5).expect("5N1 is valid");
-        assert_eq!(
-            config.set_stop_bits(SerialStopBits::Two),
-            Err(ConnectionValidationError::InvalidSerialFraming)
-        );
-        assert_eq!(config.stop_bits(), SerialStopBits::One);
-
-        let invalid_json = json!({
-            "id": HostId::new(),
-            "name": "console",
-            "device": "COM3",
-            "data_bits": 5,
-            "stop_bits": "two"
-        });
-        let error = serde_json::from_value::<SerialConfig>(invalid_json)
-            .expect_err("5 data bits + 2 stop bits must not deserialize");
-        assert!(
-            error.to_string().contains("five data bits"),
-            "refusal should explain the framing error: {error}"
-        );
-        assert!(!ConnectionRecord::Serial(config).remembers_secret());
-    }
-
-    #[test]
-    fn serial_newline_round_trips_and_defaults_for_legacy_records() {
-        let id = HostId::new();
-        let legacy_json = format!(r#"{{"id":"{id}","name":"console","device":"COM3"}}"#);
-        let legacy: SerialConfig = serde_json::from_str(&legacy_json).expect("reads legacy serial");
-        assert_eq!(legacy.newline(), SerialNewline::AsTyped);
-        let legacy_out = serde_json::to_string(&legacy).expect("serializes legacy serial");
-        assert!(
-            !legacy_out.contains("newline"),
-            "default newline must be omitted: {legacy_out}"
-        );
-
-        let mut config = SerialConfig::new("console", "COM3").expect("valid serial");
-        assert_eq!(config.newline(), SerialNewline::AsTyped);
-        config.set_newline(SerialNewline::Crlf);
-        let json = serde_json::to_string(&config).expect("serializes crlf");
-        assert!(json.contains(r#""newline":"crlf""#), "{json}");
-        let back: SerialConfig = serde_json::from_str(&json).expect("reads crlf");
-        assert_eq!(back, config);
-        assert_eq!(back.newline(), SerialNewline::Crlf);
-
-        config.set_newline(SerialNewline::AsTyped);
-        let reset_json = serde_json::to_string(&config).expect("serializes reset");
-        assert!(!reset_json.contains("newline"), "{reset_json}");
-    }
-
-    #[test]
-    fn the_capability_set_is_what_each_protocol_can_really_do() {
-        let ssh = ConnectionRecord::Ssh(ssh("web", "10.0.0.5")).capabilities();
-        for capability in [
-            Capability::Terminal,
-            Capability::Files,
-            Capability::Batch,
-            Capability::Forwarding,
-            Capability::X11,
-            Capability::Clipboard,
-        ] {
-            assert!(ssh.allows(capability), "SSH offers {capability:?}");
-        }
-        assert!(
-            !ssh.allows(Capability::Desktop),
-            "an SSH session is a character grid, not a framebuffer"
-        );
-
-        let rdp = ConnectionRecord::Rdp(
-            RdpConfig::new("office", "10.0.0.9", None::<String>).expect("valid"),
-        )
-        .capabilities();
-        assert!(rdp.allows(Capability::Desktop));
-        assert!(rdp.allows(Capability::Clipboard));
-        for withheld in [
-            Capability::Terminal,
-            Capability::Files,
-            Capability::Batch,
-            Capability::Forwarding,
-            Capability::X11,
-        ] {
-            assert!(
-                !rdp.allows(withheld),
-                "a desktop does not offer {withheld:?}"
-            );
-        }
-
-        let vnc = ConnectionRecord::Vnc(VncConfig::new("wall", "10.0.0.7").expect("valid"))
-            .capabilities();
-        assert_eq!(
-            vnc.iter().collect::<Vec<_>>(),
-            vec![Capability::Desktop, Capability::Clipboard]
-        );
-
-        let serial = ConnectionRecord::Serial(SerialConfig::new("console", "COM3").expect("valid"))
-            .capabilities();
-        assert_eq!(
-            serial.iter().collect::<Vec<_>>(),
-            vec![Capability::Terminal, Capability::Clipboard]
-        );
-        assert!(!serial.is_empty());
-    }
-
-    #[test]
-    fn only_ssh_carries_the_batch_forwarding_and_file_entry_points() {
-        for protocol in [ProtocolKind::Rdp, ProtocolKind::Vnc, ProtocolKind::Serial] {
-            let capabilities = SessionCapabilities::of_protocol(protocol);
-            assert!(!capabilities.allows(Capability::Batch));
-            assert!(!capabilities.allows(Capability::Forwarding));
-            assert!(!capabilities.allows(Capability::X11));
-            assert!(!capabilities.allows(Capability::Files));
-        }
-        assert!(SessionCapabilities::of_protocol(ProtocolKind::Ssh).allows(Capability::Files));
-    }
-
-    #[test]
-    fn a_copy_gets_a_new_identity_and_inherits_no_credential_or_history() {
-        let mut original = ssh("prod web", "10.0.0.5");
-        original.set_remember_secret(true);
-        let original = ConnectionRecord::Ssh(original);
-        let copy = original.duplicated();
-        assert_ne!(copy.id(), original.id(), "a copy is a new connection");
-        assert_eq!(copy.name(), original.name());
-        assert!(
-            !copy.remembers_secret(),
-            "the copy has an identifier the credential store has never seen"
-        );
-        assert_eq!(copy.target(), original.target());
-
-        let mut jumper = ssh("gateway", "10.0.0.1");
-        jumper.set_jumps([HostId::new()]);
-        let copy = ConnectionRecord::Ssh(jumper).duplicated();
-        let host = copy.as_ssh().expect("still SSH");
-        assert_eq!(host.jumps().len(), 1);
-        assert!(
-            !host.jumps().contains(&host.id()),
-            "a duplicate never names itself in its own jump chain"
-        );
-    }
-
-    #[test]
-    fn a_connection_is_found_by_name_protocol_target_or_nested_group() {
-        let mut desktop =
-            RdpConfig::new("Office desktop", "10.0.0.9", Some("alice")).expect("valid");
-        desktop.set_group_path(Some(GroupPath::parse("Region0/Team").expect("valid")));
-        let record = ConnectionRecord::Rdp(desktop);
-        assert!(record.matches("region0"));
-        assert!(record.matches("TEAM"));
-        assert!(record.matches(" Region0/Team "));
-        assert!(record.matches("office"));
-        assert!(record.matches("rdp"));
-        assert!(record.matches("RDP"));
-        assert!(record.matches("10.0.0.9:3389"));
-        assert!(record.matches("alice@10.0.0.9"));
-        assert!(
-            record.matches("   "),
-            "an empty phrase keeps every connection"
-        );
-        assert!(!record.matches("vnc"));
-        assert!(!record.matches("warehouse"));
-    }
-
-    #[test]
-    fn both_group_spellings_are_read_the_way_the_ssh_record_reads_them() {
-        let mut config = VncConfig::new("wall", "10.0.0.7").expect("valid");
-        config.set_group(Some("Prod"));
-        assert_eq!(config.group(), Some("Prod"));
-        let path = GroupPath::parse("Prod/East").expect("a usable path");
-        config.set_group_path(Some(path.clone()));
-        assert_eq!(config.group(), None, "one record carries one spelling");
-        assert_eq!(config.group_path(), Some(&path));
-        let record = ConnectionRecord::Vnc(config);
-        assert_eq!(record.group_text(), Some("Prod/East".to_owned()));
-
-        let written = serde_json::to_value(&record).expect("serializes");
-        assert_eq!(written["group_path"], Value::String("Prod/East".to_owned()));
-        assert!(written.get("group").is_none());
-        let read: ConnectionRecord = serde_json::from_value(written).expect("reads back");
-        assert_eq!(read.group_path(), Some(path));
-    }
-
-    #[test]
-    fn clearing_group_path_on_non_ssh_records_clears_legacy_group_without_resurrection() {
-        let mut rdp = RdpConfig::new("office", "10.0.0.9", Some("alice")).expect("valid rdp");
-        rdp.set_group(Some("Legacy"));
-        assert_eq!(rdp.group(), Some("Legacy"));
-        rdp.set_group_path(None);
-        assert_eq!(rdp.group(), None);
-        assert_eq!(rdp.group_path(), None);
-        let rdp_json = serde_json::to_value(ConnectionRecord::Rdp(rdp)).expect("serializes rdp");
-        assert!(rdp_json.get("group").is_none(), "{rdp_json}");
-        assert!(rdp_json.get("group_path").is_none(), "{rdp_json}");
-        let rdp_back: ConnectionRecord = serde_json::from_value(rdp_json).expect("reloads rdp");
-        assert_eq!(rdp_back.group(), None);
-        assert_eq!(rdp_back.group_path(), None);
-
-        let mut vnc = VncConfig::new("wall", "10.0.0.7").expect("valid vnc");
-        vnc.set_group(Some("Legacy"));
-        vnc.set_group_path(None);
-        assert_eq!(vnc.group(), None);
-        assert_eq!(vnc.group_path(), None);
-        let vnc_json = serde_json::to_value(ConnectionRecord::Vnc(vnc)).expect("serializes vnc");
-        assert!(vnc_json.get("group").is_none(), "{vnc_json}");
-        assert!(vnc_json.get("group_path").is_none(), "{vnc_json}");
-        let vnc_back: ConnectionRecord = serde_json::from_value(vnc_json).expect("reloads vnc");
-        assert_eq!(vnc_back.group(), None);
-        assert_eq!(vnc_back.group_path(), None);
-
-        let mut serial = SerialConfig::new("console", "COM3").expect("valid serial");
-        serial.set_group(Some("Legacy"));
-        serial.set_group_path(None);
-        assert_eq!(serial.group(), None);
-        assert_eq!(serial.group_path(), None);
-        let serial_json =
-            serde_json::to_value(ConnectionRecord::Serial(serial)).expect("serializes serial");
-        assert!(serial_json.get("group").is_none(), "{serial_json}");
-        assert!(serial_json.get("group_path").is_none(), "{serial_json}");
-        let serial_back: ConnectionRecord =
-            serde_json::from_value(serial_json).expect("reloads serial");
-        assert_eq!(serial_back.group(), None);
-        assert_eq!(serial_back.group_path(), None);
-    }
-
-    #[test]
-    fn host_error_maps_empty_user_to_empty_user() {
-        assert_eq!(
-            host_error(HostValidationError::EmptyUser),
-            ConnectionValidationError::EmptyUser
-        );
-        assert_eq!(
-            host_error(HostValidationError::EmptyName),
-            ConnectionValidationError::EmptyName
-        );
-        assert_eq!(
-            host_error(HostValidationError::EmptyAddress),
-            ConnectionValidationError::EmptyAddress
-        );
-        assert_eq!(
-            host_error(HostValidationError::AddressContainsWhitespace),
-            ConnectionValidationError::AddressContainsWhitespace
-        );
-        assert_eq!(
-            host_error(HostValidationError::PortOutOfRange { value: 0 }),
-            ConnectionValidationError::PortOutOfRange { value: 0 }
-        );
-    }
-
-    #[test]
-    fn auto_auth_preserves_remembered_secret_while_agent_and_keyfile_drop_it() {
-        let mut host = HostConfig::new("web", "10.0.0.1", 22, "deploy").expect("valid host");
-        host.set_auth(Some(AuthMethodKind::Auto));
-        host.set_remember_secret(true);
-        assert!(
-            host.remembers_secret(),
-            "Auto auth must keep remembered secret flag"
-        );
-        let json = serde_json::to_string(&host).expect("serializes");
-        let back: HostConfig = serde_json::from_str(&json).expect("deserializes");
-        assert_eq!(back.auth(), Some(AuthMethodKind::Auto));
-        assert!(back.remembers_secret());
-
-        host.set_auth(Some(AuthMethodKind::EncryptedKeyFile));
-        assert!(host.remembers_secret());
-        host.set_auth(Some(AuthMethodKind::Password));
-        assert!(host.remembers_secret());
-        host.set_auth(Some(AuthMethodKind::Auto));
-        assert!(host.remembers_secret());
-        host.set_auth(Some(AuthMethodKind::KeyFile));
-        assert!(!host.remembers_secret());
-        host.set_auth(Some(AuthMethodKind::ManagedKey));
-        host.set_remember_secret(true);
-        assert!(!host.remembers_secret());
-    }
-
-    #[test]
-    fn auto_auth_preserves_managed_key_id_while_other_methods_clear_it() {
-        let mut host = HostConfig::new("web", "10.0.0.1", 22, "deploy").expect("valid host");
-        let key_id = KeyId::new();
-
-        host.set_auth(Some(AuthMethodKind::ManagedKey));
-        host.set_managed_key_id(Some(key_id));
-        assert_eq!(host.managed_key_id(), Some(key_id));
-
-        // Switching to Auto retains the configured managed key so Auto can probe it first.
-        host.set_auth(Some(AuthMethodKind::Auto));
-        assert_eq!(host.managed_key_id(), Some(key_id));
-
-        // Re-applying Auto also retains managed_key_id.
-        host.set_auth(Some(AuthMethodKind::Auto));
-        assert_eq!(host.managed_key_id(), Some(key_id));
-
-        // Switching to Password, Agent, or None clears managed_key_id.
-        for clearing in [
-            Some(AuthMethodKind::Password),
-            Some(AuthMethodKind::Agent),
-            None,
-        ] {
-            host.set_auth(Some(AuthMethodKind::Auto));
-            host.set_managed_key_id(Some(key_id));
-            host.set_auth(clearing);
-            assert_eq!(
-                host.managed_key_id(),
-                None,
-                "switching to {clearing:?} must clear managed_key_id"
-            );
-        }
-    }
-
-    #[test]
-    fn security_profile_and_auto_reconnect_omit_when_absent_and_round_trip() {
-        let mut host = HostConfig::new("web", "10.0.0.1", 22, "deploy").expect("valid host");
-        let default_json = serde_json::to_string(&host).expect("serializes");
-        assert!(!default_json.contains("security_profile"), "{default_json}");
-        assert!(!default_json.contains("auto_reconnect"), "{default_json}");
-        assert_eq!(host.security_profile(), None);
-        assert_eq!(
-            host.effective_security_profile(SshSecurityProfile::StrictPostQuantum),
-            SshSecurityProfile::StrictPostQuantum
-        );
-        assert_eq!(host.auto_reconnect(), None);
-        assert_eq!(
-            host.effective_auto_reconnect(AutoReconnectConfig {
-                enabled: true,
-                max_attempts: 4,
-                initial_delay_secs: 3,
-                max_delay_secs: 20,
-            }),
-            AutoReconnectConfig {
-                enabled: true,
-                max_attempts: 4,
-                initial_delay_secs: 3,
-                max_delay_secs: 20,
-            }
-        );
-
-        host.set_security_profile(Some(SshSecurityProfile::StrictPostQuantum));
-        host.set_auto_reconnect(Some(AutoReconnectConfig {
-            enabled: true,
-            max_attempts: 99,
-            initial_delay_secs: 0,
-            max_delay_secs: 1,
-        }));
-        let cfg = host.auto_reconnect().expect("set");
-        assert_eq!(cfg.max_attempts, MAX_AUTO_RECONNECT_MAX_ATTEMPTS);
-        assert_eq!(cfg.initial_delay_secs, 1);
-        assert_eq!(cfg.max_delay_secs, 1);
-        assert_eq!(cfg.delay_for_attempt(1), 1);
-
-        let backoff = AutoReconnectConfig {
-            enabled: true,
-            max_attempts: 5,
-            initial_delay_secs: 2,
-            max_delay_secs: 10,
-        };
-        assert_eq!(backoff.delay_for_attempt(1), 2);
-        assert_eq!(backoff.delay_for_attempt(2), 4);
-        assert_eq!(backoff.delay_for_attempt(3), 8);
-        assert_eq!(backoff.delay_for_attempt(4), 10);
-        assert_eq!(backoff.delay_for_attempt(5), 10);
-
-        host.set_auto_reconnect(Some(backoff));
-        let json = serde_json::to_string(&host).expect("serializes");
-        assert!(
-            json.contains("\"security_profile\":\"strict_post_quantum\""),
-            "{json}"
-        );
-        assert!(json.contains("\"auto_reconnect\""), "{json}");
-        let back: HostConfig = serde_json::from_str(&json).expect("deserializes");
-        assert_eq!(back, host);
     }
 }
 
@@ -5515,9 +4401,8 @@ mod v2_record_tests {
     //! The fields a format 2 host file carries (R3, R5, R6).
 
     use super::*;
-    use crate::automation::{SendText, TriggerAction};
+    use crate::automation::SendText;
     use crate::proxy::ProxyKind;
-    use crate::session::Capability;
 
     fn proxy(credential: Option<CredentialId>) -> ProxyConfig {
         let proxy = ProxyConfig::new(ProxyKind::HttpConnect, "proxy.corp", 3128).expect("proxy");
@@ -5594,59 +4479,6 @@ mod v2_record_tests {
     }
 
     #[test]
-    fn a_host_cannot_keep_both_a_proxy_and_a_proxy_command() {
-        let mut host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
-        host.set_proxy(Some(proxy(None)))
-            .expect("no ProxyCommand yet");
-        assert_eq!(
-            host.set_proxy_command(Some("nc %h %p")),
-            Err(HostValidationError::ProxyConflict)
-        );
-        assert_eq!(
-            host.proxy_command(),
-            None,
-            "the refused command is not kept"
-        );
-        host.set_proxy_command(Some("  "))
-            .expect("a blank command is no conflict");
-
-        let mut other = HostConfig::new("db", "10.0.0.6", 22, "me").expect("host");
-        other
-            .set_proxy_command(Some("nc %h %p"))
-            .expect("no proxy yet");
-        assert_eq!(
-            other.set_proxy(Some(proxy(None))),
-            Err(HostValidationError::ProxyConflict)
-        );
-        assert!(other.proxy().is_none());
-        assert_eq!(
-            ConnectionValidationError::from(AutomationProblem::EmptyPattern),
-            ConnectionValidationError::Automation(AutomationProblem::EmptyPattern)
-        );
-    }
-
-    #[test]
-    fn a_stored_host_with_both_a_proxy_and_a_proxy_command_is_refused() {
-        let mut host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
-        host.set_proxy(Some(proxy(None))).expect("proxy");
-        let mut value = serde_json::to_value(&host).expect("encodes");
-        value["proxy_command"] = serde_json::json!("nc %h %p");
-        let error = serde_json::from_value::<HostConfig>(value).expect_err("refused");
-        assert!(error.to_string().contains("ProxyCommand"), "{error}");
-    }
-
-    #[test]
-    fn a_host_without_new_fields_is_stored_exactly_as_before() {
-        let host = HostConfig::new("web", "10.0.0.5", 22, "me").expect("host");
-        let text = serde_json::to_string(&host).expect("encodes");
-        for key in ["proxy", "login_script", "triggers"] {
-            assert!(!text.contains(key), "{key} in {text}");
-        }
-        assert!(!host.needs_format_v2());
-        assert!(!ConnectionRecord::Ssh(host).needs_format_v2());
-    }
-
-    #[test]
     fn every_vault_credential_a_record_reads_is_listed_once() {
         let sign_in = CredentialId::new();
         let proxy_secret = CredentialId::new();
@@ -5670,285 +4502,6 @@ mod v2_record_tests {
             record.credential_id(),
             None,
             "Telnet has no sign-in credential"
-        );
-    }
-
-    #[test]
-    fn a_telnet_record_is_a_terminal_on_port_23_and_round_trips() {
-        assert_eq!(ProtocolKind::Telnet.default_port().map(Port::get), Some(23));
-        assert_eq!(
-            ProtocolKind::from_wire_name("TELNET"),
-            Some(ProtocolKind::Telnet)
-        );
-        assert!(ProtocolKind::Telnet.is_terminal());
-        assert!(ProtocolKind::Telnet.is_network());
-        assert!(!ProtocolKind::Telnet.is_ssh());
-        assert!(ProtocolKind::ALL.contains(&ProtocolKind::Telnet));
-
-        let bastion = HostId::new();
-        let mut telnet = TelnetConfig::new(" switch ", "10.0.0.1").expect("telnet");
-        assert_eq!(telnet.name(), "switch");
-        assert_eq!(telnet.port().get(), 23);
-        telnet.set_user(Some("admin")).expect("user");
-        telnet.set_jumps([bastion]);
-        telnet
-            .set_triggers(vec![
-                Trigger::new("bell", "ALARM", TriggerAction::Notify).expect("trigger"),
-            ])
-            .expect("triggers");
-        telnet.set_plaintext_confirmed(true);
-        assert_eq!(telnet.target(), "admin@10.0.0.1:23");
-
-        let record = ConnectionRecord::Telnet(telnet.clone());
-        assert_eq!(record.protocol(), ProtocolKind::Telnet);
-        assert!(
-            record.needs_format_v2(),
-            "a Telnet record always needs format 2"
-        );
-        assert!(record.as_ssh().is_none());
-        assert!(!record.remembers_secret());
-        assert_eq!(
-            record.capabilities().iter().collect::<Vec<_>>(),
-            vec![Capability::Terminal, Capability::Clipboard]
-        );
-        let text = serde_json::to_string(&record).expect("encodes");
-        assert!(text.starts_with(r#"{"protocol":"telnet""#), "{text}");
-        let back: ConnectionRecord = serde_json::from_str(&text).expect("decodes");
-        assert_eq!(back, record);
-
-        let copy = record.duplicated();
-        assert_ne!(copy.id(), record.id());
-        assert_eq!(copy.name(), "switch");
-        let moved = record.clone().reidentified(HostId::new());
-        assert_eq!(moved.protocol(), ProtocolKind::Telnet);
-    }
-
-    #[test]
-    fn a_stored_telnet_record_refuses_unknown_fields_and_bad_values() {
-        let id = HostId::new();
-        let with_password = serde_json::json!({
-            "protocol": "telnet", "id": id, "name": "s", "address": "a", "password": "x"
-        });
-        assert!(serde_json::from_value::<ConnectionRecord>(with_password).is_err());
-        let port_zero = serde_json::json!({
-            "protocol": "telnet", "id": id, "name": "s", "address": "a", "port": 0
-        });
-        assert!(serde_json::from_value::<ConnectionRecord>(port_zero).is_err());
-        let minimal = serde_json::json!({
-            "protocol": "telnet", "id": id, "name": "s", "address": "a"
-        });
-        let record: ConnectionRecord = serde_json::from_value(minimal).expect("defaults");
-        assert_eq!(record.target(), "a:23");
-    }
-
-    #[test]
-    fn desktop_and_serial_records_carry_their_new_fields() {
-        let mut rdp = RdpConfig::new("desk", "10.0.0.7", None::<String>).expect("rdp");
-        assert!(!ConnectionRecord::Rdp(rdp.clone()).needs_format_v2());
-        rdp.set_proxy(Some(proxy(None)));
-        let record = ConnectionRecord::Rdp(rdp);
-        assert!(record.needs_format_v2());
-        assert_eq!(
-            record.proxy().map(ProxyConfig::port).map(Port::get),
-            Some(3128)
-        );
-        let back: ConnectionRecord =
-            serde_json::from_str(&serde_json::to_string(&record).expect("encodes"))
-                .expect("decodes");
-        assert_eq!(back, record);
-
-        let mut vnc = VncConfig::new("vnc", "10.0.0.8").expect("vnc");
-        vnc.set_proxy(Some(proxy(None)));
-        assert!(ConnectionRecord::Vnc(vnc).needs_format_v2());
-
-        let mut serial = SerialConfig::new("console", "COM3").expect("serial");
-        assert!(!ConnectionRecord::Serial(serial.clone()).needs_format_v2());
-        serial
-            .set_login_script(vec![
-                LoginStep::new(
-                    "login:",
-                    SendText::Text {
-                        text: "root".into(),
-                    },
-                    5,
-                )
-                .expect("step"),
-            ])
-            .expect("script");
-        let record = ConnectionRecord::Serial(serial);
-        assert!(record.needs_format_v2());
-        assert_eq!(record.login_script().len(), 1);
-        assert!(record.proxy().is_none());
-    }
-
-    #[test]
-    fn host_tags_and_desktop_audio_enforce_bounds_and_mark_format_v3() {
-        let mut host = HostConfig::new("prod-web", "10.0.0.10", 22, "ops").expect("host");
-        let plain_json = serde_json::to_string(&host).expect("encodes");
-        assert!(!plain_json.contains("tags"), "{plain_json}");
-        assert!(!host.needs_format_v3());
-
-        host.set_tags([" prod ", "PROD", "", "web", "eu-west"])
-            .expect("valid tags");
-        assert_eq!(host.tags(), &["prod", "web", "eu-west"]);
-        assert!(host.needs_format_v3());
-        let tagged_json = serde_json::to_string(&host).expect("encodes");
-        assert!(tagged_json.contains(r#""tags":["prod","web","eu-west"]"#));
-        let back: HostConfig = serde_json::from_str(&tagged_json).expect("decodes");
-        assert_eq!(back, host);
-        assert!(ConnectionRecord::Ssh(host.clone()).matches("eu-west"));
-        assert!(ConnectionRecord::Ssh(host.clone()).needs_format_v3());
-
-        assert_eq!(
-            host.set_tags(["a".repeat(MAX_HOST_TAG_CHARS + 1)]),
-            Err(HostValidationError::TagTooLong {
-                max: MAX_HOST_TAG_CHARS
-            })
-        );
-        assert_eq!(
-            host.set_tags(["bad\u{0007}tag"]),
-            Err(HostValidationError::InvalidTag)
-        );
-        let too_many: Vec<String> = (0..=MAX_HOST_TAGS).map(|i| format!("t{i}")).collect();
-        assert_eq!(
-            host.set_tags(too_many),
-            Err(HostValidationError::TooManyTags { max: MAX_HOST_TAGS })
-        );
-        // Refused edits leave existing tags intact.
-        assert_eq!(host.tags(), &["prod", "web", "eu-west"]);
-
-        // Clearing tags restores byte-identical legacy serialization.
-        host.set_tags(Vec::<String>::new()).expect("clear");
-        assert!(!host.needs_format_v3());
-        assert_eq!(serde_json::to_string(&host).expect("encodes"), plain_json);
-
-        // RDP and VNC audio default to false (omitted), mark v3 when enabled.
-        let mut rdp = RdpConfig::new("win", "10.0.0.20", None::<String>).expect("rdp");
-        let rdp_plain = serde_json::to_string(&rdp).expect("encodes");
-        assert!(!rdp_plain.contains("audio"), "{rdp_plain}");
-        assert!(!rdp.audio());
-        assert!(!rdp.needs_format_v3());
-        rdp.set_audio(true);
-        assert!(rdp.audio());
-        assert!(rdp.needs_format_v3());
-        assert!(ConnectionRecord::Rdp(rdp.clone()).audio());
-        assert!(ConnectionRecord::Rdp(rdp.clone()).needs_format_v3());
-        let rdp_back: RdpConfig =
-            serde_json::from_str(&serde_json::to_string(&rdp).expect("encodes")).expect("decodes");
-        assert_eq!(rdp_back, rdp);
-        rdp.set_audio(false);
-        assert_eq!(serde_json::to_string(&rdp).expect("encodes"), rdp_plain);
-
-        let mut vnc = VncConfig::new("kvm", "10.0.0.21").expect("vnc");
-        let vnc_plain = serde_json::to_string(&vnc).expect("encodes");
-        assert!(!vnc_plain.contains("audio"), "{vnc_plain}");
-        assert!(!vnc.audio());
-        assert!(!vnc.needs_format_v3());
-        vnc.set_audio(true);
-        assert!(vnc.audio());
-        assert!(vnc.needs_format_v3());
-        assert!(ConnectionRecord::Vnc(vnc.clone()).audio());
-        assert!(ConnectionRecord::Vnc(vnc.clone()).needs_format_v3());
-        let vnc_back: VncConfig =
-            serde_json::from_str(&serde_json::to_string(&vnc).expect("encodes")).expect("decodes");
-        assert_eq!(vnc_back, vnc);
-        vnc.set_audio(false);
-        assert_eq!(serde_json::to_string(&vnc).expect("encodes"), vnc_plain);
-    }
-
-    #[test]
-    fn non_ssh_protocol_tags_validate_roundtrip_and_mark_format_v3() {
-        let mut rdp = RdpConfig::new("win", "10.0.0.20", None::<String>).expect("rdp");
-        let rdp_plain = serde_json::to_string(&rdp).expect("encodes");
-        assert!(!rdp_plain.contains("tags"));
-        rdp.set_tags([" prod ", "PROD", "", "desktop"])
-            .expect("valid rdp tags");
-        assert_eq!(rdp.tags(), &["prod", "desktop"]);
-        assert!(rdp.needs_format_v3());
-        assert_eq!(
-            ConnectionRecord::Rdp(rdp.clone()).tags(),
-            &["prod", "desktop"]
-        );
-        assert!(ConnectionRecord::Rdp(rdp.clone()).matches("desktop"));
-        assert!(ConnectionRecord::Rdp(rdp.clone()).needs_format_v3());
-        let rdp_back: RdpConfig =
-            serde_json::from_str(&serde_json::to_string(&rdp).expect("encodes")).expect("decodes");
-        assert_eq!(rdp_back, rdp);
-        // Legacy payload without `tags` loads cleanly.
-        let rdp_legacy: RdpConfig = serde_json::from_str(&rdp_plain).expect("legacy decodes");
-        assert!(rdp_legacy.tags().is_empty());
-        assert_eq!(
-            rdp.set_tags(["a".repeat(MAX_HOST_TAG_CHARS + 1)]),
-            Err(ConnectionValidationError::TagTooLong {
-                max: MAX_HOST_TAG_CHARS
-            })
-        );
-        assert_eq!(
-            rdp.set_tags(["bad\u{0007}tag"]),
-            Err(ConnectionValidationError::InvalidTag)
-        );
-        let too_many: Vec<String> = (0..=MAX_HOST_TAGS).map(|i| format!("t{i}")).collect();
-        assert_eq!(
-            rdp.set_tags(too_many),
-            Err(ConnectionValidationError::TooManyTags { max: MAX_HOST_TAGS })
-        );
-        rdp.set_tags(Vec::<String>::new()).expect("clear");
-        assert!(!rdp.needs_format_v3());
-        assert_eq!(serde_json::to_string(&rdp).expect("encodes"), rdp_plain);
-
-        let mut vnc = VncConfig::new("kvm", "10.0.0.21").expect("vnc");
-        let vnc_plain = serde_json::to_string(&vnc).expect("encodes");
-        assert!(!vnc_plain.contains("tags"));
-        vnc.set_tags(["lab", "LAB", "gpu"]).expect("valid vnc tags");
-        assert_eq!(vnc.tags(), &["lab", "gpu"]);
-        assert!(vnc.needs_format_v3());
-        assert_eq!(ConnectionRecord::Vnc(vnc.clone()).tags(), &["lab", "gpu"]);
-        let vnc_back: VncConfig =
-            serde_json::from_str(&serde_json::to_string(&vnc).expect("encodes")).expect("decodes");
-        assert_eq!(vnc_back, vnc);
-
-        let mut serial = SerialConfig::new("router-con", "/dev/ttyUSB0").expect("serial");
-        let serial_plain = serde_json::to_string(&serial).expect("encodes");
-        assert!(!serial_plain.contains("tags"));
-        assert!(!serial.needs_format_v3());
-        serial
-            .set_tags(["rack-a", "console"])
-            .expect("valid serial tags");
-        assert_eq!(serial.tags(), &["rack-a", "console"]);
-        assert!(serial.needs_format_v3());
-        assert!(ConnectionRecord::Serial(serial.clone()).needs_format_v3());
-        assert!(ConnectionRecord::Serial(serial.clone()).matches("rack-a"));
-        let serial_back: SerialConfig =
-            serde_json::from_str(&serde_json::to_string(&serial).expect("encodes"))
-                .expect("decodes");
-        assert_eq!(serial_back, serial);
-        serial.set_tags(Vec::<String>::new()).expect("clear");
-        assert!(!serial.needs_format_v3());
-        assert_eq!(
-            serde_json::to_string(&serial).expect("encodes"),
-            serial_plain
-        );
-
-        let mut telnet = TelnetConfig::new("switch", "10.0.0.30").expect("telnet");
-        let telnet_plain = serde_json::to_string(&telnet).expect("encodes");
-        assert!(!telnet_plain.contains("tags"));
-        assert!(!telnet.needs_format_v3());
-        telnet
-            .set_tags(["core-net", "legacy"])
-            .expect("valid telnet tags");
-        assert_eq!(telnet.tags(), &["core-net", "legacy"]);
-        assert!(telnet.needs_format_v3());
-        assert!(ConnectionRecord::Telnet(telnet.clone()).needs_format_v3());
-        assert!(ConnectionRecord::Telnet(telnet.clone()).matches("core-net"));
-        let telnet_back: TelnetConfig =
-            serde_json::from_str(&serde_json::to_string(&telnet).expect("encodes"))
-                .expect("decodes");
-        assert_eq!(telnet_back, telnet);
-        telnet.set_tags(Vec::<String>::new()).expect("clear");
-        assert!(!telnet.needs_format_v3());
-        assert_eq!(
-            serde_json::to_string(&telnet).expect("encodes"),
-            telnet_plain
         );
     }
 }

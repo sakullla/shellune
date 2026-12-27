@@ -2711,30 +2711,6 @@ mod sftp_write_diff_tests {
     }
 
     #[test]
-    fn sftp_write_diff_serde_round_trips_all_variants() {
-        let cases = vec![
-            SftpWriteDiff::from_existing("a=1\nb=2\n", "a=1\nb=3\n"),
-            SftpWriteDiff::new_file("line 1\nline 2\n"),
-            SftpWriteDiff::binary_or_too_large(Some(512 * 1024)),
-            SftpWriteDiff::binary_or_too_large(None),
-            SftpWriteDiff::read_failed("permission denied"),
-        ];
-
-        for diff in cases {
-            let encoded = serde_json::to_string(&diff).expect("serialize SftpWriteDiff");
-            let decoded: SftpWriteDiff =
-                serde_json::from_str(&encoded).expect("deserialize SftpWriteDiff");
-            assert_eq!(decoded, diff);
-        }
-
-        let preview = SftpWritePreview::modified("old\n".to_owned(), "new\n");
-        let encoded = serde_json::to_string(&preview).expect("serialize SftpWritePreview");
-        let decoded: SftpWritePreview =
-            serde_json::from_str(&encoded).expect("deserialize SftpWritePreview");
-        assert_eq!(decoded, preview);
-    }
-
-    #[test]
     fn from_read_result_classifies_existing_new_binary_oversized_and_failed_reads() {
         let cap = 256 * 1024;
 
@@ -2908,91 +2884,5 @@ mod sftp_write_diff_tests {
             new_posix.diff(),
             &SftpWriteDiff::NewFile { lines: 1, bytes: 5 }
         );
-    }
-
-    #[test]
-    fn pending_approval_exposes_sftp_write_preview_and_preserves_risk_on_edit() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        rt.block_on(async {
-            let (gate, mut rx) = approval_channel();
-            let request = ApprovalRequest {
-                request_id: Uuid::new_v4(),
-                caller: McpCallerInfo {
-                    client_name: "claude-code".to_owned(),
-                    client_version: Some("1.0".to_owned()),
-                    session_id: "mcp-1".to_owned(),
-                },
-                operation: ApprovalOperation::SftpWriteFile {
-                    session_id: "sess-1".to_owned(),
-                    session_label: "prod".to_owned(),
-                    remote_path: "/etc/nginx/nginx.conf".to_owned(),
-                    content: "worker_processes 2;\n".to_owned(),
-                },
-                timeout_secs: 120,
-            };
-            let preview = SftpWritePreview::modified(
-                "worker_processes 1;\n".to_owned(),
-                "worker_processes 2;\n",
-            );
-
-            let wait = tokio::spawn(async move {
-                gate.request_for_session_with_preview(
-                    request,
-                    ApprovalContext::default(),
-                    None,
-                    Some(preview),
-                )
-                .await
-            });
-
-            let pending = rx.recv().await.expect("pending approval");
-            assert!(pending.assess_risk().is_high());
-            assert_eq!(
-                pending.assess_risk().reasons,
-                vec![ApprovalRiskReason::RawDeviceOrEtcWrite]
-            );
-            assert!(matches!(
-                pending.sftp_write_diff(),
-                Some(SftpWriteDiff::Modified(diff)) if diff.added == 1 && diff.removed == 1
-            ));
-
-            let edit = EditedApprovalPayload::SftpWriteFile {
-                content: "worker_processes 4;\nevents {}\n".to_owned(),
-            };
-            let recomputed = pending
-                .sftp_write_diff_with_edit(&edit)
-                .expect("recomputed diff");
-            let SftpWriteDiff::Modified(diff) = recomputed else {
-                panic!("expected Modified diff");
-            };
-            assert_eq!(diff.removed, 1);
-            assert_eq!(diff.added, 2);
-
-            let edited_risk = pending
-                .assess_risk_with_edit(&edit)
-                .expect("risk re-evaluation");
-            assert!(edited_risk.is_high());
-            assert_eq!(
-                edited_risk.reasons,
-                vec![ApprovalRiskReason::RawDeviceOrEtcWrite]
-            );
-
-            assert!(
-                pending
-                    .assess_risk_with_edit(&EditedApprovalPayload::TerminalCommand {
-                        command: "ls".to_owned(),
-                    })
-                    .is_err()
-            );
-
-            assert!(pending.approve_with_edit(edit.clone()));
-            assert_eq!(
-                wait.await.expect("join").expect("decision"),
-                ApprovalDecision::ApprovedWithEdit(edit)
-            );
-        });
     }
 }

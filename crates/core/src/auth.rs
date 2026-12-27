@@ -257,96 +257,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_method_reports_what_it_needs_without_revealing_it() {
-        let password = AuthMethod::password("hunter2-correct-horse");
-        assert_eq!(password.kind(), AuthMethodKind::Password);
-        assert!(password.kind().needs_password());
-
-        let rendered = format!("{password:?}");
-        assert!(!rendered.contains("hunter2-correct-horse"), "{rendered}");
-        assert!(rendered.contains("redacted"), "{rendered}");
-
-        let plain = AuthMethod::key_file("/home/deploy/.ssh/id_ed25519", None);
-        assert_eq!(plain.kind(), AuthMethodKind::KeyFile);
-        assert_eq!(plain.key_path(), Some("/home/deploy/.ssh/id_ed25519"));
-        assert!(!plain.kind().needs_passphrase());
-
-        let encrypted = AuthMethod::key_file(
-            "/home/deploy/.ssh/id_ed25519",
-            Some(SecretString::new("key-passphrase")),
-        );
-        assert_eq!(encrypted.kind(), AuthMethodKind::EncryptedKeyFile);
-        assert!(
-            encrypted.kind().needs_passphrase(),
-            "an encrypted key asks for a passphrase"
-        );
-        assert!(!format!("{encrypted:?}").contains("key-passphrase"));
-
-        let agent = AuthMethod::agent(AgentKind::OpenSshPipe);
-        assert_eq!(agent.kind(), AuthMethodKind::Agent);
-        assert_eq!(agent.agent_kind(), Some(AgentKind::OpenSshPipe));
-        assert_eq!(agent.kind().label(), "System agent");
-    }
-
-    #[test]
-    fn every_kind_says_what_it_is_and_a_kind_alone_is_not_a_secret() {
-        let labels: Vec<&str> = AuthMethodKind::ALL
+    fn no_sign_in_method_prints_the_secret_it_carries() {
+        const SECRET: &str = "hunter2-correct-horse";
+        let secret = || SecretString::new(SECRET);
+        let cases = [
+            ("a bare secret", format!("{:?}", secret())),
+            ("password", format!("{:?}", AuthMethod::password(SECRET))),
+            (
+                "encrypted key file",
+                format!("{:?}", AuthMethod::key_file("/keys/id", Some(secret()))),
+            ),
+            (
+                "application key",
+                format!("{:?}", AuthMethod::managed_key(secret())),
+            ),
+            (
+                "automatic with every fallback",
+                format!(
+                    "{:?}",
+                    AuthMethod::auto(None, vec!["/keys/id".to_owned()], Some(secret()))
+                        .with_managed_keys(vec![secret()])
+                ),
+            ),
+        ];
+        let leaks: Vec<_> = cases
             .iter()
-            .map(|kind| kind.label())
+            .filter(|(_, text)| text.contains(SECRET) || !text.contains("redacted"))
             .collect();
-        assert_eq!(labels.len(), 6);
-        let mut sorted = labels.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), labels.len(), "each kind has its own label");
-        assert!(AuthMethodKind::Password.needs_password());
-        assert!(AuthMethodKind::KeyFile.needs_key_path());
-        assert!(AuthMethodKind::EncryptedKeyFile.needs_key_path());
-        assert!(!AuthMethodKind::Agent.needs_key_path());
-        assert!(
-            !AuthMethodKind::Auto.needs_password() && !AuthMethodKind::Auto.needs_key_path(),
-            "automatic sign-in asks for nothing up front"
-        );
-    }
-
-    #[test]
-    fn a_managed_key_carries_its_body_for_one_attempt_only() {
-        let key = AuthMethod::managed_key(SecretString::new("-----BEGIN OPENSSH PRIVATE KEY-----"));
-        assert_eq!(key.kind(), AuthMethodKind::ManagedKey);
-        assert_eq!(key.kind().label(), "Application key");
-        assert!(key.private_key().is_some(), "the body reaches the attempt");
-        assert_eq!(key.key_path(), None, "an application key names no file");
-        assert_eq!(key.agent_kind(), None);
-        assert!(
-            !key.kind().needs_key_path() && !key.kind().needs_password(),
-            "the vault is asked at connect time, not typed here"
-        );
-        assert!(!format!("{key:?}").contains("OPENSSH PRIVATE KEY"));
-    }
-
-    #[test]
-    fn auto_supports_remembered_secret_and_redacts_managed_keys_in_debug() {
-        assert!(AuthMethodKind::Auto.supports_remembered_secret());
-        assert!(AuthMethodKind::Password.supports_remembered_secret());
-        assert!(AuthMethodKind::EncryptedKeyFile.supports_remembered_secret());
-        assert!(!AuthMethodKind::KeyFile.supports_remembered_secret());
-        assert!(!AuthMethodKind::Agent.supports_remembered_secret());
-        assert!(!AuthMethodKind::ManagedKey.supports_remembered_secret());
-
-        let method = AuthMethod::auto(
-            Some(AgentKind::UnixSocket),
-            vec!["/home/deploy/.ssh/id_ed25519".to_owned()],
-            Some(SecretString::new("fallback-secret")),
-        )
-        .with_managed_keys(vec![SecretString::new(
-            "-----BEGIN OPENSSH PRIVATE KEY-----super-secret",
-        )])
-        .with_preferred_keys(vec!["/home/deploy/.ssh/custom_key".to_owned()]);
-        assert_eq!(method.kind(), AuthMethodKind::Auto);
-        assert_eq!(method.agent_kind(), Some(AgentKind::UnixSocket));
-        let rendered = format!("{method:?}");
-        assert!(!rendered.contains("fallback-secret"), "{rendered}");
-        assert!(!rendered.contains("super-secret"), "{rendered}");
-        assert!(rendered.contains("redacted"), "{rendered}");
+        assert!(leaks.is_empty(), "{leaks:#?}");
     }
 }

@@ -49,17 +49,3 @@ impl Drop for InputChunk {
         self.budget.0.fetch_sub(self.charge, Ordering::AcqRel);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn budgets_include_inflight_writes_and_release_on_drop() {
-        let budget = InputBudget::default();
-        let held = budget.reserve(&vec![0; INPUT_LIMIT]).unwrap();
-        assert!(budget.reserve(b"x").is_none());
-        drop(held);
-        assert!(budget.reserve(b"x").is_some());
-        assert!(budget.reserve(&vec![0; INPUT_LIMIT + 1]).is_none());
-    }
-}

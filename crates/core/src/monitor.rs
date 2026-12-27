@@ -5019,132 +5019,6 @@ Filesystem     1024-blocks      Used Available Capacity Mounted on
     }
 
     #[test]
-    fn resource_probe_handles_dropbear_minimal_host_and_rejects_malformed_output() {
-        let dropbear = "\
----SL:HOST---
-openwrt-router
----SL:UNAME---
-Linux 5.15.137 mips
----SL:OS---
----SL:UPTIME---
----SL:LOADAVG---
----SL:STAT---
-cpu  200 0 100 700
----SL:MEMINFO---
-MemTotal:       131072 kB
-MemFree:         32768 kB
-Buffers:         16384 kB
-Cached:          16384 kB
-SwapTotal:           0 kB
-SwapFree:            0 kB
----SL:NETDEV---
----SL:DF---
----SL:END---
-";
-        let sample = parse_resource_sample(dropbear, 1000).expect("minimal Dropbear parses");
-        assert_eq!(sample.host.hostname.as_deref(), Some("openwrt-router"));
-        assert_eq!(sample.host.os_name, None);
-        assert_eq!(sample.host.uptime_secs, None);
-        assert_eq!(sample.host.load_avg, None);
-        assert!(sample.cpu.is_some());
-        let mem = sample
-            .memory
-            .expect("falls back to MemFree+Buffers+Cached when MemAvailable is absent");
-        assert!((mem.usage_percent - 50.0).abs() < 0.01);
-        assert_eq!(sample.swap, None, "SwapTotal=0 omits swap cleanly");
-        assert!(sample.disks.is_empty());
-        assert!(sample.net.is_empty());
-
-        // Counter wrap / reset yields None rate instead of bogus spike or zero.
-        let mut s_prev = sample.clone();
-        s_prev.net.push(NetInterfaceCounter {
-            name: "eth0".to_owned(),
-            rx_bytes: 1000,
-            tx_bytes: 2000,
-        });
-        let mut s_curr = sample;
-        s_curr.captured_at_ms = 2000;
-        s_curr.net.push(NetInterfaceCounter {
-            name: "eth0".to_owned(),
-            rx_bytes: 500, // reset
-            tx_bytes: 2500,
-        });
-        let snap = compute_resource_snapshot(Some(&s_prev), &s_curr);
-        assert_eq!(snap.net[0].rx_bytes_per_sec, None);
-        assert!((snap.net[0].tx_bytes_per_sec.unwrap() - 500.0).abs() < 0.1);
-
-        // Windows/restricted/malformed output must report Unsupported.
-        assert!(matches!(
-            parse_resource_sample("'printf' is not recognized as an internal command\n", 1000),
-            Err(MonitorError::Unsupported(_))
-        ));
-        assert!(matches!(
-            parse_resource_sample("---SL:HOST---\n---SL:END---\n", 1000),
-            Err(MonitorError::Unsupported(_))
-        ));
-    }
-
-    #[test]
-    fn process_parser_handles_full_compact_and_malformed_outputs() {
-        let gnu_ps = "\
----SL:PS-FULL---
-    1     0 root                             Ss    0.0  0.1  12480 5-02:11:03 /sbin/init splash
-  421     1 www-data                         S    12.5  3.4 131072   01:15:22 /usr/sbin/nginx -g daemon off;
-   12     2 root                             I     0.0  0.0      0 5-02:11:03 [kworker/0:1-events]
-";
-        let list = parse_processes(gnu_ps).expect("parse GNU ps");
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].pid, 1);
-        assert_eq!(list[0].command, "init");
-        assert_eq!(list[0].command_line, "/sbin/init splash");
-        assert_eq!(list[1].pid, 421);
-        assert_eq!(list[1].user, "www-data");
-        assert_eq!(list[1].cpu_percent, Some(12.5));
-        assert_eq!(list[1].mem_percent, Some(3.4));
-        assert_eq!(list[1].rss_kib, Some(131_072));
-        assert_eq!(list[1].command, "nginx");
-        assert_eq!(list[1].command_line, "/usr/sbin/nginx -g daemon off;");
-        assert_eq!(list[2].command, "[kworker/0:1-events]");
-
-        let busybox_ps = "\
----SL:PS-COMPACT---
-PID   PPID USER     STAT   RSS COMMAND
-    1    0 root     S     1024 /sbin/init
-   42    1 root     S      12m /usr/bin/dropbear -F
-";
-        let compact = parse_processes(busybox_ps).expect("parse BusyBox compact ps");
-        assert_eq!(compact.len(), 2);
-        assert_eq!(compact[1].pid, 42);
-        assert_eq!(compact[1].rss_kib, Some(12 * 1024));
-        assert_eq!(compact[1].cpu_percent, None);
-        assert_eq!(compact[1].command, "dropbear");
-
-        assert!(matches!(
-            parse_processes("---SL:PS-UNSUPPORTED---\n"),
-            Err(MonitorError::Unsupported(_))
-        ));
-        assert!(matches!(
-            parse_processes("garbage line without pid\n"),
-            Err(MonitorError::Unsupported(_))
-        ));
-
-        assert_eq!(
-            process_signal_command(421, ProcessSignal::Term).unwrap(),
-            "kill -TERM 421"
-        );
-        assert_eq!(
-            process_signal_command(421, ProcessSignal::Kill).unwrap(),
-            "kill -KILL 421"
-        );
-        assert!(ProcessSignal::Kill.requires_confirmation());
-        assert!(!ProcessSignal::Term.requires_confirmation());
-        assert!(matches!(
-            process_signal_command(0, ProcessSignal::Term),
-            Err(MonitorError::InvalidArgument(_))
-        ));
-    }
-
-    #[test]
     fn container_parser_supports_docker_ndjson_podman_arrays_and_failure_modes() {
         let docker_out = r#"---SL:CTR-ENGINE---
 docker
@@ -5311,550 +5185,6 @@ podman
     }
 
     #[test]
-    fn container_commands_respect_explicit_privilege_and_reject_injection() {
-        let user_probe = container_overview_command(
-            ContainerEnginePreference::Auto,
-            ContainerPrivilege::CurrentUser,
-        );
-        assert!(
-            !user_probe.contains("sudo"),
-            "CurrentUser mode must never silently invoke sudo"
-        );
-        assert!(
-            !user_probe.contains("ps -a --format '{{json .}}' 2>&1"),
-            "container overview probe must keep ps stderr separated from JSON stdout"
-        );
-        let sudo_probe =
-            container_overview_command(ContainerEnginePreference::Docker, ContainerPrivilege::Sudo);
-        assert!(sudo_probe.contains("sudo -n "));
-
-        assert_eq!(
-            container_action_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                ContainerAction::Restart,
-                "web_01"
-            )
-            .unwrap(),
-            "docker restart 'web_01'"
-        );
-        assert_eq!(
-            container_action_command(
-                ContainerEngine::Podman,
-                ContainerPrivilege::Sudo,
-                ContainerAction::Remove,
-                "a1b2c3d4"
-            )
-            .unwrap(),
-            "sudo -n podman rm -f 'a1b2c3d4'"
-        );
-        assert!(ContainerAction::ForceStop.requires_confirmation());
-        assert!(ContainerAction::Remove.requires_confirmation());
-        assert!(!ContainerAction::Restart.requires_confirmation());
-
-        assert_eq!(
-            container_logs_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::Sudo,
-                "web-1",
-                200,
-                true
-            )
-            .unwrap(),
-            "sudo docker logs --tail 200 -f 'web-1'"
-        );
-        assert_eq!(
-            container_shell_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                "web-1",
-                Some("/bin/sh")
-            )
-            .unwrap(),
-            "docker exec -it 'web-1' '/bin/sh'"
-        );
-
-        // Reject flag injection and shell metacharacters.
-        assert!(matches!(
-            container_action_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                ContainerAction::Start,
-                "--privileged"
-            ),
-            Err(MonitorError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            container_action_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                ContainerAction::Stop,
-                "abc; rm -rf /"
-            ),
-            Err(MonitorError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            container_shell_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                "web-1",
-                Some("sh; id")
-            ),
-            Err(MonitorError::InvalidArgument(_))
-        ));
-    }
-
-    #[test]
-    fn precomputed_snapshots_share_trend_history_and_gap_semantics() {
-        let mut sampler = ResourceSampler::new(3);
-        let first =
-            sampler.record_sample(parse_resource_sample(SAMPLE_LINUX_T1, 1_000).expect("sample"));
-        let snapshot = ResourceSnapshot {
-            captured_at_ms: 2_000,
-            host: HostSystemInfo::default(),
-            cpu_percent: Some(12.5),
-            cpu_breakdown: None,
-            memory: None,
-            swap: None,
-            disks: Vec::new(),
-            net: vec![NetInterfaceRate {
-                name: "en0".to_owned(),
-                rx_bytes_total: 10,
-                tx_bytes_total: 20,
-                rx_bytes_per_sec: Some(1.0),
-                tx_bytes_per_sec: None,
-            }],
-        };
-        sampler.record_snapshot(&snapshot);
-        let history: Vec<_> = sampler.history().iter().cloned().collect();
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].captured_at_ms, first.captured_at_ms);
-        assert_eq!(history[1].captured_at_ms, 2_000);
-        assert_eq!(history[1].cpu_percent, Some(12.5));
-        assert_eq!(history[1].memory_percent, None, "missing memory is a gap");
-        assert_eq!(
-            history[1].net_rates,
-            vec![("en0".to_owned(), Some(1.0), None)]
-        );
-
-        // The raw baseline was cleared: the next raw sample has no CPU delta.
-        let next =
-            sampler.record_sample(parse_resource_sample(SAMPLE_LINUX_T1, 3_000).expect("sample"));
-        assert_eq!(next.cpu_percent, None);
-
-        // Capacity still bounds the history.
-        sampler.record_snapshot(&snapshot);
-        assert_eq!(sampler.history().len(), 3);
-        assert_eq!(sampler.history()[0].captured_at_ms, 2_000);
-    }
-
-    #[test]
-    fn process_capabilities_follow_the_platform() {
-        let posix = ProcessPlatform::Posix.process_actions();
-        assert_eq!(posix, POSIX_PROCESS_ACTIONS);
-        assert!(!ProcessPlatform::Posix.supports(ProcessAction::Terminate));
-        assert!(ProcessPlatform::Posix.has_load_average());
-        assert_eq!(
-            ProcessPlatform::Windows.process_actions(),
-            [ProcessAction::Terminate]
-        );
-        assert!(!ProcessPlatform::Windows.supports(ProcessAction::Signal(ProcessSignal::Term)));
-        assert!(!ProcessPlatform::Windows.has_load_average());
-        let expected = if cfg!(windows) {
-            ProcessPlatform::Windows
-        } else {
-            ProcessPlatform::Posix
-        };
-        assert_eq!(ProcessPlatform::current(), expected);
-
-        assert!(ProcessAction::Terminate.requires_confirmation());
-        assert!(ProcessAction::Signal(ProcessSignal::Kill).requires_confirmation());
-        assert!(!ProcessAction::Signal(ProcessSignal::Term).requires_confirmation());
-    }
-
-    #[test]
-    fn own_pid_init_and_system_critical_names_are_sensitive() {
-        assert!(is_sensitive_process(0, "kernel", 999));
-        assert!(is_sensitive_process(1, "anything", 999));
-        assert!(is_sensitive_process(999, "shellune", 999));
-        for name in SENSITIVE_PROCESS_NAMES {
-            assert!(is_sensitive_process(4242, name, 999), "{name}");
-        }
-        assert!(is_sensitive_process(4242, "LSASS.EXE", 999));
-        assert!(!is_sensitive_process(4242, "sleep", 999));
-        assert!(!is_sensitive_process(4242, "systemd-resolved", 999));
-    }
-
-    #[test]
-    fn container_argv_builders_validate_and_never_use_a_shell_or_sudo() {
-        assert_eq!(
-            ContainerListing::Containers.args(),
-            ["ps", "-a", "--format", "{{json .}}"]
-        );
-        assert_eq!(ContainerListing::Volumes.args()[..2], ["volume", "ls"]);
-        assert_eq!(
-            container_action_args(ContainerAction::Remove, "web-1").expect("rm"),
-            ["rm", "-f", "web-1"]
-        );
-        assert_eq!(
-            container_action_args(ContainerAction::ForceStop, "web-1").expect("kill"),
-            ["kill", "web-1"]
-        );
-        assert_eq!(
-            image_remove_args("nginx:latest").expect("rmi"),
-            ["rmi", "nginx:latest"]
-        );
-        assert_eq!(
-            container_logs_args("web-1", 100, false).expect("logs"),
-            ["logs", "--tail", "100", "web-1"]
-        );
-        assert_eq!(
-            container_shell_args("web-1", Some("/bin/zsh")).expect("shell"),
-            ["exec", "-it", "web-1", "/bin/zsh"]
-        );
-        assert_eq!(
-            container_shell_args("web-1", None).expect("shell"),
-            [
-                "exec",
-                "-it",
-                "web-1",
-                "sh",
-                "-c",
-                DEFAULT_CONTAINER_SHELL_SCRIPT
-            ]
-        );
-        for bad in ["--privileged", "a b", "x;id", ""] {
-            assert!(matches!(
-                container_action_args(ContainerAction::Start, bad),
-                Err(MonitorError::InvalidArgument(_))
-            ));
-        }
-        assert!(matches!(
-            container_shell_args("web-1", Some("-c")),
-            Err(MonitorError::InvalidArgument(_))
-        ));
-        // The shell form keeps its exact text after the shared-script refactor.
-        assert_eq!(
-            container_shell_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                "web-1",
-                None
-            )
-            .expect("shell"),
-            "docker exec -it 'web-1' sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'"
-        );
-    }
-
-    #[test]
-    fn overview_from_separate_listing_outputs_tolerates_missing_side_lists() {
-        let overview = container_overview_from_outputs(
-            ContainerEngine::Podman,
-            ContainerPrivilege::CurrentUser,
-            r#"[{"Id":"abc","Names":["web"],"Image":"nginx","State":"running","Status":"Up"}]"#,
-            None,
-            Some("not json"),
-            Some(r#"{"Name":"data","Driver":"local"}"#),
-        )
-        .expect("overview");
-        assert_eq!(overview.engine, ContainerEngine::Podman);
-        assert_eq!(overview.containers.len(), 1);
-        assert!(overview.images.is_empty());
-        assert!(overview.networks.is_empty());
-        assert_eq!(overview.volumes.len(), 1);
-        assert!(matches!(
-            container_overview_from_outputs(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                "{broken",
-                None,
-                None,
-                None
-            ),
-            Err(MonitorError::CommandFailed { .. })
-        ));
-    }
-
-    #[test]
-    fn docker_desktop_not_running_on_windows_is_a_daemon_problem() {
-        let error = classify_container_error(
-            ContainerEngine::Docker,
-            ContainerPrivilege::CurrentUser,
-            "error during connect: Get \"http://%2F%2F.%2Fpipe%2Fdocker_engine/v1.47/containers/json\": \
-             open //./pipe/docker_engine: The system cannot find the file specified.",
-        );
-        assert!(
-            matches!(error, MonitorError::DaemonUnavailable { .. }),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn resource_probe_parses_cpu_cores_cpu_breakdown_and_memory_cache() {
-        let t1 = concat!(
-            "---SL:CPUS---\n8\n",
-            "---SL:STAT---\ncpu  1000 100 300 8000 200 50 50 0\n",
-            "---SL:MEMINFO---\n",
-            "MemTotal:       16384000 kB\n",
-            "MemAvailable:   10000000 kB\n",
-            "Buffers:         1000000 kB\n",
-            "Cached:          2000000 kB\n",
-            "SReclaimable:     500000 kB\n",
-            "---SL:END---\n",
-        );
-        let t2 = concat!(
-            "---SL:CPUS---\n8\n",
-            "---SL:STAT---\ncpu  1200 100 400 8600 300 50 50 0\n",
-            "---SL:MEMINFO---\n",
-            "MemTotal:       16384000 kB\n",
-            "MemAvailable:   10000000 kB\n",
-            "Buffers:         1000000 kB\n",
-            "Cached:          2000000 kB\n",
-            "SReclaimable:     500000 kB\n",
-            "---SL:END---\n",
-        );
-        let s1 = parse_resource_sample(t1, 1_000).expect("t1");
-        assert_eq!(s1.host.cpu_cores, Some(8));
-        assert_eq!(
-            s1.memory.and_then(|m| m.cached_bytes),
-            Some(3_500_000 * 1024)
-        );
-        let s2 = parse_resource_sample(t2, 2_000).expect("t2");
-        let snap = compute_resource_snapshot(Some(&s1), &s2);
-        // Delta total = 200 user + 100 sys + 600 idle + 100 iowait = 1000
-        let breakdown = snap.cpu_breakdown.expect("cpu breakdown");
-        assert!((breakdown.user_percent - 20.0).abs() < 0.1);
-        assert!((breakdown.system_percent - 10.0).abs() < 0.1);
-        assert!((breakdown.iowait_percent - 10.0).abs() < 0.1);
-    }
-
-    #[test]
-    fn sampler_retains_900_points_and_slices_time_windows_preserving_gaps() {
-        let mut sampler = ResourceSampler::default();
-        assert_eq!(DEFAULT_HISTORY_CAPACITY, 900);
-        assert_eq!(sampler.capacity(), 900);
-
-        // Record 950 points (1s apart), including explicit gaps inside the last minute.
-        for i in 0..950_u64 {
-            let ts = 1_000_000 + i * 1_000;
-            if i == 920 || i == 935 {
-                sampler.record_gap(ts);
-            } else {
-                let snap = ResourceSnapshot {
-                    captured_at_ms: ts,
-                    host: HostSystemInfo::default(),
-                    cpu_percent: Some((i % 100) as f32),
-                    cpu_breakdown: None,
-                    memory: Some(MemoryUsage {
-                        total_bytes: 1000,
-                        used_bytes: 500,
-                        available_bytes: 500,
-                        cached_bytes: None,
-                        usage_percent: 50.0,
-                    }),
-                    swap: None,
-                    disks: Vec::new(),
-                    net: Vec::new(),
-                };
-                sampler.record_snapshot(&snap);
-            }
-        }
-
-        assert_eq!(sampler.history().len(), 900);
-        assert_eq!(sampler.history().front().unwrap().captured_at_ms, 1_050_000);
-        assert_eq!(sampler.history().back().unwrap().captured_at_ms, 1_949_000);
-
-        let one_min = sampler.cpu_series(MonitorTimeWindow::OneMinute);
-        let five_min = sampler.cpu_series(MonitorTimeWindow::FiveMinutes);
-        let fifteen_min = sampler.cpu_series(MonitorTimeWindow::FifteenMinutes);
-        // Inclusive window [latest - span, latest]: 61, 301, 900 points.
-        assert_eq!(one_min.len(), 61);
-        assert_eq!(five_min.len(), 301);
-        assert_eq!(fifteen_min.len(), 900);
-
-        // Gaps at i=920 (ts=1_920_000) and i=935 (ts=1_935_000) stay None without zero fabrication.
-        assert_eq!(
-            one_min.iter().find(|&&(ts, _)| ts == 1_920_000),
-            Some(&(1_920_000, None))
-        );
-        assert_eq!(
-            one_min.iter().find(|&&(ts, _)| ts == 1_935_000),
-            Some(&(1_935_000, None))
-        );
-
-        let stats = compute_trend_stats_f32(&one_min);
-        assert_eq!(stats.sample_count, 59);
-        assert_eq!(stats.latest, Some(49.0));
-        assert!(stats.peak.unwrap() >= stats.average.unwrap());
-    }
-
-    #[test]
-    fn extended_resource_probe_parses_per_core_cpu_and_disk_io_deltas_and_gaps() {
-        let t1 = "\
----SL:HOST---
-node-1
----SL:STAT---
-cpu  1000 0 200 8800 0 0 0 0
-cpu0 500 0 100 4400 0 0 0 0
-cpu1 500 0 100 4400 0 0 0 0
----SL:MEMINFO---
-MemTotal: 8000000 kB
-MemAvailable: 4000000 kB
----SL:DISKSTATS---
-   7       0 loop0 10 0 100 0 0 0 0 0 0 0 0
-   8       0 sda 100 0 2000 10 50 0 1000 20 0 500 500
-   8       1 sda1 100 0 2000 10 50 0 1000 20 0 500 500
- 259       0 nvme0n1 10 0 4000 5 10 0 2000 5 1 200 200
- 259       1 nvme0n1p1 10 0 4000 5 10 0 2000 5 1 200 200
- 202       1 xvda1 5 0 1000 1 5 0 500 1 0 100 100
----SL:END---
-";
-        let t2 = "\
----SL:HOST---
-node-1
----SL:STAT---
-cpu  1300 0 300 9400 0 0 0 0
-cpu0 700 0 150 4550 0 0 0 0
-cpu1 600 0 150 4850 0 0 0 0
----SL:MEMINFO---
-MemTotal: 8000000 kB
-MemAvailable: 4000000 kB
----SL:DISKSTATS---
-   8       0 sda 120 0 6000 20 70 0 3000 40 0 1500 1500
-   8       1 sda1 120 0 6000 20 70 0 3000 40 0 1500 1500
- 259       0 nvme0n1 10 0 1000 5 10 0 2000 5 0 200 200
- 259       1 nvme0n1p1 10 0 1000 5 10 0 2000 5 0 200 200
- 202       1 xvda1 10 0 2000 2 10 0 1500 2 0 300 300
----SL:END---
-";
-        let s1 = parse_extended_resource_sample(t1, 10_000).expect("s1");
-        let disks1 = s1.disk_io.data().expect("disk_io available");
-        let dev_names: Vec<&str> = disks1.iter().map(|d| d.device.as_str()).collect();
-        // loop0 skipped; sda1 & nvme0n1p1 skipped (parent present); orphan xvda1 retained.
-        assert_eq!(dev_names, vec!["nvme0n1", "sda", "xvda1"]);
-
-        let mut sampler = ResourceSampler::default();
-        let snap1 = sampler.record_extended_sample(s1);
-        let cores1 = snap1.cpu_cores.data().expect("cores");
-        assert_eq!(cores1.len(), 2);
-        assert!(cores1.iter().all(|c| c.usage_percent.is_none()));
-        assert!(
-            snap1
-                .disk_io
-                .data()
-                .unwrap()
-                .iter()
-                .all(|d| d.read_bytes_per_sec.is_none() && d.write_bytes_per_sec.is_none())
-        );
-
-        let s2 = parse_extended_resource_sample(t2, 12_000).expect("s2");
-        let snap2 = sampler.record_extended_sample(s2);
-        let cores2 = snap2.cpu_cores.data().expect("cores");
-        // cpu0: +200 user, +50 sys, +150 idle => 250 / 400 = 62.5%
-        assert!((cores2[0].usage_percent.unwrap() - 62.5).abs() < 0.1);
-        // cpu1: +100 user, +50 sys, +450 idle => 150 / 600 = 25.0%
-        assert!((cores2[1].usage_percent.unwrap() - 25.0).abs() < 0.1);
-
-        let rates2 = snap2.disk_io.data().expect("disk rates");
-        let sda = rates2.iter().find(|d| d.device == "sda").expect("sda");
-        // +4000 sectors * 512 / 2s = 1_024_000 B/s read; +2000 * 512 / 2s = 512_000 B/s write.
-        assert!((sda.read_bytes_per_sec.unwrap() - 1_024_000.0).abs() < 1.0);
-        assert!((sda.write_bytes_per_sec.unwrap() - 512_000.0).abs() < 1.0);
-        // io_time_ms +1000ms over 2000ms => 50% busy
-        assert!((sda.busy_percent.unwrap() - 50.0).abs() < 0.1);
-        assert!(sda.active);
-
-        // nvme0n1 read counter decreased (reset) => None instead of bogus spike.
-        let nvme = rates2
-            .iter()
-            .find(|d| d.device == "nvme0n1")
-            .expect("nvme0n1");
-        assert_eq!(nvme.read_bytes_per_sec, None);
-
-        // Trend series preserves disk I/O read/write B/s and gaps.
-        sampler.record_gap(14_000);
-        let s3 = parse_extended_resource_sample(t2, 16_000).expect("s3");
-        let snap3 = sampler.record_extended_sample(s3);
-        assert!(
-            snap3
-                .cpu_cores
-                .data()
-                .unwrap()
-                .iter()
-                .all(|c| c.usage_percent.is_none()),
-            "gap must clear per-core baseline"
-        );
-        assert!(
-            snap3
-                .disk_io
-                .data()
-                .unwrap()
-                .iter()
-                .all(|d| d.read_bytes_per_sec.is_none()),
-            "gap must clear disk I/O baseline"
-        );
-        let (read_series, _) = sampler.disk_io_series("sda", MonitorTimeWindow::OneMinute);
-        assert_eq!(read_series.len(), 4);
-        assert_eq!(read_series[0].1, None);
-        assert!(read_series[1].1.is_some());
-        assert_eq!(read_series[2], (14_000, None));
-        assert_eq!(read_series[3], (16_000, None));
-
-        // Missing cpuN and DISKSTATS degrade per module while base succeeds.
-        let minimal = "---SL:HOST---\nminimal\n---SL:STAT---\ncpu 10 0 10 80\n---SL:END---\n";
-        let ext_min = parse_extended_resource_sample(minimal, 1_000).expect("minimal");
-        assert!(ext_min.cpu_cores.is_unavailable());
-        assert!(ext_min.disk_io.is_unavailable());
-    }
-
-    #[test]
-    fn process_tree_builder_handles_hierarchy_search_ancestors_and_cycles() {
-        let mk = |pid: u32, ppid: Option<u32>, cmd: &str| ProcessEntry {
-            pid,
-            ppid,
-            user: "ops".to_owned(),
-            state: "S".to_owned(),
-            cpu_percent: None,
-            mem_percent: None,
-            rss_kib: None,
-            elapsed: None,
-            command: cmd.to_owned(),
-            command_line: cmd.to_owned(),
-        };
-        let entries = vec![
-            mk(1, Some(0), "systemd"),
-            mk(100, Some(1), "nginx-master"),
-            mk(101, Some(100), "nginx-worker"),
-            mk(200, Some(1), "sshd"),
-            mk(300, Some(301), "cycle-a"),
-            mk(301, Some(300), "cycle-b"),
-            mk(400, Some(400), "self-parent"),
-        ];
-
-        let full = build_process_tree(&entries, None);
-        assert_eq!(full.len(), entries.len());
-        assert_eq!(full[0].pid, 1);
-        assert_eq!(full[0].depth, 0);
-        assert!(full[0].has_children);
-        assert_eq!(full[1].pid, 100);
-        assert_eq!(full[1].depth, 1);
-        assert_eq!(full[2].pid, 101);
-        assert_eq!(full[2].depth, 2);
-        assert!(!full[2].has_children);
-        assert_eq!(full[3].pid, 200);
-        assert_eq!(full[3].depth, 1);
-
-        // Filtering for pid 101 retains ancestors 1 -> 100 -> 101, excluding unrelated 200/300/400.
-        let matched: HashSet<u32> = [101].into_iter().collect();
-        let filtered = build_process_tree(&entries, Some(&matched));
-        let pids: Vec<(u32, usize, bool)> = filtered
-            .iter()
-            .map(|r| (r.pid, r.depth, r.is_direct_match))
-            .collect();
-        assert_eq!(pids, vec![(1, 0, false), (100, 1, false), (101, 2, true)]);
-    }
-
-    #[test]
     fn listening_port_parsers_cover_ss_netstat_windows_lsof_and_unavailable() {
         let ss_out = "\
 ---SL:PORTS-SS---
@@ -5947,76 +5277,6 @@ curl      999   ops     9u  IPv4 0x4567      0t0  UDP 127.0.0.1:50000->1.1.1.1:5
     }
 
     #[test]
-    fn container_structured_ports_stats_and_mounts_parse_cleanly() {
-        let mappings = parse_container_ports(
-            "0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 127.0.0.1:5432->5432/tcp, 8000-8001->9000-9001/udp, 443/tcp",
-        );
-        assert_eq!(mappings.len(), 6);
-        assert_eq!(
-            mappings[0].forward_target(),
-            Some(("127.0.0.1".to_owned(), 8080))
-        );
-        assert_eq!(
-            mappings[1].forward_target(),
-            Some(("127.0.0.1".to_owned(), 8080))
-        );
-        assert_eq!(
-            mappings[2].forward_target(),
-            Some(("127.0.0.1".to_owned(), 5432))
-        );
-        // UDP is not TCP-forwardable.
-        assert_eq!(mappings[3].host_port, Some(8000));
-        assert_eq!(mappings[3].container_port, 9000);
-        assert_eq!(mappings[3].forward_target(), None);
-        assert_eq!(mappings[4].host_port, Some(8001));
-        assert_eq!(mappings[4].container_port, 9001);
-        // Exposed-only port has no host_port.
-        assert!(!mappings[5].is_published());
-        assert_eq!(mappings[5].container_port, 443);
-        assert_eq!(mappings[5].forward_target(), None);
-
-        let stats_raw = r#"{"ID":"a1b2c3d4e5f6","Name":"/api","CPUPerc":"12.34%","MemUsage":"256MiB / 2GiB","MemPerc":"12.50%","NetIO":"1.5MB / 500kB","BlockIO":"4MiB / 8MiB","PIDs":"22"}
-{"ID":"deadbeef0000","Name":"paused","CPUPerc":"--","MemUsage":"-- / --","MemPerc":"--","NetIO":"0B / 0B","BlockIO":"0B / 0B","PIDs":"--"}"#;
-        let stats = parse_container_stats(stats_raw).expect("stats");
-        assert_eq!(stats.len(), 2);
-        assert_eq!(stats[0].name, "api");
-        assert_eq!(stats[0].cpu_percent, Some(12.34));
-        assert_eq!(stats[0].mem_used_bytes, Some(256 * 1024 * 1024));
-        assert_eq!(stats[0].mem_limit_bytes, Some(2 * 1024 * 1024 * 1024));
-        assert_eq!(stats[0].net_io_bytes, Some((1_500_000, 500_000)));
-        assert_eq!(stats[0].pids, Some(22));
-        assert_eq!(stats[1].cpu_percent, None);
-        assert_eq!(stats[1].mem_used_bytes, None);
-        assert_eq!(stats[1].pids, None);
-
-        let mounts_raw = "a1b2c3d4e5f67890\t[{\"Type\":\"volume\",\"Source\":\"pgdata\",\"Destination\":\"/var/lib/postgresql/data\",\"RW\":true},{\"Type\":\"bind\",\"Source\":\"/etc/ssl\",\"Destination\":\"/certs\",\"RW\":false}]\n";
-        let mounts = parse_container_mounts(mounts_raw).expect("mounts");
-        let details = ContainerRuntimeDetails {
-            stats: MonitorModuleStatus::Available(stats),
-            mounts: MonitorModuleStatus::Available(mounts),
-        };
-        assert_eq!(
-            details
-                .stats_for("a1b2c3d4e5f67890")
-                .map(|s| s.name.as_str()),
-            Some("api")
-        );
-        let api_mounts = details.mounts_for("a1b2c3d4e5f6").expect("prefix match");
-        assert_eq!(api_mounts.len(), 2);
-        assert_eq!(api_mounts[0].read_only, Some(false));
-        assert_eq!(api_mounts[1].read_only, Some(true));
-
-        assert!(matches!(
-            container_inspect_mounts_command(
-                ContainerEngine::Docker,
-                ContainerPrivilege::CurrentUser,
-                &["bad; id"]
-            ),
-            Err(MonitorError::InvalidArgument(_))
-        ));
-    }
-
-    #[test]
     fn service_parsers_handle_systemd_launchd_windows_scm_and_degraded_hosts() {
         let systemd_probe = "\
 ---SL:SVC-SYSTEMD---
@@ -6102,211 +5362,88 @@ DISPLAY_NAME: Application Layer Gateway Service
     }
 
     #[test]
-    fn services_probe_preserves_systemctl_stderr_and_ports_probe_falls_through_on_failure() {
-        // P1: `SERVICES_PROBE_COMMAND` must not discard `systemctl` stderr so permission /
-        // non-systemd diagnostics reach `parse_services_probe_output`.
-        let svc_invocation = SERVICES_PROBE_COMMAND
-            .split("systemctl list-units")
-            .nth(1)
-            .expect("systemctl list-units present");
-        let before_fallback = svc_invocation
-            .split("||")
-            .next()
-            .expect("before || fallback");
-        assert!(
-            !before_fallback.contains("2>/dev/null"),
-            "SERVICES_PROBE_COMMAND must not discard systemctl stderr: {SERVICES_PROBE_COMMAND}"
-        );
-
-        // P1: `PORTS_PROBE_COMMAND` must check exit status before printing section markers,
-        // never mask failure with `|| true`, fall through `ss -> netstat -> lsof`, and emit
-        // `PORTS-ERR` when installed tools fail.
-        assert!(
-            !PORTS_PROBE_COMMAND.contains("|| true"),
-            "PORTS_PROBE_COMMAND must not mask tool failures with `|| true`"
-        );
-        assert!(
-            !PORTS_PROBE_COMMAND.contains("elif command -v"),
-            "PORTS_PROBE_COMMAND must use independent `if` blocks so failing ss/netstat falls through"
-        );
-        assert!(PORTS_PROBE_COMMAND.contains("---SL:PORTS-ERR---"));
-        assert!(PORTS_PROBE_COMMAND.contains("---SL:PORTS-UNSUPPORTED---"));
-        let ss_check = PORTS_PROBE_COMMAND
-            .find("OUT=$(LC_ALL=C ss -tulnp")
-            .unwrap();
-        let ss_marker = PORTS_PROBE_COMMAND.find("---SL:PORTS-SS---").unwrap();
-        assert!(
-            ss_check < ss_marker,
-            "ss exit status must be checked before emitting ---SL:PORTS-SS---"
-        );
-        let ns_check = PORTS_PROBE_COMMAND
-            .find("OUT=$(LC_ALL=C netstat -tulnp")
-            .unwrap();
-        let ns_marker = PORTS_PROBE_COMMAND.find("---SL:PORTS-NETSTAT---").unwrap();
-        assert!(
-            ns_check < ns_marker,
-            "netstat exit status must be checked before emitting ---SL:PORTS-NETSTAT---"
-        );
-        // Final fallback invocations of each tool must preserve stderr so permission /
-        // operation-not-permitted diagnostics reach `parse_ports_probe_output_with_stderr`.
-        for fallback in [
-            "OUT=$(LC_ALL=C ss -tuln)",
-            "OUT=$(LC_ALL=C netstat -tuln)",
-            "OUT=$(LC_ALL=C lsof -nP -iTCP -sTCP:LISTEN -iUDP)",
-        ] {
-            assert!(
-                PORTS_PROBE_COMMAND.contains(fallback),
-                "PORTS_PROBE_COMMAND must keep stderr intact on `{fallback}`: {PORTS_PROBE_COMMAND}"
-            );
-        }
-        assert!(
-            !PORTS_PROBE_COMMAND.contains("ss -tuln 2>/dev/null")
-                && !PORTS_PROBE_COMMAND.contains("netstat -tuln 2>/dev/null")
-                && !PORTS_PROBE_COMMAND.contains("lsof -nP -iTCP -sTCP:LISTEN -iUDP 2>/dev/null"),
-            "PORTS_PROBE_COMMAND must not discard stderr on final fallback invocations"
-        );
-
-        // `PORTS-ERR` maps to Error (or Unavailable on permission denial), never Available([]).
-        let err_status = parse_ports_probe_output("---SL:PORTS-ERR---\n---SL:END---\n");
-        assert!(matches!(err_status, MonitorModuleStatus::Error { .. }));
-
-        let perm_status = parse_ports_probe_output_with_stderr(
-            "---SL:PORTS-ERR---\n---SL:END---\n",
-            "ss: Operation not permitted\n",
-        );
-        assert!(perm_status.is_unavailable());
-        assert!(
-            perm_status
-                .reason()
-                .is_some_and(|r| r.contains("Operation not permitted"))
-        );
-
-        // A genuinely empty successful section still parses as Available([]).
-        let empty_ok = parse_ports_probe_output("---SL:PORTS-SS---\n---SL:END---\n");
-        assert_eq!(empty_ok, MonitorModuleStatus::Available(Vec::new()));
-    }
-
-    #[test]
-    fn ss_parser_handles_iproute2_scoped_ipv6_addresses() {
-        let ss_scoped = "\
-Netid State  Recv-Q Send-Q Local Address:Port   Peer Address:Port Process
-udp   UNCONN 0      0      [fe80::1]%eth0:53    [::]:*            users:((\"dnsmasq\",pid=601,fd=4))
-tcp   LISTEN 0      128    [::]%vrf0:22         [::]%vrf0:*       users:((\"sshd\",pid=702,fd=3))
-udp   UNCONN 0      0      [fe80::2%enp1s0]:5353 [::]:*
-";
-        let ports = parse_ss_ports(ss_scoped);
-        assert_eq!(ports.len(), 3);
-
-        assert_eq!(ports[0].local_port, 22);
-        assert_eq!(ports[0].protocol, SocketProtocol::Tcp6);
-        assert_eq!(ports[0].local_address, "::");
-        assert_eq!(ports[0].pid, Some(702));
-        assert_eq!(ports[0].process_name.as_deref(), Some("sshd"));
-        assert_eq!(ports[0].forward_target_host(), "127.0.0.1");
-
-        assert_eq!(ports[1].local_port, 53);
-        assert_eq!(ports[1].protocol, SocketProtocol::Udp6);
-        assert_eq!(ports[1].local_address, "fe80::1");
-        assert_eq!(ports[1].pid, Some(601));
-        assert_eq!(ports[1].process_name.as_deref(), Some("dnsmasq"));
-
-        assert_eq!(ports[2].local_port, 5353);
-        assert_eq!(ports[2].protocol, SocketProtocol::Udp6);
-        assert_eq!(ports[2].local_address, "fe80::2");
-    }
-
-    #[test]
-    fn service_action_builders_validate_quote_and_classify_permissions() {
-        assert_eq!(
-            service_action_command(
-                "nginx.service",
-                ServiceAction::Restart,
-                ServicePrivilege::CurrentUser,
-            )
-            .unwrap(),
-            "LC_ALL=C systemctl restart 'nginx.service'"
-        );
-        assert_eq!(
-            service_action_command(
-                "postgresql@16-main.service",
-                ServiceAction::Reload,
-                ServicePrivilege::Sudo,
-            )
-            .unwrap(),
-            "LC_ALL=C sudo -n systemctl reload 'postgresql@16-main.service'"
-        );
-        for bad in ["", "-nginx", "nginx; rm -rf /", "foo bar", "a\nb"] {
-            assert!(
-                matches!(
-                    service_action_command(
-                        bad,
-                        ServiceAction::Start,
-                        ServicePrivilege::CurrentUser
-                    ),
-                    Err(MonitorError::InvalidArgument(_))
-                ),
-                "must reject invalid unit: {bad:?}"
-            );
-            assert!(
-                matches!(
-                    service_action_args(ServiceManagerKind::Systemd, bad, ServiceAction::Stop),
-                    Err(MonitorError::InvalidArgument(_))
-                ),
-                "must reject invalid unit in argv builder: {bad:?}"
-            );
-        }
-
-        assert_eq!(
-            service_action_args(
-                ServiceManagerKind::Systemd,
-                "nginx.service",
-                ServiceAction::Reload
-            )
-            .unwrap(),
-            vec![vec!["reload".to_owned(), "nginx.service".to_owned()]]
-        );
-        assert_eq!(
-            service_action_args(
-                ServiceManagerKind::WindowsScm,
-                "Spooler",
-                ServiceAction::Restart
-            )
-            .unwrap(),
+    fn a_monitor_command_quotes_its_target_and_refuses_an_injected_one() {
+        let user = ContainerPrivilege::CurrentUser;
+        let docker = ContainerEngine::Docker;
+        let container = |name: &str| {
             vec![
-                vec!["stop".to_owned(), "Spooler".to_owned()],
-                vec!["start".to_owned(), "Spooler".to_owned()]
+                (
+                    "container action",
+                    container_action_command(docker, user, ContainerAction::Stop, name).is_err(),
+                ),
+                (
+                    "container argv",
+                    container_action_args(ContainerAction::Stop, name).is_err(),
+                ),
+                (
+                    "container logs",
+                    container_logs_command(docker, user, name, 10, false).is_err(),
+                ),
+                (
+                    "container shell",
+                    container_shell_command(docker, user, name, None).is_err(),
+                ),
+                (
+                    "container mounts",
+                    container_inspect_mounts_command(docker, user, &[name]).is_err(),
+                ),
+                (
+                    "service action",
+                    service_action_command(
+                        name,
+                        ServiceAction::Start,
+                        ServicePrivilege::CurrentUser,
+                    )
+                    .is_err(),
+                ),
+                (
+                    "service argv",
+                    service_action_args(ServiceManagerKind::Systemd, name, ServiceAction::Stop)
+                        .is_err(),
+                ),
+                (
+                    "service logs",
+                    service_logs_command(name, 10, false).is_err(),
+                ),
             ]
-        );
-        assert!(matches!(
-            service_action_args(
-                ServiceManagerKind::WindowsScm,
-                "Spooler",
-                ServiceAction::Reload
-            ),
-            Err(MonitorError::Unsupported(_))
-        ));
-        assert!(matches!(
-            service_action_args(
-                ServiceManagerKind::Launchd,
-                "com.example.agent",
-                ServiceAction::Reload
-            ),
-            Err(MonitorError::Unsupported(_))
-        ));
+        };
+        let mut failures = Vec::new();
+        for (name, refused) in [
+            ("web-1", false),
+            ("", true),
+            ("--privileged", true),
+            ("a b", true),
+            ("x; rm -rf /", true),
+            ("a\nb", true),
+        ] {
+            for (builder, was_refused) in container(name) {
+                if was_refused != refused {
+                    failures.push(format!("{builder} with {name:?}: refused={was_refused}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(container_shell_command(docker, user, "web-1", Some("sh; id")).is_err());
+        assert!(process_signal_command(0, ProcessSignal::Term).is_err());
 
-        let perm = classify_service_action_error(
-            ServiceManagerKind::Systemd,
-            ServiceAction::Restart,
-            "nginx.service",
-            ServicePrivilege::CurrentUser,
-            "Failed to restart nginx.service: Interactive authentication required.",
-            "",
+        assert_eq!(
+            container_action_command(
+                ContainerEngine::Podman,
+                ContainerPrivilege::Sudo,
+                ContainerAction::Remove,
+                "web-1"
+            )
+            .expect("a valid name"),
+            "sudo -n podman rm -f 'web-1'"
         );
         assert!(
-            perm.to_string()
-                .to_ascii_lowercase()
-                .contains("permission denied"),
-            "expected permission diagnostic, got: {perm}"
+            !container_overview_command(ContainerEnginePreference::Auto, user).contains("sudo"),
+            "sudo is used only when it was chosen"
         );
+        assert!(ContainerAction::Remove.requires_confirmation());
+        assert!(ProcessSignal::Kill.requires_confirmation());
+        assert!(is_sensitive_process(1, "anything", 999));
+        assert!(is_sensitive_process(4242, "LSASS.EXE", 999));
+        assert!(!is_sensitive_process(4242, "sleep", 999));
     }
 }

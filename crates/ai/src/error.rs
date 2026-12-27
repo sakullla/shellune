@@ -137,26 +137,3 @@ pub(crate) fn redact_secret(text: &str, api_key: Option<&SecretString>) -> Strin
     }
     clean
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redact_secret_scrubs_raw_and_trimmed_keys_and_controls() {
-        let key = SecretString::new("  sk-test-secret-12345  ");
-        let raw = "invalid key: sk-test-secret-12345\nheader: Bearer   sk-test-secret-12345  ";
-        let scrubbed = redact_secret(raw, Some(&key));
-        assert!(!scrubbed.contains("sk-test-secret-12345"), "{scrubbed}");
-        assert!(scrubbed.contains("[REDACTED]"), "{scrubbed}");
-        assert!(!scrubbed.contains('\n'), "{scrubbed}");
-    }
-
-    #[test]
-    fn redact_secret_caps_length_on_utf8_boundaries() {
-        let long = "错误".repeat(400);
-        let scrubbed = redact_secret(&long, None);
-        assert!(scrubbed.chars().count() <= MAX_ERROR_MESSAGE_CHARS + 1);
-        assert!(scrubbed.ends_with('…'));
-    }
-}

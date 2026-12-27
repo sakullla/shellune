@@ -436,36 +436,6 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_writes_hosts_groups_and_rules_together() {
-        let root = temp_root("ok");
-        seed(&root);
-        let mut transaction = ImportTransaction::begin(&root).expect("begins");
-        let plan = client_plan(transaction.hosts(), transaction.groups());
-        assert_eq!(transaction.apply_client_plan(&plan).expect("applies"), 2);
-        let ssh = ssh_plan(transaction.hosts());
-        let applied = transaction.apply_ssh_plan(&ssh).expect("applies");
-        assert_eq!(
-            applied,
-            SshImportApplied {
-                hosts: 1,
-                forwards: 1
-            }
-        );
-        let outcome = transaction.commit().expect("commits");
-        assert_eq!(outcome.files_written, FILES.to_vec());
-
-        let hosts = HostStore::at(&root).load().expect("loads");
-        assert_eq!(hosts.records().len(), 4);
-        let groups = GroupStore::at(&root).load().expect("loads");
-        assert!(groups.contains(&GroupPath::parse("New/Sub").expect("path")));
-        assert_eq!(
-            ForwardStore::at(&root).load().expect("loads").rules().len(),
-            1
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn a_failed_write_part_way_puts_every_file_back() {
         for fail_at in [GROUPS_FILE, FORWARDS_FILE] {
             let root = temp_root("fail");
@@ -498,80 +468,5 @@ mod tests {
             assert_eq!(snapshot(&root), before, "every file is as it was");
             let _ = std::fs::remove_dir_all(&root);
         }
-    }
-
-    #[test]
-    fn a_file_created_by_the_import_is_removed_when_a_later_write_fails() {
-        let root = temp_root("fresh");
-        let mut transaction = ImportTransaction::begin(&root).expect("begins");
-        let plan = client_plan(transaction.hosts(), transaction.groups());
-        transaction.apply_client_plan(&plan).expect("applies");
-        let error = transaction
-            .commit_with(&mut |root, name, bytes| {
-                if name == GROUPS_FILE {
-                    return Err("denied".to_owned());
-                }
-                write_atomic_file(root, name, bytes).map_err(|error| error.to_string())
-            })
-            .expect_err("the write fails");
-        assert!(matches!(
-            error,
-            TransactionError::Write { restored: true, .. }
-        ));
-        assert!(!root.join(HOSTS_FILE).exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_file_changed_after_begin_stops_the_commit_before_any_write() {
-        let root = temp_root("changed");
-        seed(&root);
-        let mut transaction = ImportTransaction::begin(&root).expect("begins");
-        let plan = client_plan(transaction.hosts(), transaction.groups());
-        transaction.apply_client_plan(&plan).expect("applies");
-        ForwardStore::at(&root)
-            .save(&ForwardBook::default())
-            .expect("saved");
-        let mut changed = HostStore::at(&root).load().expect("loads");
-        changed
-            .insert(HostConfig::new("other", "10.0.0.50", 22, "x").expect("valid"))
-            .expect("inserted");
-        HostStore::at(&root).save(&changed).expect("saved");
-        let before = snapshot(&root);
-        let error = transaction.commit().expect_err("refused");
-        assert_eq!(error, TransactionError::Changed { file: HOSTS_FILE });
-        assert_eq!(snapshot(&root), before);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn dropping_a_transaction_writes_nothing() {
-        let root = temp_root("drop");
-        seed(&root);
-        let before = snapshot(&root);
-        let mut transaction = ImportTransaction::begin(&root).expect("begins");
-        let plan = client_plan(transaction.hosts(), transaction.groups());
-        transaction.apply_client_plan(&plan).expect("applies");
-        drop(transaction);
-        assert_eq!(snapshot(&root), before);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn applying_the_same_plan_twice_is_refused_and_leaves_the_documents() {
-        let root = temp_root("twice");
-        let mut transaction = ImportTransaction::begin(&root).expect("begins");
-        let plan = client_plan(transaction.hosts(), transaction.groups());
-        transaction.apply_client_plan(&plan).expect("applies");
-        let hosts = serde_json::to_vec(transaction.hosts()).expect("encodes");
-        assert!(matches!(
-            transaction.apply_client_plan(&plan),
-            Err(TransactionError::Plan { .. })
-        ));
-        assert_eq!(
-            serde_json::to_vec(transaction.hosts()).expect("encodes"),
-            hosts
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

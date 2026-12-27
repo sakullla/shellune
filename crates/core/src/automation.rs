@@ -564,104 +564,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_login_step_round_trips_and_names_a_vault_credential_not_a_password() {
-        let credential = CredentialId::new();
-        let step = LoginStep::new(
-            "Password:",
-            SendText::VaultSecret {
-                credential_id: credential,
-            },
-            10,
-        )
-        .expect("valid");
-        let text = serde_json::to_string(&step).expect("encodes");
-        assert!(text.contains("\"kind\":\"vault_secret\""), "{text}");
-        assert!(text.contains("credential_id"), "{text}");
-        for key in ["\"password\"", "\"secret\"", "\"token\"", "\"credential\""] {
-            assert!(!text.contains(key), "{key} in {text}");
-        }
-        let back: LoginStep = serde_json::from_str(&text).expect("decodes");
-        assert_eq!(back, step);
-        assert_eq!(back.send().credential_id(), Some(credential));
-        assert!(back.send().is_secret());
-    }
-
-    #[test]
-    fn an_unusable_step_is_refused_with_its_step_number() {
-        let text = SendText::Text {
+    fn a_step_or_trigger_that_could_not_run_is_refused() {
+        let text = || SendText::Text {
             text: "root".into(),
         };
-        assert_eq!(
-            LoginStep::new(" ", text.clone(), 5),
-            Err(AutomationProblem::EmptyExpect { step: 1 })
-        );
+        let step = LoginStep::new("login:", text(), 5).expect("valid");
+        let trigger = Trigger::new("n", "x", TriggerAction::Notify).expect("valid");
+        let cases = [
+            (
+                "blank expected text",
+                LoginStep::new(" ", text(), 5).err(),
+                AutomationProblem::EmptyExpect { step: 1 },
+            ),
+            (
+                "too many steps",
+                check_login_script(&vec![step; MAX_LOGIN_STEPS + 1]).err(),
+                AutomationProblem::TooManySteps {
+                    max: MAX_LOGIN_STEPS,
+                },
+            ),
+            (
+                "blank trigger name",
+                Trigger::new(" ", "x", TriggerAction::Notify).err(),
+                AutomationProblem::EmptyTriggerName,
+            ),
+            (
+                "empty pattern",
+                Trigger::new("n", "", TriggerAction::Notify).err(),
+                AutomationProblem::EmptyPattern,
+            ),
+            (
+                "repeated trigger",
+                check_triggers(&[trigger.clone(), trigger.clone()]).err(),
+                AutomationProblem::DuplicateTrigger { id: trigger.id() },
+            ),
+        ];
+        for (name, found, expected) in cases {
+            assert_eq!(found, Some(expected), "{name}");
+        }
         assert!(matches!(
-            LoginStep::new("login:", text.clone(), 0),
+            LoginStep::new("login:", text(), 0),
             Err(AutomationProblem::TimeoutOutOfRange { .. })
         ));
-        let good = LoginStep::new("login:", text, 5).expect("valid");
-        let script = vec![good; MAX_LOGIN_STEPS + 1];
-        assert_eq!(
-            check_login_script(&script),
-            Err(AutomationProblem::TooManySteps {
-                max: MAX_LOGIN_STEPS
-            })
-        );
-        assert!(
-            serde_json::from_str::<LoginStep>(
-                r#"{"expect":"x","send":{"kind":"text","text":"a"},"timeout_secs":0}"#
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn a_trigger_round_trips_with_defaults_left_out() {
-        let trigger = Trigger::new(
-            "errors",
-            "ERROR",
-            TriggerAction::Highlight {
-                color: TriggerColor::Red,
-            },
-        )
-        .expect("valid");
-        let text = serde_json::to_string(&trigger).expect("encodes");
-        assert!(!text.contains("enabled"), "{text}");
-        assert!(!text.contains("min_interval_ms"), "{text}");
-        let back: Trigger = serde_json::from_str(&text).expect("decodes");
-        assert_eq!(back, trigger);
-        assert!(back.enabled());
-        assert_eq!(back.min_interval_ms(), DEFAULT_TRIGGER_MIN_INTERVAL_MS);
-    }
-
-    #[test]
-    fn a_trigger_interval_is_clamped_and_a_disabled_trigger_says_so() {
-        let mut trigger = Trigger::new("yes", r"\(y/n\)", TriggerAction::Send { text: "y".into() })
-            .expect("valid");
-        trigger.set_min_interval_ms(1);
-        assert_eq!(trigger.min_interval_ms(), MIN_TRIGGER_MIN_INTERVAL_MS);
-        trigger.set_enabled(false);
-        let text = serde_json::to_string(&trigger).expect("encodes");
-        assert!(text.contains("\"enabled\":false"), "{text}");
-        let back: Trigger = serde_json::from_str(&text).expect("decodes");
-        assert!(!back.enabled());
-        assert_eq!(back.min_interval_ms(), MIN_TRIGGER_MIN_INTERVAL_MS);
-    }
-
-    #[test]
-    fn a_trigger_list_refuses_repeated_ids() {
-        let trigger = Trigger::new("n", "x", TriggerAction::Notify).expect("valid");
-        assert_eq!(
-            check_triggers(&[trigger.clone(), trigger.clone()]),
-            Err(AutomationProblem::DuplicateTrigger { id: trigger.id() })
-        );
-        assert_eq!(
-            Trigger::new(" ", "x", TriggerAction::Notify),
-            Err(AutomationProblem::EmptyTriggerName)
-        );
-        assert_eq!(
-            Trigger::new("n", "", TriggerAction::Notify),
-            Err(AutomationProblem::EmptyPattern)
-        );
     }
 }

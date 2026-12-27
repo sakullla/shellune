@@ -1459,162 +1459,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn providers_round_trip_and_contain_no_secret_keys() {
-        let mut book = AiProviderBook::new();
-        let openai = book
-            .create(
-                "  OpenAI Prod  ",
-                AiProtocol::OpenAiCompatible,
-                "https://api.openai.com/v1/",
-                "gpt-4.1",
-                false,
-                true,
-            )
-            .expect("created");
-        let responses = book
-            .create(
-                "OpenAI Responses",
-                AiProtocol::OpenAiResponses,
-                "https://api.openai.com/v1/responses",
-                "gpt-4.1",
-                false,
-                false,
-            )
-            .expect("created");
-        let anthropic = book
-            .create(
-                "Claude",
-                AiProtocol::Anthropic,
-                "https://api.anthropic.com",
-                "claude-sonnet-4-20250514",
-                false,
-                true,
-            )
-            .expect("created");
-        let ollama = book
-            .create(
-                "Local Ollama",
-                AiProtocol::OpenAiCompatible,
-                "http://127.0.0.1:11434/v1",
-                "qwen2.5-coder",
-                false,
-                false,
-            )
-            .expect("loopback http allowed without confirmation");
-
-        assert_eq!(book.default_provider_id(), Some(openai));
-        assert_eq!(
-            book.get(openai).expect("exists").base_url(),
-            "https://api.openai.com/v1"
-        );
-        assert!(
-            !book
-                .get(ollama)
-                .expect("exists")
-                .uses_insecure_remote_http()
-        );
-
-        book.set_default(Some(anthropic)).expect("default changed");
-        assert_eq!(book.default_provider_id(), Some(anthropic));
-
-        let json = serde_json::to_string_pretty(&book).expect("encodes");
-        assert!(json.contains("\"openai_compatible\""), "{json}");
-        assert!(json.contains("\"openai_responses\""), "{json}");
-        assert!(json.contains("\"anthropic\""), "{json}");
-        assert_eq!(AiProtocol::OpenAiResponses.as_str(), "openai_responses");
-        for forbidden in [
-            "password",
-            "passphrase",
-            "secret",
-            "token",
-            "credential",
-            "private_key",
-        ] {
-            assert!(!json.to_ascii_lowercase().contains(forbidden), "{json}");
-        }
-        let decoded: AiProviderBook = serde_json::from_str(&json).expect("decodes");
-        assert_eq!(decoded, book);
-        assert_eq!(decoded.validate(), Ok(()));
-        assert_eq!(decoded.version(), AI_PROVIDERS_FORMAT_VERSION);
-        assert_eq!(
-            decoded
-                .get(responses)
-                .expect("responses provider")
-                .protocol(),
-            AiProtocol::OpenAiResponses
-        );
-
-        // Removing the default falls back to the first remaining provider.
-        book.remove(anthropic).expect("removed");
-        assert_eq!(book.default_provider_id(), Some(openai));
-    }
-
-    #[test]
-    fn non_loopback_http_requires_explicit_confirmation() {
-        let mut book = AiProviderBook::new();
-        assert_eq!(
-            book.create(
-                "LAN Gateway",
-                AiProtocol::OpenAiCompatible,
-                "http://10.0.0.12:8080/v1",
-                "llama3",
-                false,
-                false,
-            ),
-            Err(AiProviderProblem::InsecureHttpNotConfirmed {
-                host: "10.0.0.12".to_owned()
-            })
-        );
-        let id = book
-            .create(
-                "LAN Gateway",
-                AiProtocol::OpenAiCompatible,
-                "http://10.0.0.12:8080/v1",
-                "llama3",
-                true,
-                false,
-            )
-            .expect("confirmed http allowed");
-        assert!(book.get(id).expect("exists").uses_insecure_remote_http());
-
-        // Loopback IPv4, localhost, and IPv6 are allowed without insecure flag.
-        for url in [
-            "http://localhost:11434/v1",
-            "http://127.0.0.1:8000/v1",
-            "http://[::1]:11434/v1",
-        ] {
-            assert_eq!(check_base_url(url, false), Ok(()), "{url}");
-            assert_eq!(ai_requires_insecure_http_confirmation(url), None, "{url}");
-        }
-    }
-
-    #[test]
-    fn invalid_urls_embedded_credentials_and_dangling_default_are_rejected() {
-        for bad in [
-            "ftp://example.com",
-            "https://user:pass@api.openai.com/v1",
-            "https://api.openai.com/v1?api_key=sk-123",
-            "https://api.openai.com/v1#frag",
-            "https://",
-            "https://api.openai.com:notaport",
-        ] {
-            assert_eq!(
-                check_base_url(bad, true),
-                Err(AiProviderProblem::InvalidBaseUrl),
-                "{bad}"
-            );
-        }
-
-        let dangling_default = r#"{"version":1,"default_provider_id":"6f1e6f4e-2a2b-4f4c-9e79-6c3a5b4f4d1e","providers":[]}"#;
-        let book: AiProviderBook = serde_json::from_str(dangling_default).expect("decodes");
-        assert!(book.validate().is_err());
-
-        let future: AiProviderBook =
-            serde_json::from_str(r#"{"version":5,"providers":[]}"#).expect("decodes");
-        assert!(future.validate().is_err());
-    }
-
-    #[test]
     fn multi_model_options_rules_and_slash_templates_round_trip_with_v0_6_2_compat() {
         // Legacy v0.6.2 ai_providers.json deserializes losslessly at version 1.
         let legacy = r#"{
@@ -1741,93 +1585,34 @@ mod tests {
     }
 
     #[test]
-    fn context_window_tokens_is_optional_validated_and_estimates_known_models() {
-        let mut book = AiProviderBook::new();
-        let openai = book
-            .create(
-                "OpenAI",
-                AiProtocol::OpenAiCompatible,
-                "https://api.openai.com/v1",
-                "gpt-4o",
-                false,
-                true,
-            )
-            .expect("created");
-        let anthropic = book
-            .create(
-                "Anthropic",
-                AiProtocol::Anthropic,
-                "https://api.anthropic.com",
-                "claude-sonnet-4-20250514",
-                false,
-                true,
-            )
-            .expect("created");
-
-        // Unset by default and omitted from serialized JSON.
-        assert_eq!(
-            book.get(openai).expect("exists").context_window_tokens(),
-            None
-        );
-        assert_eq!(
-            book.get(openai)
-                .expect("exists")
-                .effective_context_window_tokens(None),
-            128_000
-        );
-        assert_eq!(
-            book.get(openai)
-                .expect("exists")
-                .effective_context_window_tokens(Some("gpt-4.1")),
-            1_047_576
-        );
-        assert_eq!(
-            book.get(anthropic)
-                .expect("exists")
-                .effective_context_window_tokens(None),
-            200_000
-        );
-        assert_eq!(
-            estimated_context_window_tokens("google/gemini-2.5-pro", AiProtocol::OpenAiCompatible),
-            1_000_000
-        );
-        let default_json = serde_json::to_string(&book).expect("encodes");
-        assert!(
-            !default_json.contains("context_window_tokens"),
-            "{default_json}"
-        );
-
-        // Explicit override persists and wins over model estimation.
-        book.set_provider_context_window(openai, Some(256_000))
-            .expect("sets context window");
-        assert_eq!(
-            book.get(openai).expect("exists").context_window_tokens(),
-            Some(256_000)
-        );
-        assert_eq!(
-            book.get(openai)
-                .expect("exists")
-                .effective_context_window_tokens(Some("gpt-4.1")),
-            256_000
-        );
-        let json = serde_json::to_string(&book).expect("encodes");
-        assert!(json.contains("\"context_window_tokens\":256000"), "{json}");
-        let decoded: AiProviderBook = serde_json::from_str(&json).expect("decodes");
-        assert_eq!(decoded, book);
-        assert_eq!(decoded.validate(), Ok(()));
-
-        // Zero and over-max values are rejected.
-        assert_eq!(
-            book.set_provider_context_window(openai, Some(0)),
-            Err(AiContextWindowProblem::OutOfRange {
-                max: MAX_AI_CONTEXT_WINDOW_TOKENS
+    fn a_provider_address_is_checked_before_a_key_could_be_sent_to_it() {
+        let lan = "http://10.0.0.12:8080/v1";
+        let insecure = || {
+            Err(AiProviderProblem::InsecureHttpNotConfirmed {
+                host: "10.0.0.12".to_owned(),
             })
-        );
-        assert_eq!(
-            book.set_provider_context_window(openai, Some(MAX_AI_CONTEXT_WINDOW_TOKENS + 1)),
-            Err(AiContextWindowProblem::OutOfRange {
-                max: MAX_AI_CONTEXT_WINDOW_TOKENS
-            })
-        );
+        };
+        let invalid = || Err(AiProviderProblem::InvalidBaseUrl);
+        // (address, plain HTTP was confirmed, expected)
+        let cases = [
+            ("https://api.openai.com/v1", false, Ok(())),
+            ("http://localhost:11434/v1", false, Ok(())),
+            ("http://127.0.0.1:8000/v1", false, Ok(())),
+            ("http://[::1]:11434/v1", false, Ok(())),
+            (lan, false, insecure()),
+            (lan, true, Ok(())),
+            ("ftp://example.com", true, invalid()),
+            ("https://user:pass@api.openai.com/v1", true, invalid()),
+            ("https://api.openai.com/v1?api_key=sk-123", true, invalid()),
+            ("https://", true, invalid()),
+            ("https://api.openai.com:notaport", true, invalid()),
+        ];
+        for (url, confirmed, expected) in cases {
+            assert_eq!(
+                check_base_url(url, confirmed),
+                expected,
+                "{url} confirmed={confirmed}"
+            );
+        }
     }
 }

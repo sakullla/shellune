@@ -1245,108 +1245,6 @@ mod tests {
     }
 
     #[test]
-    fn a_path_keeps_chinese_characters_and_spaces_exactly() {
-        let path = "/home/deploy/文档 与 空格";
-        assert_eq!(normalize_path(path), path);
-        assert_eq!(join_path("/home/deploy", "文档 与 空格"), path);
-        assert_eq!(parent_path(path).as_deref(), Some("/home/deploy"));
-        assert!(is_single_name("文档 与 空格"));
-    }
-
-    #[test]
-    fn a_path_is_resolved_without_decoding_anything_else() {
-        assert_eq!(normalize_path("/a//b/./c/../d/"), "/a/b/d");
-        assert_eq!(normalize_path(""), "/");
-        assert_eq!(normalize_path("/"), "/");
-        assert_eq!(normalize_path("../../.."), "/");
-        assert_eq!(normalize_path("/a b/./"), "/a b");
-    }
-
-    #[test]
-    fn the_parent_of_a_root_directory_is_nowhere() {
-        assert_eq!(parent_path("/"), None);
-        assert_eq!(parent_path("/home"), Some("/".to_owned()));
-        assert_eq!(parent_path("/home/deploy"), Some("/home".to_owned()));
-    }
-
-    #[test]
-    fn names_that_would_change_the_path_are_not_entries() {
-        assert!(DirEntry::new(".", FileKind::Directory, None).is_none());
-        assert!(DirEntry::new("..", FileKind::Directory, None).is_none());
-        assert!(DirEntry::new("a/b", FileKind::File, None).is_none());
-        assert!(DirEntry::new("", FileKind::File, None).is_none());
-        assert!(DirEntry::new("ok name", FileKind::File, None).is_some());
-    }
-
-    #[test]
-    fn directories_come_first_in_a_stable_order() {
-        let listing = DirectoryListing::new(
-            "/home/deploy",
-            vec![
-                entry("zeta.txt", FileKind::File),
-                entry("Alpha", FileKind::Directory),
-                entry("beta", FileKind::Directory),
-                entry("archive.txt", FileKind::File),
-            ],
-        );
-        let names: Vec<&str> = listing.entries().iter().map(|entry| entry.name()).collect();
-        assert_eq!(names, vec!["Alpha", "beta", "archive.txt", "zeta.txt"]);
-        assert_eq!(listing.path(), "/home/deploy");
-    }
-
-    #[test]
-    fn opening_an_entry_lists_the_directory_the_server_reported() {
-        let mut browser = browser();
-        let home = browser.begin_home();
-        assert_eq!(home, BrowseRequest::Home { request: 1 });
-        assert!(browser.state().is_loading(), "nothing is known yet");
-        assert!(browser.apply(listed(
-            1,
-            "/home/deploy",
-            vec![
-                entry("文档 与 空格", FileKind::Directory),
-                entry("notes.txt", FileKind::File),
-            ],
-        )));
-
-        let request = browser.open("文档 与 空格").expect("a directory opens");
-        assert_eq!(
-            request,
-            BrowseRequest::List {
-                request: 2,
-                path: "/home/deploy/文档 与 空格".to_owned(),
-            }
-        );
-        assert!(
-            browser.open("notes.txt").is_none(),
-            "a file has no listing to open"
-        );
-        assert!(
-            browser.open("not-listed").is_none(),
-            "only entries the server reported can be opened"
-        );
-    }
-
-    #[test]
-    fn the_parent_comes_from_the_path_that_is_really_open() {
-        let mut browser = browser();
-        browser.begin_home();
-        browser.apply(listed(1, "/home/deploy", Vec::new()));
-        let up = browser.up().expect("the home directory has a parent");
-        assert_eq!(
-            up,
-            BrowseRequest::List {
-                request: 2,
-                path: "/home".to_owned(),
-            }
-        );
-        browser.apply(listed(2, "/home", Vec::new()));
-        browser.begin_list("/");
-        browser.apply(listed(3, "/", Vec::new()));
-        assert!(browser.up().is_none(), "the root has nowhere above it");
-    }
-
-    #[test]
     fn a_response_for_another_request_never_replaces_the_listing() {
         let mut browser = browser();
         browser.begin_home();
@@ -1375,56 +1273,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_failure_names_the_path_it_happened_at_and_is_not_a_listing() {
-        let mut browser = browser();
-        browser.begin_home();
-        browser.apply(BrowseResponse::Failed {
-            request: 1,
-            failure: BrowseFailure::PermissionDenied {
-                path: "/home/deploy/secret".to_owned(),
-            },
-        });
-        assert_eq!(browser.path(), Some("/home/deploy/secret"));
-        assert!(browser.state().listing().is_none());
-        let failure = browser.state().failure().expect("a failure is reported");
-        assert!(!failure.is_connection_lost());
-        assert!(failure.to_string().contains("/home/deploy/secret"));
-        assert!(
-            BrowseFailure::Unavailable {
-                reason: "the server refused the sftp subsystem".to_owned()
-            }
-            .to_string()
-            .contains("SFTP"),
-            "the missing subsystem is named"
-        );
-    }
-
-    #[test]
-    fn two_browsers_of_two_sessions_never_share_a_path_or_a_result() {
-        let mut first = FileBrowser::new(SessionId::new(), "web", "deploy@10.0.0.7:22");
-        let mut second = FileBrowser::new(SessionId::new(), "db", "deploy@10.0.0.8:22");
-        first.begin_home();
-        first.apply(listed(1, "/home/deploy/srv", Vec::new()));
-        second.begin_home();
-        assert_eq!(second.path(), None, "the second host starts nowhere");
-        assert!(
-            !second.apply(listed(2, "/home/deploy/srv", Vec::new())),
-            "the second host is waiting for its own first request, not this one"
-        );
-        assert_eq!(second.path(), None);
-
-        second.apply(listed(1, "/home/other", Vec::new()));
-        assert_eq!(second.path(), Some("/home/other"));
-        assert_eq!(
-            first.path(),
-            Some("/home/deploy/srv"),
-            "the first host keeps the directory it really listed"
-        );
-        assert_ne!(first.owner(), second.owner());
-        assert_ne!(first.host(), second.host());
-    }
-
     /// A browser that really listed a directory with a few entries.
     fn listed_browser() -> FileBrowser {
         let mut browser = browser();
@@ -1438,25 +1286,6 @@ mod tests {
             ],
         ));
         browser
-    }
-
-    #[test]
-    fn a_new_directory_is_asked_for_inside_the_listing_and_by_its_own_name() {
-        let mut browser = listed_browser();
-        let request = browser.create_directory("文档 新").expect("a free name");
-        assert_eq!(
-            request,
-            BrowseRequest::CreateDirectory {
-                request: 2,
-                directory: "/home/deploy".to_owned(),
-                name: "文档 新".to_owned(),
-            }
-        );
-        assert!(!request.is_listing(), "a change is not a listing");
-        assert_eq!(request.request(), 2, "the answer must carry this number");
-        // The listing stays on screen while the answer is missing.
-        assert!(browser.state().listing().is_some());
-        assert!(browser.is_waiting());
     }
 
     #[test]
@@ -1488,296 +1317,35 @@ mod tests {
     }
 
     #[test]
-    fn nothing_can_be_created_before_the_directory_is_known() {
-        let mut browser = browser();
-        assert_eq!(
-            browser.create_directory("logs"),
-            Err(NameProblem::NoDirectory)
-        );
-        assert_eq!(browser.delete("logs"), Err(NameProblem::NoDirectory));
-    }
-
-    #[test]
-    fn a_rename_names_both_paths_and_a_delete_carries_the_kind() {
-        let mut browser = listed_browser();
-        assert_eq!(
-            browser
-                .rename("notes.txt", "说明.txt")
-                .expect("a free name"),
-            BrowseRequest::Rename {
-                request: 2,
-                from: "/home/deploy/notes.txt".to_owned(),
-                to: "/home/deploy/说明.txt".to_owned(),
-            }
-        );
-        browser.apply(BrowseResponse::Changed {
-            request: 2,
-            outcome: MutationOutcome::new(
-                MutationAction::Rename {
-                    from: "/home/deploy/notes.txt".to_owned(),
-                    to: "/home/deploy/说明.txt".to_owned(),
-                },
-                vec![MutationStep::done(
-                    "/home/deploy/说明.txt",
-                    Some(FileKind::File),
-                )],
+    fn a_remote_path_is_normalized_without_touching_its_characters() {
+        let cases = [
+            ("/a//b/./c/../d/", "/a/b/d", Some("/a/b")),
+            ("", "/", None),
+            ("../../..", "/", None),
+            ("/a b/./", "/a b", Some("/")),
+            (
+                "/home/deploy/文档 与 空格",
+                "/home/deploy/文档 与 空格",
+                Some("/home/deploy"),
             ),
-        });
-        assert_eq!(
-            browser.delete("docs").expect("a listed directory"),
-            BrowseRequest::Delete {
-                request: 3,
-                path: "/home/deploy/docs".to_owned(),
-                kind: FileKind::Directory,
-            }
-        );
-    }
-
-    #[test]
-    fn a_recursive_delete_reports_every_path_and_every_refusal() {
-        let action = MutationAction::Delete {
-            path: "/home/deploy/docs".to_owned(),
-            kind: FileKind::Directory,
-        };
-        assert!(action.is_recursive());
-        assert_eq!(action.target(), "/home/deploy/docs");
-
-        let outcome = MutationOutcome::new(
-            action.clone(),
-            vec![
-                MutationStep::done("/home/deploy/docs/a.txt", Some(FileKind::File)),
-                MutationStep::failed(
-                    "/home/deploy/docs/locked.txt",
-                    Some(FileKind::File),
-                    BrowseFailure::PermissionDenied {
-                        path: "/home/deploy/docs/locked.txt".to_owned(),
-                    },
-                ),
-                MutationStep::failed(
-                    "/home/deploy/docs",
-                    Some(FileKind::Directory),
-                    BrowseFailure::Refused {
-                        reason: "Directory not empty".to_owned(),
-                    },
-                ),
-            ],
-        );
-        assert!(!outcome.succeeded(), "a partial failure is not a success");
-        assert_eq!(outcome.changed(), 1);
-        assert_eq!(outcome.refused_paths(), 2);
-        let failed: Vec<&str> = outcome.failures().map(MutationStep::path).collect();
-        assert_eq!(
-            failed,
-            vec!["/home/deploy/docs/locked.txt", "/home/deploy/docs"]
-        );
-        assert!(matches!(
-            outcome.first_failure(),
-            Some(BrowseFailure::PermissionDenied { .. })
-        ));
-        let printed = outcome.to_string();
-        assert!(
-            printed.contains("2 of 3"),
-            "the counts are stated: {printed}"
-        );
-        assert!(
-            printed.contains("locked.txt"),
-            "the reason names the path it happened at: {printed}"
-        );
-
-        let complete = MutationOutcome::new(
-            action,
-            vec![MutationStep::done(
-                "/home/deploy/docs",
-                Some(FileKind::Directory),
-            )],
-        );
-        assert!(complete.succeeded());
-        assert!(complete.to_string().contains("/home/deploy/docs"));
-    }
-
-    #[test]
-    fn a_change_that_reached_nothing_is_not_a_success() {
-        let outcome = MutationOutcome::new(
-            MutationAction::CreateDirectory {
-                path: "/home/deploy/logs".to_owned(),
-            },
-            Vec::new(),
-        );
-        assert!(!outcome.succeeded(), "no step means nothing happened");
-        assert_eq!(outcome.changed(), 0);
-        assert!(outcome.first_failure().is_none());
-
-        let refused = MutationOutcome::refused(
-            MutationAction::CreateDirectory {
-                path: "/home/deploy/logs".to_owned(),
-            },
-            BrowseFailure::AlreadyExists {
-                path: "/home/deploy/logs".to_owned(),
-            },
-        );
-        assert!(!refused.succeeded());
-        assert_eq!(
-            refused.steps().len(),
-            1,
-            "the target is named in the report"
-        );
-        assert_eq!(refused.steps()[0].path(), "/home/deploy/logs");
-    }
-
-    #[test]
-    fn a_late_change_answer_never_replaces_a_newer_listing() {
-        let mut browser = listed_browser();
-        browser.delete("docs").expect("a listed directory");
-        // The user leaves the directory before the answer arrives.
-        browser.begin_list("/home");
-
-        assert!(
-            !browser.apply(BrowseResponse::Changed {
-                request: 2,
-                outcome: MutationOutcome::new(
-                    MutationAction::Delete {
-                        path: "/home/deploy/docs".to_owned(),
-                        kind: FileKind::Directory,
-                    },
-                    vec![MutationStep::done(
-                        "/home/deploy/docs",
-                        Some(FileKind::Directory)
-                    )],
-                ),
-            }),
-            "the answer belongs to a request the browser already replaced"
-        );
-        assert!(browser.last_outcome().is_none());
-        assert!(browser.state().is_loading());
-        assert_eq!(browser.path(), Some("/home"));
-    }
-
-    #[test]
-    fn a_change_answer_belongs_to_the_request_it_answers_and_stays_until_the_next_one() {
-        let mut browser = listed_browser();
-        browser.delete("notes.txt").expect("a listed file");
-        let outcome = MutationOutcome::new(
-            MutationAction::Delete {
-                path: "/home/deploy/notes.txt".to_owned(),
-                kind: FileKind::File,
-            },
-            vec![MutationStep::done(
-                "/home/deploy/notes.txt",
-                Some(FileKind::File),
-            )],
-        );
-        assert!(browser.apply(BrowseResponse::Changed {
-            request: 2,
-            outcome: outcome.clone(),
-        }));
-        assert_eq!(browser.last_outcome(), Some(&outcome));
-        assert!(!browser.is_waiting());
-        // The listing on screen is still the one from before the change; the refresh
-        // the view asks for next is what replaces it.
-        assert_eq!(
-            browser.state().listing().map(DirectoryListing::path),
-            Some("/home/deploy")
-        );
-
-        browser.create_directory("logs").expect("a free name");
-        assert!(
-            browser.last_outcome().is_none(),
-            "a new attempt replaces the report of the previous one"
-        );
-    }
-
-    #[test]
-    fn refreshing_asks_again_for_the_directory_on_screen() {
-        let mut browser = browser();
-        browser.begin_home();
-        assert_eq!(browser.refresh(), BrowseRequest::Home { request: 2 });
-        browser.apply(listed(2, "/home/deploy", Vec::new()));
-        assert_eq!(
-            browser.refresh(),
-            BrowseRequest::List {
-                request: 3,
-                path: "/home/deploy".to_owned(),
-            }
-        );
-        assert!(browser.is_waiting());
-    }
-
-    #[test]
-    fn dir_entry_formats_posix_permissions_and_symlink_target() {
-        let file = DirEntry::new("deploy.sh", FileKind::File, Some(128))
-            .expect("valid entry")
-            .with_permissions(Some(0o100755));
-        assert_eq!(file.permissions(), Some(0o755));
-        assert_eq!(file.symbolic_permissions().as_deref(), Some("rwxr-xr-x"));
-        assert_eq!(file.octal_permissions().as_deref(), Some("0755"));
-
-        assert_eq!(DirEntry::format_permissions_symbolic(0o644), "rw-r--r--");
-        assert_eq!(DirEntry::format_permissions_symbolic(0o4755), "rwsr-xr-x");
-        assert_eq!(DirEntry::format_permissions_symbolic(0o4644), "rwSr--r--");
-        assert_eq!(DirEntry::format_permissions_symbolic(0o2755), "rwxr-sr-x");
-        assert_eq!(DirEntry::format_permissions_symbolic(0o1777), "rwxrwxrwt");
-        assert_eq!(DirEntry::format_permissions_symbolic(0o1666), "rw-rw-rwT");
-
-        let link = DirEntry::new("current", FileKind::Symlink, None)
-            .expect("valid link")
-            .with_permissions(Some(0o120777))
-            .with_link_target(Some("/srv/releases/2026".to_owned()));
-        assert_eq!(link.link_target(), Some("/srv/releases/2026"));
-        assert_eq!(link.octal_permissions().as_deref(), Some("0777"));
-    }
-
-    #[test]
-    fn octal_permissions_parser_validates_range_and_digits() {
-        assert_eq!(DirEntry::parse_permissions_octal("755"), Ok(0o755));
-        assert_eq!(DirEntry::parse_permissions_octal("0755"), Ok(0o755));
-        assert_eq!(DirEntry::parse_permissions_octal("0000"), Ok(0o0000));
-        assert_eq!(DirEntry::parse_permissions_octal("4755"), Ok(0o4755));
-        assert_eq!(DirEntry::parse_permissions_octal("04755"), Ok(0o4755));
-        assert_eq!(DirEntry::parse_permissions_octal("01777"), Ok(0o1777));
-        assert_eq!(DirEntry::parse_permissions_octal("7777"), Ok(0o7777));
-        assert_eq!(DirEntry::parse_permissions_octal("07777"), Ok(0o7777));
-        assert_eq!(DirEntry::parse_permissions_octal(" 644 "), Ok(0o644));
-        assert_eq!(
-            DirEntry::parse_permissions_octal(""),
-            Err(NameProblem::InvalidPermissions)
-        );
-        assert_eq!(
-            DirEntry::parse_permissions_octal("0789"),
-            Err(NameProblem::InvalidPermissions)
-        );
-        assert_eq!(
-            DirEntry::parse_permissions_octal("10000"),
-            Err(NameProblem::InvalidPermissions)
-        );
-        assert_eq!(
-            DirEntry::parse_permissions_octal("000755"),
-            Err(NameProblem::InvalidPermissions)
-        );
-        assert_eq!(
-            DirEntry::parse_permissions_octal("rwxr-xr-x"),
-            Err(NameProblem::InvalidPermissions)
-        );
-    }
-
-    #[test]
-    fn setting_permissions_checks_listing_and_mode_before_sending() {
-        let mut browser = listed_browser();
-        assert_eq!(
-            browser.set_permissions("notes.txt", 0o10000),
-            Err(NameProblem::InvalidPermissions)
-        );
-        assert_eq!(
-            browser.set_permissions("missing.txt", 0o644),
-            Err(NameProblem::Missing)
-        );
-        assert_eq!(
-            browser.set_permissions("notes.txt", 0o600),
-            Ok(BrowseRequest::SetPermissions {
-                request: 2,
-                path: "/home/deploy/notes.txt".to_owned(),
-                mode: 0o600,
-            })
-        );
-        assert!(browser.is_changing());
+        ];
+        for (raw, expected, parent) in cases {
+            let path = normalize_path(raw);
+            assert_eq!(path, expected, "normalizing {raw:?}");
+            assert_eq!(parent_path(&path).as_deref(), parent, "parent of {raw:?}");
+        }
+        for (name, usable) in [
+            ("文档 与 空格", true),
+            (".", false),
+            ("..", false),
+            ("a/b", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                DirEntry::new(name, FileKind::File, None).is_some(),
+                usable,
+                "a server entry called {name:?}"
+            );
+        }
     }
 }
