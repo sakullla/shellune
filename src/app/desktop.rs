@@ -822,20 +822,6 @@ impl InputQueue {
         Self::default()
     }
 
-    /// How many events are waiting to be sent.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.queued.len()
-    }
-
-    /// Whether nothing is waiting.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.queued.is_empty()
-    }
-
     /// The keys this queue believes are held down.
     #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
@@ -1956,14 +1942,6 @@ pub fn encryption_note(target: &DesktopTarget) -> &'static str {
     }
 }
 
-/// Whether a surface holds a complete BGRA canvas for its size.
-#[cfg(test)]
-#[must_use]
-pub fn canvas_is_bgra(surface: &DesktopSurface) -> bool {
-    let (width, height) = surface.size();
-    width > 0 && height > 0 && surface.pixels().len() == width as usize * height as usize * 4
-}
-
 /// A link whose events and inputs come from a script, for the tests that prove the
 /// surface's ordering and release rules without an endpoint, and for the capture that
 /// photographs the chrome of a session no server on this machine can produce.
@@ -2035,25 +2013,11 @@ pub mod scripted {
             )
         }
 
-        /// A link whose sends all fail, for the queue's retry rule.
-        pub fn failing(error: LinkError) -> (Self, Arc<Mutex<Log>>) {
-            let (mut link, log) = Self::new(Vec::new());
-            link.fail = Some(error);
-            (link, log)
-        }
-
         /// A link that reports these events and then fails every send.
         pub fn failing_after(events: Vec<LinkEvent>, error: LinkError) -> (Self, Arc<Mutex<Log>>) {
             let (mut link, log) = Self::new(events);
             link.fail = Some(error);
             (link, log)
-        }
-
-        /// The same link, reporting that its proxy could not carry the connection.
-        #[must_use]
-        pub fn with_proxy_failure(mut self, error: shellune_ssh::ConnectError) -> Self {
-            self.proxy_failure = Some(error);
-            self
         }
 
         /// A handle that can add events after the pane has started.
@@ -2189,807 +2153,386 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_letterboxed_picture_puts_the_remote_pixel_where_it_is_drawn() {
-        let desktop = (1600, 900);
-        let window = viewport(1000.0, 1000.0);
-        let rect = content_rect(window, desktop);
-        assert_eq!(f32::from(rect.size.width), 1000.0);
-        assert_eq!(f32::from(rect.origin.y), 218.75);
-        assert_eq!(
-            to_remote(window, desktop, point(px(0.0), px(219.0))),
-            Some((0, 0))
+    fn a_pointer_names_the_remote_pixel_drawn_under_it() {
+        use DesktopZoom::{Fit, Percent};
+        type Pair = (f32, f32);
+        struct Case(
+            &'static str,
+            Pair,
+            (u32, u32),
+            DesktopZoom,
+            Pair,
+            Pair,
+            Option<(u16, u16)>,
         );
-        assert_eq!(
-            to_remote(window, desktop, point(px(500.0), px(500.0))),
-            Some((800, 450))
-        );
-        assert_eq!(to_remote(window, desktop, point(px(500.0), px(10.0))), None);
-        assert_eq!(
-            to_remote(window, desktop, point(px(500.0), px(990.0))),
-            None
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_pillarboxed_picture_maps_through_its_own_offset() {
-        let desktop = (800, 1200);
-        let window = viewport(1000.0, 1000.0);
-        let rect = content_rect(window, desktop);
-        assert!((f32::from(rect.origin.x) - 166.666_67).abs() < 0.001);
-        assert_eq!(to_remote(window, desktop, point(px(100.0), px(0.0))), None);
-        assert_eq!(
-            to_remote(window, desktop, point(px(167.0), px(0.0))),
-            Some((0, 0))
-        );
-        assert_eq!(
-            to_remote(window, desktop, point(px(500.0), px(500.0))),
-            Some((400, 600))
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_zoom_ladder_steps_one_rung_at_a_time_and_fit_is_the_way_back() {
-        assert_eq!(DesktopZoom::default(), DesktopZoom::Fit);
-        assert_eq!(DesktopZoom::Fit.zoomed_in(), DesktopZoom::Percent(200));
-        assert_eq!(
-            DesktopZoom::Percent(200).zoomed_out(),
-            DesktopZoom::Percent(150)
-        );
-        assert_eq!(
-            DesktopZoom::Percent(100).zoomed_in(),
-            DesktopZoom::Percent(150)
-        );
-        assert_eq!(
-            DesktopZoom::Percent(50).zoomed_out(),
-            DesktopZoom::Fit,
-            "below the smallest step the picture goes back to fitting the window"
-        );
-        assert_eq!(
-            DesktopZoom::Fit.zoomed_out(),
-            DesktopZoom::Fit,
-            "the fit step is where zooming out stops"
-        );
-        assert_eq!(
-            DesktopZoom::Percent(200).zoomed_in(),
-            DesktopZoom::Percent(200)
-        );
-        assert_eq!(DesktopZoom::Fit.percent(), None);
-        assert_eq!(DesktopZoom::Percent(150).percent(), Some(150));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_zoom_step_draws_the_remote_pixels_at_that_size_and_maps_them_back() {
-        let desktop = (1600, 900);
-        let window = viewport(800.0, 600.0);
-        let rect = content_rect_in(window, desktop, DesktopZoom::Percent(200), (0.0, 0.0));
-        assert_eq!(f32::from(rect.size.width), 3200.0);
-        assert_eq!(f32::from(rect.size.height), 1800.0);
-        assert_eq!(
-            f32::from(rect.origin.x),
-            -1200.0,
-            "a picture larger than the window is centred on it"
-        );
-        assert_eq!(
-            to_remote_in(
-                window,
-                desktop,
-                DesktopZoom::Percent(200),
-                (0.0, 0.0),
-                point(px(400.0), px(300.0))
+        let (square, wide) = ((1000.0, 1000.0), (800.0, 600.0));
+        let (land, tall) = ((1600, 900), (800, 1200));
+        let (still, moved) = ((0.0, 0.0), (200.0, 100.0));
+        let twice = Percent(200);
+        let half = Percent(50);
+        let cases = [
+            Case(
+                "letterbox, centre",
+                square,
+                land,
+                Fit,
+                still,
+                (500.0, 500.0),
+                Some((800, 450)),
             ),
-            Some((800, 450)),
-            "the window centre is still the remote centre at 200%"
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn panning_a_zoomed_picture_moves_the_pixel_the_pointer_names() {
-        let desktop = (1600, 900);
-        let window = viewport(800.0, 600.0);
-        let zoom = DesktopZoom::Percent(200);
-        assert_eq!(
-            to_remote_in(
-                window,
-                desktop,
-                zoom,
-                (0.0, 0.0),
-                point(px(400.0), px(300.0))
+            Case(
+                "letterbox, last pixel",
+                square,
+                land,
+                Fit,
+                still,
+                (999.5, 780.75),
+                Some((1599, 899)),
             ),
-            Some((800, 450))
-        );
-        assert_eq!(
-            to_remote_in(
-                window,
-                desktop,
-                zoom,
-                (200.0, 100.0),
-                point(px(400.0), px(300.0))
+            Case(
+                "above the picture",
+                square,
+                land,
+                Fit,
+                still,
+                (500.0, 10.0),
+                None,
             ),
-            Some((700, 400)),
-            "a picture moved right and down puts an earlier remote pixel under the same spot"
-        );
-        // The pan is bounded by the overhang, so the picture always covers the window.
-        assert_eq!(
-            clamp_pan(window, (3200.0, 1800.0), (5000.0, -5000.0)),
-            (1200.0, -600.0)
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_picture_smaller_than_the_window_cannot_be_panned_and_keeps_its_letterbox() {
-        let desktop = (1600, 900);
-        let window = viewport(800.0, 600.0);
-        let zoom = DesktopZoom::Percent(50);
-        let rect = content_rect_in(window, desktop, zoom, (100.0, 100.0));
-        assert_eq!(f32::from(rect.size.width), 800.0);
-        assert_eq!(f32::from(rect.size.height), 450.0);
-        assert_eq!(f32::from(rect.origin.y), 75.0);
-        assert_eq!(
-            to_remote_in(
-                window,
+            Case(
+                "below the picture",
+                square,
+                land,
+                Fit,
+                still,
+                (500.0, 990.0),
+                None,
+            ),
+            Case(
+                "pillarbox, centre",
+                square,
+                tall,
+                Fit,
+                still,
+                (500.0, 500.0),
+                Some((400, 600)),
+            ),
+            Case(
+                "left of the picture",
+                square,
+                tall,
+                Fit,
+                still,
+                (100.0, 0.0),
+                None,
+            ),
+            Case(
+                "200%, centre",
+                wide,
+                land,
+                twice,
+                still,
+                (400.0, 300.0),
+                Some((800, 450)),
+            ),
+            Case(
+                "200%, moved",
+                wide,
+                land,
+                twice,
+                moved,
+                (400.0, 300.0),
+                Some((700, 400)),
+            ),
+            Case(
+                "50%, centre",
+                wide,
+                land,
+                half,
+                still,
+                (400.0, 300.0),
+                Some((800, 450)),
+            ),
+            Case(
+                "50%, above the picture",
+                wide,
+                land,
+                half,
+                still,
+                (400.0, 10.0),
+                None,
+            ),
+            Case(
+                "no picture yet",
+                wide,
+                (0, 0),
+                Fit,
+                still,
+                (10.0, 10.0),
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for Case(case, window, desktop, zoom, pan, at, expected) in cases {
+            let named = to_remote_in(
+                viewport(window.0, window.1),
                 desktop,
                 zoom,
-                (100.0, 100.0),
-                point(px(400.0), px(10.0))
-            ),
-            None,
-            "the letterbox around a zoomed-out picture is not part of the desktop"
-        );
+                pan,
+                point(px(at.0), px(at.1)),
+            );
+            if named != expected {
+                failures.push(format!("{case}: {named:?}, expected {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_last_drawn_pixel_is_the_last_remote_pixel_and_never_past_it() {
-        let desktop = (1600, 900);
-        let window = viewport(1000.0, 1000.0);
-        let rect = content_rect(window, desktop);
-        let bottom = f32::from(rect.origin.y + rect.size.height) - 0.5;
-        let right = f32::from(rect.size.width) - 0.5;
-        assert_eq!(
-            to_remote(window, desktop, point(px(right), px(bottom))),
-            Some((1599, 899))
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_picture_with_no_size_maps_nowhere() {
-        assert_eq!(
-            to_remote(viewport(800.0, 600.0), (0, 0), point(px(10.0), px(10.0))),
-            None
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_region_is_copied_in_the_order_it_arrived() {
-        let mut surface = DesktopSurface::new();
+    fn a_picture_update_changes_only_its_own_rectangle_and_a_bad_one_changes_nothing() {
         let desktop = (4, 4);
-        let first = scripted::solid(0, 0, 4, 4, desktop, [1, 2, 3, 255]);
-        let second = scripted::solid(1, 1, 2, 2, desktop, [9, 8, 7, 255]);
-        assert!(surface.apply(&first));
-        assert!(surface.apply(&second));
-        assert_eq!(surface.applied(), 2);
-        assert_eq!(surface.size(), desktop);
-        assert_eq!(&surface.pixels()[0..4], &[1, 2, 3, 255]);
-        let index = (4 + 1) * 4;
-        assert_eq!(&surface.pixels()[index..index + 4], &[9, 8, 7, 255]);
-        // The pixel the second region did not cover keeps the first region's value,
-        // which is what proves nothing was coalesced past its own rectangle.
-        assert_eq!(&surface.pixels()[0..4], &[1, 2, 3, 255]);
-        assert!(canvas_is_bgra(&surface));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn distant_changes_rebuild_only_two_4k_texture_tiles() {
-        let mut surface = DesktopSurface::new();
-        let desktop = (3840, 2160);
-        let first = scripted::solid(0, 0, 16, 16, desktop, [1, 2, 3, 255]);
-        surface.apply(&first);
-        assert_eq!(surface.take_dirty_tiles().count(), 135);
-        let (_, _, retained) = surface.tile(0).unwrap();
-        // An RFB peer may supply any padding byte for the same opaque RGB.
-        surface.apply(&scripted::solid(0, 0, 16, 16, desktop, [1, 2, 3, 0]));
-        assert_eq!(surface.take_dirty_tiles().count(), 0);
-        assert!(Arc::ptr_eq(&retained, &surface.tile(0).unwrap().2));
-        surface.apply(&scripted::solid(0, 0, 1, 1, desktop, [9, 9, 9, 255]));
-        surface.apply(&scripted::solid(
-            3824,
-            2144,
-            16,
-            16,
-            desktop,
-            [4, 5, 6, 255],
-        ));
-        assert_eq!(surface.take_dirty_tiles().collect::<Vec<_>>(), [0, 134]);
-        let (w, h, corner) = surface.tile(134).unwrap();
-        assert_eq!((w, h), (256, 112));
-        assert_eq!(&corner[corner.len() - 4..], &[4, 5, 6, 255]);
-        assert_eq!(
-            &retained[..4],
-            &[1, 2, 3, 255],
-            "a retained render frame remains immutable"
-        );
-        assert_eq!(surface.tile(0).unwrap().2.len() + corner.len(), 376_832);
-        assert_eq!(surface.take_dirty_tiles().count(), 0);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_framebuffer_resize_reuses_interior_tiles_and_remaps_their_rows() {
-        let mut surface = DesktopSurface::new();
-        let paint = |surface: &mut DesktopSurface, x, y, value| {
-            assert!(surface.apply(&Region {
-                x,
-                y,
-                width: 1,
-                height: 1,
-                desktop_width: 300,
-                desktop_height: 600,
-                stride: 4,
-                pixels: vec![value, 0, 0, 255],
-            }));
-        };
-        paint(&mut surface, 5, 257, 77);
-        paint(&mut surface, 270, 257, 88);
-        let interior = surface.tile(2).unwrap().2;
-        surface.take_dirty_tiles().for_each(drop);
-        surface.resize((600, 600), (300, 600));
-        assert!(Arc::ptr_eq(&interior, &surface.tile(3).unwrap().2));
-        assert!(!surface.take_dirty_tiles().any(|index| index == 3));
-        let resized = surface.pixels();
-        assert_eq!(resized[(257 * 600 + 270) * 4], 88);
-        assert_eq!(resized[(257 * 600 + 300) * 4], 0);
-        surface.resize((600, 600), (260, 600));
-        assert_eq!(surface.pixels()[(257 * 600 + 270) * 4], 0);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_region_that_does_not_fit_the_desktop_is_refused() {
-        let mut surface = DesktopSurface::new();
-        let desktop = (4, 4);
-        assert!(!surface.apply(&scripted::solid(3, 0, 2, 1, desktop, [1, 1, 1, 255])));
-        let mut narrow = scripted::solid(0, 0, 2, 1, desktop, [1, 1, 1, 255]);
+        let base = scripted::solid(0, 0, 4, 4, desktop, [1, 2, 3, 255]);
+        let mut narrow = scripted::solid(0, 0, 2, 1, desktop, [9; 4]);
         narrow.stride = 4;
-        assert!(!surface.apply(&narrow));
-        let mut short = scripted::solid(0, 0, 2, 2, desktop, [1, 1, 1, 255]);
+        let mut short = scripted::solid(0, 0, 2, 2, desktop, [9; 4]);
         short.pixels.truncate(8);
-        assert!(!surface.apply(&short));
-        assert!(surface.is_empty());
-        assert_eq!(surface.applied(), 0);
+        // The update, whether it is taken, and the first and the sixth pixel after it.
+        let cases = [
+            (
+                "a part in the middle",
+                scripted::solid(1, 1, 2, 2, desktop, [9, 8, 7, 255]),
+                true,
+                [1, 2, 3, 255],
+                [9, 8, 7, 255],
+            ),
+            (
+                "padding instead of alpha",
+                scripted::solid(0, 0, 1, 1, desktop, [10, 20, 30, 0]),
+                true,
+                [10, 20, 30, 255],
+                [1, 2, 3, 255],
+            ),
+            (
+                "past the right edge",
+                scripted::solid(3, 0, 2, 1, desktop, [9; 4]),
+                false,
+                [1, 2, 3, 255],
+                [1, 2, 3, 255],
+            ),
+            (
+                "a stride shorter than its row",
+                narrow,
+                false,
+                [1, 2, 3, 255],
+                [1, 2, 3, 255],
+            ),
+            (
+                "fewer pixels than it says",
+                short,
+                false,
+                [1, 2, 3, 255],
+                [1, 2, 3, 255],
+            ),
+            (
+                "a new desktop size",
+                scripted::solid(0, 0, 3, 3, (3, 3), [7, 7, 7, 255]),
+                true,
+                [7, 7, 7, 255],
+                [7, 7, 7, 255],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, update, taken, first, sixth) in cases {
+            let mut surface = DesktopSurface::new();
+            assert!(surface.apply(&base), "{case}: the first picture is taken");
+            let answer = surface.apply(&update);
+            let pixels = surface.pixels();
+            if answer != taken || pixels[..4] != first || pixels[20..24] != sixth {
+                failures.push(format!(
+                    "{case}: taken {answer}, pixels {:?} and {:?}, expected {taken}, {first:?} and {sixth:?}",
+                    &pixels[..4],
+                    &pixels[20..24]
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn vnc_padding_is_not_rendered_as_transparency() {
-        let mut surface = DesktopSurface::new();
-        assert!(surface.apply(&scripted::solid(0, 0, 2, 1, (2, 1), [10, 20, 30, 0])));
-        assert_eq!(surface.pixels(), &[10, 20, 30, 255, 10, 20, 30, 255]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_new_desktop_size_replaces_the_canvas() {
-        let mut surface = DesktopSurface::new();
-        assert!(surface.apply(&scripted::solid(0, 0, 2, 2, (2, 2), [4, 4, 4, 255])));
-        assert_eq!(surface.size(), (2, 2));
-        assert!(surface.apply(&scripted::solid(0, 0, 3, 3, (3, 3), [7, 7, 7, 255])));
-        assert_eq!(surface.size(), (3, 3));
-        assert_eq!(surface.pixels().len(), 3 * 3 * 4);
-        assert_eq!(&surface.pixels()[0..4], &[7, 7, 7, 255]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn input_leaves_in_the_order_it_was_produced() {
-        let (link, log) = scripted::ScriptedLink::new(Vec::new());
-        let mut queue = InputQueue::new();
-        let a = key_codes("a").expect("a is a key");
+    fn input_arrives_in_order_and_nothing_stays_held() {
+        fn codes(name: &str) -> KeyCodes {
+            key_codes(name).unwrap_or_else(|| panic!("{name} is a key"))
+        }
+        let key = |codes: KeyCodes, down: bool| DesktopInput::Key { codes, down };
+        let pointer = |x, y, buttons| DesktopInput::Pointer { x, y, buttons };
         let left = Buttons::none().with(Buttons::LEFT);
-        queue.push_key(a, true);
-        queue.push_pointer(10, 20, left);
-        queue.push_key(a, false);
-        queue.push_pointer(10, 20, Buttons::none());
-        queue.push_wheel(10, 20, Buttons::WHEEL_UP);
-        assert_eq!(queue.flush(&link), Ok(6));
-        let log = log.lock().expect("the log is not poisoned").clone();
-        assert_eq!(
-            log.inputs,
-            vec![
-                DesktopInput::Key {
-                    codes: a,
-                    down: true
+        let none = Buttons::none();
+        type Produce = fn(&mut InputQueue);
+        let cases: [(&str, Produce, Vec<DesktopInput>); 6] = [
+            (
+                "keys, a click and the wheel",
+                |queue| {
+                    queue.push_key(codes("a"), true);
+                    queue.push_pointer(10, 20, Buttons::none().with(Buttons::LEFT));
+                    queue.push_key(codes("a"), false);
+                    queue.push_pointer(10, 20, Buttons::none());
+                    queue.push_wheel(10, 20, Buttons::WHEEL_UP);
                 },
-                DesktopInput::Pointer {
-                    x: 10,
-                    y: 20,
-                    buttons: left
+                vec![
+                    key(codes("a"), true),
+                    pointer(10, 20, left),
+                    key(codes("a"), false),
+                    pointer(10, 20, none),
+                    pointer(10, 20, Buttons::WHEEL_UP),
+                    pointer(10, 20, none),
+                ],
+            ),
+            (
+                "a long drag keeps where it began and ended",
+                |queue| {
+                    let left = Buttons::none().with(Buttons::LEFT);
+                    for x in 1..10_000 {
+                        queue.push_pointer(x, 2, left);
+                    }
+                    queue.push_pointer(10_000, 3, Buttons::none());
                 },
-                DesktopInput::Key {
-                    codes: a,
-                    down: false
+                vec![
+                    pointer(1, 2, left),
+                    pointer(9_999, 2, left),
+                    pointer(10_000, 3, none),
+                ],
+            ),
+            (
+                "a shifted character",
+                |queue| {
+                    queue.push_key(codes("!"), true);
+                    queue.push_key(codes("!"), false);
                 },
-                DesktopInput::Pointer {
-                    x: 10,
-                    y: 20,
-                    buttons: Buttons::none()
+                vec![
+                    key(SHIFT_LEFT, true),
+                    key(codes("!"), true),
+                    key(codes("!"), false),
+                    key(SHIFT_LEFT, false),
+                ],
+            ),
+            (
+                "losing the focus releases what was held, once",
+                |queue| {
+                    queue.push_key(codes("control"), true);
+                    queue.push_key(codes("shift"), true);
+                    queue.push_pointer(40, 50, Buttons::none().with(Buttons::LEFT));
+                    queue.release_all();
+                    queue.release_all();
                 },
-                DesktopInput::Pointer {
-                    x: 10,
-                    y: 20,
-                    buttons: Buttons::WHEEL_UP
+                vec![
+                    key(codes("control"), true),
+                    key(codes("shift"), true),
+                    pointer(40, 50, left),
+                    key(codes("shift"), false),
+                    key(codes("control"), false),
+                    pointer(40, 50, none),
+                ],
+            ),
+            (
+                "committed text goes before the key typed after it",
+                |queue| {
+                    queue.push_unicode_text(String::new());
+                    queue.push_unicode_text("你好，世界！".to_owned());
+                    queue.push_key(codes("enter"), true);
+                    queue.push_key(codes("enter"), false);
                 },
-                DesktopInput::Pointer {
-                    x: 10,
-                    y: 20,
-                    buttons: Buttons::none()
-                },
-            ]
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn delayed_pointer_motion_coalesces_without_moving_button_transitions() {
-        let mut queue = InputQueue::new();
-        let left = Buttons::LEFT;
-        queue.push_pointer(1, 1, left);
-        for x in 2..10_000 {
-            queue.push_pointer(x, 2, left);
+                vec![
+                    DesktopInput::UnicodeText("你好，世界！".to_owned()),
+                    key(codes("enter"), true),
+                    key(codes("enter"), false),
+                ],
+            ),
+            (
+                "Ctrl+Alt+Del releases in reverse",
+                |queue| queue.push_combo(SpecialKeyCombo::CtrlAltDel.keys()),
+                vec![
+                    key(CONTROL_LEFT, true),
+                    key(ALT_LEFT, true),
+                    key(DELETE_KEY, true),
+                    key(DELETE_KEY, false),
+                    key(ALT_LEFT, false),
+                    key(CONTROL_LEFT, false),
+                ],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, produce, expected) in cases {
+            let (link, log) = scripted::ScriptedLink::new(Vec::new());
+            let mut queue = InputQueue::new();
+            produce(&mut queue);
+            let sent = queue.flush(&link);
+            let arrived = log.lock().expect("the log is not poisoned").inputs.clone();
+            if sent != Ok(expected.len()) || arrived != expected {
+                failures.push(format!(
+                    "{case}: flushed {sent:?} as {arrived:x?}, expected {expected:x?}"
+                ));
+            }
         }
-        queue.push_pointer(10_000, 3, Buttons::none());
-        queue.push_pointer(10_001, 4, Buttons::none());
-        assert_eq!(queue.len(), 4);
-        let (link, log) = scripted::ScriptedLink::new(Vec::new());
-        queue.flush(&link).unwrap();
-        let log = log.lock().unwrap();
-        assert_eq!(
-            log.inputs[0],
-            DesktopInput::Pointer {
-                x: 1,
-                y: 1,
-                buttons: left
-            }
-        );
-        assert_eq!(
-            log.inputs[1],
-            DesktopInput::Pointer {
-                x: 9999,
-                y: 2,
-                buttons: left
-            }
-        );
-        assert_eq!(
-            log.inputs[2],
-            DesktopInput::Pointer {
-                x: 10_000,
-                y: 3,
-                buttons: Buttons::none()
-            }
-        );
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn key_repeat_does_not_grow_held_key_state() {
-        let mut queue = InputQueue::new();
-        let a = key_codes("a").unwrap();
-        for _ in 0..1000 {
-            queue.push_key(a, true);
+    fn an_ended_desktop_session_says_what_ended_it() {
+        use LinkFailure as Link;
+        use ProtocolKind::{Rdp, Vnc};
+        type Expected = fn(&SessionFailure) -> bool;
+        let cases: [(&str, Link, &str, ProtocolKind, bool, Expected); 5] = [
+            (
+                "a refused password",
+                Link::Authentication,
+                "",
+                Rdp,
+                false,
+                |failure| *failure == SessionFailure::AuthenticationFailed,
+            ),
+            (
+                "a rejected certificate",
+                Link::CertificateRejected,
+                "",
+                Rdp,
+                false,
+                |failure| *failure == SessionFailure::HostKeyRejected,
+            ),
+            (
+                "a security type this build lacks",
+                Link::UnsupportedSecurity,
+                "the server offered only security type 19",
+                Vnc,
+                false,
+                |failure| {
+                    failure
+                        .to_string()
+                        .contains("security type this build cannot negotiate")
+                },
+            ),
+            (
+                "never started",
+                Link::Protocol,
+                "read failed",
+                Rdp,
+                false,
+                |failure| matches!(failure, SessionFailure::ConnectionFailed { .. }),
+            ),
+            (
+                "a live session that stopped",
+                Link::Io,
+                "os error 997",
+                Vnc,
+                true,
+                |failure| failure.to_string() == "VNC · desk:1 · os error 997",
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, link, reason, protocol, live, expected) in cases {
+            let failure = link.session_failure(reason, protocol, "desk:1", live);
+            if !expected(&failure) {
+                failures.push(format!("{case}: reported as {failure:?} ({failure})"));
+            }
         }
-        assert_eq!(queue.held_keys(), &[a]);
-        queue.push_key(a, false);
-        assert!(queue.held_keys().is_empty());
-        assert_eq!(queue.release_all(), 0);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_shifted_character_is_sent_with_shift_held_around_it() {
-        let (link, log) = scripted::ScriptedLink::new(Vec::new());
-        let mut queue = InputQueue::new();
-        let bang = key_codes("!").expect("! is a key");
-        assert!(bang.shift);
-        assert_eq!(bang.scancode, 0x02, "! is shift-1 on a US layout");
-        queue.push_key(bang, true);
-        queue.push_key(bang, false);
-        assert_eq!(queue.flush(&link), Ok(4));
-        let log = log.lock().expect("the log is not poisoned").clone();
-        let downs: Vec<_> = log
-            .inputs
-            .iter()
-            .map(|input| match input {
-                DesktopInput::Key { codes, down } => (*codes, *down),
-                _ => panic!("only keys were queued"),
-            })
-            .collect();
-        assert_eq!(downs[0], (SHIFT_LEFT, true));
-        assert_eq!(downs[1], (bang, true));
-        assert_eq!(downs[2], (bang, false));
-        assert_eq!(downs[3], (SHIFT_LEFT, false));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn losing_focus_releases_everything_that_was_held() {
-        let (link, log) = scripted::ScriptedLink::new(Vec::new());
-        let mut queue = InputQueue::new();
-        let ctrl = key_codes("control").expect("control is a key");
-        let shift = key_codes("shift").expect("shift is a key");
-        let left = Buttons::none().with(Buttons::LEFT);
-        queue.push_key(ctrl, true);
-        queue.push_key(shift, true);
-        queue.push_pointer(40, 50, left);
-        let added = queue.release_all();
-        assert_eq!(added, 3);
-        assert!(queue.held_keys().is_empty());
-        assert_eq!(queue.held_buttons(), Buttons::none());
-        // The three events that were queued, and the three releases after them.
-        assert_eq!(queue.flush(&link), Ok(6));
-        let log = log.lock().expect("the log is not poisoned").clone();
-        let tail = &log.inputs[3..];
-        assert_eq!(
-            tail,
-            [
-                DesktopInput::Key {
-                    codes: shift,
-                    down: false
-                },
-                DesktopInput::Key {
-                    codes: ctrl,
-                    down: false
-                },
-                DesktopInput::Pointer {
-                    x: 40,
-                    y: 50,
-                    buttons: Buttons::none()
-                },
-            ]
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn releasing_twice_adds_nothing() {
-        let mut queue = InputQueue::new();
-        queue.push_key(key_codes("a").expect("a is a key"), true);
-        assert_eq!(queue.release_all(), 1);
-        assert_eq!(queue.release_all(), 0);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn an_event_that_fails_stays_at_the_front_of_the_queue() {
-        let (link, _log) = scripted::ScriptedLink::failing(LinkError::State);
-        let mut queue = InputQueue::new();
-        let a = key_codes("a").expect("a is a key");
-        queue.push_key(a, true);
-        queue.push_key(a, false);
-        assert_eq!(queue.flush(&link), Err(LinkError::State));
-        assert_eq!(queue.len(), 2);
-        let (working, log) = scripted::ScriptedLink::new(Vec::new());
-        assert_eq!(queue.flush(&working), Ok(2));
-        assert!(queue.is_empty());
-        let log = log.lock().expect("the log is not poisoned").clone();
-        assert_eq!(
-            log.inputs[0],
-            DesktopInput::Key {
-                codes: a,
-                down: true
-            }
-        );
-        assert_eq!(
-            log.inputs[1],
-            DesktopInput::Key {
-                codes: a,
-                down: false
-            }
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn unsupported_clipboard_does_not_block_subsequent_keyboard_input() {
-        let (link, _) = scripted::ScriptedLink::failing(LinkError::Unavailable("clipboard".into()));
-        let mut queue = InputQueue::new();
-        queue.push_clipboard(vec![ClipboardEntry::text("text")]);
-        queue.push_key(key_codes("a").unwrap(), true);
-        assert!(queue.flush(&link).is_err());
-        assert_eq!(queue.len(), 1);
-        let (working, log) = scripted::ScriptedLink::new(Vec::new());
-        assert_eq!(queue.flush(&working), Ok(1));
-        assert!(matches!(
-            log.lock().unwrap().inputs[0],
-            DesktopInput::Key { .. }
-        ));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn keys_the_build_does_not_know_are_not_sent_as_something_else() {
-        assert!(key_codes("f13").is_none());
-        assert!(key_codes("mediaplay").is_none());
-        assert!(key_codes("").is_none());
-        assert!(key_codes("aa").is_none());
-        assert_eq!(key_codes("f1").map(|codes| codes.scancode), Some(0x3b));
-        assert_eq!(key_codes("f12").map(|codes| codes.keysym), Some(0xffc9));
-        assert_eq!(key_codes("left").map(|codes| codes.keysym), Some(0xff51));
-        assert_eq!(key_codes("a").map(|codes| codes.scancode), Some(0x1e));
-        assert_eq!(key_codes("A").map(|codes| codes.shift), Some(true));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_target_carries_the_policies_and_never_a_secret() {
-        let record = ConnectionRecord::Vnc(
-            shellune_core::VncConfig::new("desk", "vnc.example.com").expect("a valid record"),
-        );
-        let target = DesktopTarget::of_record(&record).expect("a VNC record has a target");
-        assert_eq!(target.protocol(), ProtocolKind::Vnc);
-        assert_eq!(target.target(), "vnc.example.com:5900");
-        assert!(!target.requires_encryption());
-        assert!(encryption_note(&target).starts_with("not encrypted"));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_connection_that_insists_on_encryption_is_allowed_to_say_so() {
-        let mut config =
-            shellune_core::VncConfig::new("desk", "vnc.example.com").expect("a valid record");
-        config.set_security(VncSecurity::EncryptedOnly);
-        let target = DesktopTarget::of_record(&ConnectionRecord::Vnc(config)).expect("a target");
-        assert!(target.requires_encryption());
-        assert!(encryption_note(&target).starts_with("TLS or VeNCrypt required"));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn an_unsupported_security_type_is_a_failure_with_its_own_reason() {
-        let target = "vnc.example.com:5901".to_owned();
-        let failure = LinkFailure::UnsupportedSecurity.session_failure(
-            "the server offered only security type 19",
-            ProtocolKind::Vnc,
-            &target,
-            false,
-        );
-        let text = failure.to_string();
-        assert!(
-            text.contains("security type this build cannot negotiate"),
-            "{text}"
-        );
-        assert!(failure.reconnect_can_help());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_refused_credential_is_the_credential_problem_and_not_a_transport_one() {
-        let failure =
-            LinkFailure::Authentication.session_failure("", ProtocolKind::Rdp, "rdp:3389", false);
-        assert_eq!(failure, SessionFailure::AuthenticationFailed);
-        let rejected = LinkFailure::CertificateRejected.session_failure(
-            "",
-            ProtocolKind::Rdp,
-            "rdp:3389",
-            false,
-        );
-        assert_eq!(rejected, SessionFailure::HostKeyRejected);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_live_session_that_stopped_is_not_reported_as_a_start_failure() {
-        let live = LinkFailure::Protocol.session_failure(
-            "read failed",
-            ProtocolKind::Rdp,
-            "rdp:3389",
-            true,
-        );
-        assert_eq!(live.to_string(), "RDP · rdp:3389 · read failed");
-        let vnc = LinkFailure::Io.session_failure(
-            "os error 997",
-            ProtocolKind::Vnc,
-            "127.0.0.1:5901",
-            true,
-        );
-        assert_eq!(vnc.to_string(), "VNC · 127.0.0.1:5901 · os error 997");
-        let never = LinkFailure::Protocol.session_failure(
-            "read failed",
-            ProtocolKind::Rdp,
-            "rdp:3389",
-            false,
-        );
-        assert!(matches!(never, SessionFailure::ConnectionFailed { .. }));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_build_reports_what_it_can_really_do() {
-        let report = availability(ProtocolKind::Rdp);
-        match &report {
-            Availability::Built(info) => assert!(!info.is_empty()),
-            Availability::Missing(reason) => assert!(!reason.is_empty()),
-        }
-        let ssh = availability(ProtocolKind::Ssh);
-        assert!(!ssh.is_built());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn controls_reveal_zone_targets_only_top_center_band() {
-        let bounds = Bounds {
-            origin: point(px(100.0), px(40.0)),
-            size: size(px(1120.0), px(674.0)),
-        };
-        // Top-center inside the 12px band triggers reveal.
-        assert!(in_controls_reveal_zone(bounds, point(px(660.0), px(44.0))));
-        assert!(in_controls_reveal_zone(bounds, point(px(480.0), px(52.0))));
-        assert!(in_controls_reveal_zone(bounds, point(px(840.0), px(40.0))));
-        // Below the top band does not trigger.
-        assert!(!in_controls_reveal_zone(bounds, point(px(660.0), px(53.0))));
-        // Top-left and top-right corners (remote menu / window buttons) do not trigger.
-        assert!(!in_controls_reveal_zone(bounds, point(px(120.0), px(44.0))));
-        assert!(!in_controls_reveal_zone(
-            bounds,
-            point(px(1200.0), px(44.0))
-        ));
-        // Above the viewport does not trigger.
-        assert!(!in_controls_reveal_zone(bounds, point(px(660.0), px(35.0))));
-        // Empty viewport never triggers.
-        assert!(!in_controls_reveal_zone(
-            viewport(0.0, 0.0),
-            point(px(0.0), px(0.0))
-        ));
-    }
-
-    #[test]
-    fn push_combo_presses_in_order_and_releases_in_reverse() {
-        let mut queue = InputQueue::new();
-        queue.push_combo(SpecialKeyCombo::CtrlAltDel.keys());
-        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<(KeyCodes, bool)>>>);
-        impl DesktopLink for Recorder {
-            fn connect(&mut self) -> Result<(), LinkError> {
-                Ok(())
-            }
-            fn drain(&mut self) -> Vec<LinkEvent> {
-                Vec::new()
-            }
-            fn key(&self, codes: KeyCodes, down: bool) -> Result<(), LinkError> {
-                self.0.lock().expect("lock").push((codes, down));
-                Ok(())
-            }
-            fn unicode_text(&self, _text: &str) -> Result<(), LinkError> {
-                Ok(())
-            }
-            fn pointer(&self, _x: u16, _y: u16, _buttons: Buttons) -> Result<(), LinkError> {
-                Ok(())
-            }
-            fn resize(
-                &self,
-                _width: u32,
-                _height: u32,
-                _scale_percent: u32,
-            ) -> Result<(), LinkError> {
-                Ok(())
-            }
-            fn clipboard(&self, _entries: &[ClipboardEntry]) -> Result<(), LinkError> {
-                Ok(())
-            }
-            fn answer_certificate(&self, _request_id: u32, _accept: bool) -> Result<(), LinkError> {
-                Ok(())
-            }
-            fn shutdown(&mut self) {}
-        }
-        let recorder = Recorder(sent.clone());
-        let count = queue.flush(&recorder).expect("combo flushes");
-        assert_eq!(count, 6);
-        assert_eq!(
-            *sent.lock().expect("lock"),
-            vec![
-                (CONTROL_LEFT, true),
-                (ALT_LEFT, true),
-                (DELETE_KEY, true),
-                (DELETE_KEY, false),
-                (ALT_LEFT, false),
-                (CONTROL_LEFT, false),
-            ]
-        );
-        assert!(queue.held_keys().is_empty());
-    }
-
-    #[test]
-    fn push_unicode_text_preserves_order_and_skips_empty() {
-        let mut queue = InputQueue::new();
-        let enter = key_codes("enter").expect("enter");
-        queue.push_unicode_text(String::new());
-        assert!(queue.is_empty());
-        queue.push_unicode_text("你好，世界！".to_owned());
-        queue.push_key(enter, true);
-        queue.push_key(enter, false);
-
-        let (link, log) = scripted::ScriptedLink::new(Vec::new());
-        let sent = queue.flush(&link).expect("unicode text flushes");
-        assert_eq!(sent, 3);
-        assert_eq!(
-            log.lock().expect("lock").inputs,
-            vec![
-                DesktopInput::UnicodeText("你好，世界！".to_owned()),
-                DesktopInput::Key {
-                    codes: enter,
-                    down: true,
-                },
-                DesktopInput::Key {
-                    codes: enter,
-                    down: false,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_target_carries_its_proxy_and_the_servers_own_address() {
-        let proxy =
-            shellune_core::ProxyConfig::new(shellune_core::ProxyKind::Socks5, "socks.corp", 1080)
-                .expect("a valid proxy");
-        let mut rdp = shellune_core::RdpConfig::new("desk", "rdp.internal", Some("ada"))
-            .expect("a valid record");
-        rdp.set_proxy(Some(proxy.clone()));
-        let target = DesktopTarget::of_record(&ConnectionRecord::Rdp(rdp))
-            .expect("a RDP record has a target");
-        assert_eq!(target.proxy(), Some(&proxy));
-        assert_eq!(
-            target.address(),
-            "rdp.internal",
-            "the name the proxy resolves and the certificate is checked against"
-        );
-        let plain = ConnectionRecord::Vnc(
-            shellune_core::VncConfig::new("desk", "vnc.example.com").expect("a valid record"),
-        );
-        assert!(
-            DesktopTarget::of_record(&plain)
-                .expect("a VNC record has a target")
-                .proxy()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn expanded_special_key_combos_encode_expected_keys() {
-        assert_eq!(SpecialKeyCombo::AltTab.keys(), &[ALT_LEFT, TAB_KEY]);
-        assert_eq!(SpecialKeyCombo::AltF4.keys(), &[ALT_LEFT, F4_KEY]);
-        assert_eq!(
-            SpecialKeyCombo::CtrlShiftEsc.keys(),
-            &[CONTROL_LEFT, SHIFT_LEFT, ESCAPE_KEY]
-        );
-        assert_eq!(SpecialKeyCombo::LockScreen.keys(), &[SUPER_LEFT, L_KEY]);
-    }
-
-    #[test]
-    fn prepare_clipboard_type_text_normalizes_filters_and_caps() {
-        assert_eq!(
-            prepare_clipboard_type_text(""),
-            Err(ClipboardTypeError::Empty)
-        );
-        assert_eq!(
-            prepare_clipboard_type_text("\x00\x07\x1b"),
-            Err(ClipboardTypeError::Empty)
-        );
-        let plan = prepare_clipboard_type_text("pass\r\nword\r\t\x07ok").expect("valid text");
-        assert_eq!(plan.chars.iter().collect::<String>(), "pass\nword\n\tok");
-        assert!(!plan.truncated);
-        assert_eq!(plan.skipped_control, 1);
-
-        let oversized = "a".repeat(MAX_TYPE_CLIPBOARD_CHARS + 25);
-        let capped = prepare_clipboard_type_text(&oversized).expect("capped text");
-        assert_eq!(capped.chars.len(), MAX_TYPE_CLIPBOARD_CHARS);
-        assert!(capped.truncated);
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

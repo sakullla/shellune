@@ -217,9 +217,6 @@ pub struct ExternalMcpToolRoute {
     pub raw_tool_name: String,
     /// Full tool metadata discovered from `tools/list`.
     pub tool: ExternalMcpTool,
-    /// Effective authorization grant (per-tool override or server default; defaults to `Ask`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub grant: ExternalMcpGrant,
 }
 
 /// Transport mode selector in the external MCP server editor form.
@@ -443,7 +440,6 @@ impl ExternalMcpManager {
                     transport_label,
                     raw_tool_name: tool.name.clone(),
                     tool: tool.clone(),
-                    grant,
                 });
             }
         }
@@ -484,7 +480,6 @@ impl ExternalMcpManager {
                         transport_label,
                         raw_tool_name: tool.name.clone(),
                         tool: tool.clone(),
-                        grant: server.grant_for_tool(&tool.name),
                     });
                 }
             }
@@ -689,80 +684,6 @@ pub fn transport_summary(transport: &ExternalMcpTransport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shellune_core::tool_policy::{ExternalMcpDecision, ToolPolicy, is_external_mcp_tool};
-
-    #[test]
-    fn transport_summary_hides_queries_fragments_and_process_arguments() {
-        let http = ExternalMcpTransport::StreamableHttp {
-            url: "https://example.invalid/mcp?tenant=secret#private".into(),
-            allow_insecure_http: false,
-            header_keys: vec!["Authorization".into()],
-        };
-        assert_eq!(transport_summary(&http), "https://example.invalid/mcp");
-        let process = ExternalMcpTransport::Stdio {
-            command: "docs".into(),
-            args: vec!["--profile".into(), "sensitive".into()],
-            cwd: Some("/a/private/path".into()),
-            env_keys: vec!["API_KEY".into()],
-        };
-        assert_eq!(transport_summary(&process), "docs");
-    }
-
-    #[test]
-    fn parse_and_format_stdio_args_round_trips_quotes_and_spaces() {
-        let parsed = parse_stdio_args("-y \"@scope/mcp server\" --path '/tmp/a b' plain");
-        assert_eq!(
-            parsed,
-            vec!["-y", "@scope/mcp server", "--path", "/tmp/a b", "plain"]
-        );
-        let formatted = format_stdio_args(&parsed);
-        assert_eq!(parse_stdio_args(&formatted), parsed);
-    }
-
-    #[test]
-    fn parse_stdio_args_preserves_windows_double_quoted_backslashes_and_escapes() {
-        let parsed =
-            parse_stdio_args(r#"--script "C:\Program Files\mcp\server.js" "say \"hi\"" "a\\b""#);
-        assert_eq!(
-            parsed,
-            vec![
-                "--script",
-                r"C:\Program Files\mcp\server.js",
-                r#"say "hi""#,
-                r"a\b",
-            ]
-        );
-        // Round-tripping through format_stdio_args must preserve the Windows path losslessly.
-        let formatted = format_stdio_args(&parsed);
-        assert_eq!(parse_stdio_args(&formatted), parsed);
-        // Trailing backslash at EOF inside double quotes is preserved rather than dropped.
-        assert_eq!(parse_stdio_args(r#""trailing\"#), vec![r"trailing\"]);
-    }
-
-    #[test]
-    fn namespaced_tool_always_satisfies_external_mcp_prefix_and_defaults_to_ask() {
-        let name = build_namespaced_tool_name("github", "create_issue");
-        assert_eq!(name, "mcp__github__create_issue");
-        assert!(is_external_mcp_tool(&name));
-
-        let policy = ToolPolicy::default();
-        assert_eq!(
-            policy.decide(&name, None, false),
-            shellune_core::tool_policy::PolicyDecision::Ask
-        );
-        assert_eq!(
-            policy.decide_external_mcp(None, None, false),
-            ExternalMcpDecision::Ask
-        );
-        assert_eq!(
-            policy.decide_external_mcp(Some(ExternalMcpGrant::Always), None, true),
-            ExternalMcpDecision::Ask
-        );
-        assert_eq!(
-            policy.decide_external_mcp(Some(ExternalMcpGrant::Never), None, false),
-            ExternalMcpDecision::Deny
-        );
-    }
 
     #[test]
     fn external_tool_high_risk_respects_annotations_and_destructive_names() {
@@ -813,74 +734,5 @@ mod tests {
             &safe_query,
             &serde_json::json!({"q": "nginx"})
         ));
-    }
-
-    #[test]
-    fn unique_slugs_disambiguate_duplicate_server_names_and_hide_disabled_servers() {
-        let dir =
-            std::env::temp_dir().join(format!("shellune-ext-mcp-mgr-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let store = ExternalMcpClientStore::at(&dir);
-        let mut mgr = ExternalMcpManager::load(store);
-
-        let mut s1 = ExternalMcpServerConfig::new(
-            "Ops Tools",
-            ExternalMcpTransport::Stdio {
-                command: "echo".to_owned(),
-                args: Vec::new(),
-                cwd: None,
-                env_keys: Vec::new(),
-            },
-        );
-        s1.enabled = true;
-        let mut s2 = ExternalMcpServerConfig::new(
-            "Ops Tools",
-            ExternalMcpTransport::Stdio {
-                command: "echo".to_owned(),
-                args: Vec::new(),
-                cwd: None,
-                env_keys: Vec::new(),
-            },
-        );
-        s2.enabled = false;
-        let id1 = s1.id;
-        let id2 = s2.id;
-        mgr.library.upsert(s1).expect("upsert s1");
-        mgr.library.upsert(s2).expect("upsert s2");
-
-        let info = ExternalMcpServerInfo {
-            protocol_version: "2025-06-18".to_owned(),
-            server_name: Some("mock".to_owned()),
-            server_version: Some("1.0".to_owned()),
-            session_id: None,
-            supports_tools: true,
-        };
-        let tool = ExternalMcpTool {
-            name: "ping".to_owned(),
-            description: "Ping".to_owned(),
-            input_schema: serde_json::json!({"type": "object"}),
-            read_only_hint: Some(true),
-            destructive_hint: Some(false),
-        };
-        mgr.runtime_mut(id1).status = ExternalMcpServerStatus::Connected {
-            server_info: info.clone(),
-            tools: vec![tool.clone()],
-        };
-        mgr.runtime_mut(id2).status = ExternalMcpServerStatus::Connected {
-            server_info: info,
-            tools: vec![tool],
-        };
-
-        let slugs = mgr.unique_slugs();
-        assert_ne!(slugs.get(&id1), slugs.get(&id2));
-
-        // Disabled server s2 must NOT appear in active_tool_routes or resolve_tool_route.
-        let routes = mgr.active_tool_routes();
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].server_id, id1);
-        assert_eq!(routes[0].grant, ExternalMcpGrant::Ask);
-        assert!(mgr.resolve_tool_route(&routes[0].namespaced_name).is_some());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

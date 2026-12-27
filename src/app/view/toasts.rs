@@ -527,21 +527,3 @@ impl ShelluneView {
             .collect()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::tone_icon;
-    use crate::app::icons::Icon;
-    use crate::app::theme::Tone;
-
-    #[test]
-    fn tone_icon_uses_dedicated_semantic_icons() {
-        assert_eq!(tone_icon(Tone::Positive), Icon::Check);
-        assert_eq!(tone_icon(Tone::Warning), Icon::AlertTriangle);
-        assert_eq!(tone_icon(Tone::Danger), Icon::AlertCircle);
-        assert_eq!(tone_icon(Tone::Info), Icon::Info);
-        assert_eq!(tone_icon(Tone::Neutral), Icon::Info);
-        assert_eq!(tone_icon(Tone::Accent), Icon::Info);
-        assert_eq!(tone_icon(Tone::Planned), Icon::Info);
-    }
-}

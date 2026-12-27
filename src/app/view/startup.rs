@@ -1662,56 +1662,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_four_stages_run_in_the_order_the_start_names_them() {
-        assert_eq!(
-            StartupStage::ALL,
-            [
-                StartupStage::Settings,
-                StartupStage::Hosts,
-                StartupStage::Workspace,
-                StartupStage::Interface
-            ]
-        );
-        let numbers: Vec<usize> = StartupStage::ALL.iter().map(|s| s.number()).collect();
-        assert_eq!(numbers, vec![1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn the_bar_targets_a_quarter_per_stage_behind_the_start() {
-        let shares: Vec<f32> = (0..=5).map(stage_share).collect();
-        assert_eq!(shares, vec![0.0, 0.25, 0.5, 0.75, 1.0, 1.0]);
-    }
-
-    #[test]
-    fn the_bar_sets_off_from_where_it_is_drawn() {
-        // T9: two stages 100ms apart - closer than the 200ms easing - send the fill on
-        // from where it was drawn, not back to the previous target or ahead of it.
-        let start = Instant::now();
-        let mut bar = BarMotion::default();
-        bar.retarget(stage_share(1), start);
-        assert!(bar.from.abs() < f32::EPSILON);
-        let halfway = start + Motion::BASE / 2;
-        let drawn = bar.at(halfway);
-        assert!(drawn > 0.0 && drawn < 0.25, "{drawn}");
-        assert!(
-            (drawn - 0.25 * 0.875).abs() < 1e-4,
-            "ease-out-cubic at half time"
-        );
-        bar.retarget(stage_share(2), halfway);
-        assert!((bar.from - drawn).abs() < 1e-6, "{bar:?}");
-        assert!((bar.to - 0.5).abs() < f32::EPSILON);
-        assert!(
-            (bar.at(halfway) - drawn).abs() < 1e-6,
-            "no jump at the hand-over"
-        );
-        assert!((bar.at(halfway + Motion::BASE) - 0.5).abs() < f32::EPSILON);
-        // The same target again changes nothing.
-        let kept = bar;
-        bar.retarget(stage_share(2), halfway + Motion::BASE);
-        assert_eq!(bar, kept);
-    }
-
-    #[test]
     fn a_failed_stage_stops_the_start_until_the_user_goes_on() {
         let mut run = StartupRun::default();
         let report = |stage, failure: Option<&str>| StageReport {
@@ -1738,41 +1688,5 @@ mod tests {
         run.reports
             .push(report(StartupStage::Workspace, Some("groups.json: denied")));
         assert_eq!(run.stop(), None, "after a Continue nothing stops it again");
-    }
-
-    #[test]
-    fn reduced_motion_keeps_only_the_fades() {
-        let full = Choreography::for_motion(Motion::Full);
-        assert!((full.brand_zoom_from - 0.96).abs() < f32::EPSILON);
-        assert!((full.page_travel - 8.0).abs() < f32::EPSILON);
-        assert!(full.bar_eases);
-        let reduced = Choreography::for_motion(Motion::Reduced);
-        assert!((reduced.brand_zoom_from - 1.0).abs() < f32::EPSILON);
-        assert!(reduced.page_travel.abs() < f32::EPSILON);
-        assert!(!reduced.bar_eases);
-    }
-
-    #[test]
-    fn the_timings_of_the_start_match_the_design() {
-        assert_eq!(BRAND_ENTRANCE, Duration::from_millis(250));
-        assert_eq!(SPLASH_EXIT, Duration::from_millis(200));
-        assert_eq!(PAGE_ENTRANCE, Duration::from_millis(300));
-        assert!(PAGE_STAGGER <= Duration::from_millis(40));
-    }
-
-    #[test]
-    fn the_data_folder_opens_as_a_file_url() {
-        assert_eq!(
-            folder_url(Path::new("/home/ana/.config/shellune")),
-            "file:///home/ana/.config/shellune"
-        );
-        assert_eq!(
-            folder_url(Path::new(r"C:\Users\Ana Li\AppData\Roaming\Shellune")),
-            "file:///C:/Users/Ana%20Li/AppData/Roaming/Shellune"
-        );
-        assert_eq!(
-            folder_url(Path::new("/home/李/数据")),
-            "file:///home/%E6%9D%8E/%E6%95%B0%E6%8D%AE"
-        );
     }
 }

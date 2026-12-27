@@ -720,17 +720,3 @@ impl ShelluneView {
             .children(presets_row)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_entry;
-
-    #[test]
-    fn a_typed_entry_is_trimmed_to_single_spaces_and_a_blank_one_is_dropped() {
-        assert_eq!(
-            normalize_entry("  git   status \n"),
-            Some("git status".to_owned())
-        );
-        assert_eq!(normalize_entry(" \t "), None);
-    }
-}

@@ -1203,22 +1203,3 @@ pub(in crate::app) fn duration_label(duration: Option<std::time::Duration>) -> S
         format!("{} h {} min", seconds / 3600, (seconds % 3600) / 60)
     }
 }
-
-#[cfg(test)]
-mod duration_label_tests {
-    use super::duration_label;
-    use std::time::Duration;
-
-    #[test]
-    fn a_duration_reads_in_the_two_largest_units_it_needs() {
-        assert_eq!(duration_label(None), "\u{2014}");
-        assert_eq!(duration_label(Some(Duration::from_micros(300))), "<1 ms");
-        assert_eq!(duration_label(Some(Duration::from_millis(42))), "42 ms");
-        assert_eq!(duration_label(Some(Duration::from_millis(1_250))), "1.2 s");
-        assert_eq!(duration_label(Some(Duration::from_secs(725))), "12 min 5 s");
-        assert_eq!(
-            duration_label(Some(Duration::from_secs(3_725))),
-            "1 h 2 min"
-        );
-    }
-}

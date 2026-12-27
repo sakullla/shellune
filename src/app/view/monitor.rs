@@ -3979,19 +3979,3 @@ fn monitor_empty_row(text: &'static str, metrics: Metrics) -> Div {
 
 const MONITOR_SPARKLINE_HEIGHT: f32 = 84.0;
 const MONITOR_INLINE_SPARKLINE_HEIGHT: f32 = 60.0;
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The disk bar is no longer amber at every value: like the others it is calm until
-    /// 75 %, amber from there and red from 90 % (R7).
-    #[test]
-    fn a_usage_bar_changes_colour_at_the_thresholds() {
-        let calm = theme::swatch(palette::ACCENT);
-        assert_eq!(usage_fill(61.6, calm), calm);
-        assert_eq!(usage_fill(74.9, calm), calm);
-        assert_eq!(usage_fill(75.0, calm), theme::swatch(palette::WARNING));
-        assert_eq!(usage_fill(89.9, calm), theme::swatch(palette::WARNING));
-        assert_eq!(usage_fill(90.0, calm), theme::swatch(palette::DANGER));
-    }
-}

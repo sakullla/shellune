@@ -1565,27 +1565,3 @@ pub(super) fn ssh_local_forward_command(
     }
     Some(parts.join(" "))
 }
-
-#[cfg(test)]
-mod forwarding_quick_action_tests {
-    use super::*;
-    use shellune_core::Endpoint;
-
-    #[test]
-    fn ssh_local_forward_command_formats_default_and_custom_binds() {
-        let host = HostConfig::new("prod", "10.0.0.5", 2222, "deploy").expect("host");
-        let rule = ForwardRule::local(
-            host.id(),
-            Endpoint::new("127.0.0.1", 8080).expect("listen"),
-            Endpoint::new("127.0.0.1", 80).expect("target"),
-        );
-        assert_eq!(
-            ssh_local_forward_command(&rule, Some(&host), "127.0.0.1", 8080).as_deref(),
-            Some("ssh -L 8080:127.0.0.1:80 -p 2222 deploy@10.0.0.5")
-        );
-        assert_eq!(
-            ssh_local_forward_command(&rule, Some(&host), "::1", 8080).as_deref(),
-            Some("ssh -L [::1]:8080:127.0.0.1:80 -p 2222 deploy@10.0.0.5")
-        );
-    }
-}

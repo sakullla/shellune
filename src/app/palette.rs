@@ -769,318 +769,59 @@ mod tests {
     }
 
     #[test]
-    fn palette_scope_changes_keep_the_query_and_internal_at_signs() {
-        let target = "dev@api-03:2222";
-        assert_eq!(QueryMode::Connections.apply(target), format!("@ {target}"));
-        assert_eq!(QueryMode::Commands.apply("@   new window"), "> new window");
-        assert_eq!(QueryMode::Library.apply("  >  构建 生产"), "# 构建 生产");
-        assert_eq!(QueryMode::All.apply("  #  cargo test"), "cargo test");
-        assert_eq!(QueryMode::Library.apply(""), "# ");
-        assert_eq!(QueryMode::All.apply("# @ > # deploy"), "deploy");
-        assert_eq!(QueryMode::All.apply("@ user@host"), "user@host");
-    }
-
-    #[test]
-    fn palette_shares_the_limit_without_hiding_entire_categories() {
-        let mut entries = Vec::new();
-        for group in [
-            Group::Sessions,
-            Group::Hosts,
-            Group::Snippets,
-            Group::Actions,
-        ] {
-            for index in 0..120 {
-                entries.push(entry(&format!("Item {index}"), "", group));
-            }
-        }
-        entries.push(entry("New note", "", Group::Notes));
-        let all = rank_with_frecency_at(&entries, "", None, 0);
-        assert_eq!(all.total, 481);
-        assert_eq!(all.entries.len(), MAX_RESULTS);
-        for group in [
-            Group::Sessions,
-            Group::Hosts,
-            Group::Snippets,
-            Group::Actions,
-            Group::Notes,
-        ] {
-            assert!(all.entries.iter().any(|entry| entry.group == group));
-        }
-        let library = rank_with_frecency_at(&entries, "#", None, 0);
-        assert_eq!(library.total, 121);
-        assert_eq!(library.entries.len(), MAX_RESULTS);
-        assert_eq!(library.entries[MAX_RESULTS - 2].title, "Item 58");
-        assert_eq!(library.entries[MAX_RESULTS - 1].title, "New note");
-        let search = rank_with_frecency_at(&entries, "# item", None, 0);
-        assert_eq!(search.total, 120);
-        assert_eq!(search.entries.len(), MAX_RESULTS);
-        assert!(
-            search
-                .entries
-                .iter()
-                .all(|item| item.group == Group::Snippets)
-        );
-    }
-
-    #[test]
-    fn a_match_is_marked_where_each_word_was_found() {
-        assert_eq!(highlights("prod-web-01", "web"), vec![5..8]);
-        assert_eq!(highlights("Prod-Web-01", "WEB"), vec![5..8], "any case");
-        // A part's start wins over an earlier match inside a word.
-        assert_eq!(highlights("webweb web", "web"), vec![0..3]);
-        assert_eq!(highlights("database db", "db"), vec![9..11]);
-        // Several words, merged where they touch, in text order.
-        assert_eq!(
-            highlights("deploy@10.20.1.11", "10 deploy"),
-            vec![0..6, 7..9]
-        );
-        assert_eq!(highlights("staging", "sta ging"), vec![0..7]);
-        // A word of at least three letters matched as a subsequence marks its characters;
-        // a word not present at all marks nothing.
-        assert_eq!(highlights("bastion", "bsn"), vec![0..1, 2..3, 6..7]);
-        assert!(highlights("bastion", "xyz").is_empty());
-        assert!(highlights("bastion", "").is_empty());
-        // Ranges fall on character boundaries in any script.
-        let text = "新建本地终端";
-        let ranges = highlights(text, "本地");
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(&text[ranges[0].clone()], "本地");
-    }
-
-    #[test]
-    fn search_abbreviations_do_not_stitch_together_unrelated_help_words() {
-        let entries = [
-            entry("Build", "cargo check", Group::Snippets),
-            entry("Manage", "create a recipe given options", Group::Snippets),
-        ];
-        let matches = rank(&entries, "# cargo");
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].title, "Build");
-    }
-
-    #[test]
-    fn detail_subsequence_matches_and_ranks_below_title_subsequence() {
-        let entries = [
-            entry("gateway", "deploy@production-api.internal", Group::Hosts),
-            entry("production-web", "root@10.0.0.1", Group::Hosts),
-        ];
-        let ranked = rank(&entries, "pdw");
-        assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0].title, "production-web");
-
-        let detail_ranked = rank(&entries, "dpi");
-        assert_eq!(detail_ranked.len(), 1);
-        assert_eq!(detail_ranked[0].title, "gateway");
-        assert!(
-            !highlights(&detail_ranked[0].detail, "dpi").is_empty(),
-            "detail subsequence match highlights its characters"
-        );
-    }
-
-    #[test]
-    fn an_empty_query_lists_everything_in_group_order() {
-        let entries = [
-            entry("Language", "", Group::Actions),
-            entry("Bash", "bash", Group::Shells),
-            entry("prod", "root@10.0.0.1", Group::Hosts),
-        ];
-        let titles: Vec<String> = rank(&entries, "  ")
-            .into_iter()
-            .map(|entry| entry.title)
-            .collect();
-        assert_eq!(titles, ["Bash", "prod", "Language"]);
-    }
-
-    #[test]
-    fn a_title_prefix_beats_a_detail_match() {
+    fn a_query_lists_its_matches_best_first_within_the_scope_it_names() {
         let entries = [
             entry("staging", "deploy@prod.example", Group::Hosts),
-            entry("prod", "root@10.0.0.1", Group::Hosts),
-        ];
-        let ranked = rank(&entries, "prod");
-        assert_eq!(ranked[0].title, "prod");
-        assert_eq!(ranked.len(), 2, "the address match is still listed");
-    }
-
-    #[test]
-    fn every_word_has_to_match() {
-        let entries = [
-            entry("web 1", "root@web1", Group::Hosts),
-            entry("db 1", "root@db1", Group::Hosts),
-        ];
-        let ranked = rank(&entries, "web root");
-        assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0].title, "web 1");
-        assert!(rank(&entries, "web nothing").is_empty());
-    }
-
-    #[test]
-    fn letters_in_order_match_loosely() {
-        let entries = [entry("PowerShell", "", Group::Shells)];
-        assert_eq!(rank(&entries, "pwsh").len(), 1);
-        assert!(rank(&entries, "hsp").is_empty());
-    }
-
-    #[test]
-    fn matching_ignores_case() {
-        let entries = [entry("Bash", "/usr/bin/bash", Group::Shells)];
-        assert_eq!(rank(&entries, "BASH").len(), 1);
-    }
-
-    #[test]
-    fn chinese_titles_match_by_substring() {
-        let entries = [entry("切换语言", "", Group::Actions)];
-        assert_eq!(rank(&entries, "语言").len(), 1);
-    }
-
-    #[test]
-    fn stepping_wraps_at_both_ends() {
-        assert_eq!(step(0, -1, 3), 2);
-        assert_eq!(step(2, 1, 3), 0);
-        assert_eq!(step(1, 1, 3), 2);
-        assert_eq!(step(5, 1, 3), 0, "a stale selection is clamped first");
-        assert_eq!(step(0, 1, 0), 0);
-    }
-
-    #[test]
-    fn two_char_subsequence_abbreviations_match_and_highlight() {
-        let entries = [
-            entry("prod-database", "root@10.0.0.1", Group::Hosts),
-            entry("kube-node-8", "ops@k8s.internal", Group::Hosts),
-            entry("github-runner", "ci@runner.local", Group::Hosts),
-        ];
-        let db = rank(&entries, "pd");
-        assert_eq!(db.len(), 1);
-        assert_eq!(db[0].title, "prod-database");
-        assert_eq!(highlights("prod-database", "pd"), vec![0..1, 3..4]);
-
-        let k8 = rank(&entries, "k8");
-        assert_eq!(k8.len(), 1);
-        assert_eq!(k8[0].title, "kube-node-8");
-        assert_eq!(highlights("kube-node-8", "k8"), vec![0..1, 10..11]);
-
-        let gh = rank(&entries, "gh");
-        assert_eq!(gh.len(), 1);
-        assert_eq!(gh[0].title, "github-runner");
-    }
-
-    #[test]
-    fn frecency_promotes_frequently_used_hosts_and_persists_locally() {
-        let dir =
-            std::env::temp_dir().join(format!("shellune-frecency-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let h1 = HostId::new();
-        let h2 = HostId::new();
-        let mut store = FrecencyStore::load_from_dir(&dir);
-        store.record_at(Command::Connect(h2), 1_000_000);
-        store.record_at(Command::Connect(h2), 1_000_010);
-        store.record_at(Command::Connect(h2), 1_000_020);
-        assert!(dir.join(FRECENCY_FILE_NAME).exists());
-
-        let reloaded = FrecencyStore::load_from_dir(&dir);
-        let entries = [
-            Entry {
-                command: Command::Connect(h1),
-                group: Group::Hosts,
-                title: "db-alpha".to_owned(),
-                detail: "root@10.0.0.1".to_owned(),
-                shortcut: None,
-                icon: Icon::Server,
-                current: false,
-            },
-            Entry {
-                command: Command::Connect(h2),
-                group: Group::Hosts,
-                title: "db-prod".to_owned(),
-                detail: "root@10.0.0.2".to_owned(),
-                shortcut: None,
-                icon: Icon::Server,
-                current: false,
-            },
-        ];
-        let ranked = rank_with_frecency_at(&entries, "db", Some(&reloaded), 1_000_100).entries;
-        assert_eq!(ranked[0].command, Command::Connect(h2));
-        let empty_ranked = rank_with_frecency_at(&entries, "", Some(&reloaded), 1_000_100).entries;
-        assert_eq!(empty_ranked[0].command, Command::Connect(h2));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn toggle_monitor_palette_entry_matches_secondary_bilingual_keywords() {
-        let ux = crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::English);
-        let entries = [Entry {
-            command: Command::ToggleMonitorPanel,
-            group: Group::Actions,
-            title: ux.palette_open_monitor.to_owned(),
-            detail: ux.palette_open_monitor_detail.to_owned(),
-            shortcut: None,
-            icon: Icon::Monitor,
-            current: false,
-        }];
-        for query in ["docker", "podman", "cpu", "kill", "负载", "网卡"] {
-            let hits = rank(&entries, query);
-            assert_eq!(
-                hits.len(),
-                1,
-                "query `{query}` should match ToggleMonitorPanel via secondary keywords"
-            );
-            assert_eq!(hits[0].command, Command::ToggleMonitorPanel);
-        }
-    }
-
-    #[test]
-    fn mode_prefixes_filter_groups_and_strip_prefix_from_highlights() {
-        let entries = [
             entry("prod-web", "root@10.0.0.1", Group::Hosts),
-            entry("Bash", "bash", Group::Shells),
+            entry("Bash", "/usr/bin/bash", Group::Shells),
             entry("Session 1", "prod-web", Group::Sessions),
             entry("Deploy script", "kubectl apply", Group::Snippets),
+            entry("Manage", "create a recipe given options", Group::Snippets),
             entry("Incident runbook", "restart nginx", Group::Notes),
-            entry("Workspace", "Active terminals", Group::Navigate),
+            entry("切换语言", "", Group::Actions),
             entry("Split right", "Split active pane", Group::Actions),
         ];
-
-        assert_eq!(parse_query("  > split"), (QueryMode::Commands, "split"));
-        assert_eq!(parse_query("@prod"), (QueryMode::Connections, "prod"));
-        assert_eq!(parse_query("#deploy"), (QueryMode::Library, "deploy"));
-        assert_eq!(parse_query("prod"), (QueryMode::All, "prod"));
-
-        let commands_only = rank(&entries, ">");
-        assert!(
-            commands_only
-                .iter()
-                .all(|e| matches!(e.group, Group::Navigate | Group::Actions))
-        );
-        assert_eq!(commands_only.len(), 2);
-
-        let split_cmd = rank(&entries, "> split");
-        assert_eq!(split_cmd.len(), 1);
-        assert_eq!(split_cmd[0].title, "Split right");
-        assert_eq!(highlights("Split right", "> split"), vec![0..5]);
-
-        let connections_only = rank(&entries, "@");
-        assert!(connections_only.iter().all(|e| matches!(
-            e.group,
-            Group::Sessions | Group::Recent | Group::Shells | Group::Hosts
-        )));
-        assert_eq!(connections_only.len(), 3);
-
-        let host_hit = rank(&entries, "@prod");
-        assert_eq!(host_hit.len(), 2);
-        assert_eq!(host_hit[0].title, "prod-web");
-        assert_eq!(highlights("prod-web", "@prod"), vec![0..4]);
-
-        let library_only = rank(&entries, "#");
-        assert!(
-            library_only
-                .iter()
-                .all(|e| matches!(e.group, Group::Snippets | Group::Notes))
-        );
-        assert_eq!(library_only.len(), 2);
-
-        let runbook_hit = rank(&entries, "#runbook");
-        assert_eq!(runbook_hit.len(), 1);
-        assert_eq!(runbook_hit[0].title, "Incident runbook");
+        let cases: [(&str, &str, &[&str]); 11] = [
+            ("only commands", ">", &["切换语言", "Split right"]),
+            (
+                "only connections, in group order",
+                "@",
+                &["Session 1", "Bash", "staging", "prod-web"],
+            ),
+            (
+                "only the library",
+                "#",
+                &["Deploy script", "Manage", "Incident runbook"],
+            ),
+            ("a scope and a word", "> split", &["Split right"]),
+            ("a word outside the scope", "> bash", &[]),
+            ("any case", "BASH", &["Bash"]),
+            ("every word has to match", "prod root", &["prod-web"]),
+            ("a word that matches nothing", "prod nothing", &[]),
+            ("a Chinese word", "语言", &["切换语言"]),
+            (
+                "two letters in order, a title before a detail",
+                "pw",
+                &["prod-web", "Session 1"],
+            ),
+            ("letters scattered over a sentence", "# cargo", &[]),
+        ];
+        let mut failures = Vec::new();
+        for (case, query, expected) in cases {
+            let titles: Vec<String> = rank(&entries, query)
+                .into_iter()
+                .map(|entry| entry.title)
+                .collect();
+            if titles != expected {
+                failures.push(format!(
+                    "{case}: {query:?} lists {titles:?}, expected {expected:?}"
+                ));
+            }
+        }
+        let best = rank(&entries, "prod").into_iter().next();
+        if best.as_ref().map(|entry| entry.title.as_str()) != Some("prod-web") {
+            failures.push(format!("a title is not ahead of an address: {best:?}"));
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

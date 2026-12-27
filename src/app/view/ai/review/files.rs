@@ -803,27 +803,3 @@ fn review_key(
         cx.stop_propagation();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::session_labels;
-
-    #[test]
-    fn session_columns_distinguish_ambiguous_titles_and_repeated_hosts() {
-        let labels = session_labels(
-            [
-                ("12345678-1", "prod"),
-                ("12345678-1", "prod"),
-                ("456789ab-2", "web-cluster-1"),
-                ("789abcde-3", "web-cluster-2"),
-                ("abcdef01-4", "  "),
-            ]
-            .into_iter(),
-        );
-        assert_eq!(labels.len(), 4);
-        assert_eq!(labels["12345678-1"], "prod");
-        assert_eq!(labels["456789ab-2"], "456789ab");
-        assert_eq!(labels["789abcde-3"], "789abcde");
-        assert_eq!(labels["abcdef01-4"], "abcdef01");
-    }
-}

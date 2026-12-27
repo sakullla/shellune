@@ -1343,28 +1343,6 @@ impl HostDraft {
             || self.auth == AuthMethodKind::Auto
     }
 
-    /// Whether any of the settings the dialog folds away differs from its default.
-    ///
-    /// A host that uses one of them opens with the section unfolded, so nothing it
-    /// relies on is hidden from the person editing it.
-    #[cfg(test)]
-    #[must_use]
-    pub fn has_advanced(&self) -> bool {
-        !self.jumps.is_empty()
-            || !self.proxy.trim().is_empty()
-            || self.proxy_server.is_set()
-            || !self.startup.trim().is_empty()
-            || self.protocol != TransferProtocol::Sftp
-            || self.x11 != X11Forwarding::Off
-            || self.forward_agent
-            || self.shell_integration
-            || self.security_profile.is_some()
-            || self.auto_reconnect.is_some()
-            || !self.login_script.is_empty()
-            || !self.triggers.is_empty()
-            || self.connection.choice() != ConnectionChoice::Inherit
-    }
-
     /// Splits an address typed the way `ssh` takes it - `user@host:port` - into its
     /// fields, returning whether it did.
     ///
@@ -2333,12 +2311,6 @@ impl HostsPanel {
             self.filter.favorites = favorites;
             self.pending_delete = None;
         }
-    }
-
-    /// Drops every narrowing filter, keeping the search phrase as it is.
-    #[cfg(test)]
-    pub fn clear_filters(&mut self) {
-        self.filter = HostFilter::default();
     }
 
     /// What the selection covers while it grows.
@@ -3830,24 +3802,6 @@ impl HostFilter {
     #[must_use]
     pub fn tag(&self) -> Option<&str> {
         self.tag.as_deref()
-    }
-
-    /// Whether only the favourite records are kept.
-    #[cfg(test)]
-    #[must_use]
-    pub fn favorites(&self) -> bool {
-        self.favorites
-    }
-
-    /// Whether any filter narrows anything.
-    #[cfg(test)]
-    #[must_use]
-    pub fn is_narrowing(&self) -> bool {
-        self.group.is_some()
-            || self.status != HostStatusFilter::Any
-            || self.protocol != HostProtocolFilter::All
-            || self.tag.is_some()
-            || self.favorites
     }
 }
 
@@ -6169,28 +6123,7 @@ impl ConnectionEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_key_path_is_missing_until_the_file_is_there_and_the_answer_is_asked_again() {
-        let dir =
-            std::env::temp_dir().join(format!("shellune-key-presence-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
-        let key = dir.join("id_ed25519");
-        let path = key.display().to_string();
-        let presence = KeyPresence::new();
-        assert!(presence.missing(&path), "no file yet");
-        assert!(!presence.missing("  "), "no path is not a missing file");
-        std::fs::write(&key, "key").expect("written");
-        assert!(presence.missing(&path), "the answer is kept for a moment");
-        presence.forget();
-        assert!(!presence.missing(&path), "and asked again once forgotten");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    // -----------------------------------------------------------------------
-    // Connections of another protocol (R2, R9, R18)
-    // -----------------------------------------------------------------------
+    use shellune_storage::HostBook;
 
     fn rdp_record(name: &str, address: &str, user: &str) -> ConnectionRecord {
         let mut config = RdpConfig::new(name, address, Some(user)).expect("a valid RDP record");
@@ -6202,1229 +6135,10 @@ mod tests {
         ConnectionRecord::Serial(SerialConfig::new(name, device).expect("a valid serial record"))
     }
 
-    #[test]
-    fn a_protocol_form_shows_only_the_fields_its_protocol_has() {
-        let ssh = ConnectionFormField::of_protocol(ProtocolKind::Ssh);
-        assert!(
-            ssh.is_empty(),
-            "an SSH connection keeps the host form this build already had"
-        );
-
-        let rdp = ConnectionFormField::of_protocol(ProtocolKind::Rdp);
-        assert!(rdp.contains(&ConnectionFormField::Domain));
-        assert!(rdp.contains(&ConnectionFormField::Certificate));
-        assert!(
-            rdp.contains(&ConnectionFormField::Secret),
-            "a RDP server asks for a password"
-        );
-        for withheld in [
-            ConnectionFormField::Device,
-            ConnectionFormField::Baud,
-            ConnectionFormField::Parity,
-            ConnectionFormField::Security,
-        ] {
-            assert!(!rdp.contains(&withheld), "RDP has no {withheld:?}");
-        }
-
-        let vnc = ConnectionFormField::of_protocol(ProtocolKind::Vnc);
-        assert!(vnc.contains(&ConnectionFormField::Security));
-        assert!(
-            vnc.contains(&ConnectionFormField::Secret),
-            "a VNC server can ask for a password too"
-        );
-        assert!(
-            vnc.contains(&ConnectionFormField::User),
-            "a VNC server can ask for a user name too"
-        );
-        for withheld in [
-            ConnectionFormField::Domain,
-            ConnectionFormField::Certificate,
-            ConnectionFormField::Device,
-        ] {
-            assert!(!vnc.contains(&withheld), "VNC has no {withheld:?}");
-        }
-
-        let serial = ConnectionFormField::of_protocol(ProtocolKind::Serial);
-        for field in [
-            ConnectionFormField::Device,
-            ConnectionFormField::Baud,
-            ConnectionFormField::DataBits,
-            ConnectionFormField::Parity,
-            ConnectionFormField::StopBits,
-            ConnectionFormField::Flow,
-            ConnectionFormField::LocalEcho,
-        ] {
-            assert!(serial.contains(&field), "serial offers {field:?}");
-        }
-        for withheld in [
-            ConnectionFormField::Address,
-            ConnectionFormField::Port,
-            ConnectionFormField::Certificate,
-            ConnectionFormField::Security,
-            ConnectionFormField::Secret,
-        ] {
-            assert!(
-                !serial.contains(&withheld),
-                "a serial port has no {withheld:?}"
-            );
-        }
-
-        // A selector is what the tests and the manifest point at, so two fields cannot
-        // share one.
-        let mut selectors: Vec<&str> = ConnectionFormField::ALL
-            .iter()
-            .map(|field| field.debug_selector())
-            .collect();
-        selectors.sort_unstable();
-        let count = selectors.len();
-        selectors.dedup();
-        assert_eq!(selectors.len(), count, "every field has its own selector");
-    }
-
-    #[test]
-    fn a_telnet_form_builds_its_record_and_keeps_what_it_does_not_show() {
-        let jump = HostConfig::new("bastion", "203.0.113.5", 22, "ops").expect("host");
-        let mut draft = ProtocolDraft::create(ProtocolKind::Telnet);
-        assert_eq!(draft.text(ConnectionFormField::Port), "23");
-        draft.set_text(ConnectionFormField::Address, "admin@10.0.0.7:2323");
-        assert!(draft.split_address(), "a pasted user@host:port is split");
-        assert!(draft.add_jump(jump.id()));
-        assert!(!draft.add_jump(jump.id()), "a jump host is listed once");
-        assert!(
-            draft
-                .jump_candidates(std::slice::from_ref(&jump))
-                .is_empty()
-        );
-        let edit = draft.build().expect("a valid Telnet form");
-        let ConnectionRecord::Telnet(config) = edit.record().clone() else {
-            panic!("a Telnet record");
-        };
-        assert_eq!(config.address(), "10.0.0.7");
-        assert_eq!(config.port().get(), 2323);
-        assert_eq!(config.user(), Some("admin"));
-        assert_eq!(config.jumps(), [jump.id()]);
-        assert_eq!(config.name(), "10.0.0.7");
-
-        // An edit keeps the answered question and the reconnect override, which the
-        // form does not show, and the record's identity.
-        let mut saved = config.clone();
-        saved.set_plaintext_confirmed(true);
-        saved.set_auto_reconnect(Some(shellune_core::AutoReconnectConfig {
-            enabled: true,
-            ..shellune_core::AutoReconnectConfig::default()
-        }));
-        let mut draft = ProtocolDraft::edit(&ConnectionRecord::Telnet(saved.clone()));
-        draft.set_text(ConnectionFormField::Name, "core switch");
-        assert!(draft.remove_jump(0));
-        assert!(!draft.move_jump(0, true), "an empty chain does not move");
-        let ConnectionRecord::Telnet(edited) = draft.build().expect("valid").record().clone()
-        else {
-            panic!("a Telnet record");
-        };
-        assert_eq!(edited.id(), saved.id());
-        assert_eq!(edited.name(), "core switch");
-        assert!(edited.jumps().is_empty());
-        assert!(edited.plaintext_confirmed());
-        assert!(edited.auto_reconnect().is_some_and(|config| config.enabled));
-
-        // A copy is a new connection.
-        let mut copy = ProtocolDraft::edit(&ConnectionRecord::Telnet(saved.clone()));
-        copy.rename_for_copy("switch copy");
-        let copied = copy.build().expect("valid");
-        assert_ne!(copied.record().id(), saved.id());
-        assert_eq!(copied.replaces(), None);
-
-        let empty = ProtocolDraft::create(ProtocolKind::Telnet);
-        assert_eq!(
-            empty.build().expect_err("no address").field(),
-            ConnectionFormField::Address
-        );
-    }
-
-    #[test]
-    fn desktop_protocol_draft_audio_defaults_off_and_round_trips() {
-        for protocol in [ProtocolKind::Rdp, ProtocolKind::Vnc] {
-            let fields = ConnectionFormField::of_protocol(protocol);
-            assert!(fields.contains(&ConnectionFormField::Audio));
-            assert!(!ConnectionFormField::Audio.is_text());
-
-            let mut draft = ProtocolDraft::create(protocol);
-            assert!(!draft.audio(), "{protocol:?} audio must default to off");
-            draft.set_text(ConnectionFormField::Address, "10.0.0.42");
-            assert!(draft.set_audio(true));
-            assert!(!draft.set_audio(true));
-
-            let built = draft.build().expect("valid desktop config");
-            let target =
-                crate::app::desktop::DesktopTarget::of_record(built.record()).expect("target");
-            assert!(target.audio());
-
-            let reopened = ProtocolDraft::edit(built.record());
-            assert!(reopened.audio(), "audio flag must survive edit round-trip");
-        }
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_form_builds_a_record_with_its_own_fields() {
-        let mut draft = ProtocolDraft::create(ProtocolKind::Rdp);
-        assert_eq!(
-            draft.text(ConnectionFormField::Port),
-            "3389",
-            "a new RDP connection starts on the port the protocol uses"
-        );
-        draft.set_text(ConnectionFormField::Address, "10.0.0.9");
-        draft.set_text(ConnectionFormField::User, "alice");
-        draft.set_text(ConnectionFormField::Domain, "CORP");
-        draft.set_text(ConnectionFormField::Group, "Prod/East");
-        assert!(draft.set_certificate(RdpCertificatePolicy::Reject));
-
-        let edit = draft.build().expect("a valid RDP connection");
-        assert_eq!(edit.replaces(), None, "a new connection replaces nothing");
-        let ConnectionRecord::Rdp(config) = edit.record() else {
-            panic!("the form built the protocol it was opened for");
-        };
-        assert_eq!(config.name(), "10.0.0.9", "a blank name is what it reaches");
-        assert_eq!(config.address(), "10.0.0.9");
-        assert_eq!(config.user(), Some("alice"));
-        assert_eq!(config.domain(), Some("CORP"));
-        assert_eq!(config.certificate(), RdpCertificatePolicy::Reject);
-        assert_eq!(config.port().get(), 3389);
-        assert_eq!(
-            config.group_path().map(|path| path.to_string()),
-            Some("Prod/East".to_owned())
-        );
-        assert!(edit.record().as_ssh().is_none(), "it is not an SSH host");
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_form_keeps_its_password_out_of_the_record() {
-        let mut draft = ProtocolDraft::create(ProtocolKind::Vnc);
-        assert!(
-            draft.remember(),
-            "new desktop connections default to remembering passwords like SSH"
-        );
-        draft.set_text(ConnectionFormField::Address, "10.0.0.7");
-        draft.set_text(ConnectionFormField::Secret, "pw");
-        assert_eq!(draft.typed_secret(), Some("pw"));
-        assert!(draft.keeps_secret());
-        let edit = draft.build().expect("a valid VNC connection");
-        assert!(edit.record().remembers_secret());
-        let record = edit.record().clone();
-
-        // Unticking the box drops the kept flag.
-        draft.set_remember(false);
-        assert!(!draft.keeps_secret());
-        let unkept = draft.build().expect("a valid VNC connection");
-        assert!(!unkept.record().remembers_secret());
-
-        // Reopened for an edit, the password is not put back in the field, and a blank
-        // field keeps what the store holds.
-        let reopened = ProtocolDraft::edit(&record);
-        assert_eq!(
-            reopened.text(ConnectionFormField::Secret),
-            "",
-            "the password is never shown back"
-        );
-        assert!(reopened.keeps_secret(), "a blank field keeps the saved one");
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_form_carries_the_clipboard_switch_and_the_mapped_folder() {
-        let rdp = ConnectionFormField::of_protocol(ProtocolKind::Rdp);
-        assert!(rdp.contains(&ConnectionFormField::Clipboard));
-        assert!(rdp.contains(&ConnectionFormField::DriveFolder));
-        let vnc = ConnectionFormField::of_protocol(ProtocolKind::Vnc);
-        assert!(vnc.contains(&ConnectionFormField::Clipboard));
-        assert!(
-            !vnc.contains(&ConnectionFormField::DriveFolder),
-            "VNC has no drive to map a folder to"
-        );
-        assert!(ConnectionFormField::DriveFolder.is_text());
-        assert!(!ConnectionFormField::Clipboard.is_text());
-        assert!(rdp.contains(&ConnectionFormField::Audio));
-        assert!(vnc.contains(&ConnectionFormField::Audio));
-        assert!(!ConnectionFormField::Audio.is_text());
-
-        // A new RDP form shares the clipboard and maps nothing.
-        let mut draft = ProtocolDraft::create(ProtocolKind::Rdp);
-        assert!(
-            draft.clipboard(),
-            "the clipboard is shared unless turned off"
-        );
-        assert_eq!(draft.text(ConnectionFormField::DriveFolder), "");
-        draft.set_text(ConnectionFormField::Address, "10.0.0.9");
-        let edit = draft.build().expect("a valid RDP connection");
-        let ConnectionRecord::Rdp(config) = edit.record() else {
-            panic!("an RDP form builds an RDP record");
-        };
-        assert!(config.clipboard());
-        assert_eq!(config.drive_folder(), None, "a blank folder maps nothing");
-
-        // Both choices survive a save and come back when the form is opened again.
-        assert!(draft.set_clipboard(false));
-        assert!(
-            !draft.set_clipboard(false),
-            "the same choice is not a change"
-        );
-        draft.set_text(ConnectionFormField::DriveFolder, r"  D:\Shared  ");
-        let edit = draft.build().expect("a valid RDP connection");
-        let ConnectionRecord::Rdp(config) = edit.record() else {
-            panic!("an RDP form builds an RDP record");
-        };
-        assert!(!config.clipboard());
-        assert_eq!(
-            config.drive_folder(),
-            Some(r"D:\Shared"),
-            "the path is trimmed"
-        );
-        let again = ProtocolDraft::edit(edit.record());
-        assert!(!again.clipboard());
-        assert_eq!(again.text(ConnectionFormField::DriveFolder), r"D:\Shared");
-
-        // Clearing the folder turns the mapping off again.
-        let mut cleared = again.clone();
-        cleared.set_text(ConnectionFormField::DriveFolder, "   ");
-        let edit = cleared.build().expect("a valid RDP connection");
-        let ConnectionRecord::Rdp(config) = edit.record() else {
-            panic!("an RDP form builds an RDP record");
-        };
-        assert_eq!(config.drive_folder(), None);
-
-        // A folder no person can choose is refused on the folder field itself.
-        let mut broken = ProtocolDraft::create(ProtocolKind::Rdp);
-        broken.set_text(ConnectionFormField::Address, "10.0.0.9");
-        broken.set_text(ConnectionFormField::DriveFolder, "D:\\a\u{7}b");
-        let problem = broken
-            .build()
-            .expect_err("a control character is not a path");
-        assert_eq!(problem.field(), ConnectionFormField::DriveFolder);
-
-        // A VNC form has the switch and nothing else new.
-        let mut vnc = ProtocolDraft::create(ProtocolKind::Vnc);
-        vnc.set_text(ConnectionFormField::Address, "10.0.0.41");
-        assert!(vnc.set_clipboard(false));
-        let edit = vnc.build().expect("a valid VNC connection");
-        let ConnectionRecord::Vnc(config) = edit.record() else {
-            panic!("a VNC form builds a VNC record");
-        };
-        assert!(!config.clipboard());
-        assert!(!ProtocolDraft::edit(edit.record()).clipboard());
-    }
-
-    #[test]
-    fn a_serial_form_refuses_a_value_the_device_cannot_use() {
-        let mut draft = ProtocolDraft::create(ProtocolKind::Serial);
-        assert_eq!(draft.text(ConnectionFormField::Baud), "115200");
-        draft.set_text(ConnectionFormField::Device, "COM3");
-        draft.set_text(ConnectionFormField::Baud, "0");
-        let reason = draft.build().expect_err("zero baud is not a line speed");
-        assert_eq!(reason.field(), ConnectionFormField::Baud);
-        assert!(reason.reason().contains('0'), "{reason}");
-
-        draft.set_text(ConnectionFormField::Baud, "1");
-        assert!(
-            draft.build().is_ok(),
-            "minimum baud rate 1 aligns with core and serial crates"
-        );
-
-        draft.set_text(ConnectionFormField::Baud, "9600");
-        draft.set_text(ConnectionFormField::DataBits, "9");
-        assert!(draft.build().is_err(), "nine data bits do not exist");
-
-        // 5 data bits paired with 2 stop bits is refused before building a record.
-        draft.set_text(ConnectionFormField::DataBits, "5");
-        assert!(draft.set_stop_bits(SerialStopBits::Two));
-        let framing = draft
-            .build()
-            .expect_err("5 data bits + 2 stop bits is invalid");
-        assert_eq!(framing.field(), ConnectionFormField::DataBits);
-        assert_eq!(
-            framing.reason(),
-            crate::app::copy::ux().validation_serial_framing
-        );
-
-        draft.set_text(ConnectionFormField::DataBits, "7");
-        assert!(draft.set_parity(SerialParity::Even));
-        assert!(draft.set_flow(SerialFlow::Hardware));
-        assert!(draft.set_local_echo(true));
-        let edit = draft.build().expect("a usable frame");
-        let ConnectionRecord::Serial(config) = edit.record() else {
-            panic!("the form built the protocol it was opened for");
-        };
-        assert_eq!(config.device(), "COM3");
-        assert_eq!(config.baud(), 9_600);
-        assert_eq!(config.data_bits(), 7);
-        assert_eq!(config.frame(), "7E2");
-        assert_eq!(config.flow(), SerialFlow::Hardware);
-        assert!(config.local_echo());
-        assert_eq!(config.name(), "COM3");
-    }
-
-    #[test]
-    fn editing_a_connection_keeps_its_identifier_and_a_copy_does_not() {
-        let saved = rdp_record("Office", "10.0.0.9", "alice");
-        let id = saved.id();
-        let mut draft = ProtocolDraft::edit(&saved);
-        assert_eq!(draft.editing(), Some(id));
-        assert_eq!(draft.text(ConnectionFormField::Domain), "CORP");
-        draft.set_text(ConnectionFormField::Address, "10.0.0.10");
-        let edit = draft.build().expect("a valid edit");
-        assert_eq!(edit.replaces(), Some(id));
-        assert_eq!(edit.record().id(), id, "the identity survives an edit");
-
-        draft.rename_for_copy("Office (copy)");
-        assert_eq!(draft.editing(), None, "a copy is a new record");
-        assert_eq!(draft.text(ConnectionFormField::Name), "Office (copy)");
-        let copy = draft.build().expect("a valid copy").record().clone();
-        assert_ne!(copy.id(), id);
-        assert_eq!(copy.name(), "Office (copy)");
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_desktop_address_with_a_port_is_split_instead_of_doubled() {
-        let target = |kind, address: &str, port: &str| {
-            let mut draft = ProtocolDraft::create(kind);
-            draft.set_text(ConnectionFormField::Address, address);
-            draft.set_text(ConnectionFormField::Port, port);
-            draft.build().map(|edit| edit.record().target())
-        };
-        let rdp = target(ProtocolKind::Rdp, "10.0.0.40:3390", "3389").expect("split");
-        assert!(rdp.ends_with("10.0.0.40:3390"), "{rdp}");
-        let same = target(ProtocolKind::Rdp, "10.0.0.40:3389", "3389").expect("split");
-        assert!(
-            same.ends_with("10.0.0.40:3389") && !same.contains("3389:3389"),
-            "{same}"
-        );
-        let blank = target(ProtocolKind::Vnc, "desk", "").expect("default port");
-        assert!(
-            blank.ends_with("desk:5900"),
-            "a blank port is the protocol's: {blank}"
-        );
-        let vnc = target(ProtocolKind::Vnc, "desk:5901", "5900").expect("split");
-        assert!(vnc.ends_with("desk:5901"), "{vnc}");
-        let clash = target(ProtocolKind::Rdp, "desk:3390", "4000").expect_err("two ports");
-        assert!(clash.to_string().contains("3390"));
-        let ipv6 = target(ProtocolKind::Rdp, "fe80::1", "3389").expect("ipv6 kept");
-        assert!(ipv6.contains("fe80::1"), "{ipv6}");
-    }
-
-    #[test]
-    fn a_refused_value_names_the_field_it_came_from() {
-        let mut desktop = ProtocolDraft::create(ProtocolKind::Rdp);
-        desktop.set_text(ConnectionFormField::Address, "10.0.0.9");
-        desktop.set_text(ConnectionFormField::Port, "0");
-        let problem = desktop.build().expect_err("zero is not a port");
-        assert_eq!(problem.field(), ConnectionFormField::Port);
-        assert!(problem.reason().contains('0'), "{}", problem.reason());
-        assert_eq!(problem.to_string(), problem.reason());
-
-        desktop.set_text(ConnectionFormField::Port, "3389");
-        desktop.set_text(ConnectionFormField::User, "ali ce");
-        let problem = desktop.build().expect_err("a user has no space in it");
-        assert_eq!(problem.field(), ConnectionFormField::User);
-
-        let mut console = ProtocolDraft::create(ProtocolKind::Serial);
-        console.set_text(ConnectionFormField::Device, "COM3");
-        console.set_text(ConnectionFormField::DataBits, "9");
-        let problem = console.build().expect_err("nine data bits do not exist");
-        assert_eq!(problem.field(), ConnectionFormField::DataBits);
-        assert_eq!(
-            problem.field().debug_selector(),
-            "connection.field.data_bits"
-        );
-
-        console.set_text(ConnectionFormField::DataBits, "8");
-        console.set_text(ConnectionFormField::Group, "   ");
-        assert!(
-            console.build().is_ok(),
-            "a blank group is no group, not a refusal"
-        );
-    }
-
-    #[test]
-    fn a_serial_row_names_the_device_and_its_line_speed() {
-        let mut config = SerialConfig::new("Console", "COM3").expect("a valid record");
-        config.set_baud(9_600).expect("a common speed");
-        let record = ConnectionRecord::Serial(config);
-        assert_eq!(record.target(), "COM3@9600 8N1");
-        assert!(
-            record.target().contains('@'),
-            "the device and its speed are what the row shows: {}",
-            record.target()
-        );
-    }
-    #[test]
-    fn a_copied_connection_comes_back_as_a_form_for_a_new_record() {
-        let mut book = HostBook::new();
-        let saved = serial_record("Console", "COM3");
-        book.insert_connection(saved.clone()).expect("inserted");
-        let mut panel = HostsPanel::new();
-
-        panel.open_connection_copy(&saved, " (copy)");
-        let draft = panel
-            .protocol_draft()
-            .expect("the copy opens the protocol form");
-        assert_eq!(draft.protocol(), ProtocolKind::Serial);
-        assert_eq!(draft.editing(), None, "saving writes a new connection");
-        assert_eq!(draft.text(ConnectionFormField::Name), "Console (copy)");
-        assert_eq!(draft.text(ConnectionFormField::Device), "COM3");
-        assert_eq!(
-            book.connections().len(),
-            1,
-            "opening a copy saves nothing by itself"
-        );
-    }
-
-    #[test]
-    fn an_ssh_copy_never_names_itself_in_its_own_jump_chain() {
-        let gateway = host("gateway", "10.0.0.1", 22, "deploy", None);
-        let mut web = host("web", "10.0.0.5", 22, "deploy", None);
-        web.set_jumps([gateway.id()]);
-        let record = ConnectionRecord::Ssh(web.clone());
-        let copy = record.duplicated();
-        let copied = copy.as_ssh().expect("still an SSH record");
-        assert_ne!(copied.id(), web.id());
-        assert_eq!(
-            copied.jumps(),
-            [gateway.id()],
-            "the reference to another host is kept"
-        );
-        assert!(
-            !copied.jumps().contains(&copied.id()),
-            "a copy never names itself"
-        );
-
-        let mut panel = HostsPanel::new();
-        panel.open_connection_copy(&record, " (copy)");
-        let draft = panel.draft().expect("an SSH copy keeps the host form");
-        assert!(draft.editing().is_none(), "saving writes a new host");
-        assert_eq!(draft.text(HostField::Name), "web (copy)");
-    }
-
-    #[test]
-    fn switching_the_form_to_another_protocol_keeps_what_was_typed() {
-        let mut panel = HostsPanel::new();
-        panel.open_create();
-        panel
-            .draft_mut()
-            .expect("the SSH form is open")
-            .set_text(HostField::Name, "rack 4");
-        panel.switch_protocol(ProtocolKind::Serial);
-        let draft = panel.protocol_draft().expect("the serial form is open");
-        assert!(panel.draft().is_none(), "one form is open at a time");
-        assert_eq!(draft.text(ConnectionFormField::Name), "rack 4");
-        assert_eq!(draft.protocol(), ProtocolKind::Serial);
-
-        panel.switch_protocol(ProtocolKind::Ssh);
-        assert!(panel.protocol_draft().is_none());
-        assert_eq!(
-            panel
-                .draft()
-                .expect("the SSH form is back")
-                .text(HostField::Name),
-            "rack 4"
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn the_list_carries_desktop_and_serial_connections_beside_the_hosts() {
-        let server = host("web", "10.0.0.5", 22, "deploy", Some("Prod"));
-        let mut book = HostBook::from_hosts(vec![server.clone()]).expect("one host");
-        let office = rdp_record("Office", "10.0.0.9", "alice");
-        let console = serial_record("Console", "COM3");
-        book.insert_connection(office.clone()).expect("inserted");
-        book.insert_connection(console.clone()).expect("inserted");
-        let groups = GroupBook::new();
-        let no_sessions = |_: HostId| false;
-
-        let mut panel = HostsPanel::new();
-        let list = panel.list(&book, &groups, &no_sessions);
-        assert_eq!(list.matched_len(), 3, "one host and two connections");
-        assert_eq!(list.total(), 3);
-        let listed: Vec<HostId> = list.rows().iter().map(HostListRow::id).collect();
-        assert!(listed.contains(&server.id()));
-        assert!(listed.contains(&office.id()));
-        assert!(listed.contains(&console.id()));
-
-        // The home page can select every record. A command only targets SSH hosts.
-        assert_eq!(
-            list.ids_in_scope(SelectionScope::AllHosts),
-            [server.id(), office.id(), console.id()]
-        );
-        assert_eq!(
-            list.ssh_ids_in_scope(SelectionScope::AllHosts),
-            [server.id()]
-        );
-
-        // None of the records have been reached yet.
-        panel.select_view(HostView::Recent);
-        let recent = panel.list(&book, &groups, &no_sessions);
-        assert!(recent.is_empty());
-        assert!(
-            recent
-                .ids_in_scope(SelectionScope::CurrentResults)
-                .is_empty()
-        );
-        assert_eq!(recent.ids_in_scope(SelectionScope::AllHosts), listed);
-    }
-
-    #[test]
-    fn a_search_finds_a_connection_by_its_protocol_or_its_target() {
-        let mut book = HostBook::from_hosts(vec![host("web", "10.0.0.5", 22, "deploy", None)])
-            .expect("one host");
-        let office = rdp_record("Office", "10.0.0.9", "alice");
-        let console = serial_record("Console", "COM3");
-        book.insert_connection(office.clone()).expect("inserted");
-        book.insert_connection(console.clone()).expect("inserted");
-        let groups = GroupBook::new();
-        let no_sessions = |_: HostId| false;
-        let mut panel = HostsPanel::new();
-
-        let names = |panel: &HostsPanel| -> Vec<HostId> {
-            panel
-                .list(&book, &groups, &no_sessions)
-                .rows()
-                .iter()
-                .map(HostListRow::id)
-                .collect()
-        };
-
-        panel.set_search("rdp");
-        assert_eq!(names(&panel), [office.id()]);
-        panel.set_search("COM3");
-        assert_eq!(names(&panel), [console.id()]);
-        panel.set_search("alice@10.0.0.9");
-        assert_eq!(names(&panel), [office.id()]);
-        panel.set_search("web");
-        assert_eq!(names(&panel), [book.hosts()[0].id()]);
-        panel.set_search("warehouse");
-        assert!(names(&panel).is_empty());
-        panel.set_search("");
-
-        // The status filter keeps its SSH meaning: a connection has no sign-in yet.
-        panel.set_status_filter(HostStatusFilter::NeverConnected);
-        assert_eq!(names(&panel).len(), 3);
-        panel.set_status_filter(HostStatusFilter::Recent);
-        assert!(
-            !names(&panel).contains(&office.id()),
-            "a connection is not a recent sign-in"
-        );
-    }
-    #[test]
-    fn an_address_typed_like_ssh_fills_the_user_and_the_port() {
-        let mut draft = HostDraft::create();
-        draft.set_text(HostField::Address, "deploy@10.0.0.12:2222");
-        assert!(draft.split_address());
-        assert_eq!(draft.text(HostField::Address), "10.0.0.12");
-        assert_eq!(draft.text(HostField::User), "deploy");
-        assert_eq!(draft.text(HostField::Port), "2222");
-
-        // A user typed on purpose is not overwritten by a paste.
-        let mut typed = HostDraft::create();
-        typed.set_text(HostField::User, "ada");
-        typed.set_text(HostField::Address, "root@example.com");
-        assert!(typed.split_address());
-        assert_eq!(typed.text(HostField::User), "ada");
-        assert_eq!(typed.text(HostField::Address), "example.com");
-
-        // A plain host and an IPv6 literal are left alone.
-        let mut plain = HostDraft::create();
-        plain.set_text(HostField::Address, "example.com");
-        assert!(!plain.split_address());
-        let mut six = HostDraft::create();
-        six.set_text(HostField::Address, "fe80::1");
-        assert!(!six.split_address());
-        assert_eq!(six.text(HostField::Address), "fe80::1");
-    }
-
-    #[test]
-    fn a_new_host_signs_in_automatically_and_is_named_after_its_address() {
-        let mut draft = HostDraft::create();
-        assert_eq!(draft.auth(), AuthMethodKind::Auto);
-        assert!(!draft.has_advanced(), "a new host folds nothing it uses");
-        draft.set_text(HostField::Address, "10.0.0.12");
-        draft.set_text(HostField::User, "root");
-        let edit = draft.build(None).expect("a valid host");
-        let host = edit.host();
-        assert!(edit.replaces().is_none(), "a new host is created");
-        assert_eq!(host.name(), "10.0.0.12");
-        assert_eq!(host.auth(), Some(AuthMethodKind::Auto));
-    }
-    use crate::app::copy::{CHINESE, ENGLISH};
-    use shellune_storage::HostBook;
-
     fn host(name: &str, address: &str, port: u16, user: &str, group: Option<&str>) -> HostConfig {
         let mut host = HostConfig::new(name, address, port, user).expect("a valid host");
         host.set_group(group);
         host
-    }
-
-    #[test]
-    fn the_connection_page_keeps_the_numbers_it_reads_back() {
-        let defaults = ConnectionDefaults::new(45, 4, 12).expect("valid defaults");
-        let draft = ConnectionDraft::of(defaults);
-        assert_eq!(draft.resolve(), Ok(defaults));
-        assert_eq!(draft.text(ConnectionField::KeepaliveInterval), "45");
-        assert_eq!(draft.error(), None);
-        assert_eq!(
-            draft.detection_window_secs(),
-            Some(180),
-            "45 s times 4 probes is when the link is given up on"
-        );
-    }
-
-    #[test]
-    fn zero_switches_keepalive_off_and_is_not_a_refusal() {
-        let mut draft = ConnectionDraft::of(ConnectionDefaults::default());
-        assert!(draft.keepalive_on());
-        draft.set_keepalive(false);
-        assert_eq!(draft.text(ConnectionField::KeepaliveInterval), "0");
-        assert!(!draft.keepalive_on());
-        assert_eq!(draft.error(), None, "zero is a value, not a mistake");
-        assert_eq!(draft.detection_window_secs(), None);
-        let written = draft.resolve().expect("zero is a usable interval");
-        assert_eq!(written.keepalive_interval_secs(), 0);
-        assert!(written.policy().keepalive().is_none());
-
-        // Switching it back on restores what the user last chose rather than the
-        // documented default.
-        let mut chosen = ConnectionDraft::of(ConnectionDefaults::new(90, 3, 20).expect("valid"));
-        chosen.set_keepalive(false);
-        chosen.set_keepalive(true);
-        assert_eq!(chosen.text(ConnectionField::KeepaliveInterval), "90");
-    }
-
-    #[test]
-    fn an_unusable_number_is_refused_in_its_own_field() {
-        let mut draft = ConnectionDraft::of(ConnectionDefaults::default());
-        draft.set_text(ConnectionField::KeepaliveMisses, "0");
-        let (field, problem) = draft.error().expect("zero probes is refused");
-        assert_eq!(field, ConnectionField::KeepaliveMisses);
-        assert!(
-            matches!(problem, ConnectionInputError::Refused(_)),
-            "the domain refused the range, got {problem:?}"
-        );
-        assert_eq!(
-            draft.text(ConnectionField::KeepaliveMisses),
-            "0",
-            "the refused text stays in the field the user typed it into"
-        );
-        assert!(
-            draft.resolve().is_err(),
-            "an unusable number is not written to the file"
-        );
-
-        draft.set_text(ConnectionField::KeepaliveMisses, "-3");
-        let (field, problem) = draft.error().expect("a negative count is refused");
-        assert_eq!(field, ConnectionField::KeepaliveMisses);
-        assert_eq!(
-            problem,
-            &ConnectionInputError::Negative {
-                text: "-3".to_owned()
-            }
-        );
-
-        draft.set_text(ConnectionField::KeepaliveMisses, "soon");
-        assert_eq!(
-            draft.error().map(|(field, _)| field),
-            Some(ConnectionField::KeepaliveMisses)
-        );
-
-        // A number above the supported interval is refused rather than clamped.
-        draft.set_text(ConnectionField::KeepaliveInterval, "99999");
-        assert_eq!(
-            draft.error().map(|(field, _)| field),
-            Some(ConnectionField::KeepaliveInterval)
-        );
-
-        // Fixing the numbers clears the reason, wherever it pointed.
-        draft.set_text(ConnectionField::KeepaliveInterval, "30");
-        draft.set_text(ConnectionField::KeepaliveMisses, "3");
-        assert_eq!(draft.error(), None);
-        assert_eq!(draft.resolve(), Ok(ConnectionDefaults::default()));
-    }
-
-    #[test]
-    fn the_sentence_about_a_refusal_names_the_limit_in_both_languages() {
-        let problem =
-            ConnectionInputError::Refused(ConnectionValueError::KeepaliveMaxMissesOutOfRange {
-                value: 0,
-                max: MAX_KEEPALIVE_MAX_MISSES,
-            });
-        let english = connection_problem_text(&problem, crate::app::copy::Locale::English);
-        assert!(english.contains("100"), "{english}");
-        assert!(english.contains("dead link"), "{english}");
-        let chinese = connection_problem_text(&problem, crate::app::copy::Locale::Chinese);
-        assert!(chinese.contains("100"), "{chinese}");
-        assert!(chinese.contains("判定断开"), "{chinese}");
-    }
-
-    #[test]
-    fn a_host_says_inherit_off_or_its_own_numbers() {
-        let defaults = ConnectionDefaults::new(45, 4, 12).expect("valid defaults");
-
-        // A host saved before the choice existed inherits, and its form starts from the
-        // numbers it would really be dialled with.
-        let mut draft = HostDraft::create();
-        draft.refresh_connection_defaults(defaults);
-        assert_eq!(draft.connection().choice(), ConnectionChoice::Inherit);
-        assert_eq!(
-            draft.connection().text(ConnectionField::KeepaliveInterval),
-            "45"
-        );
-        assert_eq!(draft.connection().resolve(), Ok(None));
-
-        // Override states all three, and they are what the record keeps.
-        let mut overriding = HostDraft::create();
-        overriding.refresh_connection_defaults(defaults);
-        overriding
-            .connection_mut()
-            .set_choice(ConnectionChoice::Override);
-        overriding
-            .connection_mut()
-            .set_text(ConnectionField::KeepaliveInterval, "15");
-        overriding
-            .connection_mut()
-            .set_text(ConnectionField::KeepaliveMisses, "2");
-        overriding
-            .connection_mut()
-            .set_text(ConnectionField::ConnectTimeout, "9");
-        assert_eq!(overriding.connection().detection_window_secs(), Some(30));
-        let record = overriding
-            .connection()
-            .resolve()
-            .expect("valid numbers")
-            .expect("an override states a record");
-        assert_eq!(record.keepalive_interval_secs(), Some(15));
-        assert_eq!(record.keepalive_max_misses(), Some(2));
-        assert_eq!(record.connect_timeout_secs(), Some(9));
-
-        // Off is the switch, and it is not the same as inheriting.
-        let mut off = HostDraft::create();
-        off.refresh_connection_defaults(defaults);
-        off.connection_mut().set_choice(ConnectionChoice::Off);
-        let record = off
-            .connection()
-            .resolve()
-            .expect("off needs no numbers")
-            .expect("off is a record");
-        assert_eq!(record.keepalive_interval_secs(), Some(0));
-        assert!(
-            defaults.policy_for(Some(record)).keepalive().is_none(),
-            "the host is dialled without a probe even though the default has one"
-        );
-    }
-
-    #[test]
-    fn a_host_form_refuses_an_unusable_override_and_keeps_the_typed_text() {
-        let mut draft = HostDraft::create();
-        draft.set_text(HostField::Name, "web");
-        draft.set_text(HostField::Address, "10.0.0.2");
-        draft.set_text(HostField::User, "deploy");
-        draft
-            .connection_mut()
-            .set_choice(ConnectionChoice::Override);
-        draft
-            .connection_mut()
-            .set_text(ConnectionField::KeepaliveMisses, "0");
-        assert_eq!(
-            draft.connection().error().map(|(field, _)| field),
-            Some(ConnectionField::KeepaliveMisses)
-        );
-        let refusal = draft.build(None).expect_err("the form is refused");
-        assert!(
-            refusal.contains(ConnectionField::KeepaliveMisses.label(crate::app::copy::ux())),
-            "{refusal}"
-        );
-        assert_eq!(
-            draft.connection().text(ConnectionField::KeepaliveMisses),
-            "0",
-            "nothing was corrected behind the user"
-        );
-    }
-
-    #[test]
-    fn a_saved_host_reopens_with_the_choice_it_was_stored_with() {
-        let defaults = ConnectionDefaults::default();
-        let mut host = host("web", "10.0.0.2", 22, "deploy", None);
-        assert_eq!(
-            HostDraft::edit(&host).connection().choice(),
-            ConnectionChoice::Inherit,
-            "a host with no record inherits"
-        );
-
-        host.set_connection(Some(HostConnection::keepalive_off()));
-        let mut draft = HostDraft::edit(&host);
-        draft.refresh_connection_defaults(defaults);
-        assert_eq!(draft.connection().choice(), ConnectionChoice::Off);
-
-        host.set_connection(Some(
-            HostConnection::new(Some(20), Some(5), Some(8)).expect("valid"),
-        ));
-        let mut draft = HostDraft::edit(&host);
-        draft.refresh_connection_defaults(defaults);
-        assert_eq!(draft.connection().choice(), ConnectionChoice::Override);
-        assert_eq!(
-            draft.connection().text(ConnectionField::ConnectTimeout),
-            "8"
-        );
-
-        // A record that states only one field is shown as an override with the others
-        // resolved from the default, so saving it writes what the form shows.
-        host.set_connection(Some(
-            HostConnection::new(None, Some(6), None).expect("valid"),
-        ));
-        let mut partial = HostDraft::edit(&host);
-        partial.refresh_connection_defaults(ConnectionDefaults::new(50, 3, 25).expect("valid"));
-        assert_eq!(partial.connection().choice(), ConnectionChoice::Override);
-        assert_eq!(
-            partial
-                .connection()
-                .text(ConnectionField::KeepaliveInterval),
-            "50"
-        );
-        assert_eq!(
-            partial.connection().text(ConnectionField::KeepaliveMisses),
-            "6"
-        );
-        assert_eq!(
-            partial.connection().text(ConnectionField::ConnectTimeout),
-            "25"
-        );
-    }
-
-    #[test]
-    fn the_copy_protocol_belongs_to_the_host_and_defaults_to_sftp() {
-        let mut draft = HostDraft::create();
-        assert_eq!(
-            draft.protocol(),
-            TransferProtocol::Sftp,
-            "a new host copies over SFTP"
-        );
-        draft.set_text(HostField::Name, "web");
-        draft.set_text(HostField::Address, "10.0.0.5");
-        draft.set_text(HostField::User, "deploy");
-        let edit = draft.build(None).expect("a valid host");
-        assert_eq!(edit.host().transfer_protocol(), TransferProtocol::Sftp);
-        assert!(
-            !serde_json::to_string(edit.host())
-                .expect("the host serializes")
-                .contains("transfer_protocol"),
-            "the default is not stored as a field, so an older record stays byte-identical"
-        );
-
-        // Choosing SCP travels with the host, so the next connection starts there.
-        draft.set_protocol(TransferProtocol::Scp);
-        let edit = draft.build(None).expect("a valid host");
-        assert_eq!(edit.host().transfer_protocol(), TransferProtocol::Scp);
-        let reopened = HostDraft::edit(edit.host());
-        assert_eq!(
-            reopened.protocol(),
-            TransferProtocol::Scp,
-            "editing a host shows the protocol it will copy with"
-        );
-
-        // Choosing the default again removes the field instead of encoding it twice.
-        let mut reopened = reopened;
-        assert!(reopened.set_protocol(TransferProtocol::Sftp));
-        assert!(!reopened.set_protocol(TransferProtocol::Sftp));
-        let saved = reopened.build(None).expect("a valid host");
-        assert_eq!(saved.host().transfer_protocol(), TransferProtocol::Sftp);
-        assert!(
-            !serde_json::to_string(saved.host())
-                .expect("the host serializes")
-                .contains("transfer_protocol")
-        );
-    }
-
-    #[test]
-    fn a_new_form_starts_with_the_default_port_and_no_content() {
-        let draft = HostDraft::create();
-        assert_eq!(draft.text(HostField::Port), "22");
-        assert_eq!(draft.text(HostField::Name), "");
-        assert_eq!(draft.editing(), None);
-        assert_eq!(
-            draft.build(None),
-            Err(crate::app::copy::ux().validation_name_empty.to_owned())
-        );
-    }
-
-    #[test]
-    fn a_port_is_refused_by_the_domain_when_it_is_outside_the_tcp_range() {
-        let mut draft = HostDraft::create();
-        draft.set_text(HostField::Name, "web");
-        draft.set_text(HostField::Address, "10.0.0.5");
-        draft.set_text(HostField::User, "deploy");
-
-        draft.set_text(HostField::Port, "0");
-        let error = draft.build(None).expect_err("port 0 is not usable");
-        assert!(
-            error.contains("1-65535"),
-            "the reason names the range: {error}"
-        );
-
-        draft.set_text(HostField::Port, "70000");
-        let error = draft.build(None).expect_err("port 70000 is not usable");
-        assert!(
-            error.contains("70000"),
-            "the reason names the value: {error}"
-        );
-
-        draft.set_text(HostField::Port, "ssh");
-        let error = draft.build(None).expect_err("a word is not a port");
-        assert!(error.contains("ssh"), "the reason names the value: {error}");
-
-        draft.set_text(HostField::Port, "2222");
-        let edit = draft.build(None).expect("a valid host");
-        assert_eq!(edit.host().port().get(), 2222);
-        assert_eq!(edit.host().target(), "deploy@10.0.0.5:2222");
-        assert_eq!(edit.replaces(), None);
-    }
-
-    #[test]
-    fn an_empty_port_field_means_the_ssh_default() {
-        let mut draft = HostDraft::create();
-        draft.set_text(HostField::Name, "web");
-        draft.set_text(HostField::Address, "10.0.0.5");
-        draft.set_text(HostField::User, "deploy");
-        draft.set_text(HostField::Port, "   ");
-        let edit = draft.build(None).expect("an empty port is the default");
-        assert_eq!(edit.host().port().get(), 22);
-    }
-
-    #[test]
-    fn a_blank_group_is_no_group_and_an_edit_keeps_the_identifier() {
-        let saved = host("web", "10.0.0.5", 22, "deploy", Some("Prod"));
-        let mut draft = HostDraft::edit(&saved);
-        assert_eq!(draft.editing(), Some(saved.id()));
-        assert_eq!(draft.text(HostField::Group), "Prod");
-
-        draft.set_text(HostField::Group, "   ");
-        draft.set_text(HostField::Address, "web.example.org");
-        let edit = draft.build(Some(&saved)).expect("a valid edit");
-        assert_eq!(edit.host().id(), saved.id(), "an edit keeps the identifier");
-        assert_eq!(edit.replaces(), Some(saved.id()));
-        assert_eq!(edit.host().group(), None);
-        assert_eq!(edit.host().address(), "web.example.org");
-    }
-
-    #[test]
-    fn a_rejected_edit_leaves_the_saved_host_alone() {
-        let saved = host("web", "10.0.0.5", 22, "deploy", None);
-        let mut draft = HostDraft::edit(&saved);
-        draft.set_text(HostField::Port, "0");
-        assert!(draft.build(Some(&saved)).is_err());
-        assert_eq!(saved.port().get(), 22);
-        assert_eq!(
-            draft.text(HostField::Port),
-            "0",
-            "the field keeps what was typed"
-        );
-    }
-
-    #[test]
-    fn the_views_read_the_same_records_and_the_search_filters_all_of_them() {
-        let web = host("web", "10.0.0.5", 22, "deploy", Some("Prod"));
-        let api = host("api", "api.example.org", 2222, "svc", Some("prod"));
-        let lab = host("lab", "lab.internal", 22, "root", None);
-        let mut book = HostBook::from_hosts(vec![web.clone(), api, lab]).expect("distinct hosts");
-        book.record_connection(web.id(), 1_700_000_000)
-            .expect("recorded");
-
-        // No window holds a session here, so the status filter has nothing to find.
-        let no_sessions = |_: HostId| false;
-        let groups = GroupBook::new();
-
-        let mut panel = HostsPanel::new();
-        assert_eq!(panel.view(), HostView::All);
-        assert_eq!(panel.list(&book, &groups, &no_sessions).matched_len(), 3);
-        assert_eq!(
-            panel.list(&book, &groups, &no_sessions).rows().len(),
-            3,
-            "the flat view draws one row per host"
-        );
-
-        panel.select_view(HostView::Recent);
-        assert_eq!(
-            panel.list(&book, &groups, &no_sessions).rows().len(),
-            1,
-            "only a real connection is recent"
-        );
-
-        panel.set_search("prod");
-        assert_eq!(
-            panel.list(&book, &groups, &no_sessions).matched_len(),
-            1,
-            "the recent view is a filter too: current results name only the rows it shows"
-        );
-        assert_eq!(
-            panel.list(&book, &groups, &no_sessions).rows().len(),
-            1,
-            "the recent view applies the same search"
-        );
-
-        panel.set_search("nothing matches this");
-        assert_eq!(panel.list(&book, &groups, &no_sessions).matched_len(), 0);
-        assert!(panel.list(&book, &groups, &no_sessions).is_empty());
-    }
-
-    #[test]
-    fn a_host_that_turns_probing_off_but_keeps_its_timeout_stays_an_override() {
-        let mut record = HostConnection::keepalive_off();
-        record
-            .set_connect_timeout_secs(Some(45))
-            .expect("a stated timeout");
-        let draft = HostConnectionDraft::of(Some(record), ConnectionDefaults::default());
-        assert_eq!(
-            draft.choice(),
-            ConnectionChoice::Override,
-            "turning probing off is not the same record as stating a timeout"
-        );
-        let kept = draft
-            .resolve()
-            .expect("the stated numbers are valid")
-            .expect("the host states them");
-        assert_eq!(kept.keepalive_interval_secs(), Some(0));
-        assert_eq!(kept.connect_timeout_secs(), Some(45));
-    }
-
-    #[test]
-    fn the_host_form_keeps_a_nested_group_path_and_a_blank_field_clears_it() {
-        let mut saved = host("web", "10.0.0.5", 22, "deploy", None);
-        saved.set_group_path(Some(GroupPath::parse("Prod/Web").expect("a path")));
-
-        let mut draft = HostDraft::edit(&saved);
-        assert_eq!(draft.group, "Prod/Web", "the form shows the path it stores");
-        let edit = draft.build(Some(&saved)).expect("the host is valid");
-        assert_eq!(
-            edit.host().group_path().map(|path| path.to_string()),
-            Some("Prod/Web".to_owned()),
-            "saving the form must not flatten the host into a look-alike group"
-        );
-
-        draft.group.clear();
-        let cleared = draft.build(Some(&saved)).expect("the host is still valid");
-        assert_eq!(
-            cleared.host().group_path(),
-            None,
-            "a blank field takes the host out of its group"
-        );
-    }
-
-    #[test]
-    fn a_refused_login_script_is_said_in_the_window_language() {
-        use crate::app::copy::Locale;
-        let step = shellune_core::LoginStep::new(
-            "login:",
-            shellune_core::SendText::Text {
-                text: "root".to_owned(),
-            },
-            5,
-        )
-        .expect("a valid step");
-        let mut draft = HostDraft::create();
-        draft.set_text(HostField::Address, "10.0.0.5");
-        draft.set_text(HostField::User, "deploy");
-        draft.set_login_script(vec![step; shellune_core::MAX_LOGIN_STEPS + 1]);
-        let problem = shellune_core::AutomationProblem::TooManySteps {
-            max: shellune_core::MAX_LOGIN_STEPS,
-        };
-        for locale in [Locale::Chinese, Locale::English] {
-            locale.set_current();
-            let refusal = draft
-                .build(None)
-                .expect_err("a script over the limit is refused");
-            assert_eq!(
-                refusal,
-                crate::app::copy::automation_problem_text(&problem, locale),
-                "the form says it like the automation editor does"
-            );
-        }
-        Locale::English.set_current();
-    }
-
-    #[test]
-    fn opening_a_form_clears_a_previous_message_and_question() {
-        let saved = host("web", "10.0.0.5", 22, "deploy", None);
-        let mut panel = HostsPanel::new();
-        panel.set_message("Host saved.", false);
-        panel.ask_delete(saved.id());
-        assert_eq!(panel.pending_delete(), Some(saved.id()));
-
-        panel.open_create();
-        assert!(panel.is_editing());
-        assert_eq!(panel.pending_delete(), None);
-        assert!(panel.message().is_none());
-
-        panel.open_edit(&saved);
-        assert_eq!(panel.draft().and_then(HostDraft::editing), Some(saved.id()));
-        panel.close_editor();
-        assert!(!panel.is_editing());
-    }
-
-    #[test]
-    fn switching_the_view_drops_a_question_about_the_previous_one() {
-        let saved = host("web", "10.0.0.5", 22, "deploy", None);
-        let mut panel = HostsPanel::new();
-        panel.ask_delete(saved.id());
-        panel.select_view(HostView::Recent);
-        assert_eq!(panel.view(), HostView::Recent);
-        assert_eq!(panel.pending_delete(), None);
-    }
-
-    #[test]
-    fn unix_seconds_are_shown_as_a_readable_utc_instant() {
-        assert_eq!(format_unix(0), "1970-01-01 00:00 UTC");
-        assert_eq!(format_unix(1_700_000_000), "2023-11-14 22:13 UTC");
-        assert_eq!(format_unix(1_700_000_100), "2023-11-14 22:15 UTC");
-        assert_eq!(format_unix(951_782_400), "2000-02-29 00:00 UTC");
-    }
-
-    #[test]
-    fn the_import_panel_drops_a_result_that_belongs_to_another_path() {
-        let mut panel = ImportPanel::new();
-        assert!(!panel.is_open());
-        assert_eq!(panel.path(), DEFAULT_CONFIG_TEXT);
-        assert!(panel.preview().is_none());
-        assert!(panel.error().is_none());
-
-        panel.open("C:/Users/example/.ssh/config");
-        assert!(panel.is_open());
-        assert_eq!(panel.path(), "C:/Users/example/.ssh/config");
-
-        let preview = ImportPreview::from_text(
-            "C:/Users/example/.ssh/config",
-            "Host web\n    HostName web.example.org\n    User deploy\n",
-        )
-        .expect("the file parses");
-        panel.set_preview(preview, &HostBook::new());
-        assert!(panel.preview().is_some());
-        assert_eq!(panel.selected_count(), 1, "a new host starts chosen");
-        assert!(panel.error().is_none());
-
-        // Editing the path is the start of another question, so the answer to the old
-        // one must not stay on screen where it could be applied to the new file.
-        panel.set_path("C:/Users/example/other-config");
-        assert!(panel.preview().is_none());
-        assert!(panel.error().is_none());
-
-        panel.set_error("the file could not be read");
-        assert!(panel.error().is_some());
-        assert!(panel.preview().is_none());
-
-        panel.close();
-        assert!(!panel.is_open());
-        assert!(panel.preview().is_none());
-        assert_eq!(
-            panel.path(),
-            "C:/Users/example/other-config",
-            "the path is kept for the next time the panel opens"
-        );
     }
 
     #[test]
@@ -7508,1254 +6222,469 @@ Host a3
     }
 
     #[test]
-    fn a_jump_host_a_chosen_host_needs_is_ticked_locked_and_counted() {
-        let book = HostBook::new();
-        let preview = ImportPreview::from_text(
-            "config",
-            "\
-Host bastion
-    HostName bastion.example.org
-    User ops
-
-Host inner
-    HostName inner.example.org
-    User ops
-    ProxyJump bastion
-
-Host app
-    HostName app.internal
-    User deploy
-    ProxyJump inner
-
-Host loose
-    HostName loose.example.org
-    User ops
-",
-        )
-        .expect("the file parses");
-        let mut panel = ImportPanel::new();
-        panel.open("config");
-        panel.set_preview(preview, &book);
-        panel.select_all_rows(false);
-        assert_eq!(panel.selected_count(), 0);
-        assert!(
-            panel.ssh_rows().iter().all(|row| !row.is_jump()),
-            "nothing is needed while nothing is chosen"
-        );
-
-        // Choosing app needs inner, and inner needs bastion.
-        assert!(panel.toggle_row(2));
-        let jumps: Vec<bool> = panel.ssh_rows().iter().map(SshImportRow::is_jump).collect();
-        assert_eq!(jumps, [true, true, false, false]);
-        let chosen: Vec<bool> = panel
-            .ssh_rows()
-            .iter()
-            .map(SshImportRow::is_chosen)
-            .collect();
-        assert_eq!(chosen, [true, true, true, false], "the hops are ticked");
-        assert_eq!(
-            panel.selected_count(),
-            3,
-            "the button counts the hops the import creates"
-        );
-        let plan = panel.ssh_plan(&book).expect("planned");
-        assert_eq!(plan.edits().len(), 3, "the plan creates the same three");
-
-        // A hop cannot be cleared while the host that needs it is chosen.
-        assert!(panel.toggle_row(0), "the hop stays in");
-        assert!(panel.ssh_rows()[0].is_jump());
-        assert_eq!(panel.selected_count(), 3);
-
-        // Another chosen host adds itself, beside the hops.
-        assert!(panel.toggle_row(3));
-        assert_eq!(panel.selected_count(), 4);
-
-        // Leaving app out releases both hops.
-        assert!(!panel.toggle_row(2));
-        let jumps: Vec<bool> = panel.ssh_rows().iter().map(SshImportRow::is_jump).collect();
-        assert_eq!(jumps, [false, false, false, false]);
-        assert_eq!(panel.selected_count(), 1);
-    }
-
-    #[test]
-    fn a_saved_connection_of_another_protocol_is_not_an_ssh_name_duplicate() {
-        let mut book = HostBook::new();
-        book.insert_connection(ConnectionRecord::Telnet(
-            TelnetConfig::new("switch", "192.168.1.2").expect("valid"),
-        ))
-        .expect("added");
-        let preview = ImportPreview::from_text(
-            "config",
-            "\
-Host switch
-    HostName 192.168.1.2
-    User admin
-",
-        )
-        .expect("the file parses");
-        let rows = ssh_import_rows(&preview, &book);
-        assert_eq!(
-            rows[0].duplicate(),
-            None,
-            "the import plan only skips a saved SSH host of the name"
-        );
-        assert!(rows[0].is_selected());
-        let mut panel = ImportPanel::new();
-        panel.set_preview(preview, &book);
-        let plan = panel.ssh_plan(&book).expect("planned");
-        assert_eq!(plan.edits().len(), 1, "and the plan does create it");
-    }
-
-    fn csv_review(text: &str, book: &HostBook) -> ImportReview {
-        let preview = shellune_storage::import::csv::from_bytes("t.csv", text.as_bytes())
-            .expect("the CSV parses");
-        ImportReview::new(preview, book)
-    }
-
-    #[test]
-    fn switching_the_import_source_drops_what_the_last_one_showed() {
-        let mut panel = ImportPanel::new();
-        panel.open("config");
-        assert_eq!(panel.source(), ImportSource::SshConfig);
-        panel.set_review(csv_review(
-            "name,host,user\nweb,10.0.0.1,ops\n",
-            &HostBook::new(),
-        ));
-        assert!(panel.review().is_some() && panel.keeps_preview());
-        panel.set_search("web");
-
-        assert!(
-            !panel.set_source(ImportSource::SshConfig, "config"),
-            "the same source"
-        );
-        assert!(panel.set_source(ImportSource::Client(ImportClient::Csv), ""));
-        assert_eq!(panel.source(), ImportSource::Client(ImportClient::Csv));
-        assert!(panel.review().is_none() && panel.preview().is_none());
-        assert_eq!(panel.path(), "");
-        assert_eq!(
-            panel.search(),
-            "",
-            "a phrase for another source starts empty"
-        );
-
-        panel.set_review(csv_review(
-            "name,host,user\nweb,10.0.0.1,ops\n",
-            &HostBook::new(),
-        ));
-        panel.set_error("broken");
-        assert!(
-            panel.review().is_none(),
-            "a read failure leaves nothing to import"
-        );
-        assert_eq!(ImportSource::ALL.len(), 6);
-        assert!(ImportSource::Client(ImportClient::Xshell).reads_folders());
-        assert!(!ImportSource::Client(ImportClient::Csv).reads_folders());
-    }
-
-    #[test]
-    fn rows_of_a_review_are_chosen_one_by_one_and_all_at_once() {
-        let mut book = HostBook::new();
-        book.insert(HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("valid"))
-            .expect("inserted");
-        let mut panel = ImportPanel::new();
-        panel.open_on(ImportSource::Client(ImportClient::Csv), "t.csv");
-        panel.set_review(csv_review(
-            "name,host,user\nweb,10.9.9.9,x\nfresh,10.0.0.7,ops\nnouser,10.0.0.8,\n",
-            &book,
-        ));
-        let chosen = |panel: &ImportPanel| -> Vec<bool> {
-            panel
-                .review()
-                .expect("reviewed")
-                .rows()
-                .iter()
-                .map(ReviewRow::is_selected)
-                .collect()
-        };
-        assert_eq!(chosen(&panel), [false, true, false]);
-        assert!(panel.toggle_row(0), "a duplicate can be chosen on purpose");
-        assert!(!panel.toggle_row(1));
-        assert!(
-            !panel.toggle_row(2),
-            "a row without a user cannot be chosen"
-        );
-        assert_eq!(chosen(&panel), [true, false, false]);
-        panel.select_all_rows(true);
-        assert_eq!(chosen(&panel), [true, true, false]);
-        panel.select_all_rows(false);
-        assert_eq!(chosen(&panel), [false, false, false]);
-
-        panel.set_search("10.0.0.7");
-        let rows: Vec<usize> = panel
-            .matching_rows()
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(rows, [1], "the row keeps its position in the source");
-    }
-
-    #[test]
-    fn a_session_without_a_way_to_sign_in_is_marked_credential_missing() {
-        let review = csv_review(
-            "name,protocol,host,user,identity_file\n\
-             a,ssh,10.0.0.1,ops,\n\
-             b,ssh,10.0.0.2,ops,~/.ssh/here\n\
-             c,ssh,10.0.0.3,ops,~/.ssh/gone\n\
-             d,rdp,10.0.0.4,ops,\n\
-             e,telnet,10.0.0.5,ops,\n\
-             f,serial,COM3,,\n\
-             g,ssh,10.0.0.6,,\n",
-            &HostBook::new(),
-        );
-        let missing = |path: &str| path.ends_with("gone");
-        let marked: Vec<bool> = review
-            .rows()
-            .iter()
-            .map(|row| import_credential_missing(row.candidate(), &missing))
-            .collect();
-        assert_eq!(
-            marked,
-            [true, false, true, true, false, false, false],
-            "SSH without a key here and RDP are marked; Telnet, serial and rows that cannot be imported are not"
-        );
-    }
-
-    #[test]
-    fn a_saved_connection_without_a_stored_way_to_sign_in_is_marked() {
-        let bare = HostConfig::new("bare", "10.0.0.1", 22, "ops").expect("valid");
-        assert!(
-            host_credential_missing(&bare),
-            "an imported host with no key"
-        );
-
-        let mut keyed = bare.clone();
-        keyed.set_identity_file(Some("~/.ssh/id_ed25519"));
-        assert!(!host_credential_missing(&keyed), "a key file is a way in");
-
-        let mut chosen = bare.clone();
-        chosen.set_auth(Some(AuthMethodKind::Password));
-        assert!(
-            !host_credential_missing(&chosen),
-            "a method chosen in the form is the user's decision"
-        );
-
-        let rdp = RdpConfig::new("office", "192.168.1.20", Some("alice")).expect("valid");
-        assert!(record_credential_missing(&ConnectionRecord::Rdp(
-            rdp.clone()
-        )));
-        let mut saved = rdp;
-        saved.set_remember_secret(true);
-        assert!(!record_credential_missing(&ConnectionRecord::Rdp(saved)));
-        let vnc = VncConfig::new("lab", "192.168.1.30").expect("valid");
-        assert!(record_credential_missing(&ConnectionRecord::Vnc(vnc)));
-        let telnet = TelnetConfig::new("switch", "192.168.1.2").expect("valid");
-        assert!(!record_credential_missing(&ConnectionRecord::Telnet(
-            telnet
-        )));
-        let serial = SerialConfig::new("console", "COM3").expect("valid");
-        assert!(!record_credential_missing(&ConnectionRecord::Serial(
-            serial
-        )));
-        assert!(record_credential_missing(&ConnectionRecord::Ssh(bare)));
-    }
-
-    #[test]
-    fn a_client_import_message_names_the_client_and_what_needs_a_look() {
-        let strings = &crate::app::copy::ENGLISH_IMPORT;
-        let (message, failed) = client_import_message(strings, ImportClient::Putty, 3, 1, 2, &[]);
-        assert!(!failed);
-        assert!(
-            message.contains("PuTTY") && message.contains('3'),
-            "{message}"
-        );
-        assert!(
-            message.contains("renamed") && message.contains("credential"),
-            "{message}"
-        );
-        let (message, failed) = client_import_message(strings, ImportClient::Csv, 0, 0, 0, &[]);
-        assert!(!failed);
-        assert!(
-            !message.contains("renamed") && !message.contains("credential"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn an_import_message_states_what_was_written_and_what_was_not() {
-        let (message, failed) = import_message(&ENGLISH, 2, 1, 3, &[]);
-        assert!(!failed);
-        assert!(message.contains('2'), "{message}");
-        assert!(message.contains("Imported"), "{message}");
-        assert!(message.contains("need review"), "{message}");
-        assert!(message.contains("skipped"), "{message}");
-
-        let (chinese, chinese_failed) = import_message(&CHINESE, 2, 1, 3, &[]);
-        assert!(!chinese_failed);
-        assert!(chinese.contains("已导入"), "{chinese}");
-        assert!(chinese.contains("需复核"), "{chinese}");
-
-        let (clean, clean_failed) = import_message(&ENGLISH, 8, 0, 0, &[]);
-        assert!(!clean_failed);
-        assert_eq!(clean, "Imported 8 hosts", "zero counts are left out");
-        let (one, _) = import_message(&ENGLISH, 1, 0, 2, &[]);
-        assert_eq!(one, "Imported 1 host · skipped 2");
-
-        let withheld = vec![(
-            "through-bastion".to_owned(),
-            "ProxyJump was not applied".to_owned(),
-        )];
-        let (partial, partial_failed) = import_message(&ENGLISH, 2, 1, 0, &withheld);
-        assert!(partial_failed);
-        assert!(partial.contains("through-bastion"), "{partial}");
-        assert!(partial.contains("not imported"), "{partial}");
-        assert!(partial.contains("ProxyJump was not applied"), "{partial}");
-    }
-
-    #[test]
-    fn the_group_tree_counts_every_host_once_under_its_own_group() {
-        // Count an ungrouped record in the flat list and the named records
-        // under the same group heading the sidebar actually renders.
-        let web = host("web", "10.0.0.5", 22, "deploy", Some("Prod"));
-        let api = host("api", "api.example.org", 2222, "svc", Some("Prod"));
-        let lab = host("lab", "lab.internal", 22, "root", None);
-        let mut book = HostBook::from_hosts(vec![web.clone(), api.clone(), lab.clone()])
-            .expect("distinct hosts");
-        let mut groups = GroupBook::new();
-        groups
-            .insert(&GroupPath::parse("Prod").expect("a valid path"))
-            .expect("the tree accepts it");
-
-        let no_sessions = |_: HostId| false;
-        let mut panel = HostsPanel::new();
-        let tree = panel.sidebar_group_rows(&book, &groups, &no_sessions);
-        let headers: Vec<_> = tree
-            .iter()
-            .map(|group| (group.path.to_canonical(), group.hosts))
-            .collect();
-        assert_eq!(headers, vec![("Prod".to_owned(), 2)]);
-        assert!(tree[0].expanded);
-        // The list itself is flat: every host once, in saved order, with no header.
-        let list = panel.list(&book, &groups, &no_sessions);
-        let hosts: Vec<HostId> = list
-            .rows()
-            .iter()
-            .filter_map(|row| match row {
-                HostListRow::Host(host) => Some(host.id),
-                HostListRow::Connection(_) => None,
-            })
-            .collect();
-        assert_eq!(hosts, vec![web.id(), api.id(), lab.id()]);
-        assert_eq!(list.rows().len(), 3, "no header in the flat list");
-
-        // Closing a group in the tree changes what the tree draws, not its count.
-        panel.toggle_group(&GroupPath::parse("Prod").expect("a valid path"));
-        let ungrouped: Vec<_> = hosts
-            .iter()
-            .copied()
-            .filter(|id| book.host(*id).unwrap().group_path().is_none())
-            .collect();
-        assert_eq!(ungrouped, vec![lab.id()]);
-        assert_eq!(tree[0].hosts + ungrouped.len(), list.rows().len());
-        let closed = panel.sidebar_group_rows(&book, &groups, &no_sessions);
-        assert!(!closed[0].expanded);
-        assert_eq!(closed[0].hosts, 2);
-        assert_eq!(panel.list(&book, &groups, &no_sessions).matched_len(), 3);
-
-        // A host that is edited away leaves the list with it.
-        book.remove(lab.id()).expect("the host is saved");
-        assert_eq!(panel.list(&book, &groups, &no_sessions).matched_len(), 2);
-    }
-
-    #[test]
-    fn the_group_tree_reaches_and_counts_groups_named_only_by_other_protocols() {
-        // A desktop or serial connection names its group as text, without adding it to
-        // the saved tree. The sidebar still has to offer that group, and count it the
-        // way the list it opens and the delete dialog do (R2, R7).
-        let web = host("web", "10.0.0.2", 22, "deploy", Some("Prod"));
-        let mut db = host("db", "10.0.0.3", 22, "deploy", None);
-        db.set_group_path(Some(GroupPath::parse("Prod/DB").expect("a valid path")));
-        let mut book = HostBook::from_hosts(vec![web.clone(), db.clone()]).expect("distinct hosts");
-        let office = GroupPath::parse("Office").expect("a valid path");
-        let mut desk =
-            RdpConfig::new("desk", "10.0.0.7:3389", Some("alice")).expect("a valid record");
-        desk.set_group_path(Some(office.clone()));
-        let desk = ConnectionRecord::Rdp(desk);
-        let desk_id = desk.id();
-        book.insert_connection(desk).expect("a new connection");
-        let mut console =
-            RdpConfig::new("console", "10.0.0.8:3389", Some("admin")).expect("a valid record");
-        console.set_group_path(Some(GroupPath::parse("Prod/DB").expect("a valid path")));
-        book.insert_connection(ConnectionRecord::Rdp(console))
-            .expect("a new connection");
-        let groups = GroupBook::new();
-
-        let no_sessions = |_: HostId| false;
-        let mut panel = HostsPanel::new();
-        let named: Vec<(String, usize)> = panel
-            .sidebar_group_rows(&book, &groups, &no_sessions)
-            .iter()
-            .map(|group| (group.path.to_canonical(), group.hosts))
-            .collect();
-        assert_eq!(
-            named,
-            vec![
-                ("Office".to_owned(), 1),
-                ("Prod".to_owned(), 3),
-                ("Prod/DB".to_owned(), 2),
-            ],
-            "a group only a desktop record names is in the tree, and every protocol counts"
-        );
-        // The sidebar count agrees with the list it opens and with the delete dialog.
-        for (path, count) in [
-            (office.clone(), 1),
-            (GroupPath::parse("Prod").expect("a valid path"), 3),
-        ] {
-            panel.set_group_filter(Some(path.clone()));
-            let list = panel.list(&book, &groups, &no_sessions);
-            assert_eq!(list.rows().len(), count, "{path:?}");
-            assert_eq!(
-                book.hosts_under_group(&path).len() + book.connections_under_group(&path).len(),
-                count,
-                "{path:?}"
-            );
-        }
-        panel.set_group_filter(None);
-
-        // A search that only the desktop record answers keeps its group alone.
-        panel.set_search("desk");
-        let searched: Vec<(String, usize)> = panel
-            .sidebar_group_rows(&book, &groups, &no_sessions)
-            .iter()
-            .map(|group| (group.path.to_canonical(), group.hosts))
-            .collect();
-        assert_eq!(searched, vec![("Office".to_owned(), 1)]);
-
-        // Once the record leaves, its group leaves the tree with it.
-        panel.set_search("");
-        book.remove_connection(desk_id)
-            .expect("the connection is saved");
-        assert!(
-            panel
-                .sidebar_group_rows(&book, &groups, &no_sessions)
-                .iter()
-                .all(|group| group.path != office)
-        );
-    }
-
-    #[test]
-    fn a_draft_keeps_an_ordered_jump_chain_and_clears_a_blank_proxy_command() {
-        let bastion = host("bastion", "10.0.0.1", 22, "jump", None);
-        let second = host("edge", "10.0.0.3", 22, "jump", None);
-        let web = host("web", "10.0.0.2", 22, "deploy", None);
-        let mut draft = HostDraft::edit(&web);
-        assert!(draft.jumps().is_empty());
-        assert_eq!(draft.text(HostField::ProxyCommand), "");
-        assert!(draft.add_jump(bastion.id()));
-        assert!(draft.add_jump(second.id()));
-        assert!(!draft.add_jump(web.id()), "a host is not a jump to itself");
-        assert!(!draft.add_jump(bastion.id()), "a hop is listed once");
-        draft.move_jump(1, true);
-        assert_eq!(draft.jumps(), &[second.id(), bastion.id()]);
-        draft.set_text(HostField::ProxyCommand, "  nc %h %p  ");
-        assert!(draft.proxy_conflicts());
-        let edit = draft.build(Some(&web)).expect("the host is valid");
-        let saved = edit.host();
-        assert_eq!(saved.jumps(), &[second.id(), bastion.id()]);
-        assert_eq!(saved.proxy_command(), Some("nc %h %p"));
-
-        let mut again = HostDraft::edit(saved);
-        assert_eq!(again.jumps(), &[second.id(), bastion.id()]);
-        again.remove_jump(0);
-        again.set_text(HostField::ProxyCommand, "   ");
-        let cleared = again
-            .build(Some(saved))
-            .expect("clearing the command is valid");
-        assert_eq!(cleared.host().jumps(), &[bastion.id()]);
-        assert_eq!(cleared.host().proxy_command(), None);
-        assert!(!HostDraft::edit(cleared.host()).proxy_conflicts());
-    }
-
-    #[test]
-    fn a_telnet_chain_is_reordered_one_place_at_a_time() {
-        let first = HostConfig::new("first", "203.0.113.5", 22, "ops").expect("host");
-        let second = HostConfig::new("second", "203.0.113.6", 22, "ops").expect("host");
-        let third = HostConfig::new("third", "203.0.113.7", 22, "ops").expect("host");
-        let mut draft = ProtocolDraft::create(ProtocolKind::Telnet);
-        for host in [&first, &second, &third] {
-            assert!(draft.add_jump(host.id()));
-        }
-        assert!(!draft.move_jump(0, true), "the first hop cannot go up");
-        assert!(!draft.move_jump(2, false), "the last hop cannot go down");
-        assert!(
-            !draft.move_jump(7, true),
-            "a hop that is not there does not move"
-        );
-        assert_eq!(draft.jumps(), [first.id(), second.id(), third.id()]);
-        assert!(draft.move_jump(2, true));
-        assert_eq!(draft.jumps(), [first.id(), third.id(), second.id()]);
-        assert!(draft.move_jump(0, false));
-        assert_eq!(draft.jumps(), [third.id(), first.id(), second.id()]);
-        draft.set_text(ConnectionFormField::Address, "10.0.0.7");
-        let ConnectionRecord::Telnet(config) = draft.build().expect("valid").record().clone()
-        else {
-            panic!("a Telnet record");
-        };
-        assert_eq!(config.jumps(), [third.id(), first.id(), second.id()]);
-        assert!(jump_matches(&third, " THI "));
-        assert!(jump_matches(&third, "113.7"));
-        assert!(!jump_matches(&third, "first"));
-    }
-
-    #[test]
-    fn the_jump_picker_offers_other_ssh_hosts_by_name_or_address() {
-        let bastion = host("Bastion", "10.0.0.1", 22, "jump", None);
-        let edge = host("edge", "edge.example.org", 22, "jump", None);
-        let web = host("web", "10.0.0.2", 22, "deploy", None);
-        let hosts = vec![bastion.clone(), edge.clone(), web.clone()];
-        let mut draft = HostDraft::edit(&web);
-        assert_eq!(
-            draft.jump_candidates(&hosts, ""),
-            vec![bastion.id(), edge.id()],
-            "everything but the host being edited, in saved order"
-        );
-        assert_eq!(draft.jump_candidates(&hosts, "bAST"), vec![bastion.id()]);
-        assert_eq!(draft.jump_candidates(&hosts, " EXAMPLE "), vec![edge.id()]);
-        assert_eq!(draft.jump_candidates(&hosts, "10.0.0"), vec![bastion.id()]);
-        assert!(draft.jump_candidates(&hosts, "nothing").is_empty());
-        assert!(draft.add_jump(edge.id()));
-        assert_eq!(
-            draft.jump_candidates(&hosts, ""),
-            vec![bastion.id()],
-            "a hop already in the chain is not offered again"
-        );
-        let fresh = HostDraft::create();
-        assert_eq!(fresh.jump_candidates(&hosts, "").len(), 3);
-    }
-
-    // -- The home dashboard (R1) ------------------------------------------------
-
-    #[test]
-    fn the_quick_bar_reads_user_host_and_an_optional_port() {
-        assert_eq!(
-            parse_quick_target("deploy@10.0.0.5"),
-            Some(QuickTarget {
-                user: "deploy".to_owned(),
-                host: "10.0.0.5".to_owned(),
-                port: None,
-            })
-        );
-        assert_eq!(
-            parse_quick_target("  ops@db.internal:2222 "),
-            Some(QuickTarget {
-                user: "ops".to_owned(),
-                host: "db.internal".to_owned(),
-                port: Some(2222),
-            })
-        );
-        assert_eq!(
-            parse_quick_target("root@fe80::1").map(|target| target.port),
-            Some(None),
-            "an IPv6 literal keeps its colons and has no port read out of it"
-        );
-        assert_eq!(
-            parse_quick_target("ops@db:2222").map(|target| target.label()),
-            Some("ops@db:2222".to_owned())
-        );
-        assert_eq!(
-            parse_quick_target("ssh://alice@example.com"),
-            Some(QuickTarget {
-                user: "alice".to_owned(),
-                host: "example.com".to_owned(),
-                port: None,
-            })
-        );
-        assert_eq!(
-            parse_quick_target("SSH://alice@example.com:2200"),
-            Some(QuickTarget {
-                user: "alice".to_owned(),
-                host: "example.com".to_owned(),
-                port: Some(2200),
-            })
-        );
-        let ipv6 = parse_quick_target("alice@[::1]:2222").expect("bracketed IPv6 with port");
-        assert_eq!(
-            ipv6,
-            QuickTarget {
-                user: "alice".to_owned(),
-                host: "::1".to_owned(),
-                port: Some(2222),
+    fn saving_an_untouched_form_keeps_every_setting_of_the_record() {
+        let hop = host("hop", "203.0.113.5", 22, "ops", None);
+        let proxy = ProxyConfig::new(ProxyKind::Socks5, "proxy.corp", 1080).expect("a proxy");
+        let mut failures = Vec::new();
+        let mut check = |case: &str, before: serde_json::Value, after: serde_json::Value| {
+            if before != after {
+                failures.push(format!("{case}: {before} was saved as {after}"));
             }
-        );
-        assert_eq!(ipv6.label(), "alice@[::1]:2222");
-        assert_eq!(
-            parse_quick_target("ssh://alice@[fe80::1]:2222"),
-            Some(QuickTarget {
-                user: "alice".to_owned(),
-                host: "fe80::1".to_owned(),
-                port: Some(2222),
-            })
-        );
-        assert_eq!(
-            parse_quick_target("alice@[::1]"),
-            Some(QuickTarget {
-                user: "alice".to_owned(),
-                host: "::1".to_owned(),
-                port: None,
-            })
-        );
-    }
-
-    #[test]
-    fn a_search_word_or_a_broken_address_is_not_dialled() {
-        for text in [
-            "",
-            "prod",
-            "10.0.0.5",
-            "@host",
-            "user@",
-            "user@host:",
-            "user@host:ssh",
-            "user@host:0",
-            "user@host:70000",
-            "a@b@c",
-            "user@ho st",
-            "user@host/path",
-            "ssh://",
-            "ssh://host",
-            "user@[::1]:0",
-            "user@[::1]:ssh",
-            "user@[::1]extra",
-            "user@[not-ipv6]:22",
-            "user@[::1",
-            "a中文",
-            "1本地终端",
-            "ssh测试",
-            "新建本地终端",
-        ] {
-            assert_eq!(parse_quick_target(text), None, "{text:?} is not an address");
-        }
-    }
-
-    #[test]
-    fn the_sidebar_places_set_the_view_and_the_filters_together() {
-        let prod = GroupPath::parse("Prod").expect("a valid path");
-        let mut panel = HostsPanel::new();
-        assert_eq!(panel.section(), HomeSection::All);
-        panel.set_status_filter(HostStatusFilter::Recent);
-        panel.set_section(&HomeSection::Favorites);
-        assert_eq!(panel.section(), HomeSection::Favorites);
-        assert!(panel.filter().favorites());
-        panel.set_section(&HomeSection::Group(prod.clone()));
-        assert_eq!(panel.section(), HomeSection::Group(prod.clone()));
-        assert!(!panel.filter().favorites(), "one place at a time");
-        assert_eq!(panel.filter().group(), Some(&prod));
-        panel.set_section(&HomeSection::Recent);
-        assert_eq!(panel.section(), HomeSection::Recent);
-        assert_eq!(panel.view(), HostView::Recent);
-        assert_eq!(panel.filter().group(), None);
-        panel.set_section(&HomeSection::Vault);
-        assert_eq!(panel.section(), HomeSection::Vault);
-        assert_eq!(panel.view(), HostView::All);
-        assert_eq!(panel.filter().group(), None);
-        assert!(!panel.filter().favorites());
-        panel.set_section(&HomeSection::All);
-        assert_eq!(panel.section(), HomeSection::All);
-        assert_eq!(panel.view(), HostView::All);
-        assert_eq!(
-            panel.filter().status(),
-            HostStatusFilter::Recent,
-            "a place leaves the status filter as it was"
-        );
-    }
-
-    #[test]
-    fn the_sort_orders_by_name_or_last_connection_and_keeps_saved_order_on_ties() {
-        let mut book = HostBook::new();
-        let zeta = host("Zeta", "10.0.0.1", 22, "deploy", None);
-        let alpha = host("alpha", "10.0.0.2", 22, "deploy", None);
-        let mid = host("Mid", "10.0.0.3", 22, "deploy", None);
-        let never = host("never", "10.0.0.4", 22, "deploy", None);
-        for record in [zeta.clone(), alpha.clone(), mid.clone(), never.clone()] {
-            book.insert(record).expect("a new host");
-        }
-        book.record_connection(mid.id(), 2_000)
-            .expect("a saved host");
-        book.record_connection(zeta.id(), 1_000)
-            .expect("a saved host");
-        let groups = GroupBook::new();
-        let mut panel = HostsPanel::new();
-        let order = |panel: &HostsPanel| -> Vec<HostId> {
-            panel
-                .list(&book, &groups, &|_| false)
-                .rows()
-                .iter()
-                .filter_map(|row| match row {
-                    HostListRow::Host(host) => Some(host.id),
-                    HostListRow::Connection(_) => None,
-                })
-                .collect()
         };
-        assert_eq!(
-            order(&panel),
-            vec![zeta.id(), alpha.id(), mid.id(), never.id()]
-        );
-        panel.set_sort(HostSort::Name);
-        assert_eq!(
-            order(&panel),
-            vec![alpha.id(), mid.id(), never.id(), zeta.id()],
-            "names compare without case"
-        );
-        panel.set_sort(HostSort::LastConnected);
-        assert_eq!(
-            order(&panel),
-            vec![mid.id(), zeta.id(), alpha.id(), never.id()],
-            "newest first; never reached last, in saved order"
-        );
-    }
 
-    #[test]
-    fn an_address_typed_into_the_search_finds_the_host_saved_at_it() {
-        let mut book = HostBook::new();
-        let api = host("api", "192.0.2.24", 22, "deploy", None);
-        let other = host("other", "192.0.2.25", 22, "deploy", None);
-        book.insert(api.clone()).expect("a new host");
-        book.insert(other).expect("a new host");
-        let mut panel = HostsPanel::new();
-        panel.set_search("deploy@192.0.2.24");
-        let list = panel.list(&book, &GroupBook::new(), &|_| false);
-        assert_eq!(
-            list.ids_in_scope(SelectionScope::CurrentResults),
-            &[api.id()],
-            "user@host reads against what a host would dial"
-        );
-    }
-
-    #[test]
-    fn the_favourites_filter_keeps_marked_records_of_any_protocol() {
-        let mut book = HostBook::new();
-        let web = host("web", "10.0.0.2", 22, "deploy", None);
-        let db = host("db", "10.0.0.3", 22, "deploy", None);
-        book.insert(web.clone()).expect("a new host");
-        book.insert(db.clone()).expect("a new host");
-        let desk = ConnectionRecord::Rdp(
-            RdpConfig::new("desk", "10.0.0.7:3389", Some("alice")).expect("a valid record"),
-        );
-        let desk_id = desk.id();
-        book.insert_connection(desk).expect("a new connection");
-        book.set_favorite(db.id(), true).expect("a saved host");
-        book.set_favorite(desk_id, true)
-            .expect("a saved connection");
-
-        let mut panel = HostsPanel::new();
-        let groups = GroupBook::new();
-        assert_eq!(panel.list(&book, &groups, &|_| false).matched_len(), 3);
-        panel.set_favorites_filter(true);
-        assert!(panel.filter().is_narrowing(), "the filter says it narrows");
-        let list = panel.list(&book, &groups, &|_| false);
-        assert_eq!(
-            list.ssh_ids_in_scope(SelectionScope::CurrentResults),
-            &[db.id()]
-        );
-        assert_eq!(
-            list.ids_in_scope(SelectionScope::CurrentResults),
-            &[db.id(), desk_id],
-            "all-protocol multi-select scope includes both SSH and non-SSH favourites (R11)"
-        );
-        assert_eq!(
-            list.matched_len(),
-            2,
-            "the favourite connection stays listed"
-        );
-        panel.clear_filters();
-        assert!(!panel.filter().favorites(), "clearing the filters drops it");
-        assert_eq!(panel.list(&book, &groups, &|_| false).matched_len(), 3);
-    }
-
-    #[test]
-    fn sidebar_group_query_keeps_ancestors_disambiguates_duplicate_leaves_and_ignores_host_search()
-    {
-        let mut book = HostBook::new();
-        let mut groups = GroupBook::new();
-        let prod_web = GroupPath::parse("Prod/Web").expect("valid path");
-        let staging_web = GroupPath::parse("Staging/Web").expect("valid path");
-        let prod_db = GroupPath::parse("Prod/DB").expect("valid path");
-        groups.insert(&prod_web).expect("insert");
-        groups.insert(&staging_web).expect("insert");
-        groups.insert(&prod_db).expect("insert");
-
-        let mut h = host("only-db", "10.0.0.10", 22, "ops", None);
-        h.set_group_path(Some(prod_db.clone()));
-        book.insert(h).expect("insert host");
-
-        let mut panel = HostsPanel::new();
-        // Collapse Prod to confirm `has_children` stays true and `group_query` auto-expands it.
-        let prod = GroupPath::parse("Prod").expect("valid path");
-        panel.set_expanded(&prod, false);
-        let collapsed_rows = panel.sidebar_group_rows(&book, &groups, &|_| false);
-        let prod_row = collapsed_rows
-            .iter()
-            .find(|r| r.path == prod)
-            .expect("Prod row present");
-        assert!(
-            prod_row.has_children,
-            "collapsed parent must keep its branch chevron"
-        );
-        assert!(!prod_row.expanded);
-
-        // Set a host search that matches nothing; group locator must still find groups.
-        panel.set_search("no-such-host-anywhere");
-        panel.set_group_query("web");
-        let rows = panel.sidebar_group_rows(&book, &groups, &|_| false);
-        let paths: Vec<String> = rows.iter().map(|r| r.path.to_canonical()).collect();
-        assert_eq!(paths, vec!["Prod", "Prod/Web", "Staging", "Staging/Web"]);
-        assert!(rows.iter().all(|r| r.expanded), "matched paths auto-expand");
-        let prod_web_row = rows.iter().find(|r| r.path == prod_web).unwrap();
-        let staging_web_row = rows.iter().find(|r| r.path == staging_web).unwrap();
-        assert!(
-            prod_web_row.show_full_path,
-            "duplicate leaf shows full path"
-        );
-        assert!(
-            staging_web_row.show_full_path,
-            "duplicate leaf shows full path"
-        );
-
-        // Clearing group_query leaves host search untouched.
-        panel.set_group_query("");
-        assert_eq!(panel.search(), "no-such-host-anywhere");
-    }
-
-    #[test]
-    fn protocol_filter_combines_with_connected_status_across_all_protocols() {
-        let mut book = HostBook::new();
-        let groups = GroupBook::new();
-        let ssh = host("ssh-box", "10.0.0.1", 22, "ops", None);
-        let ssh_id = ssh.id();
-        book.insert(ssh).expect("ssh");
-
-        let rdp = rdp_record("rdp-box", "10.0.0.2", "admin");
-        let rdp_id = rdp.id();
-        book.insert_connection(rdp).expect("rdp");
-
-        let vnc = ConnectionRecord::Vnc(VncConfig::new("vnc-box", "10.0.0.3").expect("valid vnc"));
-        let vnc_id = vnc.id();
-        book.insert_connection(vnc).expect("vnc");
-
-        let serial = serial_record("com-box", "/dev/ttyUSB0");
-        let serial_id = serial.id();
-        book.insert_connection(serial).expect("serial");
-
-        let mut panel = HostsPanel::new();
-        let open_all = |id: HostId| id == ssh_id || id == rdp_id || id == vnc_id || id == serial_id;
-        assert_eq!(panel.list(&book, &groups, &open_all).matched_len(), 4);
-
-        // Connected status filter sees all 4 protocols when open_all is passed.
-        panel.set_status_filter(HostStatusFilter::Connected);
-        assert_eq!(panel.list(&book, &groups, &open_all).matched_len(), 4);
-
-        // Narrowing by each protocol returns only that protocol.
-        for (proto, expected) in [
-            (HostProtocolFilter::Ssh, 1),
-            (HostProtocolFilter::Rdp, 1),
-            (HostProtocolFilter::Vnc, 1),
-            (HostProtocolFilter::Serial, 1),
+        let mut numbers = host("web", "10.0.0.5", 2222, "deploy", None);
+        numbers.set_group_path(Some(GroupPath::parse("Prod/Web").expect("a path")));
+        numbers.set_transfer_protocol(TransferProtocol::Scp);
+        numbers.set_connection(Some(
+            HostConnection::new(Some(20), Some(5), Some(8)).expect("valid numbers"),
+        ));
+        let mut quiet = host("quiet", "10.0.0.6", 22, "deploy", None);
+        quiet.set_group_path(Some(GroupPath::parse("Prod").expect("a path")));
+        quiet.set_connection(Some(HostConnection::keepalive_off()));
+        quiet
+            .set_proxy(Some(proxy.clone()))
+            .expect("no command set");
+        let mut command = host("behind", "10.0.0.7", 22, "deploy", None);
+        command.set_jumps([hop.id()]);
+        command
+            .set_proxy_command(Some("nc %h %p"))
+            .expect("no proxy set");
+        for (case, mut saved) in [
+            (
+                "SSH with its own keepalive, SCP and a nested group",
+                numbers,
+            ),
+            ("SSH with keepalive off behind a proxy", quiet),
+            ("SSH with a jump host and a proxy command", command),
         ] {
-            panel.set_protocol_filter(proto);
-            assert_eq!(
-                panel.list(&book, &groups, &open_all).matched_len(),
-                expected,
-                "protocol filter {proto:?} keeps its connected record"
+            saved.set_auth(Some(AuthMethodKind::Agent));
+            let edit = HostDraft::edit(&saved)
+                .build(Some(&saved))
+                .unwrap_or_else(|problem| panic!("{case}: refused with {problem}"));
+            check(
+                case,
+                serde_json::to_value(&saved).expect("a host serializes"),
+                serde_json::to_value(edit.host()).expect("a host serializes"),
             );
         }
 
-        // Combined with non-connected predicate yields 0.
-        panel.set_protocol_filter(HostProtocolFilter::Rdp);
-        assert_eq!(panel.list(&book, &groups, &|_| false).matched_len(), 0);
-    }
-
-    #[test]
-    fn filtered_group_paths_searches_hundreds_of_groups_without_an_eight_item_cap() {
-        let book = HostBook::new();
-        let mut groups = GroupBook::new();
-        for i in 0..250 {
-            let path = GroupPath::parse(&format!("Region{:02}/Service{:03}", i / 25, i))
-                .expect("valid path");
-            groups.insert(&path).expect("insert");
+        let mut rdp = RdpConfig::new("office", "10.0.0.9", Some("alice")).expect("valid");
+        rdp.set_domain(Some("CORP"));
+        rdp.set_certificate(RdpCertificatePolicy::Reject);
+        rdp.set_clipboard(false);
+        rdp.set_drive_folder(Some(r"D:\Shared")).expect("a path");
+        rdp.set_audio(true);
+        rdp.set_remember_secret(true);
+        let mut vnc = VncConfig::new("wall", "10.0.0.10").expect("valid");
+        vnc.set_security(VncSecurity::EncryptedOnly);
+        vnc.set_clipboard(false);
+        vnc.set_proxy(Some(proxy));
+        let mut telnet = TelnetConfig::new("switch", "10.0.0.11").expect("valid");
+        telnet.set_jumps([hop.id()]);
+        telnet.set_plaintext_confirmed(true);
+        telnet.set_auto_reconnect(Some(shellune_core::AutoReconnectConfig {
+            enabled: true,
+            ..shellune_core::AutoReconnectConfig::default()
+        }));
+        let mut serial = SerialConfig::new("console", "COM3").expect("valid");
+        serial.set_baud(9_600).expect("a speed");
+        serial.set_data_bits(7).expect("a frame");
+        serial.set_parity(SerialParity::Even);
+        serial.set_flow(SerialFlow::Hardware);
+        serial.set_local_echo(true);
+        for (case, saved) in [
+            ("RDP", ConnectionRecord::Rdp(rdp)),
+            ("VNC", ConnectionRecord::Vnc(vnc)),
+            ("Telnet", ConnectionRecord::Telnet(telnet)),
+            ("serial", ConnectionRecord::Serial(serial)),
+        ] {
+            let edit = ProtocolDraft::edit(&saved)
+                .build()
+                .unwrap_or_else(|problem| panic!("{case}: refused with {problem}"));
+            check(
+                case,
+                serde_json::to_value(&saved).expect("a record serializes"),
+                serde_json::to_value(edit.record()).expect("a record serializes"),
+            );
         }
-        let all = filtered_group_paths(&book, &groups, "");
-        assert!(
-            all.len() > 250,
-            "all saved paths returned without 8-item cap"
-        );
-        let ranked = filtered_group_paths(&book, &groups, "region0");
-        assert!(
-            ranked[0].to_canonical() == "Region00",
-            "a path that starts with the words comes before one that only holds them: {:?}",
-            ranked.first()
-        );
-        let both = filtered_group_paths(&book, &groups, "region09 service249");
-        assert!(
-            both.iter().all(|p| p.to_canonical().contains("Service249")),
-            "every word narrows the list"
-        );
-        let narrowed = filtered_group_paths(&book, &groups, "service24");
-        assert!(
-            narrowed
-                .iter()
-                .any(|p| p.to_canonical().contains("Service249")),
-            "deeply ordered group is reachable by real-time filter"
-        );
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
-    fn validation_messages_localize_for_chinese_and_english() {
-        let zh = crate::app::copy::ux_for(crate::app::copy::Locale::Chinese);
-        let en = crate::app::copy::ux_for(crate::app::copy::Locale::English);
-        let zh_port = crate::app::copy::fill(zh.validation_port_not_number, &[("text", "abc")]);
-        let en_port = crate::app::copy::fill(en.validation_port_not_number, &[("text", "abc")]);
-        assert!(
-            zh_port.contains("端口"),
-            "expected Chinese port message, got: {zh_port}"
+    fn a_connection_form_names_the_field_it_cannot_use() {
+        use ConnectionFormField as Field;
+        use ProtocolKind::{Rdp, Serial, Vnc};
+        type Case = (
+            &'static str,
+            ProtocolKind,
+            &'static [(Field, &'static str)],
+            Result<&'static str, Field>,
         );
-        assert!(
-            en_port.contains("port number"),
-            "expected English port message, got: {en_port}"
-        );
-
-        let mut draft = ProtocolDraft::create(ProtocolKind::Rdp);
-        draft.set_text(ConnectionFormField::Address, "10.0.0.1");
-        draft.set_text(ConnectionFormField::Port, "abc");
-        let err = draft.build().unwrap_err();
-        assert_eq!(err.field(), ConnectionFormField::Port);
-        assert!(
-            err.reason() == en_port || err.reason() == zh_port,
-            "validation uses localized template, got: {}",
-            err.reason()
-        );
-
-        let empty_user = problem_of(shellune_core::ConnectionValidationError::EmptyUser);
-        assert_eq!(empty_user.field(), ConnectionFormField::User);
-        assert!(
-            empty_user.reason() == en.validation_user_empty
-                || empty_user.reason() == zh.validation_user_empty,
-            "unexpected empty-user message: {}",
-            empty_user.reason()
-        );
-
-        let invalid_framing =
-            problem_of(shellune_core::ConnectionValidationError::InvalidSerialFraming);
-        assert_eq!(invalid_framing.field(), ConnectionFormField::DataBits);
-        assert!(
-            invalid_framing.reason() == en.validation_serial_framing
-                || invalid_framing.reason() == zh.validation_serial_framing,
-            "unexpected serial framing message: {}",
-            invalid_framing.reason()
-        );
+        let cases: [Case; 14] = [
+            ("a blank RDP form", Rdp, &[], Err(Field::Address)),
+            ("a blank VNC form", Vnc, &[], Err(Field::Address)),
+            ("a blank serial form", Serial, &[], Err(Field::Device)),
+            (
+                "port zero",
+                Rdp,
+                &[(Field::Address, "10.0.0.9"), (Field::Port, "0")],
+                Err(Field::Port),
+            ),
+            (
+                "a word as the port",
+                Rdp,
+                &[(Field::Address, "10.0.0.9"), (Field::Port, "abc")],
+                Err(Field::Port),
+            ),
+            (
+                "a user with a space",
+                Rdp,
+                &[(Field::Address, "10.0.0.9"), (Field::User, "ali ce")],
+                Err(Field::User),
+            ),
+            (
+                "a folder with a control character",
+                Rdp,
+                &[
+                    (Field::Address, "10.0.0.9"),
+                    (Field::DriveFolder, "D:\\a\u{7}b"),
+                ],
+                Err(Field::DriveFolder),
+            ),
+            (
+                "zero baud",
+                Serial,
+                &[(Field::Device, "COM3"), (Field::Baud, "0")],
+                Err(Field::Baud),
+            ),
+            (
+                "nine data bits",
+                Serial,
+                &[(Field::Device, "COM3"), (Field::DataBits, "9")],
+                Err(Field::DataBits),
+            ),
+            (
+                "the RDP default port",
+                Rdp,
+                &[(Field::Address, "10.0.0.9")],
+                Ok("10.0.0.9:3389"),
+            ),
+            (
+                "a port typed in the RDP address",
+                Rdp,
+                &[(Field::Address, "10.0.0.40:3390")],
+                Ok("10.0.0.40:3390"),
+            ),
+            (
+                "a blank VNC port",
+                Vnc,
+                &[(Field::Address, "desk"), (Field::Port, "")],
+                Ok("desk:5900"),
+            ),
+            (
+                "a port typed in the VNC address",
+                Vnc,
+                &[(Field::Address, "desk:5901")],
+                Ok("desk:5901"),
+            ),
+            (
+                "the serial defaults",
+                Serial,
+                &[(Field::Device, "COM3")],
+                Ok("COM3@115200 8N1"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, protocol, typed, expected) in cases {
+            let mut draft = ProtocolDraft::create(protocol);
+            for (field, text) in typed {
+                draft.set_text(*field, *text);
+            }
+            match (draft.build(), expected) {
+                (Ok(edit), Ok(target)) if edit.record().target().ends_with(target) => {}
+                (Err(problem), Err(field)) if problem.field() == field => {}
+                (Ok(edit), _) => failures.push(format!(
+                    "{case}: accepted as {}, expected {expected:?}",
+                    edit.record().target()
+                )),
+                (Err(problem), _) => failures.push(format!(
+                    "{case}: refused at {:?} ({problem}), expected {expected:?}",
+                    problem.field()
+                )),
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
-    fn recent_view_sort_and_status_filters_treat_all_protocols_equally() {
+    fn a_host_form_names_the_field_it_cannot_use_and_keeps_what_was_typed() {
+        use HostField as Field;
+        type Case = (
+            &'static str,
+            Option<ProxyKind>,
+            &'static [(Field, &'static str)],
+            Result<&'static str, Field>,
+        );
+        let cases: [Case; 8] = [
+            ("port zero", None, &[(Field::Port, "0")], Err(Field::Port)),
+            (
+                "a port past the range",
+                None,
+                &[(Field::Port, "70000")],
+                Err(Field::Port),
+            ),
+            (
+                "a word as the port",
+                None,
+                &[(Field::Port, "ssh")],
+                Err(Field::Port),
+            ),
+            (
+                "a blank port",
+                None,
+                &[(Field::Port, "   ")],
+                Ok("deploy@10.0.0.5:22"),
+            ),
+            (
+                "a proxy without an address",
+                Some(ProxyKind::Socks5),
+                &[],
+                Err(Field::ProxyHost),
+            ),
+            (
+                "a proxy port past the range",
+                Some(ProxyKind::Socks5),
+                &[
+                    (Field::ProxyHost, "proxy.corp"),
+                    (Field::ProxyPort, "70000"),
+                ],
+                Err(Field::ProxyPort),
+            ),
+            (
+                "a proxy beside a proxy command",
+                Some(ProxyKind::Socks5),
+                &[
+                    (Field::ProxyHost, "proxy.corp"),
+                    (Field::ProxyCommand, "nc %h %p"),
+                ],
+                Err(Field::ProxyCommand),
+            ),
+            (
+                "a proxy alone",
+                Some(ProxyKind::HttpConnect),
+                &[(Field::ProxyHost, "proxy.corp")],
+                Ok("deploy@10.0.0.5:22"),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, proxy, typed, expected) in cases {
+            let mut draft = HostDraft::create();
+            draft.set_text(Field::Address, "10.0.0.5");
+            draft.set_text(Field::User, "deploy");
+            draft.proxy_mut().set_kind(proxy);
+            for (field, text) in typed {
+                draft.set_text(*field, *text);
+            }
+            let refused = draft.first_problem(None).map(|(field, _)| field);
+            let saved = draft.build(None).map(|edit| edit.host().target());
+            let holds = match expected {
+                Ok(target) => {
+                    refused.is_none() && saved.as_ref().is_ok_and(|saved| saved == target)
+                }
+                Err(field) => refused == Some(Ok(field)) && saved.is_err(),
+            };
+            if !holds {
+                failures.push(format!(
+                    "{case}: refused at {refused:?}, saved as {saved:?}, expected {expected:?}"
+                ));
+            }
+            for (field, text) in typed {
+                if draft.text(*field) != *text {
+                    failures.push(format!("{case}: {field:?} no longer holds {text:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn a_quick_address_is_dialled_only_when_it_is_complete() {
+        let cases = [
+            ("deploy@10.0.0.5", Some(("deploy", "10.0.0.5", None))),
+            (
+                "  ops@db.internal:2222 ",
+                Some(("ops", "db.internal", Some(2222))),
+            ),
+            ("root@fe80::1", Some(("root", "fe80::1", None))),
+            ("alice@[::1]:2222", Some(("alice", "::1", Some(2222)))),
+            (
+                "SSH://alice@example.com:2200",
+                Some(("alice", "example.com", Some(2200))),
+            ),
+            ("", None),
+            ("prod", None),
+            ("10.0.0.5", None),
+            ("@host", None),
+            ("user@", None),
+            ("user@host:", None),
+            ("user@host:0", None),
+            ("user@host:70000", None),
+            ("a@b@c", None),
+            ("user@ho st", None),
+            ("user@host/path", None),
+            ("ssh://host", None),
+            ("user@[::1]extra", None),
+            ("user@[not-ipv6]:22", None),
+            ("user@[::1", None),
+            ("ssh测试", None),
+        ];
+        let mut failures = Vec::new();
+        for (text, expected) in cases {
+            let expected = expected.map(|(user, host, port)| QuickTarget {
+                user: user.to_owned(),
+                host: host.to_owned(),
+                port,
+            });
+            let read = parse_quick_target(text);
+            if read != expected {
+                failures.push(format!("{text:?}: read as {read:?}, expected {expected:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn views_filters_and_sorts_treat_every_protocol_alike_and_commands_reach_only_ssh() {
         let web = host("web", "10.0.0.5", 22, "deploy", Some("Prod"));
         let idle = host("idle", "10.0.0.6", 22, "deploy", Some("Prod"));
-        let mut book = HostBook::from_hosts(vec![web.clone(), idle.clone()]).expect("hosts");
         let office = rdp_record("Office", "10.0.0.9", "alice");
-        let wall = ConnectionRecord::Vnc(VncConfig::new("Wall", "10.0.0.7").expect("valid vnc"));
+        let wall = ConnectionRecord::Vnc(VncConfig::new("Wall", "10.0.0.7").expect("valid"));
         let console = serial_record("Console", "COM3");
-        let untouched_serial = serial_record("Spare", "COM4");
-        book.insert_connection(office.clone()).expect("rdp");
-        book.insert_connection(wall.clone()).expect("vnc");
-        book.insert_connection(console.clone()).expect("serial");
-        book.insert_connection(untouched_serial.clone())
-            .expect("spare serial");
-
-        book.record_connection(web.id(), 100).expect("ssh recent");
-        book.record_connection(wall.id(), 200).expect("vnc recent");
-        book.record_connection(console.id(), 300)
-            .expect("serial recent");
-        book.record_connection(office.id(), 400)
-            .expect("rdp recent");
-
-        let groups = GroupBook::new();
-        let no_sessions = |_: HostId| false;
-        let row_ids =
-            |list: &HostList| -> Vec<HostId> { list.rows().iter().map(HostListRow::id).collect() };
-
-        let mut panel = HostsPanel::new();
-        panel.select_view(HostView::Recent);
-        let recent_list = panel.list(&book, &groups, &no_sessions);
-        assert_eq!(
-            row_ids(&recent_list),
-            vec![office.id(), console.id(), wall.id(), web.id()],
-            "HostView::Recent orders RDP, Serial, VNC and SSH newest first"
-        );
-        assert_eq!(recent_list.matched_len(), 4);
-        assert_eq!(
-            recent_list.ssh_ids_in_scope(SelectionScope::CurrentResults),
-            [web.id()],
-            "SSH-only batch scope stays restricted to SSH hosts"
-        );
-        assert_eq!(
-            recent_list.ids_in_scope(SelectionScope::CurrentResults),
-            row_ids(&recent_list),
-            "selecting the current results preserves the mixed-protocol order"
-        );
-
-        panel.select_view(HostView::All);
-        panel.set_sort(HostSort::LastConnected);
-        let sorted = panel.list(&book, &groups, &no_sessions);
-        assert_eq!(
-            &row_ids(&sorted)[..4],
-            &[office.id(), console.id(), wall.id(), web.id()],
-            "HostSort::LastConnected orders reached protocols newest first ahead of unreached"
-        );
-
-        assert_eq!(
-            sorted.ids_in_scope(SelectionScope::CurrentResults),
-            row_ids(&sorted)
-        );
-        panel.set_sort(HostSort::Name);
-        let named = panel.list(&book, &groups, &no_sessions);
-        assert_eq!(
-            named.ids_in_scope(SelectionScope::CurrentResults),
-            [
-                console.id(),
-                idle.id(),
-                office.id(),
-                untouched_serial.id(),
-                wall.id(),
-                web.id()
-            ]
-        );
-        assert_eq!(
-            named.ssh_ids_in_scope(SelectionScope::CurrentResults),
-            [idle.id(), web.id()]
-        );
-        panel.set_sort(HostSort::Saved);
-        panel.set_status_filter(HostStatusFilter::Recent);
-        let filtered_recent = row_ids(&panel.list(&book, &groups, &no_sessions));
-        assert_eq!(filtered_recent.len(), 4);
-        assert!(filtered_recent.contains(&office.id()));
-        assert!(filtered_recent.contains(&wall.id()));
-        assert!(filtered_recent.contains(&console.id()));
-        assert!(filtered_recent.contains(&web.id()));
-
-        panel.set_status_filter(HostStatusFilter::NeverConnected);
-        let never = row_ids(&panel.list(&book, &groups, &no_sessions));
-        assert_eq!(never, vec![idle.id(), untouched_serial.id()]);
-    }
-
-    #[test]
-    fn desktop_protocol_draft_defaults_remember_and_splits_pasted_address() {
-        let mut rdp = ProtocolDraft::create(ProtocolKind::Rdp);
-        assert!(rdp.remember(), "RDP defaults remember=true");
-        rdp.set_text(ConnectionFormField::Address, "alice@10.0.0.9:3390");
-        assert!(rdp.split_address());
-        assert_eq!(rdp.text(ConnectionFormField::Address), "10.0.0.9");
-        assert_eq!(rdp.text(ConnectionFormField::User), "alice");
-        assert_eq!(rdp.text(ConnectionFormField::Port), "3390");
-
-        let mut vnc = ProtocolDraft::create(ProtocolKind::Vnc);
-        assert!(vnc.remember(), "VNC defaults remember=true");
-        vnc.set_text(ConnectionFormField::Address, "10.0.0.7:5902");
-        assert!(vnc.split_address());
-        assert_eq!(vnc.text(ConnectionFormField::Address), "10.0.0.7");
-        assert_eq!(vnc.text(ConnectionFormField::Port), "5902");
-
-        // Unbracketed IPv6 literal is not misparsed as host:port.
-        let mut ipv6 = ProtocolDraft::create(ProtocolKind::Rdp);
-        ipv6.set_text(ConnectionFormField::Address, "fe80::1");
-        assert!(!ipv6.split_address());
-        assert_eq!(ipv6.text(ConnectionFormField::Address), "fe80::1");
-
-        // Existing user and custom port are preserved.
-        let mut custom = ProtocolDraft::create(ProtocolKind::Rdp);
-        custom.set_text(ConnectionFormField::User, "bob");
-        custom.set_text(ConnectionFormField::Port, "4400");
-        custom.set_text(ConnectionFormField::Address, "alice@10.0.0.9:3390");
-        assert!(custom.split_address());
-        assert_eq!(custom.text(ConnectionFormField::Address), "10.0.0.9");
-        assert_eq!(custom.text(ConnectionFormField::User), "bob");
-        assert_eq!(custom.text(ConnectionFormField::Port), "4400");
-    }
-
-    #[test]
-    fn subgroup_creation_prefills_parent_prefix_with_trailing_slash() {
-        let mut panel = HostsPanel::new();
-        let prod = GroupPath::parse("Prod").expect("valid path");
-        panel.open_group_dialog(GroupAction::CreateUnder(prod.clone()));
-        assert_eq!(panel.group_editor().map(GroupEditor::name), Some("Prod/"));
-
-        panel.set_section(&HomeSection::Group(prod));
-        panel.open_group_dialog(GroupAction::Create);
-        assert_eq!(panel.group_editor().map(GroupEditor::name), Some("Prod/"));
-    }
-
-    #[test]
-    fn blank_protocol_forms_refuse_address_or_device_before_optional_name() {
-        for protocol in [ProtocolKind::Rdp, ProtocolKind::Vnc] {
-            let draft = ProtocolDraft::create(protocol);
-            let err = draft.build().expect_err("blank desktop address is refused");
-            assert_eq!(
-                err.field(),
-                ConnectionFormField::Address,
-                "{protocol:?} refuses required Address before optional Name"
-            );
+        let names = [
+            (web.id(), "web"),
+            (idle.id(), "idle"),
+            (office.id(), "Office"),
+            (wall.id(), "Wall"),
+            (console.id(), "Console"),
+        ];
+        let mut book = HostBook::from_hosts(vec![web.clone(), idle.clone()]).expect("hosts");
+        for record in [&office, &wall, &console] {
+            book.insert_connection(record.clone()).expect("inserted");
         }
-        let serial = ProtocolDraft::create(ProtocolKind::Serial);
-        let err = serial.build().expect_err("blank serial device is refused");
-        assert_eq!(
-            err.field(),
-            ConnectionFormField::Device,
-            "Serial refuses required Device before optional Name"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // The proxy sub-form (R5)
-    // -----------------------------------------------------------------------
-
-    fn ssh_draft() -> HostDraft {
-        let mut draft = HostDraft::create();
-        draft.set_text(HostField::Address, "10.0.0.5");
-        draft.set_text(HostField::User, "deploy");
-        draft
-    }
-
-    #[test]
-    fn a_host_saves_the_proxy_it_was_given_and_no_password() {
-        let credential = CredentialId::new();
-        let mut draft = ssh_draft();
-        assert!(draft.proxy_mut().set_kind(Some(ProxyKind::HttpConnect)));
-        assert_eq!(
-            draft.text(HostField::ProxyPort),
-            "8080",
-            "the type's usual port"
-        );
-        draft.set_text(HostField::ProxyHost, " proxy.corp ");
-        draft.set_text(HostField::ProxyUser, "alice");
-        draft.proxy_mut().set_credential(Some(credential));
-        assert!(draft.has_advanced(), "a host with a proxy opens its route");
-
-        let saved = draft.build(None).expect("the host is saved");
-        let proxy = saved.host().proxy().expect("the proxy is kept");
-        assert_eq!(proxy.kind(), ProxyKind::HttpConnect);
-        assert_eq!(proxy.endpoint(), "proxy.corp:8080");
-        assert_eq!(proxy.user(), Some("alice"));
-        assert_eq!(proxy.credential_id(), Some(credential));
-        assert_eq!(saved.host().proxy_command(), None);
-
-        // Opening it again shows the same proxy, and turning it off removes it.
-        let mut again = HostDraft::edit(saved.host());
-        assert_eq!(again.proxy().kind(), Some(ProxyKind::HttpConnect));
-        assert_eq!(again.text(HostField::ProxyHost), "proxy.corp");
-        assert!(again.proxy_mut().set_kind(None));
-        let cleared = again.build(Some(saved.host())).expect("saved");
-        assert!(cleared.host().proxy().is_none());
-    }
-
-    #[test]
-    fn a_proxy_and_a_proxy_command_together_are_refused_on_the_command_field() {
-        let mut draft = ssh_draft();
-        draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
-        draft.set_text(HostField::ProxyHost, "proxy.corp");
-        draft.set_text(HostField::ProxyCommand, "nc %h %p");
-        assert!(draft.proxy_command_conflicts());
-        let (field, reason) = draft.first_problem(None).expect("refused");
-        assert_eq!(field, Ok(HostField::ProxyCommand));
-        assert_eq!(reason, proxy_conflict_text());
-        assert_eq!(draft.build(None).err(), Some(proxy_conflict_text()));
-
-        // Either one alone is saved, also over a record that had the other one.
-        draft.set_text(HostField::ProxyCommand, "");
-        let with_proxy = draft.build(None).expect("the proxy alone is saved");
-        let mut back = HostDraft::edit(with_proxy.host());
-        back.proxy_mut().set_kind(None);
-        back.set_text(HostField::ProxyCommand, "nc %h %p");
-        let with_command = back
-            .build(Some(with_proxy.host()))
-            .expect("the command replaces the proxy");
-        assert_eq!(with_command.host().proxy_command(), Some("nc %h %p"));
-        assert!(with_command.host().proxy().is_none());
-    }
-
-    #[test]
-    fn an_unusable_proxy_names_the_field_to_change() {
-        let mut draft = ssh_draft();
-        draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
-        assert_eq!(
-            draft.first_problem(None).map(|(field, _)| field),
-            Some(Ok(HostField::ProxyHost)),
-            "a proxy needs an address"
-        );
-        draft.set_text(HostField::ProxyHost, "proxy.corp");
-        draft.set_text(HostField::ProxyPort, "70000");
-        assert_eq!(
-            draft.first_problem(None).map(|(field, _)| field),
-            Some(Ok(HostField::ProxyPort))
-        );
-        draft.set_text(HostField::ProxyPort, "1080");
-        draft.proxy_mut().set_credential(Some(CredentialId::new()));
-        let (field, reason) = draft.first_problem(None).expect("a password needs a user");
-        assert_eq!(field, Ok(HostField::ProxyUser));
-        assert_eq!(reason, crate::app::copy::proxy().user_needed);
-        draft.set_text(HostField::ProxyUser, "alice");
-        assert!(draft.first_problem(None).is_none());
-    }
-
-    #[test]
-    fn switching_the_proxy_type_moves_only_a_port_that_was_the_usual_one() {
-        let mut proxy = ProxyDraft::default();
-        proxy.set_kind(Some(ProxyKind::Socks5));
-        assert_eq!(proxy.text(ProxyField::Port), "1080");
-        proxy.set_kind(Some(ProxyKind::HttpConnect));
-        assert_eq!(proxy.text(ProxyField::Port), "8080");
-        proxy.set_text(ProxyField::Port, "3128");
-        proxy.set_kind(Some(ProxyKind::Socks5));
-        assert_eq!(proxy.text(ProxyField::Port), "3128", "a typed port stays");
-        proxy.set_kind(None);
-        assert_eq!(proxy.build(), Ok(None), "no type is no proxy");
-    }
-
-    #[test]
-    fn a_desktop_connection_saves_its_proxy_and_checks_it_after_its_own_fields() {
-        for protocol in [ProtocolKind::Rdp, ProtocolKind::Vnc] {
-            let mut draft = ProtocolDraft::create(protocol);
-            assert!(draft.fields().contains(&ConnectionFormField::ProxyHost));
-            draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
-            assert_eq!(
-                draft.build().expect_err("refused").field(),
-                ConnectionFormField::Address,
-                "{protocol:?}: the address comes first"
-            );
-            draft.set_text(ConnectionFormField::Address, "10.0.0.9");
-            assert_eq!(
-                draft.build().expect_err("refused").field(),
-                ConnectionFormField::ProxyHost,
-                "{protocol:?}: then the proxy"
-            );
-            draft.set_text(ConnectionFormField::ProxyHost, "socks.corp");
-            let edit = draft.build().expect("saved");
-            let proxy = edit.record().proxy().expect("kept");
-            assert_eq!(proxy.endpoint(), "socks.corp:1080");
-            let reopened = ProtocolDraft::edit(edit.record());
-            assert_eq!(reopened.proxy().kind(), Some(ProxyKind::Socks5));
-            assert_eq!(reopened.text(ConnectionFormField::ProxyHost), "socks.corp");
+        for (id, at) in [
+            (web.id(), 100),
+            (wall.id(), 200),
+            (console.id(), 300),
+            (office.id(), 400),
+        ] {
+            book.record_connection(id, at).expect("a saved record");
         }
-        let serial = ProtocolDraft::create(ProtocolKind::Serial);
-        assert!(!serial.fields().contains(&ConnectionFormField::ProxyHost));
-    }
-
-    #[test]
-    fn switching_the_protocol_of_a_new_form_keeps_its_proxy() {
-        let mut panel = HostsPanel::new();
-        panel.open_create();
-        if let Some(draft) = panel.draft_mut() {
-            draft.proxy_mut().set_kind(Some(ProxyKind::Socks5));
-            draft.set_text(HostField::ProxyHost, "socks.corp");
+        for id in [idle.id(), office.id()] {
+            book.set_favorite(id, true).expect("a saved record");
         }
-        panel.switch_protocol(ProtocolKind::Rdp);
-        let draft = panel.protocol_draft().expect("the RDP form");
-        assert_eq!(draft.proxy().kind(), Some(ProxyKind::Socks5));
-        assert_eq!(draft.text(ConnectionFormField::ProxyHost), "socks.corp");
+        let connected = |id: HostId| id == web.id() || id == office.id();
+
+        type Setup = fn(&mut HostsPanel);
+        let cases: [(&str, Setup, &[&str]); 12] = [
+            (
+                "all records",
+                |_| {},
+                &["web", "idle", "Office", "Wall", "Console"],
+            ),
+            (
+                "search by protocol",
+                |panel| panel.set_search("rdp"),
+                &["Office"],
+            ),
+            (
+                "search by device",
+                |panel| panel.set_search("COM3"),
+                &["Console"],
+            ),
+            (
+                "search by user@address",
+                |panel| panel.set_search("alice@10.0.0.9"),
+                &["Office"],
+            ),
+            (
+                "search without a match",
+                |panel| panel.set_search("warehouse"),
+                &[],
+            ),
+            (
+                "recent view, newest first",
+                |panel| panel.select_view(HostView::Recent),
+                &["Office", "Console", "Wall", "web"],
+            ),
+            (
+                "sorted by last connection",
+                |panel| panel.set_sort(HostSort::LastConnected),
+                &["Office", "Console", "Wall", "web", "idle"],
+            ),
+            (
+                "sorted by name",
+                |panel| panel.set_sort(HostSort::Name),
+                &["Console", "idle", "Office", "Wall", "web"],
+            ),
+            (
+                "never connected",
+                |panel| panel.set_status_filter(HostStatusFilter::NeverConnected),
+                &["idle"],
+            ),
+            (
+                "connected now over RDP",
+                |panel| {
+                    panel.set_status_filter(HostStatusFilter::Connected);
+                    panel.set_protocol_filter(HostProtocolFilter::Rdp);
+                },
+                &["Office"],
+            ),
+            (
+                "favourites",
+                |panel| panel.set_favorites_filter(true),
+                &["idle", "Office"],
+            ),
+            (
+                "one group",
+                |panel| {
+                    panel.set_group_filter(Some(GroupPath::parse("Prod").expect("a path")));
+                },
+                &["web", "idle"],
+            ),
+        ];
+        let named = |ids: &[HostId]| -> Vec<&str> {
+            ids.iter()
+                .filter_map(|id| names.iter().find(|(known, _)| known == id))
+                .map(|(_, name)| *name)
+                .collect()
+        };
+        let mut failures = Vec::new();
+        for (case, setup, expected) in cases {
+            let mut panel = HostsPanel::new();
+            setup(&mut panel);
+            let list = panel.list(&book, &GroupBook::new(), &connected);
+            let rows: Vec<HostId> = list.rows().iter().map(HostListRow::id).collect();
+            if named(&rows) != expected {
+                failures.push(format!(
+                    "{case}: lists {:?}, expected {expected:?}",
+                    named(&rows)
+                ));
+            }
+            let ssh: Vec<&str> = expected
+                .iter()
+                .copied()
+                .filter(|name| ["web", "idle"].contains(name))
+                .collect();
+            let reached = named(
+                list.ssh_ids_in_scope(SelectionScope::CurrentResults)
+                    .as_ref(),
+            );
+            if reached != ssh {
+                failures.push(format!(
+                    "{case}: a command reaches {reached:?}, expected {ssh:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

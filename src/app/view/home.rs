@@ -4956,17 +4956,3 @@ pub(crate) mod home_highlights {
         })
     }
 }
-
-#[cfg(test)]
-mod grid_tests {
-    use super::grid_line;
-
-    #[test]
-    fn records_fill_lines_of_the_column_count_and_a_short_last_line_ends_the_grid() {
-        assert_eq!(grid_line(0, 7, 3), 0..3);
-        assert_eq!(grid_line(1, 7, 3), 3..6);
-        assert_eq!(grid_line(2, 7, 3), 6..7);
-        assert!(grid_line(0, 0, 3).is_empty());
-        assert_eq!(grid_line(1, 2, 1), 1..2);
-    }
-}

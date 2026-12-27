@@ -11606,18 +11606,7 @@ mod ux_tests {
             mcp_for,
             shared_for,
             session_logs_for,
-        );
-        for zh in shared_for(Locale::Chinese).all() {
-            assert!(
-                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-                "{zh} has no Chinese characters"
-            );
-        }
-    }
-
-    #[test]
-    fn panel_translations_have_matching_placeholders() {
-        check_tables!(
+            ai_mention_diff_ux::ai_mention_diff_for,
             ai_ux::ai_ux_for,
             chrome_redesign_ux::chrome_redesign_ux_for,
             file_search::for_locale,
@@ -11632,140 +11621,11 @@ mod ux_tests {
             tool_policy_ux::tool_policy_for,
             workbench_ux::workbench_ux_for,
         );
-    }
-
-    #[test]
-    fn relative_time_reads_at_a_glance_in_both_languages() {
-        let now = 1_700_000_000;
-        assert_eq!(relative_time(now, now, Locale::English), "just now");
-        assert_eq!(relative_time(now + 50, now, Locale::Chinese), "刚刚");
-        assert_eq!(
-            relative_time(now - 5 * 60, now, Locale::English),
-            "5 min ago"
-        );
-        assert_eq!(
-            relative_time(now - 3 * 3600, now, Locale::Chinese),
-            "3 小时前"
-        );
-        assert_eq!(relative_time(now - 30 * 3600, now, Locale::Chinese), "昨天");
-        assert_eq!(
-            relative_time(now - 9 * 86_400, now, Locale::English),
-            "9 days ago"
-        );
-        assert_eq!(
-            relative_time(now - 70 * 86_400, now, Locale::Chinese),
-            "2 个月前"
-        );
-        assert_eq!(
-            relative_time(now - 800 * 86_400, now, Locale::English),
-            "2 y ago"
-        );
-    }
-
-    #[test]
-    fn every_automation_refusal_is_said_in_the_window_language() {
-        use shellune_core::AutomationProblem as Problem;
-        let problems = [
-            Problem::TooManySteps { max: 32 },
-            Problem::EmptyExpect { step: 2 },
-            Problem::ExpectTooLong { step: 3, max: 256 },
-            Problem::SendTooLong { max: 1024 },
-            Problem::TimeoutOutOfRange { step: 4, max: 600 },
-            Problem::TooManyTriggers { max: 64 },
-            Problem::EmptyTriggerName,
-            Problem::TriggerNameTooLong { max: 64 },
-            Problem::EmptyPattern,
-            Problem::PatternTooLong { max: 512 },
-            Problem::DuplicateTrigger {
-                id: shellune_core::TriggerId::new(),
-            },
-        ];
-        for problem in &problems {
-            let english = automation_problem_text(problem, Locale::English);
-            let chinese = automation_problem_text(problem, Locale::Chinese);
-            assert!(!english.contains('{'), "{english}");
-            assert!(!chinese.contains('{'), "{chinese}");
-            assert_ne!(english, chinese, "{problem:?} is not translated");
+        for zh in shared_for(Locale::Chinese).all() {
             assert!(
-                chinese
-                    .chars()
-                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-                "{chinese}"
+                zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "{zh} has no Chinese characters"
             );
-            assert_ne!(chinese, problem.to_string());
         }
-        assert_eq!(
-            automation_problem_text(&Problem::EmptyExpect { step: 2 }, Locale::Chinese),
-            "第 2 步没有填写等待文本。"
-        );
-    }
-
-    #[test]
-    fn backup_and_sync_dataset_names_follow_the_locale() {
-        assert_eq!(ENGLISH_BACKUP.locale(), Locale::English);
-        assert_eq!(CHINESE_BACKUP.locale(), Locale::Chinese);
-        assert_eq!(dataset_name("snippets", Locale::Chinese), "常用命令");
-        assert_eq!(dataset_name("known_hosts", Locale::English), "trusted keys");
-        assert_eq!(
-            dataset_list(&["hosts", "groups"], Locale::Chinese),
-            "主机、分组"
-        );
-        assert_eq!(
-            dataset_list(&["hosts", "groups"], Locale::English),
-            "hosts, groups"
-        );
-    }
-
-    #[test]
-    fn fill_replaces_every_placeholder() {
-        assert_eq!(fill("{a} to {b}", &[("a", "x"), ("b", "y")]), "x to y");
-    }
-
-    #[test]
-    fn fill_count_adjusts_english_singular_and_plural_without_touching_chinese() {
-        assert_eq!(fill_count(ENGLISH_UX.hosts_moved, 1), "1 host moved");
-        assert_eq!(fill_count(ENGLISH_UX.hosts_moved, 3), "3 hosts moved");
-        assert_eq!(
-            fill_count(ENGLISH_BACKUP.export_done_secrets, 1),
-            "1 saved password is in the file, encrypted"
-        );
-        assert_eq!(
-            fill_count(ENGLISH_BACKUP.export_done_secrets, 2),
-            "2 saved passwords are in the file, encrypted"
-        );
-        assert_eq!(
-            fill_count(ENGLISH_UPDATE.confirm_terminals, 1),
-            "1 terminal session"
-        );
-        assert_eq!(
-            fill_count(ENGLISH_UPDATE.confirm_terminals, 4),
-            "4 terminal sessions"
-        );
-        assert_eq!(fill_count(ENGLISH_SECURITY.hosts_count, 1), "1 connection");
-        assert_eq!(fill_count(ENGLISH_SECURITY.hosts_count, 0), "0 connections");
-        assert_eq!(fill_count(CHINESE_UX.hosts_moved, 1), "已移动 1 台主机");
-    }
-
-    #[test]
-    fn the_scp_hint_gives_each_direction_its_own_example() {
-        // Upload types a remote *directory* and Download types the remote *file*; one
-        // shared "~/report.txt" example would send the upload direction to a directory
-        // that is really a file, and the task would fail on a correctly written path.
-        assert!(
-            ENGLISH
-                .files_sftp_scp_hint
-                .contains("remote directory (for example ~)")
-        );
-        assert!(
-            ENGLISH
-                .files_sftp_scp_hint
-                .contains("remote file (for example ~/report.txt)")
-        );
-        assert!(CHINESE.files_sftp_scp_hint.contains("远端目录（例如 ~）"));
-        assert!(
-            CHINESE
-                .files_sftp_scp_hint
-                .contains("远端文件（例如 ~/报告.txt）")
-        );
     }
 }

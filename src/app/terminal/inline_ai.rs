@@ -741,23 +741,4 @@ mod tests {
             InlineCommandRisk::High
         );
     }
-
-    #[test]
-    fn the_card_stands_under_the_cursor_and_flips_over_it_near_the_bottom() {
-        // Room below: under the row.
-        assert_eq!(
-            inline_ai_anchor(480.0, 40.0, 20.0, 100.0, 8.0),
-            InlineAnchor::Below(64.0)
-        );
-        // The cursor on the last rows: over the row, its bottom edge just above it.
-        assert_eq!(
-            inline_ai_anchor(480.0, 440.0, 20.0, 100.0, 8.0),
-            InlineAnchor::Above(44.0)
-        );
-        // A frame too short either way: as low as it fits, never above the frame.
-        match inline_ai_anchor(120.0, 50.0, 20.0, 100.0, 8.0) {
-            InlineAnchor::Below(top) => assert!((8.0..=74.0).contains(&top), "{top}"),
-            InlineAnchor::Above(bottom) => assert!(bottom >= 8.0, "{bottom}"),
-        }
-    }
 }

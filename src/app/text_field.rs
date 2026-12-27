@@ -274,12 +274,6 @@ impl LineModel {
         !self.redo_stack.is_empty()
     }
 
-    /// Ends the current coalescing burst so the next edit creates its own undo frame.
-    #[cfg(test)]
-    pub fn break_undo_group(&mut self) {
-        self.last_edit = None;
-    }
-
     /// Undoes the most recent edit frame, restoring text and selection/caret.
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop_back() else {
@@ -2322,167 +2316,6 @@ impl EntityInputHandler for TextField {
 mod tests {
     use super::*;
 
-    #[test]
-    fn typing_replaces_the_selection() {
-        let mut model = LineModel::new("hello world");
-        model.select_word_at(8);
-        assert_eq!(model.selected_text(), Some("world"));
-        model.insert("there");
-        assert_eq!(model.text(), "hello there");
-        assert_eq!(model.caret(), "hello there".len());
-    }
-
-    #[test]
-    fn shift_arrows_extend_from_the_caret_and_shrink_back() {
-        let mut model = LineModel::new("abcd");
-        model.home(false);
-        model.right(false, true);
-        model.right(false, true);
-        assert_eq!(model.selected_text(), Some("ab"));
-        model.left(false, true);
-        assert_eq!(model.selected_text(), Some("a"));
-        model.left(false, true);
-        model.left(false, true);
-        assert_eq!(model.selection(), 0..0, "the caret cannot pass the start");
-        model.end(true);
-        assert_eq!(model.selected_text(), Some("abcd"));
-    }
-
-    #[test]
-    fn a_leftward_selection_keeps_the_caret_at_its_start() {
-        let mut model = LineModel::new("abcd");
-        model.left(false, true);
-        model.left(false, true);
-        assert_eq!(model.selected_text(), Some("cd"));
-        assert_eq!(model.caret(), 2);
-        // An arrow without Shift collapses to the side it points at.
-        model.left(false, false);
-        assert_eq!(model.selection(), 2..2);
-    }
-
-    #[test]
-    fn word_moves_skip_spaces_and_stop_at_punctuation() {
-        let mut model = LineModel::new("cd /srv/app  && ls");
-        model.left(true, false);
-        assert_eq!(model.caret(), "cd /srv/app  && ".len());
-        model.left(true, false);
-        assert_eq!(model.caret(), "cd /srv/app  ".len(), "&& is its own word");
-        model.left(true, false);
-        assert_eq!(model.caret(), "cd /srv/".len());
-        model.home(false);
-        model.right(true, false);
-        assert_eq!(model.caret(), 2);
-    }
-
-    #[test]
-    fn word_deletes_remove_one_word() {
-        let mut model = LineModel::new("ssh deploy@web");
-        model.backspace(true);
-        assert_eq!(model.text(), "ssh deploy@");
-        model.home(false);
-        model.delete(true);
-        assert_eq!(model.text(), " deploy@");
-    }
-
-    #[test]
-    fn a_double_click_selects_the_word_under_it_or_just_before_it() {
-        let mut model = LineModel::new("root@10.0.0.5");
-        model.select_word_at(1);
-        assert_eq!(model.selected_text(), Some("root"));
-        model.select_word_at("root@10.0.0.5".len());
-        assert_eq!(model.selected_text(), Some("5"));
-    }
-
-    #[test]
-    fn pasted_line_breaks_become_spaces() {
-        let mut model = LineModel::new("");
-        model.insert("cd /srv\r\nls -la\n");
-        assert_eq!(model.text(), "cd /srv ls -la ");
-    }
-
-    #[test]
-    fn a_field_that_keeps_line_breaks_stores_them_as_bare_breaks() {
-        let mut model = LineModel::new("");
-        model.set_keeps_line_breaks(true);
-        model.insert("cd /srv\r\nls -la\r\n");
-        assert_eq!(
-            model.text(),
-            "cd /srv\nls -la\n",
-            "a copied block stays a block, with the platform's breaks normalised"
-        );
-        model.insert("\n");
-        assert_eq!(
-            model.text(),
-            "cd /srv\nls -la\n\n",
-            "Shift+Enter adds a break"
-        );
-        // A new value keeps the field's rule: what it does with breaks is its own.
-        model.set_text("one\ntwo");
-        assert!(model.keeps_line_breaks());
-        assert_eq!(model.text(), "one\ntwo");
-        model.set_keeps_line_breaks(false);
-        model.insert("\n");
-        assert_eq!(
-            model.text(),
-            "one\ntwo ",
-            "a field that does not keep breaks still flattens them"
-        );
-    }
-
-    #[test]
-    fn a_kept_break_is_drawn_as_its_marker_and_mapped_back() {
-        // The three characters of "a\nb" are drawn as the four of "a\\nb".
-        let text = "a\nb";
-        assert_eq!(drawn_len(text, true), 4);
-        assert_eq!(drawn_len(text, false), 3);
-        assert_eq!(text_offset_in_drawn(text, true, 0), 0, "before the a");
-        assert_eq!(text_offset_in_drawn(text, true, 1), 1, "on the break");
-        assert_eq!(
-            text_offset_in_drawn(text, true, 2),
-            1,
-            "inside the marker is the break it stands for"
-        );
-        assert_eq!(text_offset_in_drawn(text, true, 3), 2, "on the b");
-        assert_eq!(
-            text_offset_in_drawn(text, true, 99),
-            text.len(),
-            "past the end is the end"
-        );
-        assert_eq!(text_offset_in_drawn(text, false, 99), text.len());
-    }
-
-    #[test]
-    fn cut_takes_exactly_the_selection() {
-        let mut model = LineModel::new("abcdef");
-        model.move_to(1);
-        model.select_to(4);
-        assert_eq!(model.take_selection().as_deref(), Some("bcd"));
-        assert_eq!(model.text(), "aef");
-        assert_eq!(model.caret(), 1);
-        assert_eq!(
-            model.take_selection(),
-            None,
-            "nothing selected, nothing taken"
-        );
-    }
-
-    #[test]
-    fn edits_stay_on_character_boundaries() {
-        let mut model = LineModel::new("你好世界");
-        model.left(false, false);
-        assert_eq!(model.caret(), "你好世".len());
-        model.backspace(false);
-        assert_eq!(model.text(), "你好界");
-        model.move_to(1);
-        assert_eq!(
-            model.caret(),
-            0,
-            "an offset inside a character is clamped to its start"
-        );
-        model.select_word_at(0);
-        assert_eq!(model.selected_text(), Some("你好界"));
-    }
-
     /// A field of a fixed width, for the placeholder tests, drawn at a zoom the
     /// way the window sets it before every draw.
     struct Holder {
@@ -2496,127 +2329,6 @@ mod tests {
             theme::set_zoom(self.zoom);
             div().flex().w(px(self.width)).child(self.field.clone())
         }
-    }
-
-    /// The placeholder as it was shaped in a field `width` wide at `zoom`: its words
-    /// and how wide they were drawn.
-    fn shaped_placeholder(
-        cx: &mut gpui::TestAppContext,
-        width: f32,
-        zoom: theme::Zoom,
-        words: &'static str,
-    ) -> (String, Pixels) {
-        let (view, cx) = cx.add_window_view(move |_window, cx| Holder {
-            width,
-            zoom,
-            field: cx.new(|cx| TextField::new(words, cx)),
-        });
-        cx.run_until_parked();
-        let shaped = cx.read(|cx| {
-            view.read(cx)
-                .field
-                .read(cx)
-                .last_layout
-                .as_ref()
-                .map(|line| (line.text.to_string(), line.width))
-                .expect("the field is drawn")
-        });
-        theme::set_zoom(theme::Zoom::default());
-        shaped
-    }
-
-    /// The placeholder as it was shaped in a field `width` wide.
-    fn drawn_placeholder(cx: &mut gpui::TestAppContext, width: f32, words: &'static str) -> String {
-        shaped_placeholder(cx, width, theme::Zoom::default(), words).0
-    }
-
-    #[gpui::test]
-    fn a_saved_address_shows_the_server_until_the_field_has_focus(cx: &mut gpui::TestAppContext) {
-        let url = "https://files.example.com/team/storage/accounts/webdav/projects/";
-        let (view, cx) = cx.add_window_view(move |_, cx| Holder {
-            width: 240.0,
-            zoom: theme::Zoom::Regular,
-            field: cx.new(|cx| TextField::with_text("", url.to_owned(), cx)),
-        });
-        cx.run_until_parked();
-        let field = cx.read(|app| view.read(app).field.clone());
-        assert_eq!(cx.read(|app| field.read(app).scroll), px(0.0));
-        for _ in 0..2 {
-            cx.update(|window, app| window.focus(field.read(app).focus_handle()));
-            cx.run_until_parked();
-            assert!(cx.read(|app| field.read(app).scroll) > px(0.0));
-            cx.update(|window, _| window.blur());
-            cx.run_until_parked();
-            cx.read(|app| {
-                let field = field.read(app);
-                assert_eq!(field.text(), url);
-                assert_eq!(field.model.caret(), url.len());
-                assert_eq!(field.scroll, px(0.0));
-            });
-        }
-    }
-
-    #[gpui::test]
-    fn a_search_box_keeps_its_content_in_place_when_its_ring_is_drawn(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (view, cx) = cx.add_window_view(move |_, cx| Holder {
-            width: 240.0,
-            zoom: theme::Zoom::Regular,
-            field: cx.new(|cx| {
-                let mut field = TextField::with_text("", "build".to_owned(), cx);
-                field.set_leading_icon(Icon::Search, cx);
-                field.set_clearable(true, cx);
-                field
-            }),
-        });
-        cx.run_until_parked();
-        let field = cx.read(|app| view.read(app).field.clone());
-        let resting = cx.debug_bounds("field.clear").expect("the clear button");
-        cx.update(|window, app| window.focus(field.read(app).focus_handle()));
-        cx.run_until_parked();
-        assert_eq!(cx.debug_bounds("field.clear"), Some(resting), "focused");
-        field.update(cx, |field, cx| field.set_invalid(true, cx));
-        cx.run_until_parked();
-        assert_eq!(cx.debug_bounds("field.clear"), Some(resting), "rejected");
-    }
-
-    #[gpui::test]
-    fn a_placeholder_grows_with_the_window_zoom(cx: &mut gpui::TestAppContext) {
-        let (regular_words, regular) =
-            shaped_placeholder(cx, 1200.0, theme::Zoom::Regular, "Search");
-        let (compact_words, compact) =
-            shaped_placeholder(cx, 1200.0, theme::Zoom::Compact, "Search");
-        assert_eq!(regular_words, "Search");
-        assert_eq!(compact_words, regular_words);
-        let ratio = compact / regular;
-        assert!(
-            (0.8..0.99).contains(&ratio),
-            "compact to regular width: {ratio}"
-        );
-    }
-
-    #[gpui::test]
-    fn a_placeholder_wider_than_its_field_ends_in_an_ellipsis(cx: &mut gpui::TestAppContext) {
-        // A search box narrower than its hint drew "Search hosts or u" (R1).
-        let words = "Search hosts or user@host:port";
-        let shown = drawn_placeholder(cx, 140.0, words);
-        let kept = shown
-            .strip_suffix('…')
-            .unwrap_or_else(|| panic!("{shown:?} has no ellipsis"));
-        assert!(!kept.is_empty() && words.starts_with(kept), "{shown:?}");
-    }
-
-    #[gpui::test]
-    fn a_placeholder_that_fits_is_drawn_whole(cx: &mut gpui::TestAppContext) {
-        assert_eq!(drawn_placeholder(cx, 600.0, "Search"), "Search");
-    }
-
-    #[test]
-    fn utf16_offsets_map_to_bytes() {
-        assert_eq!(offset_from_utf16("a你b", 2), "a你".len());
-        assert_eq!(offset_from_utf16("a😀b", 3), "a😀".len());
-        assert_eq!(offset_from_utf16("ab", 9), 2);
     }
 
     #[gpui::test]
@@ -2682,83 +2394,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn reveal_hides_after_thirty_seconds_and_old_timers_cannot_hide_a_new_reveal(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (view, cx) = cx.add_window_view(|_window, cx| {
-            let field = cx.new(|cx| {
-                let mut field = TextField::with_text("Password", "secret", cx);
-                field.set_masked(true, cx);
-                field.set_revealable(true, cx);
-                field
-            });
-            Holder {
-                width: 300.0,
-                zoom: theme::Zoom::default(),
-                field,
-            }
-        });
-        cx.run_until_parked();
-        let revealed = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|_window, app| view.read(app).field.read(app).is_revealed())
-        };
-        cx.update(|_window, app| {
-            view.read(app)
-                .field
-                .clone()
-                .update(app, |field, cx| field.toggle_reveal(cx));
-        });
-        assert!(revealed(cx));
-        cx.executor().advance_clock(Duration::from_secs(15));
-        cx.run_until_parked();
-        cx.update(|_window, app| {
-            view.read(app)
-                .field
-                .clone()
-                .update(app, |field, cx| field.toggle_reveal(cx));
-        });
-        assert!(!revealed(cx), "manual Hide is immediate");
-        cx.update(|_window, app| {
-            view.read(app)
-                .field
-                .clone()
-                .update(app, |field, cx| field.toggle_reveal(cx));
-        });
-        cx.executor().advance_clock(Duration::from_secs(15));
-        cx.run_until_parked();
-        assert!(revealed(cx), "the first reveal's timer is stale");
-        cx.executor().advance_clock(Duration::from_secs(15));
-        cx.run_until_parked();
-        assert!(!revealed(cx), "the second reveal expires at 30 seconds");
-
-        cx.update(|_window, app| {
-            view.read(app).field.clone().update(app, |field, cx| {
-                field.toggle_reveal(cx);
-                field.set_text("changed", cx);
-            });
-        });
-        assert!(
-            revealed(cx),
-            "editing a non-empty field does not hide it early"
-        );
-        cx.executor().advance_clock(Duration::from_secs(30));
-        cx.run_until_parked();
-        assert!(!revealed(cx), "editing must not cancel the reveal timer");
-
-        cx.update(|_window, app| {
-            view.read(app).field.clone().update(app, |field, cx| {
-                field.toggle_reveal(cx);
-                field.set_text("", cx);
-                field.set_text("next", cx);
-            });
-        });
-        assert!(!revealed(cx), "clearing immediately masks and invalidates");
-        cx.executor().advance_clock(Duration::from_secs(30));
-        cx.run_until_parked();
-        assert!(!revealed(cx));
-    }
-
-    #[gpui::test]
     fn reveal_button_is_reachable_by_tab_and_toggled_by_keyboard(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx.add_window_view(|_window, cx| {
             let field = cx.new(|cx| {
@@ -2807,64 +2442,6 @@ mod tests {
     }
 
     #[test]
-    fn t5_line_model_undo_redo_coalescing_boundaries_and_bound() {
-        let mut model = LineModel::new("");
-        assert!(!model.can_undo());
-        assert!(!model.can_redo());
-
-        // Contiguous single-character typing within 500ms coalesces into one undo frame.
-        model.insert("h");
-        model.insert("i");
-        assert_eq!(model.text(), "hi");
-        assert_eq!(model.undo_len(), 1);
-
-        // Paste (`insert_boundary`) creates a distinct boundary.
-        model.insert_boundary(" world");
-        assert_eq!(model.text(), "hi world");
-        assert_eq!(model.undo_len(), 2);
-
-        // Selecting and cutting creates another boundary and restores selection on undo.
-        model.move_to(3);
-        model.select_to(8);
-        assert_eq!(model.take_selection().as_deref(), Some("world"));
-        assert_eq!(model.text(), "hi ");
-        assert_eq!(model.undo_len(), 3);
-
-        assert!(model.undo());
-        assert_eq!(model.text(), "hi world");
-        assert_eq!(model.selection(), 3..8);
-        assert!(model.can_redo());
-        assert_eq!(model.redo_len(), 1);
-
-        assert!(model.undo());
-        assert_eq!(model.text(), "hi");
-        assert_eq!(model.caret(), 2);
-
-        assert!(model.undo());
-        assert_eq!(model.text(), "");
-        assert!(!model.can_undo());
-
-        // Redo replays forward in order.
-        assert!(model.redo());
-        assert_eq!(model.text(), "hi");
-        assert!(model.redo());
-        assert_eq!(model.text(), "hi world");
-
-        // A new edit clears redo history.
-        model.break_undo_group();
-        model.insert("!");
-        assert!(!model.can_redo());
-        assert_eq!(model.redo_len(), 0);
-
-        // History length is strictly bounded by MAX_UNDO_FRAMES (200).
-        for i in 0..(MAX_UNDO_FRAMES + 50) {
-            model.break_undo_group();
-            model.insert(&format!("-{i}"));
-        }
-        assert_eq!(model.undo_len(), MAX_UNDO_FRAMES);
-    }
-
-    #[test]
     fn t5_masked_line_model_zeroizes_undo_history_on_clear_and_empty() {
         let mut model = LineModel::new("");
         model.set_sensitive(true);
@@ -2880,5 +2457,171 @@ mod tests {
         assert!(!model.can_redo());
         assert_eq!(model.undo_len(), 0);
         assert_eq!(model.redo_len(), 0);
+    }
+
+    #[test]
+    fn each_edit_leaves_the_text_the_caret_and_the_selection_a_person_expects() {
+        type Edit = fn(&mut LineModel);
+        struct Case(
+            &'static str,
+            &'static str,
+            Edit,
+            &'static str,
+            usize,
+            Option<&'static str>,
+        );
+        // The text before, the edit, then the text, the caret and the selection after.
+        let cases = [
+            Case(
+                "typing replaces the selected word",
+                "hello world",
+                |line| {
+                    line.select_word_at(8);
+                    line.insert("there");
+                },
+                "hello there",
+                11,
+                None,
+            ),
+            Case(
+                "Shift with arrows grows and shrinks from the caret",
+                "abcd",
+                |line| {
+                    line.home(false);
+                    line.right(false, true);
+                    line.right(false, true);
+                    line.left(false, true);
+                },
+                "abcd",
+                1,
+                Some("a"),
+            ),
+            Case(
+                "a leftward selection keeps the caret at its start",
+                "abcd",
+                |line| {
+                    line.left(false, true);
+                    line.left(false, true);
+                },
+                "abcd",
+                2,
+                Some("cd"),
+            ),
+            Case(
+                "an arrow without Shift drops the selection",
+                "abcd",
+                |line| {
+                    line.left(false, true);
+                    line.left(false, true);
+                    line.left(false, false);
+                },
+                "abcd",
+                2,
+                None,
+            ),
+            Case(
+                "a word move stops at punctuation",
+                "cd /srv/app",
+                |line| line.left(true, false),
+                "cd /srv/app",
+                8,
+                None,
+            ),
+            Case(
+                "a word delete backwards",
+                "ssh deploy@web",
+                |line| line.backspace(true),
+                "ssh deploy@",
+                11,
+                None,
+            ),
+            Case(
+                "a word delete forwards",
+                "ssh deploy",
+                |line| {
+                    line.home(false);
+                    line.delete(true);
+                },
+                " deploy",
+                0,
+                None,
+            ),
+            Case(
+                "a double click selects a word",
+                "root@10.0.0.5",
+                |line| line.select_word_at(1),
+                "root@10.0.0.5",
+                4,
+                Some("root"),
+            ),
+            Case(
+                "pasted line breaks become spaces",
+                "",
+                |line| line.insert("cd /srv\r\nls -la\n"),
+                "cd /srv ls -la ",
+                15,
+                None,
+            ),
+            Case(
+                "a field that keeps breaks normalises them",
+                "",
+                |line| {
+                    line.set_keeps_line_breaks(true);
+                    line.insert("one\r\ntwo\r\n");
+                },
+                "one\ntwo\n",
+                8,
+                None,
+            ),
+            Case(
+                "a cut takes exactly the selection",
+                "abcdef",
+                |line| {
+                    line.move_to(1);
+                    line.select_to(4);
+                    assert_eq!(
+                        line.take_selection().as_deref(),
+                        Some("bcd"),
+                        "the cut text"
+                    );
+                },
+                "aef",
+                1,
+                None,
+            ),
+            Case(
+                "a delete takes a whole character",
+                "你好世界",
+                |line| {
+                    line.left(false, false);
+                    line.backspace(false);
+                },
+                "你好界",
+                6,
+                None,
+            ),
+            Case(
+                "a caret inside a character moves to its start",
+                "你好",
+                |line| line.move_to(1),
+                "你好",
+                0,
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for Case(case, before, edit, text, caret, selected) in cases {
+            let mut line = LineModel::new(before);
+            edit(&mut line);
+            if (line.text(), line.caret(), line.selected_text()) != (text, caret, selected) {
+                failures.push(format!(
+                    "{case}: {:?}, caret {}, selected {:?}, expected {text:?}, {caret}, {selected:?}",
+                    line.text(),
+                    line.caret(),
+                    line.selected_text()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

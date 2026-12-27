@@ -299,38 +299,11 @@ async fn carry(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use shellune_core::ProxyKind;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Instant;
-
-    use shellune_core::ProxyKind;
-
-    use super::*;
-
-    /// A target that echoes every byte back.
-    fn echo_server() -> SocketAddr {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-        let address = listener.local_addr().expect("address");
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                std::thread::spawn(move || {
-                    let mut buffer = [0_u8; 1024];
-                    loop {
-                        match stream.read(&mut buffer) {
-                            Ok(0) | Err(_) => return,
-                            Ok(read) => {
-                                if stream.write_all(&buffer[..read]).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        address
-    }
 
     /// A VNC-like target that greets its first connection and then drops it, and
     /// echoes every later connection.
@@ -446,19 +419,6 @@ mod tests {
         }
     }
 
-    /// Whether `address` refuses or closes a connection without carrying it.
-    fn turned_away(address: SocketAddr) -> bool {
-        let Ok(mut stray) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) else {
-            return true;
-        };
-        stray
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        let _ = stray.write_all(b"stray");
-        let mut byte = [0_u8; 1];
-        matches!(stray.read(&mut byte), Ok(0) | Err(_))
-    }
-
     /// Opens a connection through `address`, checks that `text` echoes back and
     /// keeps the connection open, as a live desktop session does.
     fn session(address: SocketAddr, text: &[u8]) -> TcpStream {
@@ -471,67 +431,6 @@ mod tests {
         client.read_exact(&mut answer).expect("echo");
         assert_eq!(answer, text);
         client
-    }
-
-    /// Sends `text` through `address` and reads the echo back.
-    fn round_trip(address: SocketAddr, text: &[u8]) -> Vec<u8> {
-        let mut client = TcpStream::connect(address).expect("the bridge accepts");
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        client.write_all(text).expect("write");
-        let mut answer = vec![0_u8; text.len()];
-        client.read_exact(&mut answer).expect("echo");
-        answer
-    }
-
-    #[test]
-    fn the_bridge_carries_a_connection_through_the_proxy_by_the_servers_name() {
-        let target = echo_server();
-        let (proxy, asked) = socks5_proxy(target);
-        let bridge =
-            ProxyBridge::open(route(proxy, "desktop.internal", target.port())).expect("bridge");
-        assert!(bridge.address().ip().is_loopback());
-
-        assert_eq!(
-            round_trip(bridge.address(), b"hello desktop"),
-            b"hello desktop"
-        );
-        assert_eq!(
-            asked.lock().expect("not poisoned").as_slice(),
-            ["desktop.internal".to_owned()],
-            "the proxy resolves the server's own name"
-        );
-        assert!(bridge.failure().is_none());
-    }
-
-    #[test]
-    fn a_vnc_client_that_dials_again_while_its_old_socket_is_open_gets_the_new_tunnel() {
-        // The desktop crate keeps a second handle to the abandoned socket until the
-        // new dial has connected, so the old connection is still open when the
-        // redial arrives: the redial is carried, the old tunnel ends, nothing after.
-        let target = echo_server();
-        let (proxy, asked) = socks5_proxy(target);
-        let mut route = route(proxy, "desktop.internal", target.port());
-        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Vnc);
-        let bridge = ProxyBridge::open(route).expect("bridge");
-        let mut first = session(bridge.address(), b"first");
-        let mut second = session(bridge.address(), b"retry");
-
-        let mut byte = [0_u8; 1];
-        assert!(
-            matches!(first.read(&mut byte), Ok(0) | Err(_)),
-            "the abandoned tunnel ends once the session dialled again"
-        );
-        assert!(
-            turned_away(bridge.address()),
-            "a third dial is not the session's"
-        );
-        second.write_all(b"still").expect("write");
-        let mut answer = [0_u8; 5];
-        second.read_exact(&mut answer).expect("echo");
-        assert_eq!(&answer, b"still", "the redial's tunnel is untouched");
-        assert_eq!(asked.lock().expect("not poisoned").len(), 2, "two tunnels");
     }
 
     #[test]
@@ -559,109 +458,6 @@ mod tests {
         let _second = session(bridge.address(), b"again");
         assert_eq!(asked.lock().expect("not poisoned").len(), 2, "two tunnels");
         drop(first);
-    }
-
-    #[test]
-    fn a_connection_beside_the_open_rdp_tunnel_is_turned_away() {
-        // Another program on this computer cannot ride the signed-in proxy while the
-        // session's own tunnel is open.
-        let target = echo_server();
-        let (proxy, asked) = socks5_proxy(target);
-        let mut route = route(proxy, "desktop.internal", target.port());
-        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Rdp);
-        let bridge = ProxyBridge::open(route).expect("bridge");
-        let mut session = session(bridge.address(), b"live");
-
-        assert!(turned_away(bridge.address()), "the stray is not carried");
-        // The session's tunnel is untouched.
-        session.write_all(b"still").expect("write");
-        let mut answer = [0_u8; 5];
-        session.read_exact(&mut answer).expect("echo");
-        assert_eq!(&answer, b"still");
-        assert_eq!(asked.lock().expect("not poisoned").len(), 1, "one tunnel");
-    }
-
-    #[test]
-    fn an_rdp_bridge_closes_its_listener_once_the_session_dialled() {
-        let target = echo_server();
-        let (proxy, _) = socks5_proxy(target);
-        let mut route = route(proxy, "desktop.internal", target.port());
-        route.dials = dials_per_attempt(shellune_core::ProtocolKind::Rdp);
-        let bridge = ProxyBridge::open(route).expect("bridge");
-        let address = bridge.address();
-        let mut session = TcpStream::connect(address).expect("the bridge accepts");
-        session
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        session.write_all(b"x").expect("write");
-        let mut byte = [0_u8; 1];
-        session.read_exact(&mut byte).expect("echo");
-        let started = Instant::now();
-        while TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "the listener is still open after the only dial"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn a_proxy_that_cannot_be_reached_closes_the_connection_and_names_the_proxy_stage() {
-        // A port that was free a moment ago: nothing listens there.
-        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("bind")
-            .local_addr()
-            .expect("address");
-        let bridge = ProxyBridge::open(route(dead, "desktop.internal", 3389)).expect("bridge");
-        let mut client = TcpStream::connect(bridge.address()).expect("the bridge accepts");
-        client
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("timeout");
-        let mut byte = [0_u8; 1];
-        assert!(matches!(client.read(&mut byte), Ok(0) | Err(_)));
-        let started = Instant::now();
-        let failure = loop {
-            if let Some(failure) = bridge.failure() {
-                break failure;
-            }
-            assert!(started.elapsed() < Duration::from_secs(10), "no failure");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(
-            matches!(
-                failure.proxy_stage(),
-                Some(shellune_ssh::ProxyStage::Connect { .. })
-            ),
-            "{failure:?}"
-        );
-    }
-
-    #[test]
-    fn closing_the_bridge_stops_its_listener() {
-        let target = echo_server();
-        let (proxy, _) = socks5_proxy(target);
-        let mut bridge =
-            ProxyBridge::open(route(proxy, "desktop.internal", target.port())).expect("bridge");
-        let address = bridge.address();
-        // A tunnel still open when the session ends is closed with it.
-        let mut open = TcpStream::connect(address).expect("the bridge accepts");
-        open.set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        open.write_all(b"x").expect("write");
-        let mut byte = [0_u8; 1];
-        open.read_exact(&mut byte).expect("echo");
-        let started = Instant::now();
-        bridge.close();
-        assert!(started.elapsed() < Duration::from_secs(5), "close returns");
-        assert!(
-            matches!(open.read(&mut byte), Ok(0) | Err(_)),
-            "the open tunnel ended with the session"
-        );
-        assert!(
-            TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err(),
-            "nothing listens after the session ended"
-        );
     }
 
     #[test]

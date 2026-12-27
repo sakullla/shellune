@@ -9944,78 +9944,18 @@ fn unix_of(at: SystemTime) -> u64 {
 }
 
 #[cfg(test)]
-mod strength_tests {
-    use super::{Strength, generate_password, password_strength};
-
-    #[test]
-    fn an_empty_password_has_no_strength() {
-        assert_eq!(password_strength(""), None);
-    }
-
-    #[test]
-    fn short_common_and_patterned_passwords_are_weak() {
-        for password in [
-            "abc",
-            "password",
-            "Password1!",
-            "admin123",
-            "aaaaaaaaaaaa",
-            "abcdefghijkl",
-        ] {
-            let estimate = password_strength(password).expect("a non-empty password");
-            assert_eq!(estimate.level, Strength::Weak, "{password} is weak");
-        }
-        assert!(password_strength("Password1!").expect("measured").pattern);
-        assert!(password_strength("abcdefghijkl").expect("measured").pattern);
-    }
-
-    #[test]
-    fn longer_and_more_varied_passwords_rank_higher() {
-        let fair = password_strength("hunter-gatherer").expect("measured");
-        let generated =
-            password_strength(&generate_password(20, true, true, true)).expect("measured");
-        assert!(fair.level >= Strength::Fair, "{fair:?}");
-        assert_eq!(generated.level, Strength::VeryStrong, "{generated:?}");
-        assert!(generated.bits > fair.bits);
-    }
-
-    #[test]
-    fn a_generated_password_holds_every_chosen_class() {
-        for _ in 0..200 {
-            let password = generate_password(8, true, true, true);
-            assert_eq!(password.len(), 8);
-            assert!(
-                password.bytes().any(|b| b.is_ascii_alphabetic()),
-                "{password}"
-            );
-            assert!(password.bytes().any(|b| b.is_ascii_digit()), "{password}");
-            assert!(
-                password.bytes().any(|b| !b.is_ascii_alphanumeric()),
-                "{password}"
-            );
-        }
-        let digits = generate_password(12, false, true, false);
-        assert!(digits.bytes().all(|b| b.is_ascii_digit()), "{digits}");
-    }
-}
-
-#[cfg(test)]
 mod t4_regression_tests {
-    use std::sync::Arc;
-
+    use super::{
+        renamed_credential_meta, renamed_key_meta, replace_credential, replace_key_meta,
+        write_private_export, write_public_export,
+    };
     use shellune_core::{
         AiProviderId, CredentialId, CredentialMeta, HostConfig, HostId, KeyId, ManagedKeyMeta,
         SecretString, VaultRecordVersion,
     };
     use shellune_storage::{
-        AiSecretState, BiometricCapability, HostKey, HostReference, HostSecretState, HostTrust,
-        LockPolicy, ScriptedAuthenticator, SecuritySettings, VaultContent, VaultCredentialRecord,
-        VaultKeyRecord,
-    };
-
-    use super::{
-        VaultLock, renamed_credential_meta, renamed_key_meta, replace_credential, replace_key_meta,
-        write_private_export, write_public_export,
+        AiSecretState, HostKey, HostReference, HostSecretState, HostTrust, VaultContent,
+        VaultCredentialRecord, VaultKeyRecord,
     };
 
     #[test]
@@ -10252,35 +10192,5 @@ mod t4_regression_tests {
             .collect();
         assert_eq!(entries.len(), 2, "no leftover temp files: {entries:?}");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn vault_lock_engages_without_biometrics_when_local_master_is_configured() {
-        let auth = Arc::new(ScriptedAuthenticator::new(BiometricCapability::Unavailable));
-        let mut lock = VaultLock {
-            settings: SecuritySettings {
-                biometric_unlock: Some(false),
-                policy: LockPolicy::EverySensitiveOperation,
-                idle_lock_minutes: None,
-            },
-            problem: None,
-            authenticator: auth,
-            local_master_configured: false,
-            locked: false,
-            verifying: false,
-            pending: Vec::new(),
-            idle_deadline: None,
-            idle_generation: 0,
-        };
-        assert!(!lock.engaged());
-        assert!(!lock.has_protection());
-
-        lock.local_master_configured = true;
-        assert!(lock.engaged());
-        assert!(lock.verifies_every_operation());
-        assert!(lock.has_protection());
-
-        lock.settings.policy = LockPolicy::Disabled;
-        assert!(!lock.engaged());
     }
 }

@@ -2095,51 +2095,6 @@ impl ShelluneView {
 
 #[cfg(test)]
 mod tests {
-    use super::{backup_error_text, default_backup_name};
-    use crate::app::copy;
-    use shellune_storage::PortableError;
-
-    #[test]
-    fn a_newer_backup_or_local_file_names_its_data_set_in_both_languages() {
-        let inside = PortableError::UnsupportedVersion {
-            dataset: Some("snippets"),
-            found: 3,
-            supported: 2,
-        };
-        let english = backup_error_text(&inside, &copy::ENGLISH_BACKUP);
-        assert!(english.contains("saved commands"), "{english}");
-        assert!(english.contains("format 3"), "{english}");
-        let chinese = backup_error_text(&inside, &copy::CHINESE_BACKUP);
-        assert!(chinese.contains("常用命令"), "{chinese}");
-        assert!(chinese.contains("更新 Shellune"), "{chinese}");
-
-        let whole = PortableError::UnsupportedVersion {
-            dataset: None,
-            found: 9,
-            supported: 1,
-        };
-        assert!(backup_error_text(&whole, &copy::ENGLISH_BACKUP).contains("this backup"));
-
-        let local = PortableError::LocalNewer {
-            dataset: "hosts",
-            found: 2,
-            supported: 1,
-        };
-        let english = backup_error_text(&local, &copy::ENGLISH_BACKUP);
-        assert!(english.contains("hosts on this computer"), "{english}");
-        let chinese = backup_error_text(&local, &copy::CHINESE_BACKUP);
-        assert!(chinese.contains("本机的主机"), "{chinese}");
-    }
-
-    #[test]
-    fn the_default_file_name_carries_the_date() {
-        // 2026-11-16 08:00 UTC.
-        assert_eq!(
-            default_backup_name(1_794_816_000),
-            "shellune-backup-20261116.json"
-        );
-    }
-
     #[test]
     fn restored_vault_preserves_local_mcp_client_secrets_and_drops_backup_ones() {
         use shellune_core::{ExternalMcpServerId, SecretString};

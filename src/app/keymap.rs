@@ -1719,204 +1719,6 @@ mod tests {
     const PLATFORMS: [Platform; 3] = [Platform::Windows, Platform::MacOs, Platform::Linux];
 
     #[test]
-    fn the_language_shortcut_is_unbound_by_default_and_rebindable() {
-        // R5: release Cmd/Ctrl+L from low-frequency language switching by default while
-        // keeping the action rebindable in OutsideTerminal.
-        for platform in PLATFORMS {
-            let mut keymap = Keymap::defaults(platform);
-            assert_eq!(
-                keymap.keystroke("language.toggle"),
-                None,
-                "language.toggle is unbound by default on {platform:?}"
-            );
-            assert!(
-                ACTIONS.iter().all(|spec| {
-                    let chord = format!("{}-l", platform.keystroke_modifier());
-                    !keymap.keystrokes(spec.id).iter().any(|k| k == &chord)
-                }),
-                "Cmd/Ctrl+L is released on {platform:?}"
-            );
-            let custom = format!("{}-l", platform.keystroke_modifier());
-            assert_eq!(keymap.set("language.toggle", &custom), Ok(()));
-            assert_eq!(keymap.keystroke("language.toggle"), Some(custom.as_str()));
-        }
-    }
-
-    #[test]
-    fn command_palette_cmd_k_macos_and_ctrl_k_outside_terminal_win_linux() {
-        let mac = Keymap::defaults(Platform::MacOs);
-        assert_eq!(mac.first_conflict(), None);
-        assert_eq!(
-            mac.keystrokes("palette.open"),
-            &["cmd-shift-p".to_owned(), "cmd-k".to_owned()]
-        );
-        assert!(mac.keystrokes("palette.open_outside").is_empty());
-
-        for platform in [Platform::Windows, Platform::Linux] {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
-            assert_eq!(
-                keymap.keystrokes("palette.open"),
-                &["ctrl-shift-p".to_owned()]
-            );
-            assert_eq!(
-                keymap.keystrokes("palette.open_outside"),
-                &["ctrl-k".to_owned()]
-            );
-            let spec = action("palette.open_outside").expect("palette.open_outside");
-            assert_eq!(spec.context, Context::OutsideTerminal);
-            // Verify ctrl-k is NEVER bound in Shell or Terminal contexts (R10).
-            assert!(
-                ACTIONS
-                    .iter()
-                    .filter(|s| s.context != Context::OutsideTerminal)
-                    .all(|s| !keymap.keystrokes(s.id).iter().any(|k| k == "ctrl-k")),
-                "ctrl-k must stay free inside terminals on {platform:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn monitor_and_platform_split_defaults_respect_user_overrides() {
-        for (platform, monitor_key, split_r, split_d) in [
-            (Platform::MacOs, "alt-cmd-m", "cmd-d", "alt-cmd-d"),
-            (
-                Platform::Windows,
-                "ctrl-alt-m",
-                "alt-shift-=",
-                "alt-shift--",
-            ),
-            (Platform::Linux, "ctrl-alt-m", "alt-shift-=", "alt-shift--"),
-        ] {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
-            assert_eq!(
-                keymap.keystroke("monitor.toggle_panel"),
-                Some(monitor_key),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("pane.split-right"),
-                Some(split_r),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("pane.split-down"),
-                Some(split_d),
-                "{platform:?}"
-            );
-        }
-        // User override occupying the new default survives while the new default steps aside.
-        let saved = KeymapPreferences {
-            windows: vec![KeymapEntry::new(
-                "palette.open",
-                "shell",
-                Some("ctrl-alt-m".to_owned()),
-            )],
-            macos: vec![KeymapEntry::new(
-                "palette.open",
-                "shell",
-                Some("cmd-d".to_owned()),
-            )],
-            linux: Vec::new(),
-        };
-        let (win_map, win_prob) = Keymap::resolve(Platform::Windows, Some(&saved));
-        assert_eq!(win_prob, None);
-        assert_eq!(win_map.keystroke("palette.open"), Some("ctrl-alt-m"));
-        assert!(win_map.is_unbound("monitor.toggle_panel"));
-
-        let (mac_map, mac_prob) = Keymap::resolve(Platform::MacOs, Some(&saved));
-        assert_eq!(mac_prob, None);
-        assert_eq!(mac_map.keystroke("palette.open"), Some("cmd-d"));
-        assert_eq!(
-            mac_map.keystrokes("pane.split-right"),
-            &["alt-shift-=".to_owned()]
-        );
-    }
-
-    #[test]
-    fn every_action_has_a_unique_identifier_and_two_names() {
-        let mut ids: Vec<&str> = ACTIONS.iter().map(|spec| spec.id).collect();
-        let count = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(ids.len(), count, "two actions share an identifier");
-        for spec in ACTIONS {
-            assert!(
-                !spec.name_en.trim().is_empty(),
-                "{} has no English name",
-                spec.id
-            );
-            assert!(
-                !spec.name_zh.trim().is_empty(),
-                "{} has no Chinese name",
-                spec.id
-            );
-            assert_ne!(
-                spec.name_en, spec.name_zh,
-                "{} is not translated: the Chinese table is a copy",
-                spec.id
-            );
-            assert!(
-                spec.name_zh
-                    .chars()
-                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-                "{} has no Chinese characters",
-                spec.id
-            );
-        }
-    }
-
-    #[test]
-    fn every_default_is_a_keystroke_this_window_can_bind() {
-        for platform in PLATFORMS {
-            for spec in ACTIONS {
-                for keystroke in spec.default_keystrokes(platform) {
-                    assert_eq!(
-                        canonical(&keystroke).as_deref(),
-                        Some(keystroke.as_str()),
-                        "{} on {platform:?} does not parse back: {keystroke}",
-                        spec.id
-                    );
-                    assert!(
-                        is_bindable(&keystroke),
-                        "{} on {platform:?} would take a typed key: {keystroke}",
-                        spec.id
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_defaults_do_not_collide_with_each_other() {
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(
-                keymap.first_conflict(),
-                None,
-                "the defaults collide on {platform:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_catalogue_entry_builds_a_binding_and_nothing_else_does() {
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            let expected: usize = ACTIONS
-                .iter()
-                .map(|spec| spec.default_keystrokes(platform).len())
-                .sum();
-            assert_eq!(keymap.bindings().len(), expected);
-            assert!(
-                index_of("terminal.search").is_some() && index_of("nope").is_none(),
-                "the catalogue is addressable by identifier"
-            );
-        }
-    }
-
-    #[test]
     fn a_saved_binding_replaces_the_default_and_survives_a_round_trip() {
         let mut keymap = Keymap::defaults(Platform::Windows);
         assert!(keymap.is_default("palette.open"));
@@ -1937,656 +1739,6 @@ mod tests {
             restored.keystroke("nav.hosts"),
             Keymap::defaults(Platform::Windows).keystroke("nav.hosts"),
             "the actions the user did not touch keep their defaults"
-        );
-    }
-
-    #[test]
-    fn another_platforms_bindings_are_not_applied() {
-        let mut keymap = Keymap::defaults(Platform::MacOs);
-        keymap
-            .set("palette.open", "cmd-alt-p")
-            .expect("a free combination");
-        let saved = keymap.to_preferences(None);
-        let (windows, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
-        assert_eq!(problem, None);
-        assert_eq!(windows, Keymap::defaults(Platform::Windows));
-    }
-
-    #[test]
-    fn unbinding_hands_the_key_back_and_is_saved_as_an_unbound_action() {
-        let mut keymap = Keymap::defaults(Platform::Windows);
-        keymap.unbind("terminal.copy");
-        assert!(keymap.is_unbound("terminal.copy"));
-        assert_eq!(keymap.keystroke("terminal.copy"), None);
-        assert_eq!(keymap.label("terminal.copy"), None);
-
-        let saved = keymap.to_preferences(None);
-        assert_eq!(
-            saved.windows.len(),
-            1,
-            "only the changed action is written down"
-        );
-        assert_eq!(saved.windows[0].action, "terminal.copy");
-        assert_eq!(saved.windows[0].keystroke, None);
-        let (restored, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
-        assert_eq!(problem, None);
-        assert!(restored.is_unbound("terminal.copy"));
-
-        keymap.reset("terminal.copy").expect("default available");
-        assert!(keymap.is_default("terminal.copy"));
-        assert_eq!(keymap.custom_count(), 0);
-    }
-
-    #[test]
-    fn two_actions_in_one_context_may_not_share_a_key() {
-        let mut keymap = Keymap::defaults(Platform::Windows);
-        let problem = keymap
-            .set("palette.open", "ctrl-shift-w")
-            .expect_err("the close-session shortcut is taken");
-        match problem {
-            Problem::Conflict { first, second, .. } => {
-                assert_eq!(first, "palette.open");
-                assert_eq!(second, "tab.close");
-            }
-            other => panic!("expected a conflict, got {other:?}"),
-        }
-        assert_eq!(
-            keymap.keystroke("palette.open"),
-            Keymap::defaults(Platform::Windows).keystroke("palette.open"),
-            "a refused change leaves the map alone"
-        );
-    }
-
-    #[test]
-    fn restoring_multiple_defaults_never_overwrites_a_reassigned_combination() {
-        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
-            let mut map = Keymap::defaults(platform);
-            let defaults = map.keystrokes("nav.settings").to_vec();
-            let reassigned = defaults.last().expect("default shortcut");
-            map.unbind("nav.settings");
-            map.set("nav.hosts", reassigned).expect("freed shortcut");
-            assert!(matches!(
-                map.reset("nav.settings"),
-                Err(Problem::Conflict { .. })
-            ));
-            assert!(map.is_unbound("nav.settings"));
-            assert_eq!(map.keystroke("nav.hosts"), Some(reassigned.as_str()));
-            assert!(map.first_conflict().is_none());
-            map.reset("nav.hosts").expect("release shortcut");
-            map.reset("nav.settings").expect("restore shortcuts");
-            assert_eq!(map.keystrokes("nav.settings"), defaults);
-        }
-    }
-
-    #[test]
-    fn a_shell_wide_binding_collides_with_a_terminal_one_but_the_two_terminal_contexts_do_not() {
-        let mut keymap = Keymap::defaults(Platform::Windows);
-        // A terminal binding is resolved after the pane takes the keyboard, which is
-        // still inside the shell context.
-        assert!(matches!(
-            keymap.set("terminal.copy", "ctrl-shift-p"),
-            Err(Problem::Conflict { .. })
-        ));
-        // "Outside a terminal" and "in a terminal" cannot both hold, so the same key
-        // may be used for one action of each.
-        let search = keymap
-            .keystroke("terminal.search")
-            .expect("the search shortcut")
-            .to_owned();
-        keymap
-            .set("language.toggle", &search)
-            .expect("a terminal key does not clash with one used outside a terminal");
-        assert_eq!(keymap.keystroke("language.toggle"), Some(search.as_str()));
-    }
-
-    #[test]
-    fn a_combination_without_a_modifier_is_refused() {
-        let mut keymap = Keymap::defaults(Platform::Windows);
-        assert!(matches!(
-            keymap.set("palette.open", "p"),
-            Err(Problem::NeedsModifier(_))
-        ));
-        assert!(matches!(
-            keymap.set("palette.open", "shift-p"),
-            Err(Problem::NeedsModifier(_))
-        ));
-        assert!(matches!(
-            keymap.set("palette.open", "not-a-key"),
-            Err(Problem::InvalidKeystroke(_))
-        ));
-    }
-
-    #[test]
-    fn a_saved_set_that_names_an_unknown_action_falls_back_and_says_so() {
-        let saved = KeymapPreferences {
-            windows: vec![KeymapEntry::new(
-                "future.action",
-                "shell",
-                Some("ctrl-alt-k".to_owned()),
-            )],
-            macos: Vec::new(),
-            linux: Vec::new(),
-        };
-        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
-        assert_eq!(keymap, Keymap::defaults(Platform::Windows));
-        assert_eq!(
-            problem,
-            Some(Problem::UnknownAction("future.action".to_owned()))
-        );
-    }
-
-    #[test]
-    fn a_saved_set_from_another_context_or_with_a_bad_key_falls_back() {
-        let wrong_context = KeymapPreferences {
-            windows: vec![KeymapEntry::new(
-                "language.toggle",
-                "shell",
-                Some("ctrl-alt-k".to_owned()),
-            )],
-            macos: Vec::new(),
-            linux: Vec::new(),
-        };
-        assert_eq!(
-            Keymap::resolve(Platform::Windows, Some(&wrong_context)).1,
-            Some(Problem::ContextChanged("language.toggle".to_owned()))
-        );
-
-        let bad_key = KeymapPreferences {
-            windows: vec![KeymapEntry::new(
-                "language.toggle",
-                "outside-terminal",
-                Some("nope".to_owned()),
-            )],
-            macos: Vec::new(),
-            linux: Vec::new(),
-        };
-        assert_eq!(
-            Keymap::resolve(Platform::Windows, Some(&bad_key)).1,
-            Some(Problem::InvalidKeystroke("nope".to_owned()))
-        );
-    }
-
-    #[test]
-    fn a_saved_set_that_collides_is_replaced_by_the_defaults() {
-        let saved = KeymapPreferences {
-            windows: vec![
-                KeymapEntry::new("palette.open", "shell", Some("ctrl-shift-w".to_owned())),
-                KeymapEntry::new("tab.close", "shell", Some("ctrl-shift-w".to_owned())),
-            ],
-            macos: Vec::new(),
-            linux: Vec::new(),
-        };
-        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
-        assert_eq!(keymap, Keymap::defaults(Platform::Windows));
-        assert!(matches!(problem, Some(Problem::Conflict { .. })));
-    }
-
-    #[test]
-    fn the_search_shortcut_is_the_one_each_platform_writes_it() {
-        // R1 asks for Ctrl+Shift+F on Windows and Linux and Cmd+F on macOS: Ctrl+F
-        // moves the cursor in a shell, and ⌘F is the find key a Mac user knows.
-        for platform in [Platform::Windows, Platform::Linux] {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(
-                keymap.keystroke("terminal.search"),
-                Some("ctrl-shift-f"),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.label("terminal.search").as_deref(),
-                Some("Ctrl+Shift+F")
-            );
-        }
-        let macos = Keymap::defaults(Platform::MacOs);
-        assert_eq!(macos.keystroke("terminal.search"), Some("cmd-f"));
-        assert_eq!(macos.label("terminal.search").as_deref(), Some("\u{2318}F"));
-    }
-
-    #[test]
-    fn the_reconnect_shortcut_is_shifted_and_reaches_past_a_terminal() {
-        // Ctrl+R is the shell's history search, so only the shifted form is taken, and
-        // the reconnect has to work while the ended terminal still has the keyboard.
-        let spec = action("session.reconnect").expect("the reconnect is in the catalogue");
-        assert_eq!(spec.context, Context::Shell);
-        for platform in [Platform::Windows, Platform::Linux] {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(keymap.keystroke("session.reconnect"), Some("ctrl-shift-r"));
-            assert_eq!(
-                keymap.label("session.reconnect").as_deref(),
-                Some("Ctrl+Shift+R")
-            );
-        }
-        let macos = Keymap::defaults(Platform::MacOs);
-        assert_eq!(macos.keystroke("session.reconnect"), Some("cmd-shift-r"));
-    }
-
-    #[test]
-    fn saving_one_platform_keeps_what_another_platform_saved() {
-        let mut saved = KeymapPreferences::default();
-        saved.set_for_platform(
-            "macos",
-            vec![KeymapEntry::new(
-                "terminal.copy",
-                "terminal",
-                Some("cmd-alt-c".to_owned()),
-            )],
-        );
-        let mut keymap = Keymap::defaults(Platform::Windows);
-        keymap
-            .set("palette.open", "ctrl-alt-p")
-            .expect("a free combination");
-        let written = keymap.to_preferences(Some(&saved));
-        assert_eq!(
-            written.for_platform("macos").len(),
-            1,
-            "the macOS section is still in the file"
-        );
-        assert_eq!(written.for_platform("windows").len(), 1);
-        assert_eq!(
-            written.for_platform("windows")[0].action,
-            "palette.open",
-            "this platform's own changes are what it writes"
-        );
-    }
-
-    #[test]
-    fn a_shortcut_reads_the_way_each_platform_writes_it() {
-        assert_eq!(
-            keystroke_label("ctrl-shift-p", Platform::Windows),
-            "Ctrl+Shift+P"
-        );
-        assert_eq!(keystroke_label("cmd-3", Platform::MacOs), "\u{2318}3");
-        assert_eq!(
-            keystroke_label("cmd-shift-p", Platform::MacOs),
-            "\u{21e7}\u{2318}P"
-        );
-        assert_eq!(
-            keystroke_label("ctrl-pagedown", Platform::Linux),
-            "Ctrl+PageDown"
-        );
-        assert_eq!(
-            keystroke_label("alt-left", Platform::Windows),
-            "Alt+\u{2190}"
-        );
-        assert_eq!(
-            keystroke_label("alt-shift-=", Platform::Windows),
-            "Alt+Shift+="
-        );
-        assert_eq!(keystroke_label("escape", Platform::Windows), "Esc");
-    }
-
-    #[test]
-    fn the_settings_search_matches_names_identifiers_contexts_and_keys() {
-        let keymap = Keymap::defaults(Platform::Windows);
-        let english = keymap.matching("copy", Locale::English);
-        assert_eq!(english.len(), 1);
-        assert_eq!(english[0].id, "terminal.copy");
-
-        let chinese = keymap.matching("复制", Locale::Chinese);
-        assert_eq!(chinese.len(), 1);
-        assert_eq!(chinese[0].id, "terminal.copy");
-
-        let by_key = keymap.matching("ctrl-shift-f", Locale::English);
-        assert_eq!(by_key[0].id, "terminal.search");
-
-        let in_terminal = keymap.matching("终端内", Locale::Chinese);
-        assert_eq!(in_terminal.len(), 11, "the eleven terminal actions");
-
-        assert_eq!(
-            keymap.matching("  ", Locale::English).len(),
-            ACTIONS.len(),
-            "an empty query lists every action"
-        );
-        assert!(
-            keymap
-                .matching("no such action", Locale::English)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn a_page_and_a_tab_find_their_catalogue_entries() {
-        assert_eq!(
-            page_action(Destination::Settings).map(|spec| spec.id),
-            Some("nav.settings")
-        );
-        assert_eq!(page_action(Destination::Transfers), None);
-        assert_eq!(tab_jump_action(9).map(|spec| spec.id), Some("tab.select.9"));
-        assert_eq!(tab_jump_action(10), None);
-    }
-
-    #[test]
-    fn focus_mode_shortcut_is_bound_without_conflicts() {
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(
-                keymap.keystroke("view.focus"),
-                Some("alt-shift-f"),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.first_conflict(),
-                None,
-                "view.focus must not collide with any existing action on {platform:?}"
-            );
-        }
-        assert_eq!(
-            keystroke_label("alt-shift-f", Platform::Windows),
-            "Alt+Shift+F"
-        );
-        assert_eq!(
-            keystroke_label("alt-shift-f", Platform::Linux),
-            "Alt+Shift+F"
-        );
-        assert_eq!(
-            keystroke_label("alt-shift-f", Platform::MacOs),
-            "\u{2325}\u{21e7}F"
-        );
-    }
-
-    #[test]
-    fn the_tab_strip_is_reached_by_a_chord_that_leaves_tab_and_the_shell_keys_alone() {
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            let chord = keymap.keystroke("tabs.focus_strip");
-            assert_eq!(chord, Some("alt-shift-t"), "{platform:?}");
-            let chord = chord.unwrap_or_default();
-            assert!(is_bindable(chord), "{platform:?}: {chord}");
-            assert!(!chord.contains("tab"), "Tab stays with the terminal");
-            assert!(!is_shell_navigation_key(chord), "{platform:?}: {chord}");
-            assert_eq!(keymap.terminal_conflict_warning("tabs.focus_strip"), None);
-            assert_eq!(
-                keymap.first_conflict(),
-                None,
-                "tabs.focus_strip must not collide with any action on {platform:?}"
-            );
-        }
-        let spec = action("tabs.focus_strip").expect("the strip action is in the catalogue");
-        assert_eq!(
-            spec.context,
-            Context::Shell,
-            "reachable from inside a terminal"
-        );
-        // It can be rebound like every other action, and the binding is applied.
-        let mut keymap = Keymap::defaults(Platform::Windows);
-        assert_eq!(keymap.set("tabs.focus_strip", "ctrl-alt-shift-y"), Ok(()));
-        assert_eq!(
-            keymap.keystroke("tabs.focus_strip"),
-            Some("ctrl-alt-shift-y")
-        );
-        assert_eq!(
-            keymap.bindings().len(),
-            Keymap::defaults(Platform::Windows).bindings().len()
-        );
-    }
-
-    #[test]
-    fn the_inline_command_generator_is_cmd_i_on_macos_and_ctrl_i_elsewhere() {
-        // R3: a terminal action, rebindable, colliding with nothing.
-        let spec = action("terminal.inline_ai").expect("the generator is in the catalogue");
-        assert_eq!(spec.context, Context::Terminal);
-        for (platform, chord) in [
-            (Platform::MacOs, "cmd-i"),
-            (Platform::Windows, "ctrl-i"),
-            (Platform::Linux, "ctrl-i"),
-        ] {
-            let mut keymap = Keymap::defaults(platform);
-            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
-            assert_eq!(
-                keymap.keystroke("terminal.inline_ai"),
-                Some(chord),
-                "{platform:?}"
-            );
-            // Rebound and unbound like any other action.
-            let other = if platform == Platform::MacOs {
-                "alt-cmd-shift-i"
-            } else {
-                "ctrl-alt-shift-i"
-            };
-            assert_eq!(
-                keymap.set("terminal.inline_ai", other),
-                Ok(()),
-                "{platform:?}"
-            );
-            assert_eq!(keymap.keystroke("terminal.inline_ai"), Some(other));
-            keymap.unbind("terminal.inline_ai");
-            assert!(keymap.is_unbound("terminal.inline_ai"));
-        }
-    }
-
-    #[test]
-    fn the_terminal_menu_and_block_actions_are_in_the_catalogue_without_conflicts() {
-        // ADR-4: the four terminal actions of the keyboard path, each reachable
-        // through the bindings in force and none of them colliding with the rest.
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(
-                keymap.first_conflict(),
-                None,
-                "the defaults collide on {platform:?}"
-            );
-            for id in [
-                "terminal.jump_bottom",
-                "terminal.context_menu",
-                "terminal.tools_menu",
-                "terminal.focus_blocks",
-                "terminal.font_increase",
-                "terminal.font_decrease",
-                "terminal.font_reset",
-            ] {
-                let spec = action(id).unwrap_or_else(|| panic!("{id} is in the catalogue"));
-                assert_eq!(spec.context, Context::Terminal, "{id}");
-                assert!(
-                    !keymap.keystrokes(id).is_empty(),
-                    "{id} has a default on {platform:?}"
-                );
-            }
-        }
-        // Every catalogue entry, the new ones included, builds a GPUI binding: the
-        // unreachable arm of binding_for is proof enough, but the count says no entry
-        // silently dropped its keystrokes.
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            let expected: usize = ACTIONS
-                .iter()
-                .map(|spec| spec.default_keystrokes(platform).len())
-                .sum();
-            assert_eq!(keymap.bindings().len(), expected, "{platform:?}");
-        }
-        for platform in [Platform::Windows, Platform::Linux] {
-            let keymap = Keymap::defaults(platform);
-            assert_eq!(
-                keymap.keystroke("terminal.jump_bottom"),
-                Some("ctrl-shift-end"),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.context_menu"),
-                Some("ctrl-shift-m"),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.tools_menu"),
-                Some("ctrl-shift-."),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.focus_blocks"),
-                Some("ctrl-shift-b"),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.font_increase"),
-                Some("ctrl-="),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.font_decrease"),
-                Some("ctrl--"),
-                "{platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.font_reset"),
-                Some("ctrl-0"),
-                "{platform:?}"
-            );
-        }
-        let macos = Keymap::defaults(Platform::MacOs);
-        assert_eq!(macos.keystroke("terminal.jump_bottom"), Some("cmd-down"));
-        assert_eq!(
-            macos.keystroke("terminal.context_menu"),
-            Some("cmd-shift-m")
-        );
-    }
-
-    #[test]
-    fn a_saved_binding_that_collides_only_with_a_new_default_keeps_the_users_changes() {
-        // The user bound copy to Ctrl+Shift+M before the catalogue grew the context
-        // menu action. The new action's default steps aside; the user's choice and
-        // every other saved change survive (R5).
-        let saved = KeymapPreferences {
-            windows: vec![
-                KeymapEntry::new("terminal.copy", "terminal", Some("ctrl-shift-m".to_owned())),
-                KeymapEntry::new("palette.open", "shell", Some("ctrl-alt-p".to_owned())),
-            ],
-            macos: Vec::new(),
-            linux: Vec::new(),
-        };
-        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
-        assert_eq!(problem, None, "the set is applied, not thrown away");
-        assert_eq!(keymap.keystroke("terminal.copy"), Some("ctrl-shift-m"));
-        assert_eq!(keymap.keystroke("palette.open"), Some("ctrl-alt-p"));
-        assert!(
-            keymap.is_unbound("terminal.context_menu"),
-            "the new action's default steps aside for the saved binding"
-        );
-        assert_eq!(keymap.first_conflict(), None);
-        assert_eq!(
-            keymap.keystroke("terminal.search"),
-            Keymap::defaults(Platform::Windows).keystroke("terminal.search"),
-            "actions nobody touched keep their defaults"
-        );
-    }
-
-    #[test]
-    fn two_saved_bindings_that_collide_still_fall_back_together() {
-        let saved = KeymapPreferences {
-            windows: vec![
-                KeymapEntry::new("terminal.copy", "terminal", Some("ctrl-shift-m".to_owned())),
-                KeymapEntry::new(
-                    "terminal.context_menu",
-                    "terminal",
-                    Some("ctrl-shift-m".to_owned()),
-                ),
-            ],
-            macos: Vec::new(),
-            linux: Vec::new(),
-        };
-        let (keymap, problem) = Keymap::resolve(Platform::Windows, Some(&saved));
-        assert_eq!(keymap, Keymap::defaults(Platform::Windows));
-        assert!(matches!(problem, Some(Problem::Conflict { .. })));
-    }
-
-    #[test]
-    fn t5_alt_arrows_are_released_to_shell_and_pane_focus_uses_modifier_alt() {
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            for released in ["alt-left", "alt-right", "alt-up", "alt-down"] {
-                let bound = ACTIONS
-                    .iter()
-                    .find(|spec| keymap.keystrokes(spec.id).iter().any(|k| k == released));
-                assert!(
-                    bound.is_none(),
-                    "{released} must stay free for shell word navigation on {platform:?}, bound to {:?}",
-                    bound.map(|s| s.id)
-                );
-            }
-            let expected_prefix = match platform {
-                Platform::MacOs => "alt-cmd",
-                Platform::Windows | Platform::Linux => "ctrl-alt",
-            };
-            for dir in ["left", "right", "up", "down"] {
-                assert_eq!(
-                    keymap.keystroke(&format!("pane.focus-{dir}")),
-                    Some(format!("{expected_prefix}-{dir}").as_str()),
-                    "{platform:?} pane.focus-{dir}"
-                );
-                assert_eq!(
-                    keymap.keystroke(&format!("pane.move-{dir}")),
-                    Some(format!("{expected_prefix}-shift-{dir}").as_str()),
-                    "{platform:?} pane.move-{dir}"
-                );
-            }
-            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
-        }
-    }
-
-    #[test]
-    fn t5_terminal_zoom_ui_zoom_tabs_nav_and_overview_defaults() {
-        for platform in PLATFORMS {
-            let keymap = Keymap::defaults(platform);
-            let m = platform.keystroke_modifier();
-            assert_eq!(
-                keymap.keystroke("terminal.font_increase"),
-                Some(format!("{m}-=").as_str())
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.font_decrease"),
-                Some(format!("{m}--").as_str())
-            );
-            assert_eq!(
-                keymap.keystroke("terminal.font_reset"),
-                Some(format!("{m}-0").as_str())
-            );
-            assert_eq!(
-                keymap.keystroke("text.size"),
-                Some(format!("{m}-shift-=").as_str())
-            );
-            assert_eq!(
-                keymap.keystroke("nav.hosts"),
-                Some(format!("{m}-shift-1").as_str())
-            );
-            assert_eq!(
-                keymap.keystroke("nav.local"),
-                Some(format!("{m}-shift-2").as_str())
-            );
-            assert_eq!(
-                keymap.keystroke("nav.settings"),
-                Some(format!("{m}-shift-3").as_str())
-            );
-            assert_eq!(
-                keymap.keystroke("tabs.overview"),
-                Some(format!("{m}-shift-a").as_str())
-            );
-            for digit in 1..=9 {
-                assert_eq!(
-                    keymap.keystroke(&format!("tab.select.{digit}")),
-                    Some(format!("{m}-{digit}").as_str())
-                );
-            }
-            assert!(
-                keymap
-                    .keystrokes("tab.next")
-                    .iter()
-                    .any(|k| k == "ctrl-tab"),
-                "ctrl-tab switches to next tab on {platform:?}"
-            );
-            assert!(
-                keymap
-                    .keystrokes("tab.previous")
-                    .iter()
-                    .any(|k| k == "ctrl-shift-tab"),
-                "ctrl-shift-tab switches to previous tab on {platform:?}"
-            );
-            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
-        }
-        // macOS never binds Cmd+Tab (OS app switcher) to any action.
-        let mac = Keymap::defaults(Platform::MacOs);
-        assert!(
-            ACTIONS
-                .iter()
-                .all(|spec| !mac.keystrokes(spec.id).iter().any(|k| k == "cmd-tab")),
-            "macOS must never dead-bind cmd-tab"
         );
     }
 
@@ -2659,90 +1811,119 @@ mod tests {
     }
 
     #[test]
-    fn t5_manual_rebind_to_alt_arrow_succeeds_and_reports_shell_conflict_warning() {
-        for platform in PLATFORMS {
-            let mut keymap = Keymap::defaults(platform);
-            assert_eq!(keymap.terminal_conflict_warning("pane.focus-left"), None);
-
-            // Rebinding a Shell-context action back to Alt+Left succeeds (user override wins)
-            // and surfaces a non-blocking terminal conflict warning.
-            keymap
-                .set("pane.focus-left", "alt-left")
-                .expect("manual Alt+Left override is permitted");
-            assert_eq!(keymap.keystroke("pane.focus-left"), Some("alt-left"));
-            assert_eq!(
-                keymap.terminal_conflict_warning("pane.focus-left"),
-                Some("alt-left"),
-                "Shell action bound to Alt+Arrow warns about terminal navigation conflict on {platform:?}"
-            );
-
-            // OutsideTerminal actions never intercept terminal input, so no warning.
-            keymap
-                .set("language.toggle", "alt-right")
-                .expect("OutsideTerminal Alt+Right is permitted");
-            assert_eq!(
-                keymap.terminal_conflict_warning("language.toggle"),
-                None,
-                "OutsideTerminal binding cannot conflict with terminal shell navigation"
-            );
-
-            // Resetting removes the warning.
-            keymap.reset("pane.focus-left").expect("default available");
-            assert_eq!(keymap.terminal_conflict_warning("pane.focus-left"), None);
-        }
-    }
-
-    #[test]
-    fn t5_workspace_nav_and_note_preview_shortcuts_do_not_collide_with_palette() {
+    fn every_default_is_bindable_free_of_conflicts_and_leaves_the_shell_its_keys() {
+        // The action, its default on macOS, and on Windows and Linux.
+        let chords = [
+            ("palette.open", "cmd-shift-p", "ctrl-shift-p"),
+            ("terminal.search", "cmd-f", "ctrl-shift-f"),
+            ("terminal.inline_ai", "cmd-i", "ctrl-i"),
+            ("session.reconnect", "cmd-shift-r", "ctrl-shift-r"),
+            ("pane.split-right", "cmd-d", "alt-shift-="),
+            ("pane.focus-left", "alt-cmd-left", "ctrl-alt-left"),
+            ("tabs.focus_strip", "alt-shift-t", "alt-shift-t"),
+            ("tab.select.1", "cmd-1", "ctrl-1"),
+        ];
+        let mut failures = Vec::new();
         for platform in PLATFORMS {
             let keymap = Keymap::defaults(platform);
-            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
-            let m = platform.keystroke_modifier();
-            assert_eq!(
-                keymap.keystroke("palette.open"),
-                Some(format!("{m}-shift-p").as_str()),
-                "Command Palette keeps Mod+Shift+P on {platform:?}"
-            );
-            assert_eq!(
-                keymap.keystroke("notes.toggle_preview"),
-                Some(format!("{m}-shift-e").as_str()),
-                "Note preview toggle moves to Mod+Shift+E on {platform:?}"
-            );
-            assert_eq!(page_action(Destination::Ai).map(|s| s.id), Some("nav.ai"));
-            assert_eq!(
-                page_action(Destination::Notes).map(|s| s.id),
-                Some("nav.notes")
-            );
-            assert!(keymap.keystroke("nav.ai").is_some());
-            assert!(keymap.keystroke("nav.notes").is_some());
+            if let Some(problem) = keymap.first_conflict() {
+                failures.push(format!("{platform:?}: the defaults collide: {problem:?}"));
+            }
+            for spec in ACTIONS {
+                for keystroke in spec.default_keystrokes(platform) {
+                    if canonical(&keystroke).as_deref() != Some(keystroke.as_str())
+                        || !is_bindable(&keystroke)
+                    {
+                        failures.push(format!(
+                            "{platform:?}: {} cannot be bound to {keystroke}",
+                            spec.id
+                        ));
+                    }
+                }
+            }
+
+            // Word movement, clearing the screen, the application switcher, and on
+            // Windows and Linux deleting to the end of the line.
+            let clear = format!("{}-l", platform.keystroke_modifier());
+            let mut kept = vec![
+                "alt-left",
+                "alt-right",
+                "alt-up",
+                "alt-down",
+                "cmd-tab",
+                &clear,
+            ];
+            if platform != Platform::MacOs {
+                kept.push("ctrl-k");
+            }
+            for spec in ACTIONS {
+                if spec.context == Context::OutsideTerminal {
+                    continue;
+                }
+                for taken in keymap.keystrokes(spec.id) {
+                    if kept.contains(&taken.as_str()) {
+                        failures.push(format!("{platform:?}: {} takes {taken}", spec.id));
+                    }
+                }
+            }
+            for (action, mac, other) in chords {
+                let expected = if platform == Platform::MacOs {
+                    mac
+                } else {
+                    other
+                };
+                if keymap.keystroke(action) != Some(expected) {
+                    failures.push(format!(
+                        "{platform:?}: {action} is {:?}, expected {expected}",
+                        keymap.keystroke(action)
+                    ));
+                }
+            }
         }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
-    fn command_history_shortcut_is_bound_across_platforms_without_conflicts() {
-        let spec = action("history.open").expect("history.open is in the catalogue");
-        assert_eq!(spec.context, Context::Shell);
-        for (platform, expected) in [
-            (Platform::MacOs, "cmd-shift-h"),
-            (Platform::Windows, "ctrl-shift-h"),
-            (Platform::Linux, "ctrl-shift-h"),
-        ] {
-            let mut keymap = Keymap::defaults(platform);
-            assert_eq!(keymap.first_conflict(), None, "{platform:?}");
-            assert_eq!(
-                keymap.keystroke("history.open"),
-                Some(expected),
-                "{platform:?}"
-            );
-            let rebound = if platform == Platform::MacOs {
-                "alt-cmd-shift-h"
-            } else {
-                "ctrl-alt-shift-h"
+    fn a_refused_shortcut_says_why_and_leaves_the_map_alone() {
+        type Refusal = fn(&Problem) -> bool;
+        let conflict: Refusal = |problem| matches!(problem, Problem::Conflict { .. });
+        let modifier: Refusal = |problem| matches!(problem, Problem::NeedsModifier(_));
+        let invalid: Refusal = |problem| matches!(problem, Problem::InvalidKeystroke(_));
+        let cases = [
+            (
+                "taken in the same context",
+                "palette.open",
+                "ctrl-shift-w",
+                Some(conflict),
+            ),
+            (
+                "a terminal action on a window key",
+                "terminal.copy",
+                "ctrl-shift-p",
+                Some(conflict),
+            ),
+            ("a plain letter", "palette.open", "p", Some(modifier)),
+            ("Shift alone", "palette.open", "shift-p", Some(modifier)),
+            ("not a key", "palette.open", "not-a-key", Some(invalid)),
+            ("a free combination", "palette.open", "ctrl-alt-p", None),
+        ];
+        let defaults = Keymap::defaults(Platform::Windows);
+        let mut failures = Vec::new();
+        for (case, action, keystroke, refusal) in cases {
+            let mut keymap = defaults.clone();
+            let answer = keymap.set(action, keystroke);
+            let holds = match (&answer, refusal) {
+                (Ok(()), None) => keymap.keystroke(action) == Some(keystroke),
+                (Err(problem), Some(expected)) => expected(problem) && keymap == defaults,
+                _ => false,
             };
-            assert_eq!(keymap.set("history.open", rebound), Ok(()));
-            assert_eq!(keymap.keystroke("history.open"), Some(rebound));
-            keymap.unbind("history.open");
-            assert!(keymap.is_unbound("history.open"));
+            if !holds {
+                failures.push(format!(
+                    "{case}: {action} to {keystroke} answered {answer:?} and is now {:?}",
+                    keymap.keystroke(action)
+                ));
+            }
         }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

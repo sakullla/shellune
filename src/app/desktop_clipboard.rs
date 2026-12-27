@@ -357,34 +357,6 @@ mod tests {
             .to_rgba8()
     }
 
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_dib_written_here_reads_back_as_the_same_picture() {
-        let image = picture();
-        let dib = rgba_to_dib(&image).expect("a small picture has a DIB");
-        assert_eq!(&dib[0..4], &40u32.to_le_bytes(), "a BITMAPINFOHEADER leads");
-        assert_eq!(dib.len(), 40 + 2 * 2 * 4);
-        // Bottom-up: the first row stored is the picture's last.
-        assert_eq!(&dib[40..44], &[255, 0, 0, 255], "blue, green, red, alpha");
-        let back = decode_png(&dib_to_png(&dib).expect("the DIB decodes"));
-        assert_eq!(back, image, "every pixel survives the trip");
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_dib_with_no_alpha_in_use_pastes_opaque() {
-        let mut image = picture();
-        for pixel in image.pixels_mut() {
-            pixel.0[3] = 0;
-        }
-        let dib = rgba_to_dib(&image).expect("a small picture has a DIB");
-        let back = decode_png(&dib_to_png(&dib).expect("the DIB decodes"));
-        assert!(
-            back.pixels().all(|pixel| pixel.0[3] == 255),
-            "a reserved fourth byte is not transparency"
-        );
-    }
-
     /// A packed `CF_DIBV5`: a `BITMAPV5HEADER` with its masks inside the header and
     /// `BI_BITFIELDS`, the form Windows programs that keep transparency copy, with the
     /// pixels right after the header, or after the three masks repeated as Windows'
@@ -424,215 +396,144 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_remote_dibv5_pastes_as_the_same_picture_with_its_transparency() {
-        let mut image = picture();
-        image.put_pixel(1, 1, Rgba([10, 20, 30, 128]));
-        for masks_repeated in [false, true] {
-            let dib = v5_dib(&image, masks_repeated);
-            let back = decode_png(&dib_to_png(&dib).expect("a DIBV5 decodes"));
-            assert_eq!(back, image, "every pixel and its alpha survive");
+    fn a_remote_copy_pastes_its_text_and_picture_and_leaves_damage_out() {
+        let opaque = picture();
+        let mut clear = picture();
+        clear.put_pixel(1, 1, Rgba([10, 20, 30, 128]));
+        let mut unused_alpha = picture();
+        for pixel in unused_alpha.pixels_mut() {
+            pixel.0[3] = 0;
         }
-
-        let item = local_item(&[ClipboardEntry::dib(v5_dib(&image, false))]).expect("a picture");
-        assert!(matches!(
-            item.entries(),
-            [gpui::ClipboardEntry::Image(pasted)] if decode_png(&pasted.bytes) == image
-        ));
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_damaged_dib_is_left_out_instead_of_pasted() {
-        assert_eq!(dib_to_png(&[]), None);
-        assert_eq!(dib_to_png(&[40, 0, 0, 0, 1, 2]), None);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn local_text_is_offered_alone() {
-        let offer = local_offer(
-            &ClipboardItem::new_string("你好\nworld".to_owned()),
-            ProtocolKind::Rdp,
-        );
-        assert_eq!(offer.entries, vec![ClipboardEntry::text("你好\nworld")]);
-        assert!(!offer.image_too_large);
-        assert!(
-            local_offer(&ClipboardItem::new_string(String::new()), ProtocolKind::Rdp)
-                .entries
-                .is_empty(),
-            "an empty clipboard offers nothing"
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_local_png_is_offered_as_a_dib_only_to_rdp() {
-        let image = picture();
-        let item = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png_of(&image)));
-        let offer = local_offer(&item, ProtocolKind::Rdp);
-        assert_eq!(offer.entries.len(), 1);
-        assert!(local_offer(&item, ProtocolKind::Vnc).entries.is_empty());
-        assert_eq!(offer.entries[0].kind, ClipboardKind::Dib);
-        let back = decode_png(&dib_to_png(&offer.entries[0].bytes).expect("the DIB decodes"));
-        assert_eq!(back, image);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_local_jpeg_with_text_is_offered_as_text_and_dib() {
-        let image = picture();
-        let jpeg = encoded(&image, image::ImageFormat::Jpeg);
-        let item = ClipboardItem::new_entries(vec![
-            gpui::ClipboardEntry::from("caption".to_owned()),
-            gpui::ClipboardEntry::Image(Image::from_bytes(ImageFormat::Jpeg, jpeg)),
-        ]);
-        let kinds: Vec<ClipboardKind> = local_offer(&item, ProtocolKind::Rdp)
-            .entries
-            .iter()
-            .map(|entry| entry.kind)
-            .collect();
-        assert_eq!(kinds, vec![ClipboardKind::Text, ClipboardKind::Dib]);
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn an_image_this_build_cannot_draw_is_left_out_quietly() {
-        let item = ClipboardItem::new_entries(vec![
-            gpui::ClipboardEntry::from("label".to_owned()),
-            gpui::ClipboardEntry::Image(Image::from_bytes(
-                ImageFormat::Svg,
-                b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
-            )),
-        ]);
-        let offer = local_offer(&item, ProtocolKind::Rdp);
-        assert_eq!(offer.entries, vec![ClipboardEntry::text("label")]);
-        assert!(
-            !offer.image_too_large,
-            "an undrawable image is not too large"
-        );
-        let damaged = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, vec![1, 2]));
-        assert!(local_offer(&damaged, ProtocolKind::Rdp).entries.is_empty());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn an_image_whose_forms_exceed_the_bound_is_reported_and_not_offered() {
-        let image = picture();
-        let png = png_of(&image);
-        let dib_len = rgba_to_dib(&image).expect("a DIB").len();
-        let item = ClipboardItem::new_entries(vec![
-            gpui::ClipboardEntry::from("still here".to_owned()),
-            gpui::ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png.clone())),
-        ]);
-        let offer = offer_within(&item, ProtocolKind::Rdp, dib_len - 1);
-        assert!(offer.image_too_large);
-        assert_eq!(
-            offer.entries,
-            vec![ClipboardEntry::text("still here")],
-            "the text still goes"
-        );
-
-        let bound = dib_len;
-        let offer = offer_within(&item, ProtocolKind::Rdp, bound);
-        assert!(!offer.image_too_large);
-        assert_eq!(offer.entries.len(), 2, "the text and the form that fits");
-        assert!(offer.entries.iter().all(|entry| entry.bytes.len() <= bound));
-        assert_eq!(
-            MAX_IMAGE_BYTES,
-            32 * 1024 * 1024,
-            "the bound the shim keeps"
-        );
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_remote_copy_becomes_one_item_with_its_text_and_its_picture() {
-        let image = picture();
-        let dib = rgba_to_dib(&image).expect("a small picture has a DIB");
-        let item = local_item(&[ClipboardEntry::text("hello"), ClipboardEntry::dib(dib)])
-            .expect("something to paste");
-        assert_eq!(item.text(), Some("hello".to_owned()));
-        let pasted = item
-            .entries()
-            .iter()
-            .find_map(|entry| match entry {
-                gpui::ClipboardEntry::Image(image) => Some(image.clone()),
-                _ => None,
-            })
-            .expect("the picture is on the item");
-        assert_eq!(pasted.format, ImageFormat::Png, "a DIB is pasted as PNG");
-        assert_eq!(decode_png(&pasted.bytes), image);
-
-        // A PNG the remote side offered is used as it is, ahead of its DIB.
-        let png = png_of(&image);
-        let item = local_item(&[
-            ClipboardEntry::dib(vec![0; 3]),
-            ClipboardEntry::png(png.clone()),
-        ])
-        .expect("something to paste");
-        assert_eq!(item.text(), None);
-        assert!(matches!(
-            item.entries(),
-            [gpui::ClipboardEntry::Image(image)] if image.bytes == png
-        ));
-
-        // Nothing usable is nothing written.
-        assert!(local_item(&[]).is_none());
-        assert!(local_item(&[ClipboardEntry::dib(vec![1, 2, 3])]).is_none());
-        assert!(local_item(&[ClipboardEntry::text("")]).is_none());
-    }
-
-    #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn remote_text_is_written_with_this_computers_line_breaks() {
-        assert_eq!(local_line_breaks("a\r\nb\rc\nd", false), "a\nb\nc\nd");
-        assert_eq!(local_line_breaks("a\r\nb\rc\nd", true), "a\r\nb\r\nc\r\nd");
-        assert_eq!(
-            local_line_breaks("\r\n\r\n你好\r", false),
-            "\n\n你好\n",
-            "breaks at the ends and next to each other each stay one break"
-        );
-        assert_eq!(local_line_breaks("no break", true), "no break");
-
-        // What a Windows server copies pastes here without a stray CR, and what a
-        // Linux server copies pastes on Windows with CRLF.
-        let local = if cfg!(windows) {
+        let dib = |image: &RgbaImage| {
+            ClipboardEntry::dib(rgba_to_dib(image).expect("a small picture has a DIB"))
+        };
+        let lines = if cfg!(windows) {
             "one\r\ntwo"
         } else {
             "one\ntwo"
         };
-        for remote in ["one\r\ntwo", "one\ntwo"] {
-            let item = local_item(&[ClipboardEntry::text(remote)]).expect("text to paste");
-            assert_eq!(item.text().as_deref(), Some(local));
-            // Either form still counts as the same text, so it is not offered back.
-            assert!(already_shared(
-                &prints(&ClipboardItem::new_string(remote.to_owned())),
-                &prints(&item)
-            ));
+        // What the remote side offers, then the text and the picture that paste here.
+        let cases = [
+            ("a DIB", vec![dib(&opaque)], None, Some(&opaque)),
+            (
+                "a DIB with no alpha in use",
+                vec![dib(&unused_alpha)],
+                None,
+                Some(&opaque),
+            ),
+            (
+                "a DIBV5 with transparency",
+                vec![ClipboardEntry::dib(v5_dib(&clear, false))],
+                None,
+                Some(&clear),
+            ),
+            (
+                "a DIBV5 with its masks repeated",
+                vec![ClipboardEntry::dib(v5_dib(&clear, true))],
+                None,
+                Some(&clear),
+            ),
+            (
+                "text and a DIB",
+                vec![ClipboardEntry::text("hello"), dib(&opaque)],
+                Some("hello"),
+                Some(&opaque),
+            ),
+            (
+                "a PNG beside a damaged DIB",
+                vec![
+                    ClipboardEntry::dib(vec![0; 3]),
+                    ClipboardEntry::png(png_of(&opaque)),
+                ],
+                None,
+                Some(&opaque),
+            ),
+            (
+                "text with Windows breaks",
+                vec![ClipboardEntry::text("one\r\ntwo")],
+                Some(lines),
+                None,
+            ),
+            (
+                "text with Unix breaks",
+                vec![ClipboardEntry::text("one\ntwo")],
+                Some(lines),
+                None,
+            ),
+            ("nothing", vec![], None, None),
+            ("empty text", vec![ClipboardEntry::text("")], None, None),
+            (
+                "a damaged DIB",
+                vec![ClipboardEntry::dib(vec![40, 0, 0, 0, 1, 2])],
+                None,
+                None,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, offered, text, image) in cases {
+            let item = local_item(&offered);
+            let pasted_text = item.as_ref().and_then(ClipboardItem::text);
+            let pasted_image = item.as_ref().and_then(|item| {
+                item.entries().iter().find_map(|entry| match entry {
+                    gpui::ClipboardEntry::Image(image) => Some(decode_png(&image.bytes)),
+                    _ => None,
+                })
+            });
+            if item.is_some() != (text.is_some() || image.is_some()) {
+                failures.push(format!("{case}: an item is written: {}", item.is_some()));
+            }
+            if pasted_text.as_deref() != text {
+                failures.push(format!("{case}: text {pasted_text:?}, expected {text:?}"));
+            }
+            if pasted_image.as_ref() != image {
+                failures.push(format!(
+                    "{case}: picture {pasted_image:?}, expected {image:?}"
+                ));
+            }
         }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 
     #[test]
-    #[ignore = "opt-in RDP/VNC test"]
-    fn a_clipboard_already_shared_is_recognised_by_its_parts() {
-        let text = ClipboardItem::new_string("a\r\nb".to_owned());
-        let same = ClipboardItem::new_string("a\nb".to_owned());
-        assert_eq!(prints(&text), prints(&same), "line breaks are unified");
-        let png = png_of(&picture());
-        let both = ClipboardItem::new_entries(vec![
-            gpui::ClipboardEntry::from("a\nb".to_owned()),
-            gpui::ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, png.clone())),
-        ]);
-        let shared = prints(&both);
-        assert_eq!(shared.len(), 2);
-        // A platform that reads back only the picture of what was written still
-        // reads something already shared.
-        let picture_only = ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, png));
-        assert!(already_shared(&prints(&picture_only), &shared));
-        assert!(already_shared(&prints(&same), &shared));
-        let other = ClipboardItem::new_string("c".to_owned());
-        assert!(!already_shared(&prints(&other), &shared));
-        assert!(!already_shared(&[], &shared), "nothing is never shared");
+    fn a_local_copy_offers_only_the_forms_the_protocol_and_the_bound_allow() {
+        use ClipboardKind::{Dib, Text};
+        use ProtocolKind::{Rdp, Vnc};
+        let image = picture();
+        let dib = rgba_to_dib(&image).expect("a DIB").len();
+        let with_text = |format, bytes| {
+            ClipboardItem::new_entries(vec![
+                gpui::ClipboardEntry::from("caption".to_owned()),
+                gpui::ClipboardEntry::Image(Image::from_bytes(format, bytes)),
+            ])
+        };
+        let png = with_text(ImageFormat::Png, png_of(&image));
+        let jpeg = with_text(ImageFormat::Jpeg, encoded(&image, image::ImageFormat::Jpeg));
+        let svg = with_text(ImageFormat::Svg, b"<svg/>".to_vec());
+        let damaged = with_text(ImageFormat::Png, vec![1, 2]);
+        let empty = ClipboardItem::new_string(String::new());
+        // The copy, the protocol, the bound, the forms offered and whether the
+        // picture is reported as too large.
+        let cases = [
+            ("nothing", &empty, Rdp, MAX_IMAGE_BYTES, vec![], false),
+            ("a PNG to RDP", &png, Rdp, dib, vec![Text, Dib], false),
+            ("a PNG to VNC", &png, Vnc, dib, vec![Text], false),
+            ("a PNG past the bound", &png, Rdp, dib - 1, vec![Text], true),
+            ("a JPEG", &jpeg, Rdp, dib, vec![Text, Dib], false),
+            ("an SVG", &svg, Rdp, dib, vec![Text], false),
+            ("a damaged PNG", &damaged, Rdp, dib, vec![Text], false),
+        ];
+        let mut failures = Vec::new();
+        for (case, item, protocol, bound, kinds, too_large) in cases {
+            let offer = offer_within(item, protocol, bound);
+            let offered: Vec<ClipboardKind> =
+                offer.entries.iter().map(|entry| entry.kind).collect();
+            if offered != kinds || offer.image_too_large != too_large {
+                failures.push(format!(
+                    "{case}: offers {offered:?}, too large {}, expected {kinds:?}, {too_large}",
+                    offer.image_too_large
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

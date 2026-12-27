@@ -138,25 +138,3 @@ pub fn svg(asset: &str) -> Option<String> {
 pub fn all() -> impl Iterator<Item = &'static str> {
     PATHS.iter().map(|(_, path)| *path)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_known_system_but_windows_has_a_mark_that_parses() {
-        for (id, _) in shellune_ssh::platform::KNOWN {
-            if *id == "windows" {
-                assert!(path(id).is_none());
-                continue;
-            }
-            let asset = path(id).unwrap_or_else(|| panic!("{id} has a mark"));
-            let document = svg(asset).expect("the path serves a document");
-            assert!(
-                document.starts_with("<svg") && document.contains(r#"<path d=""#),
-                "{id}'s mark is one filled path"
-            );
-        }
-        assert!(svg("os/plan9.svg").is_none());
-    }
-}

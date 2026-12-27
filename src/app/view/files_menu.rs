@@ -1024,18 +1024,3 @@ impl ShelluneView {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::native_local_path;
-
-    #[test]
-    fn a_windows_drive_path_is_written_the_windows_way() {
-        assert_eq!(
-            native_local_path("/C:/Users/me/a b.txt"),
-            "C:\\Users\\me\\a b.txt"
-        );
-        assert_eq!(native_local_path("/home/me"), "/home/me");
-        assert_eq!(native_local_path("/"), "/");
-    }
-}

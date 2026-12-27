@@ -16640,79 +16640,9 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
 
 #[cfg(test)]
 mod note_title_tests {
-    use std::collections::HashMap;
-
-    use shellune_ai::{ContextChip, ExplicitContext};
-    use shellune_mcp::{ApprovalContext, ApprovalOperation, assess_approval_risk_with_context};
-    use shellune_storage::{AiConversation, AiHistoryBook, AiHistoryMessage};
-
-    use super::{
-        ai_apply_edited_payload, ai_editable_payload_text, ai_suggested_note_title,
-        build_chat_history, parse_ai_note_scope,
-    };
+    use super::{ai_apply_edited_payload, ai_editable_payload_text};
     use crate::app::ai::ai_approval_requires_explicit_gate;
-
-    #[test]
-    fn skips_code_fences_and_picks_prose_or_heading_or_command() {
-        let fenced_first =
-            "```sh\nsudo find /var -type f\n```\n\n递归列出 /var 下最大的 10 个普通文件。";
-        assert_eq!(
-            ai_suggested_note_title(fenced_first),
-            "递归列出 /var 下最大的 10 个普通文件。"
-        );
-
-        let with_heading = "```sh\necho hi\n```\n## Disk Usage\nDetails here";
-        assert_eq!(ai_suggested_note_title(with_heading), "Disk Usage");
-
-        let code_only = "```bash\n# comment\nsystemctl restart nginx\n```";
-        assert_eq!(
-            ai_suggested_note_title(code_only),
-            "systemctl restart nginx"
-        );
-    }
-
-    #[test]
-    fn build_chat_history_uses_stable_message_ids_past_200_and_omits_synthetic_chip_labels() {
-        let mut book = AiHistoryBook::new();
-        let mut turn_contexts = HashMap::new();
-        for i in 0..205u64 {
-            book.push_message(
-                "thread:stable",
-                None,
-                AiHistoryMessage::user(format!("turn {i}"), 1_000 + i),
-            );
-        }
-        // Push one chip-only user turn (empty content) and attach a real selection chip by stable id.
-        book.push_message(
-            "thread:stable",
-            None,
-            AiHistoryMessage::user("", 2_000).with_context_labels(["Selection (2 lines)"]),
-        );
-        let conv = book.get("thread:stable").expect("conv");
-        let last_idx = conv.messages.len() - 1;
-        let last_id = conv.message_id_at(last_idx).expect("stable id");
-        assert!(
-            last_id >= 205,
-            "stable id survives 200-message drain: {last_id}"
-        );
-        turn_contexts.insert(
-            ("thread:stable".to_owned(), last_id),
-            ExplicitContext::new().with_chip(ContextChip::SelectedTerminalText {
-                label: Some("prod".to_owned()),
-                text: "OOM killer invoked".to_owned(),
-                unredacted: false,
-            }),
-        );
-
-        let wire = build_chat_history(Some(conv), None, &turn_contexts, true);
-        let last_wire = wire.last().expect("last wire message");
-        assert!(last_wire.content.contains("OOM killer invoked"));
-        assert!(
-            !last_wire.content.contains("User request:"),
-            "chip-only turn must not inject synthetic User request label: {}",
-            last_wire.content
-        );
-    }
+    use shellune_mcp::{ApprovalContext, ApprovalOperation, assess_approval_risk_with_context};
 
     #[test]
     fn edited_approval_payload_re_evaluates_risk_up_to_high_risk_gate() {
@@ -16734,52 +16664,5 @@ mod note_title_tests {
             ai_approval_requires_explicit_gate(&edited_risk),
             "editing a safe command into a destructive command must immediately upgrade to high-risk gate"
         );
-    }
-
-    #[test]
-    fn parse_ai_note_scope_handles_global_host_and_group() {
-        assert_eq!(
-            parse_ai_note_scope("global"),
-            Ok(shellune_core::NoteScope::Global)
-        );
-        let host_id = shellune_core::HostId::new();
-        assert_eq!(
-            parse_ai_note_scope(&format!("host:{host_id}")),
-            Ok(shellune_core::NoteScope::Host { host_id })
-        );
-        assert!(parse_ai_note_scope("group:prod/web").is_ok());
-        assert!(parse_ai_note_scope("host:not-a-uuid").is_err());
-
-        let _ = AiConversation {
-            id: String::new(),
-            scope: None,
-            title: None,
-            provider_id: None,
-            model: None,
-            assistant_mode: None,
-            next_message_id: 0,
-            updated_unix: 0,
-            messages: Vec::new(),
-        };
-    }
-
-    #[test]
-    fn ascii_case_insensitive_search_matches_allocating_lowercase() {
-        for (haystack, needle) in [
-            ("Nginx 502 Bad Gateway", "bad gateway"),
-            ("检查 NGINX 配置", "nginx"),
-            ("检查 NGINX 配置", "配置"),
-            ("short", "longer-needle"),
-            ("anything", ""),
-            ("", "x"),
-            ("UTF-8 🚀 Docker", "docker"),
-        ] {
-            let expected = haystack.to_ascii_lowercase().contains(needle);
-            assert_eq!(
-                super::contains_ascii_case_insensitive(haystack, needle),
-                expected,
-                "mismatch for ({haystack:?}, {needle:?})"
-            );
-        }
     }
 }

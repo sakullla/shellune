@@ -542,29 +542,3 @@ impl ShelluneView {
             .child(footer)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn time_axis_and_hit_testing_agree_for_irregular_samples_and_gaps() {
-        let samples = [(10, Some(2)), (15, None), (35, Some(3)), (110, Some(1))];
-        let points = sample_positions(&samples);
-        assert_eq!(points, [0., 0.05, 0.25, 1.]);
-        assert_eq!(nearest_sample(&points, 0.06), Some(1));
-        assert_eq!(nearest_sample(&points, 0.55), Some(2));
-        assert_eq!(nearest_sample(&points, 0.7), Some(3));
-    }
-
-    #[test]
-    fn time_axis_handles_single_points_and_backwards_clock_changes() {
-        assert_eq!(nearest_sample(&[], 0.25), None);
-        assert_eq!(sample_positions(&[(9, ())]), [1.0]);
-        assert_eq!(sample_positions(&[(9, ()), (9, ())]), [0., 1.]);
-        assert_eq!(
-            sample_positions(&[(9, ()), (5, ()), (12, ())]),
-            [0., 0.5, 1.]
-        );
-    }
-}

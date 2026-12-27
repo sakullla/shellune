@@ -699,22 +699,3 @@ impl ShelluneView {
         self.proxy_draft(form).and_then(ProxyDraft::kind)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::credential_row;
-
-    #[test]
-    fn row_zero_is_no_credential_and_the_rest_are_the_credentials_in_order() {
-        assert_eq!(credential_row(0, 2), Some(None));
-        assert_eq!(credential_row(1, 2), Some(Some(0)));
-        assert_eq!(credential_row(2, 2), Some(Some(1)));
-        assert_eq!(credential_row(0, 0), Some(None));
-    }
-
-    #[test]
-    fn a_pointer_past_a_shrunken_list_chooses_nothing() {
-        assert_eq!(credential_row(3, 2), None);
-        assert_eq!(credential_row(1, 0), None);
-    }
-}

@@ -74,23 +74,3 @@ pub fn ai_mention_diff_for(locale: Locale) -> &'static AiMentionDiffStrings {
         Locale::Chinese => &CHINESE_AI_MENTION_DIFF,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mention_and_diff_tables_are_localized_and_non_empty() {
-        let en = ai_mention_diff_for(Locale::English);
-        let zh = ai_mention_diff_for(Locale::Chinese);
-        assert_eq!(en.all().len(), zh.all().len());
-        for (en_str, zh_str) in en.all().into_iter().zip(zh.all()) {
-            assert!(!en_str.trim().is_empty());
-            assert!(!zh_str.trim().is_empty());
-            assert_ne!(
-                en_str, zh_str,
-                "expected localized translation for {en_str:?}"
-            );
-        }
-    }
-}

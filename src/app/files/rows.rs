@@ -99,11 +99,6 @@ impl<'a> FileRows<'a> {
     pub(crate) fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
-
-    #[cfg(test)]
-    pub(super) fn shares_order(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.order, &other.order)
-    }
 }
 
 impl Index<usize> for FileRows<'_> {

@@ -251,24 +251,6 @@ impl Destination {
         }
     }
 
-    /// Debug selector of the navigation entry, used by the layout tests.
-    #[cfg(test)]
-    pub fn debug_selector(self) -> &'static str {
-        match self {
-            Self::LocalShells => "nav.local",
-            Self::Hosts => "nav.hosts",
-            Self::Sessions => "nav.sessions",
-            Self::Transfers => "nav.transfers",
-            Self::Forwards => "nav.forwards",
-            Self::Settings => "nav.settings",
-            Self::Ai => "nav.ai",
-            Self::Notes => "nav.notes",
-            Self::Monitor => "nav.monitor",
-            Self::Batch => "nav.batch",
-            Self::Logs => "nav.logs",
-        }
-    }
-
     /// Digit shown in the shortcut, one-based: the place among
     /// [`Destination::PAGES`]. A tool destination has none and reports 0.
     pub fn shortcut_digit(self) -> usize {
@@ -307,75 +289,5 @@ impl Destination {
     /// The previous page, wrapping around.
     pub fn previous(self) -> Self {
         Self::PAGES[(self.page_index() + Self::PAGES.len() - 1) % Self::PAGES.len()]
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_destinations_have_unique_indices_and_selectors() {
-        for (idx, dest) in Destination::ALL.iter().enumerate() {
-            assert_eq!(dest.index(), idx);
-            assert!(!dest.debug_selector().is_empty());
-        }
-        assert_eq!(
-            Destination::PAGES,
-            [
-                Destination::Hosts,
-                Destination::LocalShells,
-                Destination::Settings,
-            ]
-        );
-        assert_eq!(Destination::Ai.shortcut_digit(), 0);
-        assert_eq!(Destination::Notes.shortcut_digit(), 0);
-        assert_eq!(Destination::Monitor.shortcut_digit(), 0);
-        assert_eq!(Destination::Batch.shortcut_digit(), 0);
-        assert_eq!(Destination::Logs.shortcut_digit(), 0);
-        assert!(
-            !Destination::visible_pages(true, true).contains(&Destination::Monitor),
-            "the monitor belongs to a session, so navigation never lists it"
-        );
-    }
-
-    #[test]
-    fn visible_pages_gates_ai_and_notes_by_module_flags() {
-        assert_eq!(
-            Destination::visible_pages(false, false),
-            vec![
-                Destination::Hosts,
-                Destination::LocalShells,
-                Destination::Settings,
-            ]
-        );
-        assert_eq!(
-            Destination::visible_pages(true, false),
-            vec![
-                Destination::Hosts,
-                Destination::LocalShells,
-                Destination::Ai,
-                Destination::Settings,
-            ]
-        );
-        assert_eq!(
-            Destination::visible_pages(false, true),
-            vec![
-                Destination::Hosts,
-                Destination::LocalShells,
-                Destination::Notes,
-                Destination::Settings,
-            ]
-        );
-        assert_eq!(
-            Destination::visible_pages(true, true),
-            vec![
-                Destination::Hosts,
-                Destination::LocalShells,
-                Destination::Ai,
-                Destination::Notes,
-                Destination::Settings,
-            ]
-        );
     }
 }

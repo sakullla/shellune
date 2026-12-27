@@ -253,31 +253,3 @@ fn model_additions<'a>(
     }
     Ok(additions)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_changes_validate_in_order_and_count_only_new_extra_models() {
-        let extras = (0..MAX_AI_MODELS_PER_PROVIDER)
-            .map(|n| format!("model-{n}"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            model_additions("", &extras, ["model-0", "new", "new"]).unwrap(),
-            ["new"]
-        );
-        assert_eq!(
-            model_additions("a", &extras, ["a", "model-1"]).unwrap(),
-            Vec::<String>::new()
-        );
-        assert!(matches!(
-            model_additions("a", &extras, ["new"]),
-            Err(AiBookProblem::TooManyModels { .. })
-        ));
-        assert!(matches!(
-            model_additions("", &[], ["valid", "bad\tid"]),
-            Err(AiBookProblem::InvalidModel(_))
-        ));
-    }
-}

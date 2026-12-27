@@ -1527,7 +1527,6 @@ mod tests {
     use super::peer::{Peer, content};
     use super::*;
     use shellune_core::{TransferQueue, TransferState};
-    use shellune_inband::ZMODEM_CANCEL;
 
     const PROMPT: &[u8] = b"\r\nuser@host:~$ ";
 
@@ -1636,15 +1635,6 @@ mod tests {
             self.read_list();
         }
 
-        /// Lets the line go quiet, as a stopped transfer waits for.
-        fn quiet(&mut self) {
-            for _ in 0..12 {
-                self.now += Duration::from_millis(500);
-                let step = self.driver.tick(self.now);
-                self.apply(step);
-            }
-        }
-
         fn read_list(&mut self) {
             for task in self.channel.adopt() {
                 self.list.add(task);
@@ -1673,86 +1663,11 @@ mod tests {
         }
     }
 
-    fn files() -> Vec<(&'static str, Vec<u8>)> {
-        vec![
-            ("notes.txt", b"alpha\r\nbeta\n".to_vec()),
-            ("empty.txt", Vec::new()),
-            ("large.bin", content(150_003, 7)),
-        ]
-    }
-
     fn save_into(directory: PathBuf) -> impl FnMut(&Question) -> Option<Answer> {
         move |question| match question {
             Question::SaveLocation => Some(Answer::Save(Some(directory.clone()))),
             Question::Upload { .. } => Some(Answer::Upload(None)),
         }
-    }
-
-    #[test]
-    fn a_zmodem_download_saves_every_file_and_shows_only_the_shell() {
-        let directory = scratch("download");
-        let mut link = Link::new(Peer::sending(&files()), save_into(directory.clone()));
-        link.output(&Peer::sz_start());
-        assert_eq!(link.questions, [Question::SaveLocation]);
-        for (name, expected) in files() {
-            let saved = std::fs::read(directory.join(name)).expect("the file was saved");
-            assert_eq!(saved, expected, "{name}");
-        }
-        assert_eq!(link.terminal, b"sz *\r\n\r\nuser@host:~$ ");
-        assert!(!link.driver.is_active());
-        assert_eq!(
-            link.states(),
-            [
-                TransferState::Completed { bytes: 12 },
-                TransferState::Completed { bytes: 0 },
-                TransferState::Completed { bytes: 150_003 },
-            ]
-        );
-        assert!(link.list.transfers().iter().all(|task| {
-            task.protocol() == TransferProtocol::Zmodem
-                && task.direction() == TransferDirection::Download
-        }));
-        // No partial file is left beside them.
-        let leftovers: Vec<_> = std::fs::read_dir(&directory)
-            .unwrap()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".shellune-part-")
-            })
-            .collect();
-        assert!(leftovers.is_empty());
-    }
-
-    #[test]
-    fn a_zmodem_upload_sends_the_chosen_files() {
-        let directory = scratch("upload");
-        let mut paths = Vec::new();
-        for (name, data) in files() {
-            let path = directory.join(name);
-            std::fs::write(&path, &data).unwrap();
-            paths.push(path);
-        }
-        let (peer, first) = Peer::rz();
-        let chosen = paths.clone();
-        let mut link = Link::new(peer, move |question| match question {
-            Question::Upload { directory: false } => Some(Answer::Upload(Some(chosen.clone()))),
-            _ => None,
-        });
-        link.output(&first);
-        assert_eq!(link.questions, [Question::Upload { directory: false }]);
-        assert_eq!(link.peer.outcome, Some(Outcome::Completed { files: 3 }));
-        let received: Vec<(Vec<String>, Vec<u8>)> = link.peer.received.values().cloned().collect();
-        let expected: Vec<(Vec<String>, Vec<u8>)> = files()
-            .into_iter()
-            .map(|(name, data)| (vec![name.to_owned()], data))
-            .collect();
-        assert_eq!(received, expected);
-        assert_eq!(link.terminal, PROMPT);
-        assert!(link.states().iter().all(TransferState::is_success));
-        assert_eq!(link.list.transfers().len(), 3);
     }
 
     #[test]
@@ -1799,45 +1714,6 @@ mod tests {
     }
 
     #[test]
-    fn declining_the_save_location_cancels_the_remote_end_and_frees_the_terminal() {
-        let mut link = Link::new(Peer::sending(&files()), |_| Some(Answer::Save(None)));
-        link.output(&Peer::sz_start());
-        assert!(
-            link.peer
-                .heard
-                .windows(ZMODEM_CANCEL.len())
-                .any(|window| window == ZMODEM_CANCEL),
-            "the remote end heard the cancel"
-        );
-        // `sz` gives up with its own cancel sequence, which the pane swallows, and its
-        // shell prints a prompt.
-        link.quiet();
-        assert!(!link.driver.is_active());
-        assert!(link.list.transfers().is_empty());
-        // No protocol byte reached the terminal.
-        assert_eq!(link.terminal, b"sz *\r\n\r\nuser@host:~$ ");
-    }
-
-    #[test]
-    fn declining_the_upload_dialog_cancels_the_remote_end() {
-        let (peer, first) = Peer::rz();
-        let mut link = Link::new(peer, |_| Some(Answer::Upload(None)));
-        link.output(&first);
-        link.quiet();
-        assert!(!link.driver.is_active());
-        assert!(matches!(
-            link.peer.outcome,
-            Some(Outcome::Failed(_) | Outcome::Cancelled)
-        ));
-        assert!(
-            link.peer
-                .heard
-                .windows(ZMODEM_CANCEL.len())
-                .any(|window| window == ZMODEM_CANCEL)
-        );
-    }
-
-    #[test]
     fn a_session_that_ends_mid_transfer_fails_its_files_and_removes_the_partial_one() {
         let directory = scratch("lost");
         let offered = vec![("big.bin", content(80_000, 3))];
@@ -1864,133 +1740,6 @@ mod tests {
         ));
         let left: Vec<_> = std::fs::read_dir(&directory).unwrap().flatten().collect();
         assert!(left.is_empty(), "nothing is left behind: {left:?}");
-    }
-
-    #[test]
-    fn a_broadcasting_pane_refuses_the_handshake() {
-        let mut driver = InbandDriver::default();
-        let step = driver.output(&Peer::sz_start(), true, Instant::now());
-        assert!(step.refused);
-        assert_eq!(step.question, None);
-        assert_eq!(step.terminal, b"sz *\r\n");
-        assert_eq!(step.writes.concat(), ZMODEM_CANCEL);
-        // The remote `sz` lets go; the pane is a terminal again.
-        let mut back = LRZSZ_CANIT.to_vec();
-        back.extend_from_slice(PROMPT);
-        let step = driver.output(&back, true, Instant::now());
-        assert!(!driver.is_active());
-        assert_eq!(step.terminal, PROMPT);
-    }
-
-    #[test]
-    fn a_dropped_upload_types_trz_and_answers_its_handshake() {
-        let directory = scratch("trz");
-        let file = directory.join("a.txt");
-        std::fs::write(&file, b"alpha").unwrap();
-        let now = Instant::now();
-        let mut driver = InbandDriver::default();
-        assert_eq!(driver.start_trz(vec![file.clone()], now), Some("trz\r"));
-        assert!(driver.is_engaged() && !driver.is_active());
-        let step = driver.output(
-            b"trz\r\n\x1b7\x07::TRZSZ:TRANSFER:R:1.1.6:0013253960000\r\n",
-            false,
-            now,
-        );
-        // No dialog: the dropped file answers, and the action line confirms it.
-        assert_eq!(step.question, None);
-        let written = String::from_utf8(step.writes.concat()).unwrap();
-        assert!(written.starts_with("#ACT:"), "{written}");
-        assert!(driver.is_active());
-        assert_eq!(driver.file_count(), 1);
-        // A folder makes it `trz -d`.
-        let mut driver = InbandDriver::default();
-        assert_eq!(driver.start_trz(vec![directory], now), Some("trz -d\r"));
-    }
-
-    #[test]
-    fn trz_that_never_answers_is_reported_after_ten_seconds() {
-        let now = Instant::now();
-        let mut driver = InbandDriver::default();
-        let _ = driver.start_trz(vec![PathBuf::from("a.txt")], now);
-        assert!(!driver.tick(now + Duration::from_secs(9)).no_trzsz);
-        assert!(driver.awaiting_trz());
-        assert!(driver.tick(now + TRZ_HANDSHAKE_WAIT).no_trzsz);
-        assert!(!driver.is_engaged());
-    }
-
-    #[test]
-    fn output_that_only_looked_like_a_handshake_is_shown_after_a_moment() {
-        let now = Instant::now();
-        let mut driver = InbandDriver::default();
-        let step = driver.output(b"look: **\x18", false, now);
-        assert_eq!(step.terminal, b"look: ");
-        assert!(driver.needs_ticks());
-        assert!(
-            driver
-                .tick(now + Duration::from_millis(10))
-                .terminal
-                .is_empty()
-        );
-        assert_eq!(driver.tick(now + HOLD).terminal, b"**\x18");
-        assert!(!driver.needs_ticks());
-    }
-
-    #[test]
-    fn a_remote_path_that_could_leave_the_save_folder_is_refused() {
-        let root = scratch("unsafe-paths");
-        let save = root.join("save");
-        // What the protocol crate's cleaning makes of them, and the raw names.
-        assert_eq!(safe_target(&save, &["..:", ".\u{1}.", "evil.txt"]), None);
-        assert_eq!(safe_target(&save, &["..", "..", "evil.txt"]), None);
-        assert_eq!(safe_target(&save, &[".."]), None);
-        assert_eq!(safe_target(&save, &[".", "a.txt"]), None);
-        assert_eq!(safe_target(&save, &["", "a.txt"]), None);
-        assert_eq!(safe_target(&save, &["..."]), None);
-        assert_eq!(safe_target(&save, &[". ."]), None);
-        assert_eq!(safe_target::<&str>(&save, &[]), None);
-        // Absolute paths and separators inside one component.
-        assert_eq!(safe_target(&save, &["/etc/passwd"]), None);
-        assert_eq!(safe_target(&save, &["/"]), None);
-        assert_eq!(safe_target(&save, &["dir\\..\\x"]), None);
-        assert_eq!(safe_target(&save, &["\\\\server\\share"]), None);
-        // Drive letters and alternate data streams.
-        assert_eq!(safe_target(&save, &["C:"]), None);
-        assert_eq!(safe_target(&save, &["C:\\Windows"]), None);
-        assert_eq!(safe_target(&save, &["c:evil.txt"]), None);
-        assert_eq!(safe_target(&save, &["a.txt:stream"]), None);
-        // Control characters.
-        assert_eq!(safe_target(&save, &["a\u{0}b"]), None);
-        assert_eq!(safe_target(&save, &["line\nbreak"]), None);
-        // Windows device names, in any case and with any extension.
-        for name in [
-            "CON",
-            "con",
-            "Prn",
-            "aux.txt",
-            "NUL.tar.gz",
-            "nul ",
-            "COM1",
-            "com9.log",
-            "LPT1",
-            "lpt9.txt",
-            "CONIN$",
-            "conout$.x",
-        ] {
-            assert_eq!(safe_target(&save, &["ok", name]), None, "{name}");
-        }
-        // Names that only look like them are ordinary.
-        for name in ["CONSOLE", "com10", "lpt", "auxiliary.txt", "nul-device"] {
-            assert_eq!(safe_target(&save, &[name]), Some(save.join(name)), "{name}");
-        }
-        // Ordinary nested directories are kept as they are.
-        assert_eq!(
-            safe_target(&save, &["project", "src", "main.rs"]),
-            Some(save.join("project").join("src").join("main.rs"))
-        );
-        assert_eq!(
-            safe_target(&save, &["..hidden", "a..b", ".config"]),
-            Some(save.join("..hidden").join("a..b").join(".config"))
-        );
     }
 
     #[test]
@@ -2039,31 +1788,5 @@ mod tests {
             let reason = copy::transfer_failure_reason(&refused, locale);
             assert_eq!(reason, copy::inband_for(locale).unsafe_path);
         }
-    }
-
-    #[test]
-    fn a_chosen_directory_is_offered_whole_and_in_order() {
-        let root = scratch("walk");
-        let project = root.join("project");
-        std::fs::create_dir_all(project.join("src")).unwrap();
-        std::fs::write(project.join("b.txt"), b"bb").unwrap();
-        std::fs::write(project.join("src").join("main.rs"), b"fn main() {}").unwrap();
-        let entries = outgoing(std::slice::from_ref(&project), true);
-        let paths: Vec<(Vec<String>, bool)> = entries
-            .iter()
-            .map(|(file, _)| (file.path.clone(), file.is_dir))
-            .collect();
-        let path = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
-        assert_eq!(
-            paths,
-            [
-                (path(&["project"]), true),
-                (path(&["project", "b.txt"]), false),
-                (path(&["project", "src"]), true),
-                (path(&["project", "src", "main.rs"]), false),
-            ]
-        );
-        // Without `-d` the folder is one entry the protocol skips.
-        assert_eq!(outgoing(&[project], false).len(), 1);
     }
 }

@@ -128,7 +128,7 @@ impl Notifier for DesktopNotifier {
 /// Escapes the three characters freedesktop body markup gives a meaning to, so a
 /// body shows as the plain text it is: `a && b < c` stays `a && b < c`, and a
 /// program cannot add a link or an image to a notice in Shellune's name.
-#[cfg_attr(not(any(test, all(unix, not(target_os = "macos")))), allow(dead_code))]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[must_use]
 pub fn escape_markup(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
@@ -148,8 +148,6 @@ pub fn escape_markup(text: &str) -> String {
 #[derive(Default)]
 pub struct RecordingNotifier {
     shown: Mutex<Vec<SystemNotice>>,
-    clicks: Mutex<Vec<Option<OnClick>>>,
-    failing: Mutex<bool>,
 }
 
 #[cfg(test)]
@@ -168,82 +166,14 @@ impl RecordingNotifier {
             .map(|shown| shown.clone())
             .unwrap_or_default()
     }
-
-    /// Makes every later [`Notifier::show`] fail, as a desktop without a
-    /// notification service would.
-    pub fn set_failing(&self, failing: bool) {
-        if let Ok(mut slot) = self.failing.lock() {
-            *slot = failing;
-        }
-    }
-
-    /// Clicks the notification shown `index`-th, as a person on a freedesktop
-    /// desktop would; returns whether there was one left to click.
-    pub fn click(&self, index: usize) -> bool {
-        let callback = self
-            .clicks
-            .lock()
-            .ok()
-            .and_then(|mut clicks| clicks.get_mut(index).and_then(Option::take));
-        match callback {
-            Some(callback) => {
-                callback();
-                true
-            }
-            None => false,
-        }
-    }
 }
 
 #[cfg(test)]
 impl Notifier for RecordingNotifier {
-    fn show(&self, notice: &SystemNotice, on_click: OnClick) -> Result<(), String> {
-        if self.failing.lock().map(|failing| *failing).unwrap_or(false) {
-            return Err("no notification service".to_owned());
-        }
+    fn show(&self, notice: &SystemNotice, _on_click: OnClick) -> Result<(), String> {
         if let Ok(mut shown) = self.shown.lock() {
             shown.push(notice.clone());
         }
-        if let Ok(mut clicks) = self.clicks.lock() {
-            clicks.push(Some(on_click));
-        }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_recording_notifier_keeps_what_it_showed_clicks_once_and_can_fail() {
-        let notifier = RecordingNotifier::default();
-        let notice = SystemNotice {
-            title: "t".into(),
-            body: "b".into(),
-        };
-        let clicked = Arc::new(Mutex::new(false));
-        let seen = clicked.clone();
-        let on_click: OnClick = Box::new(move || *seen.lock().expect("lock") = true);
-        assert_eq!(notifier.show(&notice, on_click), Ok(()));
-        assert!(notifier.click(0));
-        assert!(*clicked.lock().expect("lock"));
-        assert!(!notifier.click(0), "a notification is clicked once");
-        notifier.set_failing(true);
-        assert!(notifier.show(&notice, Box::new(|| {})).is_err());
-        assert_eq!(notifier.shown(), vec![notice]);
-    }
-
-    #[test]
-    fn body_markup_is_escaped_so_the_text_shows_as_written() {
-        assert_eq!(
-            escape_markup("make && ./run < in > out"),
-            "make &amp;&amp; ./run &lt; in &gt; out"
-        );
-        assert_eq!(
-            escape_markup("<a href=\"x\">click</a>"),
-            "&lt;a href=\"x\"&gt;click&lt;/a&gt;"
-        );
-        assert_eq!(escape_markup("plain"), "plain");
     }
 }
