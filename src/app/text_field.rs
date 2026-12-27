@@ -1682,6 +1682,8 @@ impl Render for TextField {
         let bare = self.bare;
         let invalid = self.invalid;
         let danger = theme::swatch(palette::DANGER);
+        let search = !bare && self.leading.is_some();
+        let state = components::field_state(focused, invalid);
         let inset = spacing::SNUG - spacing::HALF;
 
         div()
@@ -1693,7 +1695,23 @@ impl Render for TextField {
             .flex_1()
             .min_w_0()
             .when(bare, |field| field.h_full())
-            .when(!bare, |field| {
+            // A search box draws the surface `components::search_field` draws, so the two
+            // kinds look the same wherever they stand.
+            .when(search, |field| {
+                components::field_surface(
+                    field
+                        .h(metrics.control_height())
+                        .pl(components::field_inset(state, metrics.scale(inset))),
+                    state,
+                    metrics,
+                )
+                // A rejected search that has the keyboard still glows, in the colour of
+                // the rejection.
+                .when(focused && invalid, |field| {
+                    field.shadow(components::focus_glow(palette::DANGER))
+                })
+            })
+            .when(!bare && !search, |field| {
                 let field = field
                     .h(metrics.control_height())
                     .pl(metrics.scale(inset))
@@ -1709,14 +1727,21 @@ impl Render for TextField {
                     })
                 }
             })
-            .pr(metrics.scale(if trailing || bare {
-                spacing::HAIRLINE
-            } else {
-                inset
-            }))
+            .pr({
+                let end = metrics.scale(if trailing || bare {
+                    spacing::HAIRLINE
+                } else {
+                    inset
+                });
+                if search {
+                    components::field_inset(state, end)
+                } else {
+                    end
+                }
+            })
             // A soft ring outside the border marks the field that has the keyboard,
             // so it reads at a glance without the border alone carrying it.
-            .when(focused && !bare, |field| {
+            .when(focused && !bare && !search, |field| {
                 let halo = if invalid { danger } else { accent };
                 field.shadow(vec![BoxShadow {
                     color: theme::faded(halo, 0.22).into(),
@@ -1725,7 +1750,7 @@ impl Render for TextField {
                     spread_radius: px(FOCUS_HALO),
                 }])
             })
-            .when(!focused && !invalid && !bare, |field| {
+            .when(!focused && !invalid && !bare && !search, |field| {
                 let hover = theme::swatch(palette::TEXT_MUTED);
                 field.hover(move |style| style.border_color(hover))
             })
@@ -2529,6 +2554,31 @@ mod tests {
                 assert_eq!(field.scroll, px(0.0));
             });
         }
+    }
+
+    #[gpui::test]
+    fn a_search_box_keeps_its_content_in_place_when_its_ring_is_drawn(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = cx.add_window_view(move |_, cx| Holder {
+            width: 240.0,
+            zoom: theme::Zoom::Regular,
+            field: cx.new(|cx| {
+                let mut field = TextField::with_text("", "build".to_owned(), cx);
+                field.set_leading_icon(Icon::Search, cx);
+                field.set_clearable(true, cx);
+                field
+            }),
+        });
+        cx.run_until_parked();
+        let field = cx.read(|app| view.read(app).field.clone());
+        let resting = cx.debug_bounds("field.clear").expect("the clear button");
+        cx.update(|window, app| window.focus(field.read(app).focus_handle()));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("field.clear"), Some(resting), "focused");
+        field.update(cx, |field, cx| field.set_invalid(true, cx));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("field.clear"), Some(resting), "rejected");
     }
 
     #[gpui::test]

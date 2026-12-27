@@ -272,7 +272,7 @@ fn lists(metrics: Metrics) -> Div {
                     components::compact_button("Connect", Variant::Secondary, metrics)
                         .into_any_element(),
                 ),
-                reveal_actions: true,
+                reveal_actions: Some(SharedString::from(format!("catalog.row.{name}"))),
             },
             state,
             metrics,
@@ -372,6 +372,13 @@ fn surfaces(metrics: Metrics) -> Div {
                 ),
                 metrics,
             ),
+            metrics,
+        ))
+        .child(components::plain_section(
+            "catalog.plain",
+            Some(SharedString::from("Plain section")),
+            None,
+            ["Language", "Density"].map(|words| placeholder(words, metrics)),
             metrics,
         ))
 }

@@ -404,11 +404,21 @@ const FOCUS_GLOW_ALPHA: f32 = 0.3;
 /// The direction of the primary button's wash, in degrees: from its top edge down.
 const PRIMARY_WASH_ANGLE: f32 = 180.0;
 
+/// The soft glow around the control the keyboard is on, in `token`'s colour.
+pub fn focus_glow(token: Token) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: theme::faded(theme::swatch(token), FOCUS_GLOW_ALPHA).into(),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(FOCUS_GLOW_BLUR),
+        spread_radius: px(FOCUS_GLOW_SPREAD),
+    }]
+}
+
 /// Applies a face to a control: fill, hairline border, border width and label colour.
 ///
 /// The border is always there, transparent when the face has none, so a control does
 /// not shift by a pixel when it becomes focused or selected.
-fn painted(base: Div, face: ControlFace) -> Div {
+fn painted<E: Styled>(base: E, face: ControlFace) -> E {
     let base = base
         .border_color(face.border_color())
         .text_color(face.text_color());
@@ -428,12 +438,7 @@ fn painted(base: Div, face: ControlFace) -> Div {
     // alone is found only where the eye already is, and a long form has many fields.
     let base = if face.border_width_px() >= 2.0 && face.border_token() == Some(palette::FOCUS_RING)
     {
-        base.shadow(vec![BoxShadow {
-            color: theme::faded(theme::swatch(palette::FOCUS_RING), FOCUS_GLOW_ALPHA).into(),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(FOCUS_GLOW_BLUR),
-            spread_radius: px(FOCUS_GLOW_SPREAD),
-        }])
+        base.shadow(focus_glow(palette::FOCUS_RING))
     } else {
         base
     };
@@ -492,6 +497,41 @@ fn mark_bar(token: Token, metrics: Metrics) -> Div {
         .h(metrics.small_icon_size())
         .rounded(px(MARK_CORNER))
         .bg(theme::swatch(token))
+}
+
+/// The accent bar on the leading edge of the chosen entry of a list, a sidebar or a
+/// navigation column, `inset` from its top and bottom.
+///
+/// With the selected fill it is the whole of "chosen" in every one of them: the entry's
+/// words and icon keep their ink, and the bar is the part that does not rely on colour.
+/// It stands in the entry's own padding, so choosing an entry never moves its content;
+/// the entry must be `relative`.
+fn chosen_mark(token: Token, inset: Pixels) -> Div {
+    div()
+        .debug_selector(|| "chosen.mark".to_owned())
+        .absolute()
+        .left(px(0.0))
+        .top(inset)
+        .bottom(inset)
+        .w(px(MARK_BAR_WIDTH))
+        .rounded(px(MARK_CORNER))
+        .bg(theme::swatch(token))
+}
+
+/// Draws a navigation or sidebar entry as the chosen one, or as one that answers the
+/// pointer: the same selected fill and [`chosen_mark`] as a chosen [`list_row`].
+fn navigation_entry(base: Div, selected: bool, metrics: Metrics) -> Div {
+    let hover_fill = theme::swatch(palette::SURFACE_HOVER);
+    let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
+    let base = base.relative().cursor_pointer();
+    if selected {
+        base.bg(theme::swatch(palette::SURFACE_SELECTED))
+            .text_color(hover_ink)
+            .child(chosen_mark(palette::ACCENT, metrics.space(spacing::NARROW)))
+    } else {
+        base.text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .hover(move |style| style.bg(hover_fill).text_color(hover_ink))
+    }
 }
 
 /// The silhouette of a tone, drawn in its colour.
@@ -1414,6 +1454,43 @@ pub fn field_face(state: ControlState) -> ControlFace {
     }
 }
 
+/// The state of a field the caller is typing into or has had rejected; a rejection is
+/// said before the focus.
+#[must_use]
+pub fn field_state(focused: bool, invalid: bool) -> ControlState {
+    if invalid {
+        ControlState::Invalid
+    } else if focused {
+        ControlState::Focused
+    } else {
+        ControlState::Resting
+    }
+}
+
+/// Draws the one surface of every search box on `base`: the [`field_face`] fill, edge and focus ring, the
+/// medium corner, and the stronger edge under the pointer.
+pub fn field_surface<E: InteractiveElement + Styled>(
+    base: E,
+    state: ControlState,
+    metrics: Metrics,
+) -> E {
+    let base = painted(base.rounded(metrics.radius_medium()), field_face(state));
+    if state == ControlState::Resting {
+        let hover = theme::swatch(palette::BORDER_STRONG);
+        base.hover(move |style| style.border_color(hover))
+    } else {
+        base
+    }
+}
+
+/// The padding that keeps a field's content `inset` from its resting edge: the ring of a
+/// focused or rejected field is wider, and the words must not move when it is drawn.
+#[must_use]
+pub fn field_inset(state: ControlState, inset: Pixels) -> Pixels {
+    let wider = field_face(state).border_width_px() - HAIRLINE_WIDTH;
+    (inset - px(wider)).max(px(0.0))
+}
+
 /// The frame a text field is drawn inside: fill, hairline border, focus ring.
 ///
 /// The caller keeps its own [`crate::app::text_field::TextField`] and puts it in here, so
@@ -2326,6 +2403,42 @@ pub fn settings_surface_card(metrics: Metrics) -> Div {
         .border_color(theme::swatch(palette::BORDER))
 }
 
+/// A section told by space alone: a quiet heading over rows divided by the subtle
+/// hairline, with no fill, no edge and no side padding, so its words line up with the
+/// page's and it never draws a box inside a box (R1, ADR-1).
+///
+/// It replaces [`settings_surface_card`] page by page. Row `i` is `<selector>.row.<i>`.
+#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+pub fn plain_section(
+    selector: &'static str,
+    title: Option<SharedString>,
+    note: Option<&str>,
+    rows: impl IntoIterator<Item = AnyElement>,
+    metrics: Metrics,
+) -> Div {
+    let subtle = theme::swatch(palette::BORDER_SUBTLE);
+    div()
+        .debug_selector(move || selector.to_owned())
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .children(title.map(|title| {
+            settings_section_heading(title, note, metrics)
+                .px(px(0.0))
+                .pb(metrics.space(spacing::HAIRLINE))
+        }))
+        .children(rows.into_iter().enumerate().map(|(index, row)| {
+            div()
+                .debug_selector(move || format!("{selector}.row.{index}"))
+                .w_full()
+                .min_w_0()
+                .py(metrics.space(spacing::TIGHT))
+                .when(index > 0, |row| row.border_t_1().border_color(subtle))
+                .child(row)
+        }))
+}
+
 /// Compact quiet pill badge for Settings metadata (polarity tags, installed state, counts) (R12, R13).
 pub fn settings_pill_badge(label: impl Into<SharedString>, tone: Tone, metrics: Metrics) -> Div {
     let (bg, fg) = match tone {
@@ -3110,7 +3223,8 @@ impl gpui::RenderOnce for ModalPanel {
 ///
 /// The field is the caller's own [`crate::app::text_field::TextField`]; the clear
 /// button is the caller's too, so it can carry its id and its click. The frame is the
-/// [`field_face`] of `state`, so a focused search box rings like every other field.
+/// [`field_surface`] a [`crate::app::text_field::TextField`] with a leading icon draws
+/// for itself, so the two kinds of search box cannot be told apart.
 #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn search_field(
     field: AnyElement,
@@ -3119,7 +3233,7 @@ pub fn search_field(
     state: ControlState,
     metrics: Metrics,
 ) -> Div {
-    painted(
+    field_surface(
         div()
             .flex()
             .flex_none()
@@ -3128,10 +3242,13 @@ pub fn search_field(
             .min_w_0()
             .h(metrics.control_height())
             .gap(metrics.space(spacing::NARROW))
-            .pl(metrics.space(spacing::TIGHT + spacing::HALF))
-            .pr(metrics.space(spacing::NARROW))
-            .rounded(metrics.radius_medium()),
-        field_face(state),
+            .pl(field_inset(
+                state,
+                metrics.space(spacing::TIGHT + spacing::HALF),
+            ))
+            .pr(field_inset(state, metrics.space(spacing::NARROW))),
+        state,
+        metrics,
     )
     .child(icons::icon(
         Icon::Search,
@@ -3379,18 +3496,7 @@ fn row_frame(
         _ => base,
     };
     match face.mark_token() {
-        // The accent bar stands in the row's left padding, so the content does not move
-        // when the row is chosen.
-        Some(token) => base.child(
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top(mark_inset)
-                .bottom(mark_inset)
-                .w(px(MARK_BAR_WIDTH))
-                .rounded(px(MARK_CORNER))
-                .bg(theme::swatch(token)),
-        ),
+        Some(token) => base.child(chosen_mark(token, mark_inset)),
         None => base,
     }
 }
@@ -3665,9 +3771,8 @@ pub fn modal_footer_noted(note: Div, actions: Div, metrics: Metrics) -> Div {
 }
 
 /// One entry of a page's own navigation column - the settings categories and their
-/// pages (ADR-7): a [`sidebar_item`]'s size and corner, with the chosen entry told
-/// three ways - the selected fill, the accent bar beside its words and the medium
-/// weight - and the keyboard's entry ringed.
+/// pages (ADR-7): a [`sidebar_item`]'s size, corner and chosen state, with the
+/// keyboard's entry ringed.
 ///
 /// `icon` is the category's icon; a page under a category has none and is indented to
 /// the category's words instead, so the two levels read as one outline.
@@ -3679,14 +3784,12 @@ pub fn nav_item(
     metrics: Metrics,
 ) -> Div {
     let ink = theme::swatch(if selected {
-        palette::ACCENT_ON_TINT
+        palette::TEXT_PRIMARY
     } else {
         palette::TEXT_SECONDARY
     });
-    let hover_fill = theme::swatch(palette::SURFACE_HOVER);
-    let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
     let indented = icon.is_none();
-    div()
+    navigation_entry(div(), selected, metrics)
         .flex()
         .flex_none()
         .items_center()
@@ -3698,8 +3801,7 @@ pub fn nav_item(
         } else {
             metrics.control_height()
         })
-        .pl(metrics.space(spacing::HAIRLINE))
-        .pr(metrics.space(spacing::TIGHT))
+        .px(metrics.space(spacing::TIGHT))
         .rounded(metrics.radius_medium())
         // The edge is always there, clear until it rings, so the ring never moves the
         // words by a pixel.
@@ -3709,17 +3811,8 @@ pub fn nav_item(
         } else {
             theme::clear()
         })
-        .when(selected, |item| {
-            item.bg(theme::swatch(palette::ACCENT_TINT))
-                .font_weight(metrics.medium_weight())
-        })
-        .when(!selected, |item| {
-            item.hover(move |style| style.bg(hover_fill).text_color(hover_ink))
-        })
+        .when(selected, |item| item.font_weight(metrics.medium_weight()))
         .text_size(metrics.label_size())
-        .text_color(ink)
-        .cursor_pointer()
-        .child(accent_mark(selected, metrics))
         .map(|item| match icon {
             Some(icon) => item.child(icons::icon(icon, metrics.icon_size(), ink)),
             // A page sits under its category's words: the icon's width and its gap.
@@ -3796,8 +3889,9 @@ pub struct ListRow {
     pub meta: Option<AnyElement>,
     /// The row's own commands.
     pub actions: Option<AnyElement>,
-    /// Whether the commands only show under the pointer or on the chosen row.
-    pub reveal_actions: bool,
+    /// The name the commands are revealed under, as [`RevealedActions`]; `None` keeps
+    /// them in view.
+    pub reveal_actions: Option<SharedString>,
 }
 
 /// A row of a list of saved things: a leading avatar or icon, two lines of words, quiet
@@ -3805,8 +3899,8 @@ pub struct ListRow {
 ///
 /// The words give way before anything else: the title and the second line end in an
 /// ellipsis, never in a cut letter, and the metadata and the commands keep their size.
-/// With `reveal_actions` the commands are drawn only under the pointer and on the chosen
-/// row, so a long list stays quiet.
+/// With `reveal_actions` the commands follow the rule of [`RevealedActions`], so a long
+/// list stays quiet.
 #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn list_row(row: ListRow, state: ControlState, metrics: Metrics) -> Div {
     let ListRow {
@@ -3818,7 +3912,11 @@ pub fn list_row(row: ListRow, state: ControlState, metrics: Metrics) -> Div {
         actions,
         reveal_actions,
     } = row;
-    let shown = !reveal_actions || state == ControlState::Selected;
+    let attention = Attention {
+        selected: state == ControlState::Selected,
+        cursor: state == ControlState::Focused,
+        menu_open: false,
+    };
     let text = div()
         .flex()
         .flex_col()
@@ -3872,14 +3970,103 @@ pub fn list_row(row: ListRow, state: ControlState, metrics: Metrics) -> Div {
                 .items_center()
                 .gap(metrics.space(spacing::HALF))
                 .child(actions);
-            if shown {
-                actions
-            } else {
-                actions
-                    .invisible()
-                    .group_hover(ROW_GROUP, |style| style.visible())
+            match reveal_actions {
+                Some(name) => {
+                    RevealedActions::new(name, ROW_GROUP, attention, actions).into_any_element()
+                }
+                None => actions.into_any_element(),
             }
         }))
+}
+
+/// Why a row's secondary commands are in view although the pointer is elsewhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attention {
+    /// The row is chosen, or one of the rows a batch covers.
+    pub selected: bool,
+    /// The keyboard's cursor is on the row.
+    pub cursor: bool,
+    /// A menu opened from the row is still open.
+    pub menu_open: bool,
+}
+
+#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+impl Attention {
+    /// Whether any of the reasons holds.
+    #[must_use]
+    pub fn holds(self) -> bool {
+        self.selected || self.cursor || self.menu_open
+    }
+}
+
+/// A row's secondary commands, quiet until the row matters (R1, ADR-2).
+///
+/// This is the one rule for hiding a command: it shows under the pointer, for any
+/// [`Attention`] the row has, and while the keyboard is on one of the commands. Hidden
+/// commands are transparent rather than absent: they keep their width, so nothing moves
+/// when they appear, and their tab stops, so Tab reaches and thereby shows them (an
+/// `invisible` element registers no tab stop). Whatever is hidden here must also be in
+/// the row's context menu or its "⋯".
+///
+/// `name` must be unique among the rows on screen, and `group` is the hover group of the
+/// row, [`ROW_GROUP`] for the shared frames. The drawn state can be read in a test as
+/// `<name>.shown` or `<name>.hidden`.
+#[derive(IntoElement)]
+#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+pub struct RevealedActions {
+    name: SharedString,
+    group: SharedString,
+    attention: Attention,
+    actions: Div,
+}
+
+#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+impl RevealedActions {
+    /// Puts `actions` under the rule.
+    pub fn new(
+        name: impl Into<SharedString>,
+        group: impl Into<SharedString>,
+        attention: Attention,
+        actions: Div,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            group: group.into(),
+            attention,
+            actions,
+        }
+    }
+}
+
+impl gpui::RenderOnce for RevealedActions {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            name,
+            group,
+            attention,
+            actions,
+        } = self;
+        let within = window
+            .use_keyed_state(ElementId::from(name.clone()), cx, |_window, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+        let shown = attention.holds() || within.contains_focused(window, cx);
+        div()
+            .flex_none()
+            .debug_selector(move || format!("{name}.{}", if shown { "shown" } else { "hidden" }))
+            // The handle only names this place in the focus tree. `track_focus` would
+            // also take the keyboard from the list whenever a command is pressed.
+            .on_children_prepainted(move |_bounds, window, cx| {
+                window.set_focus_handle(&within, cx);
+            })
+            .when(!shown, |slot| {
+                slot.opacity(0.0)
+                    .group_hover(group, |style| style.opacity(1.0))
+            })
+            .child(actions)
+    }
 }
 
 /// A square tile holding an icon in a tone's tint, at the head of a [`list_row`].
@@ -3898,8 +4085,8 @@ pub fn leading_icon(icon: Icon, tone: Tone, metrics: Metrics) -> Div {
 /// One entry of a sidebar: an icon, a label, an optional count, and the chosen state
 /// (ADR-2).
 ///
-/// The chosen entry takes the selected fill and the primary ink; the others are
-/// secondary until pointed at. The count is quiet and right-aligned, and the label gives
+/// The chosen entry takes the selected fill, the accent bar and the primary ink; the
+/// others are secondary until pointed at. The count is quiet and right-aligned, and the label gives
 /// way to it with an ellipsis.
 #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn sidebar_item(
@@ -3920,16 +4107,11 @@ pub fn sidebar_item_status(
     selected: bool,
     metrics: Metrics,
 ) -> Div {
-    let count_ink = if selected {
-        palette::ACCENT_ON_TINT
-    } else {
-        palette::TEXT_MUTED
-    };
     sidebar_item_in(icon, label, None, selected, None, metrics).child(
         div()
             .flex_none()
             .text_size(metrics.caption_size())
-            .text_color(theme::swatch(count_ink))
+            .text_color(theme::swatch(palette::TEXT_MUTED))
             .child(line_text(status)),
     )
 }
@@ -3947,28 +4129,26 @@ pub fn sidebar_item_in(
     yields_to: Option<&'static str>,
     metrics: Metrics,
 ) -> Div {
-    // The chosen place wears the accent: its tint, the accent's ink on it and the
-    // accent itself on the icon, so "where am I" is read from colour before words.
-    let (fill, ink, icon_ink, count_ink) = if selected {
-        (
-            Some(palette::ACCENT_TINT),
-            palette::ACCENT_ON_TINT,
-            palette::ACCENT,
-            palette::ACCENT_ON_TINT,
-        )
-    } else {
-        (
-            None,
-            palette::TEXT_SECONDARY,
-            palette::TEXT_MUTED,
-            palette::TEXT_MUTED,
-        )
-    };
-    let hover_fill = theme::swatch(palette::SURFACE_HOVER);
+    sidebar_item_with(icon, line_text(label), count, selected, yields_to, metrics)
+}
+
+/// [`sidebar_item_in`] with words the caller has shaped, such as a label whose search
+/// matches are marked ([`highlighted_text`]).
+pub fn sidebar_item_with(
+    icon: Icon,
+    words: StyledText,
+    count: Option<usize>,
+    selected: bool,
+    yields_to: Option<&'static str>,
+    metrics: Metrics,
+) -> Div {
     let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
-    let ink_color = theme::swatch(ink);
-    let icon_color = theme::swatch(icon_ink);
-    div()
+    let icon_ink = if selected {
+        hover_ink
+    } else {
+        theme::swatch(palette::TEXT_MUTED)
+    };
+    navigation_entry(div(), selected, metrics)
         .group(ICON_GROUP)
         .flex()
         .flex_none()
@@ -3979,25 +4159,19 @@ pub fn sidebar_item_in(
         .h(metrics.control_height())
         .px(metrics.space(spacing::TIGHT))
         .rounded(metrics.radius_medium())
-        .when_some(fill, |item, fill| item.bg(theme::swatch(fill)))
         .text_size(metrics.label_size())
-        .text_color(ink_color)
         .when(selected, |item| item.font_weight(metrics.medium_weight()))
-        .cursor_pointer()
-        .when(!selected, |item| {
-            item.hover(move |style| style.bg(hover_fill).text_color(hover_ink))
-        })
         .child(
-            icons::icon(icon, metrics.icon_size(), icon_color).when(!selected, |icon| {
+            icons::icon(icon, metrics.icon_size(), icon_ink).when(!selected, |icon| {
                 icon.group_hover(ICON_GROUP, move |style| style.text_color(hover_ink))
             }),
         )
-        .child(div().flex_1().min_w_0().truncate().child(line_text(label)))
+        .child(div().flex_1().min_w_0().truncate().child(words))
         .children(count.map(|count| {
             div()
                 .flex_none()
                 .text_size(metrics.caption_size())
-                .text_color(theme::swatch(count_ink))
+                .text_color(theme::swatch(palette::TEXT_MUTED))
                 .when_some(yields_to, |count, group| {
                     count.group_hover(group, |style| style.invisible())
                 })
@@ -4009,27 +4183,18 @@ pub fn sidebar_item_in(
 /// the chosen fill when it is the current one. Its label is the caller's tooltip.
 #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn sidebar_icon_item(icon: Icon, selected: bool, metrics: Metrics) -> Div {
-    let size = metrics.control_height();
     let ink = theme::swatch(if selected {
-        palette::ACCENT
+        palette::TEXT_PRIMARY
     } else {
         palette::TEXT_SECONDARY
     });
-    let hover_fill = theme::swatch(palette::SURFACE_HOVER);
-    div()
+    navigation_entry(div(), selected, metrics)
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .size(size)
+        .size(metrics.control_height())
         .rounded(metrics.radius_medium())
-        .when(selected, |item| {
-            item.bg(theme::swatch(palette::ACCENT_TINT))
-        })
-        .when(!selected, |item| {
-            item.hover(move |style| style.bg(hover_fill))
-        })
-        .cursor_pointer()
         .child(icons::icon(icon, metrics.icon_size(), ink))
 }
 
@@ -4039,29 +4204,24 @@ pub const ACTIVITY_RAIL_WIDTH: f32 = 48.0;
 /// The edge of one icon target inside the left global activity rail, before zoom.
 pub const RAIL_ITEM_SIZE: f32 = 34.0;
 
-/// The width of the left-edge active indicator bar in the global activity rail.
-pub const RAIL_INDICATOR_WIDTH: f32 = 3.0;
-
-/// The height of the left-edge active indicator bar in the global activity rail, before zoom.
-pub const RAIL_INDICATOR_HEIGHT: f32 = 18.0;
-
 /// The width of the subtle rule separating primary workspaces from utility entries in the rail.
 pub const RAIL_DIVIDER_WIDTH: f32 = 20.0;
 
 /// One icon target inside the left global activity rail (R1).
 ///
-/// Selected entries receive a soft accent tint and accent ink; resting entries sit quietly
-/// on the chrome surface and brighten under the pointer. The caller attaches id, selector,
+/// Selected entries receive the selected fill and the primary ink; resting entries sit
+/// quietly on the chrome surface and brighten under the pointer. The fill alone also says
+/// "switched on" (a locked vault); the current page adds the bar of its slot. The caller attaches id, selector,
 /// tooltip, badges, and click handler, then wraps it in [`activity_rail_slot`].
 pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div {
     let size = metrics.scale(RAIL_ITEM_SIZE).max(metrics.hit_target());
-    let ink = theme::swatch(if selected {
-        palette::ACCENT_ON_TINT
-    } else {
-        palette::TEXT_SECONDARY
-    });
     let hover_fill = theme::swatch(palette::SURFACE_HOVER);
     let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
+    let ink = if selected {
+        hover_ink
+    } else {
+        theme::swatch(palette::TEXT_SECONDARY)
+    };
     div()
         .group(ICON_GROUP)
         .relative()
@@ -4074,7 +4234,7 @@ pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div
         .cursor_pointer()
         .text_color(ink)
         .when(selected, |item| {
-            item.bg(theme::swatch(palette::ACCENT_TINT))
+            item.bg(theme::swatch(palette::SURFACE_SELECTED))
         })
         .when(!selected, |item| {
             item.hover(move |style| style.bg(hover_fill).text_color(hover_ink))
@@ -4087,7 +4247,7 @@ pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div
 }
 
 /// Full-width slot in the left activity rail that centres one [`activity_rail_button`] and
-/// paints the left-edge accent indicator bar when `active` is true (R1).
+/// marks its tile with the accent bar of every chosen entry when `active` is true (R1).
 pub fn activity_rail_slot(active: bool, button: impl IntoElement, metrics: Metrics) -> Div {
     div()
         .relative()
@@ -4096,19 +4256,15 @@ pub fn activity_rail_slot(active: bool, button: impl IntoElement, metrics: Metri
         .items_center()
         .justify_center()
         .w_full()
-        .when(active, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .w(px(RAIL_INDICATOR_WIDTH))
-                    .h(metrics.scale(RAIL_INDICATOR_HEIGHT))
-                    .rounded_tr(metrics.radius_small())
-                    .rounded_br(metrics.radius_small())
-                    .bg(theme::swatch(palette::ACCENT)),
-            )
-        })
-        .child(button)
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .child(button)
+                .when(active, |tile| {
+                    tile.child(chosen_mark(palette::ACCENT, metrics.space(spacing::TIGHT)))
+                }),
+        )
 }
 
 /// The bar of controls at the head of a page or a column (ADR-2): one line, items
@@ -5537,6 +5693,219 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn every_chosen_entry_is_the_selected_fill_with_the_bar_on_its_edge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        type Entry = fn(bool, Metrics) -> Div;
+        let entries: [(&str, Entry); 5] = [
+            ("list row", |on, metrics| {
+                let state = if on {
+                    ControlState::Selected
+                } else {
+                    ControlState::Resting
+                };
+                list_row_frame(state, metrics)
+            }),
+            ("navigation", |on, metrics| {
+                nav_item(Some(Icon::Settings), "General", on, false, metrics)
+            }),
+            ("sidebar", |on, metrics| {
+                sidebar_item(Icon::Server, "All hosts", Some(24), on, metrics)
+            }),
+            ("folded sidebar", |on, metrics| {
+                sidebar_icon_item(Icon::Server, on, metrics)
+            }),
+            ("activity rail", |on, metrics| {
+                activity_rail_button(Icon::Server, on, metrics)
+            }),
+        ];
+        let metrics = Metrics::default();
+        let fill = Some(gpui::Fill::from(theme::swatch(palette::SURFACE_SELECTED)));
+        for (name, entry) in entries {
+            assert_eq!(entry(true, metrics).style().background, fill, "{name}");
+            assert_ne!(entry(false, metrics).style().background, fill, "{name}");
+        }
+
+        // The bar is the part of the state that is not a colour: it is drawn on the
+        // leading edge of a chosen entry, and only there.
+        let chosen: [fn(Metrics) -> AnyElement; 5] = [
+            |metrics| list_row_frame(ControlState::Selected, metrics).into_any_element(),
+            |metrics| {
+                nav_item(Some(Icon::Settings), "General", true, false, metrics).into_any_element()
+            },
+            |metrics| {
+                sidebar_item(Icon::Server, "All hosts", None, true, metrics).into_any_element()
+            },
+            |metrics| sidebar_icon_item(Icon::Server, true, metrics).into_any_element(),
+            |metrics| {
+                let button = activity_rail_button(Icon::Server, true, metrics);
+                activity_rail_slot(true, button, metrics).into_any_element()
+            },
+        ];
+        for piece in chosen {
+            let cx = lay_out(cx, 240.0, piece);
+            let mark = cx.debug_bounds("chosen.mark").expect("the bar is drawn");
+            assert_eq!(mark.size.width, px(MARK_BAR_WIDTH));
+            assert!(mark.size.height > px(MARK_BAR_WIDTH), "{mark:?}");
+        }
+        let cx = lay_out(cx, 240.0, |metrics| {
+            let button = activity_rail_button(Icon::Server, false, metrics);
+            div()
+                .w_full()
+                .child(list_row_frame(ControlState::Resting, metrics))
+                .child(nav_item(None, "General", false, true, metrics))
+                .child(sidebar_item(Icon::Server, "Hosts", None, false, metrics))
+                .child(sidebar_icon_item(Icon::Server, false, metrics))
+                .child(activity_rail_slot(false, button, metrics))
+                .into_any_element()
+        });
+        assert!(cx.debug_bounds("chosen.mark").is_none());
+    }
+
+    /// One row whose command follows [`RevealedActions`], between two other tab stops.
+    struct RevealRow {
+        attention: Attention,
+        pressed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Render for RevealRow {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let metrics = Metrics::default();
+            let pressed = std::rc::Rc::clone(&self.pressed);
+            let command = tab_button(
+                icon_only_button(Icon::Copy, metrics)
+                    .id("reveal.command")
+                    .debug_selector(|| "reveal.command".to_owned()),
+            )
+            .on_click(move |_event, _window, _cx| pressed.set(true));
+            div()
+                .flex()
+                .flex_col()
+                .w(px(300.0))
+                .child(tab_button(div().id("reveal.before").child("before")))
+                .child(
+                    list_row_frame(ControlState::Resting, metrics)
+                        .child(div().flex_1().child("row"))
+                        .child(RevealedActions::new(
+                            "reveal",
+                            ROW_GROUP,
+                            self.attention,
+                            div().flex().child(command),
+                        )),
+                )
+                .child(tab_button(div().id("reveal.after").child("after")))
+        }
+    }
+
+    #[gpui::test]
+    fn a_hidden_command_keeps_its_place_and_shows_when_the_keyboard_reaches_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let pressed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = std::rc::Rc::clone(&pressed);
+        let (view, cx) = cx.add_window_view(move |_window, _cx| RevealRow {
+            attention: Attention::default(),
+            pressed: flag,
+        });
+        cx.run_until_parked();
+        let resting = cx.debug_bounds("reveal.hidden").expect("hidden at rest");
+        assert!(cx.debug_bounds("reveal.shown").is_none());
+        assert!(resting.size.width >= Metrics::default().hit_target());
+
+        // Tab: the stop before the row, the hidden command, the stop after it.
+        cx.update(|window, _cx| window.focus_next());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("reveal.hidden").is_some());
+        cx.update(|window, _cx| window.focus_next());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("reveal.shown"),
+            Some(resting),
+            "the command shows where its place was kept"
+        );
+        // GPUI runs a focused button's click when the key is released.
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("a key"),
+        });
+        cx.run_until_parked();
+        assert!(pressed.get(), "the command the keyboard reached runs");
+        cx.update(|window, _cx| window.focus_next());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("reveal.hidden").is_some());
+
+        for attention in [
+            Attention {
+                selected: true,
+                ..Attention::default()
+            },
+            Attention {
+                cursor: true,
+                ..Attention::default()
+            },
+            Attention {
+                menu_open: true,
+                ..Attention::default()
+            },
+        ] {
+            view.update(cx, |view, cx| {
+                view.attention = attention;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("reveal.shown"),
+                Some(resting),
+                "{attention:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn a_plain_section_lines_its_rows_up_with_the_page(cx: &mut gpui::TestAppContext) {
+        let section = |metrics| {
+            plain_section(
+                "plain",
+                Some(SharedString::from("Title")),
+                None,
+                [
+                    div().child("one").into_any_element(),
+                    div().child("two").into_any_element(),
+                ],
+                metrics,
+            )
+        };
+        let mut drawn = section(Metrics::default());
+        assert!(drawn.style().background.is_none());
+        assert!(drawn.style().border_color.is_none());
+        let cx = lay_out(cx, 300.0, |metrics| {
+            plain_section(
+                "plain",
+                Some(SharedString::from("Title")),
+                None,
+                [
+                    div().child("one").into_any_element(),
+                    div().child("two").into_any_element(),
+                ],
+                metrics,
+            )
+            .into_any_element()
+        });
+        let column = cx.debug_bounds("column").expect("the column is drawn");
+        let first = cx.debug_bounds("plain.row.0").expect("the first row");
+        let second = cx.debug_bounds("plain.row.1").expect("the second row");
+        for row in [first, second] {
+            assert_eq!(row.left(), column.left());
+            assert_eq!(row.size.width, column.size.width);
+        }
+        assert!(second.top() >= first.bottom());
+    }
+
     #[test]
     fn a_switch_and_a_checkbox_say_their_state_by_shape_as_well_as_colour() {
         // The knob says the state by where it sits, so it must be seen on every track,
@@ -5796,7 +6165,7 @@ mod tests {
                         monospace_subtitle: true,
                         meta: Some(tag("Prod", metrics).into_any_element()),
                         actions: None,
-                        reveal_actions: false,
+                        reveal_actions: None,
                     },
                     ControlState::Selected,
                     metrics,
@@ -5809,7 +6178,7 @@ mod tests {
                         monospace_subtitle: true,
                         meta: None,
                         actions: None,
-                        reveal_actions: false,
+                        reveal_actions: None,
                     },
                     ControlState::Resting,
                     metrics,
@@ -5871,7 +6240,7 @@ mod tests {
                             monospace_subtitle: true,
                             meta: Some(tag("Prod", metrics).into_any_element()),
                             actions: None,
-                            reveal_actions: false,
+                            reveal_actions: None,
                         },
                         ControlState::Resting,
                         metrics,
