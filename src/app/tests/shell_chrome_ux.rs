@@ -199,7 +199,7 @@ fn assert_hosts_page_fits(view: &Entity<ShelluneView>, cx: &mut VisualTestContex
     assert_inside_horizontally(title, card, &format!("{what}: header.title"));
     assert_apart(
         cx,
-        &["header.title", "header.count", "header.live"],
+        &["header.title", "header.count"],
         &format!("{what}: heading"),
     );
 }
@@ -338,6 +338,7 @@ async fn home_preserves_the_visible_host_across_views_and_reveals_the_enter_targ
     seed_many(&store, 120);
     let (view, cx) = hosts_view_at(cx, store, design_window());
     cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    click(cx, "hosts.layout");
     let columns = cx.update(|_, app| view.read(app).hosts_grid_columns().unwrap());
     assert_eq!(columns, 2);
     let right = bounds_of(cx, "hosts.row.1");
@@ -347,12 +348,7 @@ async fn home_preserves_the_visible_host_across_views_and_reveals_the_enter_targ
             <= viewport.right() - crate::app::scrollbar::track_width(Metrics::new(Zoom::Regular))
                 + px(0.5)
     );
-    for action in [
-        "hosts.more.1",
-        "hosts.connect.1",
-        "hosts.protocol.1",
-        "hosts.favorite.1",
-    ] {
+    for action in ["hosts.more.1", "hosts.edit.1", "hosts.favorite.1"] {
         assert_inside_bounds(bounds_of(cx, action), right, action);
     }
     click(cx, "hosts.search");
@@ -433,19 +429,24 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
     dir.store().save(&book).unwrap();
     let (view, cx) = hosts_view_with_trust(cx, &dir);
     cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
+    click(cx, "hosts.layout");
     assert_eq!(
         cx.update(|_, app| view.read(app).hosts_grid_columns()),
         Some(2)
     );
     let ids = cx.update(|_, app| view.read(app).connectable_host_rows());
     hover(cx, "hosts.search");
-    // R3 calm cards: permanent Edit/Duplicate/Delete buttons are removed at rest;
-    // Connect/Switch, Star, and More stay cleanly available without starting a session.
+    // A calm card hides its commands until it matters, and leaves the rarer ones to its
+    // menu altogether.
+    for hidden in [
+        "hosts.actions.0.hidden",
+        "hosts.connection.actions.0.hidden",
+    ] {
+        assert!(cx.debug_bounds(hidden).is_some(), "{hidden}");
+    }
     for removed in [
-        "hosts.edit.0",
         "hosts.duplicate.0",
         "hosts.delete.0",
-        "hosts.connection.edit.0",
         "hosts.connection.duplicate.0",
         "hosts.connection.delete.0",
     ] {
@@ -455,7 +456,7 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
         );
     }
     for key in [
-        "hosts.connect.0",
+        "hosts.edit.0",
         "hosts.favorite.0",
         "hosts.more.0",
         "hosts.connection.more.0",
@@ -490,7 +491,7 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
         Some(telnet_id)
     );
     click(cx, "hosts.confirm.cancel");
-    click(cx, "hosts.row.0");
+    cx.update(|_, app| view.update(app, |view, cx| view.point_at_host(ids[0].1, cx)));
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     cx.update(|_, app| {
@@ -499,9 +500,10 @@ async fn host_card_shortcuts_are_always_available_without_starting_a_session(
         assert_eq!(view.hosts_cursor(), Some(ids[1].1));
         assert!(view.open_tabs().is_empty());
     });
-    for tool in ["hosts.connect.1", "hosts.favorite.1", "hosts.more.1"] {
-        assert!(cx.debug_bounds(tool).is_some(), "{tool} on keyboard focus");
-    }
+    assert!(
+        cx.debug_bounds("hosts.actions.1.shown").is_some(),
+        "the commands show on keyboard focus"
+    );
     click(cx, "hosts.more.0");
     click(cx, "host.menu.edit");
     assert_eq!(
@@ -619,7 +621,7 @@ async fn host_rows_keep_their_columns_and_manage_records_through_more(cx: &mut T
             let what = format!("host columns {window:?} {locale:?} {appearance:?}");
             let actions = [
                 "hosts.identity.0",
-                "hosts.connect.0",
+                "hosts.edit.0",
                 "hosts.favorite.0",
                 "hosts.more.0",
             ];
@@ -631,22 +633,16 @@ async fn host_rows_keep_their_columns_and_manage_records_through_more(cx: &mut T
             hover(cx, "hosts.identity.0");
             assert_eq!(bounds_of(cx, "hosts.identity.0"), before, "{what}");
             if window == design_window() {
-                let group = bounds_of(cx, "hosts.column.group");
-                let time = bounds_of(cx, "hosts.column.time");
-                for row in ["hosts.tag.0", "hosts.tag.1"] {
-                    assert!(
-                        (bounds_of(cx, row).left() - group.left()).abs() < px(1.5),
-                        "{what}: {row}"
-                    );
-                }
-                for row in ["hosts.last.0", "hosts.last.1"] {
-                    let row_bounds = bounds_of(cx, row);
-                    assert!(
-                        (row_bounds.right() - time.right()).abs() < px(1.5),
-                        "{what}: {row} row={row_bounds:?} time={time:?} group={group:?} tag0={:?}",
-                        bounds_of(cx, "hosts.tag.0"),
-                    );
-                }
+                let tags = ["hosts.tag.0", "hosts.tag.1"].map(|tag| bounds_of(cx, tag));
+                let times = ["hosts.last.0", "hosts.last.1"].map(|time| bounds_of(cx, time));
+                assert!(
+                    (tags[0].left() - tags[1].left()).abs() < px(1.5),
+                    "{what}: the groups share an edge: {tags:?}"
+                );
+                assert!(
+                    (times[0].right() - times[1].right()).abs() < px(1.5),
+                    "{what}: the times share an edge: {times:?}"
+                );
             }
         }
     }
@@ -668,7 +664,7 @@ async fn host_primary_action_resumes_the_chosen_session_without_reconnecting(
     let first = live_remote(cx, &view);
     click(cx, "nav.hosts");
     type_into(cx, "hosts.search", "web");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert_eq!(destination_of(&view, cx), Destination::LocalShells);
     assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), vec![first]);
     assert!(cx.update(|window, app| {
@@ -691,7 +687,7 @@ async fn host_primary_action_resumes_the_chosen_session_without_reconnecting(
     let tabs = cx.update(|_, app| view.read(app).open_tabs());
     assert_eq!(tabs.len(), 2);
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert!(cx.debug_bounds("hosts.session.new").is_some());
     assert_apart(
         cx,
@@ -702,7 +698,7 @@ async fn host_primary_action_resumes_the_chosen_session_without_reconnecting(
     cx.run_until_parked();
     assert!(cx.debug_bounds("hosts.session.new").is_none());
     assert_eq!(destination_of(&view, cx), Destination::Hosts);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     assert_eq!(destination_of(&view, cx), Destination::LocalShells);
@@ -716,7 +712,7 @@ async fn host_primary_action_resumes_the_chosen_session_without_reconnecting(
             .is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
     }));
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     click(cx, "hosts.session.0");
     assert_eq!(
         cx.update(|_, app| view.read(app).active_session()),
@@ -756,7 +752,7 @@ async fn host_edited_while_connected_only_resumes_the_new_endpoint(cx: &mut Test
     cx.run_until_parked();
     assert!(cx.debug_bounds("hosts.list.0").is_some());
     click(cx, "hosts.filter.clear");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert_eq!(
         cx.update(|_, app| view.read(app).remote_state().unwrap().host().target()),
         "deploy@10.0.0.8:22",
@@ -772,7 +768,7 @@ async fn host_edited_while_connected_only_resumes_the_new_endpoint(cx: &mut Test
     let new = cx.update(|_, app| view.read(app).active_session().unwrap());
     assert_ne!(old, new);
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert!(cx.debug_bounds("hosts.session.new").is_none());
     assert_eq!(destination_of(&view, cx), Destination::LocalShells);
     assert_eq!(
@@ -834,7 +830,7 @@ async fn switching_hosts_requires_the_original_ssh_route_even_after_opening_the_
     let first = dial(cx);
     let second = dial(cx);
     assert!(is_open(cx));
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert!(cx.debug_bounds("hosts.session.1").is_some());
     host.set_jumps([b.id()]);
     reload(cx, &host);
@@ -847,7 +843,7 @@ async fn switching_hosts_requires_the_original_ssh_route_even_after_opening_the_
     );
     let third = dial(cx);
     assert!(is_open(cx));
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert_eq!(destination_of(&view, cx), Destination::LocalShells);
     assert_eq!(
         cx.update(|_, app| view.read(app).active_session()),
@@ -928,7 +924,7 @@ async fn rdp_resume_and_status_bar_follow_the_submitted_account_and_domain(
         };
         assert_eq!(saved.user(), Some(if save { "bob" } else { "alice" }));
         if save {
-            click(vcx, "hosts.connection.connect.0");
+            click(vcx, "hosts.connection.0");
             assert_eq!(destination_of(&view, vcx), Destination::LocalShells);
             assert_eq!(
                 vcx.update(|_, app| view.read(app).active_session()),
@@ -1043,7 +1039,7 @@ async fn telnet_resumes_only_the_route_that_opened_the_channel(cx: &mut TestAppC
     );
     let original = format!("{} → {endpoint}", a.target());
     assert!(open(cx));
-    click(cx, "hosts.connection.connect.0");
+    click(cx, "hosts.connection.0");
     assert!(cx.debug_bounds("hosts.session.1").is_some());
     config.set_jumps([b.id()]);
     reload(cx, &config, &a);
@@ -1080,7 +1076,7 @@ async fn telnet_resumes_only_the_route_that_opened_the_channel(cx: &mut TestAppC
     config.set_jumps([a.id()]);
     reload(cx, &config, &a);
     assert!(open(cx));
-    click(cx, "hosts.connection.connect.0");
+    click(cx, "hosts.connection.0");
     assert!(cx.debug_bounds("hosts.session.1").is_some());
     assert!(cx.debug_bounds("hosts.session.2").is_none());
     click(cx, "hosts.session.0");
@@ -1312,7 +1308,14 @@ async fn proxy_commands_with_the_same_endpoint_have_separate_log_histories(
         redraw(cx);
         crate::app::components::take_shown_tooltip().unwrap()
     };
-    let mut expected = targets.clone().map(|target| format!("app\n{target}"));
+    // The full route comes first; what a press does follows it.
+    let mut expected = targets.clone().map(|target| {
+        format!(
+            "app\n{target}\n{}\n{}",
+            copy::redesign_ux::redesign_ux_for(Locale::English).host_ask_when_connecting,
+            copy::ENGLISH_UX.hosts_connect_hint
+        )
+    });
     expected.sort();
     for (grid, selectors) in [
         (false, ["hosts.identity.0", "hosts.identity.1"]),
@@ -1962,8 +1965,11 @@ fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
     });
     redraw(vcx);
     let floor = px(theme::HIT_TARGET);
+    // The page starts as rows; the card view is the switch's.
+    click(vcx, "hosts.layout");
+    redraw(vcx);
     for selector in [
-        "hosts.connect.0",
+        "hosts.edit.0",
         "hosts.favorite.0",
         "hosts.more.0",
         "hosts.tree.0.toggle",
@@ -1988,7 +1994,7 @@ fn t1_theme_presets_linked_terminal_fallback_and_compact_hit_targets(
         list_star_bounds.origin, grid_star_bounds.origin,
         "hosts.favorite.0 bounds must reflect freshly rendered List view"
     );
-    for selector in ["hosts.favorite.0", "hosts.more.0", "hosts.connect.0"] {
+    for selector in ["hosts.favorite.0", "hosts.more.0", "hosts.edit.0"] {
         let bounds = bounds_of(vcx, selector);
         assert!(
             bounds.size.height >= floor && bounds.size.width >= floor,
@@ -2231,6 +2237,7 @@ async fn t3_welcome_quick_connect_all_protocol_tag_chips_and_native_pickers(
     // 4. Verify all-protocol tags persisted, exposed by HostBook::tags(), and shown on Home RDP card!
     let tags = vcx.update(|_, app| view.read(app).book().tags());
     assert_eq!(tags, vec!["prod".to_owned(), "win".to_owned()]);
+    click(vcx, "hosts.layout");
     assert!(
         vcx.debug_bounds("hosts.connection.host_tag.0.0").is_some(),
         "RDP Home card must render its saved tags"

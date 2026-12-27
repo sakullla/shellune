@@ -1141,37 +1141,6 @@ pub fn compact_button(label: impl Into<SharedString>, variant: Variant, metrics:
     button_sized(label, variant, ButtonSize::Compact, metrics)
 }
 
-/// A row's primary action remains discoverable at rest. Pointer hover,
-/// keyboard selection and an open session give it a stronger affordance.
-pub fn row_action_button(
-    label: impl Into<SharedString>,
-    emphasized: bool,
-    metrics: Metrics,
-) -> Div {
-    let soft = ControlFace::new(
-        Some(palette::ACCENT_TINT),
-        Some(palette::ACCENT_TINT),
-        palette::ACCENT_ON_TINT,
-    );
-    let solid = button_face(Variant::Primary, ControlState::Resting);
-    if emphasized {
-        return button_frame(ButtonSize::Compact, soft, metrics)
-            .cursor_pointer()
-            .child(label.into())
-            .hover(hover_style(solid));
-    }
-    button_frame(
-        ButtonSize::Compact,
-        button_face(Variant::Ghost, ControlState::Resting),
-        metrics,
-    )
-    .cursor_pointer()
-    .text_color(theme::swatch(palette::ACCENT))
-    .child(label.into())
-    .group_hover(ROW_GROUP, hover_style(soft))
-    .hover(hover_style(solid))
-}
-
 /// A square button that holds a short glyph such as "A+" or "×".
 pub fn icon_button(glyph: impl Into<SharedString>, metrics: Metrics) -> Div {
     let size = metrics.hit_target();

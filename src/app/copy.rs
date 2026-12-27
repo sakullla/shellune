@@ -3459,7 +3459,7 @@ pub struct UxStrings {
     pub snippet_problem_unknown: &'static str,
     /// Heading of the group column on a wide window
     pub hosts_groups_title: &'static str,
-    /// Hover on a host row's connect button: the faster way in
+    /// Hover on a host row: what a press does, and how to pick instead
     pub hosts_connect_hint: &'static str,
     /// Example a host form's empty group field shows
     pub host_example_group: &'static str,
@@ -3890,8 +3890,6 @@ pub struct UxStrings {
     pub home_quick_enter: &'static str,
     /// Tooltip of the keycap on the search's first match: what Enter does there
     pub home_enter_first_hint: &'static str,
-    /// The heading over the starting points a small book offers under its list.
-    pub home_more_ways: &'static str,
     /// What an import from the SSH config does, under its tile.
     pub home_more_import_hint: &'static str,
     /// What a restore does, under its tile.
@@ -4701,7 +4699,6 @@ impl UxStrings {
             self.home_quick_temporary_hint,
             self.home_quick_enter,
             self.home_enter_first_hint,
-            self.home_more_ways,
             self.home_more_import_hint,
             self.home_more_restore_hint,
             self.home_more_quick,
@@ -5165,7 +5162,7 @@ included",
     snippet_problem_body_long: "The command body is limited to {max} characters.",
     snippet_problem_unknown: "That command is no longer in the library; reopen the list.",
     hosts_groups_title: "Groups",
-    hosts_connect_hint: "Connect (or double-click the row)",
+    hosts_connect_hint: "Click to connect · Shift-click to select",
     host_example_group: "Production/Web",
     copy_click_hint: "Click to copy",
     toast_copied: "Copied",
@@ -5380,7 +5377,6 @@ included",
     home_quick_temporary_hint: "Not saved · opens the sign-in",
     home_quick_enter: "Enter",
     home_enter_first_hint: "Enter connects to this host · ↑↓ to choose another",
-    home_more_ways: "More ways to start",
     home_more_import_hint: "Read ~/.ssh/config",
     home_more_restore_hint: "Hosts, keys and settings",
     home_more_quick: "Quick connect",
@@ -5839,7 +5835,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     snippet_problem_body_long: "命令正文最多 {max} 个字符。",
     snippet_problem_unknown: "这条命令已不在库中，请重新打开列表。",
     hosts_groups_title: "分组",
-    hosts_connect_hint: "连接（也可以双击这一行）",
+    hosts_connect_hint: "单击连接 · 按住 Shift 单击可选择",
     host_example_group: "生产/Web",
     copy_click_hint: "点击复制",
     toast_copied: "已复制",
@@ -6054,7 +6050,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     home_quick_temporary_hint: "不保存 · 打开登录",
     home_quick_enter: "回车",
     home_enter_first_hint: "按回车连接这台主机 · ↑↓ 选择其他主机",
-    home_more_ways: "更多开始方式",
     home_more_import_hint: "导入 ~/.ssh/config 中的主机",
     home_more_restore_hint: "从备份文件恢复主机、密钥和设置",
     home_more_quick: "快速连接",
@@ -7107,9 +7102,6 @@ import_strings! {
     /// Why the chip is shown
     credential_missing_tip: "Passwords are never imported. Type one on the first connection, or bind a vault password in the host's form.",
         "密码不会导入。首次连接时输入，或在主机表单中绑定保险库密码。";
-    /// Why the host list marks a saved connection "Credential missing"
-    host_credential_missing_tip: "No password or key is saved for this connection. You will be asked for a password when connecting, or add a credential in its form.",
-        "该连接未保存密码或密钥。连接时需要输入密码，或在其表单中补充凭据。";
     /// The source held a password for the session that was left behind
     credential_dropped: "The source saved a password for this session; it was not imported.",
         "来源为该会话保存了密码，未导入。";
@@ -11216,7 +11208,6 @@ shared_strings! {
     side_tab_ai: "AI", "AI 助手";
     /// The side panel's notes tab
     side_tab_notes: "Runbooks", "运维手册";
-    /// Name of the session bar's sidebar toggle when it opens both AI and notes
     /// Side panel drag divider tooltip
     side_panel_divider_hint: "Drag to resize · Double-click to reset", "拖拽调整宽度 · 双击重置";
     /// Tooltip hint on a safe Markdown link

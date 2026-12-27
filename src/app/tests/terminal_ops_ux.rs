@@ -1250,7 +1250,7 @@ fn snippet_segmented_send_stops_on_pending_tab_switch_pending_split_and_ai_setti
 
     // Connect srv-live into tab 1 (tab 0 is the restored pending remote tab).
     click(vcx, "nav.hosts");
-    click(vcx, "hosts.connect.0");
+    click(vcx, "hosts.row.0");
     vcx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(

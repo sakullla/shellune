@@ -184,7 +184,7 @@ pub struct Preferences {
     /// and `PlatformData`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workbench_left_mode: Option<String>,
-    /// How the hosts page lays out its records: `grid` or `list`. Absent means grid.
+    /// How the hosts page lays out its records: `list` or `grid`. Absent means list.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_layout: Option<String>,
     /// Terminal font size in points.

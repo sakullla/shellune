@@ -1875,6 +1875,23 @@ fn show_connections_as_rows(
     Ok(())
 }
 
+fn show_hosts_as_cards(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.set_host_layout(crate::app::view::home::HostLayout::Grid, cx);
+    Ok(())
+}
+
+fn hosts_as_cards_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    home_hosts_ready(view, cx)?;
+    if view.hosts_grid_columns().is_none() {
+        return Err("the saved hosts have not switched to cards".into());
+    }
+    Ok(())
+}
+
 fn connections_as_rows_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     connections_listed_ready(view, cx)?;
     if view.hosts_grid_columns().is_some() {
@@ -5395,7 +5412,7 @@ pub const SCENARIOS: &[Scenario] = &[
         category: Category::Home,
         fixture: "an empty data directory",
         evidence: "shows the empty home page: the sidebar, the toolbar with its one search and the \
-                   welcome in the list's place with its four ways to start; says nothing about a \
+                   welcome in the list's place with its other ways to start; says nothing about a \
                    host list with items",
         start: || page(Destination::Hosts),
         prepare: nothing,
@@ -5409,14 +5426,27 @@ pub const SCENARIOS: &[Scenario] = &[
         fixture: "24 saved hosts in nested groups and without one, five of them with a connection \
                   history stamped relative to the run and three marked as favourites, seeded on \
                   disk before the view starts",
-        evidence: "shows the sidebar with its places and the group tree, the toolbar with the \
-                   title, count, search, filter, more and new host, and the rows with avatar, \
-                   address, group tag, time and state; the history was written, not earned, so \
+        evidence: "shows the sidebar with its places and the group tree, the toolbar with \
+                   search, filter, layout, more and new host, and the borderless rows with avatar, \
+                   name, address, group and time; the history was written, not earned, so \
                    no host was ever connected",
         start: || page(Destination::Hosts),
         prepare: seed_home,
         install: no_state,
         ready: home_hosts_ready,
+    },
+    Scenario {
+        id: "home-cards",
+        title: "首页 · 24 台主机的卡片视图",
+        category: Category::Home,
+        fixture: "the same 24 hosts and history, with the card view chosen",
+        evidence: "shows the optional card view with name, address, group, tags and time, and the \
+                   star on favourites; the commands that show under the pointer are not part of \
+                   the frame",
+        start: || page(Destination::Hosts),
+        prepare: seed_home,
+        install: show_hosts_as_cards,
+        ready: hosts_as_cards_ready,
     },
     Scenario {
         id: "home-favorites",

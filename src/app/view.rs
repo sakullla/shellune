@@ -1148,8 +1148,13 @@ pub struct ShelluneView {
     /// Whether the user folded the home sidebar (`Some(true)`) or opened it
     /// (`Some(false)`); until they choose, the window's width decides.
     home_sidebar_fold: Option<bool>,
-    /// How the hosts page lays out its records: cards or dense rows.
+    /// How the hosts page lays out its records: dense rows or cards.
     host_layout: home::HostLayout,
+    /// The commands of the row under the hosts page's cursor, in Tab's order.
+    host_action_focus: [FocusHandle; 3],
+    /// Whether the last press opened a host's row, so the second half of a double press
+    /// is not spent on whatever opened under the pointer.
+    host_press_opened: bool,
     store: HostStore,
     /// What that file really held the last time it was read or written.
     book: HostBook,
@@ -1551,7 +1556,6 @@ pub struct ShelluneView {
     ai_provider_delete: Option<shellune_core::AiProviderId>,
     /// Currently open session right-side context panel (Notes or AI).
     session_side_panel: Option<SessionSidePanel>,
-    last_side_panel: SessionSidePanel,
     /// Device-local loopback MCP Server controller and approval queue (R1, R7, R8, R11).
     mcp: McpController,
     /// Device-local External MCP Client manager for built-in AI Assistant mode (R7, R11).
@@ -4589,7 +4593,9 @@ impl ShelluneView {
             home_more_anchor: std::rc::Rc::default(),
             home_menu: None,
             home_sidebar_fold: None,
-            host_layout: home::HostLayout::Grid,
+            host_layout: home::HostLayout::default(),
+            host_action_focus: std::array::from_fn(|_| cx.focus_handle()),
+            host_press_opened: false,
             store,
             book: HostBook::new(),
             hosts: HostsPanel::new(),
@@ -4813,7 +4819,6 @@ impl ShelluneView {
             next_ai_provider_test_id: 1,
             ai_provider_delete: None,
             session_side_panel: None,
-            last_side_panel: SessionSidePanel::Ai,
             mcp: mcp_controller,
             ext_mcp,
             snippet_focus_pending: None,
@@ -5290,11 +5295,7 @@ impl ShelluneView {
         if let Some(collapsed) = saved.sidebar_collapsed {
             self.home_sidebar_fold = Some(collapsed);
         }
-        match saved.host_layout.as_deref() {
-            Some("list") => self.host_layout = home::HostLayout::List,
-            Some("grid") => self.host_layout = home::HostLayout::Grid,
-            _ => {}
-        }
+        self.host_layout = home::HostLayout::from_preference(saved.host_layout.as_deref());
         if let Some(size) = saved
             .terminal_font_size
             .filter(|size| size.is_finite() && (6.0..=72.0).contains(size))
@@ -5609,7 +5610,6 @@ impl ShelluneView {
         } else {
             "reduced"
         };
-        let expected_host_layout = (self.host_layout == home::HostLayout::List).then_some("list");
         let expected_cursor_style = match self.terminal_cursor_shape {
             shellune_terminal::CursorShape::Beam => "beam",
             shellune_terminal::CursorShape::Underline => "underline",
@@ -5642,7 +5642,8 @@ impl ShelluneView {
             && motion.as_deref() == Some(expected_motion)
             && *sidebar_collapsed == self.home_sidebar_fold
             && *workbench_left_mode == self.workbench_left_mode_pref
-            && host_layout.as_deref() == expected_host_layout
+            // Compared by what it means, so a file that never chose is not rewritten.
+            && home::HostLayout::from_preference(host_layout.as_deref()) == self.host_layout
             && *terminal_font_size == Some(self.workspace.local_font_size())
             && terminal_scheme.as_deref() == Some(self.terminal_scheme.id())
             && *terminal_font_family == self.terminal_font_family
@@ -5738,8 +5739,7 @@ impl ShelluneView {
             ),
             sidebar_collapsed: self.home_sidebar_fold,
             workbench_left_mode: self.workbench_left_mode_pref.clone(),
-            // Cards are the default, so only the dense rows are written down.
-            host_layout: (self.host_layout == home::HostLayout::List).then(|| "list".to_owned()),
+            host_layout: Some(self.host_layout.preference().to_owned()),
             terminal_font_size: Some(self.workspace.local_font_size()),
             terminal_scheme: Some(self.terminal_scheme.id().to_owned()),
             terminal_font_family: self.terminal_font_family.clone(),
@@ -6519,6 +6519,7 @@ impl ShelluneView {
         self.home_shown()
             && !self.hosts_keys_blocked()
             && (self.hosts_search.read(cx).focus_handle().is_focused(window)
+                || self.host_action_focused(window)
                 || self.security_search_focus(cx).is_focused(window)
                 || self.security_list_focused(window)
                 || self.hosts_page_focused(window))
@@ -6567,6 +6568,9 @@ impl ShelluneView {
         if self.hosts_load_blocked() || !self.hosts_page_holds_keys(window, cx) {
             return false;
         }
+        if let Some(spent) = self.host_action_key(event, window, cx) {
+            return spent;
+        }
         let search_focused = self.hosts_search.read(cx).focus_handle().is_focused(window);
         let page_focused = self.hosts_page_focused(window);
         // Shift+Tab from the search or the list goes to the sidebar's groups, where F2
@@ -6582,8 +6586,10 @@ impl ShelluneView {
             && page_focused
             && self.hosts.section() != crate::app::hosts::HomeSection::Vault
         {
-            window.focus(&self.home_filter_focus);
-            cx.notify();
+            if !self.focus_host_actions(window, cx) {
+                window.focus(&self.home_filter_focus);
+                cx.notify();
+            }
             return true;
         }
         if modifiers.number_of_modifiers() != 0 && !secondary && !alt_only && !shift_only {
@@ -6765,6 +6771,8 @@ impl ShelluneView {
                 self.focus_hosts_search(window, cx);
                 true
             }
+            // A key held down is one Enter, not a connection per repeat.
+            "enter" if page_focused && event.is_held => true,
             "enter" if page_focused => {
                 if let Some(id) = self.active_hosts_cursor() {
                     self.open_home_record(id, window, cx);
@@ -22614,9 +22622,6 @@ impl ShelluneView {
             self.markdown_selection.clear();
             self.drop_ai_pickers();
         }
-        if tab != SessionSidePanel::Monitor {
-            self.last_side_panel = tab;
-        }
         let tool = Self::side_panel_to_dock_tool(tab);
         match tool {
             crate::app::workbench::DockTool::Ai
@@ -22673,9 +22678,6 @@ impl ShelluneView {
         }
         self.markdown_selection.clear();
         self.drop_ai_pickers();
-        if to != SessionSidePanel::Monitor {
-            self.last_side_panel = to;
-        }
         self.right_dock.replace_slot(
             Self::side_panel_to_dock_tool(from),
             Self::side_panel_to_dock_tool(to),
@@ -22764,9 +22766,6 @@ impl ShelluneView {
         };
         if !enabled {
             return;
-        }
-        if tab != SessionSidePanel::Monitor {
-            self.last_side_panel = tab;
         }
         self.open_right_dock_tool(Self::side_panel_to_dock_tool(tab), cx);
         self.sync_session_side_panel_from_dock();
@@ -32363,6 +32362,8 @@ impl Render for ShelluneView {
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .key_context("Shellune")
             .track_focus(&self.root_focus)
+            // First, so it reads a press before anything drawn after it does.
+            .child(self.host_press_guard(cx))
             .capture_key_up(cx.listener(Self::confirmation_key_up))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.pointer_input {

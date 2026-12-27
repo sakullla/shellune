@@ -693,7 +693,7 @@ async fn r4_multiformat_preview_image_markdown_json_csv_fallback_and_cancel_on_s
         }) => (*request, local_temp_path.clone()),
         other => panic!("expected slow DownloadToTemp, got {other:?}"),
     };
-    let s2 = live_remote_other(vcx, &view, s1, "hosts.connect.1");
+    let s2 = live_remote_other(vcx, &view, s1, "hosts.row.1");
     assert_ne!(s1, s2);
     assert!(
         remote.cancelled_ops().contains(&slow_req),

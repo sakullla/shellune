@@ -5500,7 +5500,7 @@ async fn connecting_to_a_saved_host_opens_a_form_with_its_saved_key(cx: &mut Tes
     // Saving a host is not connecting to it: no form is open before the click.
     assert!(cx.debug_bounds("remote.panel").is_none());
 
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert!(
         cx.debug_bounds("remote.panel").is_some(),
         "the connection form is opened for the host that was chosen"
@@ -5571,7 +5571,7 @@ async fn remote_connection_masks_password_and_guards_unknown_or_changed_identity
             vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
         );
         let (view, cx) = hosts_view_with_trust(cx, &dir);
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.row.0");
 
         type_into(cx, "remote.password", "hunter2-correct-horse");
         cx.update(|_window, app| {
@@ -5592,7 +5592,7 @@ async fn remote_connection_masks_password_and_guards_unknown_or_changed_identity
         );
         let host = book.hosts()[0].clone();
         let (view, cx) = hosts_view_with_trust(cx, &dir);
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.row.0");
 
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -5632,7 +5632,7 @@ async fn remote_connection_masks_password_and_guards_unknown_or_changed_identity
             vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
         );
         let (view, cx) = hosts_view_with_trust(cx, &dir);
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.row.0");
 
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -5668,7 +5668,7 @@ async fn accepting_an_identity_writes_it_and_rejecting_writes_nothing(cx: &mut T
     );
     let host = book.hosts()[0].clone();
     let (view, cx) = hosts_view_with_trust(cx, &accepted_dir);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.show_trust_prompt(host_prompt(&host, 4), cx);
@@ -5728,7 +5728,7 @@ async fn accepting_an_identity_writes_it_and_rejecting_writes_nothing(cx: &mut T
     );
     let host = book.hosts()[0].clone();
     let (view, cx) = hosts_view_with_trust(cx, &refused_dir);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.show_trust_prompt(host_prompt(&host, 5), cx);
@@ -5773,7 +5773,7 @@ async fn an_identity_accepted_after_the_attempt_ended_stores_nothing(cx: &mut Te
     );
     let host = book.hosts()[0].clone();
     let (view, cx) = hosts_view_with_trust(cx, &dir);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.show_trust_prompt(host_prompt(&host, 9), cx);
@@ -5852,7 +5852,7 @@ async fn a_changed_identity_can_be_forgotten_and_verified_again(cx: &mut TestApp
         .save(&trust)
         .expect("trust saved");
     let (view, cx) = hosts_view_with_trust(cx, &dir);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.fail_remote_for_test(
@@ -5992,7 +5992,7 @@ async fn a_real_ssh_session_opens_a_terminal_that_uses_the_shared_interactions(
     assert_eq!(book.recents().len(), 0);
 
     let (view, cx) = hosts_view_with_trust(cx, &dir);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     type_into(cx, "remote.password", server.password());
     click(cx, "remote.connect");
 
@@ -6300,7 +6300,7 @@ async fn a_pending_connection_keeps_navigation_and_the_other_session_usable(
     // Start a connection that stays pending: the form opens, the attempt reports
     // nothing yet.
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.script_remote_attempt(Vec::new(), cx));
     });
@@ -6536,7 +6536,7 @@ fn connected_remote_tab<'a>(
     cx.simulate_resize(design_window());
     cx.run_until_parked();
 
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     assert_eq!(
         cx.update(|_window, app| view.read(app).remote_state().map(|panel| panel.host().id())),
         Some(host_id),
@@ -7494,7 +7494,7 @@ fn remote_view(cx: &mut TestAppContext) -> (Entity<ShelluneView>, &mut VisualTes
 /// Connects the seeded host through a scripted attempt and returns its session.
 fn live_remote(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> SessionId {
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -7560,7 +7560,7 @@ fn live_remote_second(
     view: &Entity<ShelluneView>,
     known: SessionId,
 ) -> SessionId {
-    live_remote_other(cx, view, known, "hosts.connect.0")
+    live_remote_other(cx, view, known, "hosts.row.0")
 }
 
 fn live_remote_other(
@@ -7570,7 +7570,7 @@ fn live_remote_other(
     selector: &'static str,
 ) -> SessionId {
     click(cx, "nav.hosts");
-    if selector == "hosts.connect.0" {
+    if selector == "hosts.row.0" {
         click(cx, "hosts.more.0");
         click(cx, "host.menu.connect");
     } else {
@@ -10118,7 +10118,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
         type_into(cx, "hosts.field.secret", "s3cret-pass");
         click(cx, "hosts.save");
 
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.row.0");
         let (password, busy) = cx.update(|_window, app| {
             let panel = view
                 .read(app)
@@ -10152,7 +10152,7 @@ async fn host_dialog_remembered_password_vault_lifecycle(cx: &mut TestAppContext
             "nothing typed, nothing remembered"
         );
 
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.row.0");
         let busy = cx.update(|_window, app| {
             view.read(app)
                 .remote_state()
@@ -10886,7 +10886,7 @@ async fn the_startup_command_is_typed_once_the_connection_is_live(cx: &mut TestA
     let mut host = stored_host("web", "10.0.0.5", 22, "deploy", None);
     host.set_startup_command(Some("cd /srv && tmux attach"));
     let (view, cx, _dir) = dialog_view(cx, vec![host]);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -10947,7 +10947,7 @@ async fn local_and_remote_sessions_share_the_workspace(cx: &mut TestAppContext) 
         }),
         shellune_core::PanelSection::Hosts
     );
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -11334,7 +11334,7 @@ async fn two_connection_forms_keep_their_own_secrets(cx: &mut TestAppContext) {
             stored_host("beta", "10.0.0.6", 22, "deploy", None),
         ],
     );
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     type_into(cx, "remote.password", "alpha-secret");
     // The dialog covers the page, so the next host is opened the way the command
     // palette does it.
@@ -11380,7 +11380,7 @@ async fn a_form_refused_before_dial_keeps_its_secret_and_its_failure(cx: &mut Te
     );
 
     // Dialling is refused before an attempt exists. The form already has a session.
-    click(cx, "hosts.connect.1");
+    click(cx, "hosts.row.1");
     assert!(cx.debug_bounds("remote.failure").is_some());
     type_into(cx, "remote.password", "chain-secret");
     // The refused form fills the hosts page, so the next connect button sits under
@@ -12997,7 +12997,7 @@ async fn an_ssh_terminal_logs_what_the_server_sent(cx: &mut TestAppContext) {
     cx.simulate_resize(design_window());
     cx.run_until_parked();
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -13802,7 +13802,7 @@ async fn a_trusted_x11_connection_asks_before_it_dials(cx: &mut TestAppContext) 
     // of it that a small window puts below the fold.
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     let mode = cx.update(|_window, app| {
         view.read(app)
             .remote_state()
@@ -14141,14 +14141,14 @@ async fn workspace_ux_host_filters_keep_group_sort_and_visible_keyboard_target(
             window.focus(&v.hosts_search_focus_for_test(cx));
         })
     });
-    cx.simulate_keystrokes("tab tab enter tab tab right enter tab");
+    cx.simulate_keystrokes("tab tab tab tab tab enter tab tab right enter tab");
     cx.run_until_parked();
     assert!(cx.debug_bounds("hosts.filter.sort").is_some());
     assert!(
         cx.debug_bounds("hosts.filter.clear").is_none(),
         "sorting alone cannot hide records"
     );
-    cx.simulate_keystrokes("tab tab enter right tab left enter tab");
+    cx.simulate_keystrokes("tab tab tab tab tab enter right tab left enter tab");
     cx.run_until_parked();
     let state = |cx: &mut VisualTestContext| {
         cx.update(|_, app| {
@@ -14197,7 +14197,7 @@ async fn workspace_ux_host_filters_keep_group_sort_and_visible_keyboard_target(
     }));
 
     // From the list go back to the funnel and clear an active protocol by keyboard.
-    cx.simulate_keystrokes("tab tab enter right shift-tab enter");
+    cx.simulate_keystrokes("tab tab tab tab tab enter right shift-tab enter");
     cx.run_until_parked();
     assert_eq!(state(cx), restored);
     assert!(cx.update(|w, app| {
@@ -17455,9 +17455,8 @@ async fn quick_connect_splits_user_host_port_on_tab_and_submits_on_enter(cx: &mu
     );
 }
 
-/// The hosts are cards by default: they stand side by side in lines, the arrows move a
-/// card across and a line down, and the layout switch lays them out as rows again and
-/// remembers that choice.
+/// The card view, once chosen: the cards stand side by side in lines, the arrows move a
+/// card across and a line down, and the layout switch lays them out as rows again.
 #[gpui::test]
 async fn the_hosts_are_cards_in_lines_the_arrows_walk_and_the_switch_turns_them_into_rows(
     cx: &mut TestAppContext,
@@ -17479,9 +17478,10 @@ async fn the_hosts_are_cards_in_lines_the_arrows_walk_and_the_switch_turns_them_
     );
     let (view, cx) = hosts_view_with_trust(cx, &dir);
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    click(cx, "hosts.layout");
     let columns = cx
         .update(|_window, app| view.read(app).hosts_grid_columns())
-        .expect("the hosts are cards by default");
+        .expect("the switch lays the hosts out as cards");
     assert!(
         (2..7).contains(&columns),
         "the design window holds a few cards a line: {columns}"
@@ -17548,8 +17548,8 @@ async fn the_hosts_are_cards_in_lines_the_arrows_walk_and_the_switch_turns_them_
     cx.run_until_parked();
     assert_eq!(
         cx.update(|_window, app| view.read(app).current_preferences_for_test().host_layout),
-        None,
-        "cards are the default, so choosing them again writes nothing"
+        Some("grid".to_owned()),
+        "the cards are remembered as a choice"
     );
 }
 
@@ -21975,7 +21975,7 @@ async fn connecting_with_an_application_key_builds_the_attempt_from_the_vault(
     }
 
     // One click dials instead of asking: the form has nothing left to collect.
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.run_until_parked();
     assert!(
         cx.update(|_window, app| {
@@ -24726,7 +24726,7 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
 
     // 5. Waiting on verification & cancel feedback in-place on SSH connection surface:
     cx.update(|_window, app| view.update(app, |v, _cx| v.security_hold_verify_for_test(true)));
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("remote.verifying").is_some(),
@@ -24748,7 +24748,7 @@ async fn connection_dialogs_handle_locked_vault_inline_creation_missing_records_
     // 6. Waiting on verification, duplicate-click guard, cancel in-place on `terminal.failure`, and Unlock/Retry for RDP:
     click(cx, "nav.hosts");
     cx.update(|_window, app| view.update(app, |v, _cx| v.security_hold_verify_for_test(true)));
-    click(cx, "hosts.connection.connect.0");
+    click(cx, "hosts.connection.0");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("session.verifying").is_some(),
@@ -25053,7 +25053,7 @@ async fn vault_warming_epoch_lock_race_and_desktop_every_operation_verification_
         !cx.update(|_window, app| view.read(app).security_locked_for_test()),
         "verification unlocked the lock flag while background file open is still warming"
     );
-    click(cx, "hosts.connection.connect.0");
+    click(cx, "hosts.connection.0");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("session.verifying").is_some(),
@@ -25120,7 +25120,7 @@ async fn vault_warming_epoch_lock_race_and_desktop_every_operation_verification_
         });
     });
     cx.run_until_parked();
-    click(cx, "hosts.connection.connect.0");
+    click(cx, "hosts.connection.0");
     cx.run_until_parked();
     cx.update(|_window, app| view2.update(app, |v, cx| v.security_release_open_for_test(cx)));
     cx.run_until_parked();
@@ -31958,7 +31958,7 @@ async fn remote_auth_challenge_honors_echo_flags_submits_cancels_and_wipes_field
         dialog_view(cx, vec![stored_host("web", "127.0.0.1", 1, "deploy", None)]);
 
     // 1. Submit path: 2 prompts (echo=true unmasked, echo=false masked).
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -32040,7 +32040,7 @@ async fn remote_auth_challenge_honors_echo_flags_submits_cancels_and_wipes_field
 
     // 2. Cancel path: delivers None and clears fields.
     click(cx, "nav.hosts");
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -32092,7 +32092,7 @@ async fn session_bar_reports_agent_forward_ready_and_failed_without_closing_sess
     let (view, cx, _dir) =
         dialog_view(cx, vec![stored_host("web", "127.0.0.1", 1, "deploy", None)]);
 
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     type_into(cx, "remote.password", "hunter2");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -32180,7 +32180,7 @@ async fn auth_challenge_fields_stay_isolated_across_background_events_and_tab_sw
     );
 
     // 1. Start Host A with a 1-prompt masked challenge and type a secret into it.
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -32215,7 +32215,7 @@ async fn auth_challenge_fields_stay_isolated_across_background_events_and_tab_sw
         0,
         "parking Host A must wipe and clear its challenge fields"
     );
-    click(cx, "hosts.connect.1");
+    click(cx, "hosts.row.1");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -32310,7 +32310,7 @@ async fn auth_challenge_fields_stay_isolated_across_background_events_and_tab_sw
 
     // 4. Open Host C waiting on a 1-prompt masked challenge, then switch tabs between C and B.
     click(cx, "remote.hide");
-    click(cx, "hosts.connect.2");
+    click(cx, "hosts.row.2");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -32411,7 +32411,7 @@ async fn cancelling_auth_challenge_after_transport_ended_fails_instead_of_connec
     let (view, cx, _dir) =
         dialog_view(cx, vec![stored_host("web", "127.0.0.1", 1, "deploy", None)]);
 
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -36918,7 +36918,7 @@ fn two_ai_conversations<'a>(
     cx.simulate_resize(design_window());
     cx.run_until_parked();
     let first = live_remote(cx, &view);
-    let second = live_remote_other(cx, &view, first, "hosts.connect.1");
+    let second = live_remote_other(cx, &view, first, "hosts.row.1");
     show_remote_terminal(cx, &view, second);
     cx.update(|_window, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
     cx.run_until_parked();
@@ -39717,7 +39717,7 @@ async fn t4_trust_additional_algorithm_randomart_reconciliation_known_hosts_and_
     let (view, cx) = vault_window(cx, &dir, &secrets);
     click(cx, "nav.hosts");
     cx.simulate_resize(size(px(1280.0), px(840.0)));
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
 
     // 1. AdditionalAlgorithm prompt when server presents a second algorithm (ecdsa-sha2-nistp256).
     let extra_prompt = shellune_ssh::HostKeyPrompt {
@@ -47552,7 +47552,7 @@ fn t9_r5_r6_notes_draft_loss_guard_and_per_session_vars_isolation(cx: &mut TestA
     cx.run_until_parked();
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let session_a = live_remote(cx, &view);
-    let session_b = live_remote_other(cx, &view, session_a, "hosts.connect.1");
+    let session_b = live_remote_other(cx, &view, session_a, "hosts.row.1");
     assert_ne!(session_a, session_b, "two distinct sessions must exist");
 
     // 1. Pre-filled terminal capture draft starts dirty and guards against overwrite.
@@ -48884,7 +48884,7 @@ async fn r12_trusted_x11_reconnect_prompt_and_session_bar_status_transitions(
 
         // A session that forwards: the bar says it is ready, and only then does it say
         // that a remote program can reach this display.
-        click(cx, "hosts.connect.0");
+        click(cx, "hosts.row.0");
         type_into(cx, "remote.password", "hunter2");
         cx.update(|_window, app| {
             view.update(app, |view, cx| {
@@ -50470,6 +50470,7 @@ mod connection_ux;
 mod file_search;
 mod forward_queue;
 mod foundation_ux;
+mod home_list_ux;
 mod host_dialog_ux;
 mod inline_ai_ux;
 mod markdown_ux;

@@ -29,8 +29,8 @@ fn connect_host_index(
 ) -> SessionId {
     click(cx, "nav.hosts");
     let selector = match index {
-        0 => "hosts.connect.0",
-        1 => "hosts.connect.1",
+        0 => "hosts.row.0",
+        1 => "hosts.row.1",
         _ => panic!("unsupported host index {index}"),
     };
     click(cx, selector);

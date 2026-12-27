@@ -1,6 +1,9 @@
 //! The same identity, status and actions for every saved protocol.
 use super::*;
 
+/// The line height of a record's name and address, relative to their text.
+const ROW_LINE_HEIGHT: f32 = 1.3;
+
 /// The two lines of a row: the name with what is said beside it, and the address, each
 /// ending in an ellipsis where the row is too narrow.
 fn row_text(
@@ -16,6 +19,8 @@ fn row_text(
         .flex_col()
         .flex_1()
         .min_w(metrics.scale(ROW_TEXT_MIN_WIDTH))
+        // The two lines of one record sit closer to each other than to the next record's.
+        .line_height(gpui::relative(ROW_LINE_HEIGHT))
         .gap(metrics.space(spacing::HALF))
         .child(
             div()
@@ -141,78 +146,136 @@ fn row_meta(
         })
 }
 
-/// Reserve one action column for every row, including resting rows. The
-/// Enter hint occupies the name column so it cannot move group and time.
-fn row_facts_and_actions(meta: Div, connect: Stateful<Div>, metrics: Metrics) -> Div {
+/// A row's commands, in the order Tab walks them.
+#[derive(Clone, Copy)]
+enum RowAction {
+    Favorite,
+    Edit,
+    More,
+}
+
+/// One command of a row, as a square button.
+///
+/// Only the row under the keyboard cursor gives its buttons a place in the focus order
+/// (see [`ShelluneView::host_action_key`]), so a list of any length has three stops.
+/// A press with the pointer leaves the keys with the list.
+fn row_command(
+    host: &SnapshotRow,
+    action: RowAction,
+    prefix: &'static str,
+    weak: &WeakEntity<ShelluneView>,
+    metrics: Metrics,
+) -> Stateful<Div> {
+    let ux = copy::ux();
+    let id = host.id;
+    let (name, tip) = match action {
+        RowAction::Favorite if host.favorite => ("favorite", ux.favorite_remove),
+        RowAction::Favorite => ("favorite", ux.favorite_add),
+        RowAction::Edit => ("edit", copy::Locale::current().strings().host_edit),
+        RowAction::More => ("more", ux.home_card_more),
+    };
+    let selector = format!("{prefix}.{name}.{}", host.number);
+    let button = match action {
+        RowAction::Favorite => favorite_star(host.favorite, metrics),
+        RowAction::Edit => components::icon_only_button(Icon::Pencil, metrics),
+        RowAction::More => components::icon_only_button(Icon::More, metrics),
+    }
+    .size(metrics.hit_target())
+    .id(SharedString::from(selector.clone()))
+    .debug_selector(move || selector.clone())
+    .tooltip(components::tooltip(tip));
+    let button = match &host.action_focus {
+        Some(stops) => components::tab_button(button).track_focus(&stops[action as usize]),
+        None => button,
+    };
+    let pressed = weak.clone();
+    let run = weak.clone();
+    button
+        .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
+            window.prevent_default();
+            let _ = pressed.update(cx, |view, cx| {
+                window.focus(&view.destination_focus(view.workspace.destination()).clone());
+                // The menu opens on the press, under the pointer, as every menu does.
+                if matches!(action, RowAction::More) {
+                    cx.stop_propagation();
+                    view.open_host_menu_at(id, event.position, window, cx);
+                }
+            });
+        })
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            let _ = run.update(cx, |view, cx| match action {
+                RowAction::Favorite => view.toggle_favorite(id, cx),
+                RowAction::Edit => view.edit_saved_connection(id, cx),
+                RowAction::More if event.is_keyboard() => {
+                    view.open_host_menu_at(id, event.position(), window, cx);
+                }
+                RowAction::More => {}
+            });
+        })
+}
+
+/// A row's commands under the one rule for hiding them. A favourite's star is a state as
+/// well as a command, so it stays in view, in the place the hidden star would take.
+///
+/// A press in the gap between two of them is spent here rather than opening the host.
+fn row_actions(
+    host: &SnapshotRow,
+    prefix: &'static str,
+    weak: &WeakEntity<ShelluneView>,
+    metrics: Metrics,
+) -> Stateful<Div> {
+    let number = host.number;
+    let gap = metrics.space(spacing::HALF);
+    let command = |action| row_command(host, action, prefix, weak, metrics);
+    let quiet = div()
+        .flex()
+        .items_center()
+        .gap(gap)
+        .when(!host.favorite, |quiet| {
+            quiet.child(command(RowAction::Favorite))
+        })
+        .child(command(RowAction::Edit))
+        .child(command(RowAction::More));
     div()
+        .id(SharedString::from(format!("{prefix}.commands.{number}")))
         .flex()
         .flex_none()
         .items_center()
-        .gap(metrics.space(spacing::TIGHT))
-        .child(meta)
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .w(metrics.scale(ROW_ACTION_WIDTH))
-                .child(connect),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_action(
-    id: HostId,
-    selector: String,
-    open: bool,
-    emphasized: bool,
-    card: bool,
-    weak: &WeakEntity<ShelluneView>,
-    metrics: Metrics,
-    strings: &'static Strings,
-) -> Stateful<Div> {
-    let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
-    let (label, tip) = if open {
-        (labels.host_switch, labels.host_switch)
-    } else {
-        (strings.remote_connect, copy::ux().hosts_connect_hint)
-    };
-    let view = weak.clone();
-    components::row_action_button(label, open || emphasized, metrics)
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .when(card, |btn| {
-            btn.h(metrics.hit_target())
-                .px(metrics.space(spacing::TIGHT))
-        })
-        .tooltip(components::tooltip(tip))
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            let _ = view.update(cx, |view, cx| view.open_home_record(id, window, cx));
-        })
-}
-
-/// The entry to every command a saved record offers (Edit, Duplicate, Delete, etc.).
-fn record_more_button(
-    selector: String,
-    id: HostId,
-    weak: &WeakEntity<ShelluneView>,
-    metrics: Metrics,
-) -> Stateful<Div> {
-    let open = weak.clone();
-    components::icon_only_button(Icon::More, metrics)
-        .size(metrics.hit_target())
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(move || selector.clone())
-        .tooltip(components::tooltip(copy::ux().home_card_more))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            move |event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let _ = open.update(cx, |view, cx| {
-                    view.open_host_menu_at(id, event.position, window, cx);
-                });
+        .gap(gap)
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .when(host.favorite, |row| row.child(command(RowAction::Favorite)))
+        .child(components::RevealedActions::new(
+            format!("{prefix}.actions.{number}"),
+            components::ROW_GROUP,
+            components::Attention {
+                selected: host.selected,
+                cursor: host.cursor || host.enter,
+                menu_open: host.menu_open,
             },
-        )
+            quiet,
+        ))
+}
+
+/// What pointing at a row says: who it is in full, whether it will ask for a password,
+/// and what a press does.
+fn row_tooltip(host: &SnapshotRow) -> String {
+    let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
+    let mut lines = vec![host.name.to_string(), host.target.to_string()];
+    if host.ask_on_connect {
+        lines.push(labels.host_ask_when_connecting.to_owned());
+    }
+    lines.push(
+        if host.selecting {
+            labels.host_press_selects
+        } else if host.open {
+            labels.host_press_switches
+        } else {
+            copy::ux().hosts_connect_hint
+        }
+        .to_owned(),
+    );
+    lines.join("\n")
 }
 
 /// One host inside the list: who it is, what it dials, its group, when it was reached,
@@ -226,7 +289,6 @@ pub(super) fn saved_record(
     query: &str,
     card: bool,
     metrics: Metrics,
-    strings: &'static Strings,
     ux: &'static UxStrings,
 ) -> Stateful<Div> {
     let number = host.number;
@@ -268,62 +330,54 @@ pub(super) fn saved_record(
             avatar.group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(0.0))
         })
         .child(
+            // The whole tile selects, not only the box drawn in it: a press on its edge
+            // would otherwise connect.
             div()
+                .id(SharedString::from(format!("{prefix}.select.{number}")))
+                .debug_selector(move || format!("{prefix}.select.{number}"))
                 .absolute()
                 .inset_0()
                 .flex()
                 .items_center()
                 .justify_center()
+                .cursor_pointer()
+                .tooltip(components::tooltip(ux.hosts_select_start))
+                .on_click(move |_event, _window, cx| {
+                    cx.stop_propagation();
+                    let _ = pick.update(cx, |view, cx| view.toggle_host_selection(id, cx));
+                })
                 .child(
-                    components::checkbox_target(selected, metrics)
-                        .when(!picking, |boxed| {
-                            boxed
-                                .opacity(0.0)
-                                .group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(1.0))
-                        })
-                        .id(SharedString::from(format!("{prefix}.select.{number}")))
-                        .debug_selector(move || format!("{prefix}.select.{number}"))
-                        .tooltip(components::tooltip(ux.hosts_select_start))
-                        .on_click(move |_event, _window, cx| {
-                            cx.stop_propagation();
-                            let _ = pick.update(cx, |view, cx| view.toggle_host_selection(id, cx));
-                        }),
+                    components::checkbox_target(selected, metrics).when(!picking, |boxed| {
+                        boxed
+                            .opacity(0.0)
+                            .group_hover(AVATAR_SELECT_GROUP, |style| style.opacity(1.0))
+                    }),
                 ),
         );
-    // Beside the name a card carries only what belongs to the name: a live session's
-    // pill. The protocol tag was always "SSH" on a card, and the warnings pushed the
-    // name out of its own row, so a card said what was missing and never who it was.
-    // On a card the warnings sit at its foot as compact badges instead.
+    // Beside the name stands only what changes what a press does: a live session on a
+    // card, the protocol when it is not SSH, and a reference that is broken.
     let beside = if card {
         host.open
             .then(|| card_live_pill(number, prefix, metrics, ux).into_any_element())
     } else {
-        Some(
+        let marks = [
+            protocol_mark(host, prefix, query, metrics),
+            authentication_warnings(host, prefix, false, metrics),
+        ];
+        marks.iter().any(Option::is_some).then(|| {
             div()
                 .flex()
                 .items_center()
                 .min_w_0()
-                .gap(metrics.space(spacing::HALF))
-                .child(protocol_mark(host, prefix, query, metrics))
-                .children(authentication_warnings(host, prefix, false, metrics))
-                .into_any_element(),
-        )
+                .gap(metrics.space(spacing::NARROW))
+                .children(marks.into_iter().flatten())
+                .into_any_element()
+        })
     };
     let last = host
         .last
         .clone()
         .map(|last| (last, host.last_exact.clone().unwrap_or_default()));
-
-    let connect_button = record_action(
-        id,
-        format!("{prefix}.connect.{number}"),
-        host.open,
-        cursor || host.enter,
-        card,
-        weak,
-        metrics,
-        strings,
-    );
 
     let frame = if card {
         card_frame(state, selected, host.open, metrics)
@@ -337,20 +391,19 @@ pub(super) fn saved_record(
         .h(row_height)
         .id(SharedString::from(format!("host-record-{id}")))
         .debug_selector(move || format!("{row_selector}.{number}"))
-        // A pressed card sinks a step, so a press is felt before the double press
-        // that connects it lands.
+        // A pressed card sinks a step, so the press is felt before the page changes.
         .when(card, |card| {
             card.active(|style| {
                 style.bg(theme::swatch_over(palette::SURFACE_PRESSED, palette::CARD))
             })
         })
-        // A single press points at the row; a double press opens it; a right press
-        // offers every action on the record.
+        // A press opens the record or, while picking, picks it; a right press offers
+        // every action on it.
         .on_click(move |event, window, cx| {
-            if event.click_count() >= 2 {
-                let _ = open_row.update(cx, |view, cx| view.open_home_record(id, window, cx));
-            } else {
-                let _ = open_row.update(cx, |view, cx| view.point_at_host(id, cx));
+            if let gpui::ClickEvent::Mouse(click) = event {
+                let _ = open_row.update(cx, |view, cx| {
+                    view.press_home_record(id, click, window, cx);
+                });
             }
         })
         .on_mouse_down(
@@ -371,30 +424,20 @@ pub(super) fn saved_record(
     let hint = host
         .enter
         .then(|| enter_keycap(format!("{prefix}.enter.{number}"), metrics, ux));
-    let star = favorite_star(
-        host.favorite,
-        cursor,
-        format!("{prefix}.favorite.{number}"),
-        id,
-        weak,
-        metrics,
-    );
-    let more = record_more_button(format!("{prefix}.more.{number}"), id, weak, metrics);
+    let actions = row_actions(host, prefix, weak, metrics);
     if card {
         return frame
             .child(card_head(
                 leading,
                 text,
                 format!("{prefix}.card.text.{number}"),
-                card_tooltip_if_needed(&host.name, &host.target),
-                star,
-                more,
+                card_tooltip(host),
+                actions,
                 metrics,
             ))
             .child(card_foot(
                 card_facts(host, prefix, last, query, metrics),
                 hint,
-                connect_button,
                 metrics,
             ));
     }
@@ -403,29 +446,21 @@ pub(super) fn saved_record(
         .child(
             text.id(SharedString::from(format!("{prefix}.identity.{number}")))
                 .debug_selector(move || format!("{prefix}.identity.{number}"))
-                .tooltip(components::tooltip(format!(
-                    "{}\n{}",
-                    host.name, host.target
-                ))),
+                .tooltip(components::tooltip(row_tooltip(host))),
         )
         .children(hint)
-        .child(row_facts_and_actions(
-            row_meta(
-                number,
-                prefix,
-                host.show_meta,
-                host.group.clone(),
-                last,
-                host.open,
-                query,
-                metrics,
-                ux,
-            ),
-            connect_button,
+        .child(row_meta(
+            number,
+            prefix,
+            host.show_meta,
+            host.group.clone(),
+            last,
+            host.open,
+            query,
             metrics,
+            ux,
         ))
-        .child(star)
-        .child(more)
+        .child(actions)
 }
 
 /// The frame of one record's card: a white sheet in the light, the panel layer in the
@@ -468,7 +503,7 @@ fn card_frame(state: ControlState, picked: bool, open: bool, metrics: Metrics) -
                     .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::CARD))
                     // The pointer's card takes the accent at its edge: a grid of grey
                     // frames gives the eye nothing to land on, and the one card a
-                    // press or a double press will act on should say so itself.
+                    // press will act on should say so itself.
                     .border_color(theme::faded(theme::swatch(palette::ACCENT), 0.55))
                     // The card under the pointer lifts a little off the page.
                     .elevation(theme::Elevation::Raised)
@@ -476,23 +511,25 @@ fn card_frame(state: ControlState, picked: bool, open: bool, metrics: Metrics) -
         })
 }
 
-/// Routes and domains always get a full tooltip, even on a narrow card.
-fn card_tooltip_if_needed(name: &str, target: &str) -> Option<String> {
-    (name.chars().count() > CARD_TOOLTIP_NAME_CHARS
+/// A card that shows all it has stays unobscured. Routes and domains always get a full
+/// tooltip, even on a narrow card.
+fn card_tooltip(host: &SnapshotRow) -> Option<String> {
+    let target = host.target.as_ref();
+    (host.ask_on_connect
+        || host.name.chars().count() > CARD_TOOLTIP_NAME_CHARS
         || target.contains(['→', '\\'])
         || target.chars().count() > CARD_TOOLTIP_TARGET_CHARS)
-        .then(|| format!("{name}\n{target}"))
+        .then(|| row_tooltip(host))
 }
 
-/// The head of a card: the tile, the name and address, the favourite star and the menu.
+/// The head of a card: the tile, the name and address, and the card's commands.
 /// Hovering keeps every element in place so resting and hovered states read as one object.
 fn card_head(
     leading: impl IntoElement,
     text: Div,
     id: String,
     whole: Option<String>,
-    star: Stateful<Div>,
-    more: Stateful<Div>,
+    actions: Stateful<Div>,
     metrics: Metrics,
 ) -> Div {
     div()
@@ -514,34 +551,11 @@ fn card_head(
                 })
                 .child(text.w_full()),
         )
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::HALF))
-                .child(star)
-                .child(more),
-        )
+        .child(actions)
 }
 
-/// The foot of a card: its facts on the left and its Connect/Switch action on the right
-/// in a non-overlapping layout separated from the head by a quiet hairline. Edit/Duplicate/Delete
-/// stay in the More menu and keyboard shortcuts so resting cards remain calm (R3).
-fn card_foot(
-    facts: Div,
-    hint: Option<Stateful<Div>>,
-    connect: Stateful<Div>,
-    metrics: Metrics,
-) -> Div {
-    let actions = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_end()
-        .gap(metrics.space(spacing::HAIRLINE))
-        .children(hint)
-        .child(connect);
+/// The foot of a card: its quiet facts, and the Enter keycap of a search's first match.
+fn card_foot(facts: Div, hint: Option<Stateful<Div>>, metrics: Metrics) -> Div {
     div()
         .flex()
         .items_center()
@@ -550,7 +564,7 @@ fn card_foot(
         .w_full()
         .min_w_0()
         .child(facts)
-        .child(actions)
+        .children(hint)
 }
 
 /// The live-session pill shown beside a connected record's title on a card.
@@ -583,47 +597,27 @@ fn card_live_pill(
         .child(components::line_text(connected_label))
 }
 
-/// Saved passwords and key files that have gone away need attention. Records
-/// intentionally set to prompt at connection time use the plain key glyph.
-fn protocol_mark(record: &SnapshotRow, prefix: &'static str, query: &str, metrics: Metrics) -> Div {
-    let protocol = record.protocol.label();
+/// The protocol of a record that is not SSH. SSH is what a saved host is unless it says
+/// otherwise, so naming it on every row told nobody anything (R4).
+fn protocol_mark(
+    record: &SnapshotRow,
+    prefix: &'static str,
+    query: &str,
+    metrics: Metrics,
+) -> Option<Div> {
     let number = record.number;
-    let mut mark = div()
-        .debug_selector(move || format!("{prefix}.protocol.{number}"))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::HALF))
-        .text_size(metrics.caption_size())
-        .font_weight(metrics.medium_weight())
-        .text_color(theme::swatch(palette::TEXT_MUTED))
-        .child(home_highlighted_line(SharedString::from(protocol), query));
-    if record.ask_on_connect {
-        let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
-        let words = copy::import_for(copy::Locale::current());
-        let key_tip = format!(
-            "{}\n{}",
-            labels.host_ask_when_connecting, words.host_credential_missing_tip
-        );
-        mark = mark.child(
-            div()
-                .id(SharedString::from(format!(
-                    "{prefix}.credential-missing.{number}"
-                )))
-                .debug_selector(move || format!("{prefix}.credential-missing.{number}"))
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(metrics.scale(TAG_HEIGHT))
-                .tooltip(components::tooltip(key_tip))
-                .child(icons::icon(
-                    Icon::Key,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_MUTED),
-                )),
-        );
-    }
-    mark
+    (record.protocol != ProtocolKind::Ssh).then(|| {
+        div()
+            .debug_selector(move || format!("{prefix}.protocol.{number}"))
+            .flex_none()
+            .text_size(metrics.caption_size())
+            .font_weight(metrics.medium_weight())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .child(home_highlighted_line(
+                SharedString::from(record.protocol.label()),
+                query,
+            ))
+    })
 }
 
 fn authentication_warnings(
@@ -710,7 +704,7 @@ fn card_facts(
         .gap(metrics.space(spacing::NARROW))
         .min_w_0()
         .overflow_hidden()
-        .child(protocol_mark(record, prefix, query, metrics))
+        .children(protocol_mark(record, prefix, query, metrics))
         .children(authentication_warnings(record, prefix, true, metrics))
         .children(group.map(|group| {
             let marks = if query.is_empty() {
@@ -800,35 +794,17 @@ fn enter_keycap(selector: String, metrics: Metrics, ux: &'static UxStrings) -> S
         .child(components::kbd(ux.home_quick_enter, metrics))
 }
 
-/// The favourite mark of a row: a filled star that stays in view on a favourite, an
-/// outline that appears with the pointer or the keyboard cursor on any other (R1).
-///
-/// The press stops at the star, so marking a host never also points at or opens it.
-fn favorite_star(
-    favorite: bool,
-    cursor: bool,
-    selector: String,
-    id: HostId,
-    weak: &WeakEntity<ShelluneView>,
-    metrics: Metrics,
-) -> Stateful<Div> {
-    let ux = copy::ux();
+/// The favourite mark: a filled star on a favourite, an outline on any other (R1).
+fn favorite_star(favorite: bool, metrics: Metrics) -> Div {
     let hover = theme::swatch(palette::SURFACE_HOVER);
-    let toggled = weak.clone();
-    let element_id = SharedString::from(selector.clone());
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .size(metrics.hit_target())
         .rounded(metrics.radius_small())
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .when(!favorite && !cursor, |star| {
-            star.opacity(0.0)
-                .group_hover(components::ROW_GROUP, |style| style.opacity(1.0))
-        })
         .child(icons::icon(
             if favorite {
                 Icon::StarFilled
@@ -842,15 +818,4 @@ fn favorite_star(
                 palette::TEXT_SECONDARY
             }),
         ))
-        .id(element_id)
-        .debug_selector(move || selector.clone())
-        .tooltip(components::tooltip(if favorite {
-            ux.favorite_remove
-        } else {
-            ux.favorite_add
-        }))
-        .on_click(move |_event, _window, cx| {
-            cx.stop_propagation();
-            let _ = toggled.update(cx, |view, cx| view.toggle_favorite(id, cx));
-        })
 }

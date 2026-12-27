@@ -6,12 +6,11 @@ use super::Locale;
 locale_table! {
     /// Strings of the shared redesign primitives.
     RedesignUxStrings, ENGLISH_REDESIGN_UX, CHINESE_REDESIGN_UX {
-        /// Compact host list headings and actions.
+        /// Compact host list hints and the session picker.
         command_palette: "Command palette", "命令面板";
-        host_ask_when_connecting: "Ask on connect", "连接时验证";
-        host_filter: "Filter", "筛选";
-        host_last_column: "Last used", "最近使用";
-        host_switch: "Switch", "切回会话";
+        host_ask_when_connecting: "Asks for a password on connect", "连接时需要输入密码";
+        host_press_switches: "Click to return to the open session", "单击切回已打开的会话";
+        host_press_selects: "Click to select or deselect", "单击选择或取消选择";
         host_sessions: "Choose a session", "选择要切回的会话";
         host_route_changed: "The saved connection changed. Check the destination and try again.", "连接信息已更改，请核对目标后重试。";
         host_session_gone: "This session has ended. Choose another session.", "该会话已结束，请重新选择。";

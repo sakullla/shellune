@@ -343,7 +343,7 @@ fn connect_scripted_at(
     prompt: &[u8],
 ) -> Entity<TerminalPane> {
     go(cx, GoToHosts);
-    let selector: &'static str = Box::leak(format!("hosts.connect.{index}").into_boxed_str());
+    let selector: &'static str = Box::leak(format!("hosts.row.{index}").into_boxed_str());
     click(cx, selector);
     cx.update(|_window, app| {
         view.update(app, |view, cx| {

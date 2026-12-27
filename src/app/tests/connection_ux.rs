@@ -24,7 +24,7 @@ async fn identity_review_expires_on_a_new_prompt_and_preserves_trust_on_write_fa
     let store = TrustStore::at(dir.path());
     store.save(&trust).unwrap();
     let (view, cx) = hosts_view_with_trust(cx, &dir);
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     let replace_prompt = |cx: &mut VisualTestContext, byte| {
         cx.update(|_, app| {
             view.update(app, |view, cx| {
@@ -95,7 +95,7 @@ async fn remote_challenge_reveals_each_prompt_and_keeps_the_footer_in_place(
         cx,
         vec![stored_host("web", "192.0.2.21", 22, "deploy", None)],
     );
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     cx.update(|_, app| {
         view.update(app, |view, cx| {
             view.script_remote_attempt(
@@ -187,7 +187,7 @@ async fn remote_keyboard_walk_includes_credentials_disclosure_and_actions(cx: &m
         cx,
         vec![stored_host("web", "192.0.2.21", 22, "deploy", None)],
     );
-    click(cx, "hosts.connect.0");
+    click(cx, "hosts.row.0");
     click(cx, "remote.method.key-passphrase");
     let check = |cx: &mut VisualTestContext, selector: &'static str| {
         let row = cx.debug_bounds(selector).unwrap();
