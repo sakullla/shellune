@@ -11217,7 +11217,6 @@ shared_strings! {
     /// The side panel's notes tab
     side_tab_notes: "Runbooks", "运维手册";
     /// Name of the session bar's sidebar toggle when it opens both AI and notes
-    side_panel_ai_and_notes: "AI assistant and notes", "AI 助手与笔记";
     /// Side panel drag divider tooltip
     side_panel_divider_hint: "Drag to resize · Double-click to reset", "拖拽调整宽度 · 双击重置";
     /// Tooltip hint on a safe Markdown link

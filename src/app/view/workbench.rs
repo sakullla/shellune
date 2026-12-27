@@ -23,8 +23,6 @@ use crate::app::workbench::{
     WorkbenchLeftState, WorkbenchRegion, step_workbench_region,
 };
 
-/// Unit scale constant for computing the active metrics scale factor.
-const SCALE_UNIT: f32 = 1.0;
 /// Subtle border opacity separating the left workbench sidebar from the workspace canvas.
 const SIDEBAR_BORDER_ALPHA: f32 = 0.55;
 /// Width of the draggable divider between right-dock panels, before scaling.
@@ -1780,15 +1778,11 @@ impl ShelluneView {
     // Unified Fixed Terminal Bottom Status Bar (R4)
     // -----------------------------------------------------------------------
 
-    /// Renders the single unified bottom status bar anchored to the terminal workspace (R4).
+    /// The one bar under the terminal workspace, whichever pane is focused (R2, R4).
     ///
-    /// Always reflects the currently focused pane (`self.bar_session()`), never jumps when
-    /// Unified bottom status bar across all terminal split panes (R4).
-    ///
-    /// Keeps the bar intentionally minimal: session identity on the left, subtle live
-    /// telemetry readout (when enabled) plus the core workspace toggles (`Files`,
-    /// `AI/Notes`, `Monitor`, and `More`) on the right. Secondary terminal tools live
-    /// inside the `More` menu and context menu so the bottom bar stays calm and uncluttered.
+    /// On the left the focused session's status and address; on the right one icon each
+    /// for files, AI, notes, the monitor, the drawer and the session's menu. A reading,
+    /// tunnels and a running log stand between them only while there is something to say.
     pub(super) fn unified_terminal_bottom_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         if self.focus_mode || self.desktop_fullscreen.is_some() {
             return None;
@@ -1796,63 +1790,39 @@ impl ShelluneView {
         let id = self.bar_session()?;
         let parts = self.session_bar_parts(cx)?;
         let metrics = self.metrics();
-        let available_w = f32::from(self.viewport_width - self.workbench_left_inline_width());
-        let scale = f32::from(metrics.scale(SCALE_UNIT)).max(0.5);
-        let logical_w = available_w / scale;
-
         let pane_handle = self.pane_for(id).cloned();
-
-        // Compute how many trailing right controls fit cleanly at narrow widths so
-        // `session.more` offers any folded controls cleanly without clipping.
-        let total_controls = parts.controls.len();
-        let max_visible_controls = if logical_w < 460.0 {
-            0
-        } else if logical_w < 540.0 {
-            total_controls.min(1)
-        } else {
-            total_controls
-        };
-        let hidden = total_controls.saturating_sub(max_visible_controls);
-        self.unified_bar_hidden.set(hidden);
-        if let Some(pane) = pane_handle.as_ref() {
-            pane.read(cx).set_bar_hidden_controls(hidden);
-        }
-
         let log_badge = pane_handle
             .as_ref()
             .and_then(|pane| pane.read(cx).log_badge(metrics));
         let notice = pane_handle
             .as_ref()
             .and_then(|pane| pane.read(cx).bar_notice(metrics));
-        let telemetry_pill = self.monitor_telemetry_pill(id, logical_w, cx);
+        let readings = self.monitor_high_readings(id);
         let tunnels_pill = self.active_tunnels_bottom_bar_pill(cx);
-        let drawer_toggle = self.workbench_drawer_toggle_button(cx);
 
-        let mut right_row = div()
+        // What stands on the bar for now takes its room first; the icons that then do
+        // not fit are in the session's menu, whole, instead of being cut (R2, R9).
+        let notes = readings.len()
+            + usize::from(tunnels_pill.is_some())
+            + usize::from(log_badge.is_some())
+            + usize::from(notice.is_some());
+        let shown = self.fold_session_bar(id, super::shell::NOTE_ROOM * notes as f32, cx);
+        if let Some(pane) = pane_handle.as_ref() {
+            pane.read(cx)
+                .set_bar_hidden_controls(parts.controls.len() - shown);
+        }
+
+        let right_row = div()
             .flex()
             .flex_none()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "terminal.bar.tools".to_owned())
-            .when_some(telemetry_pill, |row, pill| {
-                row.child(pill).child(
-                    div()
-                        .flex_none()
-                        .w(gpui::px(components::HAIRLINE_WIDTH))
-                        .h(metrics.small_icon_size())
-                        .mx(metrics.space(spacing::HALF))
-                        .bg(theme::swatch(palette::BORDER)),
-                )
-            })
+            .children(self.monitor_high_usage(id, &readings, cx))
             .children(tunnels_pill)
-            .children(log_badge);
-        for control in parts.controls.into_iter().take(max_visible_controls) {
-            right_row = right_row.child(control);
-        }
-        right_row = right_row.child(drawer_toggle);
-        for pinned in parts.pinned {
-            right_row = right_row.child(pinned);
-        }
+            .children(log_badge)
+            .children(parts.controls.into_iter().take(shown))
+            .children(parts.pinned);
 
         Some(
             div()
@@ -1919,16 +1889,12 @@ impl ShelluneView {
                 .min_h(metrics.hit_target())
                 .px(metrics.space(spacing::TIGHT))
                 .rounded(metrics.radius_medium())
-                .border_1()
-                .border_color(theme::swatch(if active_drawer {
-                    palette::ACCENT
-                } else {
-                    palette::BORDER
-                }))
-                .bg(theme::swatch(palette::ACCENT_TINT))
+                .when(active_drawer, |pill| {
+                    pill.bg(theme::swatch(palette::SURFACE_SELECTED))
+                })
+                .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
                 .text_size(metrics.caption_size())
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .cursor_pointer()
                 .tooltip(components::tooltip(wb.tunnels_pill_tooltip))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1940,27 +1906,25 @@ impl ShelluneView {
                 .child(icons::icon(
                     Icon::Forward,
                     metrics.small_icon_size(),
-                    theme::swatch(palette::ACCENT_ON_TINT),
+                    theme::swatch(palette::TEXT_SECONDARY),
                 ))
                 .child(SharedString::from(label)),
         )
     }
 
-    /// Explicit bottom-drawer toggle button on the unified terminal bottom bar with
-    /// live active transfer + port-forward count badge (R2).
-    fn workbench_drawer_toggle_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let metrics = self.metrics();
+    /// The drawer's icon on the bar under a terminal. Running transfers and forwards are
+    /// a mark on it and a count in its tooltip, so its width never changes (R2).
+    pub(super) fn workbench_drawer_toggle_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let wb = workbench_ux_for(self.workspace.locale());
         let open = self.bottom_drawer_drawn();
-        let active_transfers = self
+        let active_count = self
             .transfers
             .transfers()
             .iter()
             .filter(|t| t.is_active())
-            .count();
-        let active_forwards = self.forwards.active_rules().len();
-        let active_count = active_transfers + active_forwards;
-        let base_tip = if active_count > 0 {
+            .count()
+            + self.forwards.active_rules().len();
+        let detail = if active_count > 0 {
             copy::fill(
                 wb.drawer_toggle_badge_tip,
                 &[("count", &active_count.to_string())],
@@ -1968,61 +1932,32 @@ impl ShelluneView {
         } else {
             wb.drawer_toggle_tooltip.to_owned()
         };
-        let tip = match self.keymap.label("drawer.toggle") {
-            Some(shortcut) => format!("{base_tip} ({shortcut})"),
-            None => base_tip,
+        let name = match self.keymap.label("drawer.toggle") {
+            Some(shortcut) => format!("{} ({shortcut})", wb.drawer_title),
+            None => wb.drawer_title.to_owned(),
         };
-        let icon = if open {
-            Icon::ChevronDown
-        } else {
-            Icon::ChevronUp
-        };
-        let ink = theme::swatch(if open {
-            palette::ACCENT_ON_TINT
-        } else {
-            palette::TEXT_SECONDARY
-        });
-
-        div()
-            .id("workbench.drawer.toggle")
-            .debug_selector(|| "workbench.drawer.toggle".to_owned())
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .min_w(metrics.hit_target())
-            .h(metrics.hit_target())
-            .px(metrics.space(if active_count > 0 {
-                spacing::HAIRLINE
+        self.bottom_bar_icon(
+            "workbench.drawer.toggle",
+            if open {
+                Icon::ChevronDown
             } else {
-                spacing::HALF
-            }))
-            .gap(metrics.space(spacing::HALF))
-            .rounded(metrics.radius_medium())
-            .cursor_pointer()
-            .when(open, |btn| btn.bg(theme::swatch(palette::ACCENT_TINT)))
-            .when(!open, |btn| {
-                btn.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            })
-            .tooltip(components::tooltip(SharedString::from(tip)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_bottom_drawer(cx);
-            }))
-            .child(icons::icon(icon, metrics.small_icon_size(), ink))
-            .when(active_count > 0, |btn| {
-                btn.child(
-                    div()
-                        .flex_none()
-                        .px(metrics.space(spacing::HALF))
-                        .rounded_full()
-                        .bg(theme::swatch(palette::ACCENT_TINT))
-                        .text_size(metrics.caption_size())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                        .debug_selector(|| "workbench.drawer.toggle.badge".to_owned())
-                        .child(SharedString::from(active_count.to_string())),
-                )
-            })
+                Icon::ChevronUp
+            },
+            &format!("{name}\n{detail}"),
+            None,
+            open,
+        )
+        .relative()
+        .when(active_count > 0, |button| {
+            button.child(super::shell::notice_badge(
+                Tone::Accent,
+                "workbench.drawer.toggle.badge",
+                self.metrics(),
+            ))
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_bottom_drawer(cx);
+        }))
     }
 
     /// Topbar button for toggling the unified left workbench sidebar in terminal views (R2).

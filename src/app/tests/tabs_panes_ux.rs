@@ -1200,17 +1200,17 @@ async fn the_detach_and_focus_buttons_differ_and_every_top_bar_icon_has_a_toolti
         );
     }
     let detach = tooltip_of(cx, "pane.detach").expect("the detach button has a tooltip");
-    let focus = tooltip_of(cx, "view.focus").expect("the focus mode button has a tooltip");
-    assert!(!detach.trim().is_empty() && !focus.trim().is_empty());
-    assert_ne!(detach, focus, "the two buttons say different things");
+    assert!(!detach.trim().is_empty());
 
     let mut read = Vec::new();
     for selector in [
         "nav.hosts",
-        "view.focus",
         "topbar.vault",
         "session.reconnect",
-        "session.sidebar",
+        "session.sidebar.ai",
+        "session.sidebar.notes",
+        "session.monitor",
+        "workbench.drawer.toggle",
         "session.more",
         "palette.open",
         "nav.settings",
@@ -1225,7 +1225,11 @@ async fn the_detach_and_focus_buttons_differ_and_every_top_bar_icon_has_a_toolti
         );
         read.push(selector);
     }
-    for selector in ["nav.hosts", "view.focus", "palette.open", "nav.settings"] {
+    assert!(
+        cx.debug_bounds("view.focus").is_none(),
+        "focus mode is in the session's menu and the palette (R3)"
+    );
+    for selector in ["nav.hosts", "palette.open", "nav.settings"] {
         assert!(
             read.contains(&selector),
             "{selector} is on the terminal's top bar: {read:?}"

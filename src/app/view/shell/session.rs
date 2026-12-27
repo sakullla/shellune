@@ -2,56 +2,29 @@
 //! its own dock slot, including when two panels are visible together.
 
 use super::*;
-use crate::app::copy::workbench_ux::workbench_ux_for;
 use crate::app::view::SessionSidePanel;
 
 impl ShelluneView {
-    pub(super) fn session_tool_button(
+    /// One icon of the bar under a terminal: every one has the same square target and the
+    /// selected fill of the top bar's icons, and its name and shortcut in the tooltip (R2).
+    pub(in crate::app::view) fn bottom_bar_icon(
         &self,
         id: &'static str,
         icon: Icon,
-        label: &'static str,
-        description: &'static str,
-        binding: &'static str,
+        name: &str,
+        binding: Option<&str>,
         active: bool,
     ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let tip = match self.keymap.label(binding) {
-            Some(key) => format!("{description} ({key})"),
-            None => description.to_owned(),
+        let tip = match binding.and_then(|binding| self.keymap.label(binding)) {
+            Some(key) => format!("{name} ({key})"),
+            None => name.to_owned(),
         };
-        let ink = theme::swatch(if active {
-            palette::ACCENT_ON_TINT
-        } else {
-            palette::TEXT_SECONDARY
-        });
-        div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .flex()
+        self.bar_icon(id, icon, tip, active)
+            .size(self.metrics().hit_target())
             .flex_none()
-            .items_center()
-            .justify_center()
-            .h(metrics.hit_target())
-            .px(metrics.space(spacing::TIGHT))
-            .gap(metrics.space(spacing::HALF))
-            .rounded(metrics.radius_medium())
-            .text_size(metrics.caption_size())
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(ink)
-            .cursor_pointer()
-            .when(active, |button| {
-                button.bg(theme::swatch(palette::ACCENT_TINT))
-            })
-            .when(!active, |button| {
-                button.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            })
-            .tooltip(components::tooltip(SharedString::from(tip)))
-            .child(icons::icon(icon, metrics.small_icon_size(), ink))
-            .child(label)
     }
 
-    fn toggle_session_chat(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app::view) fn toggle_session_chat(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.sidebar_approval()
             && (!self.side_panel_tab_drawn(SessionSidePanel::Ai) || id != self.ai_conversation_id())
         {
@@ -62,49 +35,33 @@ impl ShelluneView {
         }
     }
 
-    pub(super) fn session_side_tools(&self, cx: &mut Context<Self>) -> Div {
-        let locale = self.workspace.locale();
-        let labels = workbench_ux_for(locale);
-        let metrics = self.metrics();
-        div()
-            .debug_selector(|| "session.sidebar".to_owned())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .when(self.ai_enabled, |row| {
-                row.child(
-                    self.session_tool_button(
-                        "session.sidebar.ai",
-                        Icon::Sparkle,
-                        labels.session_chat,
-                        copy::ai_for(locale).panel_title,
-                        "ai.toggle_panel",
-                        self.side_panel_tab_drawn(SessionSidePanel::Ai),
-                    )
-                    .relative()
-                    .when(self.sidebar_approval().is_some(), |button| {
-                        button.child(notice_badge(
-                            Tone::Warning,
-                            "session.sidebar.pending",
-                            metrics,
-                        ))
-                    })
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_session_chat(cx))),
-                )
-            })
-            .when(self.notes_enabled, |row| {
-                row.child(
-                    self.session_tool_button(
-                        "session.sidebar.notes",
-                        Icon::File,
-                        labels.session_notes,
-                        copy::notes_for(locale).title,
-                        "notes.toggle_panel",
-                        self.side_panel_tab_drawn(SessionSidePanel::Notes),
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_notes_side_panel(cx))),
-                )
-            })
+    pub(super) fn session_ai_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.bottom_bar_icon(
+            "session.sidebar.ai",
+            Icon::Sparkle,
+            copy::ai_for(self.workspace.locale()).panel_title,
+            Some("ai.toggle_panel"),
+            self.side_panel_tab_drawn(SessionSidePanel::Ai),
+        )
+        .relative()
+        .when(self.sidebar_approval().is_some(), |button| {
+            button.child(notice_badge(
+                Tone::Warning,
+                "session.sidebar.pending",
+                self.metrics(),
+            ))
+        })
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_session_chat(cx)))
+    }
+
+    pub(super) fn session_notes_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.bottom_bar_icon(
+            "session.sidebar.notes",
+            Icon::File,
+            copy::notes_for(self.workspace.locale()).title,
+            Some("notes.toggle_panel"),
+            self.side_panel_tab_drawn(SessionSidePanel::Notes),
+        )
+        .on_click(cx.listener(|view, _, _, cx| view.toggle_notes_side_panel(cx)))
     }
 }

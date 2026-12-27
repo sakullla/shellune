@@ -81,12 +81,11 @@ fn chrome_matrix() -> [(Size<Pixels>, Locale); 4] {
 }
 
 /// The parts of the top row, left to right, that a page may draw.
-const TOP_ROW: [&str; 7] = [
+const TOP_ROW: [&str; 6] = [
     "nav.hosts",
     "header.primary",
     "palette.open",
     "nav.settings",
-    "view.focus",
     "topbar.vault",
     "window.controls",
 ];
@@ -213,12 +212,7 @@ fn assert_terminal_chrome_fits(
 ) {
     let viewport = cx.update(|window, _app| window.viewport_size());
     // The terminal's top row: the way back, the tabs, the palette and the page tools.
-    let top = [
-        "header.primary",
-        "palette.open",
-        "view.focus",
-        "window.controls",
-    ];
+    let top = ["header.primary", "palette.open", "window.controls"];
     assert_all_inside(cx, &top, viewport, what);
     assert_apart(cx, &top, &format!("{what}: terminal top row"));
     let bar = bounds_of(cx, "terminal.bar");
@@ -2735,4 +2729,99 @@ async fn t3_desktop_and_telnet_test_connection_guard_locked_proxy_credentials(
         assert_eq!(v.host_test_stage_for_test(1), Some(("skipped", None)));
         assert_eq!(v.host_test_stage_for_test(2), Some(("skipped", None)));
     });
+}
+
+/// On a bar too narrow for every icon the last ones move into the session's menu, whole
+/// and one press away, while the status, the address and the menu stay on it (R2).
+#[gpui::test]
+async fn a_narrow_bar_folds_its_icons_into_the_menu_and_keeps_the_address(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    show_remote_terminal(cx, &view, id);
+    let hidden = |cx: &mut VisualTestContext| {
+        cx.update(|_window, app| view.read(app).session_bar_hidden_for_test(id, app))
+    };
+    let whole = |cx: &mut VisualTestContext, what: &str| {
+        let bar = bounds_of(cx, "terminal.bar");
+        let tools = bounds_of(cx, "terminal.bar.tools");
+        let target = bounds_of(cx, "session.target");
+        assert_inside_box(tools, bar, what);
+        assert_inside_box(bounds_of(cx, "session.status"), bar, what);
+        assert_inside_box(bounds_of(cx, "session.more"), tools, what);
+        assert!(target.size.width >= px(60.0), "{what}: {target:?}");
+        assert!(
+            target.right() <= tools.left(),
+            "{what}: {target:?} {tools:?}"
+        );
+    };
+    // The smallest window has room for all of them.
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    redraw(cx);
+    redraw(cx);
+    whole(cx, "720");
+    assert!(hidden(cx).is_empty(), "{:?}", hidden(cx));
+
+    let mut folded = 0;
+    for width in [420.0, 360.0, 320.0, 280.0] {
+        cx.simulate_resize(size(px(width), px(480.0)));
+        redraw(cx);
+        redraw(cx);
+        whole(cx, &format!("{width}"));
+        let now = hidden(cx).len();
+        assert!(now >= folded, "a narrower bar never shows more");
+        folded = now;
+    }
+    let gone = hidden(cx);
+    assert!(gone.contains(&"workbench.drawer.toggle") && gone.contains(&"session.monitor"));
+    click(cx, "session.more");
+    redraw(cx);
+    assert!(cx.debug_bounds("session.more.bottom_drawer").is_some());
+    click(cx, "session.more.monitor");
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
+}
+
+/// A connected session is a mark and its address; one that is not says so in words too,
+/// so the state never rests on a colour, and the mark opens the details (R2, R3).
+#[gpui::test]
+async fn the_bar_and_the_tab_tell_a_state_that_is_not_connected(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    let second = live_remote_second(cx, &view, first);
+    show_remote_terminal(cx, &view, second);
+    redraw(cx);
+    assert!(cx.debug_bounds("session.state").is_none());
+    assert!(cx.debug_bounds("session.tab.dot.0").is_some());
+    let tabs = cx.update(|_window, app| view.read(app).open_tabs());
+    assert_eq!(tabs, [first, second]);
+
+    // The states a tab can be in are told apart by the shape of the mark.
+    let marks: Vec<_> = [Tone::Positive, Tone::Warning, Tone::Danger, Tone::Neutral]
+        .into_iter()
+        .map(|tone| tone.mark())
+        .collect();
+    for (index, mark) in marks.iter().enumerate() {
+        assert!(!marks[..index].contains(mark), "{marks:?}");
+    }
+
+    click(cx, "session.status");
+    assert!(cx.update(|_window, app| view.read(app).session_security_popover_open_for_test()));
+    press_key(cx, "escape");
+
+    // The connection is lost: the banner says it, and the bar once the banner is closed.
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let workspace = view.workspace_mut_for_test();
+            assert!(workspace.session_failed(second, SessionFailure::ConnectionLost));
+            cx.notify();
+        });
+    });
+    redraw(cx);
+    assert!(cx.update(|_window, app| view.read(app).banner_shown_for_test(second, app)));
+    click(cx, "terminal.failure.dismiss");
+    redraw(cx);
+    let bar = bounds_of(cx, "terminal.bar");
+    assert_inside_box(bounds_of(cx, "session.state"), bar, "the state's word");
+    assert_inside_box(bounds_of(cx, "session.reconnect"), bar, "the reconnect");
+    assert!(cx.debug_bounds("session.tab.dot.1").is_some());
 }

@@ -1660,7 +1660,7 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
             let mut s2 = snapshot(now - 250_000);
             s2.cpu_percent = Some(48.0);
             let mut s3 = snapshot(now);
-            s3.cpu_percent = Some(82.5);
+            s3.cpu_percent = Some(92.5);
             st.apply_resource_snapshot(s1);
             st.sampler.record_gap(now - 300_000);
             st.apply_resource_snapshot(s2);
@@ -1673,12 +1673,7 @@ async fn interactive_charts_windows_hover_gaps_and_telemetry_pill(cx: &mut TestA
     assert!(vcx.update(|_w, app| view.read(app).monitor_telemetry_pill_active_for_test()));
     assert!(
         vcx.debug_bounds("terminal.bar.telemetry_pill").is_some(),
-        "telemetry pill renders in the unified bottom bar when Monitor is closed"
-    );
-    assert!(
-        vcx.debug_bounds("terminal.bar.telemetry_pill.net")
-            .is_some(),
-        "wide terminal includes network rates inside the telemetry pill"
+        "a high reading is on the bottom bar when Monitor is closed"
     );
     assert_eq!(
         vcx.update(|_w, app| view.read(app).monitor_poll_timer_session_for_test()),
@@ -3201,8 +3196,13 @@ async fn capped_services_can_be_filtered_and_privilege_changes_cancel_confirmati
     }));
 }
 
+/// The bar is silent until the processor or the memory of the current sample reaches the
+/// monitor's highest level, names only what is high, and is silent again after it.
+/// The session is sampled all along, and not once the setting is off (R2).
 #[gpui::test]
-async fn only_current_reported_metrics_appear_on_the_terminal_bar(cx: &mut TestAppContext) {
+async fn the_terminal_bar_names_only_what_is_high_and_keeps_sampling_while_silent(
+    cx: &mut TestAppContext,
+) {
     use crate::app::monitor::MonitorFailure;
     let (view, cx) = monitor_window(cx, design_window(), Locale::English);
     let id = local_tab(cx, &view);
@@ -3217,37 +3217,73 @@ async fn only_current_reported_metrics_appear_on_the_terminal_bar(cx: &mut TestA
         });
         redraw(cx);
     };
-    let cpu = "terminal.bar.cpu";
-    let mem = "terminal.bar.memory";
-    let net = "terminal.bar.telemetry_pill.net";
-    change(cx, &|s| {
-        let mut sample = snapshot(now);
-        sample.cpu_percent = None;
-        sample.net[0].rx_bytes_per_sec = None;
-        s.apply_resource_snapshot(sample);
-    });
-    assert!(cx.debug_bounds(cpu).is_none());
-    assert!(cx.debug_bounds(net).is_none());
-    assert!(cx.debug_bounds(mem).is_some());
-    change(cx, &|s| {
-        let mut sample = snapshot(now);
-        let mut idle = sample.net[0].clone();
-        idle.name = "en1".to_owned();
-        idle.rx_bytes_per_sec = None;
-        sample.net.push(idle);
-        s.apply_resource_snapshot(sample);
-        s.selected_net_iface = Some("en1".into());
-    });
-    assert!(cx.debug_bounds(cpu).is_some());
-    assert!(cx.debug_bounds(net).is_none());
-    change(cx, &|s| s.selected_net_iface = Some("en0".into()));
-    assert!(
-        cx.debug_bounds(net).is_some(),
-        "a download alone is real traffic"
-    );
+    let sample = |cpu: Option<f32>, memory: Option<f32>, at: u64| {
+        let mut sample = snapshot(at);
+        sample.cpu_percent = cpu;
+        sample.memory = sample.memory.zip(memory).map(|(mut usage, percent)| {
+            usage.usage_percent = percent;
+            usage
+        });
+        sample
+    };
+    // What the bar draws, by the parts of its reading.
+    let drawn = |cx: &mut VisualTestContext| {
+        [
+            "terminal.bar.telemetry_pill",
+            "terminal.bar.cpu",
+            "terminal.bar.memory",
+        ]
+        .map(|part| cx.debug_bounds(part).is_some())
+    };
+    const SILENT: [bool; 3] = [false; 3];
+
+    // No sample yet, then every reading under the level, then samples without a value.
+    assert_eq!(drawn(cx), SILENT);
+    for (cpu, memory) in [
+        (Some(12.5), Some(50.0)),
+        (Some(89.9), Some(89.9)),
+        (None, None),
+        (Some(f32::NAN), None),
+    ] {
+        change(cx, &|s| s.apply_resource_snapshot(sample(cpu, memory, now)));
+        assert_eq!(drawn(cx), SILENT, "{cpu:?} {memory:?}");
+    }
+
+    // Silent is not idle: the timer runs and the next sample is taken.
+    let timer = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).monitor_poll_timer_session_for_test())
+    };
+    let probes = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).monitor_probe_count_for_test())
+    };
+    let next_sample = |cx: &mut VisualTestContext| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(70));
+        cx.run_until_parked();
+    };
+    assert_eq!(timer(cx), Some(id));
+    let before = probes(cx);
+    next_sample(cx);
+    assert!(probes(cx) > before, "sampled while nothing is shown");
+
+    // Each reading on its own, both together, and silence once they recover.
+    for (cpu, memory, want) in [
+        (Some(90.0), Some(89.9), [true, true, false]),
+        (Some(12.5), Some(90.0), [true, false, true]),
+        (Some(97.0), Some(93.0), [true, true, true]),
+        (Some(89.9), Some(89.9), SILENT),
+    ] {
+        change(cx, &|s| s.apply_resource_snapshot(sample(cpu, memory, now)));
+        assert_eq!(drawn(cx), want, "{cpu:?} {memory:?}");
+    }
+
+    // Paused, failing and stale samples are the panel's business.
+    let high = |s: &mut crate::app::monitor::SessionMonitorState, at| {
+        s.apply_resource_snapshot(sample(Some(97.0), Some(93.0), at));
+    };
+    change(cx, &|s| high(s, now));
     change(cx, &|s| s.toggle_paused());
-    assert!(cx.debug_bounds("terminal.bar.paused").is_some());
-    assert!(cx.debug_bounds(cpu).is_none());
+    assert_eq!(drawn(cx), SILENT, "paused");
     change(cx, &|s| {
         s.toggle_paused();
         s.apply_failure_for_tab(
@@ -3256,17 +3292,35 @@ async fn only_current_reported_metrics_appear_on_the_terminal_bar(cx: &mut TestA
             now,
         );
     });
-    assert!(cx.debug_bounds("terminal.bar.retrying").is_some());
-    assert!(cx.debug_bounds(mem).is_none());
-    change(cx, &|s| s.apply_resource_snapshot(snapshot(now - 180_000)));
-    assert!(cx.debug_bounds("terminal.bar.stale").is_some());
-    assert!(cx.debug_bounds(net).is_none());
+    assert_eq!(drawn(cx), SILENT, "failing");
+    change(cx, &|s| high(s, now - 180_000));
+    assert_eq!(drawn(cx), SILENT, "stale");
     change(cx, &|s| s.begin_restart(now));
-    assert!(cx.debug_bounds("terminal.bar.telemetry_pill").is_none());
-    assert!(cx.debug_bounds("session.monitor").is_some());
-    change(cx, &|s| s.apply_resource_snapshot(snapshot(now)));
-    assert!(cx.debug_bounds("terminal.bar.stale").is_none());
-    assert!(cx.debug_bounds(cpu).is_some());
+    assert_eq!(drawn(cx), SILENT, "restarting");
+
+    // One press opens the monitor, which then says it instead of the bar.
+    change(cx, &|s| high(s, now));
+    assert_eq!(drawn(cx), [true; 3]);
+    click(cx, "terminal.bar.telemetry_pill");
+    redraw(cx);
+    assert!(monitor_open(cx, &view));
+    assert_eq!(drawn(cx), SILENT, "the monitor is open");
+    click(cx, "session.monitor");
+    redraw(cx);
+    assert!(!monitor_open(cx, &view));
+
+    // With the setting off nothing is shown and nothing is sampled.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_monitor_status_pill_for_test(false, cx);
+        });
+    });
+    change(cx, &|s| high(s, now));
+    assert_eq!(drawn(cx), SILENT, "switched off");
+    assert_eq!(timer(cx), None);
+    let before = probes(cx);
+    next_sample(cx);
+    assert_eq!(probes(cx), before, "switched off, nothing is sampled");
 }
 
 #[gpui::test]

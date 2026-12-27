@@ -46,8 +46,10 @@ async fn split_panes_session_bar_heights_and_menu_shortcuts(cx: &mut TestAppCont
         let target = cx.update(|_window, app| view.read(app).metrics_for_test().hit_target());
         for selector in [
             "session.status",
-            "session.sidebar",
+            "session.sidebar.ai",
+            "session.sidebar.notes",
             "session.monitor",
+            "workbench.drawer.toggle",
             "session.more",
         ] {
             let height = bounds_of(cx, selector).size.height;
@@ -1734,7 +1736,7 @@ async fn quick_host_rows_never_overlap_and_bottom_bar_keeps_tools_in_more_menu(
     // Secondary tools are cleanly accessible inside the `More` menu.
     click(cx, "session.more");
     redraw(cx);
-    assert!(cx.debug_bounds("session.more.find").is_some());
+    assert!(cx.debug_bounds("session.more.focus_mode").is_some());
     assert!(cx.debug_bounds("session.more.broadcast").is_some());
     click(cx, "session.more.display");
     redraw(cx);

@@ -133,7 +133,7 @@ fn walk_to_submenu(view: &Entity<ShelluneView>, cx: &mut VisualTestContext, subm
 }
 
 /// The submenus of the session's menu, with what each holds for an SSH terminal (R4).
-const SESSION_SUBMENUS: [(&str, &str, &[&str]); 5] = [
+const SESSION_SUBMENUS: [(&str, &str, &[&str]); 4] = [
     (
         "session.more.snippets_menu",
         "session.more.snippets_menu.menu",
@@ -147,16 +147,6 @@ const SESSION_SUBMENUS: [(&str, &str, &[&str]); 5] = [
         "session.more.logs",
         "session.more.logs.menu",
         &["session.more.log_start", "session.more.log_history"],
-    ),
-    (
-        "session.more.split",
-        "session.more.split.menu",
-        &[
-            "session.more.split_right",
-            "session.more.split_down",
-            "session.more.split_right_with",
-            "session.more.split_down_with",
-        ],
     ),
     (
         "session.more.transfers_menu",
@@ -688,17 +678,19 @@ async fn every_kind_of_session_keeps_the_commands_of_its_former_menus(cx: &mut T
             );
         }
         assert_eq!(more.contains(&redesign.host_forwards), what == "SSH");
+        // Nothing is in both menus: only a remote desktop, whose right button is the
+        // remote computer's, splits from the session's (R2).
         for label in splits.into_iter().chain([redesign.split_submenu]) {
-            assert!(
-                more.contains(&label),
-                "{what}: session.more provides {label:?} (R4)"
-            );
+            assert_eq!(more.contains(&label), pane.is_none(), "{what}: {label:?}");
             assert_eq!(
                 context.contains(&label),
                 pane.is_some(),
                 "{what}: {label:?}"
             );
         }
+        assert!(!more.contains(&strings.terminal_search), "{what}");
+        assert_eq!(context.contains(&strings.terminal_search), pane.is_some());
+        assert!(more.contains(&ux.focus_mode_enter), "{what}: {more:?}");
         let monitored =
             cx.update(|_window, app| view.read(app).session_bar_has_monitor_for_test(id, app));
         assert_eq!(monitored, matches!(what, "SSH" | "local"), "{what}");
@@ -762,7 +754,13 @@ async fn the_session_menu_and_the_bar_fit_at_every_size_and_language(cx: &mut Te
                 let hidden =
                     cx.update(|_window, app| view.read(app).session_bar_hidden_for_test(id, app));
                 let mut left = bounds_of(cx, "session.context").right();
-                for control in ["session.files", "session.sidebar", "session.monitor"] {
+                for control in [
+                    "session.files",
+                    "session.sidebar.ai",
+                    "session.sidebar.notes",
+                    "session.monitor",
+                    "workbench.drawer.toggle",
+                ] {
                     if hidden.contains(&control) {
                         continue;
                     }
@@ -1272,11 +1270,14 @@ async fn session_menu_keeps_typing_and_tab_navigation_out_of_the_live_shell(
         tap(cx, key);
     }
     redraw(cx);
-    assert!(cx.debug_bounds("session.more.find.selected").is_some());
+    assert!(
+        cx.debug_bounds("session.more.focus_mode.selected")
+            .is_some()
+    );
     assert_eq!(typed(cx, &pane), before);
     tap(cx, "enter");
     redraw(cx);
-    assert!(cx.debug_bounds("terminal.search.query").is_some());
+    assert!(cx.update(|_, app| view.read(app).focus_mode()));
     assert_eq!(typed(cx, &pane), before);
 }
 

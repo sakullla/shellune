@@ -376,10 +376,10 @@ fn the_attach_menu_says_why_the_host_row_is_off(cx: &mut TestAppContext) {
     cut.none();
 }
 
-///In a split terminal the bar still names the session's kind:
+/// In a split terminal the bar still shows the session's state and a readable address:
 /// its other controls give way first, to the session's menu.
 #[gpui::test]
-async fn a_split_panes_bar_names_the_whole_kind_of_its_session(cx: &mut TestAppContext) {
+async fn a_split_panes_bar_keeps_the_state_and_address_of_its_session(cx: &mut TestAppContext) {
     let (view, cx) = remote_view(cx);
     let first = live_remote(cx, &view);
     let second = live_remote_second(cx, &view, first);
@@ -399,16 +399,21 @@ async fn a_split_panes_bar_names_the_whole_kind_of_its_session(cx: &mut TestAppC
     for size in matrix() {
         let what = format!("{size:?}");
         let metrics = arrange(cx, &view, size, 300.0);
-        let kind = size.1.strings().session_kind_remote;
         let context = bounds_of(cx, "session.context");
         let status = bounds_of(cx, "session.status");
-        // What the mark, the arrow and the gaps take, and the name as wide as it gets.
-        let chrome = status.size.width - bounds_of(cx, "session.kind.ssh").size.width;
-        let drawn = metrics.caption_size() * 0.6 * kind.chars().count() as f32;
+        let target = bounds_of(cx, "session.target");
+        assert!(
+            status.size.width >= metrics.hit_target() - px(0.5),
+            "{what}"
+        );
         cut.room(
-            chrome + drawn.max(metrics.caption_size() * 4.4),
-            context.size.width,
+            metrics.caption_size() * 0.6 * 12.0,
+            target.size.width,
             &what,
+        );
+        assert!(
+            status.left() >= context.left() && target.right() <= context.right() + px(0.5),
+            "{what}: {status:?} {target:?} {context:?}"
         );
         assert!(
             context.right() <= bounds_of(cx, "session.more").left() + px(0.5),

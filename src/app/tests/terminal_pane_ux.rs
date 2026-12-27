@@ -596,22 +596,26 @@ async fn the_terminal_bar_keeps_files_sidebar_monitor_and_more_and_its_tools_are
             "{old} should no longer be on the bar"
         );
     }
-    let side_panel_btn = bounds_of(cx, "session.sidebar");
-    let chat = bounds_of(cx, "session.sidebar.ai");
-    let notes = bounds_of(cx, "session.sidebar.notes");
-    assert!(chat.left() >= side_panel_btn.left() && chat.right() <= notes.left());
-    assert!(notes.right() <= side_panel_btn.right());
-    let monitor = bounds_of(cx, "session.monitor");
-    let more = bounds_of(cx, "session.more");
-    assert!(
-        side_panel_btn.right() <= monitor.left() + px(0.5)
-            && monitor.right() <= more.left() + px(0.5),
-        "the bar reads sidebar, monitor, more: {side_panel_btn:?} {monitor:?} {more:?}"
-    );
-    if let Some(files) = cx.debug_bounds("session.files") {
+    // One rhythm: equal squares, equally far apart, on one line (R2).
+    let mut icons = vec![
+        "session.sidebar.ai",
+        "session.sidebar.notes",
+        "session.monitor",
+        "workbench.drawer.toggle",
+        "session.more",
+    ];
+    if cx.debug_bounds("session.files").is_some() {
+        icons.insert(0, "session.files");
+    }
+    let boxes: Vec<_> = icons.iter().map(|icon| bounds_of(cx, icon)).collect();
+    let step = boxes[1].left() - boxes[0].left();
+    for (pair, names) in boxes.windows(2).zip(icons.windows(2)) {
+        assert_eq!(pair[0].size, pair[1].size, "{names:?}");
+        assert_eq!(pair[0].size.width, pair[0].size.height, "{names:?}");
+        assert_eq!(pair[0].top(), pair[1].top(), "{names:?}");
         assert!(
-            files.right() <= side_panel_btn.left() + px(0.5),
-            "files come before side-panel: {files:?} {side_panel_btn:?}"
+            (pair[1].left() - pair[0].left() - step).abs() < px(0.1) && step > pair[0].size.width,
+            "{names:?} are not evenly spaced: {pair:?}"
         );
     }
 

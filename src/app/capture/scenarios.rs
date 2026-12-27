@@ -1219,6 +1219,30 @@ fn show_split(
     Ok(())
 }
 
+/// A saved host's live terminal, nothing else open: the quiet bottom bar (R2).
+fn show_ssh(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let host = saved_hosts()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the host fixture is empty".to_owned())?;
+    view.attach_capture_remote_session(&host, TRANSCRIPT.as_bytes(), Some(window), cx);
+    Ok(())
+}
+
+/// The same terminal while its processor is high, which the bar names (R2).
+fn show_ssh_high_usage(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_ssh(view, window, cx)?;
+    view.capture_high_usage(cx)
+}
+
 /// A saved host's terminal whose connection ended (R5, R12).
 fn show_disconnected(
     view: &mut ShelluneView,
@@ -4231,6 +4255,18 @@ fn banner_details_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
     }
 }
 
+/// The one saved host's terminal is on screen and connected.
+fn ssh_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    let connected = view
+        .active_session()
+        .and_then(|id| view.workspace().session(id))
+        .is_some_and(|session| matches!(session.state(), SessionState::Connected));
+    if !connected || view.pane().is_none() {
+        return Err("no connected terminal of a saved host is on screen".to_owned());
+    }
+    Ok(())
+}
+
 fn disconnected_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
     let ended = view
         .workspace()
@@ -5697,6 +5733,28 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_terminal,
         ready: terminal_ready,
+    },
+    Scenario {
+        id: "terminal-ssh",
+        title: "SSH 终端 · 安静的底栏",
+        category: Category::Terminal,
+        fixture: "a saved host's display-only terminal, connected; no server was dialled",
+        evidence: "shows the bottom bar at rest: state mark, address and one icon per entry",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: show_ssh,
+        ready: ssh_ready,
+    },
+    Scenario {
+        id: "terminal-ssh-high-usage",
+        title: "SSH 终端 · 处理器偏高",
+        category: Category::Terminal,
+        fixture: "the same terminal with a fixture sample at 96.2% CPU; nothing was measured",
+        evidence: "shows the one reading the bottom bar names while it is high",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: show_ssh_high_usage,
+        ready: ssh_ready,
     },
     Scenario {
         id: "terminal-search",
@@ -8494,8 +8552,8 @@ pub const SCENARIOS: &[Scenario] = &[
         category: Category::Overlay,
         fixture: "local transcript and the session menu at the bottom of the workspace",
         evidence: "shows the snippets, session log, transfers and display submenus with \
-                   command history and batch tasks between them, then the font size and \
-                   Close session. No submenu is open",
+                   command history, batch tasks and focus mode between them, then the font \
+                   size and Close session. No submenu is open",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_session_more,
@@ -8503,18 +8561,20 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "menu-session-split",
-        title: "菜单 · 分屏会话的操作对象",
+        title: "菜单 · 远程桌面的拆分子菜单",
         category: Category::Overlay,
-        fixture: "two transcript panes with the split commands of the second pane open",
-        evidence: "shows the session identity and the split submenu beside its parent",
+        fixture: "a display-only RDP surface with the split commands of its session menu open; \
+                  no server was dialled",
+        evidence: "shows the session identity and the split submenu beside its parent, which only \
+                   a remote desktop has: a terminal splits from its right-click menu",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: |view, window, cx| {
-            show_split(view, window, cx)?;
+            show_desktop_toolbar_cursor(view, window, cx)?;
             view.capture_open_session_more(true, window, cx)
         },
         ready: |view, cx| {
-            split_ready(view, cx)?;
+            desktop_live_ready(view, cx)?;
             if !view.session_more_open() {
                 return Err("waiting for the session menu".to_owned());
             }

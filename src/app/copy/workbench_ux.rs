@@ -103,7 +103,6 @@ locale_table! {
         terminal_padding_relaxed: "Relaxed", "宽松";
         terminal_font_refresh: "Refresh fonts", "刷新字体";
         terminal_font_refresh_tooltip: "Rescan installed system fonts", "重新扫描系统已安装字体";
-        terminal_bar_find: "Find", "查找";
         terminal_bar_split_h: "Split right", "向右分屏";
         terminal_bar_split_v: "Split down", "向下分屏";
         terminal_bar_broadcast: "Broadcast", "广播输入";
@@ -202,14 +201,10 @@ locale_table! {
         monitor_stat_avg: "Avg", "均值";
         monitor_hover_time: "Sample at {time}", "采样时间 {time}";
         terminal_input_busy: "Input buffer full. Input was not sent.", "输入缓冲已满，本次输入未发送";
-        session_chat: "Chat", "AI 对话";
-        session_notes: "Notes", "笔记";
-        monitor_pill_toggle_label: "Show metrics in the status bar", "在状态栏显示监控指标";
-        monitor_pill_toggle_hint: "Show live CPU, memory, and network rate in the terminal status bar when Monitor is closed.", "监控面板收起时，在终端底栏显示轻量 CPU、内存与网络速率。";
+        monitor_pill_toggle_label: "Warn about high usage in the status bar", "在状态栏提示资源偏高";
+        monitor_pill_toggle_hint: "While Monitor is closed, keep sampling and show CPU or memory in the terminal status bar once it reaches 90%. Off, nothing is sampled for it.", "监控面板收起时继续采样，CPU 或内存达到 90% 时在终端底栏显示。关闭后不再为此采样。";
         monitor_pill_tooltip: "Open system monitor", "打开系统监控";
-        monitor_pill_cpu: "CPU", "处理器";
         monitor_pill_mem: "MEM", "内存";
-        monitor_pill_net: "NET", "网络";
 
         // R9: Zero-invasive core diagnostics
         monitor_per_core_expand: "Per-core CPU", "展开每核 CPU";

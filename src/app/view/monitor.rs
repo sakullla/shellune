@@ -160,10 +160,7 @@ pub(super) const MONITOR_INTERVAL_PRESETS: &[u16] = &[1, 2, 3, 5, 10, 15, 30, 60
 /// Unit scale constant for converting logical viewport width into scaled metrics units.
 const MONITOR_SCALE_UNIT: f32 = 1.0;
 
-/// Minimum logical workspace width to show full CPU/MEM/NET telemetry pill in the bottom bar (R8).
-const TELEMETRY_PILL_WIDE_MIN_WIDTH: f32 = 960.0;
-
-/// Minimum logical workspace width to show compact CPU/MEM telemetry pill in the bottom bar (R8).
+/// Minimum logical workspace width to sample for the bottom bar's high-usage reading (R8).
 const TELEMETRY_PILL_MIN_WIDTH: f32 = 620.0;
 
 /// Background resource sampling keepalive window after Monitor -> Ask AI in narrow mode (10 min, R10).
@@ -340,19 +337,21 @@ impl ShelluneView {
         self.monitor_available_for_active() && self.can_dock_to_side_panel()
     }
 
-    /// Whether the current terminal workspace width has enough room to render the
-    /// bottom-bar live telemetry pill (avoiding wasted background probes when folded, R8).
+    /// Whether the terminal workspace is wide enough for the bottom bar's high-usage
+    /// reading; a narrower one is not sampled for it (R8).
     pub(super) fn monitor_telemetry_pill_fits(&self) -> bool {
         let available_w = f32::from(self.viewport_width - self.workbench_left_inline_width());
         let scale = f32::from(self.metrics().scale(MONITOR_SCALE_UNIT)).max(0.5);
         (available_w / scale) >= TELEMETRY_PILL_MIN_WIDTH
     }
 
-    /// Whether the bottom-bar live telemetry pill is active for the current terminal session (R8).
+    /// Whether the current terminal session is sampled for the bottom bar (R8).
     ///
-    /// Shown only for SSH and local terminal tabs when Monitor is closed, the pill toggle
-    /// is enabled, viewport width fits the pill, and no blocking tool modal / focus mode /
-    /// fullscreen remote desktop is active.
+    /// Only for SSH and local terminal tabs when Monitor is closed, the setting is on,
+    /// the workspace is wide enough, and no blocking tool modal / focus mode / fullscreen
+    /// remote desktop is active. This decides the sampling alone: the bar stays silent
+    /// until a sample is high ([`Self::monitor_high_readings`]), and goes on being
+    /// sampled meanwhile (R2).
     pub(super) fn monitor_telemetry_pill_active(&self) -> bool {
         if self.focus_mode
             || self.desktop_fullscreen.is_some()
@@ -3184,6 +3183,23 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.capture_monitor_fixture_state(tab, fullscreen, false, cx)
+    }
+
+    /// Gives the session in front a fixture sample whose processor is high, with the
+    /// monitor closed, so the bar under the terminal has a reading to name (R2).
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_high_usage(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let id = self
+            .active
+            .ok_or_else(|| "no session is active for the monitor".to_owned())?;
+        self.monitor.frozen = true;
+        let (mut snapshot, _) = capture_monitor_fixture(now_unix_ms());
+        snapshot.cpu_percent = Some(96.2);
+        self.monitor
+            .ensure(id, &self.monitor_prefs)
+            .apply_resource_snapshot(snapshot);
+        cx.notify();
+        Ok(())
     }
 
     /// Like the initial snapshot, with one minute of synthetic history for the charts.

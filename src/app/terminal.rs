@@ -6254,12 +6254,6 @@ impl TerminalPane {
         self.workbench_bar_managed.set(managed);
     }
 
-    /// Whether this pane's find bar is currently open.
-    #[must_use]
-    pub fn is_search_open(&self) -> bool {
-        self.search_open
-    }
-
     /// Focus handle of the embedded find-bar `TextField`, for focus checks and tests.
     #[cfg(test)]
     #[must_use]

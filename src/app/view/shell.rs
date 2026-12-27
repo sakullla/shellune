@@ -64,6 +64,19 @@ pub(super) const TAB_RULE_HEIGHT: f32 = 16.0;
 /// padding and a pixel of rounding room.
 const SEGMENTED_FLOOR_PADDING: f32 = 3.0;
 
+/// The logical room the bottom bar keeps for the session's status and address before
+/// any of its controls is drawn (R2).
+const STATUS_ROOM: f32 = 200.0;
+/// The logical room of one note on the bottom bar: a chip beside the address, a running
+/// log, active tunnels, a high reading.
+pub(super) const NOTE_ROOM: f32 = 104.0;
+/// The logical room of a bottom bar control that is drawn with its words.
+const WORDED_CONTROL_ROOM: f32 = 128.0;
+/// The narrowest the address on the bottom bar is cut to, before zoom.
+const TARGET_MIN_WIDTH: f32 = 112.0;
+/// The advance of one monospace character, as a share of the text size.
+const MONO_ADVANCE: f32 = 0.62;
+
 /// The edge of the dot of a connection step still to come, before zoom.
 const STEP_DOT_SIZE: f32 = 6.0;
 
@@ -99,10 +112,14 @@ pub enum BarControl {
     Close,
     /// The terminal/files switch.
     Files,
-    /// The shared AI and notes panel.
-    Sidebar,
+    /// The AI panel.
+    Ai,
+    /// The notes panel.
+    Notes,
     /// The monitor panel of an SSH session or a local terminal.
     Monitor,
+    /// The drawer under the terminal.
+    Drawer,
 }
 
 /// The session's half of the bar, before it is handed to the bar that draws it.
@@ -874,21 +891,6 @@ impl ShelluneView {
             .when(trailing_margin, |row| {
                 row.pr(metrics.space(spacing::HAIRLINE))
             })
-            .when(
-                !sidebar_hosts_nav && !compact && self.can_focus_mode(),
-                |row| {
-                    let tooltip = match self.keymap.label("view.focus") {
-                        Some(shortcut) => format!("{} ({shortcut})", ux.focus_mode_enter),
-                        None => ux.focus_mode_enter.to_owned(),
-                    };
-                    row.child(
-                        self.bar_icon("view.focus", Icon::Focus, tooltip, self.focus_mode)
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.toggle_focus_mode(window, cx);
-                            })),
-                    )
-                },
-            )
             .child(self.palette_control(cx))
             .when(!sidebar_shows_nav, |row| {
                 row.child(self.settings_button(cx))
@@ -944,15 +946,14 @@ impl ShelluneView {
     /// local shell and a server; the session lives at the bottom, beside the terminal
     /// tools, as in an editor's status line. The left half is where it is - the
     /// target, and the state when it is news; the right half is what it does - the
-    /// reconnect, the save or the close that is waiting, files, the AI/Notes sidebar
-    /// toggle, the monitor toggle, and the menu (ADR-1). A Close shows here
+    /// reconnect, the save or the close that is waiting, then one icon each for files, AI,
+    /// notes, the monitor, the drawer and the menu (ADR-3). A Close shows here
     /// only once the session ended for good; otherwise the tab closes the session.
     pub(super) fn session_bar_parts(&self, cx: &mut Context<Self>) -> Option<SessionBarParts> {
         let id = self.bar_session()?;
         let session = self.workspace.session(id)?;
         let metrics = self.metrics();
         let strings = self.strings();
-        let ux = copy::ux();
         // One projection answers what this session is doing; the bar draws it and does
         // not decide any of it again (R17).
         let status = crate::app::workspace::SessionStatus::of(session);
@@ -977,15 +978,32 @@ impl ShelluneView {
         let ended = status.phase().is_over();
         let can_reconnect = can_reconnect && !card && !banner_shown;
 
+        let state_word = (!live && !banner_shown).then(|| {
+            if self.security_verifying_for_desktop(id) {
+                let security = copy::security_for(self.workspace.locale());
+                (
+                    security.lock_state_verifying.to_owned(),
+                    Tone::Warning,
+                    "session.verifying",
+                )
+            } else {
+                (state_label.clone(), tone, "session.state")
+            }
+        });
+        // The address gives way to the notes beside it, but never below what still tells
+        // one host from another; a shorter one keeps its own width.
+        let target_floor = (metrics.caption_size() * MONO_ADVANCE * target.chars().count() as f32)
+            .min(metrics.scale(TARGET_MIN_WIDTH));
+
         let left = div()
             .flex()
             .items_center()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.space(spacing::HAIRLINE))
             .min_w_0()
             .overflow_hidden()
             .debug_selector(|| "session.context".to_owned())
             .child({
-                let (label, _, word) =
+                let (label, _, _) =
                     super::overlays::kind_badge_parts(super::PaneKind::of(session.kind()), strings);
                 let tip = format!("{label} · {state_label} · {target}");
                 div()
@@ -994,12 +1012,14 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .items_center()
+                    .justify_center()
                     .gap(metrics.space(spacing::HALF))
                     .cursor_pointer()
                     // The same height and corner as every other control on the bar (R5).
                     .rounded(metrics.radius_medium())
                     .px(metrics.space(spacing::HALF))
                     .h(metrics.hit_target())
+                    .min_w(metrics.hit_target())
                     .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
                     .tooltip(components::tooltip(SharedString::from(tip)))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1007,25 +1027,24 @@ impl ShelluneView {
                         cx.notify();
                     }))
                     .child(components::status_dot(tone, metrics))
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(move || format!("session.kind.{word}"))
-                            .child(label),
-                    )
-                    .child(icons::icon(
-                        Icon::ChevronUp,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    ))
+                    // A connected session is its mark alone; any other state is also
+                    // said in words, so it never rests on the mark's colour (R2).
+                    .when_some(state_word, |status, (word, tone, selector)| {
+                        status.child(
+                            div()
+                                .debug_selector(move || selector.to_owned())
+                                .text_size(metrics.caption_size())
+                                .text_color(tone.text())
+                                .child(SharedString::from(word)),
+                        )
+                    })
             })
             .child(
                 self.copyable_text(
                     "session.target",
                     target,
                     div()
-                        .min_w_0()
+                        .min_w(target_floor)
                         .truncate()
                         .font_family(terminal::monospace_family())
                         .text_size(metrics.caption_size())
@@ -1036,21 +1055,6 @@ impl ShelluneView {
             // A Telnet session that is not carried through SSH says so for as long as
             // it is on screen, whatever its state (R6).
             .children(self.telnet_unencrypted_chip(session))
-            .when(!live && !banner_shown, |row| {
-                if self.security_verifying_for_desktop(id) {
-                    let security = copy::security_for(self.workspace.locale());
-                    row.child(
-                        components::chip(
-                            SharedString::from(security.lock_state_verifying),
-                            Tone::Warning,
-                            metrics,
-                        )
-                        .debug_selector(|| "session.verifying".to_owned()),
-                    )
-                } else {
-                    row.child(components::chip(state_label, tone, metrics))
-                }
-            })
             // "X11 off" is the default and says nothing; only a bridge that is up,
             // coming up or failed is worth a chip.
             .when_some(
@@ -1082,53 +1086,27 @@ impl ShelluneView {
             });
 
         let files_button = browsable.then(|| {
-            let back = files_open && !self.files_docked();
             let key = if files_open {
                 "files.close"
             } else {
                 "session.files"
             };
-            let label = if back {
-                ux.settings_terminal
-            } else {
-                strings.files_open
-            };
-            let tip = if files_open {
-                ux.settings_terminal
-            } else {
-                strings.files_open
-            };
-            let icon = if back { Icon::Terminal } else { Icon::Folder };
-            components::icon_label_button_sized(
-                icon,
-                label,
-                Variant::Ghost,
-                components::ButtonSize::Compact,
-                metrics,
-            )
-            .id(key)
-            .debug_selector(move || key.to_owned())
-            .h(metrics.hit_target())
-            .flex_none()
-            .when(files_open, |button| {
-                button.bg(theme::swatch(palette::SURFACE_SELECTED))
-            })
-            .tooltip(components::tooltip(tip))
-            .track_focus(&self.files_close_focus)
-            .focus(files_focus_ring)
-            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                if view.files.is_open(id)
-                    && view.files_key(id, FileSource::Remote, event, window, cx)
-                {
-                    cx.stop_propagation();
-                }
-            }))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.toggle_files(id, cx);
-                if files_open {
-                    view.reclaim_focus(window, cx);
-                }
-            }))
+            self.bottom_bar_icon(key, Icon::Folder, strings.files_open, None, files_open)
+                .track_focus(&self.files_close_focus)
+                .focus(files_focus_ring)
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                    if view.files.is_open(id)
+                        && view.files_key(id, FileSource::Remote, event, window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.toggle_files(id, cx);
+                    if files_open {
+                        view.reclaim_focus(window, cx);
+                    }
+                }))
         });
 
         // The right half is a list of separate controls rather than one row: the bar
@@ -1193,18 +1171,20 @@ impl ShelluneView {
         if let Some(button) = files_button {
             right.push(button.into_any_element());
         }
-        if kinds.contains(&BarControl::Sidebar) {
-            right.push(self.session_side_tools(cx).into_any_element());
+        if kinds.contains(&BarControl::Ai) {
+            right.push(self.session_ai_button(cx).into_any_element());
+        }
+        if kinds.contains(&BarControl::Notes) {
+            right.push(self.session_notes_button(cx).into_any_element());
         }
         if kinds.contains(&BarControl::Monitor) {
             let label = copy::monitor_ux::monitor_ux_for(self.workspace.locale()).panel_title;
             right.push(
-                self.session_tool_button(
+                self.bottom_bar_icon(
                     "session.monitor",
                     Icon::Monitor,
                     label,
-                    label,
-                    "monitor.toggle_panel",
+                    Some("monitor.toggle_panel"),
                     self.monitor_side_panel_drawn(),
                 )
                 .on_click(cx.listener(move |view, _, window, cx| {
@@ -1212,6 +1192,9 @@ impl ShelluneView {
                 }))
                 .into_any_element(),
             );
+        }
+        if kinds.contains(&BarControl::Drawer) {
+            right.push(self.workbench_drawer_toggle_button(cx).into_any_element());
         }
         debug_assert_eq!(
             right.len(),
@@ -1252,20 +1235,6 @@ impl ShelluneView {
         })
     }
 
-    /// The name and icon of the bar's sidebar toggle, which opens AI and Notes only;
-    /// Monitor has its own toggle beside it (ADR-1).
-    pub(super) fn session_sidebar_label(&self) -> (&'static str, Icon) {
-        let locale = self.workspace.locale();
-        match (self.ai_enabled, self.notes_enabled) {
-            (true, true) => (
-                copy::shared_for(locale).side_panel_ai_and_notes,
-                Icon::Sidebar,
-            ),
-            (true, false) => (copy::ai_for(locale).panel_title, Icon::Sparkle),
-            (false, _) => (copy::notes_for(locale).title, Icon::File),
-        }
-    }
-
     fn sidebar_approval(&self) -> Option<String> {
         if !self.ai_enabled || self.ai_panel.streams.is_empty() {
             return None;
@@ -1279,31 +1248,6 @@ impl ShelluneView {
             .map(|(id, _)| id)
             .min_by_key(|id| (*id != &current, *id))
             .cloned()
-    }
-
-    /// The bar's sidebar toggle: closes AI or Notes when one is shown, otherwise opens
-    /// the one last used without displacing Monitor or SFTP (R3).
-    pub(super) fn toggle_session_sidebar(&mut self, cx: &mut Context<Self>) {
-        use super::SessionSidePanel::{Ai, Notes};
-        use crate::app::workbench::DockTool;
-        if let Some(id) = self.sidebar_approval()
-            && (!self.side_panel_tab_drawn(Ai) || id != self.ai_conversation_id())
-        {
-            self.ai_select_thread(id, cx);
-            self.open_ai_panel(cx);
-            return;
-        }
-        if self.right_dock.contains(DockTool::Ai) && self.side_panel_tab_drawn(Ai) {
-            self.last_side_panel = Ai;
-            self.close_right_dock_tool(DockTool::Ai, cx);
-        } else if self.right_dock.contains(DockTool::Notes) && self.side_panel_tab_drawn(Notes) {
-            self.last_side_panel = Notes;
-            self.close_right_dock_tool(DockTool::Notes, cx);
-        } else if self.notes_enabled && (!self.ai_enabled || self.last_side_panel == Notes) {
-            self.toggle_notes_side_panel(cx);
-        } else if self.ai_enabled {
-            self.toggle_ai_side_panel(cx);
-        }
     }
 
     /// Opens or closes the monitor of session `id`, from the bar or, when the bar has no
@@ -1364,14 +1308,79 @@ impl ShelluneView {
         if browsable {
             controls.push(BarControl::Files);
         }
-        // The last ones give way first on a narrow bar: Monitor, AI/Notes, then files.
-        if self.ai_enabled || self.notes_enabled {
-            controls.push(BarControl::Sidebar);
+        // The last ones give way first on a narrow bar: the drawer, Monitor, Notes, AI,
+        // then files.
+        if self.ai_enabled {
+            controls.push(BarControl::Ai);
+        }
+        if self.notes_enabled {
+            controls.push(BarControl::Notes);
         }
         if self.monitor_available_for(id) {
             controls.push(BarControl::Monitor);
         }
+        // A connection being set up is the whole page: there is no drawer under it.
+        if !card || self.connection_behind_screen() {
+            controls.push(BarControl::Drawer);
+        }
         controls
+    }
+
+    /// Works out how many of the bar's controls fit beside the session's status and
+    /// address, and records the rest for the session's menu (R2, R9).
+    ///
+    /// `notes` is the room of what else stands on the bar now: a high reading, active
+    /// tunnels, a running log. Everything is a known width, so the answer does not depend
+    /// on a measured layout and cannot flicker between frames.
+    pub(super) fn fold_session_bar(&self, id: SessionId, notes: f32, cx: &App) -> usize {
+        let metrics = self.metrics();
+        let controls = self.session_bar_controls(id, cx);
+        let slot = metrics.hit_target() + metrics.space(spacing::HAIRLINE);
+        let context = STATUS_ROOM + NOTE_ROOM * self.session_context_notes(id) as f32;
+        let mut room = self.viewport_width
+            - self.workbench_left_inline_width()
+            - metrics.space(spacing::TIGHT) * 3.0
+            - metrics.scale(context + notes)
+            - slot;
+        let mut shown = 0;
+        for control in &controls {
+            room -= match control {
+                BarControl::SaveHost | BarControl::Close => metrics.scale(WORDED_CONTROL_ROOM),
+                _ => slot,
+            };
+            if room < px(0.0) {
+                break;
+            }
+            shown += 1;
+        }
+        self.unified_bar_hidden.set(controls.len() - shown);
+        shown
+    }
+
+    /// How many notes stand beside the address of session `id`: clear text, X11, agent
+    /// forwarding, weak or classic key exchange, an unsaved host.
+    fn session_context_notes(&self, id: SessionId) -> usize {
+        let plain = self
+            .workspace
+            .session(id)
+            .is_some_and(|session| self.telnet_unencrypted(session));
+        let x11 = self
+            .x11
+            .get(&id)
+            .is_some_and(|status| !matches!(status, X11Status::Off));
+        let agent = self
+            .agent_forward
+            .get(&id)
+            .is_some_and(|status| !matches!(status, AgentForwardStatus::Off));
+        let security = self.session_security.get(&id).is_some_and(|hops| {
+            hops.iter()
+                .any(|hop| hop.has_weak_crypto() || !hop.post_quantum_kex)
+        });
+        let unsaved = self.unsaved.iter().any(|(session, _)| *session == id);
+        [plain, x11, agent, security, unsaved]
+            .into_iter()
+            .filter(|note| *note)
+            .count()
     }
 
     /// The controls of session `id` that the bar under its terminal had no room for at
@@ -1400,8 +1409,10 @@ impl ShelluneView {
                 BarControl::SaveHost => "session.save_host",
                 BarControl::Close => "session.close",
                 BarControl::Files => "session.files",
-                BarControl::Sidebar => "session.sidebar",
+                BarControl::Ai => "session.sidebar.ai",
+                BarControl::Notes => "session.sidebar.notes",
                 BarControl::Monitor => "session.monitor",
+                BarControl::Drawer => "workbench.drawer.toggle",
             })
             .collect()
     }
@@ -1412,6 +1423,7 @@ impl ShelluneView {
         if self.focus_mode {
             return None;
         }
+        let shown = self.fold_session_bar(self.bar_session()?, 0.0, cx);
         let SessionBarParts {
             left,
             controls,
@@ -1433,8 +1445,8 @@ impl ShelluneView {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(metrics.space(spacing::HALF))
-                        .children(controls)
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .children(controls.into_iter().take(shown))
                         .children(pinned),
                 ),
         )

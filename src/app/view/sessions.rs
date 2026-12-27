@@ -499,12 +499,8 @@ impl ShelluneView {
                 .any(|(_, enabled)| *enabled)
                 .then_some(MoreRow::Submenu(submenu))
         };
+        // What is run in this session, what it is connected with, how it is shown.
         rows.extend(submenu(MoreSubmenu::Snippets));
-        if let Some(pane) = self.pane_for(id)
-            && pane.read(cx).can_search()
-        {
-            rows.push(MoreRow::Action(MoreAction::Find));
-        }
         if self.command_history_enabled() && self.pane_for(id).is_some() {
             rows.push(MoreRow::Action(MoreAction::CommandHistory));
         }
@@ -512,13 +508,16 @@ impl ShelluneView {
             rows.push(MoreRow::Action(MoreAction::Broadcast));
         }
         rows.extend(submenu(MoreSubmenu::Logs));
+        rows.push(MoreRow::Divider);
+        rows.extend(submenu(MoreSubmenu::Transfers));
         rows.push(MoreRow::Action(MoreAction::Batch));
         rows.push(MoreRow::Divider);
         rows.extend(submenu(MoreSubmenu::Split));
-        rows.extend(submenu(MoreSubmenu::Transfers));
         rows.extend(submenu(MoreSubmenu::Display));
+        if self.can_focus_mode() {
+            rows.push(MoreRow::Action(MoreAction::FocusMode));
+        }
         if let Some(pane) = self.pane_for(id) {
-            rows.push(MoreRow::Divider);
             for (step, enabled) in pane.read(cx).font_steps_enabled() {
                 rows.push(MoreRow::Font(step, enabled));
             }
@@ -564,7 +563,9 @@ impl ShelluneView {
                     (MoreAction::LogHistory, true),
                 ]
             }),
-            MoreSubmenu::Split if pane.is_some() || self.desktop_for(id).is_some() => vec![
+            // A terminal has them in its right-click menu; the right button of a remote
+            // desktop is the remote computer's (R2).
+            MoreSubmenu::Split if self.desktop_for(id).is_some() => vec![
                 (MoreAction::Split(SplitAxis::LeftRight), true),
                 (MoreAction::Split(SplitAxis::TopBottom), true),
                 (MoreAction::SplitWith(SplitAxis::LeftRight), true),
@@ -588,11 +589,18 @@ impl ShelluneView {
                 items
             }
             MoreSubmenu::Display => pane.map_or_else(Vec::new, |_| {
-                vec![
-                    (MoreAction::BottomDrawer, true),
-                    (MoreAction::CommandBlocks, true),
-                    (MoreAction::Highlights, true),
-                ]
+                // Folded off a narrow bar, the drawer leads the menu itself.
+                let folded = self
+                    .session_bar_hidden(id, cx)
+                    .contains(&BarControl::Drawer);
+                (!folded)
+                    .then_some((MoreAction::BottomDrawer, true))
+                    .into_iter()
+                    .chain([
+                        (MoreAction::CommandBlocks, true),
+                        (MoreAction::Highlights, true),
+                    ])
+                    .collect()
             }),
         }
     }
@@ -616,7 +624,7 @@ impl ShelluneView {
                 "session.more.files_focus",
                 Icon::Maximize,
             )),
-            MoreAction::Find => (wb.terminal_bar_find, "session.more.find", Icon::Search),
+            MoreAction::FocusMode => (ux.focus_mode_enter, "session.more.focus_mode", Icon::Focus),
             MoreAction::Broadcast => (
                 wb.terminal_bar_broadcast,
                 "session.more.broadcast",
@@ -709,8 +717,11 @@ impl ShelluneView {
     fn session_more_shortcut(&self, action: MoreAction) -> Option<String> {
         let id = match action {
             MoreAction::Bar(BarControl::Reconnect) => "session.reconnect",
+            MoreAction::Bar(BarControl::Ai) => "ai.toggle_panel",
+            MoreAction::Bar(BarControl::Notes) => "notes.toggle_panel",
             MoreAction::Bar(BarControl::Monitor) => "monitor.toggle_panel",
-            MoreAction::Find => "terminal.search",
+            MoreAction::Bar(BarControl::Drawer) => "drawer.toggle",
+            MoreAction::FocusMode => "view.focus",
             MoreAction::Broadcast => "broadcast.toggle",
             MoreAction::BottomDrawer => "drawer.toggle",
             MoreAction::CommandHistory => "history.open",
@@ -736,9 +747,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let (label, selector, icon) = self.session_more_visual(id, action);
         let checked = match action {
-            MoreAction::Find => self
-                .pane_for(id)
-                .is_some_and(|pane| pane.read(cx).is_search_open()),
             MoreAction::Broadcast => self.broadcast_badge(id, true, cx).is_some(),
             MoreAction::BottomDrawer => self.bottom_drawer.open,
             MoreAction::ToggleSnippetQuickBar => self.snippet_quick_bar_open,
@@ -850,15 +858,13 @@ impl ShelluneView {
                         self.reclaim_focus(window, cx);
                     }
                 }
-                BarControl::Sidebar => self.toggle_session_sidebar(cx),
+                BarControl::Ai => self.toggle_session_chat(cx),
+                BarControl::Notes => self.toggle_notes_side_panel(cx),
                 BarControl::Monitor => self.toggle_session_monitor(id, window, cx),
+                BarControl::Drawer => self.toggle_bottom_drawer(cx),
             },
             MoreAction::FilesMode => self.files_toggle_focus(cx),
-            MoreAction::Find => {
-                if let Some(pane) = self.pane_for(id).cloned() {
-                    pane.update(cx, |pane, cx| pane.toggle_search(window, cx));
-                }
-            }
+            MoreAction::FocusMode => self.toggle_focus_mode(window, cx),
             MoreAction::Broadcast => self.toggle_active_broadcast(window, cx),
             MoreAction::BottomDrawer => self.toggle_bottom_drawer(cx),
             MoreAction::InsertSnippet => self.open_snippet_picker_for(id, cx),
@@ -1404,15 +1410,27 @@ impl ShelluneView {
                 Icon::Terminal,
             ),
             BarControl::Files => (strings.files_open, "session.more.files", Icon::Folder),
-            BarControl::Sidebar => {
-                let (label, icon) = self.session_sidebar_label();
-                (label, "session.more.sidebar", icon)
-            }
+            BarControl::Ai => (
+                crate::app::copy::ai_for(self.workspace.locale()).panel_title,
+                "session.more.ai",
+                Icon::Sparkle,
+            ),
+            BarControl::Notes => (
+                crate::app::copy::notes_for(self.workspace.locale()).title,
+                "session.more.notes",
+                Icon::File,
+            ),
             BarControl::Monitor => (
                 crate::app::copy::monitor_ux::monitor_ux_for(self.workspace.locale())
                     .menu_open_monitor,
                 "session.more.monitor",
                 Icon::Monitor,
+            ),
+            BarControl::Drawer => (
+                crate::app::copy::workbench_ux::workbench_ux_for(self.workspace.locale())
+                    .drawer_title,
+                "session.more.bottom_drawer",
+                Icon::Layers,
             ),
         }
     }
@@ -1541,7 +1559,7 @@ enum MoreSubmenu {
 enum MoreAction {
     Bar(BarControl),
     FilesMode,
-    Find,
+    FocusMode,
     Broadcast,
     BottomDrawer,
     InsertSnippet,
