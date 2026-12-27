@@ -170,9 +170,11 @@ locale_table! {
         /// Tooltip of the mode switch: the mode in force and what each mode does.
         mode_hint: "Mode: {mode}. Assistant can use terminal and file tools; sensitive actions ask for your approval. Pure Chat only talks and calls no tools. Click to switch.",
             "当前模式：{mode}。排障助手可调用终端、文件等工具，敏感操作需你审批；纯聊天只对话，不调用任何工具。点击切换。";
+        /// The one line of an empty conversation (R6).
+        empty_hint: "Ask anything. Terminal text is sent only when you attach it.", "直接提问即可，终端内容只在你附加后才会发送。";
         /// Empty page suggestion: attach the active terminal's recent output and ask.
         empty_recent_output: "Ask about the recent terminal output", "附上最近终端输出提问";
-        /// The line under it: what is attached.
+        /// Its tooltip: what is attached.
         empty_recent_output_detail: "Attaches the last 100 lines of {name}", "附上 {name} 最近 100 行输出";
         /// The question the recent-output suggestion puts in the composer.
         recent_output_prompt: "What does this terminal output show? Is anything wrong?",

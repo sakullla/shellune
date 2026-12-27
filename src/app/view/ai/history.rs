@@ -187,7 +187,9 @@ impl ShelluneView {
         cx.notify();
     }
 
-    fn history_actions(&self, id: &str, index: usize, cx: &mut Context<Self>) -> Div {
+    /// The row's menu button. `stop` makes it a tab stop: only the open conversation and
+    /// the one under the keyboard's cursor have one, so Tab does not walk the whole list.
+    fn history_actions(&self, id: &str, index: usize, stop: bool, cx: &mut Context<Self>) -> Div {
         let strings = copy::ai_for(self.workspace.locale());
         let metrics = self.metrics();
         let id = id.to_owned();
@@ -226,17 +228,24 @@ impl ShelluneView {
         div()
             .relative()
             .flex_none()
-            .child(
-                components::toggle_icon_button(Icon::More, active, metrics)
+            .child({
+                let button = components::toggle_icon_button(Icon::More, active, metrics)
                     .id(("ai.sidebar.actions", index))
                     .debug_selector(move || format!("ai.sidebar.item.{index}.more"))
-                    .tooltip(components::tooltip(strings.conversation_actions))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .tooltip(components::tooltip(strings.conversation_actions));
+                let open = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.ai_panel.sidebar_menu_target = Some(id.clone());
+                    this.toggle_picker(PickerKind::AiHistoryActions, 2, window, cx);
+                };
+                if stop {
+                    self.panel_menu_stop(button, open, cx)
+                } else {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.ai_panel.sidebar_menu_target = Some(id.clone());
-                        this.toggle_picker(PickerKind::AiHistoryActions, 2, window, cx);
-                    })),
-            )
+                        open(this, window, cx);
+                    }))
+                }
+            })
             .children(menu)
     }
 
@@ -284,17 +293,6 @@ impl ShelluneView {
         let needs_approval = self.ai_panel.streams.get(&id).is_some_and(|stream| {
             stream.current_approval.is_some() || stream.current_multi_file_approval.is_some()
         });
-        let title_ink = if active {
-            palette::ACCENT_ON_TINT
-        } else {
-            palette::TEXT_PRIMARY
-        };
-        let meta_ink = if active {
-            palette::ACCENT_ON_TINT
-        } else {
-            palette::TEXT_MUTED
-        };
-
         let mut meta = div()
             .flex()
             .items_center()
@@ -302,7 +300,7 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::NARROW))
             .text_size(metrics.caption_size())
-            .text_color(theme::swatch(meta_ink))
+            .text_color(theme::swatch(palette::TEXT_MUTED))
             .debug_selector(move || format!("ai.sidebar.item.{index}.meta"))
             .child(
                 div()
@@ -356,30 +354,33 @@ impl ShelluneView {
         } else if let Some(time) = age {
             meta = meta.child(div().flex_none().child(time));
         }
-        let actions = self.history_actions(&id, index, cx);
+        let menu_open = self.picker_is_open(PickerKind::AiHistoryActions)
+            && self.ai_panel.sidebar_menu_target.as_ref() == Some(&id);
+        let attention = components::Attention {
+            selected: active,
+            cursor,
+            menu_open,
+        };
+        let actions = components::RevealedActions::new(
+            format!("ai.sidebar.item.{id}.actions"),
+            components::ROW_GROUP,
+            attention,
+            self.history_actions(&id, index, attention.holds(), cx),
+        );
+        let state = if active {
+            ControlState::Selected
+        } else {
+            ControlState::Resting
+        };
         let query = query.clone();
         let menu_id = id.clone();
-        div()
+        components::list_row_frame(state, metrics)
             .id(SharedString::from(format!("ai.sidebar.item.{id}")))
             .debug_selector(move || format!("ai.sidebar.item.{index}"))
-            .relative()
-            .flex()
-            .flex_none()
             .flex_col()
-            .w_full()
-            .min_w_0()
-            .px(metrics.space(spacing::TIGHT))
-            .pt(metrics.space(spacing::NARROW))
-            .pb(metrics.space(spacing::HALF))
+            .items_start()
             .gap(metrics.space(spacing::HAIRLINE))
-            .rounded(metrics.radius_medium())
-            .border_1()
-            .border_color(theme::clear())
             .cursor_pointer()
-            .when(active, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
-            .when(!active, |row| {
-                row.hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-            })
             .when(cursor, |row| {
                 row.border_color(theme::swatch(palette::FOCUS_RING))
             })
@@ -412,7 +413,7 @@ impl ShelluneView {
                     } else {
                         metrics.body_weight()
                     })
-                    .text_color(theme::swatch(title_ink))
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(components::highlighted_text(
                         SharedString::from(title),
                         title_matches,

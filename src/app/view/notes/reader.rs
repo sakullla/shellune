@@ -2,11 +2,13 @@
 
 use super::*;
 
-/// Narrower docks use the Back arrow with the same tooltip.
-const BACK_LABEL_MIN_WIDTH: f32 = 362.0;
-
 #[derive(Clone, Copy)]
 enum ReaderAction {
+    Find,
+    Outline,
+    Details,
+    FocusReading,
+    AttachToAi,
     Pin,
     CopyMarkdown,
     Duplicate,
@@ -16,29 +18,19 @@ enum ReaderAction {
 }
 
 impl ShelluneView {
+    /// The reader's row away from the side panel: whose note it is, Edit and the menu. In
+    /// the side panel the same controls stand in the panel's head (R6).
     pub(super) fn notes_reader_header(
         &self,
         note: &Note,
         fit: NotesFit,
         show_dock: bool,
-        outline: bool,
-        can_reset: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let strings = copy::notes_for(locale);
-        let side = fit == NotesFit::SidePanel;
         let workspace = fit == NotesFit::Workspace;
-        let focus = side && self.notes_panel.focus_reading;
-        let id = note.id();
-        let writable = self.notes.can_write();
-        let write_state = if writable {
-            ControlState::Resting
-        } else {
-            ControlState::Disabled
-        };
-        let mut header = div()
+        let (scope, tone) = self.scope_badge_label(note.scope());
+        div()
             .flex()
             .flex_none()
             .items_center()
@@ -47,25 +39,43 @@ impl ShelluneView {
             .gap(metrics.space(spacing::HALF))
             .when(workspace, |row| {
                 row.px(metrics.scale(NOTES_DOC_INSET))
-                    .py(metrics.space(spacing::SNUG))
-                    .border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
+                    .py(metrics.space(spacing::TIGHT))
             })
             .when(!workspace, |row| row.pb(metrics.space(spacing::TIGHT)))
-            .debug_selector(|| "notes.detail.header".to_owned());
-        if side {
-            header = header.when(focus, |row| {
-                row.child(
-                    div()
-                        .debug_selector(|| "notes.side.focus_view".to_owned())
-                        .child(self.notes_focus_button(true, cx)),
+            .debug_selector(|| "notes.detail.header".to_owned())
+            .child(
+                self.note_scope_mark(note.scope(), scope, tone)
+                    .debug_selector(|| "notes.detail.scope".to_owned()),
+            )
+            .child(div().flex_1().min_w_0())
+            .child(self.notes_reader_tools(note, workspace, false, cx))
+            .when(show_dock, |row| {
+                row.child(self.notes_fullscreen_dock_button(cx))
+            })
+    }
+
+    /// The way back from a note open in the side panel: to the list, or out of focus
+    /// reading.
+    pub(super) fn notes_reader_back(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        let slot = div().flex().flex_1().min_w_0();
+        if self.notes_panel.focus_reading {
+            return slot.child(
+                self.panel_stop(
+                    components::icon_only_button(Icon::FullscreenExit, metrics)
+                        .bg(theme::swatch(palette::ACCENT_TINT))
+                        .id("notes.side.focus_reading"),
                 )
-            });
+                .debug_selector(|| "notes.side.focus_reading".to_owned())
+                .tooltip(components::tooltip(strings.exit_focus_reading))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.notes_set_focus_reading(false, cx);
+                })),
+            );
         }
-        if side && !focus {
-            let show_words = self.right_dock_tool_width(crate::app::workbench::DockTool::Notes)
-                >= metrics.scale(BACK_LABEL_MIN_WIDTH);
-            let button = if show_words {
+        slot.child(
+            self.panel_stop(
                 components::icon_label_button_sized(
                     Icon::ChevronLeft,
                     strings.back_to_list,
@@ -73,134 +83,57 @@ impl ShelluneView {
                     components::ButtonSize::Compact,
                     metrics,
                 )
-            } else {
-                components::icon_only_button(Icon::ChevronLeft, metrics)
-            };
-            header = header.child(
-                self.panel_stop(button.id("notes.detail.back"))
-                    .debug_selector(|| "notes.detail.back".to_owned())
-                    .tooltip(components::tooltip(strings.back_to_list))
-                    .on_click(cx.listener(|this, _, _, cx| this.notes_close_side_detail(cx))),
-            );
-        }
-        if !side {
-            let (scope, tone) = self.scope_badge_label(note.scope());
-            header = header.child(
-                self.note_scope_mark(note.scope(), scope, tone)
-                    .debug_selector(|| "notes.detail.scope".to_owned()),
-            );
-        }
-        header = header.child(div().flex_1().min_w_0());
-        let mut tools = div()
+                .id("notes.detail.back"),
+            )
+            .debug_selector(|| "notes.detail.back".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| this.notes_close_side_detail(cx))),
+        )
+    }
+
+    /// Edit and the menu with everything else.
+    pub(super) fn notes_reader_tools(
+        &self,
+        note: &Note,
+        words: bool,
+        side: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::notes_for(self.workspace.locale());
+        let id = note.id();
+        let writable = self.notes.can_write();
+        let state = if writable {
+            ControlState::Resting
+        } else {
+            ControlState::Disabled
+        };
+        let edit = if words {
+            components::compact_button_with_state(strings.edit, Variant::Secondary, state, metrics)
+        } else {
+            components::icon_only_button_with_state(Icon::Pencil, state, metrics)
+        };
+        div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.space(spacing::HALF))
-            .debug_selector(|| "notes.detail.head_row".to_owned());
-        if side && !focus {
-            tools = tools.child(self.notes_focus_button(false, cx));
-        }
-        if outline && (!side || focus) {
-            tools = tools.child(self.notes_outline_button(cx));
-        }
-        tools = tools.child(
-            self.panel_stop(
-                components::icon_only_button(Icon::Search, metrics).id("notes.detail.find"),
-            )
-            .debug_selector(|| "notes.detail.find".to_owned())
-            .when(self.notes_panel.find_open, |btn| {
-                btn.bg(theme::swatch(palette::ACCENT_TINT))
-            })
-            .tooltip(components::tooltip(strings.find_in_note))
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.notes_panel.find_open {
-                    this.notes_close_find(cx);
-                } else {
-                    this.notes_open_find(cx);
-                }
-            })),
-        );
-        if !side {
-            let pinned = note.pinned();
-            let copied = self.is_copied_feedback("notes.detail.copy_md");
-            tools = tools
-                .child(
-                    components::icon_only_button_with_state(
-                        if pinned { Icon::StarFilled } else { Icon::Star },
-                        write_state,
-                        metrics,
-                    )
-                    .id("notes.detail.pin")
-                    .debug_selector(|| "notes.detail.pin".to_owned())
-                    .when(pinned && writable, |btn| {
-                        btn.bg(theme::swatch(palette::ACCENT_TINT))
-                    })
-                    .tooltip(components::tooltip(if pinned {
-                        strings.unpin
-                    } else {
-                        strings.pin
-                    }))
-                    .when(writable, |btn| {
-                        self.panel_stop(btn).on_click(
-                            cx.listener(move |this, _, _, cx| this.toggle_note_pinned(id, cx)),
+            .gap(metrics.space(spacing::HAIRLINE))
+            .child(
+                edit.id("notes.detail.edit")
+                    .debug_selector(|| "notes.detail.edit".to_owned())
+                    .tooltip(components::tooltip(strings.edit))
+                    .when(writable, |button| {
+                        self.panel_stop(button).on_click(
+                            cx.listener(move |this, _, _, cx| this.open_edit_note(id, cx)),
                         )
                     }),
-                )
-                .child(
-                    self.panel_stop(
-                        components::icon_only_button(
-                            if copied { Icon::Check } else { Icon::Copy },
-                            metrics,
-                        )
-                        .id("notes.detail.copy_md"),
-                    )
-                    .debug_selector(|| "notes.detail.copy_md".to_owned())
-                    .tooltip(components::tooltip(if copied {
-                        copy::shared_for(locale).copied_short
-                    } else {
-                        strings.copy_markdown
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.copy_note_markdown(id, cx))),
-                );
-        }
-        if self.ai_enabled && !focus {
-            tools = tools.child(
-                self.panel_stop(
-                    components::icon_only_button(Icon::Sparkle, metrics)
-                        .id("notes.detail.attach_ai"),
-                )
-                .debug_selector(|| "notes.detail.attach_ai".to_owned())
-                .tooltip(components::tooltip(strings.attach_to_ai))
-                .on_click(cx.listener(move |this, _, _, cx| this.attach_note_to_ai(id, cx))),
-            );
-        }
-        if !focus {
-            tools = tools.child(self.notes_reader_more(note, side, can_reset, cx));
-        }
-        let edit = if workspace {
-            components::compact_button_with_state(
-                strings.edit,
-                Variant::Secondary,
-                write_state,
-                metrics,
             )
-            .ml(metrics.space(spacing::HAIRLINE))
-        } else {
-            components::icon_only_button_with_state(Icon::Pencil, write_state, metrics)
-        };
-        tools = tools.child(
-            edit.id("notes.detail.edit")
-                .debug_selector(|| "notes.detail.edit".to_owned())
-                .tooltip(components::tooltip(strings.edit))
-                .when(writable, |btn| {
-                    self.panel_stop(btn)
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_edit_note(id, cx)))
-                }),
-        );
-        if show_dock {
-            tools = tools.child(self.notes_fullscreen_dock_button(cx));
-        }
-        header.child(tools)
+            .child(self.notes_reader_more(note, side, cx))
+    }
+
+    fn notes_set_focus_reading(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.notes_panel.focus_reading = on;
+        self.notes_panel.list_focus_pending = true;
+        cx.notify();
     }
 
     pub(super) fn note_scope_mark(&self, scope: &NoteScope, label: String, tone: Tone) -> Div {
@@ -228,78 +161,60 @@ impl ShelluneView {
             .child(div().min_w_0().truncate().child(SharedString::from(label)))
     }
 
-    fn notes_focus_button(&self, focus: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let strings = copy::notes_for(self.workspace.locale());
-        self.panel_stop(
-            components::icon_only_button(
-                if focus {
-                    Icon::FullscreenExit
-                } else {
-                    Icon::Zoom
-                },
-                self.metrics(),
-            )
-            .id("notes.side.focus_reading"),
-        )
-        .debug_selector(|| "notes.side.focus_reading".to_owned())
-        .when(focus, |btn| btn.bg(theme::swatch(palette::ACCENT_TINT)))
-        .tooltip(components::tooltip(if focus {
-            strings.exit_focus_reading
-        } else {
-            strings.focus_reading
-        }))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.notes_panel.focus_reading = !focus;
-            this.notes_panel.list_focus_pending = true;
-            cx.notify();
-        }))
-    }
-
-    pub(super) fn notes_outline_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let strings = copy::notes_for(self.workspace.locale());
-        self.panel_stop(
-            components::icon_only_button(Icon::TabList, self.metrics())
-                .id("notes.detail.outline.toggle"),
-        )
-        .debug_selector(|| "notes.detail.outline.toggle".to_owned())
-        .tooltip(components::tooltip(strings.outline_button))
-        .when(self.notes_panel.outline_open, |btn| {
-            btn.bg(theme::swatch(palette::ACCENT_TINT))
-        })
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.notes_panel.outline_open = !this.notes_panel.outline_open;
-            cx.notify();
-        }))
-    }
-
-    fn notes_reader_more(
-        &self,
-        note: &Note,
-        side: bool,
-        can_reset: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn notes_reader_more(&self, note: &Note, side: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
         let id = note.id();
         let can_write = self.notes.can_write();
         let pinned = note.pinned();
-        let mut menu = Vec::new();
-        if side {
+        let can_reset = count_markdown_tasks(note.body()).0 > 0;
+        let focus = side && self.notes_panel.focus_reading;
+        let mut menu = vec![(
+            PickerItem::new("notes.detail.find", strings.find_in_note).icon(Icon::Search),
+            ReaderAction::Find,
+        )];
+        if note_outline(note).len() >= 2 {
             menu.push((
-                PickerItem::new(
-                    "notes.detail.pin",
-                    if pinned { strings.unpin } else { strings.pin },
-                )
-                .icon(if pinned { Icon::StarFilled } else { Icon::Star })
-                .enabled(can_write),
-                ReaderAction::Pin,
-            ));
-            menu.push((
-                PickerItem::new("notes.detail.copy_md", strings.copy_markdown).icon(Icon::Copy),
-                ReaderAction::CopyMarkdown,
+                PickerItem::new("notes.detail.outline.toggle", strings.outline_button)
+                    .icon(Icon::TabList),
+                ReaderAction::Outline,
             ));
         }
+        if side && !focus {
+            let words = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+            let (label, icon) = if self.notes_side_header_expanded {
+                (words.runbook_header_collapse, Icon::ChevronUp)
+            } else {
+                (words.runbook_header_expand, Icon::ChevronDown)
+            };
+            menu.push((
+                PickerItem::new("notes.side.details", label).icon(icon),
+                ReaderAction::Details,
+            ));
+            menu.push((
+                PickerItem::new("notes.side.focus_reading", strings.focus_reading).icon(Icon::Zoom),
+                ReaderAction::FocusReading,
+            ));
+        }
+        if self.ai_enabled {
+            menu.push((
+                PickerItem::new("notes.detail.attach_ai", strings.attach_to_ai).icon(Icon::Sparkle),
+                ReaderAction::AttachToAi,
+            ));
+        }
+        menu.push((
+            PickerItem::new(
+                "notes.detail.pin",
+                if pinned { strings.unpin } else { strings.pin },
+            )
+            .icon(if pinned { Icon::StarFilled } else { Icon::Star })
+            .enabled(can_write),
+            ReaderAction::Pin,
+        ));
+        menu.push((
+            PickerItem::new("notes.detail.copy_md", strings.copy_markdown).icon(Icon::Copy),
+            ReaderAction::CopyMarkdown,
+        ));
         menu.push((
             PickerItem::new("notes.detail.duplicate", strings.duplicate)
                 .icon(Icon::Copy)
@@ -347,6 +262,17 @@ impl ShelluneView {
                 PickerKind::NotesDetailMore(id),
                 items,
                 move |this, index, _window, cx| match actions.get(index) {
+                    Some(ReaderAction::Find) => this.notes_open_find(cx),
+                    Some(ReaderAction::Outline) => {
+                        this.notes_panel.outline_open = true;
+                        cx.notify();
+                    }
+                    Some(ReaderAction::Details) => {
+                        this.notes_side_header_expanded = !this.notes_side_header_expanded;
+                        cx.notify();
+                    }
+                    Some(ReaderAction::FocusReading) => this.notes_set_focus_reading(true, cx),
+                    Some(ReaderAction::AttachToAi) => this.attach_note_to_ai(id, cx),
                     Some(ReaderAction::Pin) => this.toggle_note_pinned(id, cx),
                     Some(ReaderAction::CopyMarkdown) => this.copy_note_markdown(id, cx),
                     Some(ReaderAction::Duplicate) => this.duplicate_note(id, cx),

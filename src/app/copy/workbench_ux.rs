@@ -392,10 +392,6 @@ locale_table! {
         ai_ext_mcp_no_servers: "No external MCP servers enabled. Configure servers in Settings → AI & MCP.", "尚未启用外部 MCP 服务。可在设置 → AI 与 MCP 中配置。";
         ai_ext_mcp_server_toggle_on: "Allow this server in this chat", "允许本对话使用此服务";
         ai_ext_mcp_server_toggle_off: "Mute this server in this chat", "本对话停用此服务";
-        ai_quick_attach_terminal: "+ Terminal", "+ 终端输出";
-        ai_quick_attach_terminal_tip: "Attach recent output without changing the draft", "只附加最近输出，保留当前草稿";
-        ai_quick_attach_last_error: "+ Last error", "+ 最近失败命令";
-        ai_quick_attach_last_error_tip: "Attach the failed command and its output without changing the draft", "只附加失败命令和输出，保留当前草稿";
         ai_quick_attach_no_terminal: "No active terminal with readable output.", "当前没有可附加输出的终端会话。";
         ai_quick_attach_no_error: "No failed command block found in the active terminal.", "当前终端未找到失败的命令块。";
         ai_summarize_compact_btn: "Summarize & compact", "总结并压缩历史";

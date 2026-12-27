@@ -2027,7 +2027,10 @@ fn the_token_count_and_the_mode_switch_explain_themselves(cx: &mut TestAppContex
         });
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("ai.thread.usage").is_some());
+    assert!(
+        cx.debug_bounds("ai.context.budget").is_none(),
+        "far from the limit the composer shows no usage"
+    );
     let (count, tip) = cx
         .update(|_window, app| view.read(app).ai_usage_for_test())
         .expect("a count is shown");
@@ -2047,9 +2050,9 @@ fn the_token_count_and_the_mode_switch_explain_themselves(cx: &mut TestAppContex
                 crate::app::notes::now_unix(),
             );
             reply.usage = Some(shellune_storage::AiStoredUsage {
-                input_units: 1200,
-                output_units: 300,
-                total_units: 1500,
+                input_units: 95_000,
+                output_units: 1_000,
+                total_units: 96_000,
             });
             view.ai_push_message_for_test(&conversation, reply, cx);
         });
@@ -2060,9 +2063,13 @@ fn the_token_count_and_the_mode_switch_explain_themselves(cx: &mut TestAppContex
         .expect("a count is shown");
     assert!(!count.starts_with('~'), "{count}");
     assert!(
-        tip.starts_with("Reported by the provider") && tip.contains("1500"),
+        tip.starts_with("Reported by the provider") && tip.contains("96000"),
         "{tip}"
     );
+    // 75% of the model's 128k window: the composer says so (R6).
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.context.budget").is_some());
+    assert!(cx.debug_bounds("ai.thread.usage").is_some());
 
     // The mode switch names the mode in force and says what both do.
     let tip = cx.update(|_window, app| view.read(app).ai_mode_tooltip_for_test());
@@ -2166,11 +2173,15 @@ fn a_suggestion_beside_a_terminal_attaches_its_context_and_waits_for_send(cx: &m
         "the terminal's suggestions come before the generic examples: \
          {diagnose:?} {recent:?} {example:?}"
     );
+    assert!(
+        cx.debug_bounds("ai.example.1").is_none(),
+        "three suggestions at most"
+    );
     let ux = crate::app::copy::ai_ux::ai_ux_for(Locale::English);
-    assert_eq!(
-        ai_tooltip_of(cx, "ai.empty.diagnose_failed").as_deref(),
-        Some(ux.empty_attach_hint),
-        "the card says it attaches and does not send"
+    let tip = ai_tooltip_of(cx, "ai.empty.diagnose_failed").unwrap_or_default();
+    assert!(
+        tip.starts_with("cargo clippy") && tip.ends_with(ux.empty_attach_hint),
+        "the row names the command and says it attaches and does not send: {tip}"
     );
     let conversation = cx.update(|_window, app| view.read(app).ai_conversation_id_for_test());
 
@@ -2946,7 +2957,7 @@ fn ai_first_message_in_view(cx: &mut VisualTestContext, count: usize) -> usize {
         .expect("a message is in view")
 }
 
-/// In the docked panel, tabs + conversation row share one head, the focused composer
+/// In the docked panel the conversation's row is the head (R6), the focused composer
 /// draws its focus ring, and narrowing the panel folds mode/token count into tooltips (R4).
 #[gpui::test]
 fn the_side_panel_head_composer_focus_ring_and_narrow_folding(cx: &mut TestAppContext) {
@@ -2962,11 +2973,10 @@ fn the_side_panel_head_composer_focus_ring_and_narrow_folding(cx: &mut TestAppCo
     );
     let metrics = cx.update(|_window, app| view.read(app).metrics_for_test());
     let head = bounds_of(cx, "ai.side_panel.head");
-    let tabs = bounds_of(cx, "side_panel.header");
-    let row = bounds_of(cx, "ai.thread_bar");
-    assert!(tabs.top() >= head.top() - px(0.5) && row.bottom() <= head.bottom() + px(0.5));
-    assert!(row.top() >= tabs.bottom() - px(0.5));
-    assert!(row.top() - tabs.bottom() < metrics.scale(theme::spacing::TIGHT));
+    assert!(
+        head.size.height < metrics.control_height() * 2.0,
+        "one row: {head:?}"
+    );
     let panel = bounds_of(cx, "ai.side_panel");
     let input = bounds_of(cx, "ai.input");
     let inset = metrics.scale(theme::spacing::SNUG);
@@ -2981,8 +2991,7 @@ fn the_side_panel_head_composer_focus_ring_and_narrow_folding(cx: &mut TestAppCo
     redraw(cx);
     assert!(cx.debug_bounds("ai.composer.focused").is_some());
 
-    // Usual width shows token count and worded mode toggle; min width folds them.
-    assert!(cx.debug_bounds("ai.thread.usage").is_some());
+    // Usual width shows the worded mode toggle; min width folds it.
     assert!(!cx.update(|_window, app| view.read(app).ai_composer_compact_for_test()));
     let wide_mode = bounds_of(cx, "ai.mode.toggle");
     assert!(wide_mode.size.width > metrics.compact_control_height() + px(4.0));
@@ -3526,8 +3535,11 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
         "R10: AI must never implicitly scrape terminal scrollback"
     );
 
-    // 1. Live External MCP pill + popover + quick session toggle + crashed-server Reconnect.
-    assert!(cx.debug_bounds("ai.ext_mcp.pill").is_some());
+    // 1. External MCP problem mark + popover + quick session toggle + crashed-server Reconnect.
+    assert!(
+        cx.debug_bounds("ai.ext_mcp.pill").is_none(),
+        "pure chat uses no server, so none is a problem"
+    );
     assert!(cx.update(|_window, app| {
         view.read(app)
             .ai_tool_specs_for_mode(true)
@@ -3567,14 +3579,21 @@ async fn t6_ai_composer_external_mcp_status_explicit_quick_attach_and_history_su
         }),
         "session toggle disables external MCP tools for this chat"
     );
-    click(cx, "ai.ext_mcp.pill");
+    press_key(cx, "escape");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.ext_mcp.pill").is_none());
+    // Without a problem the servers are in the conversation's menu.
+    click(cx, "ai.more");
+    click(cx, "ai.more.external");
+    assert!(cx.debug_bounds("ai.ext_mcp.popover").is_some());
+    press_key(cx, "escape");
     redraw(cx);
 
-    // 2. Explicit `+ Terminal` and `+ Last error` quick-attach chips (redacted & previewable).
-    assert!(cx.debug_bounds("ai.quick_attach.terminal").is_some());
-    assert!(cx.debug_bounds("ai.quick_attach.last_error").is_some());
-    click(cx, "ai.quick_attach.terminal");
-    click(cx, "ai.quick_attach.last_error");
+    // 2. Recent output and the failed command, attached from the menu (redacted & previewable).
+    for source in ["ai.attach.recent_output", "ai.block.pick.0"] {
+        click(cx, "ai.attach.trigger");
+        click(cx, source);
+    }
     redraw(cx);
     let chips = cx.update(|_window, app| view.read(app).ai_context_for_test().chips().to_vec());
     assert_eq!(chips.len(), 2, "explicit clicks attached both chips");
@@ -3813,7 +3832,8 @@ async fn t6_a2_ai_compact_odd_alternation_send_block_and_ext_mcp_mute_enforcemen
     redraw(cx);
 
     // 4. Per-session disable blocks external MCP tool execution at dispatch time with `policy_denied`.
-    click(cx, "ai.ext_mcp.pill");
+    click(cx, "ai.more");
+    click(cx, "ai.more.external");
     redraw(cx);
     click(cx, "ai.ext_mcp.session_toggle");
     redraw(cx);
@@ -3903,12 +3923,13 @@ async fn ai_context_budget_opens_read_only_and_compacts_only_on_explicit_request
     });
     redraw(cx);
 
-    assert!(
-        cx.debug_bounds("ai.context.budget").is_some(),
-        "context budget meter must render even with < 20 messages"
-    );
-    click(cx, "ai.context.budget");
-    redraw(cx);
+    assert!(cx.debug_bounds("ai.context.budget").is_none());
+    let open_usage = |cx: &mut VisualTestContext| {
+        click(cx, "ai.more");
+        click(cx, "ai.more.context");
+        redraw(cx);
+    };
+    open_usage(cx);
     assert!(cx.debug_bounds("ai.context.details").is_some());
     assert!(cx.debug_bounds("ai.context.compact").is_some());
     // Shift+Tab from the group reaches its last action. Tab wraps to
@@ -3917,7 +3938,7 @@ async fn ai_context_budget_opens_read_only_and_compacts_only_on_explicit_request
     press_key(cx, "tab");
     activate_focused_button(cx);
     assert!(cx.debug_bounds("ai.inspector").is_none());
-    click(cx, "ai.context.budget");
+    open_usage(cx);
     let inspector = bounds_of(cx, "ai.inspector");
     assert!(inspector.bottom() <= bounds_of(cx, "ai.composer").top() + px(1.0));
     assert_eq!(
@@ -3928,7 +3949,7 @@ async fn ai_context_budget_opens_read_only_and_compacts_only_on_explicit_request
     press_key(cx, "escape");
     assert!(cx.debug_bounds("ai.context.details").is_none());
     assert_eq!(destination_of(&view, cx), Destination::Ai);
-    click(cx, "ai.context.budget");
+    open_usage(cx);
     click(cx, "ai.context.compact");
     redraw(cx);
     assert!(cx.debug_bounds("ai.context.details").is_none());
@@ -4610,7 +4631,7 @@ fn retrying_an_unreadable_chat_file_keeps_new_turns_separate_from_recovered_hist
 }
 
 #[gpui::test]
-fn a_terminal_shortcut_attaches_only_and_the_suggestion_preview_hides_credentials(
+fn attaching_from_the_menu_only_attaches_and_the_suggestion_hides_credentials(
     cx: &mut TestAppContext,
 ) {
     let dir = TempDir::new("chat-attach-only");
@@ -4624,21 +4645,12 @@ fn a_terminal_shortcut_attaches_only_and_the_suggestion_preview_hides_credential
     );
     let redacted = shellune_core::redact::redact_sensitive_text(command, &[]);
     assert!(redacted.redacted);
-    assert!(crate::app::components::drawn::shown(&redacted.text).is_some());
-    assert!(crate::app::components::drawn::shown(command).is_none());
-    assert!(cx.debug_bounds("ai.quick_attach.row").is_none());
-    for (row, action) in [
-        ("ai.empty.diagnose_failed", "ai.quick_attach.last_error"),
-        ("ai.empty.recent_output", "ai.quick_attach.terminal"),
-    ] {
-        let main = bounds_of(cx, row);
-        let plus = bounds_of(cx, action);
-        assert!(
-            main.right() <= plus.left()
-                && main.top() <= plus.top()
-                && main.bottom() >= plus.bottom()
-        );
-        click(cx, action);
+    let tip = ai_tooltip_of(cx, "ai.empty.diagnose_failed").unwrap_or_default();
+    assert!(tip.starts_with(&redacted.text), "{tip}");
+    assert!(!tip.contains("sk-example"), "{tip}");
+    for source in ["ai.attach.recent_output", "ai.block.pick.0"] {
+        click(cx, "ai.attach.trigger");
+        click(cx, source);
         assert_eq!(
             cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app)),
             Some(String::new())

@@ -9947,9 +9947,6 @@ ai_strings! {
     clear_chat: "Clear chat", "清空当前对话";
     /// Clear all local history button
     clear_all_history: "Clear all history", "清空全部本机历史";
-    /// Empty chat message
-    empty_chat: "Only attached terminal text is shared.",
-        "只会发送你主动附加的终端内容。";
     /// User role label
     role_user: "You", "你";
     /// Assistant role label
@@ -10117,8 +10114,6 @@ ai_strings! {
     new_content: "New content", "有新内容";
     /// Way back to the newest text after scrolling up
     scroll_to_bottom: "Back to bottom", "回到底部";
-    /// Heading of the empty conversation
-    empty_title: "Ask about your terminal", "从一个终端问题开始";
     /// First example prompt of the empty conversation
     example_one: "Why does SSH reject my public key?",
         "怎样排查 SSH 公钥认证失败？";
@@ -11198,10 +11193,6 @@ shared_strings! {
     copied_short: "Copied", "已复制";
     /// Tooltip of a side panel's close button
     close_panel: "Close panel", "关闭面板";
-    /// The side panel's AI tab
-    side_tab_ai: "AI", "AI 助手";
-    /// The side panel's notes tab
-    side_tab_notes: "Runbooks", "运维手册";
     /// Side panel drag divider tooltip
     side_panel_divider_hint: "Drag to resize · Double-click to reset", "拖拽调整宽度 · 双击重置";
     /// Tooltip hint on a safe Markdown link

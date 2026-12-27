@@ -97,6 +97,11 @@ impl ShelluneView {
         }
     }
 
+    /// How much of the context window the next message fills, as the menu says it.
+    pub(super) fn ai_context_share(&self, conversation: &str, cx: &App) -> String {
+        context_pct(self.ai_context_budget_for(conversation, cx))
+    }
+
     pub(super) fn ai_usage_button(
         &self,
         conversation: &str,
@@ -111,7 +116,8 @@ impl ShelluneView {
         let words = copy::workbench_ux::workbench_ux_for(locale);
         let budget = self.ai_context_budget_for(conversation, cx);
         let busy = self.ai_compact_busy.contains(conversation);
-        if !busy && usage.is_none() && budget.used_tokens == 0 {
+        // Below the warning the figure is in the conversation's menu (R6, ADR-7).
+        if !busy && !budget.is_warning() {
             return None;
         }
         let estimate = copy::fill(

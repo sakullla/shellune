@@ -4368,6 +4368,19 @@ impl PickerKind {
         )
     }
 
+    /// Whether the picker is the "⋯" menu of a page: a fixed set of commands, shown whole
+    /// and without a search field however many there are.
+    #[must_use]
+    pub(crate) fn is_command_menu(self) -> bool {
+        matches!(self, Self::AiMore | Self::NotesDetailMore(_))
+    }
+
+    /// Whether `count` choices get a search field.
+    #[must_use]
+    pub(crate) fn searchable(self, count: usize) -> bool {
+        self.always_searchable() || (count >= PICKER_SEARCH_FROM && !self.is_command_menu())
+    }
+
     /// Whether the picker always has a search field, however few its choices: a menu
     /// whose list grows with the user's data (context to attach, notes to append to)
     /// is narrowed by typing from the first entry on.
@@ -4703,7 +4716,7 @@ impl ShelluneView {
         })
         .detach();
         let focus = cx.focus_handle();
-        if count >= PICKER_SEARCH_FROM || kind.always_searchable() {
+        if kind.searchable(count) {
             window.focus(query.read(cx).focus_handle());
         } else {
             window.focus(&focus);

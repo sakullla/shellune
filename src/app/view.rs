@@ -144,6 +144,7 @@ mod sessions;
 pub(crate) mod settings;
 mod shell;
 mod shell_profiles;
+mod side_panel;
 mod snippet_use;
 mod startup;
 mod sync;
@@ -1743,6 +1744,8 @@ pub struct ShelluneView {
     /// stops of the window's keyboard order, and their focus style draws the ring that
     /// says which one holds the keys.
     files_bar: file_browser::toolbar::BarState,
+    /// The AI or Notes panel that has the keyboard, as of the last frame.
+    side_panel_held: Option<side_panel::HeldKeyboard>,
     files_toolbar_upload_focus: FocusHandle,
     files_toolbar_download_focus: FocusHandle,
     files_card_upload_focus: FocusHandle,
@@ -4936,6 +4939,7 @@ impl ShelluneView {
             files_delete_scroll: UniformListScrollHandle::new(),
             files_search_scroll: UniformListScrollHandle::new(),
             files_bar: file_browser::toolbar::BarState::new(cx),
+            side_panel_held: None,
             files_toolbar_upload_focus: cx.focus_handle(),
             files_toolbar_download_focus: cx.focus_handle(),
             files_card_upload_focus: cx.focus_handle(),
@@ -22704,37 +22708,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Switches between AI and Notes in-place inside the shared AI/Notes header (R3).
-    pub(super) fn switch_ai_notes_slot(
-        &mut self,
-        from: SessionSidePanel,
-        to: SessionSidePanel,
-        cx: &mut Context<Self>,
-    ) {
-        let enabled = match to {
-            SessionSidePanel::Ai => self.ai_enabled,
-            SessionSidePanel::Notes => self.notes_enabled,
-            SessionSidePanel::Monitor => self.monitor_available_for_active(),
-        };
-        if !enabled {
-            return;
-        }
-        self.markdown_selection.clear();
-        self.drop_ai_pickers();
-        self.right_dock.replace_slot(
-            Self::side_panel_to_dock_tool(from),
-            Self::side_panel_to_dock_tool(to),
-        );
-        self.sync_session_side_panel_from_dock();
-        match to {
-            SessionSidePanel::Ai => self.ai_prepare_for_display(cx),
-            SessionSidePanel::Notes => self.ensure_notes_search_field(cx),
-            SessionSidePanel::Monitor => self.monitor_prepare_for_display(cx),
-        }
-        self.monitor_follow_surface(cx);
-        cx.notify();
-    }
-
     /// Opens the side panel on `tab`, or closes it when it already shows `tab`: what
     /// the module's shortcut and buttons do beside a terminal (ADR-1, R3).
     pub(super) fn toggle_side_panel_tab(&mut self, tab: SessionSidePanel, cx: &mut Context<Self>) {
@@ -22890,244 +22863,6 @@ impl ShelluneView {
                     && area.marked_text_range(window, cx).is_some()
             })
         })
-    }
-
-    /// The AI/Notes side panel's header: the AI | Notes tabs (a single title when only one
-    /// module is available), Expand to full screen, then Close. The tab shown does nothing
-    /// when clicked; another switches to its module as it was left (ADR-1). Monitor is not
-    /// a tab here: it fills the same row with its own title (`monitor_panel_header`, R1).
-    pub(super) fn side_panel_header(
-        &self,
-        active: SessionSidePanel,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let ai_strings = copy::ai_for(locale);
-        let notes_strings = copy::notes_for(locale);
-        let shared = copy::shared_for(locale);
-        let tab_count = usize::from(self.ai_enabled) + usize::from(self.notes_enabled);
-
-        let leading: gpui::AnyElement = if active != SessionSidePanel::Monitor && tab_count >= 2 {
-            let ai_active = active == SessionSidePanel::Ai;
-            let notes_active = active == SessionSidePanel::Notes;
-
-            let mut track = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .max_w_full()
-                .overflow_hidden()
-                .gap(metrics.space(spacing::HAIRLINE))
-                .p(metrics.space(spacing::HAIRLINE))
-                .rounded(metrics.radius_medium())
-                .bg(theme::swatch(palette::SEGMENT_TRACK))
-                .border_1()
-                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.8))
-                .debug_selector(|| "side_panel.segmented".to_owned());
-
-            if self.ai_enabled {
-                let mut seg = div()
-                    .id(if ai_active {
-                        "side.segment.ai"
-                    } else {
-                        "notes.side.switch_ai"
-                    })
-                    .debug_selector(move || {
-                        if ai_active {
-                            "side.segment.ai".to_owned()
-                        } else {
-                            "notes.side.switch_ai".to_owned()
-                        }
-                    })
-                    .flex()
-                    .flex_shrink()
-                    .min_w_0()
-                    .items_center()
-                    .justify_center()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .px(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::HAIRLINE))
-                    .rounded(metrics.radius_small())
-                    .text_size(metrics.caption_size())
-                    .cursor_pointer()
-                    .child(
-                        icons::icon(
-                            Icon::Sparkle,
-                            metrics.small_icon_size(),
-                            if ai_active {
-                                theme::swatch(palette::ACCENT)
-                            } else {
-                                theme::swatch(palette::TEXT_MUTED)
-                            },
-                        )
-                        .flex_none(),
-                    )
-                    .tooltip(components::tooltip(ai_strings.panel_title))
-                    .child(div().min_w_0().truncate().child(shared.side_tab_ai));
-                if ai_active {
-                    seg = seg
-                        .bg(theme::swatch(palette::SEGMENT_THUMB))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER_STRONG))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY));
-                } else {
-                    seg = seg
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .hover(|style| {
-                            style
-                                .bg(theme::swatch(palette::SURFACE_HOVER))
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        })
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.switch_ai_notes_slot(
-                                SessionSidePanel::Notes,
-                                SessionSidePanel::Ai,
-                                cx,
-                            );
-                        }))
-                        .map(|seg| self.panel_stop(seg));
-                }
-                track = track.child(seg);
-            }
-
-            if self.notes_enabled {
-                let mut seg = div()
-                    .id(if notes_active {
-                        "side.segment.notes"
-                    } else {
-                        "ai.side.switch_notes"
-                    })
-                    .debug_selector(move || {
-                        if notes_active {
-                            "side.segment.notes".to_owned()
-                        } else {
-                            "ai.side.switch_notes".to_owned()
-                        }
-                    })
-                    .flex()
-                    .flex_shrink()
-                    .min_w_0()
-                    .items_center()
-                    .justify_center()
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .px(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::HAIRLINE))
-                    .rounded(metrics.radius_small())
-                    .text_size(metrics.caption_size())
-                    .cursor_pointer()
-                    .child(
-                        icons::icon(
-                            Icon::File,
-                            metrics.small_icon_size(),
-                            if notes_active {
-                                theme::swatch(palette::ACCENT)
-                            } else {
-                                theme::swatch(palette::TEXT_MUTED)
-                            },
-                        )
-                        .flex_none(),
-                    )
-                    .tooltip(components::tooltip(notes_strings.title))
-                    .child(div().min_w_0().truncate().child(shared.side_tab_notes));
-                let session_notes_count = self.active_session_bound_notes_count();
-                if session_notes_count > 0 {
-                    seg = seg.child(
-                        div()
-                            .flex_none()
-                            .px(metrics.space(spacing::HAIRLINE))
-                            .rounded(metrics.radius_small())
-                            .bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_size(metrics.caption_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                            .child(SharedString::from(session_notes_count.to_string())),
-                    );
-                }
-                if notes_active {
-                    seg = seg
-                        .bg(theme::swatch(palette::SEGMENT_THUMB))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER_STRONG))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY));
-                } else {
-                    seg = seg
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .hover(|style| {
-                            style
-                                .bg(theme::swatch(palette::SURFACE_HOVER))
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        })
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.switch_ai_notes_slot(
-                                SessionSidePanel::Ai,
-                                SessionSidePanel::Notes,
-                                cx,
-                            );
-                            if !this.pointer_input {
-                                this.focus_notes_panel();
-                            }
-                        }))
-                        .map(|seg| self.panel_stop(seg));
-                }
-                track = track.child(seg);
-            }
-
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .items_center()
-                .child(track)
-                .into_any_element()
-        } else {
-            let (icon, tint, title) = match active {
-                SessionSidePanel::Ai => (
-                    Icon::Sparkle,
-                    theme::swatch(palette::ACCENT),
-                    ai_strings.panel_title,
-                ),
-                SessionSidePanel::Notes => (
-                    Icon::File,
-                    theme::swatch(palette::TEXT_SECONDARY),
-                    notes_strings.title,
-                ),
-                SessionSidePanel::Monitor => (
-                    Icon::Monitor,
-                    theme::swatch(palette::ACCENT),
-                    copy::monitor_ux::monitor_ux_for(locale).panel_title,
-                ),
-            };
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(metrics.space(spacing::TIGHT))
-                .child(icons::icon(icon, metrics.small_icon_size(), tint))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(metrics.label_size())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .child(title),
-                )
-                .into_any_element()
-        };
-
-        let action = (active == SessionSidePanel::Notes)
-            .then(|| self.notes_import_button(cx).into_any_element());
-        self.side_panel_header_row(active, leading, action, cx)
     }
 
     /// The one row the AI, Notes and Monitor side panels share: what the panel is, its
@@ -32032,12 +31767,16 @@ impl Render for ShelluneView {
         }
         if self.focus_lost_watch.is_none() {
             self.focus_lost_watch = Some(cx.on_focus_lost(window, |view, window, cx| {
-                if !view.files_keep_keyboard(window, cx) && !view.vault_keep_keyboard(window, cx) {
+                if !view.files_keep_keyboard(window, cx)
+                    && !view.vault_keep_keyboard(window, cx)
+                    && !view.side_panel_keep_keyboard(window, cx)
+                {
                     view.reclaim_focus(window, cx);
                 }
             }));
         }
         self.files_note_keyboard(window, cx);
+        self.side_panel_note_keyboard(window, cx);
         self.files_settle_parked(window, cx);
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;

@@ -32985,6 +32985,7 @@ fn runbook_notes_dangling_rebind_and_ai_handoff(cx: &mut TestAppContext) {
     );
 
     // Explicit Attach-to-AI adds a visible Note context chip to the AI panel.
+    click(cx, "notes.detail.more");
     click(cx, "notes.detail.attach_ai");
     cx.run_until_parked();
     assert_eq!(
@@ -37293,6 +37294,7 @@ fn a_note_is_written_found_and_attached_to_the_ai_inside_the_side_panel(cx: &mut
         cx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
         Some(saved)
     );
+    click(cx, "notes.detail.more");
     click(cx, "notes.detail.attach_ai");
     assert!(cx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
     assert_eq!(
@@ -37302,8 +37304,8 @@ fn a_note_is_written_found_and_attached_to_the_ai_inside_the_side_panel(cx: &mut
     assert!(cx.debug_bounds("ai.chip.0").is_some());
     no_dialog(cx, "attached");
 
-    // Back on the Notes tab the note's page is still open.
-    click(cx, "ai.side.switch_notes");
+    // Back in the notes the note's page is still open.
+    click(cx, "session.sidebar.notes");
     assert_eq!(
         cx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
         Some(saved)
@@ -37890,8 +37892,7 @@ fn t6_notes_editor_modes_toolbar_monospace_tab_ring_and_all_problem_validations(
     cx.update(|_window, app| view.update(app, |view, cx| view.open_new_note_tool(cx)));
     cx.run_until_parked();
 
-    // Explicit New heading and Edit | Preview | Split available in wide modal.
-    assert!(cx.debug_bounds("notes.editor.heading").is_some());
+    // Edit | Preview | Split available in wide modal.
     assert!(cx.debug_bounds("notes.editor.mode.edit").is_some());
     assert!(cx.debug_bounds("notes.editor.mode.preview").is_some());
     assert!(cx.debug_bounds("notes.editor.mode.split").is_some());
@@ -38059,8 +38060,14 @@ fn t6_notes_chip_tags_autocomplete_and_clickable_reader_tag_filter(cx: &mut Test
     });
     cx.run_until_parked();
 
-    // Persistent format hint and existing-tag autocomplete suggestions are rendered.
-    assert!(cx.debug_bounds("notes.editor.tags_hint").is_some());
+    // Existing tags are suggested once the tag field has the keyboard.
+    assert!(cx.debug_bounds("notes.editor.tag_suggestions").is_none());
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.focus_notes_editor_tags_for_test(window, cx)
+        });
+    });
+    redraw(cx);
     assert!(cx.debug_bounds("notes.editor.tag_suggestions").is_some());
 
     // Click an existing-tag autocomplete suggestion -> commits chip.
@@ -38069,8 +38076,6 @@ fn t6_notes_chip_tags_autocomplete_and_clickable_reader_tag_filter(cx: &mut Test
         cx.update(|_window, app| view.read(app).notes_editor_tag_chips_for_test()),
         Some(vec!["nginx".to_owned()])
     );
-    // Persistent hint remains visible after chips are populated.
-    assert!(cx.debug_bounds("notes.editor.tags_hint").is_some());
 
     // Typing a comma commits a chip; pressing Enter commits another; Backspace on empty removes last.
     cx.update(|window, app| {
@@ -38189,6 +38194,7 @@ fn t6_notes_pin_sort_duplicate_copy_export_duplicate_h1_and_side_panel_collapse(
     cx.run_until_parked();
 
     // Pin Zebra -> persisted to notes.json and pinned row sorts first with pinned indicator.
+    click(cx, "notes.detail.more");
     click(cx, "notes.detail.pin");
     assert!(
         cx.update(|_window, app| {
@@ -38235,6 +38241,7 @@ fn t6_notes_pin_sort_duplicate_copy_export_duplicate_h1_and_side_panel_collapse(
         view.update(app, |view, cx| view.notes_select_for_test(alpha_id, cx));
     });
     cx.run_until_parked();
+    click(cx, "notes.detail.more");
     click(cx, "notes.detail.copy_md");
     let copied = cx
         .read_from_clipboard()
@@ -47237,17 +47244,13 @@ fn notes_terminal_capture_checklist_reset_outline_and_template_defaults_work(
         })
     });
     cx.run_until_parked();
-    if cx.debug_bounds("notes.side.summary_strip.toggle").is_some() {
-        click(cx, "notes.side.summary_strip.toggle");
-    }
+    click(cx, "notes.detail.more");
+    click(cx, "notes.side.details");
     assert!(
         cx.debug_bounds("notes.detail.tasks").is_some(),
         "checklist progress badge renders in detail header"
     );
-    assert!(
-        cx.debug_bounds("notes.detail.outline.toggle").is_some(),
-        "outline button renders for multi-heading notes"
-    );
+    click(cx, "notes.detail.more");
     click(cx, "notes.detail.outline.toggle");
     assert!(
         cx.debug_bounds("notes.detail.outline").is_some(),

@@ -48,7 +48,7 @@ impl ShelluneView {
         let strings = copy::shared_for(self.workspace.locale());
         let on_pick: PickHandler = Rc::new(on_pick);
         let items = items.into();
-        let searchable = items.len() >= PICKER_SEARCH_FROM || kind.always_searchable();
+        let searchable = kind.searchable(items.len());
         let query = picker.query.read(cx).text().to_owned();
         let visible = picker_matches(&items, &query);
         #[cfg(test)]
@@ -71,6 +71,9 @@ impl ShelluneView {
         };
         let rows = if kind == PickerKind::AiAttach {
             ATTACH_ROWS
+        } else if kind.is_command_menu() {
+            // Every command and heading, as far as the window goes.
+            f32::from(u8::try_from(items.len() * 2).unwrap_or(u8::MAX))
         } else {
             PICKER_ROWS
         };

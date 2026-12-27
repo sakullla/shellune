@@ -109,8 +109,8 @@ const AI_PROMPT_MAX_HEIGHT: f32 = 120.0;
 
 /// Maximum height of the AI transcript in modal form, before zoom.
 const AI_MODAL_CHAT_MAX_HEIGHT: f32 = 360.0;
-const AI_EMPTY_PROMPTS_MAX_WIDTH: f32 = 340.0;
-const AI_EMPTY_PROMPTS_FULL_WIDTH: f32 = 560.0;
+/// The widest the empty page's line and suggestions get, before zoom.
+const AI_EMPTY_MAX_WIDTH: f32 = 560.0;
 const AI_COMPOSER_MIN_HEIGHT: f32 = 48.0;
 const AI_COMPOSER_FULL_MIN_HEIGHT: f32 = 56.0;
 /// Docked panel width, before text scale, under which the composer's bottom row is
@@ -1491,21 +1491,8 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Explicitly attaches the active terminal's most recent failed command block
-    /// (exit code != 0) as a redacted, previewable chip (zero implicit scraping, R8/R10).
-    pub fn ai_attach_latest_failed_block(&mut self, cx: &mut Context<Self>) {
-        if !self.ai_enabled {
-            return;
-        }
-        let Some((block_id, _code, _preview, cwd)) = self.ai_latest_failed_block(cx) else {
-            let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-            self.toast(Tone::Info, wb.ai_quick_attach_no_error, None, cx);
-            return;
-        };
-        self.ai_attach_failed_block(block_id, cwd, cx);
-    }
-
-    /// Both actions on a suggestion refer to the exact command shown there.
+    /// Attaches the failed command the empty page's suggestion showed, and answers
+    /// whether it was still there to attach.
     fn ai_attach_failed_block(
         &mut self,
         block_id: CommandBlockId,
@@ -7684,18 +7671,12 @@ impl ShelluneView {
 
     /// Renders the Built-in AI Assistant session right-side docked panel (`SessionSidePanel::Ai`).
     ///
-    /// The panel's tabs and the conversation's own row form one head with one rule
-    /// under both, so the panel does not stack two bordered bars; the body below keeps
-    /// the panel's even inset. `window` lets the composer show its focus ring (R4).
+    /// The conversation's title, New, the menu and the way out share one row (R6). `window`
+    /// lets the composer show its focus ring (R4).
     pub(super) fn ai_side_panel(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let header = self
-            .side_panel_header(super::SessionSidePanel::Ai, cx)
-            .border_b_0();
         let conv_id = self.ai_conversation_id();
-        let thread_bar = self
-            .ai_thread_bar(&conv_id, AiSurfaceMode::SidePanel, cx)
-            .px(metrics.scale(spacing::SNUG));
+        let head = self.ai_thread_bar(&conv_id, AiSurfaceMode::SidePanel, cx);
 
         div()
             .flex()
@@ -7711,16 +7692,10 @@ impl ShelluneView {
             .debug_selector(|| "ai.side_panel".to_owned())
             .child(
                 div()
-                    .flex()
-                    .flex_col()
                     .flex_none()
                     .w_full()
-                    .min_w_0()
-                    .border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .debug_selector(|| "ai.side_panel.head".to_owned())
-                    .child(header)
-                    .child(thread_bar),
+                    .child(head),
             )
             .child(
                 div()
@@ -7838,7 +7813,7 @@ impl ShelluneView {
                 }
             }));
 
-        // The side panel draws the conversation's row in its head, beside its tabs.
+        // The side panel draws the conversation's row as its head.
         if mode != AiSurfaceMode::SidePanel {
             root = root.child(self.ai_thread_bar(&conv_id, mode, cx));
         }
@@ -8525,15 +8500,8 @@ impl ShelluneView {
         }
 
         dock_items.push(
-            self.ai_composer(
-                &conv_id,
-                active_provider.is_some(),
-                mode,
-                is_empty_chat || reviewing,
-                window,
-                cx,
-            )
-            .flex_none(),
+            self.ai_composer(&conv_id, active_provider.is_some(), mode, window, cx)
+                .flex_none(),
         );
 
         // With a pending decision, let the preview use the height left
@@ -8840,25 +8808,29 @@ impl ShelluneView {
                 AiMoreAction::Settings,
             ),
         ]);
-        if has_messages || self.ai_panel.is_streaming_conversation(conv_id) {
-            more.push((
-                PickerItem::new(
-                    "ai.more.context",
-                    copy::ai_ux::ai_ux_for(self.workspace.locale()).usage_title,
-                )
-                .group(strings.assistant_group),
-                AiMoreAction::Inspector(AiInspectorKind::Usage),
-            ));
-        }
+        // The composer shows the usage only near the limit, so its figure is here (R6).
+        more.push((
+            PickerItem::new(
+                "ai.more.context",
+                copy::ai_ux::ai_ux_for(self.workspace.locale()).usage_title,
+            )
+            .detail(self.ai_context_share(conv_id, cx))
+            .group(strings.assistant_group),
+            AiMoreAction::Inspector(AiInspectorKind::Usage),
+        ));
         if !self.ext_mcp.library.servers().is_empty() {
+            let mut external = PickerItem::new(
+                "ai.more.external",
+                copy::workbench_ux::workbench_ux_for(self.workspace.locale())
+                    .ai_ext_mcp_popover_title,
+            )
+            .icon(Icon::Plug)
+            .group(strings.assistant_group);
+            if let Some(state) = self.ai_ext_mcp_state(conv_id) {
+                external = external.detail(state);
+            }
             more.push((
-                PickerItem::new(
-                    "ai.more.external",
-                    copy::workbench_ux::workbench_ux_for(self.workspace.locale())
-                        .ai_ext_mcp_popover_title,
-                )
-                .icon(Icon::Plug)
-                .group(strings.assistant_group),
+                external,
                 AiMoreAction::Inspector(AiInspectorKind::ExternalMcp),
             ));
         }
@@ -8907,8 +8879,6 @@ impl ShelluneView {
 
         let inline_thread_picker = mode.shows_inline_thread_switcher().then(|| {
             let threads = self.ai_history.threads_for_scope(&scope);
-            let thread_count_badge =
-                (threads.len() > 1).then(|| SharedString::from(threads.len().to_string()));
             let now = now_unix();
             let mut thread_ids: Vec<String> = Vec::with_capacity(threads.len().max(1));
             let mut items: Vec<PickerItem> = Vec::with_capacity(threads.len().max(1));
@@ -8937,16 +8907,43 @@ impl ShelluneView {
                 items.push(PickerItem::new("ai.thread.pick.0", strings.new_chat).chosen(true));
                 thread_ids.push(conv_id.to_owned());
             }
+            let open = self.picker_is_open(PickerKind::AiThread);
+            let count = items.len();
+            let trigger = components::select_trigger(
+                active_title.clone(),
+                None,
+                open,
+                true,
+                components::TriggerShape {
+                    quiet: true,
+                    parts: Some("ai.thread.trigger"),
+                    ..components::TriggerShape::default()
+                },
+                metrics,
+            )
+            .font_weight(metrics.title_weight())
+            .id("ai.thread.trigger")
+            .debug_selector(|| "ai.thread.trigger".to_owned())
+            .when(!open, |trigger| {
+                trigger.tooltip(components::tooltip(format!(
+                    "{active_title}\n{}",
+                    strings.thread_picker_hint
+                )))
+            });
             div()
-                .id("ai.thread.select_wrap")
+                .relative()
+                .flex()
                 .flex_1()
                 .min_w_0()
-                .tooltip(components::tooltip(strings.thread_picker_hint))
-                .child(self.panel_select(
+                .child(self.panel_menu_stop(
+                    trigger,
+                    move |this, window, cx| {
+                        this.toggle_picker(PickerKind::AiThread, count, window, cx);
+                    },
+                    cx,
+                ))
+                .children(self.picker_popover(
                     PickerKind::AiThread,
-                    "ai.thread.trigger",
-                    active_title.clone(),
-                    thread_count_badge,
                     items,
                     move |this, index, _window, cx| {
                         if let Some(target_id) = thread_ids.get(index) {
@@ -9016,7 +9013,7 @@ impl ShelluneView {
                 });
 
                 let title_slot = if let Some(picker) = inline_thread_picker {
-                    picker
+                    picker.into_any_element()
                 } else {
                     div()
                         .id("ai.thread.title")
@@ -9041,6 +9038,7 @@ impl ShelluneView {
                                 }))
                         })
                         .child(SharedString::from(active_title))
+                        .into_any_element()
                 };
 
                 let can_dock = self.can_dock_to_side_panel();
@@ -9130,19 +9128,24 @@ impl ShelluneView {
                     .child(trailing)
             }
             AiSurfaceMode::SidePanel | AiSurfaceMode::Modal => {
-                let trailing = div()
+                let title = inline_thread_picker.unwrap_or_else(div);
+                let actions = div()
                     .relative()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(metrics.compact_control_height())
-                    .gap(metrics.scale(spacing::HALF))
+                    .gap(metrics.space(spacing::HAIRLINE))
                     .child(new_button)
                     .child(more_button)
                     .children(more_popover);
-
-                // In the side panel the row shares the panel's head and its one rule;
-                // the dialog keeps a rule of its own under it.
+                if mode == AiSurfaceMode::SidePanel {
+                    return self.side_panel_head(
+                        super::SessionSidePanel::Ai,
+                        title.into_any_element(),
+                        actions.into_any_element(),
+                        cx,
+                    );
+                }
                 div()
                     .flex()
                     .flex_none()
@@ -9151,13 +9154,11 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .pb(metrics.scale(spacing::TIGHT))
-                    .when(mode == AiSurfaceMode::Modal, |bar| {
-                        bar.border_b_1()
-                            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-                    })
+                    .border_b_1()
+                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
                     .debug_selector(|| "ai.thread_bar".to_owned())
-                    .children(inline_thread_picker)
-                    .child(trailing)
+                    .child(title)
+                    .child(actions)
             }
         }
     }
@@ -9283,12 +9284,7 @@ impl ShelluneView {
             .debug_selector(|| "ai.toolbar".to_owned())
             .child(self.ai_attach_button(cx))
             .child(mode_button)
-            .children(self.ai_ext_mcp_status_button(
-                conversation,
-                !mode.is_fullscreen()
-                    || matches!(mode, AiSurfaceMode::Fullscreen { narrow: true, .. }),
-                cx,
-            ));
+            .children(self.ai_ext_mcp_problem_button(conversation, cx));
 
         if self.ai_providers.providers().is_empty() {
             bar = bar.child(
@@ -10295,7 +10291,6 @@ impl ShelluneView {
         conversation: &str,
         has_provider: bool,
         mode: AiSurfaceMode,
-        hide_quick_attach: bool,
         window: Option<&Window>,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -10381,10 +10376,7 @@ impl ShelluneView {
             .when(!prompt_focused, |card| {
                 card.hover(move |style| style.border_color(hover_border))
             })
-            .children(self.ai_context_chips_section(cx))
-            .when(!hide_quick_attach, |card| {
-                card.children(self.ai_quick_attach_strip(cx))
-            });
+            .children(self.ai_context_chips_section(cx));
         if let Some(area) = self.ai_panel.prompt.as_ref() {
             card = card.child(
                 div()
@@ -10507,54 +10499,6 @@ impl ShelluneView {
             .children(self.ai_composer_inspector(conversation, cx))
             .children(suggestions)
             .child(card)
-    }
-
-    /// Explicit user-clicked `+ Terminal` and `+ Last error` quick-attach chips in the AI
-    /// composer (R8, R10: strictly explicit, redacted & previewable — zero implicit scrollback).
-    fn ai_quick_attach_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let has_active_terminal =
-            self.active_pane().is_some() && self.shows_terminal(self.workspace.destination());
-        if !has_active_terminal {
-            return None;
-        }
-        let metrics = self.metrics();
-        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
-        let has_failed_block = self.ai_latest_failed_block(cx).is_some();
-
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .px(metrics.space(spacing::SNUG))
-            .pt(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "ai.quick_attach.row".to_owned())
-            .child(
-                components::compact_button(wb.ai_quick_attach_terminal, Variant::Ghost, metrics)
-                    .id("ai.quick_attach.terminal")
-                    .debug_selector(|| "ai.quick_attach.terminal".to_owned())
-                    .tooltip(components::tooltip(wb.ai_quick_attach_terminal_tip))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ai_attach_recent_terminal_output(cx);
-                    })),
-            );
-        if has_failed_block {
-            row = row.child(
-                components::compact_button(
-                    wb.ai_quick_attach_last_error,
-                    Variant::Secondary,
-                    metrics,
-                )
-                .id("ai.quick_attach.last_error")
-                .debug_selector(|| "ai.quick_attach.last_error".to_owned())
-                .tooltip(components::tooltip(wb.ai_quick_attach_last_error_tip))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ai_attach_latest_failed_block(cx);
-                })),
-            );
-        }
-        Some(row)
     }
 
     /// Why Send cannot send now, or `None` when it can (concurrent streams in other

@@ -1452,17 +1452,14 @@ async fn remote_monitor_side_panel_subtabs_trends_confirmations_and_layout(
     show_remote_terminal(vcx, &view, id);
     redraw(vcx);
 
-    // Open Monitor from the bar. It has its own header: no AI/Notes
-    // segments, the SSH host as its target, and Expand and Close like theirs (R1, R7, R8).
+    // Open Monitor from the bar. It has its own header: the
+    // SSH host as its target, and Expand and Close like theirs (R1, R7, R8).
     click(vcx, "session.monitor");
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).monitor_side_panel_open_for_test()));
     assert!(vcx.debug_bounds("monitor.side_panel").is_some());
     assert!(vcx.debug_bounds("monitor.header").is_some());
     assert!(vcx.debug_bounds("monitor.header.target").is_some());
-    assert!(vcx.debug_bounds("side_panel.segmented").is_none());
-    assert!(vcx.debug_bounds("side.segment.monitor").is_none());
-    assert!(vcx.debug_bounds("side.switch_monitor").is_none());
     assert!(vcx.debug_bounds("monitor.side.expand").is_some());
     assert!(vcx.debug_bounds("monitor.side.close").is_some());
 

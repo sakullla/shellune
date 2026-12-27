@@ -273,18 +273,12 @@ fn the_ai_cards_and_menus_are_whole_in_the_least_panel(cx: &mut TestAppContext) 
             let strings = copy::ai_for(size.1);
             let ux = copy::ai_ux::ai_ux_for(size.1);
             let failed = copy::fill(strings.diagnose_failed_title, &[("code", "101")]);
-            cut.whole(
-                cx,
-                "ai.empty.diagnose_failed.title",
-                &failed,
-                caption,
-                &what,
-            );
+            cut.whole(cx, "ai.empty.diagnose_failed.title", &failed, label, &what);
             cut.whole(
                 cx,
                 "ai.empty.recent_output.title",
                 ux.empty_recent_output,
-                caption,
+                label,
                 &what,
             );
 
@@ -513,31 +507,6 @@ fn the_marks_of_rules_and_notes_are_whole(cx: &mut TestAppContext) {
     click(cx, "notes.side.filter");
     click(cx, "notes.filter.all");
     click(cx, "notes.side.filter");
-    for size in matrix() {
-        for panel in PANEL_WIDTHS {
-            let what = format!("{size:?} panel {panel}");
-            let metrics = arrange(cx, &view, size, panel);
-            let notes = copy::notes_for(size.1);
-            let ids = cx.update(|_window, app| view.read(app).notes_visible_ids_for_test());
-            assert_eq!(ids.len(), 2, "{what}");
-            for (row, id) in ids.into_iter().enumerate() {
-                let global = cx.update(|_window, app| {
-                    let view = view.read(app);
-                    let book = view.notes_book_for_test();
-                    book.notes()
-                        .iter()
-                        .any(|note| note.id() == id && note.scope().host_id().is_none())
-                });
-                let text = if global {
-                    notes.scope_global
-                } else {
-                    notes.dangling_host
-                };
-                let selector = ["notes.row.0.scope", "notes.row.1.scope"][row];
-                marked(&mut cut, cx, selector, text, metrics, &what);
-            }
-        }
-    }
 
     // What the filter's drop-down chose is whole beside the button that clears it.
     click(cx, "notes.side.filter");

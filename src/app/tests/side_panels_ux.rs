@@ -102,7 +102,7 @@ fn shown(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> usize {
         .len()
 }
 
-/// The side panel's list starts with the search, the filter and New note alone. The
+/// The side panel's list starts with the search and the filter alone. The
 /// filters open on demand with every scope, group, host, tag and order; put away, the
 /// button and a line under it say what still narrows the list, and clear it (R7).
 #[gpui::test]
@@ -111,13 +111,11 @@ async fn the_notes_filters_wait_behind_one_button(cx: &mut TestAppContext) {
     let (view, vcx) = panel_window(cx, &dir, design_window(), Locale::English);
     open_notes(vcx);
     let row = bounds_of(vcx, "notes.search");
-    for selector in ["notes.side.filter", "notes.new"] {
-        let button = bounds_of(vcx, selector);
-        assert!(
-            (button.center().y - row.center().y).abs() < px(1.0),
-            "{selector} is on the search's row"
-        );
-    }
+    let button = bounds_of(vcx, "notes.side.filter");
+    assert!(
+        (button.center().y - row.center().y).abs() < px(1.0),
+        "the filter is on the search's row"
+    );
     for selector in [
         "notes.filters",
         "notes.filter.sort.trigger",
@@ -127,14 +125,43 @@ async fn the_notes_filters_wait_behind_one_button(cx: &mut TestAppContext) {
         assert!(!drawn(vcx, selector), "{selector} is not on the first row");
     }
 
-    // Import is in the panel's head, on show without opening anything.
-    let import = bounds_of(vcx, "notes.import");
-    assert_inside_bounds(
-        import,
-        bounds_of(vcx, "side_panel.header"),
-        "Import is in the head",
+    // A row is a title and a time over one line of the body; only the note whose host is
+    // gone carries a mark (R6).
+    click(vcx, "notes.side.filter");
+    click(vcx, "notes.filter.all");
+    redraw(vcx);
+    let ids = vcx.update(|_window, app| view.read(app).notes_visible_ids_for_test());
+    assert_eq!(ids.len(), 4);
+    for (selector, id) in [
+        "notes.row.0.dangling",
+        "notes.row.1.dangling",
+        "notes.row.2.dangling",
+        "notes.row.3.dangling",
+    ]
+    .into_iter()
+    .zip(ids)
+    {
+        let dangling = vcx.update(|_window, app| view.read(app).note_is_dangling_for_test(id));
+        assert_eq!(drawn(vcx, selector), dangling, "{selector}");
+    }
+    click(vcx, "notes.filter.session");
+    click(vcx, "notes.side.filter");
+
+    // What works on the library is in the head's menu.
+    click(vcx, "notes.side.more");
+    for selector in [
+        "notes.bulk.import",
+        "notes.bulk.export_visible",
+        "notes.bulk.templates",
+    ] {
+        assert!(drawn(vcx, selector), "{selector} is in the menu");
+    }
+    press_key(vcx, "escape");
+    redraw(vcx);
+    assert!(
+        list_has_keys(vcx, &view),
+        "the closed menu leaves the list the keys"
     );
-    assert!(import.bottom() <= row.top(), "and not on the search's row");
 
     click(vcx, "notes.side.filter");
     for selector in [
@@ -170,10 +197,34 @@ async fn the_notes_filters_wait_behind_one_button(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "notes.side.filter_summary"));
     assert_eq!(shown(vcx, &view), 1);
 
-    // Neither the AI tab, the full screen nor the search touches it.
-    click(vcx, "notes.side.switch_ai");
-    click(vcx, "ai.side.switch_notes");
+    // Neither the AI, the full screen nor the search touches it. From the bar's icons or
+    // the shortcuts, the panel that takes the other's place takes the keyboard with it, so
+    // nothing is typed into the terminal; an unsent question waits (R6).
+    let session = vcx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a session");
+    let sent = snippet_sent(vcx, &view, session);
+    click(vcx, "session.sidebar.ai");
+    redraw(vcx);
+    type_here(vcx, "unsent question");
+    click(vcx, "session.sidebar.notes");
+    redraw(vcx);
     assert!(drawn(vcx, "notes.side.filter_summary"));
+    assert!(
+        list_has_keys(vcx, &view),
+        "the notes took the composer's keys"
+    );
+    stroke(vcx, "x");
+    stroke(vcx, "secondary-shift-i");
+    assert!(vcx.update(|window, app| view.read(app).ai_prompt_focused_for_test(window, app)));
+    assert_eq!(
+        vcx.update(|_window, app| view.read(app).ai_prompt_text_for_test(app))
+            .as_deref(),
+        Some("unsent question")
+    );
+    stroke(vcx, "secondary-shift-n");
+    assert!(list_has_keys(vcx, &view));
+    assert_eq!(snippet_sent(vcx, &view, session), sent);
     click(vcx, "notes.side.expand");
     redraw(vcx);
     assert!(matches!(scope(vcx, &view), NotesFilter::Group(_)));
@@ -1078,7 +1129,6 @@ async fn the_notes_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
         None,
         "Enter pressed the button, not the selected note"
     );
-    stroke(vcx, "tab"); // New note
     stroke(vcx, "tab"); // Session
     stroke(vcx, "tab"); // All
     stroke(vcx, "space");
@@ -1104,14 +1154,16 @@ async fn the_notes_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
             .is_some(),
         "Enter on the list opens its note"
     );
-    // On the note's page the first control in its head is Back.
-    stroke(vcx, "tab");
+    // On the note's page the head is Back, Edit, More, Expand and Close.
+    for _ in 0..5 {
+        stroke(vcx, "shift-tab");
+    }
     stroke(vcx, "enter");
     assert_eq!(
         vcx.update(|_window, app| view.read(app).notes_side_detail_for_test()),
         None
     );
-    // Backwards from the list: Close, Expand, then Import, which asks for files.
+    // Backwards from the list: Close, Expand, then the menu, whose Import asks for files.
     for _ in 0..3 {
         stroke(vcx, "shift-tab");
     }
@@ -1119,6 +1171,8 @@ async fn the_notes_panel_works_from_the_keyboard(cx: &mut TestAppContext) {
         vcx.update(|_window, app| view.read(app).notes_import_prompts_for_test())
     };
     let before = asked(vcx);
+    stroke(vcx, "enter");
+    assert!(picker_open(vcx, &view));
     stroke(vcx, "enter");
     assert_eq!(asked(vcx), before + 1, "Enter on Import asks for files");
     stroke(vcx, "tab");
@@ -1178,9 +1232,10 @@ async fn the_ai_head_is_short_and_works_from_the_keyboard(cx: &mut TestAppContex
         "a click on More leaves the composer the keyboard"
     );
 
-    // Composer, transcript, More.
-    stroke(vcx, "shift-tab");
-    stroke(vcx, "shift-tab");
+    // Composer, transcript, Close, Expand, More.
+    for _ in 0..4 {
+        stroke(vcx, "shift-tab");
+    }
     stroke(vcx, "enter");
     assert!(picker_open(vcx, &view));
     let before = send_on_enter(vcx);
@@ -1190,10 +1245,58 @@ async fn the_ai_head_is_short_and_works_from_the_keyboard(cx: &mut TestAppContex
     stroke(vcx, "enter");
     assert!(!picker_open(vcx, &view));
     assert_ne!(send_on_enter(vcx), before);
-    // Past the head's last control is the composer.
-    stroke(vcx, "tab");
+    // Expand, Close, the transcript, and the composer again.
+    for _ in 0..4 {
+        stroke(vcx, "tab");
+    }
     assert!(composing(vcx));
 
+    // The usage button holds the keyboard when the chat that needed it is replaced: the
+    // composer has it next, not the terminal.
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let conversation = view.ai_conversation_id_for_test();
+            let mut reply = shellune_storage::AiHistoryMessage::new(
+                shellune_storage::AiMessageRole::Assistant,
+                "Long.",
+                1,
+            );
+            reply.usage = Some(shellune_storage::AiStoredUsage {
+                input_units: 99_000,
+                output_units: 1_000,
+                total_units: 100_000,
+            });
+            view.ai_push_message_for_test(&conversation, reply, cx);
+        });
+    });
+    redraw(vcx);
+    let at = bounds_of(vcx, "ai.context.budget").center();
+    vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    redraw(vcx);
+    assert!(!composing(vcx), "the button has the keyboard");
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| view.ai_clear_current_conversation(cx));
+    });
+    redraw(vcx);
+    redraw(vcx);
+    assert!(!drawn(vcx, "ai.context.budget"));
+    assert!(composing(vcx), "the composer took the keys");
+    let session = vcx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a session");
+    assert!(snippet_sent(vcx, &view, session).is_empty());
+
+    vcx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            let conversation = view.ai_conversation_id_for_test();
+            view.ai_push_history_for_test(
+                &conversation,
+                shellune_storage::AiMessageRole::User,
+                "and now",
+                cx,
+            );
+        });
+    });
     click(vcx, "ai.side.expand");
     redraw(vcx);
     let find = bounds_of(vcx, "ai.fullscreen.find");
@@ -1243,12 +1346,13 @@ async fn side_panel_actions_fit_in_both_languages(cx: &mut TestAppContext) {
             });
             open_notes(vcx);
             let head = [
-                "side_panel.segmented",
-                "notes.import",
+                "notes.side.title",
+                "notes.new",
+                "notes.side.more",
                 "notes.side.expand",
                 "notes.side.close",
             ];
-            let first = ["notes.search", "notes.side.filter", "notes.new"];
+            let first = ["notes.search", "notes.side.filter"];
             fits(vcx, "notes.side_panel", &head, &what);
             fits(vcx, "notes.side_panel", &first, &what);
             click(vcx, "notes.side.filter");
@@ -1267,6 +1371,19 @@ async fn side_panel_actions_fit_in_both_languages(cx: &mut TestAppContext) {
             );
             click(vcx, "notes.new");
             redraw(vcx);
+            fits(
+                vcx,
+                "side_panel.header",
+                &[
+                    "notes.editor.mode.edit",
+                    "notes.editor.mode.preview",
+                    "notes.plaintext_warning",
+                    "notes.editor.find",
+                    "notes.side.expand",
+                    "notes.side.close",
+                ],
+                &what,
+            );
             fits(vcx, "notes.side_panel", &["notes.editor.unsaved"], &what);
             fits(
                 vcx,
@@ -1278,7 +1395,31 @@ async fn side_panel_actions_fit_in_both_languages(cx: &mut TestAppContext) {
             redraw(vcx);
             let id = vcx.update(|_window, app| view.read(app).notes_visible_ids_for_test()[0]);
             click(vcx, "notes.row.0");
+            redraw(vcx);
+            fits(
+                vcx,
+                "side_panel.header",
+                &[
+                    "notes.detail.back",
+                    "notes.detail.edit",
+                    "notes.detail.more",
+                    "notes.side.expand",
+                    "notes.side.close",
+                ],
+                &what,
+            );
             click(vcx, "notes.detail.edit");
+            redraw(vcx);
+            fits(
+                vcx,
+                "notes.editor.meta",
+                &[
+                    "notes.editor.scope.trigger",
+                    "notes.editor.tag_chips",
+                    "notes.editor.tags_input",
+                ],
+                &what,
+            );
             type_body(vcx, &view, "mine");
             append_from_ai(vcx, &view, id, "ADDED");
             for selector in ["notes.editor.changed_elsewhere", "notes.editor.save"] {
@@ -1318,16 +1459,20 @@ async fn side_panel_actions_fit_in_both_languages(cx: &mut TestAppContext) {
                 None,
                 "{what}: Back returned to the notes list"
             );
-            click(vcx, "notes.side.switch_ai");
+            click(vcx, "session.sidebar.ai");
             redraw(vcx);
             fits(
                 vcx,
-                "ai.side_panel",
-                &["side_panel.segmented", "ai.side.expand", "ai.side.close"],
+                "side_panel.header",
+                &[
+                    "ai.thread.trigger",
+                    "ai.thread.new",
+                    "ai.more",
+                    "ai.side.expand",
+                    "ai.side.close",
+                ],
                 &what,
             );
-            let bar = ["ai.thread.trigger", "ai.thread.new", "ai.more"];
-            fits(vcx, "ai.side_panel", &bar, &what);
             click(vcx, "ai.side.expand");
             redraw(vcx);
             fits(
@@ -1422,26 +1567,38 @@ async fn t6_runbooks_compact_narrow_header_preserves_host_mismatch_guardrail(
         "bulky tag pills stay tucked inside Details while collapsed"
     );
 
-    // Expanding Details reveals full tags and stepper card without duplicating the outline
-    // toggle (only the summary strip owns `notes.detail.outline.toggle`).
-    click(vcx, "notes.side.summary_strip.toggle");
+    // The step count opens the details from the keyboard. It is gone once they are open,
+    // and the note keeps the keys it had: they are not typed into the terminal.
+    let session = vcx
+        .update(|_window, app| view.read(app).active_session())
+        .expect("a session");
+    let sent = snippet_sent(vcx, &view, session);
+    stroke(vcx, "tab");
+    stroke(vcx, "enter");
     redraw(vcx);
-    assert!(vcx.update(|_window, app| view.read(app).notes_side_header_expanded_for_test()));
     assert!(drawn(vcx, "notes.detail.tag.0"));
-    let summary_bounds = vcx
-        .debug_bounds("notes.side.summary_strip")
-        .expect("summary strip bounds");
-    let header_bounds = vcx
-        .debug_bounds("notes.detail.header")
-        .expect("detail header bounds");
-    let outline_bounds = vcx
-        .debug_bounds("notes.detail.outline.toggle")
-        .expect("single outline toggle bounds");
-    assert!(
-        outline_bounds.top() >= summary_bounds.top() - px(1.0)
-            && outline_bounds.bottom() <= summary_bounds.bottom() + px(1.0),
-        "outline toggle stays uniquely inside summary_strip (not duplicated in expanded detail header): outline={outline_bounds:?}, summary={summary_bounds:?}, header={header_bounds:?}"
-    );
+    assert!(!drawn(vcx, "notes.side.summary_strip.steps"));
+    assert!(list_has_keys(vcx, &view));
+    stroke(vcx, "x");
+    assert_eq!(snippet_sent(vcx, &view, session), sent);
+
+    // Everything the reader no longer keeps on show is in its menu.
+    click(vcx, "notes.detail.more");
+    for selector in [
+        "notes.detail.find",
+        "notes.detail.outline.toggle",
+        "notes.side.details",
+        "notes.side.focus_reading",
+        "notes.detail.attach_ai",
+        "notes.detail.pin",
+        "notes.detail.copy_md",
+        "notes.detail.duplicate",
+        "notes.detail.export",
+        "notes.detail.delete",
+    ] {
+        assert!(drawn(vcx, selector), "{selector} is in the menu");
+    }
+    press_key(vcx, "escape");
 }
 
 /// R8 (T6-A2 regression): Unpersisted new Runbook drafts report `draft` status (not
@@ -1629,21 +1786,23 @@ async fn notes_side_search_enter_edit_and_back_keep_the_same_result(cx: &mut Tes
         vcx.update(|_, app| view.read(app).notes_side_detail_for_test()),
         Some(id)
     );
-    let header = bounds_of(vcx, "notes.detail.header");
+    let header = bounds_of(vcx, "side_panel.header");
     assert_inside_bounds(bounds_of(vcx, "notes.detail.back"), header, "Back");
     assert_inside_bounds(
         bounds_of(vcx, "notes.detail.scope"),
         bounds_of(vcx, "notes.side.summary_strip"),
         "scope visible before opening the reading details",
     );
-    click(vcx, "notes.side.summary_strip.toggle");
+    click(vcx, "notes.detail.more");
+    click(vcx, "notes.side.details");
     assert_inside_bounds(
         bounds_of(vcx, "notes.detail.scope"),
         bounds_of(vcx, "notes.side.summary_strip"),
         "scope stays in place when the reading details are expanded",
     );
     assert!(drawn(vcx, "notes.detail.metadata"));
-    click(vcx, "notes.side.summary_strip.toggle");
+    click(vcx, "notes.detail.more");
+    click(vcx, "notes.side.details");
     let assert_results = |vcx: &mut VisualTestContext| {
         assert_eq!(destination_of(&view, vcx), destination);
         assert_eq!(
@@ -1924,7 +2083,7 @@ async fn notes_smallest_dock_keeps_editor_controls_and_decisions_inside_at_every
             };
             check(
                 vcx,
-                "notes.editor.header",
+                "side_panel.header",
                 &["notes.editor.find", "notes.editor.mode.preview"],
             );
             check(

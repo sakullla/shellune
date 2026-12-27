@@ -1325,12 +1325,8 @@ fn t7_ai_mentions_file_monitor_snippet_redaction_and_live_context_budget(cx: &mu
         );
     }
 
-    // Verify live context-window usage meter renders and drops when removing a chip.
+    // The estimated context drops when a chip is removed.
     set_ai_prompt_text(cx, &view, "Analyze the attached config and processes");
-    assert!(
-        cx.debug_bounds("ai.context.budget").is_some(),
-        "live context budget meter must render in composer"
-    );
     let used_before = cx.update(|_, app| {
         let v = view.read(app);
         let conv = v.ai_conversation_id_for_test();

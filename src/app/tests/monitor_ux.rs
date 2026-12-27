@@ -128,7 +128,7 @@ fn snapshot(at_ms: u64) -> ResourceSnapshot {
 }
 
 /// Monitor is a Tools entry for SSH and local terminal tabs and absent for serial; it
-/// opens with its own header and never as a segment of the AI/Notes header (R1).
+/// opens with its own header (R1).
 #[gpui::test]
 async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppContext) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
@@ -155,14 +155,10 @@ async fn monitor_is_a_tools_entry_for_ssh_and_local_tabs_only(cx: &mut TestAppCo
     });
     redraw(vcx);
 
-    // The AI/Notes header never offers Monitor, even where Monitor is available.
     vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
     vcx.run_until_parked();
     redraw(vcx);
     assert!(vcx.update(|_window, app| view.read(app).ai_side_panel_open_for_test()));
-    assert!(vcx.debug_bounds("side_panel.segmented").is_some());
-    assert!(vcx.debug_bounds("side.switch_monitor").is_none());
-    assert!(vcx.debug_bounds("side.segment.monitor").is_none());
     vcx.dispatch_action(crate::app::keymap::AiTogglePanel);
     vcx.run_until_parked();
 
@@ -303,7 +299,7 @@ async fn monitor_ai_and_notes_take_turns_and_keep_their_state(cx: &mut TestAppCo
     assert_eq!(history, 1);
 
     // Notes shares the AI/Notes slot while coexisting with Monitor, and sidebar remembers Notes.
-    click(vcx, "ai.side.switch_notes");
+    click(vcx, "session.sidebar.notes");
     redraw(vcx);
     assert!(notes_open(vcx));
     assert!(monitor_open(vcx, &view));

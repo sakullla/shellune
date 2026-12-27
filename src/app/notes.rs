@@ -1082,9 +1082,20 @@ pub struct NoteEditor {
     /// The field row last brought into view for the keyboard focus or an open scope
     /// picker, so the reveal happens once per change.
     pub fields_revealed: Rc<Cell<Option<usize>>>,
+    /// Scroll of the tag chips, which stay on the scope's row however many there are.
+    pub tags_scroll: ScrollHandle,
 }
 
 impl NoteEditor {
+    /// The mode as drawn: Split falls back to Edit where both views do not fit.
+    pub fn shown_mode(&self, split_available: bool) -> NoteEditorMode {
+        if self.mode == NoteEditorMode::Split && !split_available {
+            NoteEditorMode::Edit
+        } else {
+            self.mode
+        }
+    }
+
     /// Has the question that was just asked take the keyboard on the next frame.
     pub fn focus_question(&mut self) {
         self.question_focus_pending = true;

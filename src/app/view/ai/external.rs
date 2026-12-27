@@ -80,57 +80,50 @@ impl ShelluneView {
         self.ai_available_tools(&self.ai_conversation_id()).tools
     }
 
-    pub(super) fn ai_ext_mcp_status_button(
+    /// What the servers offer this conversation, as its menu says it; `None` in pure chat,
+    /// where the mode already says that no tool is used.
+    pub(super) fn ai_ext_mcp_state(&self, conversation: &str) -> Option<String> {
+        let locale = self.workspace.locale();
+        let wb = copy::workbench_ux::workbench_ux_for(locale);
+        if self.ai_ext_mcp_session_disabled.contains(conversation) {
+            return Some(wb.ai_ext_mcp_pill_off.to_owned());
+        }
+        if !self.ai_assistant_mode_for(conversation) {
+            return None;
+        }
+        let available = self.ai_available_tools(conversation);
+        Some(if available.tools > 0 {
+            copy::fill(
+                wb.ai_ext_mcp_pill_connected,
+                &[
+                    ("servers", &available.servers.to_string()),
+                    ("tools", &available.tools.to_string()),
+                ],
+            )
+        } else {
+            copy::ai_ux::ai_ux_for(locale).mcp_none_enabled.to_owned()
+        })
+    }
+
+    /// The composer's warning about servers this conversation wants and cannot reach. The
+    /// servers themselves are in the conversation's menu (R6).
+    pub(super) fn ai_ext_mcp_problem_button(
         &self,
         conversation: &str,
-        compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if self.ext_mcp.library.servers().is_empty() {
+        let issues = self.ai_available_tools(conversation).issues;
+        if issues == 0 {
             return None;
         }
         let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let ux = copy::ai_ux::ai_ux_for(locale);
-        let available = self.ai_available_tools(conversation);
+        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
+        let problem = copy::fill_count(ux.mcp_issues, issues);
+        let hint = match self.ai_ext_mcp_state(conversation) {
+            Some(state) => format!("{state}\n{problem}"),
+            None => problem,
+        };
         let open = self.ai_inspector_is(AiInspectorKind::ExternalMcp);
-        let (hint, caption) = if self.ai_ext_mcp_session_disabled.contains(conversation) {
-            (
-                wb.ai_ext_mcp_pill_off.to_owned(),
-                wb.ai_ext_mcp_pill_off.to_owned(),
-            )
-        } else if !self.ai_assistant_mode_for(conversation) {
-            (ux.mcp_pure_chat.to_owned(), "MCP".to_owned())
-        } else if available.tools > 0 {
-            (
-                copy::fill(
-                    wb.ai_ext_mcp_pill_connected,
-                    &[
-                        ("servers", &available.servers.to_string()),
-                        ("tools", &available.tools.to_string()),
-                    ],
-                ),
-                format!("MCP · {}", available.tools),
-            )
-        } else {
-            (ux.mcp_none_enabled.to_owned(), "MCP".to_owned())
-        };
-        let hint = if available.issues > 0 {
-            format!(
-                "{hint}\n{}",
-                copy::fill_count(ux.mcp_issues, available.issues)
-            )
-        } else {
-            hint
-        };
-        let ink = if available.issues > 0 {
-            palette::WARNING
-        } else if available.tools > 0 || open {
-            palette::ACCENT_ON_TINT
-        } else {
-            palette::TEXT_SECONDARY
-        };
         Some(
             div()
                 .id("ai.ext_mcp.pill")
@@ -139,13 +132,8 @@ impl ShelluneView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .gap(metrics.space(spacing::HAIRLINE))
-                .h(metrics.compact_control_height())
-                .when(compact, |b| b.w(metrics.compact_control_height()))
-                .when(!compact, |b| b.px(metrics.space(spacing::NARROW)))
+                .size(metrics.compact_control_height())
                 .rounded(metrics.radius_small())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(ink))
                 .cursor_pointer()
                 .tab_stop(true)
                 .focusable()
@@ -157,17 +145,10 @@ impl ShelluneView {
                     this.ai_open_inspector(AiInspectorKind::ExternalMcp, window, cx);
                 }))
                 .child(icons::icon(
-                    if available.issues > 0 {
-                        Icon::AlertTriangle
-                    } else {
-                        Icon::Plug
-                    },
+                    Icon::AlertTriangle,
                     metrics.small_icon_size(),
-                    theme::swatch(ink),
-                ))
-                .when(!compact, |row| {
-                    row.child(div().whitespace_nowrap().child(caption))
-                }),
+                    theme::swatch(palette::WARNING),
+                )),
         )
     }
 
