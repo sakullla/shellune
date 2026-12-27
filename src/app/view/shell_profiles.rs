@@ -430,10 +430,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .pt(metrics.scale(spacing::TIGHT))
             .debug_selector(|| "settings.shell_profiles".to_owned())
             .child(
                 div()

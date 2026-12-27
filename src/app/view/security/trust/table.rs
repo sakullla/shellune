@@ -285,11 +285,13 @@ impl ShelluneView {
         if total > 0 || !self.security.trust.selected.is_empty() {
             page = page.child(self.trust_scope(&rows, total, cx));
         }
-        let card = components::settings_surface_card(metrics)
+        let card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
             .flex_1()
             .min_h_0()
-            .gap(px(0.))
-            .p(px(0.))
             .debug_selector(|| "security.trust.list".to_owned())
             .overflow_hidden();
         if rows.is_empty() {

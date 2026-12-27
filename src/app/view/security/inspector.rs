@@ -215,12 +215,17 @@ impl ShelluneView {
                 scroll,
             ));
         Some(
-            components::settings_surface_card(metrics)
-                .p(px(0.0))
-                .gap(px(0.0))
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
                 .h_full()
                 .min_h_0()
                 .overflow_hidden()
+                // One line parts it from the list; it is not a card on the page.
+                .border_l_1()
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .debug_selector(|| "security.detail".to_owned())
                 .child(header)
                 .child(content)

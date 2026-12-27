@@ -1,16 +1,27 @@
 //! Keys and shared passwords use the same library on Home and in Settings.
 use super::catalog::{Entry, Matches, Visible};
+use super::commands::Tool;
 use super::*;
-use gpui::ScrollStrategy;
+use crate::app::icons;
+use crate::app::view::shell::{PickerItem, PickerKind};
+use gpui::{Pixels, ScrollStrategy};
 
-pub(super) const ROW_HEIGHT: f32 = 64.0;
 const MIN_LIST_HEIGHT: f32 = 260.0;
 const SEARCH_MIN_WIDTH: f32 = 196.0;
 const USAGE_WIDTH: f32 = 157.0;
-const DATE_WIDTH: f32 = 115.0;
-const ACTIONS_WIDTH: f32 = 100.0;
+const DATE_WIDTH: f32 = 88.0;
+/// The line height of a record's name and facts, relative to their text.
+const ROW_LINE_HEIGHT: f32 = 1.3;
 
 impl ShelluneView {
+    /// The height of one record, the same as a host's on the hosts page.
+    pub(super) fn vault_row_height(&self) -> Pixels {
+        let metrics = self.metrics();
+        metrics
+            .list_row_min_height()
+            .max(metrics.control_height() + metrics.space(spacing::NARROW))
+    }
+
     pub(super) fn vault_actions(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();
@@ -57,34 +68,20 @@ impl ShelluneView {
         actions
     }
 
+    /// The search and, behind one icon, the filter. A filter in force names itself and is
+    /// dropped by a press, and what needs attention is said without opening the menu.
     fn vault_search_bar(&self, found: &Matches, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();
-        let mut filters = components::segmented(metrics)
-            .flex_none()
-            .debug_selector(|| "security.filter".to_owned());
-        for (i, filter) in SecurityFilter::ALL.into_iter().enumerate() {
-            let chosen = self.security.filter == filter;
-            let selector = filter.selector();
-            let count = found.counts[i];
-            let label = format!("{}  {count}", filter.label(strings));
-            filters = filters.child(
-                components::segment(label, chosen, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned())
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.security_set_filter(filter, cx)),
-                    ),
-            );
-        }
-        div()
+        let filter = self.security.filter;
+        let mut bar = div()
             .flex()
             .flex_none()
             .w_full()
             .items_center()
             .min_w_0()
             .flex_wrap()
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
             .child(
                 div()
                     .flex()
@@ -94,8 +91,102 @@ impl ShelluneView {
                     .tooltip(components::tooltip(strings.search_help))
                     .debug_selector(|| "security.search".to_owned())
                     .child(self.security.search.clone()),
+            );
+        for tool in self.vault_tools() {
+            let stop = &self.security.tool_focus[tool as usize];
+            bar = bar.child(match tool {
+                Tool::Attention => {
+                    let label = copy::fill(
+                        strings.filter_attention_count,
+                        &[("count", &self.vault_attention_count().to_string())],
+                    );
+                    components::tab_button(
+                        components::compact_button("", Variant::Secondary, metrics)
+                            .child(icons::icon(
+                                components::tone_icon(Tone::Warning),
+                                metrics.small_icon_size(),
+                                Tone::Warning.text(),
+                            ))
+                            .child(label)
+                            .id("security.attention"),
+                    )
+                    .track_focus(stop)
+                    .debug_selector(|| "security.attention".to_owned())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.security
+                            .search
+                            .update(cx, |field, cx| field.set_text("", cx));
+                        this.security_set_filter(SecurityFilter::Attention, cx);
+                        window.focus(&this.security_search_focus(cx));
+                    }))
+                    .into_any_element()
+                }
+                Tool::Clear => components::tab_button(
+                    components::compact_button(
+                        format!("{} ×", filter.label(strings)),
+                        Variant::Secondary,
+                        metrics,
+                    )
+                    .id("security.filter.clear"),
+                )
+                .track_focus(stop)
+                .debug_selector(|| "security.filter.clear".to_owned())
+                .tooltip(components::tooltip(strings.show_all))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.security_set_filter(SecurityFilter::All, cx);
+                    window.focus(&this.security_search_focus(cx));
+                }))
+                .into_any_element(),
+                Tool::Filter => self.vault_filter(found, cx).into_any_element(),
+            });
+        }
+        bar
+    }
+
+    /// The filter menu: every filter with how many of the found records it keeps.
+    fn vault_filter(&self, found: &Matches, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let strings = self.security_strings();
+        let open = self.picker_is_open(PickerKind::VaultFilter);
+        let items: Vec<_> = SecurityFilter::ALL
+            .into_iter()
+            .zip(found.counts)
+            .map(|(filter, count)| {
+                PickerItem::new(filter.selector(), filter.label(strings))
+                    .detail(count.to_string())
+                    .chosen(self.security.filter == filter)
+            })
+            .collect();
+        let narrowed = self.security.filter != SecurityFilter::All;
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                components::tab_button(
+                    components::toggle_icon_button(Icon::Filter, narrowed || open, metrics)
+                        .id("security.filter"),
+                )
+                .track_focus(&self.security.tool_focus[Tool::Filter as usize])
+                .debug_selector(|| "security.filter".to_owned())
+                .when(!open, |button| {
+                    button.tooltip(components::tooltip(copy::ux().home_filter))
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let count = SecurityFilter::ALL.len();
+                    this.toggle_picker(PickerKind::VaultFilter, count, window, cx);
+                })),
             )
-            .child(filters)
+            .children(self.picker_popover(
+                PickerKind::VaultFilter,
+                items,
+                |this, index, window, cx| {
+                    if let Some(filter) = SecurityFilter::ALL.get(index) {
+                        this.security_set_filter(*filter, cx);
+                    }
+                    window.focus(&this.security_search_focus(cx));
+                },
+                cx,
+            ))
     }
 
     fn vault_empty(&self, is_empty: bool, cx: &mut Context<Self>) -> Div {
@@ -176,6 +267,9 @@ impl ShelluneView {
         let strings = self.security_strings();
         let matches = self.vault_matches();
         let is_empty = self.security.catalog().is_empty();
+        if !self.vault_search_drawn() {
+            page = page.track_focus(&self.security.list_focus);
+        }
         if !in_home {
             page = page.child(
                 div()
@@ -238,38 +332,23 @@ impl ShelluneView {
                     .child(card),
             );
         }
-        page.child(split).when(!inspector, |el| {
-            el.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .min_w_0()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(|| "security.detail.placeholder".to_owned())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(strings.detail_select_hint),
-                    )
-                    .when(in_home, |el| {
-                        el.child(
-                            div()
-                                .debug_selector(|| "security.secrets.hidden".to_owned())
-                                .child(strings.secrets_hidden),
-                        )
-                    }),
-            )
-        })
+        page.child(split)
+            .children(self.vault_menu(cx))
+            .when(!inspector && in_home, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(|| "security.secrets.hidden".to_owned())
+                        .child(strings.secrets_hidden),
+                )
+            })
     }
 
     fn vault_list(&self, rows: Vec<Visible>, inspector: bool, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let strings = self.security_strings();
         let weak = cx.entity().downgrade();
         let scroll = self.security.list_scroll.clone();
         let list = gpui::uniform_list("security.entries", rows.len(), move |range, _, app| {
@@ -290,7 +369,6 @@ impl ShelluneView {
         })
         .size_full()
         .track_scroll(scroll.clone());
-        let pad = metrics.space(spacing::SNUG);
         div()
             .relative()
             .flex()
@@ -302,37 +380,6 @@ impl ShelluneView {
             .overflow_hidden()
             .track_focus(&self.security.list_focus)
             .debug_selector(|| "security.list".to_owned())
-            .when(!inspector, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .w_full()
-                        .px(pad)
-                        .gap(pad)
-                        .pb(metrics.space(spacing::TIGHT))
-                        .border_b_1()
-                        .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                        .text_size(metrics.caption_size())
-                        .font_weight(metrics.medium_weight())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(div().flex_1().min_w_0().child(strings.vault_entry))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(metrics.scale(USAGE_WIDTH))
-                                .child(strings.vault_usage),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(metrics.scale(DATE_WIDTH))
-                                .child(strings.vault_created),
-                        )
-                        .child(div().flex_none().w(metrics.scale(ACTIONS_WIDTH))),
-                )
-            })
             .child(
                 div()
                     .relative()
@@ -357,7 +404,7 @@ impl ShelluneView {
         row: &Visible,
         inspector: bool,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let metrics = self.metrics();
         let strings = self.security_strings();
         let record = entry.record;
@@ -376,17 +423,21 @@ impl ShelluneView {
             (Some(name), _) => name.clone(),
             _ => strings.filter_unused.to_owned(),
         };
-        let meta = if entry.subtitle.is_empty() {
-            strings.kind_credential
-        } else {
-            &entry.subtitle
+        // The kind of a key is one of its quiet facts; only one that is too short is named
+        // beside the name, in words.
+        let meta = match &entry.algorithm {
+            Some((algorithm, _)) => format!("{algorithm}  ·  {}", entry.subtitle),
+            None if entry.subtitle.is_empty() => strings.kind_credential.to_owned(),
+            None => entry.subtitle.clone(),
         };
         let mut text = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE));
+            // The two lines of one record sit closer to each other than to the next one's.
+            .line_height(gpui::relative(ROW_LINE_HEIGHT))
+            .gap(metrics.space(spacing::HALF));
         let mut line = div()
             .flex()
             .w_full()
@@ -397,37 +448,23 @@ impl ShelluneView {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(metrics.label_size())
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(metrics.body_size())
+                    .font_weight(metrics.medium_weight())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(security_highlighted(&entry.name, query)),
             );
-        if let Some((label, tone)) = &entry.algorithm {
-            line = line.child(
-                div()
-                    .flex_none()
-                    .max_w(gpui::relative(0.44))
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .text_color(if *tone == Tone::Neutral {
-                        theme::swatch(palette::TEXT_MUTED)
-                    } else {
-                        tone.text()
-                    })
-                    .child(label.clone()),
-            );
-        } else if entry.attention {
-            line = line.child(components::chip_within(
-                strings.weak_chip,
-                Tone::Warning,
-                metrics,
-            ));
+        if entry.attention {
+            let label = if entry.is_key() {
+                strings.legacy_chip
+            } else {
+                strings.weak_chip
+            };
+            line = line.child(components::chip_within(label, Tone::Warning, metrics));
         }
         let sub = if inspector && row.hosts > 0 {
             format!("{usage}  ·  {meta}")
         } else {
-            meta.to_owned()
+            meta.clone()
         };
         text = text.child(line).child(
             div()
@@ -447,155 +484,57 @@ impl ShelluneView {
             entry.name,
             copy::fill(strings.created, &[("date", &created)])
         );
-        let pad = metrics.space(spacing::SNUG);
-        div()
-            .w_full()
-            .min_w_0()
-            .h(metrics.scale(ROW_HEIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
-            .child(
-                div()
-                    .id(SharedString::from(format!("security.record.{record:?}")))
-                    .debug_selector(move || format!("security.{kind}.{number}"))
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .gap(pad)
-                    .px(pad)
-                    .min_w_0()
-                    .rounded(metrics.radius_medium())
-                    .when(selected, |el| el.bg(theme::swatch(palette::ACCENT_TINT)))
-                    .when(!selected, |el| {
-                        el.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-                    })
-                    .when(cursor && !selected, |el| {
-                        el.bg(theme::swatch(palette::SURFACE_SELECTED))
-                            .border_1()
-                            .border_color(theme::swatch(palette::ACCENT))
-                    })
-                    .cursor_pointer()
-                    .child(components::leading_icon(icon, highlight, metrics))
-                    .child(text.id("vault-facts").tooltip(components::tooltip(hint)))
-                    .when(!inspector, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .w(metrics.scale(USAGE_WIDTH))
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(if row.hosts == 0 {
-                                    palette::TEXT_MUTED
-                                } else {
-                                    palette::TEXT_SECONDARY
-                                }))
-                                .child(security_highlighted(&usage, query)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(metrics.scale(DATE_WIDTH))
-                                .truncate()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(created),
-                        )
-                    })
-                    .child(self.vault_row_actions(entry, number, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.settings_nav.clear_nav_focus();
-                        window.focus(&this.security.list_focus);
-                        this.security_pick(record, cx);
-                    })),
-            )
-    }
-
-    fn vault_row_actions(&self, entry: &Entry, number: usize, cx: &mut Context<Self>) -> Div {
-        let strings = self.security_strings();
-        let metrics = self.metrics();
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .w(metrics.scale(ACTIONS_WIDTH))
-            .justify_end()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE));
-        let busy = self.security.busy() || self.security.dialog.is_some();
-        let (kind, edit) = match entry.record {
-            SecurityRecord::Key(id) => {
-                actions = actions.child(self.row_icon_button(
-                    format!("security.key.copy.{number}").into(),
-                    Icon::Copy,
-                    strings.copy_public_key,
-                    false,
-                    cx,
-                    move |view, cx| {
-                        cx.stop_propagation();
-                        if !view.vault_locked()
-                            && let Some(key) = view
-                                .security
-                                .content
-                                .as_ref()
-                                .and_then(|vault| vault.key(id))
-                        {
-                            view.copy_text(key.meta().public_key().to_owned(), cx);
-                        }
-                    },
-                ));
-                ("key", SecurityAction::EditKey(id))
-            }
-            SecurityRecord::Credential(id) => {
-                if !entry.subtitle.trim().is_empty() {
-                    actions = actions.child(self.row_icon_button(
-                        format!("security.credential.copy-user.{number}").into(),
-                        Icon::Copy,
-                        strings.copy_username,
-                        false,
-                        cx,
-                        move |view, cx| {
-                            cx.stop_propagation();
-                            if !view.vault_locked()
-                                && let Some(user) = view
-                                    .security
-                                    .content
-                                    .as_ref()
-                                    .and_then(|vault| vault.credential(id))
-                                    .and_then(|entry| entry.meta().user())
-                            {
-                                view.copy_text(user.to_owned(), cx);
-                            }
-                        },
-                    ));
-                }
-                actions = actions.child(self.row_icon_button(
-                    format!("security.credential.copy-password.{number}").into(),
-                    Icon::Lock,
-                    strings.copy_password,
-                    false,
-                    cx,
-                    move |view, cx| {
-                        cx.stop_propagation();
-                        view.security_copy_password(id, cx);
-                    },
-                ));
-                ("credential", SecurityAction::EditCredential(id))
-            }
+        let state = if cursor {
+            ControlState::Selected
+        } else {
+            ControlState::Resting
         };
-        actions.child(
-            self.row_icon_button(
-                format!("security.{kind}.edit.{number}").into(),
-                Icon::Pencil,
-                strings.edit,
-                false,
-                cx,
-                move |view, cx| {
+        components::list_row_frame(state, metrics)
+            .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
+            .h(self.vault_row_height())
+            .id(SharedString::from(format!("security.record.{record:?}")))
+            .debug_selector(move || format!("security.{kind}.{number}"))
+            .cursor_pointer()
+            .child(components::leading_icon(icon, highlight, metrics))
+            .child(text.id("vault-facts").tooltip(components::tooltip(hint)))
+            .when(!inspector, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(metrics.scale(USAGE_WIDTH))
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(if row.hosts == 0 {
+                            palette::TEXT_MUTED
+                        } else {
+                            palette::TEXT_SECONDARY
+                        }))
+                        .child(security_highlighted(&usage, query)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(metrics.scale(DATE_WIDTH))
+                        .truncate()
+                        .text_right()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(created),
+                )
+            })
+            .child(self.vault_row_actions(entry, number, inspector, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.settings_nav.clear_nav_focus();
+                window.focus(&this.security.list_focus);
+                this.security_pick(record, cx);
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if !view.vault_locked() && !view.security.busy() {
-                        view.security_start(edit, cx);
-                    }
-                },
+                    this.open_vault_menu(record, event.position, window, cx);
+                }),
             )
-            .when(busy, |el| el.opacity(0.45)),
-        )
     }
 
     pub(super) fn reveal_vault_row(

@@ -17,6 +17,7 @@
 //! what happened; the window keeps drawing while the job runs.
 
 mod catalog;
+mod commands;
 mod credentials;
 mod deletion;
 mod inspector;
@@ -218,6 +219,18 @@ pub(crate) struct SecurityPage {
     cursor: Option<SecurityRecord>,
     /// Focus handle for keyboard navigation on the vault lists.
     list_focus: gpui::FocusHandle,
+    /// The buttons of the cursor's row, as places Tab stops at.
+    row_focus: [gpui::FocusHandle; commands::ROW_COMMANDS],
+    /// The controls beside the search, as places Tab stops at.
+    tool_focus: [gpui::FocusHandle; commands::TOOLS],
+    /// The unlock button of the locked vault on the hosts page.
+    unlock_focus: gpui::FocusHandle,
+    /// The control of the vault that has the keyboard, as of the last frame.
+    held_stop: Option<(gpui::FocusHandle, commands::Stop)>,
+    /// Whether a dialog covered the vault in the last frame.
+    held_covered: bool,
+    /// The record whose context menu was opened last, and where.
+    row_menu: Option<commands::RowMenu>,
     /// Scroll handle of the left master list in the split workbench.
     list_scroll: gpui::UniformListScrollHandle,
     catalog: std::cell::OnceCell<Vec<catalog::Entry>>,
@@ -970,7 +983,11 @@ impl SecurityPage {
                 let target_view = search_tab_view.clone();
                 window.defer(app, move |window, app| {
                     let _ = target_view.update(app, |view, cx| {
-                        view.security_focus_list(window, cx);
+                        // A search or a filter that keeps nothing leaves the filter
+                        // itself as the next stop.
+                        if !view.security_focus_list(window, cx) {
+                            view.focus_vault_stops(window, cx);
+                        }
                     });
                 });
                 true
@@ -1036,6 +1053,12 @@ impl SecurityPage {
             filter: SecurityFilter::All,
             cursor: None,
             list_focus,
+            row_focus: std::array::from_fn(|_| cx.focus_handle()),
+            tool_focus: std::array::from_fn(|_| cx.focus_handle()),
+            unlock_focus: cx.focus_handle(),
+            held_stop: None,
+            held_covered: false,
+            row_menu: None,
             list_scroll: gpui::UniformListScrollHandle::default(),
             catalog: std::cell::OnceCell::new(),
             query: String::new(),
@@ -1416,11 +1439,8 @@ impl ShelluneView {
                 components::icon_label_button(
                     if locked { Icon::Lock } else { Icon::Unlock },
                     label,
-                    if locked {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
+                    // The page's own answer to a locked vault is the solid button.
+                    Variant::Ghost,
                     metrics,
                 )
                 .h(metrics.compact_control_height())
@@ -1582,7 +1602,11 @@ impl ShelluneView {
         if self.security.lock.locked {
             // A locked vault shows only banners and the unlock card — never active
             // creation controls or misleading "no keys / no passwords" empty lists (R2).
-            let locked = components::settings_surface_card(metrics)
+            let locked = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
                 .gap(metrics.scale(spacing::TIGHT))
                 .debug_selector(|| "security.locked".to_owned())
                 .child(
@@ -1611,13 +1635,9 @@ impl ShelluneView {
                             metrics,
                         )
                         .id("security.locked.unlock")
-                        .when_some(
-                            self.settings_target_focus("security.locked.unlock")
-                                .filter(|_| !in_home),
-                            |button, focus| {
-                                button.track_focus(&focus).focus(super::files_focus_ring)
-                            },
-                        )
+                        .when_some(self.vault_unlock_focus(), |button, focus| {
+                            button.track_focus(&focus).focus(super::files_focus_ring)
+                        })
                         .debug_selector(|| "security.locked.unlock".to_owned())
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
@@ -1658,7 +1678,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button(
                             strings.key_files_move,
-                            Variant::Primary,
+                            Variant::Secondary,
                             metrics,
                         )
                         .id("security.key-files.move")
@@ -2456,6 +2476,16 @@ impl ShelluneView {
         if self.security.lock.locked || self.security.dialog.is_some() {
             return false;
         }
+        // An open menu has its own keys.
+        if self.open_picker_kind().is_some() {
+            return false;
+        }
+        if let Some(spent) = self.vault_stop_key(event, window, cx) {
+            return spent;
+        }
+        if self.vault_menu_key(event, window, cx) {
+            return true;
+        }
         if event.keystroke.modifiers.number_of_modifiers() != 0 {
             return false;
         }
@@ -2480,9 +2510,7 @@ impl ShelluneView {
                     .bounds()
                     .size
                     .height;
-                let page = (height / self.metrics().scale(library::ROW_HEIGHT))
-                    .floor()
-                    .max(1.0) as isize;
+                let page = (height / self.vault_row_height()).floor().max(1.0) as isize;
                 let step = match key {
                     "home" => isize::MIN,
                     "end" => isize::MAX,
@@ -2491,10 +2519,7 @@ impl ShelluneView {
                 };
                 self.security_step_cursor(step, cx)
             }
-            "tab" if list_focused => {
-                window.focus(self.security.search.read(cx).focus_handle());
-                true
-            }
+            "tab" if list_focused => self.focus_vault_stops(window, cx),
             "down" => {
                 if search_focused {
                     self.settings_nav.clear_nav_focus();
@@ -7796,6 +7821,17 @@ impl ShelluneView {
     /// Triggers a background vault re-read (`warming = true`) for tests.
     pub fn security_reread_for_test(&mut self, cx: &mut Context<Self>) {
         self.vault_reread(cx);
+    }
+
+    /// Keeps the passwords alone, or shows every record, as the filter menu does.
+    #[cfg(test)]
+    pub(crate) fn security_filter_passwords_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
+        let filter = if on {
+            SecurityFilter::Credentials
+        } else {
+            SecurityFilter::All
+        };
+        self.security_set_filter(filter, cx);
     }
 
     /// Locks the vault immediately for tests.

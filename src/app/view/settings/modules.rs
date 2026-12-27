@@ -67,9 +67,8 @@ impl ShelluneView {
                     },
                 )),
             ));
-        self.settings_surface_card("modules")
-            .py(metrics.space(spacing::TIGHT))
-            .gap(metrics.space(spacing::HAIRLINE))
+        self.settings_block("modules")
+            .gap(metrics.space(spacing::TIGHT))
             .child(rows)
             .child(self.settings_hint_line(
                 "settings.intro.modules".to_owned(),
@@ -86,8 +85,7 @@ impl ShelluneView {
         let wb = copy::workbench_ux::workbench_ux_for(locale);
         let metrics = self.metrics();
 
-        const MODULE_NAME_WIDTH: f32 = 108.0;
-        // The descriptions stay readable while all switches share one right edge.
+        // The parts of the panel, one step in under the switch that turns all of it off.
         let module_row =
             |id: &'static str, label: &'static str, hint: &'static str, control: Div| {
                 div()
@@ -96,23 +94,20 @@ impl ShelluneView {
                     .min_w_0()
                     .items_center()
                     .gap(metrics.space(spacing::TIGHT))
-                    .px(metrics.space(spacing::BASE))
+                    .pl(metrics.space(spacing::BASE))
                     .py(metrics.space(spacing::HAIRLINE))
                     .debug_selector(move || format!("settings.row.{id}"))
                     .map(|row| self.settings_search_row(row, id))
                     .child(
                         div()
-                            .w(metrics.scale(MODULE_NAME_WIDTH))
-                            .flex_none()
+                            .id(SharedString::from(format!("settings.row.{id}.label")))
+                            .flex_1()
+                            .min_w_0()
                             .text_size(metrics.label_size())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .tooltip(components::tooltip(hint))
                             .child(label),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            self.settings_hint_line(format!("settings.row.{id}.hint"), hint),
-                        ),
                     )
                     .child(control.flex_none())
             };

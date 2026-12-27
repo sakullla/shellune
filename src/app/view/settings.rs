@@ -1229,6 +1229,48 @@ fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
     }
 }
 
+/// The rows that keep the sentence under their name (R10). Every other row says its
+/// sentence in the name's tooltip and to the settings search.
+///
+/// A row is here because its sentence says something a name cannot and that matters
+/// before the control is touched: what is protected or sent and where a secret is kept,
+/// what is recorded, replaced or left behind, or when a change takes effect.
+const KEPT_HINTS: [&str; 25] = [
+    // Security and privacy.
+    "ssh_profile",
+    "auto_reconnect",
+    "lock-master",
+    "lock-biometric",
+    "lock-policy",
+    "lock-idle",
+    "sync-password",
+    "sync-allow-insecure-http",
+    "sync-separate-passphrase",
+    "sync-passphrase",
+    "os-icons",
+    "desktop-notify",
+    "ai-failure-hint",
+    "ai-redact",
+    // What is recorded, replaced or kept.
+    "backup-export",
+    "backup-import",
+    "command-history",
+    "scrollback",
+    "history-bounds",
+    // When, and to what, a change applies.
+    "language",
+    "font-size",
+    "shell-integration",
+    "sync-auto",
+    "module-monitor-status-pill",
+    "update-auto",
+];
+
+/// Whether row `id` draws the sentence under its name.
+fn hint_is_kept(id: &str) -> bool {
+    KEPT_HINTS.contains(&id)
+}
+
 impl ShelluneView {
     /// Whether Settings shows the single-row top category bar because the unified left
     /// workbench sidebar is collapsed (`Rail`/`Hidden`) or the viewport is narrow (R2, R13).
@@ -1293,7 +1335,8 @@ impl ShelluneView {
                     spacing::LOOSE + spacing::BASE
                 },
             ))
-            .pr(metrics.space(spacing::TIGHT))
+            // Clear of the scrollbar's track, which lies over the edge of the rows.
+            .pr(metrics.space(spacing::BASE))
             .child(self.settings_section(active, !pin_terminal_preview, cx));
 
         let scroll_area = div()
@@ -1343,7 +1386,7 @@ impl ShelluneView {
                         .min_w_0()
                         .pt(metrics.space(spacing::BASE))
                         .pb(metrics.space(spacing::TIGHT))
-                        .pr(metrics.space(spacing::TIGHT))
+                        .pr(metrics.space(spacing::BASE))
                         .child(self.settings_terminal_preview()),
                 )
             })
@@ -1357,7 +1400,7 @@ impl ShelluneView {
             .when_some(editing_provider, |column, editor| {
                 column.child(
                     self.ai_provider_footer(editor, cx)
-                        .pr(metrics.space(spacing::TIGHT)),
+                        .pr(metrics.space(spacing::BASE)),
                 )
             });
 
@@ -1766,68 +1809,75 @@ impl ShelluneView {
         components::settings_section_heading(title, subtitle, self.metrics())
     }
 
-    /// Reusable titled hairline-divided Settings group card for T10 and T11 sub-pages (R13).
-    pub(super) fn settings_group_card(
+    /// A titled group of rows, told by its heading and the space around it (R10).
+    fn settings_group(
         &self,
         id: &'static str,
-        title: Option<&str>,
-        subtitle: Option<&str>,
+        title: &'static str,
+        note: Option<&str>,
         rows: Vec<Div>,
     ) -> Div {
-        let metrics = self.metrics();
+        components::plain_section(
+            id,
+            Some(title.into()),
+            note,
+            rows.into_iter().map(IntoElement::into_any_element),
+            self.metrics(),
+        )
+        .debug_selector(move || format!("settings.card.{id}"))
+    }
+
+    /// One block of a settings page that is not a list of rows: no fill, no edge and no
+    /// side padding, in line with the [`Self::settings_card`]s around it (R10).
+    pub(super) fn settings_block(&self, id: &'static str) -> Div {
         div()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::TIGHT))
-            .when_some(title, |col, heading| {
-                col.child(
-                    self.settings_section_header(SharedString::from(heading.to_owned()), subtitle),
-                )
-            })
-            .child(self.settings_card(id, rows))
+            .gap(self.metrics().space(spacing::SNUG))
+            .debug_selector(move || format!("settings.card.{id}"))
     }
 
-    /// Reusable clean flat-hairline surface card for structured Settings panels (T11) (R13).
-    #[allow(dead_code)]
+    /// The framed card of the settings pages that have not moved to
+    /// [`Self::settings_card`] or [`Self::settings_block`] yet.
     pub(super) fn settings_surface_card(&self, id: &'static str) -> Div {
         components::settings_surface_card(self.metrics())
             .debug_selector(move || format!("settings.card.{id}"))
     }
 
-    /// Wraps a simple item row with its scroll anchor, hairline divider, and search highlight.
-    fn settings_item_row_slot(
-        &self,
-        item: Item,
-        has_divider: bool,
-        highlighted: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// Wraps a simple item row with its scroll anchor and search highlight. The highlight
+    /// lies in the margin beside the row, so the row never moves when it is the one found.
+    fn settings_item_row_slot(&self, item: Item, highlighted: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let page = format!("settings.page.{}", item.id());
         let card_id = format!("settings.card.{}", item.id());
         let highlight_wash = theme::faded(theme::swatch(palette::ACCENT_TINT), 0.55);
+        let margin = metrics.space(spacing::TIGHT);
         div()
             .relative()
-            .flex()
             .w_full()
             .min_w_0()
             .debug_selector(move || page.clone())
-            .when(highlighted, |row| row.bg(highlight_wash))
-            .when(has_divider, |row| {
-                row.border_b_1()
-                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .when(highlighted, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(-margin)
+                        .right(-margin)
+                        .flex()
+                        .rounded(metrics.radius_medium())
+                        .bg(highlight_wash)
+                        .child(components::accent_mark(true, metrics).h_full()),
+                )
             })
             .child(self.settings_item_anchor(item, cx))
             .child(
-                components::accent_mark(highlighted, metrics)
-                    .h_auto()
-                    .my(metrics.space(spacing::SNUG)),
-            )
-            .child(
                 div()
-                    .flex_1()
+                    .relative()
+                    .w_full()
                     .min_w_0()
                     .debug_selector(move || card_id.clone())
                     .child(self.settings_item_row(item, cx)),
@@ -1948,24 +1998,17 @@ impl ShelluneView {
             .collect();
         let editing_provider = category == Category::Workspace && self.ai_provider_editor.is_some();
         if !simple.is_empty() {
-            let count = simple.len();
-            let mut card = components::settings_surface_card(metrics)
-                .p(px(0.0))
-                .gap(px(0.0))
-                .overflow_hidden()
-                .debug_selector({
-                    let selector = format!("settings.group.{}", category.id());
-                    move || selector.clone()
-                });
-            for (index, item) in simple.into_iter().enumerate() {
-                card = card.child(self.settings_item_row_slot(
-                    item,
-                    index + 1 < count,
-                    highlighted == Some(item),
-                    cx,
-                ));
-            }
-            section = section.child(card);
+            let rows: Vec<_> = simple
+                .into_iter()
+                .map(|item| {
+                    self.settings_item_row_slot(item, highlighted == Some(item), cx)
+                        .into_any_element()
+                })
+                .collect();
+            section = section.child(
+                components::plain_section(category.id(), None, None, rows, metrics)
+                    .debug_selector(move || format!("settings.group.{}", category.id())),
+            );
         }
 
         for &item in category.items() {
@@ -1999,7 +2042,9 @@ impl ShelluneView {
                                 .flex()
                                 .items_center()
                                 .gap(metrics.space(spacing::TIGHT))
-                                .child(components::accent_mark(is_highlighted, metrics))
+                                .when(is_highlighted, |heading| {
+                                    heading.child(components::accent_mark(true, metrics))
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -3295,29 +3340,20 @@ impl ShelluneView {
                     .borrow_mut()
                     .last_hydrated_blocks += 1;
             }
-            let count = items.len();
-            let mut card = components::settings_surface_card(metrics)
-                .p(px(0.0))
-                .gap(px(0.0))
-                .overflow_hidden();
-            for (index, &item) in items.iter().enumerate() {
-                card = card.child(self.settings_item_row_slot(
-                    item,
-                    index + 1 < count,
-                    highlighted == Some(item),
-                    cx,
-                ));
-            }
-            stack = stack.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(self.settings_section_header(heading, None))
-                    .child(card),
-            );
+            let rows: Vec<_> = items
+                .iter()
+                .map(|&item| {
+                    self.settings_item_row_slot(item, highlighted == Some(item), cx)
+                        .into_any_element()
+                })
+                .collect();
+            stack = stack.child(components::plain_section(
+                "terminal",
+                Some(heading.into()),
+                None,
+                rows,
+                metrics,
+            ));
         }
 
         let scroll = self.settings_scroll.clone();
@@ -4872,12 +4908,7 @@ impl ShelluneView {
     }
 
     /// Reusable aligned sub-row for compound Settings controls (Cursor, Clipboard, Notices) (R13).
-    pub(super) fn settings_sub_row(
-        &self,
-        label: &'static str,
-        with_divider: bool,
-        control: impl IntoElement,
-    ) -> Div {
+    pub(super) fn settings_sub_row(&self, label: &'static str, control: impl IntoElement) -> Div {
         let metrics = self.metrics();
         div()
             .flex()
@@ -4887,11 +4918,6 @@ impl ShelluneView {
             .gap(metrics.space(spacing::SNUG))
             .w_full()
             .min_w_0()
-            .when(with_divider, |row| {
-                row.pt(metrics.space(spacing::TIGHT))
-                    .border_t_1()
-                    .border_color(theme::swatch(palette::BORDER))
-            })
             .child(
                 div()
                     .text_size(metrics.label_size())
@@ -4943,14 +4969,9 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
-            .child(self.settings_sub_row(
-                ux.settings_terminal_cursor_shape_label,
-                false,
-                shape_picker,
-            ))
+            .child(self.settings_sub_row(ux.settings_terminal_cursor_shape_label, shape_picker))
             .child(self.settings_sub_row(
                 ux.settings_cursor_blink,
-                true,
                 self.switch_control(
                     "settings.cursor.blink",
                     self.terminal_cursor_blink,
@@ -5083,7 +5104,6 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT))
             .child(self.settings_sub_row(
                 ux.settings_copy_on_select,
-                false,
                 self.switch_control(
                     "settings.clipboard.copy_on_select",
                     self.terminal_copy_on_select,
@@ -5091,7 +5111,7 @@ impl ShelluneView {
                     |view, on, cx| view.set_terminal_copy_on_select(on, cx),
                 ),
             ))
-            .child(self.settings_sub_row(ux.settings_right_click_label, true, right_click_picker))
+            .child(self.settings_sub_row(ux.settings_right_click_label, right_click_picker))
     }
 
     /// The terminal font size: unified equal-height stepper with click-to-reset center value.
@@ -5289,7 +5309,6 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT))
             .child(self.settings_sub_row(
                 ux.settings_notify_program,
-                false,
                 self.switch_control(
                     "settings.notify.program",
                     settings.program,
@@ -5299,7 +5318,6 @@ impl ShelluneView {
             ))
             .child(self.settings_sub_row(
                 ux.settings_notify_long,
-                true,
                 self.switch_control(
                     "settings.notify.long",
                     settings.long_command,
@@ -5478,10 +5496,7 @@ impl ShelluneView {
                 .flex_col()
                 .w_full()
                 .min_w_0()
-                .px(metrics.space(spacing::BASE))
-                .py(metrics.space(spacing::SNUG))
                 .gap(metrics.space(spacing::HALF))
-                .bg(theme::swatch(palette::CHROME))
                 .child(
                     div()
                         .w_full()
@@ -5512,8 +5527,6 @@ impl ShelluneView {
                     .min_w_0()
                     .items_center()
                     .justify_end()
-                    .px(metrics.space(spacing::BASE))
-                    .py(metrics.space(spacing::TIGHT))
                     .child(
                         components::compact_button(
                             ux.settings_reset_default,
@@ -5538,15 +5551,15 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::LOOSE))
             .debug_selector(|| "settings.card.policy".to_owned())
-            .child(self.settings_group_card(
+            .child(self.settings_group(
                 "policy.security",
-                Some(ux.settings_connection_group_security),
+                ux.settings_connection_group_security,
                 None,
                 security_rows,
             ))
-            .child(self.settings_group_card(
+            .child(self.settings_group(
                 "policy.keepalive",
-                Some(ux.settings_connection_group_keepalive),
+                ux.settings_connection_group_keepalive,
                 Some(ux.settings_connection_hint),
                 keepalive_rows,
             ))
@@ -5655,30 +5668,16 @@ impl ShelluneView {
 }
 
 impl ShelluneView {
-    /// One item's controls inside one card.
-    ///
-    /// Controls stay within their card because the page scrolls vertically.
+    /// One item's controls as a list of rows, divided by hairlines and by nothing else.
     pub(super) fn settings_card(&self, id: &'static str, rows: Vec<Div>) -> Div {
-        let count = rows.len();
-        let metrics = self.metrics();
-        let mut card = components::settings_surface_card(metrics)
-            .p(px(0.0))
-            .gap(px(0.0))
-            .overflow_hidden()
-            .debug_selector(move || format!("settings.card.{id}"));
-        for (index, row) in rows.into_iter().enumerate() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .when(index + 1 < count, |slot| {
-                        slot.border_b_1()
-                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                    })
-                    .child(row),
-            );
-        }
-        card
+        components::plain_section(
+            id,
+            None,
+            None,
+            rows.into_iter().map(IntoElement::into_any_element),
+            self.metrics(),
+        )
+        .debug_selector(move || format!("settings.card.{id}"))
     }
 
     /// Keep the full explanation readable without a mouse.
@@ -5760,8 +5759,7 @@ impl ShelluneView {
             )
     }
 
-    /// A [`Self::settings_tone_line`] as one row of a settings group, inset like the
-    /// group's other rows.
+    /// A [`Self::settings_tone_line`] as one row of a settings group.
     pub(super) fn settings_tone_row(
         &self,
         tone: Tone,
@@ -5773,8 +5771,7 @@ impl ShelluneView {
         div()
             .w_full()
             .min_w_0()
-            .px(metrics.space(spacing::BASE))
-            .py(metrics.space(spacing::SNUG))
+            .py(metrics.space(spacing::HAIRLINE))
             .child(self.settings_tone_line(tone, selector, text, next))
     }
 
@@ -5793,47 +5790,101 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::BASE))
-            .py(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT))
+            .py(metrics.space(spacing::HAIRLINE))
             .debug_selector(move || format!("settings.row.{id}"))
             .map(|row| self.settings_search_row(row, id))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.space(spacing::HALF))
-                    .when(!label.is_empty(), |column| {
-                        column.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(metrics.body_size())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(label),
-                        )
-                    })
-                    .when(!hint.is_empty(), |column| {
-                        column
-                            .child(self.settings_hint_line(format!("settings.row.{id}.hint"), hint))
-                    }),
-            )
+            .child(self.settings_row_words(id, label, hint, hint_is_kept(id)))
             .child(div().flex().flex_col().w_full().min_w_0().child(control))
     }
 
-    /// One settings row: the label and its sentence on the left, the control on the right.
-    ///
-    /// The row is at most as wide as the card. Its label keeps a floor, and the control is
-    /// at most the row, so a control that does not fit beside the label moves under it and
-    /// a control wider than the row wraps inside itself (R8).
+    /// The words of a row: its name and, when `drawn`, the sentence under it. A sentence
+    /// that is not drawn is the name's tooltip, and the settings search still reads it.
+    fn settings_row_words(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        drawn: bool,
+    ) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::HALF))
+            // A row whose page heading already names it has no label of its own; an empty
+            // line here would push the hint below the control's centre.
+            .when(!label.is_empty(), |column| {
+                column.child(
+                    div()
+                        .id(SharedString::from(format!("settings.row.{id}.label")))
+                        .debug_selector(move || format!("settings.row.{id}.label"))
+                        .w_full()
+                        .min_w_0()
+                        .text_size(metrics.body_size())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .when(!drawn && !hint.is_empty(), |name| {
+                            name.tooltip(components::tooltip(hint))
+                        })
+                        .child(label),
+                )
+            })
+            .when(drawn && !hint.is_empty(), |column| {
+                column.child(self.settings_hint_line(format!("settings.row.{id}.hint"), hint))
+            })
+    }
+
+    /// One settings row: its name on the left, the control on the right, and the sentence
+    /// under the name only when [`KEPT_HINTS`] says the name is not enough (R10).
     pub(super) fn settings_row(
         &self,
         id: &'static str,
         label: &'static str,
         hint: &'static str,
+        control: impl IntoElement,
+    ) -> Div {
+        self.settings_row_with(id, label, hint, hint_is_kept(id), control)
+    }
+
+    /// A [`Self::settings_row`] whose sentence is always in view: what an assistant or a
+    /// client may do is never left to a tooltip.
+    pub(super) fn settings_explained_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        control: impl IntoElement,
+    ) -> Div {
+        self.settings_row_with(id, label, hint, true, control)
+    }
+
+    /// A [`Self::settings_explained_row`] with the side padding of a framed card, for the
+    /// MCP server page, which still draws one.
+    pub(super) fn settings_card_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        control: impl IntoElement,
+    ) -> Div {
+        let metrics = self.metrics();
+        self.settings_explained_row(id, label, hint, control)
+            .px(metrics.space(spacing::BASE))
+            .py(metrics.space(spacing::SNUG))
+    }
+
+    /// The row is at most as wide as its section. Its label keeps a floor, and the control
+    /// is at most the row, so a control that does not fit beside the label moves under it
+    /// and a control wider than the row wraps inside itself (R8).
+    fn settings_row_with(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        drawn: bool,
         control: impl IntoElement,
     ) -> Div {
         let metrics = self.metrics();
@@ -5845,35 +5896,14 @@ impl ShelluneView {
             .justify_between()
             .flex_wrap()
             .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::BASE))
-            .py(metrics.space(spacing::SNUG))
+            .min_h(metrics.control_height())
             .debug_selector(move || format!("settings.row.{id}"))
             .map(|row| self.settings_search_row(row, id))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                self.settings_row_words(id, label, hint, drawn)
                     .flex_1()
                     .min_w(metrics.scale(ROW_LABEL_MIN_WIDTH))
-                    .max_w_full()
-                    .gap(metrics.space(spacing::HALF))
-                    // A row whose page heading already names it has no label of its own;
-                    // an empty line here pushed the hint below the control's centre.
-                    .when(!label.is_empty(), |column| {
-                        column.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(metrics.body_size())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(label),
-                        )
-                    })
-                    .when(!hint.is_empty(), |column| {
-                        column
-                            .child(self.settings_hint_line(format!("settings.row.{id}.hint"), hint))
-                    }),
+                    .max_w_full(),
             )
             .child(
                 // No max width here: a percentage max is cyclic with the row and collapses
@@ -6351,7 +6381,7 @@ impl ShelluneView {
             .justify_between()
             .flex_wrap()
             .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::BASE))
+            .px(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::TIGHT))
             .when(ringed, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
             .when(index == selected, |row| {
@@ -7420,8 +7450,8 @@ mod tests {
         let hydrated_down =
             cx.update(|_, app| view.read(app).settings_terminal_hydrated_blocks_for_test());
         assert!(
-            hydrated_down > 0 && hydrated_down < 4,
-            "scrolled Terminal section should virtualize off-screen blocks ({hydrated_down}/4)"
+            hydrated_down > 0 && hydrated_down < 5,
+            "scrolled Terminal section should virtualize off-screen blocks ({hydrated_down}/5)"
         );
 
         for _ in 0..10 {

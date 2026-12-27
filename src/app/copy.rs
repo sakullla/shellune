@@ -4903,7 +4903,7 @@ included",
     connection_window: "{seconds} s without a reply before the connection is treated as lost",
     connection_window_off: "Keepalive is off: Shellune will not notice a link that went silent",
     connection_window_hint: "Disconnect after the configured number of consecutive unanswered probes.",
-    connection_defaults_note: "Hosts that do not override these numbers are dialled with them. An interval of 0 turns keepalive off.",
+    connection_defaults_note: "An interval of 0 turns keepalive off.",
     host_connection_title: "Keepalive",
     host_connection_inherit: "Inherit",
     host_connection_off: "Off",
@@ -5576,7 +5576,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     connection_window: "{seconds} 秒没有任何回应就判定连接断开",
     connection_window_off: "保活已关闭：Shellune 不会主动发现静默断开的连接",
     connection_window_hint: "按间隔发送探测，连续未响应达到设定次数时断开连接。",
-    connection_defaults_note: "没有单独设置的主机都按这里的数字连接。间隔填 0 表示关闭保活。",
+    connection_defaults_note: "间隔填 0 表示关闭保活。",
     host_connection_title: "保活",
     host_connection_inherit: "继承全局",
     host_connection_off: "禁用",
@@ -8433,13 +8433,10 @@ security_strings! {
     vault_empty: "Your vault is empty", "密码库还没有记录";
     vault_get_started: "Import or generate an SSH key, or add a password to use with saved connections.", "可以导入或生成 SSH 密钥，也可以添加密码。保存后即可在连接配置中选用。";
     show_all: "Show all records", "显示全部记录";
-    vault_entry: "Name and identity", "名称与身份";
     confirm_unbind: "Confirm unbind", "确认解绑";
     expand: "Expand", "展开";
     collapse: "Collapse", "收起";
     export_short: "Export", "导出";
-    vault_usage: "Used by", "关联连接";
-    vault_created: "Created", "创建时间";
     /// Section heading
     credentials_title: "Passwords", "密码";
     /// No key is in the vault
@@ -8858,9 +8855,6 @@ security_strings! {
     /// Empty state when filtering for unused records
     empty_unused: "Every record in the vault is bound to at least one connection.",
         "密码库中的记录均已绑定到连接。";
-    /// Empty-selection guide in the wide master-detail vault workbench
-    detail_select_hint: "↑ ↓  Select a record    Enter  View details    Esc  Close details",
-        "↑ ↓  选择记录    回车  查看详情    Esc  关闭详情";
     /// Tooltip for copying a key's public key
     copy_public_key: "Copy public key", "复制公钥";
     /// Tooltip for copying a key's fingerprint

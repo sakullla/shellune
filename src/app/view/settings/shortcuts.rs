@@ -41,7 +41,7 @@ impl ShelluneView {
             .min_w_0()
             .w_full()
             .pt(metrics.space(spacing::BASE))
-            .pr(metrics.space(spacing::TIGHT))
+            .pr(metrics.space(spacing::BASE))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "settings.keys.toolbar".to_owned())
             .child(
@@ -94,7 +94,7 @@ impl ShelluneView {
             .min_w_0()
             .items_center()
             .gap(metrics.space(spacing::SNUG))
-            .pr(metrics.space(spacing::TIGHT))
+            .pr(metrics.space(spacing::BASE))
             .py(metrics.space(spacing::SNUG))
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
@@ -170,8 +170,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .gap(metrics.space(spacing::SNUG))
-            .px(metrics.space(spacing::BASE))
-            .pb(metrics.space(spacing::SNUG));
+            .pb(metrics.space(spacing::HAIRLINE));
         for action in actions {
             let Some(spec) = keymap::action(action) else {
                 continue;

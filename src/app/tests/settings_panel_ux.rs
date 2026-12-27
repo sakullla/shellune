@@ -320,6 +320,99 @@ async fn every_settings_page_keeps_readable_hints_and_flat_groups_inside_the_win
         }
         close_test_windows(cx);
     }
+    rows_draw_only_the_sentences_that_matter(cx);
+}
+
+/// A row is its name and its control. The sentence stays only where it says what is
+/// protected, recorded, replaced or sent, or when a change applies; everywhere else it is
+/// the name's tooltip.
+fn rows_draw_only_the_sentences_that_matter(cx: &mut TestAppContext) {
+    const KEPT: [(&str, &[&str]); 9] = [
+        ("appearance", &["language", "os-icons"]),
+        (
+            "terminal",
+            &[
+                "font-size",
+                "scrollback",
+                "shell-integration",
+                "command-history",
+            ],
+        ),
+        ("notices", &["desktop-notify"]),
+        ("connection", &["ssh_profile", "auto_reconnect"]),
+        ("monitor", &["module-monitor-status-pill"]),
+        ("data", &["backup-export", "backup-import"]),
+        (
+            "sync",
+            &[
+                "sync-password",
+                "sync-auto",
+                "sync-separate-passphrase",
+                "sync-passphrase",
+            ],
+        ),
+        ("about", &["update-auto"]),
+        ("security", &["lock-master", "lock-biometric"]),
+    ];
+    const QUIET: [(&str, &[&str]); 7] = [
+        (
+            "appearance",
+            &["theme", "ui-density", "text-size", "motion"],
+        ),
+        (
+            "terminal",
+            &[
+                "scheme",
+                "font-family",
+                "line-height",
+                "cursor",
+                "clipboard",
+            ],
+        ),
+        ("notices", &["bell-notice", "finished-notice"]),
+        ("connection", &["keepalive", "keepalive-interval"]),
+        ("monitor", &["module-monitor", "module-monitor-ports"]),
+        ("data", &["import"]),
+        ("sync", &["sync-url", "sync-remote-dir"]),
+    ];
+    let hint = |row: &str| leaked(format!("settings.row.{row}.hint"));
+    for locale in [Locale::English, Locale::Chinese] {
+        let (view, vcx) = settings_window(cx, size(px(1120.0), px(720.0)), locale);
+        for (category, rows) in KEPT {
+            show_category(&view, vcx, category);
+            if category == "security" {
+                click(vcx, "settings.security.nav.lock");
+            }
+            for row in rows {
+                assert!(vcx.debug_bounds(hint(row)).is_some(), "{locale:?} {row}");
+            }
+        }
+        for (category, rows) in QUIET {
+            show_category(&view, vcx, category);
+            let section = bounds_of(vcx, leaked(format!("settings.section.{category}")));
+            for row in rows {
+                assert!(vcx.debug_bounds(hint(row)).is_none(), "{locale:?} {row}");
+                let bounds = bounds_of(vcx, leaked(format!("settings.row.{row}")));
+                assert!(
+                    (bounds.left() - section.left()).abs() < px(0.5) || row.contains("monitor-"),
+                    "{row} is not set in from the page: {bounds:?} in {section:?}"
+                );
+            }
+        }
+        // What the row no longer says is one hover away.
+        show_category(&view, vcx, "appearance");
+        hover(vcx, "settings.row.motion.label");
+        let _ = crate::app::components::take_shown_tooltip();
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(800));
+        vcx.run_until_parked();
+        redraw(vcx);
+        assert_eq!(
+            crate::app::components::take_shown_tooltip().as_deref(),
+            Some(copy::ux_for(locale).settings_motion_hint)
+        );
+        close_test_windows(cx);
+    }
 }
 
 #[gpui::test]

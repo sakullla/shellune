@@ -2418,8 +2418,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG));
+            .py(metrics.scale(spacing::HAIRLINE));
         if unsaved {
             footer = footer.child(self.sync_line(
                 copy::ux().sync_unsaved_changes,

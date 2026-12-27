@@ -104,36 +104,31 @@ impl ShelluneView {
             },
             self.keymap.platform(),
         );
-        components::field_frame(components::ControlState::Resting, metrics)
-            .w_full()
-            .cursor_text()
-            .hover(|style| style.border_color(theme::swatch(palette::BORDER_STRONG)))
-            .child(crate::app::icons::icon(
-                Icon::Search,
-                metrics.small_icon_size(),
-                theme::swatch(palette::TEXT_MUTED),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics.label_size())
-                    .text_color(theme::swatch(palette::TEXT_PLACEHOLDER))
-                    .child(components::line_text(label)),
-            )
-            .child(components::kbd(
-                SharedString::from(shortcut.clone()),
-                metrics,
-            ))
-            .id("settings.search.open")
-            .debug_selector(|| "settings.search.open".to_owned())
-            .tooltip(components::tooltip(format!("{label} ({shortcut})")))
-            // A pointer press should remember the previously focused control.
-            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                window.prevent_default()
-            })
-            .on_click(cx.listener(|view, _, window, cx| view.open_settings_search(window, cx)))
+        // The search box of every other page, drawn by the same `field_surface`: here it is
+        // a button, and the box it opens takes its place.
+        components::search_field(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_size(metrics.label_size())
+                .text_color(theme::swatch(palette::TEXT_PLACEHOLDER))
+                .child(components::line_text(label))
+                .into_any_element(),
+            None,
+            Some(shortcut.clone().into()),
+            components::ControlState::Resting,
+            metrics,
+        )
+        .cursor_text()
+        .id("settings.search.open")
+        .debug_selector(|| "settings.search.open".to_owned())
+        .tooltip(components::tooltip(format!("{label} ({shortcut})")))
+        // A pointer press should remember the previously focused control.
+        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+            window.prevent_default()
+        })
+        .on_click(cx.listener(|view, _, window, cx| view.open_settings_search(window, cx)))
     }
 
     pub(super) fn settings_search_button_compact(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -828,6 +823,17 @@ mod tests {
                 .copied()
                 .collect::<Vec<_>>()
         );
+        // Most rows no longer draw their sentence; the search still reads every one of them.
+        for locale in [Locale::English, Locale::Chinese] {
+            for item in Category::ALL.into_iter().flat_map(Category::items) {
+                for words in [item.label(locale), item.hint(locale)] {
+                    assert!(
+                        words.is_empty() || matches(locale, words).contains(item),
+                        "{item:?} is not found by {words:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

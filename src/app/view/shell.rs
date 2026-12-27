@@ -4349,6 +4349,10 @@ pub(crate) enum PickerKind {
     NotesFormatMore,
     /// The notes list bulk import/export actions menu (R5).
     NotesBulkActions,
+    /// The vault's filter.
+    VaultFilter,
+    /// The context menu of one record of the vault.
+    VaultRow,
     /// The picker the tests drive directly.
     #[cfg(test)]
     Probe,

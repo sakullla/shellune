@@ -49,26 +49,18 @@ impl ShelluneView {
                     .flex_col()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.space(spacing::BASE))
-                    .pb(metrics.space(spacing::SNUG))
+                    .pt(metrics.space(spacing::TIGHT))
+                    .pb(metrics.space(spacing::HAIRLINE))
                     .gap(metrics.space(spacing::TIGHT))
                     .map(|row| self.settings_search_row(row, "theme-presets"))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(metrics.space(spacing::HALF))
-                            .child(
-                                div()
-                                    .text_size(metrics.label_size())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(wb.theme_preset_label),
-                            )
-                            .child(self.settings_hint_line(
-                                "settings.theme.presets.hint".to_owned(),
-                                wb.theme_preset_hint,
-                            )),
+                            .id("settings.theme.presets.label")
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .tooltip(components::tooltip(wb.theme_preset_hint))
+                            .child(wb.theme_preset_label),
                     )
                     .child(self.settings_theme_preset_control(cx)),
             );

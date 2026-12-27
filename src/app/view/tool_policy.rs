@@ -17,7 +17,7 @@ use crate::app::components::{self, Variant};
 use crate::app::copy::{self, Locale, tool_policy_ux::ToolPolicyStrings};
 use crate::app::icons::Icon;
 use crate::app::text_field::TextField;
-use crate::app::theme::{self, Tone, palette, radius, spacing};
+use crate::app::theme::{self, Tone, palette, spacing};
 
 const ALLOW_PRESETS: &[&str] = &["git status", "git diff", "ls", "pwd", "uptime", "df -h"];
 const DENY_PRESETS: &[&str] = &["rm -rf", "shutdown", "reboot", "mkfs", "dd"];
@@ -336,13 +336,8 @@ impl ShelluneView {
         let strings = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
         let policy = self.tool_policy();
 
-        let mut grants = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .debug_selector(|| "settings.tool_policy.grants".to_owned());
-        for (index, capability) in Capability::ALL.into_iter().enumerate() {
+        let mut grants = Vec::with_capacity(Capability::ALL.len());
+        for capability in Capability::ALL {
             let current = policy.grant(capability);
             let options = Grant::ALL
                 .iter()
@@ -365,25 +360,18 @@ impl ShelluneView {
                     }
                 },
             );
-            let row = self
-                .settings_row(
-                    capability.as_str(),
-                    capability_label(strings, capability),
-                    capability_description(strings, capability),
-                    control,
-                )
-                .when(index > 0, |row| {
-                    row.border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                });
-            grants = grants.child(row);
+            let mut row = div().w_full().min_w_0().child(self.settings_explained_row(
+                capability.as_str(),
+                capability_label(strings, capability),
+                capability_description(strings, capability),
+                control,
+            ));
             if capability == Capability::ReadTerminal && current == Grant::Ask {
-                grants = grants.child(
+                row = row.child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(metrics.scale(spacing::BASE))
-                        .pb(metrics.scale(spacing::SNUG))
+                        .pt(metrics.space(spacing::TIGHT))
                         .child(
                             components::callout_frame(
                                 Tone::Info,
@@ -402,14 +390,13 @@ impl ShelluneView {
                         ),
                 );
             }
+            grants.push(row);
         }
-
-        let grants_card = self
-            .settings_surface_card("tool-policy")
-            .p(gpui::px(0.0))
-            .gap(gpui::px(0.0))
-            .overflow_hidden()
-            .child(grants);
+        let grants = div()
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "settings.tool_policy.grants".to_owned())
+            .child(self.settings_card("tool-policy", grants));
 
         let reset = (!policy.is_default()).then(|| {
             div().flex().w_full().min_w_0().justify_end().child(
@@ -424,7 +411,7 @@ impl ShelluneView {
 
         let mcp_running = self.mcp_running();
         let mcp_link = self
-            .settings_surface_card("tool-policy-mcp-link")
+            .settings_block("tool-policy-mcp-link")
             .flex_row()
             .flex_wrap()
             .items_center()
@@ -471,10 +458,10 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
+            .gap(metrics.space(spacing::LOOSE))
             .debug_selector(|| "settings.tool_policy".to_owned())
             .child(mcp_link)
-            .child(grants_card)
+            .child(grants)
             .child(self.tool_policy_list_card(PolicyList::Allow, &policy.allow, cx))
             .child(self.tool_policy_list_card(PolicyList::Deny, &policy.deny, cx))
             .child(self.tool_policy_tester_card(&policy, cx))
@@ -519,7 +506,7 @@ impl ShelluneView {
             }
         });
 
-        self.settings_surface_card("tool-policy-tester")
+        self.settings_block("tool-policy-tester")
             .debug_selector(|| "settings.tool_policy.tester".to_owned())
             .child(
                 div()
@@ -595,10 +582,8 @@ impl ShelluneView {
                     .max_w_full()
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .pl(metrics.scale(spacing::TIGHT))
-                    .rounded(gpui::px(radius::SMALL))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::CANVAS))
+                    .rounded(metrics.radius_small())
+                    .bg(theme::swatch(palette::SURFACE_SELECTED))
                     .debug_selector(move || format!("settings.tool_policy.{slug}.entry.{index}"))
                     .child(
                         div()
@@ -699,7 +684,7 @@ impl ShelluneView {
             PolicyList::Allow => "tool-policy-allow",
             PolicyList::Deny => "tool-policy-deny",
         };
-        self.settings_surface_card(card_id)
+        self.settings_block(card_id)
             .child(
                 div()
                     .flex()

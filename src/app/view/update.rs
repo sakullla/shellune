@@ -868,8 +868,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG));
+            .py(metrics.scale(spacing::HAIRLINE));
 
         let status_header = |lead: Div, check: Div| {
             div()

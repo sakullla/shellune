@@ -9081,7 +9081,7 @@ impl ShelluneView {
                 .min_w_0()
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(self.settings_row(
+                .child(self.settings_card_row(
                     "mcp-port",
                     strings.port_label,
                     redesign.local_port_hint,
@@ -9164,7 +9164,7 @@ impl ShelluneView {
                 .min_w_0()
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(self.settings_row(
+                .child(self.settings_card_row(
                     "mcp-timeout",
                     strings.timeout_label,
                     redesign.local_timeout_hint,
@@ -9267,7 +9267,7 @@ impl ShelluneView {
                 .min_w_0()
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(self.settings_row(
+                .child(self.settings_card_row(
                     "mcp-token",
                     strings.token_label,
                     redesign.local_token_hint,

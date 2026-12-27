@@ -32032,7 +32032,7 @@ impl Render for ShelluneView {
         }
         if self.focus_lost_watch.is_none() {
             self.focus_lost_watch = Some(cx.on_focus_lost(window, |view, window, cx| {
-                if !view.files_keep_keyboard(window, cx) {
+                if !view.files_keep_keyboard(window, cx) && !view.vault_keep_keyboard(window, cx) {
                     view.reclaim_focus(window, cx);
                 }
             }));
@@ -32201,6 +32201,7 @@ impl Render for ShelluneView {
             };
             window.focus(&handle);
         }
+        self.vault_settle_keyboard(window, cx);
         let any_form_modal_open = self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()

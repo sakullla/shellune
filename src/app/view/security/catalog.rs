@@ -18,6 +18,11 @@ impl Entry {
     pub(super) fn is_key(&self) -> bool {
         matches!(self.record, SecurityRecord::Key(_))
     }
+
+    /// Whether this is a password saved with a username.
+    pub(super) fn has_user(&self) -> bool {
+        !self.is_key() && !self.subtitle.trim().is_empty()
+    }
 }
 
 pub(super) struct Visible {

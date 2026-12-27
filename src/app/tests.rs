@@ -3788,6 +3788,12 @@ fn click(cx: &mut VisualTestContext, selector: &str) {
     cx.run_until_parked();
 }
 
+/// Chooses a vault filter from its menu, by the last part of its selector.
+fn choose_vault_filter(cx: &mut VisualTestContext, filter: &str) {
+    click(cx, "security.filter");
+    click(cx, &format!("security.filter.{filter}"));
+}
+
 fn right_click(cx: &mut VisualTestContext, selector: &str) {
     let bounds = bounds_of(cx, selector);
     let center = bounds.center();
@@ -24317,34 +24323,35 @@ async fn vault_workbench_filters_highlights_master_detail_keyboard_and_copy_toas
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
 
-    // Wide Home view uses side-by-side master-detail with an empty-selection placeholder first.
+    // Wide Home view uses side-by-side master-detail; the detail opens only for a record.
     assert!(
         cx.debug_bounds("security.split").is_some()
-            && cx.debug_bounds("security.detail.placeholder").is_some(),
-        "wide Home Vault renders master-detail split with placeholder"
+            && cx.debug_bounds("security.detail").is_none()
+            && cx.debug_bounds("security.secrets.hidden").is_some(),
+        "wide Home Vault lists its records and says that secrets stay hidden"
     );
 
     // Filters: Keys, Credentials, Unused, All.
     let key_id = cx.update(|_window, app| view.read(app).security_keys_for_test()[0].0);
-    click(cx, "security.filter.keys");
+    choose_vault_filter(cx, "keys");
     assert_eq!(
         cx.update(|_window, app| view.read(app).security_visible_records(app)),
         vec![crate::app::view::security::SecurityRecord::Key(key_id)]
     );
-    click(cx, "security.filter.credentials");
+    choose_vault_filter(cx, "credentials");
     assert_eq!(
         cx.update(|_window, app| view.read(app).security_visible_records(app)),
         vec![crate::app::view::security::SecurityRecord::Credential(
             cred_id
         )]
     );
-    click(cx, "security.filter.unused");
+    choose_vault_filter(cx, "unused");
     assert_eq!(
         cx.update(|_window, app| view.read(app).security_visible_records(app)),
         vec![crate::app::view::security::SecurityRecord::Key(key_id)],
         "Unused filter keeps only the unbound key and hides the bound credential"
     );
-    click(cx, "security.filter.all");
+    choose_vault_filter(cx, "all");
 
     // Keyboard navigation: focus search -> Tab to list -> Down -> Enter opens detail.
     click(cx, "security.search");
@@ -24393,6 +24400,8 @@ async fn vault_workbench_filters_highlights_master_detail_keyboard_and_copy_toas
     cx.run_until_parked();
 
     // Hit targets >= 24x24, inline row quick copy, and detail explicit copy buttons + Toast feedback.
+    // Beside an open detail card a row keeps only its menu, so the card is closed first.
+    click(cx, "security.detail.close");
     for selector in [
         "security.key.copy.0",
         "security.key.edit.0",
@@ -29347,9 +29356,9 @@ async fn a_weak_password_is_measured_flagged_and_kept_by_the_attention_filter(
     cx.run_until_parked();
 
     // Nothing in the seeded vault needs attention.
-    click(cx, "security.filter.attention");
+    choose_vault_filter(cx, "attention");
     assert!(cx.debug_bounds("security.attention.empty").is_some());
-    click(cx, "security.filter.all");
+    choose_vault_filter(cx, "all");
 
     click(cx, "security.action.new-password");
     cx.simulate_input("Old router");
@@ -29368,7 +29377,7 @@ async fn a_weak_password_is_measured_flagged_and_kept_by_the_attention_filter(
         .find(|(_, name)| name == "Old router")
         .expect("the weak password was saved")
         .0;
-    click(cx, "security.filter.attention");
+    choose_vault_filter(cx, "attention");
     assert_eq!(
         cx.update(|_window, app| view.read(app).security_visible_records(app)),
         vec![crate::app::view::security::SecurityRecord::Credential(weak)],
