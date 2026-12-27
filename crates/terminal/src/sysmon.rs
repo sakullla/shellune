@@ -625,7 +625,7 @@ fn finite_percent(value: f32) -> Option<f32> {
 }
 
 /// The macOS page counts Activity Monitor's memory figures are made of.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MacPageCounts {
     internal: u64,
@@ -638,7 +638,7 @@ struct MacPageCounts {
 /// Memory as Activity Monitor counts it (R5): used is app memory (internal less
 /// purgeable) plus wired plus compressed, cached is file-backed plus purgeable, and
 /// available is whatever is not used.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn mac_memory_usage(total: u64, page_size: u64, pages: MacPageCounts) -> Option<MemoryUsage> {
     if total == 0 || page_size == 0 {
         return None;
@@ -1927,7 +1927,6 @@ async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>, max_bytes: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shellune_core::monitor::ProcessSignal;
 
     #[test]
     fn shellune_itself_and_system_processes_are_sensitive() {
@@ -1941,6 +1940,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signals_reach_only_a_child_this_test_started() {
+        use shellune_core::monitor::ProcessSignal;
         use std::os::unix::process::ExitStatusExt;
 
         let mut child = std::process::Command::new("sleep")

@@ -1599,13 +1599,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn echo_program() -> (&'static str, CommandBuilder) {
-        let mut command = CommandBuilder::new("cmd.exe");
-        command.args(["/c", "echo hello-from-pty"]);
-        ("cmd.exe", command)
-    }
-
-    #[cfg(windows)]
     fn exit_program(code: &str) -> (&'static str, CommandBuilder) {
         let mut command = CommandBuilder::new("cmd.exe");
         command.args(["/c", &format!("exit {code}")]);

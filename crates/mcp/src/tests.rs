@@ -2817,3 +2817,95 @@ fn a_risky_command_is_flagged_with_its_reason_and_a_plain_one_is_not() {
         [DestructiveFilesystem]
     );
 }
+
+#[test]
+fn an_approved_delete_still_stops_when_it_is_cancelled_or_its_policy_revoked() {
+    use shellune_core::tool_policy::{Capability, Grant, ToolPolicy};
+
+    const TARGET: &str = "/srv/app/readme.txt";
+
+    block_on(async {
+        for (case, revoke, code) in [
+            ("the client cancels", false, "request_cancelled"),
+            ("the policy is revoked", true, crate::POLICY_DENIED_CODE),
+        ] {
+            let backend = build_fixture_backend();
+            // The backend reports the delete as queued, then waits as a slow transport would.
+            let (queued, pending) = tokio::sync::oneshot::channel();
+            let (mut resume, ready) = tokio::sync::oneshot::channel();
+            backend.state().pending_delete = Some((queued, ready));
+            let (gate, mut approvals) = approval_channel();
+            let token = generate_token().expect("token");
+            let server = McpServer::start(
+                McpServerConfig::localhost(0),
+                token.clone(),
+                backend.clone(),
+                Arc::new(gate),
+            )
+            .await
+            .expect("start");
+            let addr = server.local_addr();
+            let sid = initialize_session(addr, token.expose()).await;
+            let deletion = tokio::spawn({
+                let (token, sid) = (token.clone(), sid.clone());
+                async move {
+                    // `call_tool` sends request id 1.
+                    call_tool(
+                        addr,
+                        token.expose(),
+                        &sid,
+                        "sftp_delete_path",
+                        json!({ "session_id": "sess-live-1", "path": TARGET }),
+                    )
+                    .await
+                }
+            });
+            assert!(recv_approval(&mut approvals).await.approve(), "{case}");
+            tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the delete never reached the backend"))
+                .expect("the backend holds the sender");
+
+            if revoke {
+                let mut policy = ToolPolicy::default();
+                policy.set_grant(Capability::SftpWrite, Grant::Never);
+                server.set_tool_policy(policy);
+            } else {
+                let cancel = post_json(
+                    addr,
+                    token.expose(),
+                    Some(&sid),
+                    None,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": 1 }
+                    }),
+                )
+                .await;
+                assert_eq!(cancel.status, 202, "{case}");
+                // The waiting delete is dropped, so nothing is left to resume.
+                tokio::time::timeout(Duration::from_secs(2), resume.closed())
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: the delete is still waiting"));
+            }
+            let _ = resume.send(());
+
+            let reply = tokio::time::timeout(Duration::from_secs(2), deletion)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: no reply"))
+                .expect("join");
+            assert_eq!(
+                reply["result"]["structuredContent"]["error"]["code"], code,
+                "{case}: {reply}"
+            );
+            assert!(
+                backend.state().sessions["sess-live-1"]
+                    .sftp_files
+                    .contains_key(TARGET),
+                "{case}: the file was deleted"
+            );
+            server.shutdown().await;
+        }
+    });
+}

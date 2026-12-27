@@ -1,33 +1,22 @@
-//! Uploading and downloading over the shell's own connection (R7, R10, R17).
+//! Uploading and downloading over the shell's own connection (R7, R10, R17), against the
+//! disposable OpenSSH server from scripts/ssh-test-server.sh.
 //!
-//! Every case here talks to the disposable OpenSSH server from
-//! scripts/ssh-test-server.sh through a real connection: the terminal logs in with a
-//! password and the transfer tasks run on that same connection. Nothing in this file
-//! stands in for the transport, and no result is compared with itself:
+//! An interrupted upload resumes from its verified prefix, and a recursive copy does not
+//! follow a symlink standing where a directory should go. Each case works in a directory
+//! of its own, because the tests run in parallel on one server.
 //!
-//! * what was uploaded is read back through a second transfer and compared byte for
-//!   byte, and the server's own tools report the name and the size it really has;
-//! * a name with Chinese characters and spaces is used on both sides;
-//! * a target that already exists is left byte-for-byte untouched until the answer says
-//!   to replace it, and the directory is listed afterwards to look for a temporary file;
-//! * a cancellation, a refused directory and a connection that ends mid-transfer are
-//!   observed as the failures they are, and never as a completed transfer;
-//! * the shell is used again while a transfer runs, so "the terminal stays usable" is an
-//!   observation rather than a claim.
-//!
-//! Each case works in a directory of its own, because the tests run in parallel on one
-//! server and a leftover from one of them must not be read as evidence about another.
-//!
-//! Anywhere this host cannot start such a server the test prints why and returns: a run
-//! without a controllable server never claims transfers were verified.
+//! Where this host cannot start such a server the test prints why and returns: such a run
+//! verified no transfer.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use shellune_core::{
-    AuthMethod, OverwriteChoice, ResumeHint, TransferDirection, TransferEvent, TransferFailure,
-    TransferId, TransferProtocol, TransferUpdate,
+    AuthMethod, ResumeHint, TransferDirection, TransferEvent, TransferId, TransferProtocol,
+    TransferUpdate,
 };
+#[cfg(unix)]
+use shellune_core::{OverwriteChoice, TransferFailure};
 use shellune_ssh::testserver::Harness;
 use shellune_ssh::{
     ConnectRequest, KnownHostKey, PtySize, RemoteEvent, RemoteSession, TransferCommand,
@@ -160,6 +149,7 @@ impl Recorder {
     }
 
     /// Whether one task was asked about an existing target.
+    #[cfg(unix)]
     fn asked(&self, id: TransferId) -> bool {
         self.updates(id)
             .iter()
@@ -189,6 +179,7 @@ impl Recorder {
     }
 
     /// Waits until one task was asked about an existing target.
+    #[cfg(unix)]
     fn until_asked(&mut self, link: &mut TransferLink, id: TransferId) {
         let deadline = Instant::now() + PATIENCE;
         loop {
@@ -279,6 +270,7 @@ fn start_from(
 }
 
 /// Asks for a decision about an existing target.
+#[cfg(unix)]
 fn decide(link: &mut TransferLink, id: TransferId, choice: OverwriteChoice) {
     assert!(
         link.send(TransferCommand::Decide {
@@ -511,6 +503,7 @@ fn a_verified_prefix_resumes_from_its_offset_and_the_finished_file_matches() {
     let _ = std::fs::remove_dir_all(&held.scratch);
 }
 
+#[cfg(unix)]
 fn start_recursive_sftp(
     link: &mut TransferLink,
     direction: TransferDirection,

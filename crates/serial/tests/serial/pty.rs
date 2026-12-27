@@ -1,9 +1,6 @@
 //! Real Unix device API over a PTY; this does not simulate UART electrical signals.
 #![cfg(target_os = "linux")]
-use shellune_serial::{
-    CloseOutcome, MAX_BAUD_RATE, SerialCause, SerialConfig, SerialEvent, SerialSession,
-    SessionState,
-};
+use shellune_serial::{CloseOutcome, SerialConfig, SerialEvent, SerialSession};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;

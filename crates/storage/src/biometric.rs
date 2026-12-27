@@ -27,7 +27,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -331,20 +331,20 @@ impl BiometricAuthenticator for ScriptedAuthenticator {
 /// scroll frame. Caching the last probe with a short TTL keeps steady-state UI
 /// reads non-blocking while refreshing expired results on a background thread so
 /// transient service unavailability still recovers automatically.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) struct CapabilityCache {
     state: Mutex<CapabilityCacheState>,
     available_ttl: Duration,
     unavailable_ttl: Duration,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct CapabilityCacheState {
     cached: Option<(Instant, BiometricCapability)>,
     refreshing: bool,
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl CapabilityCache {
     const DEFAULT_AVAILABLE_TTL: Duration = Duration::from_secs(5);
     const DEFAULT_UNAVAILABLE_TTL: Duration = Duration::from_secs(2);

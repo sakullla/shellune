@@ -956,21 +956,21 @@ fn a_version_two_document_carries_the_vault_and_not_the_old_secrets() {
 fn a_store_never_loads_a_damaged_newer_or_secret_bearing_file_nor_changes_it() {
     use shellune_storage as st;
 
-    type Load = fn(&Path) -> Result<(), String>;
+    type Step = fn(&Path) -> Result<(), st::PersistError>;
+    // How each store writes an empty document of its own, and how it reads one.
     macro_rules! store {
         ($file:expr, $store:ty) => {
             (
                 $file,
                 (|root| {
-                    <$store>::at(root)
-                        .load()
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
-                }) as Load,
+                    let store = <$store>::at(root);
+                    store.save(&store.load()?)
+                }) as Step,
+                (|root| <$store>::at(root).load().map(|_| ())) as Step,
             )
         };
     }
-    let stores: [(&str, Load); 10] = [
+    let stores: [(&str, Step, Step); 10] = [
         store!(st::SNIPPETS_FILE_NAME, st::SnippetStore),
         store!(st::NOTES_FILE_NAME, st::NoteStore),
         store!(st::AI_PROVIDERS_FILE_NAME, st::AiProviderStore),
@@ -984,28 +984,46 @@ fn a_store_never_loads_a_damaged_newer_or_secret_bearing_file_nor_changes_it() {
     ];
 
     let mut failures = Vec::new();
-    for (file, load) in stores {
-        for (case, text) in [
-            ("damaged", r#"{"version":1,"#),
-            ("newer", r#"{"version":99}"#),
-            ("secret", r#"{"version":1,"password":"hunter2"}"#),
+    for (file, save_empty, load) in stores {
+        let root = scratch("refused-store");
+        let path = root.join(file);
+        save_empty(&root).unwrap_or_else(|error| panic!("{file}: {error}"));
+        // The document is complete and loads, so each refusal below is about its one change.
+        load(&root).unwrap_or_else(|error| panic!("{file} (unchanged): {error}"));
+        let good: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("readable")).expect("json");
+        let with = |key: &str, value: serde_json::Value| {
+            let mut document = good.clone();
+            document[key] = value;
+            document.to_string()
+        };
+        for (case, text, reason) in [
+            ("damaged", r#"{"version":1,"#.to_owned(), "is not valid"),
+            ("newer", with("version", 99.into()), "uses format 99"),
+            (
+                "secret",
+                with("password", "hunter2".into()),
+                "contains the field \"password\", which cannot be stored",
+            ),
         ] {
-            let root = scratch("refused-store");
-            std::fs::create_dir_all(&root).expect("directory");
-            let path = root.join(file);
-            std::fs::write(&path, text).expect("written");
-            match load(&root) {
+            std::fs::write(&path, &text).expect("written");
+            match load(&root).map_err(|error| error.to_string()) {
                 Ok(()) => failures.push(format!("{file} ({case}): loaded")),
                 Err(error) if error.contains("hunter2") => {
                     failures.push(format!("{file} ({case}): the refusal repeats the secret"));
                 }
+                Err(error) if !error.contains(reason) => {
+                    failures.push(format!(
+                        "{file} ({case}): refused for another reason: {error}"
+                    ));
+                }
                 Err(_) => {}
             }
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(text) {
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
                 failures.push(format!("{file} ({case}): the file was changed"));
             }
-            let _ = std::fs::remove_dir_all(root);
         }
+        let _ = std::fs::remove_dir_all(root);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

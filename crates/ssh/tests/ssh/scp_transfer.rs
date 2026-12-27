@@ -1,26 +1,8 @@
-//! Copying files with the traditional SCP protocol, against a real OpenSSH server (R10).
+//! Copying files with the traditional SCP protocol, against a real OpenSSH server that
+//! refuses the SFTP subsystem (R10).
 //!
-//! The server these cases talk to is the disposable one from
-//! `scripts/ssh-test-server.sh`, and one of them is started through
-//! [Harness::start_without_sftp]: a real sshd that really refuses the SFTP subsystem, so
-//! "SCP works where SFTP does not" is an observation instead of a claim. Every result is
-//! compared with something the server printed itself:
-//!
-//! * an uploaded file is read back through the server's own `sha256sum`, and a download
-//!   is compared byte for byte with what was uploaded;
-//! * a directory copied with recursion is compared with `find` on the server, and a
-//!   refused non-recursive copy is checked to have created nothing;
-//! * names with spaces, Chinese characters, quotes and semicolons are used on both
-//!   sides, and the server's listing is compared with the file that was asked for - a
-//!   name that had been split or executed would leave something else behind;
-//! * an existing target stays byte-for-byte untouched until the answer says to replace
-//!   it; a cancellation, a refused write and a lost connection are observed as the
-//!   failures they are and never as a completed copy;
-//! * the SFTP path still works on the ordinary server, so the two protocols are shown to
-//!   be two choices over one connection rather than a replacement.
-//!
-//! Anywhere this host cannot start such a server the case prints why and returns: a run
-//! without a controllable server never claims SCP was verified.
+//! Where this host cannot start such a server the case prints why and returns: such a run
+//! did not verify SCP.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};

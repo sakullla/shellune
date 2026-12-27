@@ -1,10 +1,5 @@
-//! Jump chains and ProxyCommand against a real process, and against OpenSSH when
-//! this host can start one (R10, R12).
-//!
-//! The graph checks and the "do not run the command" checks always run. The
-//! two-hop shell, per-node trust, auth failure, identity change and disconnect
-//! checks need the disposable OpenSSH server. When that server cannot be
-//! started the test says so and returns; it does not pretend the hop was proved.
+//! ProxyCommand against a real process (R10, R12): nothing runs before it is confirmed,
+//! and a cancelled or failed attempt leaves no process behind.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

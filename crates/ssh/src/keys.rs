@@ -736,5 +736,21 @@ NZRdk6+zKFeuUAAAAKdmVjdG9yLXJzYQE=
             assert_eq!(public.algorithm, algorithm, "{name}");
             assert_eq!(public.fingerprint, fingerprint, "{name}");
         }
+
+        // The export protected by a passphrase opens with that passphrase only.
+        let key = parse_private_key(ED25519_PEM, None).expect("the plain key");
+        let exported = export_private_key(&key, Some(&passphrase)).expect("an encrypted export");
+        for (name, given, opens) in [
+            ("no passphrase", None, false),
+            (
+                "a wrong passphrase",
+                Some(SecretString::new("wrong")),
+                false,
+            ),
+            ("the passphrase", Some(SecretString::new(PASSPHRASE)), true),
+        ] {
+            let read = parse_private_key(exported.expose(), given.as_ref());
+            assert_eq!(read.is_ok(), opens, "the encrypted export with {name}");
+        }
     }
 }

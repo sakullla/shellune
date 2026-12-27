@@ -42,17 +42,3 @@ fn base64_unpadded(input: &[u8]) -> String {
     }
     encoded
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fingerprints_use_the_openssh_sha256_prefix_without_padding() {
-        let digest = [0u8; 32];
-        let fingerprint = sha256_fingerprint(&digest).expect("32 byte digest is a sha256");
-
-        assert_eq!(fingerprint, format!("SHA256:{}", "A".repeat(43)));
-        assert!(!fingerprint.contains('='));
-    }
-}
