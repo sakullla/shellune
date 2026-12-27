@@ -388,6 +388,13 @@ async fn r3_keyboard_f6_cycles_workbench_regions_without_closing_panels(cx: &mut
     }
 
     // 3. Bottom drawer with an active TextField (Command History): F6 enters it and leaves it cleanly.
+    // Every page keeps the header where it is, at the height the drawer was given.
+    let header = bounds_of(cx, "bottom_drawer.header");
+    for tab in ["forwards", "blocks", "transfers", "history"] {
+        click(cx, &format!("drawer.tab.{tab}"));
+        redraw(cx);
+        assert_eq!(bounds_of(cx, "bottom_drawer.header"), header, "{tab}");
+    }
     click(cx, "drawer.tab.history");
     redraw(cx);
     assert_eq!(

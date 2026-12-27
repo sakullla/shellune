@@ -6671,6 +6671,29 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
+        id: "transfers-filter",
+        title: "传输 · 筛选菜单",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with in-memory file or transfer events",
+        evidence: "shows the filter menu over the queue without transferring any bytes",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            let host = saved_hosts()?.into_iter().next().ok_or("missing host")?;
+            let id =
+                view.attach_capture_remote_session(&host, TRANSCRIPT.as_bytes(), Some(window), cx);
+            view.capture_transfer_queue(id, false, cx);
+            view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Transfers, cx);
+            view.capture_drawer_filter(window, cx);
+            Ok(())
+        },
+        ready: |view, _cx| {
+            (view.capture_transfer_count() == 26)
+                .then_some(())
+                .ok_or("missing transfers".into())
+        },
+    },
+    Scenario {
         id: "transfers-running",
         title: "传输 · 进行中与速率",
         category: Category::Overlay,
@@ -6748,6 +6771,26 @@ pub const SCENARIOS: &[Scenario] = &[
         install: |view, window, cx| {
             show_forwards_running(view, window, cx)?;
             view.capture_rule_list(false, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            (view.capture_forward_counts().0 == 63)
+                .then_some(())
+                .ok_or("incomplete rule list".into())
+        },
+    },
+    Scenario {
+        id: "forwards-details",
+        title: "转发 · 规则详情与菜单",
+        category: Category::Overlay,
+        fixture: "local, remote and dynamic forwarding rules from six simulated hosts",
+        evidence: "shows the chosen rule's details and its menu without binding or connecting",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_forwards_running(view, window, cx)?;
+            view.capture_rule_list(false, cx);
+            view.capture_rule_details(window, cx);
             Ok(())
         },
         ready: |view, _| {

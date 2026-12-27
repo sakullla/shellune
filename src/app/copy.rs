@@ -10588,6 +10588,7 @@ pub mod file_search;
 // reads yet keeps an allowance until its task adopts it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod chrome_redesign_ux;
+pub mod drawer_ux;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod mcp_redesign_ux;
 pub mod menus_redesign_ux;
@@ -11600,6 +11601,7 @@ mod ux_tests {
             ai_mention_diff_ux::ai_mention_diff_for,
             ai_ux::ai_ux_for,
             chrome_redesign_ux::chrome_redesign_ux_for,
+            drawer_ux::drawer_ux_for,
             file_search::for_locale,
             mcp_redesign_ux::mcp_redesign_ux_for,
             menus_redesign_ux::menus_redesign_ux_for,

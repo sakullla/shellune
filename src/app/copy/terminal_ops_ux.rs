@@ -38,8 +38,6 @@ locale_table! {
         history_quick_insert: "Insert in the current terminal without running", "填入当前终端，暂不执行";
         history_copy: "Copy command", "复制命令";
         history_reset: "Reset filters", "重置筛选";
-        history_matching: "{count} results", "{count} 条记录";
-        history_one: "1 result", "1 条记录";
         history_clear_confirm_count: "Clear all {count} commands on this device? This includes hidden results and cannot be undone.", "清空本机全部 {count} 条命令历史？包括筛选外的记录，清空后无法恢复。";
         history_read_only_clear: "Clear the {count} commands in memory? The unreadable file will be kept.", "清空内存中的 {count} 条命令？无法读取的本地文件会保留。";
         history_clear: "Clear history", "清空历史";
@@ -47,7 +45,6 @@ locale_table! {
         history_cleared_in_memory: "Cleared in-memory history. The file is unchanged.", "已清空内存中的历史记录，本机文件保持原样。";
         history_cleared: "Command history cleared", "已清空命令历史";
         history_save_failed: "The command history could not be saved. The change may be gone after a restart.", "命令历史保存失败，重启后此更改可能丢失。";
-        history_hints: "↑↓ Select · Enter insert · Shift+Enter run", "↑↓ 选择 · Enter 填入 · Shift+Enter 执行";
         history_local_shell: "Local shell", "本地终端";
         history_open_menu: "Command history…", "命令历史…";
         history_no_terminal: "No live terminal is on screen, so commands cannot be inserted or run. Searching still works.", "当前没有活动终端，无法填入或执行命令，仍可搜索。";

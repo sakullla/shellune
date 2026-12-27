@@ -2,12 +2,16 @@
 //! virtual list, selection, preview and set of actions.
 
 use super::*;
+use crate::app::components::{Attention, ControlState};
 use crate::app::snippets::CommandTarget;
+use crate::app::view::drawer::{
+    drawer_details, drawer_page, drawer_row_height, drawer_status_icon, drawer_toolbar,
+};
+use crate::app::view::shell::PickerItem;
+use crate::app::workbench::BottomDrawerTab;
 use gpui::{ScrollStrategy, uniform_list};
 use shellune_storage::{CommandHistoryEntry, CommandHistorySource};
 
-const HISTORY_ROW: f32 = 34.0;
-const HISTORY_SEARCH_MIN: f32 = 180.0;
 const HISTORY_HOST_MAX: f32 = 128.0;
 const HISTORY_TIME_WIDTH: f32 = 84.0;
 const HISTORY_PREVIEW_CHARS: usize = 180;
@@ -29,6 +33,13 @@ struct HistoryFilters {
     query: String,
     host: Option<(Option<HostId>, String)>,
     failed: bool,
+}
+
+/// What the filter menu narrows the history to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryFilter {
+    Host,
+    Failed,
 }
 
 #[derive(Clone)]
@@ -66,6 +77,12 @@ impl ShelluneView {
             modal.results.dirty = true;
             modal.clear_changed = modal.confirm_clear;
         }
+    }
+
+    /// The search field of the open history, which keeps the keyboard for its page.
+    pub(in crate::app::view) fn command_history_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let modal = self.command_history_modal.as_ref()?;
+        Some(modal.search.read(cx).focus_handle().clone())
     }
 
     fn history_filters(&self, cx: &App) -> Option<HistoryFilters> {
@@ -249,6 +266,9 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drawer_menu_open() {
+            return;
+        }
         let Some(modal) = self.command_history_modal.as_ref() else {
             return;
         };
@@ -270,7 +290,7 @@ impl ShelluneView {
                 let len = modal.results.indices.len();
                 if len > 0 {
                     let page = (modal.scroll.0.borrow().base_handle.bounds().size.height
-                        / self.metrics().scale(HISTORY_ROW))
+                        / drawer_row_height(self.metrics()))
                     .floor()
                     .max(1.0) as usize;
                     let index = match key {
@@ -344,36 +364,32 @@ impl ShelluneView {
             .filters
             .as_ref()
             .map_or("", |f| f.query.as_str());
-        let mark = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(metrics.small_icon_size());
-        let mark = if let Some(code) = entry.exit_code {
-            let (icon, tone, name, words) = if code == 0 {
-                (Icon::Check, Tone::Positive, "ok", ops.history_ok.to_owned())
-            } else {
-                (
-                    Icon::Close,
-                    Tone::Danger,
-                    "failed",
-                    copy::fill(ops.history_failed, &[("code", &code.to_string())]),
-                )
-            };
-            mark.id(("history.mark", index))
-                .debug_selector(move || format!("history.mark.{name}.{index}"))
-                .tooltip(components::tooltip(words))
-                .child(icons::icon(icon, metrics.small_icon_size(), tone.text()))
-                .into_any_element()
-        } else {
-            mark.child(icons::icon(
-                Icon::Minimize,
-                metrics.small_icon_size(),
-                theme::swatch(colors::TEXT_MUTED),
-            ))
-            .into_any_element()
+        let (icon, tone, name, words) = match entry.exit_code {
+            Some(0) => (
+                Icon::Check,
+                Tone::Positive,
+                "ok",
+                Some(ops.history_ok.to_owned()),
+            ),
+            Some(code) => (
+                Icon::Close,
+                Tone::Danger,
+                "failed",
+                Some(copy::fill(
+                    ops.history_failed,
+                    &[("code", &code.to_string())],
+                )),
+            ),
+            None => (Icon::Minimize, Tone::Neutral, "unknown", None),
         };
+        let mark = drawer_status_icon(
+            ("history.mark", index),
+            icon,
+            tone,
+            words.map(SharedString::from),
+            metrics,
+        )
+        .debug_selector(move || format!("history.mark.{name}.{index}"));
         let host = self.history_host_text(entry);
         let preview: String = entry
             .command
@@ -387,29 +403,17 @@ impl ShelluneView {
         let hits = history_hits(&preview, phrase);
         let host_hits = history_hits(&host, phrase);
         let muted = theme::swatch(colors::TEXT_MUTED);
-        let text = theme::swatch(if selected {
-            colors::ACCENT_ON_TINT
+        let state = if selected {
+            ControlState::Selected
         } else {
-            colors::TEXT_PRIMARY
-        });
-        div()
+            ControlState::Resting
+        };
+        components::compact_row_frame(state, false, metrics)
             .id(("history.row", index))
             .debug_selector(move || format!("history.row.{index}"))
-            .w_full()
-            .h(metrics.scale(HISTORY_ROW))
-            .flex()
-            .items_center()
-            .min_w_0()
+            .h(drawer_row_height(metrics))
             .overflow_hidden()
-            .px(metrics.space(spacing::TIGHT))
-            .gap(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_small())
-            .group(components::ROW_GROUP)
             .cursor_pointer()
-            .when(selected, |row| row.bg(theme::swatch(colors::ACCENT_TINT)))
-            .when(!selected, |row| {
-                row.hover(|style| style.bg(theme::swatch(colors::SURFACE_HOVER)))
-            })
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     cx.stop_propagation();
@@ -430,7 +434,7 @@ impl ShelluneView {
                     .debug_selector(move || format!("history.command.{index}"))
                     .font_family(crate::app::terminal::monospace_family())
                     .text_size(metrics.label_size())
-                    .text_color(text)
+                    .text_color(theme::swatch(colors::TEXT_PRIMARY))
                     .child(components::highlighted_text(preview, hits)),
             )
             .child(
@@ -464,23 +468,23 @@ impl ShelluneView {
                     .flex_none()
                     .debug_selector(move || format!("history.actions.{index}"))
                     .when(can_insert, |actions| {
-                        actions.child(
-                            components::icon_only_button(Icon::Terminal, metrics)
-                                .id(("history.insert", index))
-                                .debug_selector(move || format!("history.insert.{index}"))
-                                .tooltip(components::tooltip(ops.history_quick_insert))
-                                .when(!selected, |button| {
-                                    button
-                                        .opacity(0.0)
-                                        .group_hover(components::ROW_GROUP, |style| {
-                                            style.opacity(1.0)
-                                        })
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.history_action(&insert, HistoryAction::Insert, window, cx);
-                                })),
-                        )
+                        let insert = components::icon_only_button(Icon::Terminal, metrics)
+                            .id(("history.insert", index))
+                            .debug_selector(move || format!("history.insert.{index}"))
+                            .tooltip(components::tooltip(ops.history_quick_insert))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.history_action(&insert, HistoryAction::Insert, window, cx);
+                            }));
+                        actions.child(components::RevealedActions::new(
+                            format!("history.row.actions.{index}"),
+                            components::ROW_GROUP,
+                            Attention {
+                                selected,
+                                ..Attention::default()
+                            },
+                            div().flex().child(insert),
+                        ))
                     }),
             )
     }
@@ -705,20 +709,11 @@ impl ShelluneView {
                 actions = actions.child(modal.ring.control(key, button, cx));
             }
         }
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(gpui::relative(0.44))
-            .h_full()
-            .min_w_0()
+        drawer_details(metrics)
             .debug_selector(|| "history.details".to_owned())
+            .py(metrics.space(spacing::HAIRLINE))
+            .pr(metrics.space(spacing::TIGHT))
             .gap(metrics.space(spacing::TIGHT))
-            .p(metrics.space(spacing::SNUG))
-            .bg(theme::swatch(colors::SURFACE_SUNKEN))
-            .rounded(metrics.radius_medium())
-            .border_1()
-            .border_color(theme::swatch(colors::BORDER))
             .child(summary)
             .child(command)
             .when(can_insert, |panel| {
@@ -738,96 +733,97 @@ impl ShelluneView {
             .child(actions)
     }
 
-    fn history_controls(
-        &self,
-        modal: &CommandHistoryModal,
-        can_insert: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// The search and one filter menu. The two filters add up, so each one in force has
+    /// a name of its own beside the menu.
+    fn history_controls(&self, modal: &CommandHistoryModal, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let ring = &modal.ring;
-        let n = modal.results.indices.len();
-        let count = if n == 1 {
-            ops.history_one.to_owned()
-        } else {
-            copy::fill(ops.history_matching, &[("count", &n.to_string())])
-        };
         ring.field(
             "history.search",
             modal.search.read(cx).focus_handle().clone(),
         );
-        let mut controls = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(metrics.scale(HISTORY_SEARCH_MIN))
-                    .debug_selector(|| "history.search".to_owned())
-                    .child(modal.search.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(colors::TEXT_MUTED))
-                    .child(SharedString::from(count)),
-            )
-            .when(can_insert && n > 0, |controls| {
-                controls.child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_center()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_MUTED))
-                        .debug_selector(|| "history.hints".to_owned())
-                        .child(ops.history_hints),
-                )
-            });
-        for (for_host, key, label, selected) in [
-            (
-                true,
+        let search = div()
+            .debug_selector(|| "history.search".to_owned())
+            .child(modal.search.clone());
+        let mut controls = drawer_toolbar(search, metrics);
+        let mut choices = Vec::new();
+        if self.active.is_some() {
+            choices.push((
+                HistoryFilter::Host,
                 "history.current_host",
                 ops.history_current_host,
                 modal.current_host_only,
-            ),
-            (
-                false,
+            ));
+        }
+        if modal.failed_only
+            || self
+                .command_history
+                .entries()
+                .iter()
+                .any(|entry| entry.exit_code.is_some_and(|code| code != 0))
+        {
+            choices.push((
+                HistoryFilter::Failed,
                 "history.failed_only",
                 ops.history_failed_only,
                 modal.failed_only,
-            ),
-        ] {
-            if for_host && self.active.is_none() {
+            ));
+        }
+        for (filter, _, label, on) in choices.iter().copied() {
+            if !on {
                 continue;
             }
-            let button = ring.control(
-                key,
-                ring_room(components::checkbox(key, label, selected, metrics)),
+            let selector = match filter {
+                HistoryFilter::Host => "history.current_host.clear",
+                HistoryFilter::Failed => "history.failed_only.clear",
+            };
+            controls = controls.child(self.drawer_filter_chip(
+                ring,
+                selector,
+                label,
                 cx,
-            );
-            controls = controls.child(button.on_click(cx.listener(
-                move |this, event: &gpui::ClickEvent, window, cx| {
-                    if let Some(modal) = this.command_history_modal.as_mut() {
-                        if for_host {
-                            modal.current_host_only = !modal.current_host_only;
-                        } else {
-                            modal.failed_only = !modal.failed_only;
-                        }
-                        if event.mouse_position().is_some() {
-                            window.focus(modal.search.read(cx).focus_handle());
-                        }
-                        cx.notify();
-                    }
-                },
-            )));
+                move |view, window, cx| view.toggle_history_filter(filter, window, cx),
+            ));
         }
-        controls
+        if choices.is_empty() {
+            return controls;
+        }
+        let items = choices
+            .iter()
+            .map(|(_, selector, label, on)| PickerItem::new(*selector, *label).chosen(*on))
+            .collect();
+        controls.child(self.drawer_filter(
+            ring,
+            BottomDrawerTab::History,
+            "history.filter",
+            modal.current_host_only || modal.failed_only,
+            None,
+            items,
+            move |view, index, window, cx| {
+                if let Some((filter, ..)) = choices.get(index) {
+                    view.toggle_history_filter(*filter, window, cx);
+                }
+            },
+            cx,
+        ))
+    }
+
+    fn toggle_history_filter(
+        &mut self,
+        filter: HistoryFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.command_history_modal.as_mut() {
+            let on = match filter {
+                HistoryFilter::Host => &mut modal.current_host_only,
+                HistoryFilter::Failed => &mut modal.failed_only,
+            };
+            *on = !*on;
+            window.focus(modal.search.read(cx).focus_handle());
+            cx.notify();
+        }
     }
 
     fn history_read_problem(
@@ -905,7 +901,7 @@ impl ShelluneView {
             .min_h_0()
             .min_w_0()
             .debug_selector(|| "command.history.body".to_owned())
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.space(spacing::HAIRLINE))
             .capture_key_down(cx.listener(|this, event, window, cx| {
                 this.command_history_key(event, window, cx);
             }));
@@ -935,7 +931,7 @@ impl ShelluneView {
             return root.justify_center().child(question);
         }
         let modal = self.command_history_modal.as_ref().expect("open history");
-        let mut controls = self.history_controls(modal, can_insert, cx);
+        let mut controls = self.history_controls(modal, cx);
         let warning = self.history_read_problem(modal, cx);
         let content = if let Some(entry) = &modal.results.anchor {
             div()
@@ -943,7 +939,7 @@ impl ShelluneView {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .gap(metrics.space(spacing::SNUG))
+                .gap(metrics.space(spacing::TIGHT))
                 .child(self.history_rows(modal, can_insert, cx))
                 .child(self.history_preview(modal, entry, can_insert, cx))
         } else {
@@ -1022,15 +1018,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let metrics = self.metrics();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .px(metrics.space(spacing::SNUG))
-            .py(metrics.space(spacing::TIGHT))
+        drawer_page(self.metrics())
             .debug_selector(|| "command.history".to_owned())
             .child(self.history_body(window, cx))
     }

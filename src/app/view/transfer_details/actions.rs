@@ -101,6 +101,11 @@ impl Action {
         }
     }
 
+    /// Whether it answers every conflict of the batch at once.
+    pub(super) fn whole_batch(self) -> bool {
+        matches!(self, Self::KeepAll | Self::ReplaceAll)
+    }
+
     pub(super) fn path(self, task: &Transfer) -> Option<&str> {
         match self {
             Self::Source => Some(task.source()),
@@ -181,8 +186,7 @@ impl ShelluneView {
         let Some(task) = self.transfers.get(id) else {
             return;
         };
-        let session = task.session();
-        if scope.is_some_and(|s| session != s)
+        if scope.is_some_and(|s| task.session() != s)
             || !self
                 .task_actions(task, self.inspected_transfer(scope) == Some(id))
                 .contains(&action)
@@ -197,6 +201,24 @@ impl ShelluneView {
         {
             cursor.action = None;
         }
+        self.run_transfer_choice(id, action, cx);
+    }
+
+    /// Runs `action`, unless the task has moved on and no longer offers it.
+    pub(super) fn run_transfer_choice(
+        &mut self,
+        id: TransferId,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self
+            .transfers
+            .get(id)
+            .filter(|task| self.task_actions(task, true).contains(&action))
+        else {
+            return;
+        };
+        let session = task.session();
         match action {
             Action::Pause => self.transfer_pause(id, cx),
             Action::Continue => self.transfer_resume_paused(id, cx),

@@ -7,8 +7,12 @@ mod rows;
 mod strip;
 
 use super::*;
+use crate::app::view::drawer::{
+    DETAILS_SHARE, RowTarget, drawer_details, drawer_page, drawer_row_height, drawer_toolbar,
+};
 use actions::Action;
 use index::{Filter, Index};
+use shell::PickerItem;
 use shellune_core::{TransferFailure, TransferId, TransferState};
 use std::collections::HashSet;
 
@@ -269,11 +273,26 @@ impl ShelluneView {
             window.focus(self.transfer_inspection.search.read(cx).focus_handle());
             return true;
         }
+        if scope.is_none() && self.drawer_tools.ring.focused_control(window).is_some() {
+            // A control of the toolbar answers its own keys; only the walk goes on.
+            if key != "tab" || mods.control || mods.alt || mods.platform {
+                return false;
+            }
+            self.drawer_tools.ring.step("", mods.shift, window);
+            cx.notify();
+            return true;
+        }
+        if mods.shift && key == "f10" && !mods.control && !mods.alt && !mods.platform {
+            return self.open_transfer_cursor_menu(scope, window, cx);
+        }
         if mods.control || mods.alt || mods.platform || (mods.shift && key != "tab") {
             return false;
         }
         if event.is_held && matches!(key, "enter" | "space") {
             return true;
+        }
+        if self.drawer_menu_open() {
+            return false;
         }
         if key == "escape" {
             return self.close_transfer_detail(scope, window, cx);
@@ -305,6 +324,11 @@ impl ShelluneView {
         }
         let rows = self.transfer_inspection.index.rows(scope);
         let Some(first) = rows.first() else {
+            if scope.is_none() && key == "tab" {
+                self.drawer_tools.ring.step("", mods.shift, window);
+                cx.notify();
+                return true;
+            }
             return false;
         };
         let previous = self.transfer_inspection.cursors.get(&scope).copied();
@@ -373,19 +397,100 @@ impl ShelluneView {
                     if scope.is_some() {
                         return false;
                     }
-                    window.focus(self.transfer_inspection.search.read(cx).focus_handle());
+                    self.drawer_tools.ring.step("", mods.shift, window);
                     cx.notify();
                     return true;
                 }
             }
             "tab" if scope.is_none() => {
-                window.focus(self.transfer_inspection.search.read(cx).focus_handle());
+                self.drawer_tools.ring.step("", mods.shift, window);
+                cx.notify();
                 return true;
             }
             _ => return false,
         }
         self.place_transfer_cursor(scope, cursor, window, cx);
         true
+    }
+
+    /// The menu of one transfer: everything its row and its details offer.
+    fn open_transfer_menu(
+        &mut self,
+        id: TransferId,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let expanded = self.inspected_transfer(None).is_some();
+        self.place_transfer_cursor(
+            None,
+            Cursor {
+                expanded,
+                ..Cursor::row(id)
+            },
+            window,
+            cx,
+        );
+        let list = self.transfer_inspection.center_focus.clone();
+        self.open_drawer_row_menu(RowTarget::Transfer(id), position, &list, window, cx);
+    }
+
+    /// Shift+F10: the menu of the row under the cursor.
+    fn open_transfer_cursor_menu(
+        &mut self,
+        scope: Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let inspection = &self.transfer_inspection;
+        let Some((id, index)) = inspection.cursors.get(&scope).and_then(|cursor| {
+            let rows = inspection.index.rows(scope);
+            let index = rows.iter().position(|row| row.id == cursor.id)?;
+            Some((cursor.id, index))
+        }) else {
+            return false;
+        };
+        if scope.is_some() {
+            return false;
+        }
+        let height = self.transfer_row_height(scope);
+        let position = self.drawer_row_point(inspection.list(scope), index, height);
+        self.open_transfer_menu(id, position, window, cx);
+        true
+    }
+
+    /// The open menu of a transfer. What it offers follows the task: one that finished
+    /// while its menu was open is no longer offered a cancel.
+    fn transfer_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let Some(RowTarget::Transfer(id)) = self.drawer_row_target(BottomDrawerTab::Transfers)
+        else {
+            return None;
+        };
+        let task = self.transfers.get(id)?;
+        let locale = self.workspace.locale();
+        let actions = self.task_actions(task, true);
+        let items = actions
+            .iter()
+            .map(|action| {
+                let words = action.label(task, self.strings(), locale);
+                let words = if action.path(task).is_some() {
+                    format!("{} · {words}", copy::ux_for(locale).files_copy_path)
+                } else {
+                    words.to_owned()
+                };
+                PickerItem::new(format!("transfers.menu.{}", action.key(task)), words)
+            })
+            .collect();
+        self.drawer_row_popover(
+            BottomDrawerTab::Transfers,
+            items,
+            move |view, index, _window, cx| {
+                if let Some(action) = actions.get(index) {
+                    view.run_transfer_choice(id, *action, cx);
+                }
+            },
+            cx,
+        )
     }
 
     #[cfg(feature = "ui-capture")]

@@ -82,16 +82,39 @@ fn forwarding_auto_start_starts_loopback_skips_exposed_and_shows_live_stats(
     );
 
     // Verify stats, auto-start badge, and editor auto-start toggle on the forwards dialog.
-    cx.update(|_w, app| {
+    let mut observed = cx.update(|_w, app| {
         view.update(app, |view, cx| {
-            view.install_listening_forward_for_test(session, loopback_rule, "127.0.0.1", 18080);
+            let link =
+                view.install_listening_forward_for_test(session, loopback_rule, "127.0.0.1", 18080);
             view.note_forward_stats_for_test(loopback_id, 3, 2048, 4096, cx);
-        });
+            link
+        })
     });
     cx.dispatch_action(crate::app::actions::GoToForwards);
     cx.run_until_parked();
-    assert!(cx.debug_bounds("forwards.auto_start_badge.0").is_some());
-    assert!(cx.debug_bounds("forwards.stats.0").is_some());
+    click(cx, "forwards.row.0");
+    assert!(cx.debug_bounds("forwards.details.auto_start").is_some());
+    assert!(cx.debug_bounds("forwards.details.stats").is_some());
+
+    // Starting the exposed rule asks first, and only the confirmed answer listens.
+    for (answer, started) in [
+        ("forwards.exposure.cancel", false),
+        ("forwards.exposure.confirm", true),
+    ] {
+        click(cx, "forwards.start.1");
+        assert_inside_bounds(
+            bounds_of(cx, "forwards.exposure"),
+            bounds_of(cx, "drawer.forwards"),
+            "exposure question",
+        );
+        assert!(observed.commands().is_empty(), "nothing listens yet");
+        click(cx, answer);
+        assert!(cx.debug_bounds("forwards.exposure").is_none());
+        let sent = observed.commands().iter().any(|command| {
+            matches!(command, shellune_ssh::ForwardCommand::Start(spec) if spec.id == exposed_id)
+        });
+        assert_eq!(sent, started, "{answer}");
+    }
 
     // Edit rule and flip auto_start via test helper.
     cx.update(|_w, app| {
@@ -369,6 +392,24 @@ fn assert_command_history_write_protected_and_recovers(
     assert!(
         cx.debug_bounds("history.row.0").is_some(),
         "reloaded command entry should render in the command history modal"
+    );
+    // Retry went with its notice, and the keyboard did not go to the shell. Pressing a
+    // command only chooses it.
+    assert!(
+        cx.update(|window, app| view
+            .read(app)
+            .bottom_drawer_focus_for_test()
+            .contains_focused(window, app)),
+        "the page keeps the keyboard of a control that is gone"
+    );
+    let sent = session_sent_bytes(cx, &view, session);
+    type_here(cx, "up");
+    click(cx, "history.row.0");
+    assert!(cx.debug_bounds("history.details").is_some());
+    assert_eq!(
+        session_sent_bytes(cx, &view, session),
+        sent,
+        "neither the keys nor the press reached the shell"
     );
 
     // New commands now persist to disk again.

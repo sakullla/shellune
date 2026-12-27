@@ -631,6 +631,14 @@ fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
     run(cx, "files.more", "files.menu.single", LIST);
     run(cx, "files.more", "files.menu.dock", LIST);
     assert!(cx.debug_bounds("drawer.files.body").is_some());
+    // The drawer is no taller for the files than for the other pages.
+    let header = bounds_of(cx, "bottom_drawer.header");
+    click(cx, "drawer.tab.transfers");
+    redraw(cx);
+    assert_eq!(bounds_of(cx, "bottom_drawer.header"), header);
+    click(cx, "drawer.tab.files");
+    redraw(cx);
+    assert_eq!(bounds_of(cx, "bottom_drawer.header"), header);
     click(cx, "files.dock.toggle");
     redraw(cx);
     take_turns(cx);

@@ -319,6 +319,12 @@ fn click(cx: &mut VisualTestContext, selector: &str) {
     cx.run_until_parked();
 }
 
+/// Opens the menu behind `opener` and takes its choice `item`.
+fn pick(cx: &mut VisualTestContext, opener: &str, item: &str) {
+    click(cx, opener);
+    click(cx, item);
+}
+
 fn right_click(cx: &mut VisualTestContext, selector: &str) {
     let bounds = bounds_of(cx, selector);
     let center = bounds.center();

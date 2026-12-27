@@ -1,15 +1,31 @@
 use super::*;
+use crate::app::components::ControlState;
 
-const CENTER_ROW_HEIGHT: f32 = 64.0;
 const STRIP_ROW_HEIGHT: f32 = 80.0;
+/// The progress bar of a row of the drawer, before zoom.
+const PROGRESS_WIDTH: f32 = 96.0;
+/// A list narrower than this keeps the name and the state of a task and leaves the rest
+/// to its details, before zoom.
+const ROOMY_LIST_WIDTH: f32 = 700.0;
 
 impl ShelluneView {
     pub(super) fn transfer_row_height(&self, scope: Scope) -> gpui::Pixels {
-        self.metrics().scale(if scope.is_some() {
-            STRIP_ROW_HEIGHT
+        if scope.is_some() {
+            self.metrics().scale(STRIP_ROW_HEIGHT)
         } else {
-            CENTER_ROW_HEIGHT
-        })
+            drawer_row_height(self.metrics())
+        }
+    }
+
+    /// Whether the list of the drawer has room for more than names and states.
+    fn transfer_list_roomy(&self) -> bool {
+        let share = if self.inspected_transfer(None).is_some() {
+            1.0 - DETAILS_SHARE
+        } else {
+            1.0
+        };
+        (self.viewport_width - self.workbench_left_inline_width()) * share
+            >= self.metrics().scale(ROOMY_LIST_WIDTH)
     }
 
     pub(super) fn transfer_list(&self, scope: Scope, cx: &mut Context<Self>) -> Div {
@@ -62,6 +78,17 @@ impl ShelluneView {
         task: &Transfer,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.task_buttons(scope, index, task, self.task_actions(task, false), cx)
+    }
+
+    fn task_buttons(
+        &self,
+        scope: Scope,
+        index: usize,
+        task: &Transfer,
+        actions: Vec<Action>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let metrics = self.metrics();
         let prefix = prefix(scope);
         let id = task.id();
@@ -72,7 +99,7 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE));
-        for action in self.task_actions(task, false) {
+        for action in actions {
             let key = action.key(task);
             let label = action.label(task, self.strings(), locale);
             let hint = match action {
@@ -121,6 +148,226 @@ impl ShelluneView {
         controls
     }
 
+    /// What a row says about its task, the whole of it for the tooltip, and whether the
+    /// connection a retry needs is gone.
+    fn task_status(&self, task: &Transfer) -> (String, String, bool) {
+        let pending = self.transfers.pending_decision(task);
+        let conflict = task.state().is_awaiting_overwrite() && pending.is_none();
+        let offline = actions::recoverable(task)
+            && !task.protocol().is_inband()
+            && !self.transfers.can_retry(task);
+        let status = if let Some(choice) = pending {
+            let action = match choice {
+                shellune_core::OverwriteChoice::KeepExisting => Action::Keep,
+                shellune_core::OverwriteChoice::Replace => Action::Replace,
+                shellune_core::OverwriteChoice::Rename => Action::Rename,
+            };
+            let locale = self.workspace.locale();
+            let note = if locale == Locale::Chinese {
+                "等待确认"
+            } else {
+                "Awaiting confirmation"
+            };
+            format!("{} · {note}", action.label(task, self.strings(), locale))
+        } else if conflict {
+            format!(
+                "{} · {}",
+                self.strings().transfers_overwrite_question,
+                task.destination()
+            )
+        } else {
+            self.transfer_status_text(task)
+        };
+        let description = if conflict || pending.is_some() {
+            status.clone()
+        } else if offline {
+            format!(
+                "{}\n{}",
+                self.transfer_detail(task),
+                self.strings().transfers_problem_no_connection
+            )
+        } else {
+            self.transfer_detail(task)
+        };
+        (status, description, offline)
+    }
+
+    /// One line of the drawer's queue: what, where and how far, then what can be done.
+    /// What a task needs from the user stays in view; removing its record and showing
+    /// its file wait for the pointer or the cursor, and are in the row's menu.
+    fn center_task_row(
+        &self,
+        index: usize,
+        task: &Transfer,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let metrics = self.metrics();
+        let prefix = prefix(None);
+        let id = task.id();
+        let tone = Tone::for_transfer_state(task.state());
+        let cursor = self.transfer_inspection.cursor(None, id);
+        let roomy = self.transfer_list_roomy();
+        let conflict =
+            task.state().is_awaiting_overwrite() && self.transfers.pending_decision(task).is_none();
+        let (status, description, offline) = self.task_status(task);
+        let host = self.transfer_host_label(task);
+        let title = file_name(task.source()).unwrap_or(task.source()).to_owned();
+        let arrow = if task.direction() == TransferDirection::Upload {
+            Icon::Upload
+        } else {
+            Icon::Download
+        };
+        let share = matches!(
+            task.state(),
+            TransferState::Running { .. } | TransferState::Paused { .. }
+        )
+        .then(|| task.state().permille())
+        .flatten();
+        let status = match share {
+            Some(permille) if !roomy => format!("{}%", permille / 10),
+            // The file is named beside it; its whole path is in the tooltip and details.
+            _ if conflict => self.strings().transfers_overwrite_question.to_owned(),
+            _ => status,
+        };
+        // The protocol matters only where it is not the usual one.
+        let meta = if task.protocol() == shellune_core::TransferProtocol::Sftp {
+            host.clone()
+        } else {
+            format!("{host} · {}", task.protocol().label())
+        };
+        let name = div()
+            .id(SharedString::from(format!("{prefix}.details.{id}")))
+            .debug_selector(move || format!("{prefix}.details.{index}"))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .tooltip(components::tooltip(format!(
+                "{} · {host} · {}\n{} → {}",
+                self.direction_label(task.direction()),
+                task.protocol().label(),
+                task.source(),
+                task.destination()
+            )))
+            .child(icons::icon(arrow, metrics.small_icon_size(), tone.text()).flex_none())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(move || format!("{prefix}.name.{index}"))
+                    .child(components::line_text(title)),
+            )
+            .when(roomy, |name| {
+                name.child(
+                    div()
+                        .min_w_0()
+                        .max_w(gpui::relative(0.4))
+                        .flex_shrink()
+                        .truncate()
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .debug_selector(move || format!("{prefix}.protocol.{index}"))
+                        .child(components::line_text(meta)),
+                )
+            });
+        let state = div()
+            .id(SharedString::from(format!("{prefix}.line.{id}")))
+            .flex()
+            .items_center()
+            .min_w_0()
+            .max_w(gpui::relative(0.46))
+            .gap(metrics.space(spacing::TIGHT))
+            .tooltip(components::tooltip(description))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tone.text())
+                    .debug_selector(move || format!("{prefix}.state.{index}"))
+                    .child(components::line_text(status)),
+            )
+            .when(offline && roomy, |state| {
+                state.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(move || format!("{prefix}.offline.{index}"))
+                        .child(if self.workspace.locale() == Locale::Chinese {
+                            "连接不可用"
+                        } else {
+                            "Offline"
+                        }),
+                )
+            });
+        let (quiet, kept): (Vec<_>, Vec<_>) = self
+            .task_actions(task, false)
+            .into_iter()
+            .filter(|action| roomy || !action.whole_batch())
+            .partition(|action| matches!(action, Action::Remove | Action::Reveal));
+        let selected = cursor.is_some();
+        let state_of_row = if selected {
+            ControlState::Selected
+        } else {
+            ControlState::Resting
+        };
+        components::compact_row_frame(state_of_row, false, metrics)
+            .id(SharedString::from(format!("{prefix}.task.{id}")))
+            .debug_selector(move || format!("{prefix}.row.{index}"))
+            .h(self.transfer_row_height(None))
+            .overflow_hidden()
+            .text_size(metrics.caption_size())
+            .cursor_pointer()
+            .when(conflict && !selected, |row| {
+                row.bg(Tone::Warning.chip_background())
+            })
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.toggle_transfer_detail(None, id, window, cx);
+            }))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.open_transfer_menu(id, event.position, window, cx);
+                }),
+            )
+            .child(name)
+            .children(share.map(|permille| {
+                div()
+                    .flex_none()
+                    .w(metrics.scale(if roomy {
+                        PROGRESS_WIDTH
+                    } else {
+                        PROGRESS_WIDTH / 2.0
+                    }))
+                    .debug_selector(move || format!("{prefix}.progress.{index}"))
+                    .child(components::progress_bar(
+                        SharedString::from(format!("{prefix}.progress.bar.{id}")),
+                        components::Progress::Determinate(f32::from(permille) / 1000.0),
+                        metrics,
+                    ))
+            }))
+            .child(state)
+            .when(!kept.is_empty(), |row| {
+                let kept = self.task_buttons(None, index, task, kept, cx);
+                row.child(kept.when(conflict, |kept| {
+                    kept.debug_selector(move || format!("{prefix}.overwrite.{index}"))
+                }))
+            })
+            .when(!quiet.is_empty(), |row| {
+                row.child(components::RevealedActions::new(
+                    format!("{prefix}.actions.{id}"),
+                    components::ROW_GROUP,
+                    components::Attention {
+                        selected,
+                        ..components::Attention::default()
+                    },
+                    self.task_buttons(None, index, task, quiet, cx),
+                ))
+            })
+    }
+
     pub(super) fn task_row(
         &self,
         scope: Scope,
@@ -128,6 +375,9 @@ impl ShelluneView {
         task: &Transfer,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        if scope.is_none() {
+            return self.center_task_row(index, task, cx);
+        }
         let prefix = prefix(scope);
         let metrics = self.metrics();
         let id = task.id();
@@ -143,7 +393,6 @@ impl ShelluneView {
         } else {
             Icon::Download
         };
-        let direction = self.direction_label(task.direction());
         let route = match task.direction() {
             TransferDirection::Upload => {
                 format!("{} → {host}:{}", task.source(), task.destination())
@@ -152,11 +401,7 @@ impl ShelluneView {
                 format!("{host}:{} → {}", task.source(), task.destination())
             }
         };
-        let meta = if scope.is_some() {
-            task.protocol().label().to_owned()
-        } else {
-            format!("{direction} · {host} · {}", task.protocol().label())
-        };
+        let meta = task.protocol().label();
         let details = div()
             .id(SharedString::from(format!("{prefix}.details.{id}")))
             .debug_selector(move || format!("{prefix}.details.{index}"))
@@ -208,7 +453,6 @@ impl ShelluneView {
                 view.toggle_transfer_detail(scope, id, window, cx);
             }));
         let controls = self.task_controls(scope, index, task, cx);
-        let stack = scope.is_some() && conflict;
         let mut head = div()
             .flex()
             .w_full()
@@ -217,47 +461,12 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT))
             .child(details);
         let mut tail = None;
-        if stack {
+        if conflict {
             tail = Some(controls);
         } else {
             head = head.child(controls);
         }
-        let offline = actions::recoverable(task)
-            && !task.protocol().is_inband()
-            && !self.transfers.can_retry(task);
-        let status = if let Some(choice) = pending {
-            let action = match choice {
-                shellune_core::OverwriteChoice::KeepExisting => Action::Keep,
-                shellune_core::OverwriteChoice::Replace => Action::Replace,
-                shellune_core::OverwriteChoice::Rename => Action::Rename,
-            };
-            let locale = self.workspace.locale();
-            let note = if locale == Locale::Chinese {
-                "等待确认"
-            } else {
-                "Awaiting confirmation"
-            };
-            format!("{} · {note}", action.label(task, self.strings(), locale))
-        } else if conflict {
-            format!(
-                "{} · {}",
-                self.strings().transfers_overwrite_question,
-                task.destination()
-            )
-        } else {
-            self.transfer_status_text(task)
-        };
-        let description = if conflict || pending.is_some() {
-            status.clone()
-        } else if offline {
-            format!(
-                "{}\n{}",
-                self.transfer_detail(task),
-                self.strings().transfers_problem_no_connection
-            )
-        } else {
-            self.transfer_detail(task)
-        };
+        let (status, description, offline) = self.task_status(task);
         let mut line = div()
             .id(SharedString::from(format!("{prefix}.line.{id}")))
             .flex()
@@ -341,6 +550,47 @@ impl ShelluneView {
             .child(line)
             .children(progress)
             .children(tail)
+    }
+
+    /// The whole state of the task over its paths, which a row can only shorten, and the
+    /// answers for the whole batch where the row had no room for them.
+    fn task_details_status(
+        &self,
+        scope: Scope,
+        index: usize,
+        task: &Transfer,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if scope.is_some() {
+            return None;
+        }
+        let metrics = self.metrics();
+        let (status, ..) = self.task_status(task);
+        let batch: Vec<_> = self
+            .task_actions(task, false)
+            .into_iter()
+            .filter(|action| action.whole_batch() && !self.transfer_list_roomy())
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .min_w_0()
+                .gap(metrics.space(spacing::HAIRLINE))
+                .px(metrics.space(spacing::TIGHT + spacing::HAIRLINE))
+                .pb(metrics.space(spacing::HAIRLINE))
+                .text_size(metrics.caption_size())
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .text_color(Tone::for_transfer_state(task.state()).text())
+                        .child(components::line_text(status)),
+                )
+                .when(!batch.is_empty(), |details| {
+                    details.child(self.task_buttons(scope, index, task, batch, cx).flex_wrap())
+                }),
+        )
     }
 
     pub(super) fn task_paths(
@@ -476,7 +726,9 @@ impl ShelluneView {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .bg(theme::swatch(palette::SURFACE))
+            .when(scope.is_some(), |pane| {
+                pane.bg(theme::swatch(palette::SURFACE))
+            })
             .child(
                 div()
                     .flex()
@@ -515,6 +767,7 @@ impl ShelluneView {
                         )),
                     ),
             )
+            .children(self.task_details_status(scope, index, task, cx))
             .child(paths)
             .child(crate::app::scrollbar::bar(
                 SharedString::from(format!("{prefix}.details.scrollbar")),

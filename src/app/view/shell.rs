@@ -4312,6 +4312,11 @@ pub(crate) enum PickerKind {
     QuickMethod,
     /// How to sign in, in the connection card.
     RemoteMethod,
+    /// A menu of one page of the bottom drawer.
+    Drawer(
+        crate::app::workbench::BottomDrawerTab,
+        super::drawer::DrawerMenu,
+    ),
     /// The picker the tests drive directly.
     #[cfg(test)]
     Probe,
@@ -4331,7 +4336,10 @@ impl PickerKind {
     /// and without a search field however many there are.
     #[must_use]
     pub(crate) fn is_command_menu(self) -> bool {
-        matches!(self, Self::AiMore | Self::NotesDetailMore(_))
+        matches!(
+            self,
+            Self::AiMore | Self::NotesDetailMore(_) | Self::Drawer(..)
+        )
     }
 
     /// Whether `count` choices get a search field.

@@ -1503,6 +1503,7 @@ pub struct ShelluneView {
     bottom_drawer_drag: Option<drawer::BottomDrawerDrag>,
     /// Search results and reading position for the active terminal.
     drawer_blocks: drawer::DrawerBlocks,
+    drawer_tools: drawer::DrawerTools,
     /// Focus handle for keyboard navigation inside the bottom drawer (R3).
     bottom_drawer_focus: FocusHandle,
     /// Container focus handle for the expanded unified left workbench sidebar (R3).
@@ -4768,6 +4769,7 @@ impl ShelluneView {
             bottom_drawer: BottomDrawerState::new(),
             bottom_drawer_drag: None,
             drawer_blocks: drawer::DrawerBlocks::default(),
+            drawer_tools: drawer::DrawerTools::default(),
             bottom_drawer_focus: cx.focus_handle().tab_stop(true),
             workbench_left_focus: cx.focus_handle(),
             terminal_slot_focus: cx.focus_handle(),
@@ -20066,7 +20068,10 @@ impl ShelluneView {
         // Non-blocking bottom workbench drawer answers Escape below modals, expanded
         // transfer details, forward confirmations/editor, and floating menus/popovers,
         // and above full-screen workspace destinations underneath (R2).
-        if self.escape_history_drawer(window, cx) || self.escape_drawer_block_filter(window, cx) {
+        if self.escape_history_drawer(window, cx)
+            || self.escape_drawer_block_filter(window, cx)
+            || self.escape_drawer_forwards(window, cx)
+        {
             return true;
         }
         if self.bottom_drawer_drawn()
@@ -30755,6 +30760,7 @@ impl Render for ShelluneView {
                     && !view.vault_keep_keyboard(window, cx)
                     && !view.side_panel_keep_keyboard(window, cx)
                     && !view.monitor_keep_keyboard(window, cx)
+                    && !view.drawer_keep_keyboard(window, cx)
                 {
                     view.reclaim_focus(window, cx);
                 }
@@ -30763,6 +30769,7 @@ impl Render for ShelluneView {
         self.files_note_keyboard(window, cx);
         self.side_panel_note_keyboard(window, cx);
         self.monitor_note_keyboard(window, cx);
+        self.drawer_note_keyboard(window, cx);
         self.files_settle_parked(window, cx);
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;

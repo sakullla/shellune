@@ -8,7 +8,13 @@ use gpui::{
 };
 use shellune_core::SessionKind;
 mod blocks;
+mod tools;
 pub(super) use blocks::DrawerBlocks;
+pub(crate) use tools::DrawerMenu;
+pub(super) use tools::{
+    DETAILS_SHARE, DrawerTools, RowTarget, drawer_details, drawer_page, drawer_row_height,
+    drawer_status_icon, drawer_toolbar,
+};
 
 use super::ShelluneView;
 use super::file_browser::toolbar::compact_button_room;
@@ -20,21 +26,18 @@ use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::workbench::{BottomDrawerState, BottomDrawerTab};
 use crate::app::workspace::SectionState;
 
-/// Height of the bottom drawer tab bar header before scaling.
-const DRAWER_HEADER_HEIGHT: f32 = 30.0;
 /// Crisp 1px top border line inside the drawer resize handle.
 const DRAWER_HANDLE_LINE: f32 = 1.0;
 /// Unit scale factor for converting physical/scaled pixels back to logical height.
 const DRAWER_SCALE_UNIT: f32 = 1.0;
 /// Estimated non-workspace vertical chrome subtracted when clamping drawer height.
 const DRAWER_CHROME_RESERVE: f32 = 88.0;
-/// Preferred logical height while editing a port-forward rule inside the bottom drawer,
-/// still clamped so the terminal keeps at least [`BottomDrawerState::TERMINAL_MIN_HEIGHT`].
+/// Preferred logical height while a port-forward rule is being written, still clamped so
+/// the terminal keeps at least [`BottomDrawerState::TERMINAL_MIN_HEIGHT`].
 const DRAWER_EDITOR_MIN_HEIGHT: f32 = 640.0;
-/// Minimum logical height for a populated port-forwards list inside the bottom drawer
-/// so filter controls, inline banners, and tunnel rows stay unobstructed without clipping.
-const DRAWER_FORWARDS_LIST_MIN_HEIGHT: f32 = 400.0;
-const DRAWER_FILES_LIST_MIN_HEIGHT: f32 = 400.0;
+/// The same for a question about a tunnel, whose words and buttons are not to be cut.
+const DRAWER_QUESTION_MIN_HEIGHT: f32 = 400.0;
+/// The same for the forms and questions of the Files page.
 const DRAWER_FILES_FORM_MIN_HEIGHT: f32 = 462.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -208,30 +211,35 @@ impl ShelluneView {
         let available_h = (f32::from(window.viewport_size().height) / scale
             - DRAWER_CHROME_RESERVE)
             .max(BottomDrawerState::TERMINAL_MIN_HEIGHT);
-        let mut logical_h = self.bottom_drawer.clamped_height(available_h);
-        if self.bottom_drawer.tab == BottomDrawerTab::Forwards {
-            let max_for_panel = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
-            if self.forwards.editor().is_some() {
-                logical_h = logical_h.max(DRAWER_EDITOR_MIN_HEIGHT.min(max_for_panel));
-            } else if self.forward_confirm.is_some()
-                || self.pending_exposure.is_some()
-                || !self.forwards.book().rules().is_empty()
-            {
-                logical_h = logical_h.max(DRAWER_FORWARDS_LIST_MIN_HEIGHT.min(max_for_panel));
+        // Every page is as tall as the others, so the header stays under the pointer
+        // while the pages are switched. Only a form or a question asks for more.
+        let floor = match self.bottom_drawer.tab {
+            BottomDrawerTab::Forwards if self.forwards.editor().is_some() => {
+                DRAWER_EDITOR_MIN_HEIGHT
             }
-        } else if self.bottom_drawer.tab == BottomDrawerTab::Files {
-            let max_for_panel = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
-            let floor = if self
-                .files_dialog
-                .as_ref()
-                .is_some_and(|dialog| self.active == Some(dialog.session()))
+            BottomDrawerTab::Forwards
+                if self.forward_confirm.is_some()
+                    || self.forward_stop_all_confirm.is_some()
+                    || self.forward_host_picker.is_some()
+                    || self.pending_exposure.is_some() =>
+            {
+                DRAWER_QUESTION_MIN_HEIGHT
+            }
+            BottomDrawerTab::Files
+                if self
+                    .files_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| self.active == Some(dialog.session())) =>
             {
                 DRAWER_FILES_FORM_MIN_HEIGHT
-            } else {
-                DRAWER_FILES_LIST_MIN_HEIGHT
-            };
-            logical_h = logical_h.max(floor.min(max_for_panel));
-        }
+            }
+            _ => 0.0,
+        };
+        let room = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
+        let logical_h = self
+            .bottom_drawer
+            .clamped_height(available_h)
+            .max(floor.min(room));
         if logical_h <= 0.0 {
             px(0.0)
         } else {
@@ -395,11 +403,6 @@ impl ShelluneView {
             .filter(|t| t.is_active())
             .count();
         let forward_count = self.forwards.active_rules().len();
-        let block_count = self
-            .active
-            .and_then(|id| self.pane_for(id))
-            .map_or(0, |pane| pane.read(cx).recent_command_blocks(0).0);
-
         let mut tabs_meta = vec![
             (
                 BottomDrawerTab::Transfers,
@@ -417,7 +420,7 @@ impl ShelluneView {
                 BottomDrawerTab::Blocks,
                 Icon::Terminal,
                 wb.drawer_tab_blocks,
-                block_count,
+                0,
             ),
         ];
         if self.command_history_enabled() {
@@ -555,9 +558,13 @@ impl ShelluneView {
             .items_center()
             .justify_between()
             .w_full()
-            .min_h(metrics.scale(DRAWER_HEADER_HEIGHT))
+            // One height for every page: what the Files page's switch takes, so the row
+            // does not move when that page is opened.
+            .h(metrics.compact_control_height()
+                + metrics.space(spacing::HALF) * 2.0
+                + metrics.space(spacing::HAIRLINE) * 2.0
+                + px(DRAWER_HANDLE_LINE) * 3.0)
             .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
             .bg(theme::swatch(palette::CHROME))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER))
@@ -603,43 +610,14 @@ impl ShelluneView {
         let state = self.workspace.state(Destination::Transfers);
         let list = match state {
             SectionState::Populated => return self.transfer_center(cx),
-            SectionState::Empty => div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::SNUG))
-                .px(metrics.space(spacing::SNUG))
-                .py(metrics.space(spacing::TIGHT))
-                .rounded(metrics.radius_small())
-                .bg(theme::swatch(palette::SURFACE))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .debug_selector(|| "transfers.empty".to_owned())
-                .child(crate::app::icons::icon(
-                    Icon::Transfer,
-                    metrics.icon_size(),
-                    theme::swatch(palette::TEXT_MUTED),
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(metrics.space(spacing::HAIRLINE))
-                        .child(
-                            div()
-                                .text_size(metrics.body_size())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(SharedString::from(self.strings().empty_transfers_title)),
-                        )
-                        .child(
-                            div()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(SharedString::from(self.strings().empty_transfers_body)),
-                        ),
-                ),
+            SectionState::Empty => components::empty_state(
+                Icon::Transfer,
+                self.strings().empty_transfers_title,
+                Some(SharedString::from(self.strings().empty_transfers_body)),
+                None,
+                metrics,
+            )
+            .debug_selector(|| "transfers.empty".to_owned()),
             SectionState::Loading | SectionState::Failed => {
                 let (leading, title, body) = match state {
                     SectionState::Loading => (
@@ -668,12 +646,6 @@ impl ShelluneView {
                     .flex()
                     .items_center()
                     .gap(metrics.space(spacing::SNUG))
-                    .px(metrics.space(spacing::SNUG))
-                    .py(metrics.space(spacing::TIGHT))
-                    .rounded(metrics.radius_small())
-                    .bg(theme::swatch(palette::SURFACE))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .debug_selector(|| "state.card".to_owned())
                     .child(leading)
                     .child(
@@ -738,22 +710,16 @@ impl ShelluneView {
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .gap(metrics.space(spacing::TIGHT))
+                .gap(metrics.space(spacing::HAIRLINE))
                 .when(live_list, |el| el.flex_1().min_h_0().overflow_hidden())
                 .when(!live_list, |el| el.flex_none()),
             cx,
         );
-        div()
+        drawer_page(metrics)
             .id("drawer.forwards.scroll")
             .debug_selector(|| "drawer.forwards".to_owned())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
             .when(live_list, |el| el.overflow_hidden())
             .when(!live_list, |el| el.overflow_y_scroll())
-            .p(metrics.space(spacing::TIGHT))
-            .gap(metrics.space(spacing::TIGHT))
             .children(ssh_hint)
             .child(body)
     }

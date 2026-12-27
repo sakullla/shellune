@@ -12,8 +12,8 @@ use shellune_core::EventTag;
 use shellune_terminal::blocks::CommandBlockMeta;
 use shellune_terminal::{BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart};
 
-use super::ShelluneView;
-use crate::app::components::{self, ButtonSize, Variant};
+use super::{ShelluneView, drawer_page, drawer_row_height, drawer_status_icon, drawer_toolbar};
+use crate::app::components::{self, Attention, ButtonSize, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::Icon;
 use crate::app::scrollbar;
@@ -23,9 +23,9 @@ use crate::app::terminal::{
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::view::overlays::DialogRing;
+use crate::app::view::shell::PickerItem;
 use crate::app::workbench::BottomDrawerTab;
 
-const ROW_HEIGHT: f32 = 36.0;
 const FILTERS: [BlockFilter; 5] = [
     BlockFilter::All,
     BlockFilter::Running,
@@ -245,6 +245,9 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drawer_menu_open() {
+            return;
+        }
         let blocks = &self.drawer_blocks;
         let mods = event.keystroke.modifiers;
         if mods.alt
@@ -265,7 +268,7 @@ impl ShelluneView {
             }
             "up" | "down" | "pageup" | "pagedown" if !mods.shift && !blocks.rows.is_empty() => {
                 let page = (blocks.scroll.0.borrow().base_handle.bounds().size.height
-                    / self.metrics().scale(ROW_HEIGHT))
+                    / drawer_row_height(self.metrics()))
                 .floor()
                 .max(1.0) as usize;
                 let old = blocks.index();
@@ -390,64 +393,70 @@ impl ShelluneView {
             "drawer.blocks.search",
             search.read(cx).focus_handle().clone(),
         );
-        let mut bar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .min_w_0()
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "drawer.blocks.filters".to_owned())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .mr(metrics.space(spacing::TIGHT))
-                    .debug_selector(|| "drawer.blocks.search".to_owned())
-                    .child(search.clone()),
-            );
-        for (filter, count) in FILTERS.into_iter().zip(blocks.counts) {
-            let selected = blocks.filter == filter;
-            let (key, label) = match filter {
-                BlockFilter::All => ("all", wb.blocks_filter_all),
-                BlockFilter::Running => ("running", wb.blocks_filter_running),
-                BlockFilter::Failed => ("failed", wb.blocks_filter_failed),
-                BlockFilter::ExitedZero => ("succeeded", wb.blocks_filter_succeeded),
-                BlockFilter::Unknown if count == 0 && !selected => continue,
-                BlockFilter::Unknown => ("unknown", self.strings().terminal_block_unknown),
-            };
-            let name = format!("drawer.blocks.filter.{key}");
-            let button = components::compact_button(
-                format!("{label} ({count})"),
-                if selected {
-                    Variant::Secondary
-                } else {
-                    Variant::Ghost
-                },
-                metrics,
-            )
-            .id(SharedString::from(name.clone()))
-            .debug_selector(move || format!("drawer.blocks.filter.{key}"))
-            .when(selected, |b| {
-                b.bg(theme::swatch(palette::ACCENT_TINT))
-                    .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                    .border_color(theme::clear())
-            })
-            .on_click(cx.listener(
-                move |this, event: &gpui::ClickEvent, window, cx| {
-                    this.drawer_blocks.set_filter(filter);
-                    if event.mouse_position().is_some()
-                        && let Some(search) = &this.drawer_blocks.search
-                    {
-                        window.focus(search.read(cx).focus_handle());
-                    }
-                    cx.notify();
-                },
+        let field = div()
+            .debug_selector(|| "drawer.blocks.search".to_owned())
+            .child(search.clone());
+        let label = |filter: BlockFilter| match filter {
+            BlockFilter::All => ("all", wb.blocks_filter_all),
+            BlockFilter::Running => ("running", wb.blocks_filter_running),
+            BlockFilter::Failed => ("failed", wb.blocks_filter_failed),
+            BlockFilter::ExitedZero => ("succeeded", wb.blocks_filter_succeeded),
+            BlockFilter::Unknown => ("unknown", self.strings().terminal_block_unknown),
+        };
+        let mut bar =
+            drawer_toolbar(field, metrics).debug_selector(|| "drawer.blocks.filters".to_owned());
+        let narrowed = blocks.filter != BlockFilter::All;
+        if narrowed {
+            bar = bar.child(self.drawer_filter_chip(
+                &blocks.ring,
+                "drawer.blocks.filter.clear",
+                label(blocks.filter).1,
+                cx,
+                |view, window, cx| view.choose_block_filter(BlockFilter::All, window, cx),
             ));
-            bar = bar.child(blocks.ring.control(name, button, cx));
         }
-        bar
+        let shown: Vec<_> = FILTERS
+            .into_iter()
+            .zip(blocks.counts)
+            .filter(|(filter, count)| {
+                *filter == BlockFilter::All || *count > 0 || *filter == blocks.filter
+            })
+            .collect();
+        let items = shown
+            .iter()
+            .map(|(filter, count)| {
+                let (key, words) = label(*filter);
+                PickerItem::new(format!("drawer.blocks.filter.{key}"), words)
+                    .detail(count.to_string())
+                    .chosen(blocks.filter == *filter)
+            })
+            .collect();
+        bar.child(self.drawer_filter(
+            &blocks.ring,
+            BottomDrawerTab::Blocks,
+            "drawer.blocks.filter",
+            narrowed,
+            None,
+            items,
+            move |view, index, window, cx| {
+                if let Some((filter, _)) = shown.get(index) {
+                    view.choose_block_filter(*filter, window, cx);
+                }
+            },
+            cx,
+        ))
+    }
+
+    /// Narrows the list and gives the keyboard to the search, which every filter keeps.
+    fn choose_block_filter(
+        &mut self,
+        filter: BlockFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawer_blocks.set_filter(filter);
+        window.focus(&self.drawer_block_focus(cx));
+        cx.notify();
     }
 
     fn drawer_block_row(
@@ -468,29 +477,27 @@ impl ShelluneView {
             "" => wb.blocks_unknown_command.to_owned(),
             text => text.replace(['\r', '\n'], " "),
         };
-        div()
+        let words = block_status_label(row.status, self.strings());
+        let mark = match row.status {
+            BlockStatus::Running => Icon::Play,
+            BlockStatus::Exited(0) => Icon::Check,
+            BlockStatus::Exited(_) => Icon::Close,
+            _ => Icon::Minimize,
+        };
+        let state = if active {
+            ControlState::Selected
+        } else {
+            ControlState::Resting
+        };
+        components::compact_row_frame(state, false, metrics)
             .id(SharedString::from(format!(
                 "drawer.block.id.{}",
                 row.id.get()
             )))
             .debug_selector(move || format!("drawer.block.{index}"))
-            .flex()
-            .items_center()
-            .min_w_0()
-            .w_full()
-            .h(metrics.scale(ROW_HEIGHT))
-            .pl(metrics.space(spacing::TIGHT))
-            .pr(metrics.space(spacing::HAIRLINE))
-            .gap(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_medium())
+            .h(drawer_row_height(metrics))
             .overflow_hidden()
             .cursor_pointer()
-            .when(active, |item| {
-                item.bg(theme::swatch_over(palette::ACCENT_TINT, palette::CANVAS))
-            })
-            .when(!active, |item| {
-                item.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
-            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.drawer_blocks.source == Some(choice.source)
                     && let Some(pos) = this
@@ -506,9 +513,11 @@ impl ShelluneView {
                     cx.notify();
                 }
             }))
-            .child(components::chip(
-                block_status_label(row.status, self.strings()),
+            .child(drawer_status_icon(
+                SharedString::from(format!("drawer.block.mark.{}", row.id.get())),
+                mark,
                 block_tone(row.status),
+                Some(words.into()),
                 metrics,
             ))
             .child(
@@ -525,19 +534,26 @@ impl ShelluneView {
                 item.child(components::loading_indicator(metrics))
             })
             .when(self.ai_enabled, |item| {
-                item.child(
-                    components::icon_only_button(Icon::Sparkle, metrics)
-                        .id(SharedString::from(format!(
-                            "drawer.block.ask_ai.{}",
-                            choice.id.get()
-                        )))
-                        .debug_selector(move || format!("drawer.block.ask_ai.{index}"))
-                        .tooltip(components::tooltip(wb.history_ask_ai))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.drawer_block_action(choice, Action::AskAi, window, cx);
-                        })),
-                )
+                let ask = components::icon_only_button(Icon::Sparkle, metrics)
+                    .id(SharedString::from(format!(
+                        "drawer.block.ask_ai.{}",
+                        choice.id.get()
+                    )))
+                    .debug_selector(move || format!("drawer.block.ask_ai.{index}"))
+                    .tooltip(components::tooltip(wb.history_ask_ai))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.drawer_block_action(choice, Action::AskAi, window, cx);
+                    }));
+                item.child(components::RevealedActions::new(
+                    format!("drawer.block.actions.{}", choice.id.get()),
+                    components::ROW_GROUP,
+                    Attention {
+                        selected: active,
+                        ..Attention::default()
+                    },
+                    div().flex().child(ask),
+                ))
             })
     }
 
@@ -576,7 +592,6 @@ impl ShelluneView {
             .w(gpui::relative(0.41))
             .min_w_0()
             .overflow_hidden()
-            .pl(metrics.space(spacing::TIGHT))
             .pr(metrics.space(spacing::TIGHT))
             .debug_selector(|| "drawer.blocks.list".to_owned())
             .child(list)
@@ -853,7 +868,6 @@ impl ShelluneView {
             .min_w_0()
             .debug_selector(|| "drawer.blocks.detail".to_owned())
             .pl(metrics.space(spacing::TIGHT))
-            .pr(metrics.space(spacing::TIGHT))
             .gap(metrics.space(spacing::HAIRLINE))
             .border_l_1()
             .border_color(theme::swatch(palette::BORDER))
@@ -880,14 +894,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         let pane = self.active.and_then(|id| self.pane_for(id)).cloned();
-        let root = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .pb(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "drawer.blocks".to_owned());
+        let root = drawer_page(metrics).debug_selector(|| "drawer.blocks".to_owned());
         let Some(pane) = pane.filter(|p| p.read(cx).recent_command_blocks(0).0 > 0) else {
             self.drawer_blocks = DrawerBlocks::default();
             let reason = self

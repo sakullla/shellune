@@ -3240,7 +3240,7 @@ impl DialogRing {
 
 /// Room for the ring a control without a border of its own shows with the keyboard, so
 /// nothing moves when it gets it.
-fn ring_room(control: Stateful<Div>) -> Stateful<Div> {
+pub(super) fn ring_room(control: Stateful<Div>) -> Stateful<Div> {
     control.border_1().border_color(theme::clear())
 }
 

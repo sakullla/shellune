@@ -48,21 +48,13 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
 
     // R8: Active local forward offers 1-click Open in Browser (safe loopback URL)
     // and Copy ssh -L command.
-    assert!(
-        cx.debug_bounds("forwards.open_browser.0").is_some(),
-        "active local forward exposes Open in Browser"
-    );
-    click(cx, "forwards.open_browser.0");
+    pick(cx, "forwards.more.0", "forwards.open_browser");
     assert_eq!(
         cx.update(|_window, app| view.read(app).last_opened_forward_url_for_test()),
         Some(format!("http://127.0.0.1:{port}")),
         "Open in Browser uses safe loopback http URL"
     );
-    assert!(
-        cx.debug_bounds("forwards.copy_ssh.0").is_some(),
-        "active local forward exposes Copy ssh -L"
-    );
-    click(cx, "forwards.copy_ssh.0");
+    pick(cx, "forwards.more.0", "forwards.copy_ssh");
     let copied_ssh = cx
         .update(|_window, app| app.read_from_clipboard())
         .and_then(|item| item.text())
@@ -75,8 +67,8 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
 
     // R8: Stop all retains confirmation while single-tunnel Stop acts directly, and Escape
     // dismisses the Stop-all confirmation banner cleanly.
-    if cx.debug_bounds("forwards.host.stop_all").is_some() {
-        click(cx, "forwards.host.stop_all");
+    {
+        pick(cx, "forwards.more", "forwards.host.stop_all");
         assert_eq!(
             cx.update(|_window, app| view.read(app).forward_stop_all_confirm_for_test()),
             Some(host),
@@ -89,7 +81,7 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
             None,
             "Escape dismisses the Stop-all confirmation banner"
         );
-        click(cx, "forwards.host.stop_all");
+        pick(cx, "forwards.more", "forwards.host.stop_all");
         click(cx, "forwards.stop_all.no");
         assert_eq!(
             cx.update(|_window, app| view.read(app).forward_stop_all_confirm_for_test()),
@@ -100,6 +92,22 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
             "cancelling Stop all leaves the tunnel listening"
         );
     }
+
+    // R8: the filter menu leaves out what no tunnel is in, and the filter in force is
+    // named beside it and dropped by a press.
+    click(cx, "forwards.filter");
+    assert!(cx.debug_bounds("forwards.filter.failed").is_none());
+    click(cx, "forwards.filter.active");
+    click(cx, "forwards.filter.clear");
+    assert!(cx.debug_bounds("forwards.filter.clear").is_none());
+
+    // The row is one line; choosing it shows the rest, and Escape puts that away first.
+    assert!(cx.debug_bounds("forwards.details").is_none());
+    click(cx, "forwards.row.0");
+    assert!(cx.debug_bounds("forwards.details.stats").is_some());
+    tap(cx, "escape");
+    assert!(cx.debug_bounds("forwards.details").is_none());
+    assert!(cx.debug_bounds("forwards.row.0").is_some());
 
     // R8: Single-tunnel Stop acts directly in 1 click without repetitive confirmation.
     click(cx, "forwards.start.0");
@@ -113,7 +121,7 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
     );
 
     // Deleting is asked about too, and the rule stays listed until the answer.
-    click(cx, "forwards.delete.0");
+    pick(cx, "forwards.more.0", "forwards.delete");
     assert_eq!(
         cx.update(|_window, app| view.read(app).forward_confirm_for_test()),
         Some((id, crate::app::forwarding::ForwardConfirm::Delete))
@@ -125,7 +133,7 @@ async fn stopping_or_deleting_a_tunnel_asks_first_and_the_answer_is_what_changes
         "cancelling keeps the rule in the list"
     );
 
-    click(cx, "forwards.delete.0");
+    pick(cx, "forwards.more.0", "forwards.delete");
     click(cx, "forwards.confirm.yes");
     assert!(
         cx.update(|_window, app| view.read(app).forward_row_summary_for_test(0))
@@ -182,8 +190,8 @@ async fn deleting_a_running_tunnel_while_a_file_is_unreadable_is_refused_and_kee
     click(cx, "host.menu.forwards");
     assert!(cx.debug_bounds("forwards.listening.0").is_some());
 
-    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.delete.0");
-    click(cx, "forwards.delete.0");
+    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.more.0");
+    pick(cx, "forwards.more.0", "forwards.delete");
     scroll_wholly_into_view(cx, "drawer.forwards", "forwards.confirm.yes");
     click(cx, "forwards.confirm.yes");
     let error = cx.update(|_window, app| view.read(app).forward_action_error_for_test());
@@ -258,7 +266,7 @@ async fn deleting_a_running_tunnel_whose_rules_cannot_be_written_keeps_it_runnin
     std::fs::create_dir(store.path()).expect("a directory takes its place");
     std::fs::write(store.path().join("keep"), b"x").expect("the directory is not empty");
 
-    click(cx, "forwards.delete.0");
+    pick(cx, "forwards.more.0", "forwards.delete");
     click(cx, "forwards.confirm.yes");
     let error = cx.update(|_window, app| view.read(app).forward_action_error_for_test());
     let expected = copy::ux_for(cx.update(|_window, app| view.read(app).workspace().locale()))
@@ -290,8 +298,8 @@ async fn deleting_a_running_tunnel_whose_rules_cannot_be_written_keeps_it_runnin
     std::fs::remove_dir_all(store.path()).expect("the directory is removed");
     // The notice that said why is put away first; it floats over the list.
     click(cx, "toast.close.0");
-    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.delete.0");
-    click(cx, "forwards.delete.0");
+    scroll_wholly_into_view(cx, "drawer.forwards", "forwards.more.0");
+    pick(cx, "forwards.more.0", "forwards.delete");
     scroll_wholly_into_view(cx, "drawer.forwards", "forwards.confirm.yes");
     click(cx, "forwards.confirm.yes");
     let commands = observed.commands();

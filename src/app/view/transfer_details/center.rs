@@ -1,7 +1,6 @@
 use super::*;
 
 const STATIC_LIST_HEIGHT: f32 = 368.0;
-const DETAILS_SHARE: f32 = 0.40;
 
 impl Filter {
     fn label(self, zh: bool) -> (&'static str, &'static str) {
@@ -64,69 +63,94 @@ impl ShelluneView {
                 cx,
             );
         });
-        let mut bar = div()
-            .flex()
-            .flex_none()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "transfers.center.filters".to_owned())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .mr(metrics.space(spacing::TIGHT))
-                    .debug_selector(|| "transfers.center.search".to_owned())
-                    .child(inspection.search.clone()),
-            );
-        for (filter, count) in Filter::ALL.into_iter().zip(inspection.index.counts) {
-            let selected = inspection.index.filter == filter;
-            let (key, label) = filter.label(zh);
-            bar = bar.child(
-                components::compact_button(format!("{label} ({count})"), Variant::Ghost, metrics)
-                    .id(SharedString::from(format!("transfers.center.filter.{key}")))
-                    .debug_selector(move || format!("transfers.center.filter.{key}"))
-                    .when(selected, |button| {
-                        button
-                            .bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                    })
-                    .when(!selected && filter == Filter::Conflict && count > 0, |b| {
-                        b.text_color(Tone::Warning.text())
-                    })
-                    .when(!selected && filter == Filter::Failed && count > 0, |b| {
-                        b.text_color(Tone::Danger.text())
-                    })
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.choose_transfer_filter(filter, window, cx)
-                    })),
-            );
+        let words = copy::drawer_ux::drawer_ux_for(self.workspace.locale());
+        let ring = &self.drawer_tools.ring;
+        ring.begin();
+        ring.field("list", inspection.center_focus.clone());
+        ring.field(
+            "transfers.center.search",
+            inspection.search.read(cx).focus_handle().clone(),
+        );
+        let search = div()
+            .debug_selector(|| "transfers.center.search".to_owned())
+            .child(inspection.search.clone());
+        let mut bar = drawer_toolbar(search, metrics)
+            .debug_selector(|| "transfers.center.filters".to_owned());
+        let chosen = inspection.index.filter;
+        if chosen != Filter::All {
+            bar = bar.child(self.drawer_filter_chip(
+                ring,
+                "transfers.center.filter.clear",
+                chosen.label(zh).1,
+                cx,
+                |view, window, cx| view.choose_transfer_filter(Filter::All, window, cx),
+            ));
         }
+        let count = |filter: Filter| inspection.index.counts[filter as usize];
+        let shown: Vec<_> = Filter::ALL
+            .into_iter()
+            .filter(|filter| *filter == Filter::All || *filter == chosen || count(*filter) > 0)
+            .collect();
+        let items = shown
+            .iter()
+            .map(|filter| {
+                let (key, label) = filter.label(zh);
+                PickerItem::new(format!("transfers.center.filter.{key}"), label)
+                    .detail(count(*filter).to_string())
+                    .chosen(chosen == *filter)
+            })
+            .collect();
+        // A task that waits for an answer, or failed, can be far down the list.
+        let alert = [
+            (Filter::Conflict, Tone::Warning, words.needs_decision),
+            (Filter::Failed, Tone::Danger, words.failed),
+        ]
+        .into_iter()
+        .find(|(filter, ..)| *filter != chosen && count(*filter) > 0)
+        .map(|(filter, tone, text)| {
+            let text = copy::fill(text, &[("count", &count(filter).to_string())]);
+            (tone, text)
+        });
+        bar = bar.child(self.drawer_filter(
+            ring,
+            BottomDrawerTab::Transfers,
+            "transfers.center.filter",
+            chosen != Filter::All,
+            alert,
+            items,
+            move |view, index, window, cx| {
+                if let Some(filter) = shown.get(index) {
+                    view.choose_transfer_filter(*filter, window, cx);
+                }
+            },
+            cx,
+        ));
         if self.transfers.has_finished()
             && inspection.index.query.is_empty()
             && inspection.index.filter == Filter::All
         {
+            let button = components::compact_button(
+                copy::ux_for(self.workspace.locale()).transfers_clear_finished,
+                Variant::Secondary,
+                metrics,
+            )
+            .id("transfers.center.clear_finished")
+            .debug_selector(|| "transfers.center.clear_finished".to_owned())
+            .tooltip(components::tooltip(if zh {
+                "移除已完成、失败和已取消的记录，保留磁盘文件"
+            } else {
+                "Remove completed, failed and cancelled entries. Files stay on disk."
+            }));
             bar = bar.child(
-                self.text_button(
-                    SharedString::from("transfers.center.clear_finished"),
-                    copy::ux_for(self.workspace.locale()).transfers_clear_finished,
-                    Variant::Secondary,
-                    cx,
-                    |view, cx| {
+                ring.control("transfers.center.clear_finished", button, cx)
+                    .on_click(cx.listener(|view, _, window, cx| {
                         let index = &view.transfer_inspection.index;
                         if index.filter == Filter::All && index.query.is_empty() {
-                            view.clear_finished_transfers(None, cx)
+                            // The button goes with the records it clears.
+                            window.focus(&view.transfer_inspection.center_focus);
+                            view.clear_finished_transfers(None, cx);
                         }
-                    },
-                )
-                .ml(metrics.space(spacing::TIGHT))
-                .tooltip(components::tooltip(if zh {
-                    "移除已完成、失败和已取消的记录，保留磁盘文件"
-                } else {
-                    "Remove completed, failed and cancelled entries. Files stay on disk."
-                })),
+                    })),
             );
         }
         bar
@@ -174,40 +198,34 @@ impl ShelluneView {
                 && let Some(task) = items.get(row.item)
             {
                 content = content.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .h_full()
-                        .w(gpui::relative(DETAILS_SHARE))
-                        .min_w_0()
-                        .border_l_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .child(self.task_paths(None, row.index, task, cx)),
+                    drawer_details(metrics).child(self.task_paths(None, row.index, task, cx)),
                 );
             }
         }
-        div()
+        drawer_page(metrics)
             .id("transfer-center-list")
             .debug_selector(|| "drawer.transfers".to_owned())
             .track_focus(&inspection.center_focus)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
             .overflow_hidden()
             .child(self.transfer_filters(cx))
             .child(content)
+            .children(self.transfer_menu(cx))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 let search = view.transfer_inspection.search.read(cx);
                 if search.is_composing() {
                     return;
                 }
                 if search.focus_handle().is_focused(window) {
-                    if matches!(
-                        event.keystroke.key.as_str(),
-                        "up" | "down" | "tab" | "enter"
-                    ) && !event.keystroke.modifiers.modified()
+                    let mods = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab" && !mods.control && !mods.alt && !mods.platform
+                    {
+                        view.drawer_tools.ring.step("", mods.shift, window);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(event.keystroke.key.as_str(), "up" | "down" | "enter")
+                        && !event.keystroke.modifiers.modified()
                     {
                         let rows = view.transfer_inspection.index.rows(None);
                         if let Some(row) = rows.first() {
