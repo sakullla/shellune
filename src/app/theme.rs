@@ -3211,11 +3211,15 @@ pub mod contrast {
 mod guard {
     use std::path::{Path, PathBuf};
 
-    /// Bare `scale(<number>)` calls in the non-test source of `src/app`.
+    /// The sources the guard reads, relative to the workspace: the views, and the
+    /// application logic that moved out of `src/app`.
+    const SOURCE_ROOTS: [&str; 2] = ["src/app", "crates/app-model/src"];
+
+    /// Bare `scale(<number>)` calls in the non-test source of [`SOURCE_ROOTS`].
     const SCALE_BASELINE: usize = 13;
 
     /// Bare `px(<number>)` calls with a number other than zero in the non-test source
-    /// of `src/app`.
+    /// of [`SOURCE_ROOTS`].
     const PX_BASELINE: usize = 2;
 
     /// The files a colour literal is allowed in, and why.
@@ -3433,13 +3437,17 @@ mod guard {
         (scale, px, colours)
     }
 
-    /// The bare lengths and the stray colours of the whole of `src/app`.
+    /// The bare lengths and the stray colours of all [`SOURCE_ROOTS`].
     fn survey() -> (usize, usize, Vec<String>) {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("app");
         let mut files = Vec::new();
-        sources(&root, &mut files);
+        for root in SOURCE_ROOTS {
+            let before = files.len();
+            sources(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join(root),
+                &mut files,
+            );
+            assert!(files.len() > before, "no source file found below {root}");
+        }
         files.sort();
         let (mut scale, mut px) = (0, 0);
         let mut stray = Vec::new();

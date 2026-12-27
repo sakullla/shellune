@@ -25,7 +25,7 @@ use shellune_update::{
     PlatformKey, Release, RestartTarget, Unavailable, UpdateError, Updater,
 };
 
-use crate::app::copy::{self, UpdateStrings};
+use crate::copy::{self, UpdateStrings};
 
 /// How long after the window opens the automatic check runs. Starting is not slowed
 /// by it, and a window closed at once never sends anything.
@@ -214,7 +214,7 @@ impl UpdateStage {
 
     /// A stable name of the stage, for the tests and the captures.
     #[must_use]
-    #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub fn name(&self) -> &'static str {
         match self {
             Self::Idle => "idle",

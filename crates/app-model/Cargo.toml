@@ -1,0 +1,36 @@
+[package]
+name = "shellune-app-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The application logic of Shellune that draws nothing: hosts, files, transfers, layout and copy."
+publish = false
+
+[features]
+# The seams and fixtures the window's tests and the capture probe use. Behind a feature
+# so a release build carries none of them.
+test-support = []
+
+[dependencies]
+shellune-core = { path = "../core" }
+shellune-inband = { path = "../inband" }
+shellune-ssh = { path = "../ssh" }
+shellune-storage = { path = "../storage" }
+shellune-telnet = { path = "../telnet" }
+shellune-terminal = { path = "../terminal" }
+shellune-update = { path = "../update" }
+# Message times and date groups are worded in the local time zone.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Decodes an image preview into pixels; the version is the one GPUI itself uses.
+image = "0.25.1"
+indexmap = "2"
+notify-rust = { workspace = true }
+serde_json = { workspace = true }
+# The RDP/VNC proxy bridge listens on a loopback port with a runtime of its own (R5).
+tokio = { workspace = true }
+
+[dev-dependencies]
+# The Telnet and chain tests drive scripted peers the crates only build for tests.
+shellune-ssh = { path = "../ssh", features = ["test-support"] }
+shellune-telnet = { path = "../telnet", features = ["test-support"] }

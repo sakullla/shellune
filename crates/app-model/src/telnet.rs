@@ -29,7 +29,7 @@ use shellune_core::{HostConfig, HostId, TelnetConfig};
 use shellune_ssh::{ChainEvent, ChainSession, DirectTcpOpening};
 use shellune_telnet::{ConnectRequest, PtySize, TelnetEvent, TelnetSession};
 
-use crate::app::copy::{self, Locale};
+use crate::copy::{self, Locale};
 
 /// Whether a Telnet session to `config` is carried through SSH (R6).
 ///
@@ -87,8 +87,8 @@ impl TelnetCarrier {
 
 impl TelnetLink {
     /// Whether the link was closed, with whatever carried it, for the tests.
-    #[cfg(test)]
-    pub(crate) fn is_closed(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_closed(&self) -> bool {
         self.closed && self.session.is_closed()
     }
 
@@ -615,7 +615,7 @@ mod tests {
                 .find(|host| host.id() == target)
                 .cloned()
                 .expect("the last hop");
-            let mut draft = crate::app::remote::ChainDraft::prepare(&hosts, &dialled);
+            let mut draft = crate::remote::ChainDraft::prepare(&hosts, &dialled);
             draft.push_auth(shellune_ssh::HopAuth::new(
                 jump.id(),
                 shellune_core::AuthMethod::password("any"),

@@ -81,6 +81,7 @@ use crate::app::remote::{
     self, AttemptLink, ChainDraft, LinkEvent, MethodChoice, RemoteFailure, RemotePanel,
     RemoteStatus, X11Answer,
 };
+use crate::app::render_image::IntoRenderImage as _;
 use crate::app::snippets::{SnippetLibrary, SnippetsPanel};
 use crate::app::terminal::{self, PaneState, SourceEvent, TerminalAttention, TerminalPane};
 use crate::app::text_area::TextArea;

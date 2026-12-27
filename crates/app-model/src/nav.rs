@@ -10,7 +10,7 @@
 //! binds ⌘1 while Windows and Linux show Ctrl+1, which is the convention users of
 //! each system expect.
 
-use crate::app::copy::Strings;
+use crate::copy::Strings;
 
 /// The platforms whose keyboard convention the shell follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,20 +203,17 @@ impl Destination {
             Self::Sessions => strings.nav_sessions,
             Self::Transfers => strings.nav_transfers,
             Self::Forwards => strings.nav_forwards,
-            Self::Settings => crate::app::copy::ux().settings_title,
-            Self::Ai => crate::app::copy::shared().nav_ai,
-            Self::Notes => crate::app::copy::shared().nav_notes,
+            Self::Settings => crate::copy::ux().settings_title,
+            Self::Ai => crate::copy::shared().nav_ai,
+            Self::Notes => crate::copy::shared().nav_notes,
             Self::Monitor => {
-                crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
-                    .panel_title
+                crate::copy::monitor_ux::monitor_ux_for(crate::copy::Locale::current()).panel_title
             }
-            Self::Batch => {
-                crate::app::copy::ux_for(crate::app::copy::Locale::current()).batch_center_open
+            Self::Batch => crate::copy::ux_for(crate::copy::Locale::current()).batch_center_open,
+            Self::Logs => {
+                crate::copy::workbench_ux::workbench_ux_for(crate::copy::Locale::current())
+                    .nav_logs_label
             }
-            Self::Logs => crate::app::copy::workbench_ux::workbench_ux_for(
-                crate::app::copy::Locale::current(),
-            )
-            .nav_logs_label,
         }
     }
 
@@ -228,20 +225,20 @@ impl Destination {
             Self::Sessions => strings.nav_sessions_summary,
             Self::Transfers => strings.nav_transfers_summary,
             Self::Forwards => strings.nav_forwards_summary,
-            Self::Settings => crate::app::copy::ux().settings_summary,
-            Self::Ai => crate::app::copy::shared().nav_ai_summary,
-            Self::Notes => crate::app::copy::shared().nav_notes_summary,
+            Self::Settings => crate::copy::ux().settings_summary,
+            Self::Ai => crate::copy::shared().nav_ai_summary,
+            Self::Notes => crate::copy::shared().nav_notes_summary,
             Self::Monitor => {
-                crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
+                crate::copy::monitor_ux::monitor_ux_for(crate::copy::Locale::current())
                     .palette_open_monitor_detail
             }
             Self::Batch => {
-                crate::app::copy::ux_for(crate::app::copy::Locale::current()).batch_center_open_hint
+                crate::copy::ux_for(crate::copy::Locale::current()).batch_center_open_hint
             }
-            Self::Logs => crate::app::copy::workbench_ux::workbench_ux_for(
-                crate::app::copy::Locale::current(),
-            )
-            .nav_logs_summary,
+            Self::Logs => {
+                crate::copy::workbench_ux::workbench_ux_for(crate::copy::Locale::current())
+                    .nav_logs_summary
+            }
         }
     }
 

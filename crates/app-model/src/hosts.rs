@@ -19,7 +19,7 @@ use shellune_storage::{
     ImportOutcome, ImportPlan, ImportPreview, ImportReview, ImportedHost, ReviewRow, host_matches,
 };
 
-use crate::app::copy::{Strings, UxStrings};
+use crate::copy::{Strings, UxStrings};
 
 /// Which subset of the saved hosts the list shows.
 ///
@@ -170,18 +170,16 @@ impl HostField {
             Self::User => strings.host_field_user,
             Self::Group => strings.host_field_group,
             Self::Tags => {
-                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(
-                    crate::app::copy::Locale::current(),
-                )
-                .host_tags_label
+                crate::copy::terminal_ops_ux::terminal_ops_ux_for(crate::copy::Locale::current())
+                    .host_tags_label
             }
             Self::IdentityFile => strings.host_field_identity,
             Self::Secret => strings.auth_password,
             Self::StartupCommand => strings.host_startup_label,
             Self::ProxyCommand => strings.host_proxy_label,
-            Self::ProxyHost => crate::app::copy::proxy().host_label,
-            Self::ProxyPort => crate::app::copy::proxy().port_label,
-            Self::ProxyUser => crate::app::copy::proxy().user_label,
+            Self::ProxyHost => crate::copy::proxy().host_label,
+            Self::ProxyPort => crate::copy::proxy().port_label,
+            Self::ProxyUser => crate::copy::proxy().user_label,
         }
     }
 
@@ -365,7 +363,7 @@ impl ProxyDraft {
         let Some(kind) = self.kind else {
             return Ok(None);
         };
-        let ux = crate::app::copy::ux();
+        let ux = crate::copy::ux();
         let port_text = self.port.trim();
         let port = if port_text.is_empty() {
             u32::from(kind.default_port())
@@ -373,7 +371,7 @@ impl ProxyDraft {
             port_text.parse::<u32>().map_err(|_| {
                 (
                     ProxyField::Port,
-                    crate::app::copy::fill(ux.validation_port_not_number, &[("text", port_text)]),
+                    crate::copy::fill(ux.validation_port_not_number, &[("text", port_text)]),
                 )
             })?
         };
@@ -385,7 +383,7 @@ impl ProxyDraft {
         if self.credential.is_some() && config.user().is_none() {
             return Err((
                 ProxyField::User,
-                crate::app::copy::proxy().user_needed.to_owned(),
+                crate::copy::proxy().user_needed.to_owned(),
             ));
         }
         config.set_credential_id(self.credential);
@@ -395,7 +393,7 @@ impl ProxyDraft {
 
 /// Names the proxy field a domain refusal belongs to, in the window's language.
 fn proxy_problem(problem: &ProxyProblem) -> (ProxyField, String) {
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     match problem {
         ProxyProblem::EmptyHost => (ProxyField::Host, ux.validation_address_empty.to_owned()),
         ProxyProblem::HostContainsWhitespace => (
@@ -404,7 +402,7 @@ fn proxy_problem(problem: &ProxyProblem) -> (ProxyField, String) {
         ),
         ProxyProblem::PortOutOfRange { value } => (
             ProxyField::Port,
-            crate::app::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())]),
+            crate::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())]),
         ),
         ProxyProblem::UserContainsWhitespace => {
             (ProxyField::User, ux.validation_user_whitespace.to_owned())
@@ -506,10 +504,10 @@ pub fn jump_matches(host: &HostConfig, phrase: &str) -> bool {
 #[must_use]
 pub fn connection_problem_text(
     problem: &ConnectionInputError,
-    locale: crate::app::copy::Locale,
+    locale: crate::copy::Locale,
 ) -> String {
-    let ux = crate::app::copy::ux_for(locale);
-    let fill = crate::app::copy::fill;
+    let ux = crate::copy::ux_for(locale);
+    let fill = crate::copy::fill;
     match problem {
         ConnectionInputError::Missing => ux.connection_problem_missing.to_owned(),
         ConnectionInputError::NotANumber { text } => {
@@ -1620,9 +1618,9 @@ impl HostDraft {
     ///
     /// A refusal is worded in the window's language, like the automation editors say it.
     fn apply_automation(&self, host: &mut HostConfig) -> Result<(), String> {
-        let locale = crate::app::copy::Locale::current();
+        let locale = crate::copy::Locale::current();
         let say = |problem: shellune_core::AutomationProblem| {
-            crate::app::copy::automation_problem_text(&problem, locale)
+            crate::copy::automation_problem_text(&problem, locale)
         };
         host.set_login_script(self.login_script.clone())
             .map_err(say)?;
@@ -1774,15 +1772,15 @@ impl HostDraft {
 
 /// The reason a host form's keepalive numbers were refused, in the active language.
 fn connection_refusal(field: ConnectionField, problem: &ConnectionInputError) -> String {
-    let locale = crate::app::copy::Locale::current();
-    let ux = crate::app::copy::ux_for(locale);
+    let locale = crate::copy::Locale::current();
+    let ux = crate::copy::ux_for(locale);
     let detail = connection_problem_text(problem, locale);
     format!("{}: {detail}", field.label(ux))
 }
 
 /// Localizes a domain SSH host validation error into the active window language.
 fn localized_host_error(error: &shellune_core::HostValidationError) -> String {
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     match error {
         shellune_core::HostValidationError::EmptyName => ux.validation_name_empty.to_owned(),
         shellune_core::HostValidationError::EmptyAddress => ux.validation_address_empty.to_owned(),
@@ -1791,47 +1789,43 @@ fn localized_host_error(error: &shellune_core::HostValidationError) -> String {
         }
         shellune_core::HostValidationError::EmptyUser => ux.validation_user_empty.to_owned(),
         shellune_core::HostValidationError::PortOutOfRange { value } => {
-            crate::app::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())])
+            crate::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())])
         }
         shellune_core::HostValidationError::ProxyConflict => proxy_conflict_text(),
         // A login script or trigger list the record refuses (R3).
         shellune_core::HostValidationError::Automation(problem) => {
-            crate::app::copy::automation_problem_text(problem, crate::app::copy::Locale::current())
+            crate::copy::automation_problem_text(problem, crate::copy::Locale::current())
         }
         shellune_core::HostValidationError::TagTooLong { max } => {
-            match crate::app::copy::Locale::current() {
-                crate::app::copy::Locale::English => {
+            match crate::copy::Locale::current() {
+                crate::copy::Locale::English => {
                     format!("A tag is limited to {max} characters.")
                 }
-                crate::app::copy::Locale::Chinese => format!("标签最多 {max} 个字符。"),
+                crate::copy::Locale::Chinese => format!("标签最多 {max} 个字符。"),
             }
         }
-        shellune_core::HostValidationError::InvalidTag => {
-            match crate::app::copy::Locale::current() {
-                crate::app::copy::Locale::English => {
-                    "A tag cannot contain control characters.".to_owned()
-                }
-                crate::app::copy::Locale::Chinese => "标签不能包含控制字符。".to_owned(),
-            }
-        }
+        shellune_core::HostValidationError::InvalidTag => match crate::copy::Locale::current() {
+            crate::copy::Locale::English => "A tag cannot contain control characters.".to_owned(),
+            crate::copy::Locale::Chinese => "标签不能包含控制字符。".to_owned(),
+        },
         shellune_core::HostValidationError::TooManyTags { max } => {
-            match crate::app::copy::Locale::current() {
-                crate::app::copy::Locale::English => {
+            match crate::copy::Locale::current() {
+                crate::copy::Locale::English => {
                     format!("A host can carry at most {max} tags.")
                 }
-                crate::app::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
+                crate::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
             }
         }
     }
 }
 
 /// Why a host cannot keep both a proxy and a ProxyCommand (R5), in the window's language.
-pub(crate) fn proxy_conflict_text() -> String {
-    match crate::app::copy::Locale::current() {
-        crate::app::copy::Locale::English => {
+pub fn proxy_conflict_text() -> String {
+    match crate::copy::Locale::current() {
+        crate::copy::Locale::English => {
             "A host cannot use both a proxy and a ProxyCommand. Remove one of them.".to_owned()
         }
-        crate::app::copy::Locale::Chinese => {
+        crate::copy::Locale::Chinese => {
             "代理与 ProxyCommand 不能同时使用，请删除其中一项。".to_owned()
         }
     }
@@ -1840,10 +1834,10 @@ pub(crate) fn proxy_conflict_text() -> String {
 /// Localizes a group path parse error when the locale is not English, preserving
 /// detailed English diagnostics in English mode.
 fn localized_group_error(error: &impl std::fmt::Display) -> String {
-    if crate::app::copy::Locale::current() == crate::app::copy::Locale::English {
+    if crate::copy::Locale::current() == crate::copy::Locale::English {
         error.to_string()
     } else {
-        crate::app::copy::ux().validation_group_invalid.to_owned()
+        crate::copy::ux().validation_group_invalid.to_owned()
     }
 }
 
@@ -1856,12 +1850,12 @@ fn parse_port(text: &str) -> Result<Port, String> {
     if text.is_empty() {
         return Ok(Port::DEFAULT);
     }
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     let raw: u32 = text
         .parse()
-        .map_err(|_| crate::app::copy::fill(ux.validation_port_not_number, &[("text", text)]))?;
+        .map_err(|_| crate::copy::fill(ux.validation_port_not_number, &[("text", text)]))?;
     Port::new(raw)
-        .map_err(|_| crate::app::copy::fill(ux.validation_port_range, &[("raw", &raw.to_string())]))
+        .map_err(|_| crate::copy::fill(ux.validation_port_range, &[("raw", &raw.to_string())]))
 }
 
 /// What the last action produced, in the words of the layer that produced it.
@@ -1888,7 +1882,7 @@ impl HostsMessage {
 /// A snapshot of the connected panes offered when a host is open more than
 /// once. Position in a changing list must never decide which pane gets focus.
 #[derive(Debug)]
-pub(crate) struct HostSessionChoice {
+pub struct HostSessionChoice {
     pub host: HostId,
     pub panes: Vec<(shellune_core::SessionId, String)>,
     pub selected: usize,
@@ -1897,7 +1891,7 @@ pub(crate) struct HostSessionChoice {
 /// Everything the hosts destination holds apart from the records themselves.
 #[derive(Debug, Default)]
 pub struct HostsPanel {
-    pub(crate) session_choice: Option<HostSessionChoice>,
+    pub session_choice: Option<HostSessionChoice>,
     view: HostView,
     /// Whether the home sidebar currently shows the vault workbench instead of the host list.
     vault: bool,
@@ -3472,14 +3466,14 @@ pub fn import_message(
 /// row that was not saved makes the result a failure, like the SSH import's.
 #[must_use]
 pub fn client_import_message(
-    strings: &crate::app::copy::ImportStrings,
+    strings: &crate::copy::ImportStrings,
     client: ImportClient,
     imported: usize,
     renamed: usize,
     credentials: usize,
     skipped: &[shellune_storage::SkippedSession],
 ) -> (String, bool) {
-    use crate::app::copy::fill;
+    use crate::copy::fill;
     let mut message = fill(
         strings.result,
         &[("count", &imported.to_string()), ("client", client.label())],
@@ -3835,7 +3829,7 @@ pub fn all_host_tags(book: &HostBook) -> Vec<String> {
 
 /// The pasteable SSH endpoint. Brackets keep a non-default port separate
 /// from the last component of an IPv6 address.
-pub(crate) fn ssh_address(host: &HostConfig) -> String {
+pub fn ssh_address(host: &HostConfig) -> String {
     if host.address().contains(':') && !host.address().starts_with('[') {
         format!("{}@[{}]:{}", host.user(), host.address(), host.port())
     } else {
@@ -3894,8 +3888,8 @@ pub enum QuickTargetRejectReason {
 impl QuickTargetRejectReason {
     /// Human-readable bilingual explanation of why the quick-connect string was blocked.
     #[must_use]
-    pub fn message(&self, locale: crate::app::copy::Locale) -> String {
-        let zh = locale == crate::app::copy::Locale::Chinese;
+    pub fn message(&self, locale: crate::copy::Locale) -> String {
+        let zh = locale == crate::copy::Locale::Chinese;
         match self {
             Self::ShellInjection => if zh {
                 "检测到 Shell 控制符或命令注入片段（如 ; | && ` $()），已拒绝连接。"
@@ -4122,7 +4116,7 @@ pub fn parse_quick_target_detailed(text: &str) -> QuickTargetParse {
 
 /// Plain host names are also valid in the connection form, where a separate
 /// field supplies the username. The launcher still requires a complete target.
-pub(super) fn quick_form_endpoint(address: &str) -> Option<(String, Option<u16>)> {
+pub fn quick_form_endpoint(address: &str) -> Option<(String, Option<u16>)> {
     if address.chars().any(char::is_whitespace) || contains_shell_injection(address) {
         return None;
     }
@@ -4494,7 +4488,7 @@ impl GroupEditor {
 /// always produces the same list to search, filter and scroll. The identifiers are the
 /// ones the domain generates: nothing here compares them across runs, and a capture that
 /// needs a stable identifier builds its own records from the same fields.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn deterministic_hosts(count: usize) -> Vec<HostConfig> {
     (0..count)
@@ -4514,7 +4508,7 @@ pub fn deterministic_hosts(count: usize) -> Vec<HostConfig> {
 /// and a capture describe the same five thousand hosts. The capture also writes the
 /// identifier, because the list tints a row from it; the tests do not, because they never
 /// compare identifiers across runs.
-#[cfg(any(test, feature = "ui-capture"))]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Debug)]
 pub struct HostShape {
     /// The display name.
@@ -4528,7 +4522,7 @@ pub struct HostShape {
 }
 
 /// The shape of one host of the scale fixture.
-#[cfg(any(test, feature = "ui-capture"))]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn scale_host_shape(index: usize) -> HostShape {
     HostShape {
@@ -4581,7 +4575,7 @@ pub fn group_path_from_text(text: &str) -> Result<Option<GroupPath>, String> {
 /// adding it to the tree; drawing either under a parent that does not exist, or not at
 /// all, would hide it, so the paths are added here instead of being invented again by
 /// the renderer (R2, R7).
-pub(crate) fn drawn_paths(book: &HostBook, groups: &GroupBook) -> Vec<GroupPath> {
+pub fn drawn_paths(book: &HostBook, groups: &GroupBook) -> Vec<GroupPath> {
     let mut paths: BTreeSet<GroupPath> = groups.paths().iter().cloned().collect();
     let named = book
         .hosts()
@@ -4600,11 +4594,7 @@ pub(crate) fn drawn_paths(book: &HostBook, groups: &GroupBook) -> Vec<GroupPath>
 /// Saved group paths narrowed case-insensitively by what the user typed in the form's
 /// group field (R12). Empty input returns every saved group path in canonical order.
 #[must_use]
-pub(crate) fn filtered_group_paths(
-    book: &HostBook,
-    groups: &GroupBook,
-    query: &str,
-) -> Vec<GroupPath> {
+pub fn filtered_group_paths(book: &HostBook, groups: &GroupBook, query: &str) -> Vec<GroupPath> {
     let query = query.trim().to_lowercase();
     let paths = drawn_paths(book, groups);
     if query.is_empty() {
@@ -4643,7 +4633,7 @@ pub(crate) fn filtered_group_paths(
 
 /// How many saved records sit in one group or anywhere inside it.
 #[must_use]
-pub(crate) fn records_under(book: &HostBook, path: &GroupPath) -> usize {
+pub fn records_under(book: &HostBook, path: &GroupPath) -> usize {
     let hosts = book
         .hosts()
         .iter()
@@ -4830,10 +4820,8 @@ impl ConnectionFormField {
             Self::Name => strings.host_field_name,
             Self::Group => strings.host_field_group,
             Self::Tags => {
-                crate::app::copy::terminal_ops_ux::terminal_ops_ux_for(
-                    crate::app::copy::Locale::current(),
-                )
-                .host_tags_label
+                crate::copy::terminal_ops_ux::terminal_ops_ux_for(crate::copy::Locale::current())
+                    .host_tags_label
             }
             Self::Address => strings.host_field_address,
             Self::Port => strings.host_field_port,
@@ -4844,7 +4832,7 @@ impl ConnectionFormField {
             Self::Security => strings.connection_field_security,
             Self::Clipboard => strings.connection_field_clipboard,
             Self::Audio => {
-                crate::app::copy::monitor_ux::monitor_ux_for(crate::app::copy::Locale::current())
+                crate::copy::monitor_ux::monitor_ux_for(crate::copy::Locale::current())
                     .desktop_audio_field
             }
             Self::DriveFolder => strings.connection_field_drive_folder,
@@ -4855,9 +4843,9 @@ impl ConnectionFormField {
             Self::StopBits => strings.connection_field_stop_bits,
             Self::Flow => strings.connection_field_flow,
             Self::LocalEcho => strings.connection_field_local_echo,
-            Self::ProxyHost => crate::app::copy::proxy().host_label,
-            Self::ProxyPort => crate::app::copy::proxy().port_label,
-            Self::ProxyUser => crate::app::copy::proxy().user_label,
+            Self::ProxyHost => crate::copy::proxy().host_label,
+            Self::ProxyPort => crate::copy::proxy().port_label,
+            Self::ProxyUser => crate::copy::proxy().user_label,
         }
     }
 
@@ -5833,7 +5821,7 @@ impl ProtocolDraft {
 fn automation_problem(problem: &shellune_core::AutomationProblem) -> ConnectionProblem {
     ConnectionProblem::new(
         ConnectionFormField::Name,
-        crate::app::copy::automation_problem_text(problem, crate::app::copy::Locale::current()),
+        crate::copy::automation_problem_text(problem, crate::copy::Locale::current()),
     )
 }
 
@@ -5895,7 +5883,7 @@ fn refused_automation(
 /// Names the field a domain refusal belongs to, with a localized message.
 fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProblem {
     use shellune_core::ConnectionValidationError as Refusal;
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     let (field, reason) = match error {
         Refusal::EmptyAddress => (
             ConnectionFormField::Address,
@@ -5911,7 +5899,7 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
         ),
         Refusal::PortOutOfRange { value } => (
             ConnectionFormField::Port,
-            crate::app::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())]),
+            crate::copy::fill(ux.validation_port_range, &[("raw", &value.to_string())]),
         ),
         Refusal::EmptyUser => (
             ConnectionFormField::User,
@@ -5935,11 +5923,11 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
         ),
         Refusal::BaudOutOfRange { value } => (
             ConnectionFormField::Baud,
-            crate::app::copy::fill(ux.validation_baud_range, &[("value", &value.to_string())]),
+            crate::copy::fill(ux.validation_baud_range, &[("value", &value.to_string())]),
         ),
         Refusal::DataBitsOutOfRange { value } => (
             ConnectionFormField::DataBits,
-            crate::app::copy::fill(
+            crate::copy::fill(
                 ux.validation_data_bits_range,
                 &[("value", &value.to_string())],
             ),
@@ -5951,36 +5939,33 @@ fn problem_of(error: shellune_core::ConnectionValidationError) -> ConnectionProb
         Refusal::ProxyConflict => (ConnectionFormField::Address, proxy_conflict_text()),
         Refusal::Automation(problem) => (
             ConnectionFormField::Name,
-            crate::app::copy::automation_problem_text(
-                &problem,
-                crate::app::copy::Locale::current(),
-            ),
+            crate::copy::automation_problem_text(&problem, crate::copy::Locale::current()),
         ),
         Refusal::TagTooLong { max } => (
             ConnectionFormField::Tags,
-            match crate::app::copy::Locale::current() {
-                crate::app::copy::Locale::English => {
+            match crate::copy::Locale::current() {
+                crate::copy::Locale::English => {
                     format!("A tag is limited to {max} characters.")
                 }
-                crate::app::copy::Locale::Chinese => format!("标签最多 {max} 个字符。"),
+                crate::copy::Locale::Chinese => format!("标签最多 {max} 个字符。"),
             },
         ),
         Refusal::InvalidTag => (
             ConnectionFormField::Tags,
-            match crate::app::copy::Locale::current() {
-                crate::app::copy::Locale::English => {
+            match crate::copy::Locale::current() {
+                crate::copy::Locale::English => {
                     "A tag cannot contain control characters.".to_owned()
                 }
-                crate::app::copy::Locale::Chinese => "标签不能包含控制字符。".to_owned(),
+                crate::copy::Locale::Chinese => "标签不能包含控制字符。".to_owned(),
             },
         ),
         Refusal::TooManyTags { max } => (
             ConnectionFormField::Tags,
-            match crate::app::copy::Locale::current() {
-                crate::app::copy::Locale::English => {
+            match crate::copy::Locale::current() {
+                crate::copy::Locale::English => {
                     format!("A host can carry at most {max} tags.")
                 }
-                crate::app::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
+                crate::copy::Locale::Chinese => format!("每台主机最多 {max} 个标签。"),
             },
         ),
     };
@@ -5995,17 +5980,17 @@ fn connection_port(text: &str) -> Result<Port, ConnectionProblem> {
         // filled in; reaching here is the same answer rather than a refusal.
         return Ok(Port::DEFAULT);
     }
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     let raw: u32 = text.parse().map_err(|_| {
         ConnectionProblem::new(
             ConnectionFormField::Port,
-            crate::app::copy::fill(ux.validation_port_not_number, &[("text", text)]),
+            crate::copy::fill(ux.validation_port_not_number, &[("text", text)]),
         )
     })?;
     Port::new(raw).map_err(|_| {
         ConnectionProblem::new(
             ConnectionFormField::Port,
-            crate::app::copy::fill(ux.validation_port_range, &[("raw", &raw.to_string())]),
+            crate::copy::fill(ux.validation_port_range, &[("raw", &raw.to_string())]),
         )
     })
 }
@@ -6040,7 +6025,7 @@ fn desktop_endpoint(
     if !plain {
         return Ok((address.to_owned(), field_port));
     }
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     let typed_port = typed
         .parse::<u32>()
         .ok()
@@ -6048,7 +6033,7 @@ fn desktop_endpoint(
         .ok_or_else(|| {
             ConnectionProblem::new(
                 ConnectionFormField::Address,
-                crate::app::copy::fill(ux.validation_port_range, &[("raw", typed)]),
+                crate::copy::fill(ux.validation_port_range, &[("raw", typed)]),
             )
         })?;
     if field_port.get() == default_port || field_port == typed_port {
@@ -6056,7 +6041,7 @@ fn desktop_endpoint(
     }
     Err(ConnectionProblem::new(
         ConnectionFormField::Address,
-        crate::app::copy::fill(
+        crate::copy::fill(
             ux.validation_address_port_conflict,
             &[
                 ("typed", &typed_port.get().to_string()),
@@ -6069,17 +6054,17 @@ fn desktop_endpoint(
 /// Reads a line speed, refusing anything the platform could not be asked for.
 fn parse_baud(text: &str) -> Result<u32, ConnectionProblem> {
     let text = text.trim();
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     let value: u32 = text.parse().map_err(|_| {
         ConnectionProblem::new(
             ConnectionFormField::Baud,
-            crate::app::copy::fill(ux.validation_baud_not_number, &[("text", text)]),
+            crate::copy::fill(ux.validation_baud_not_number, &[("text", text)]),
         )
     })?;
     if !(shellune_core::MIN_SERIAL_BAUD..=shellune_core::MAX_SERIAL_BAUD).contains(&value) {
         return Err(ConnectionProblem::new(
             ConnectionFormField::Baud,
-            crate::app::copy::fill(ux.validation_baud_range, &[("value", &value.to_string())]),
+            crate::copy::fill(ux.validation_baud_range, &[("value", &value.to_string())]),
         ));
     }
     Ok(value)
@@ -6088,18 +6073,18 @@ fn parse_baud(text: &str) -> Result<u32, ConnectionProblem> {
 /// Reads how many data bits one frame carries.
 fn parse_data_bits(text: &str) -> Result<u8, ConnectionProblem> {
     let text = text.trim();
-    let ux = crate::app::copy::ux();
+    let ux = crate::copy::ux();
     let value: u8 = text.parse().map_err(|_| {
         ConnectionProblem::new(
             ConnectionFormField::DataBits,
-            crate::app::copy::fill(ux.validation_data_bits_not_number, &[("text", text)]),
+            crate::copy::fill(ux.validation_data_bits_not_number, &[("text", text)]),
         )
     })?;
     if !(shellune_core::MIN_SERIAL_DATA_BITS..=shellune_core::MAX_SERIAL_DATA_BITS).contains(&value)
     {
         return Err(ConnectionProblem::new(
             ConnectionFormField::DataBits,
-            crate::app::copy::fill(
+            crate::copy::fill(
                 ux.validation_data_bits_range,
                 &[("value", &value.to_string())],
             ),

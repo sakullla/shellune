@@ -10,6 +10,7 @@ dependencies come from "cargo metadata", so a new crate needs no change here.
     its tests/, examples/       that crate alone: nothing else compiles them
     src/ of the application     the application, narrowed to the test modules of the
                                 feature when FEATURES knows it, otherwise all its tests
+    crates/app-model/src/       that crate, and the application narrowed in the same way
     scripts/*.py                the script's own --self-test
     docs/, *.md, LICENSE        nothing, outside a crate
     another file                the crates whose sources name the file or its directory
@@ -54,8 +55,8 @@ UNTESTED_NAMES = {"LICENSE", ".gitignore"}
 OWN_DIRECTORIES = {"tests", "examples", "benches"}
 
 # The window tests (src/app/tests/<name>.rs) of each feature of the application. A
-# feature is the first name of a path below src/app or src/app/view: view/batch/editor.rs
-# belongs to "batch". The tests inside the feature's own files are always added. Leave out
+# feature is the first name of a path below src/app, src/app/view or crates/app-model/src:
+# view/batch/editor.rs belongs to "batch". The tests inside the feature's own files are always added. Leave out
 # what several features share (theme, components, copy, workspace, view, ...): a missing
 # entry runs every test of the application. --self-test checks that the modules exist.
 FEATURES = {
@@ -89,7 +90,10 @@ FEATURES = {
     "transfers": ["close_ux", "inband", "sftp_ux", "transfer_queue", "transfers"],
     "update": ["updates_startup"],
 }
-# Reads the sources of every view, so any change there can fail it.
+# The application logic that draws nothing. Its modules keep the names they had in src/app,
+# so a change to one of them selects the window tests of the same feature.
+MODEL = "crates/app-model"
+# Reads the sources of every view and of MODEL, so any change there can fail it.
 GUARD = "app::theme::guard::"
 
 
@@ -206,10 +210,12 @@ def mentions(path: str, root: Path, packages: dict[str, Package], cache: dict[st
 def application_filters(path: str, root: Path) -> list[str] | None:
     """The test modules for a file of the application, or None for all of them."""
     parts = PurePosixPath(path).parts
-    if parts[:2] != ("src", "app") or not path.endswith(".rs"):
+    model = PurePosixPath(MODEL, "src").parts
+    if not path.endswith(".rs") or parts[:2] != ("src", "app") and parts[:len(model)] != model:
         return None
-    below = parts[2:]
-    if below[0] == "tests" and len(below) == 2:
+    in_model = parts[:len(model)] == model
+    below = parts[len(model):] if in_model else parts[2:]
+    if not in_model and below[0] == "tests" and len(below) == 2:
         # A removed module leaves tests.rs changed as well, which selects everything.
         return [f"app::tests::{below[1][:-3]}::"] if (root / path).is_file() else None
     if below[0] == "view" and len(below) > 1:
@@ -241,6 +247,9 @@ def scope_of(files: list[str], root: Path, packages: dict[str, Package]) -> Scop
             own = len(inside) > 1 and inside[0] in OWN_DIRECTORIES
             (alone if own else changed).add(package.name)
             reason = package.name + (", only its own tests" if own else "")
+            if package.directory == MODEL and not own:
+                selected = application_filters(path, root)
+                filters = None if selected is None or filters is None else filters | set(selected)
         elif package:
             changed.add(package.name)
             selected = application_filters(path, root)
@@ -274,8 +283,11 @@ def scope_of(files: list[str], root: Path, packages: dict[str, Package]) -> Scop
     alone_only = alone - changed - dependents(changed, packages).keys()
     for name, reason in dependents(changed, packages).items():
         scope.packages.setdefault(name, reason)
+    # The files of MODEL named their features above, unless a crate below it changed as well.
+    model = {name for name in changed if packages[name].directory == MODEL}
+    model -= dependents(changed - model, packages).keys()
     if application and scope.packages.keys() & (packages[application].dependencies
-                                                | packages[application].dev_dependencies) - alone_only:
+                                                | packages[application].dev_dependencies) - alone_only - model:
         # A change below the application can reach any of its features.
         filters = None
     if application in scope.packages and filters:
@@ -396,8 +408,11 @@ def self_test() -> int:
             "store": '[dev-dependencies]\nwire-x = { path = "../wire" }\n',
             "above": '[target.\'cfg(windows)\'.dependencies]\nstore-x = { path = "../store" }\n',
             "alone": "",
+            "app-model": '[dependencies]\nunder-x = { path = "../under" }\n',
+            "under": "",
         }
         write("Cargo.toml", crate("app-x", '[dependencies]\nmodel-x = { path = "crates/model" }\n'
+                                           'app-model-x = { path = "crates/app-model" }\n'
                                            'wire-x = { path = "crates/wire" }\n[workspace]\nmembers = ["crates/*"]\n'))
         write("src/main.rs", "mod app;\nfn main() {}\n")
         for name, dependencies in members.items():
@@ -418,7 +433,7 @@ def self_test() -> int:
 
         packages = workspace(root)
         everything = set(packages)
-        expect("metadata names every member", len(packages) == 7)
+        expect("metadata names every member", len(packages) == 9)
 
         batch = ["app::batch::", "app::tests::batch::", GUARD, "app::view::batch::"]
         # changed files, expected crates, expected filters of the application, scripts
@@ -431,6 +446,12 @@ def self_test() -> int:
             ("an integration test", ["crates/core/tests/flow.rs"], {"core-x"}, None, []),
             ("another file of a crate", ["crates/core/README.md"], {"core-x", "model-x", "app-x"}, None, []),
             ("a feature of the application", ["src/app/view/batch/editor.rs"], {"app-x"}, batch, []),
+            ("logic of a feature", ["crates/app-model/src/batch/plan.rs"], {"app-model-x", "app-x"}, batch, []),
+            ("shared logic", ["crates/app-model/src/copy.rs"], {"app-model-x", "app-x"}, None, []),
+            ("logic of a feature and shared logic", ["crates/app-model/src/batch.rs", "crates/app-model/src/copy.rs"],
+             {"app-model-x", "app-x"}, None, []),
+            ("logic of a feature and a crate below", ["crates/app-model/src/batch.rs", "crates/under/src/lib.rs"],
+             {"app-model-x", "under-x", "app-x"}, None, []),
             ("a window test", ["src/app/tests/hosts.rs"], {"app-x"}, ["app::tests::hosts::", GUARD], []),
             ("two features", ["src/app/batch.rs", "src/app/tests/hosts.rs"], {"app-x"},
              sorted([*batch, "app::tests::hosts::"]), []),

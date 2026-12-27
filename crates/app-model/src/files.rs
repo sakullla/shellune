@@ -18,11 +18,11 @@
 //! says what happened; only the next listing says what the directory holds now.
 
 mod bookmarks;
-pub(crate) mod columns;
-pub(crate) mod external_edit;
-pub(crate) mod preview;
+pub mod columns;
+pub mod external_edit;
+pub mod preview;
 mod rows;
-pub(crate) mod search;
+pub mod search;
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,8 +38,8 @@ use shellune_core::{
 };
 use shellune_ssh::{FileLink, FileOpRequest, FileOpResponse, RemoteFileMeta};
 
-use crate::app::copy::Strings;
-use crate::app::transfers::{PathProblem, TransferProblem};
+use crate::copy::Strings;
+use crate::transfers::{PathProblem, TransferProblem};
 
 /// Where a file view sends its requests and reads the answers.
 ///
@@ -248,10 +248,10 @@ impl FileSort {
 
 /// Sharing the ordered set lets drag handles take an immutable snapshot
 /// without copying every selected name for each visible row.
-pub(crate) type FileMarks = Rc<IndexSet<String>>;
+pub type FileMarks = Rc<IndexSet<String>>;
 
 /// One browsable session: the remote connection, the local disk, and both views.
-pub(crate) struct SessionFiles {
+pub struct SessionFiles {
     remote: Box<dyn BrowseChannel>,
     local: Box<dyn BrowseChannel>,
     // Keep the request sequence for the lifetime of the channel, including
@@ -348,7 +348,7 @@ impl SessionFiles {
 
     /// Whether this session's remote file browser is currently open.
     #[must_use]
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.open
     }
 }
@@ -442,7 +442,7 @@ impl FileViews {
     ///
     /// The remote channel is left as it was: a script for one source must not become
     /// the other source's answers.
-    #[cfg(any(test, feature = "ui-capture"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn attach_local_for_test(&mut self, session: SessionId, channel: Box<dyn BrowseChannel>) {
         if let Some(files) = self.sessions.get_mut(&session) {
             files.local = channel;
@@ -452,7 +452,7 @@ impl FileViews {
     /// Detaches one session's live file browser state and any queued extended file op
     /// responses belonging to it so they move intact to another window without dropping
     /// already-queued responses or closing the SFTP channel (R5).
-    pub(crate) fn take_session(
+    pub fn take_session(
         &mut self,
         session: SessionId,
     ) -> (Option<SessionFiles>, Vec<(FileSource, FileOpResponse)>) {
@@ -470,16 +470,12 @@ impl FileViews {
     }
 
     /// Re-attaches a session's live file browser state transferred from another window (R5).
-    pub(crate) fn insert_session(&mut self, session: SessionId, files: SessionFiles) {
+    pub fn insert_session(&mut self, session: SessionId, files: SessionFiles) {
         self.sessions.insert(session, files);
     }
 
     /// Re-inserts queued extended file op responses migrated with a detached session (R5).
-    pub(crate) fn push_pending_ops(
-        &mut self,
-        session: SessionId,
-        ops: Vec<(FileSource, FileOpResponse)>,
-    ) {
+    pub fn push_pending_ops(&mut self, session: SessionId, ops: Vec<(FileSource, FileOpResponse)>) {
         for (source, response) in ops {
             self.pending_ops.push((session, source, response));
         }
@@ -487,7 +483,7 @@ impl FileViews {
 
     /// Whether any extended file op responses are currently queued waiting for processing.
     #[must_use]
-    pub(crate) fn has_pending_ops(&self) -> bool {
+    pub fn has_pending_ops(&self) -> bool {
         !self.pending_ops.is_empty()
     }
 
@@ -1059,7 +1055,7 @@ impl FileViews {
 
     /// A missing root has no parent to go up to. Ask the channel for its own
     /// home directory, without guessing a local or remote login path.
-    pub(crate) fn home_in(&mut self, session: SessionId, source: FileSource) {
+    pub fn home_in(&mut self, session: SessionId, source: FileSource) {
         self.stop_following(session, source);
         self.ask_in(session, source, |browser| Some(browser.begin_home()));
     }
@@ -1436,17 +1432,14 @@ impl FileViews {
     /// Each source is applied on its own. A change is followed by a fresh listing of
     /// that same source, so a remote failure cannot replace the local directory and a
     /// local change is not treated as something the server confirmed.
-    #[cfg(any(test, feature = "ui-capture"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pump(&mut self) -> bool {
         self.pump_preserving(|_, _| false)
     }
 
     /// While an action references a visible row, delay the refresh owed by
     /// a cancelled bookmark until that action has released the row.
-    pub(crate) fn pump_preserving(
-        &mut self,
-        in_use: impl Fn(SessionId, FileSource) -> bool,
-    ) -> bool {
+    pub fn pump_preserving(&mut self, in_use: impl Fn(SessionId, FileSource) -> bool) -> bool {
         let mut changed = false;
         for (&session_id, files) in &mut self.sessions {
             if pump_side(files, FileSource::Remote) {
@@ -2818,11 +2811,11 @@ pub fn problem_text(problem: &NameProblem, strings: &Strings) -> &'static str {
 pub fn browse_failure_text(
     failure: &BrowseFailure,
     source: FileSource,
-    locale: crate::app::copy::Locale,
+    locale: crate::copy::Locale,
 ) -> String {
     let strings = locale.strings();
     if source == FileSource::Remote {
-        let words = crate::app::copy::sftp_ux::sftp_ux_for(locale);
+        let words = crate::copy::sftp_ux::sftp_ux_for(locale);
         let message = match failure {
             BrowseFailure::Unavailable { .. } => words.unavailable_help,
             BrowseFailure::NotFound { .. } => words.not_found,
@@ -2832,7 +2825,7 @@ pub fn browse_failure_text(
             BrowseFailure::ConnectionLost { .. } => words.lost,
             BrowseFailure::Refused { .. } => words.refused,
         };
-        return crate::app::copy::fill(message, &[("path", failure.path().unwrap_or(""))]);
+        return crate::copy::fill(message, &[("path", failure.path().unwrap_or(""))]);
     }
     let path = failure.path().unwrap_or("");
     match failure {

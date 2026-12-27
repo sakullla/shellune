@@ -14,17 +14,22 @@ default-run = "shellune"
 # no scenario fixture and no PrintWindow call.
 # The probe also builds the serial crate in-memory port double: a serial shot has no
 # device behind it, and a fixture port is the only way to show a port list without one.
-ui-capture = ["shellune-serial/test-support", "gpui/offscreen"]
+ui-capture = [
+    "shellune-app-model/test-support",
+    "shellune-serial/test-support",
+    "gpui/offscreen",
+]
 
 [dependencies]
 gpui = "=0.2.2"
 indexmap = "2"
 shellune-ai = { path = "crates/ai" }
+# The application logic that draws nothing: hosts, files, transfers, layout, copy.
+shellune-app-model = { path = "crates/app-model" }
 shellune-core = { path = "crates/core" }
 shellune-mcp = { path = "crates/mcp" }
 shellune-ssh = { path = "crates/ssh" }
 shellune-storage = { path = "crates/storage" }
-notify-rust = { workspace = true }
 futures-channel = { workspace = true }
 getrandom = "0.4.3"
 uuid = { workspace = true }
@@ -87,6 +92,8 @@ raw-window-handle = "0.6"
 gpui = { version = "=0.2.2", features = ["test-support"] }
 # The window's AI tests run against the crate's loopback mock SSE server.
 shellune-ai = { path = "crates/ai", features = ["test-support"] }
+# The window's tests read and seed the application logic through its test seams.
+shellune-app-model = { path = "crates/app-model", features = ["test-support"] }
 # The window's MCP tests exercise the loopback HTTP server and stdio bridge.
 shellune-mcp = { path = "crates/mcp", features = ["test-support"] }
 # The SSH tests drive a real OpenSSH server and scripted sessions, which the crate
@@ -110,6 +117,7 @@ embed-resource = "3.0.12"
 [workspace]
 members = [
     "crates/ai",
+    "crates/app-model",
     "crates/core",
     "crates/desktop",
     "crates/inband",

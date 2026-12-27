@@ -18,11 +18,11 @@ struct Projection {
 }
 
 impl RowCache {
-    pub(super) fn invalidate(&mut self) {
+    pub fn invalidate(&mut self) {
         *self.0.get_mut() = None;
     }
 
-    pub(super) fn rows<'a>(
+    pub fn rows<'a>(
         &self,
         entries: &'a [DirEntry],
         sort: FileSort,
@@ -72,31 +72,31 @@ impl RowCache {
     }
 }
 
-pub(super) fn visible(name: &str, folded_filter: &str, show_hidden: bool) -> bool {
+pub fn visible(name: &str, folded_filter: &str, show_hidden: bool) -> bool {
     (show_hidden || !name.starts_with('.'))
         && (folded_filter.is_empty() || name.to_lowercase().contains(folded_filter))
 }
 
 #[derive(Default)]
-pub(crate) struct FileRows<'a> {
+pub struct FileRows<'a> {
     entries: &'a [DirEntry],
     order: Rc<[usize]>,
 }
 
 impl<'a> FileRows<'a> {
-    pub(crate) fn get(&self, index: usize) -> Option<&'a DirEntry> {
+    pub fn get(&self, index: usize) -> Option<&'a DirEntry> {
         self.order.get(index).map(|&row| &self.entries[row])
     }
 
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &'a DirEntry> + '_ {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a DirEntry> + '_ {
         self.order.iter().map(|&row| &self.entries[row])
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.order.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
 }

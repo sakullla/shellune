@@ -21,7 +21,7 @@ const PREVIEW_MAX_IMAGE_PIXELS: u64 = 36_000_000;
 
 /// Supported read-only preview formats (R4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PreviewFormat {
+pub enum PreviewFormat {
     Text,
     Markdown,
     Json,
@@ -32,7 +32,7 @@ pub(crate) enum PreviewFormat {
 impl PreviewFormat {
     /// Classifies a remote path or file name by its case-insensitive extension.
     #[must_use]
-    pub(crate) fn detect(path: &str) -> Self {
+    pub fn detect(path: &str) -> Self {
         let name = path.rsplit('/').next().unwrap_or(path);
         let ext = name
             .rsplit_once('.')
@@ -50,7 +50,7 @@ impl PreviewFormat {
 
     /// Maximum remote file size downloaded for read-only preview of this format (R4).
     #[must_use]
-    pub(crate) const fn max_bytes(self) -> u64 {
+    pub const fn max_bytes(self) -> u64 {
         match self {
             Self::Image => DEFAULT_PREVIEW_IMAGE_MAX_BYTES as u64,
             Self::Text | Self::Markdown | Self::Json | Self::Csv => {
@@ -70,7 +70,7 @@ impl PreviewFormat {
 
 /// Zoom presets for the SFTP read-only image preview (R4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ImageZoom {
+pub enum ImageZoom {
     /// Scales smoothly to fit within the preview viewport without distortion.
     #[default]
     Fit,
@@ -82,7 +82,7 @@ pub(crate) enum ImageZoom {
 impl ImageZoom {
     /// Scale factor when displaying at an explicit percentage, or `None` for Fit.
     #[must_use]
-    pub(crate) const fn scale_factor(self) -> Option<f32> {
+    pub const fn scale_factor(self) -> Option<f32> {
         match self {
             Self::Fit => None,
             Self::Percent50 => Some(0.5),
@@ -94,7 +94,7 @@ impl ImageZoom {
 
 /// Why an inline preview fell back to a safe explanatory notice with Download / Open Externally (R4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PreviewFallbackKind {
+pub enum PreviewFallbackKind {
     Oversized,
     Binary,
     CorruptImage,
@@ -103,38 +103,24 @@ pub(crate) enum PreviewFallbackKind {
 
 /// Parsed CSV/TSV preview table data (R4).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CsvTableData {
-    pub(crate) headers: Vec<String>,
-    pub(crate) rows: Vec<Vec<String>>,
-    pub(crate) truncated: bool,
+pub struct CsvTableData {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub truncated: bool,
 }
 
 /// Decoded image pixel buffer in GPUI's BGRA layout, produced on a background thread (R4).
 #[derive(Clone, Debug)]
-pub(crate) struct DecodedImagePixels {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) bgra: Arc<[u8]>,
+pub struct DecodedImagePixels {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<[u8]>,
 }
 
-impl DecodedImagePixels {
-    /// Wraps these BGRA pixels into a GPU-uploadable [`gpui::RenderImage`].
-    #[must_use]
-    pub(crate) fn into_render_image(self) -> Arc<gpui::RenderImage> {
-        Arc::new(gpui::RenderImage::from_bgra(
-            gpui::size(
-                gpui::DevicePixels(i32::try_from(self.width).unwrap_or(i32::MAX)),
-                gpui::DevicePixels(i32::try_from(self.height).unwrap_or(i32::MAX)),
-            ),
-            self.bgra,
-        ))
-    }
-}
-
-/// Decodes raw image bytes into a BGRA buffer suitable for [`gpui::RenderImage::from_bgra`].
+/// Decodes raw image bytes into a BGRA buffer suitable for GPUI's `RenderImage::from_bgra`.
 ///
 /// Designed to run on a background thread so decoding never blocks the UI or terminal.
-pub(crate) fn decode_image_bgra(bytes: &[u8]) -> Result<DecodedImagePixels, String> {
+pub fn decode_image_bgra(bytes: &[u8]) -> Result<DecodedImagePixels, String> {
     if bytes.is_empty() {
         return Err("empty image file".to_owned());
     }
@@ -166,7 +152,7 @@ pub(crate) fn decode_image_bgra(bytes: &[u8]) -> Result<DecodedImagePixels, Stri
 
 /// Prepared non-image preview content ready for UI rendering (R4).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PreparedTextPreview {
+pub enum PreparedTextPreview {
     Markdown {
         source: String,
         truncated: bool,
@@ -182,11 +168,7 @@ pub(crate) enum PreparedTextPreview {
 
 /// Prepares bounded, read-only preview content from raw file bytes for non-image formats (R4).
 #[must_use]
-pub(crate) fn prepare_text_preview(
-    format: PreviewFormat,
-    path: &str,
-    raw: &[u8],
-) -> PreparedTextPreview {
+pub fn prepare_text_preview(format: PreviewFormat, path: &str, raw: &[u8]) -> PreparedTextPreview {
     // Reject obvious binary files (NUL bytes or invalid UTF-8).
     if raw.iter().take(8192).any(|&b| b == 0) {
         return PreparedTextPreview::Binary;

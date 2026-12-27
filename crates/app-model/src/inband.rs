@@ -36,8 +36,8 @@ use shellune_inband::{
 };
 use shellune_ssh::TransferCommand;
 
-use crate::app::copy;
-use crate::app::transfers::TransferChannel;
+use crate::copy;
+use crate::transfers::TransferChannel;
 
 /// How long a trzsz upload started from a drop or the menu waits for `trz` to answer
 /// before the pane says the remote end has no trzsz.
@@ -309,7 +309,7 @@ impl InbandDriver {
     }
 
     /// Whether a trzsz upload waits for `trz` to answer.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn awaiting_trz(&self) -> bool {
         self.pending_trz.is_some()
@@ -1355,8 +1355,8 @@ fn walk(
 
 /// The remote program, played by the protocol crate's own state machines: `sz` or `tsz`
 /// sending files from memory, `rz` or `trz` receiving them into memory.
-#[cfg(test)]
-pub(crate) mod peer {
+#[cfg(any(test, feature = "test-support"))]
+pub mod peer {
     use std::collections::{BTreeMap, VecDeque};
     use std::time::Instant;
 
@@ -1367,7 +1367,7 @@ pub(crate) mod peer {
 
     /// The remote end of a terminal.
     #[derive(Default)]
-    pub(crate) struct Peer {
+    pub struct Peer {
         detector: Detector,
         session: Option<InbandSession>,
         /// The files it sends.
@@ -1385,7 +1385,7 @@ pub(crate) mod peer {
 
     impl Peer {
         /// A remote `sz` with these files.
-        pub(crate) fn sending(files: &[(&str, Vec<u8>)]) -> Self {
+        pub fn sending(files: &[(&str, Vec<u8>)]) -> Self {
             Self {
                 uploads: files
                     .iter()
@@ -1402,26 +1402,26 @@ pub(crate) mod peer {
 
         /// What the remote `sz` prints when it starts: the command's echo and its
         /// `ZRQINIT`.
-        pub(crate) fn sz_start() -> Vec<u8> {
+        pub fn sz_start() -> Vec<u8> {
             let mut start = b"sz *\r\n".to_vec();
             start.extend(hex_header(Header::new(kind::ZRQINIT)));
             start
         }
 
         /// Whether its transfer still runs.
-        pub(crate) fn running(&self) -> bool {
+        pub fn running(&self) -> bool {
             self.session.is_some()
         }
 
         /// Whether its transfer stopped early and waits for the line to go quiet.
-        pub(crate) fn stopping(&self) -> bool {
+        pub fn stopping(&self) -> bool {
             self.session
                 .as_ref()
                 .is_some_and(InbandSession::is_stopping)
         }
 
         /// Bytes the pane wrote; returns what the remote program writes back.
-        pub(crate) fn receive(&mut self, bytes: &[u8]) -> Vec<u8> {
+        pub fn receive(&mut self, bytes: &[u8]) -> Vec<u8> {
             self.heard.extend_from_slice(bytes);
             let mut out = self.receive_own(bytes);
             if let Some(cut) = self.cut_after {
@@ -1449,7 +1449,7 @@ pub(crate) mod peer {
         }
 
         /// The remote program's clock; returns what it writes.
-        pub(crate) fn tick(&mut self, now: Instant) -> Vec<u8> {
+        pub fn tick(&mut self, now: Instant) -> Vec<u8> {
             let events = match &mut self.session {
                 Some(session) => session.tick(now),
                 None => return Vec::new(),
@@ -1506,7 +1506,7 @@ pub(crate) mod peer {
     }
 
     /// Every byte value in an order that depends on `seed`.
-    pub(crate) fn content(len: usize, seed: u8) -> Vec<u8> {
+    pub fn content(len: usize, seed: u8) -> Vec<u8> {
         (0..len)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 8) as u8)
             .collect()
@@ -1525,17 +1525,34 @@ mod tests {
     const LRZSZ_CANIT: &[u8] =
         b"\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x08\x08\x08\x08\x08\x08\x08\x08\x08\x08";
 
-    fn scratch(tag: &str) -> PathBuf {
+    /// A folder that goes when the test ends.
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(tag: &str) -> Scratch {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = crate::app::view::scratch_run_root().join(format!(
-            "inband-{}-{tag}",
+        let dir = std::env::temp_dir().join(format!(
+            "shellune-app-model-{}-inband-{}-{tag}",
+            std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("the scratch folder can be made");
-        crate::app::view::remove_with_this_test(dir.clone());
-        dir
+        Scratch(dir)
     }
 
     /// A pane's driver, its terminal and its transfer list, against a remote program.
@@ -1671,7 +1688,7 @@ mod tests {
             let directory = scratch("overwrite");
             std::fs::write(directory.join("notes.txt"), b"mine").unwrap();
             let offered = vec![("notes.txt", b"theirs".to_vec())];
-            let mut link = Link::new(Peer::sending(&offered), save_into(directory.clone()));
+            let mut link = Link::new(Peer::sending(&offered), save_into(directory.to_path_buf()));
             link.output(&Peer::sz_start());
             // Nothing is written while the list asks.
             assert_eq!(
@@ -1711,7 +1728,7 @@ mod tests {
         let mut peer = Peer::sending(&offered);
         // The line goes dead half way through the file.
         peer.cut_after = Some(40_000);
-        let mut link = Link::new(peer, save_into(directory.clone()));
+        let mut link = Link::new(peer, save_into(directory.to_path_buf()));
         link.output(&Peer::sz_start());
         assert!(link.driver.is_active());
         assert!(matches!(
@@ -1729,7 +1746,7 @@ mod tests {
                 ..
             }]
         ));
-        let left: Vec<_> = std::fs::read_dir(&directory).unwrap().flatten().collect();
+        let left: Vec<_> = std::fs::read_dir(&*directory).unwrap().flatten().collect();
         assert!(left.is_empty(), "nothing is left behind: {left:?}");
     }
 
@@ -1758,7 +1775,7 @@ mod tests {
             .map(|entry| entry.file_name())
             .collect();
         assert_eq!(saved, ["evil.txt"]);
-        let beside: Vec<_> = std::fs::read_dir(&root)
+        let beside: Vec<_> = std::fs::read_dir(&*root)
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name())

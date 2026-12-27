@@ -520,7 +520,7 @@ impl PaneAutomation {
     }
 
     /// Where the script is, dismissed or not, for the tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn script_status_for_test(&self) -> Option<ScriptStatus> {
         let run = self.script.as_ref()?;

@@ -6542,10 +6542,10 @@ dependencies = [
  "gpui",
  "image",
  "indexmap",
- "notify-rust",
  "raw-window-handle",
  "serde_json",
  "shellune-ai",
+ "shellune-app-model",
  "shellune-core",
  "shellune-desktop",
  "shellune-inband",
@@ -6571,6 +6571,25 @@ dependencies = [
  "shellune-core",
  "thiserror 2.0.21",
  "ureq",
+]
+
+[[package]]
+name = "shellune-app-model"
+version = "0.9.2"
+dependencies = [
+ "chrono",
+ "image",
+ "indexmap",
+ "notify-rust",
+ "serde_json",
+ "shellune-core",
+ "shellune-inband",
+ "shellune-ssh",
+ "shellune-storage",
+ "shellune-telnet",
+ "shellune-terminal",
+ "shellune-update",
+ "tokio",
 ]
 
 [[package]]

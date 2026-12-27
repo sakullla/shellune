@@ -262,7 +262,7 @@ impl Tab {
 
 /// The leaf an adopt overwrote, so a failed start can put that leaf back.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct HeldLeaf {
+pub struct HeldLeaf {
     pane: PaneId,
     session: Option<SessionId>,
     target: PaneTarget,
@@ -481,7 +481,7 @@ impl SessionLayout {
     }
 
     /// Split ratios of the active tab, outer splits first.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn active_ratios(&self) -> Vec<(SplitAxis, u16)> {
         let Some(tab) = self.active_tab() else {
@@ -519,7 +519,7 @@ impl SessionLayout {
     }
 
     /// Updates a tab's fallback automatic title when given a non-blank label.
-    pub(crate) fn set_tab_auto_title(&mut self, id: TabId, title: &str) {
+    pub fn set_tab_auto_title(&mut self, id: TabId, title: &str) {
         let trimmed = title.trim();
         if !trimmed.is_empty()
             && let Some(tab) = self.tab_mut(id)
@@ -637,11 +637,11 @@ impl SessionLayout {
     }
 
     /// Transfers rollback ownership to the launch that bound this leaf.
-    pub(super) fn take_adopted(&mut self) -> Option<HeldLeaf> {
+    pub fn take_adopted(&mut self) -> Option<HeldLeaf> {
         self.adopted.take()
     }
 
-    pub(super) fn revert_adopted(&mut self, session: SessionId, held: &HeldLeaf) -> bool {
+    pub fn revert_adopted(&mut self, session: SessionId, held: &HeldLeaf) -> bool {
         restore_held(&mut self.tabs, held, session)
     }
 
@@ -1267,7 +1267,7 @@ fn fallback_title_for_leaf(leaf: &Leaf, parent_title: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn collect_ratios(node: &Node, out: &mut Vec<(SplitAxis, u16)>) {
     if let Node::Split {
         axis,

@@ -53,7 +53,7 @@ pub struct DesktopNotifier;
 /// The desktop entry the freedesktop server matches a notification to
 /// (`packaging/linux/shellune.desktop`).
 #[cfg(all(unix, not(target_os = "macos")))]
-const DESKTOP_ENTRY: &str = crate::app::product::APP_ID;
+const DESKTOP_ENTRY: &str = crate::product::APP_ID;
 
 /// The bundle identifier notifications are sent as on macOS
 /// (`packaging/macos/make-app-bundle.py`).
@@ -64,13 +64,13 @@ impl Notifier for DesktopNotifier {
     #[cfg(all(unix, not(target_os = "macos")))]
     fn show(&self, notice: &SystemNotice, on_click: OnClick) -> Result<(), String> {
         let handle = notify_rust::Notification::new()
-            .appname(crate::app::product::NAME)
+            .appname(crate::product::NAME)
             .summary(&notice.title)
             // The body is markup on most servers; the text is the program's, so it
             // is escaped and shows exactly as written (R2).
             .body(&escape_markup(&notice.body))
             .hint(notify_rust::Hint::DesktopEntry(DESKTOP_ENTRY.to_owned()))
-            .action("default", crate::app::product::NAME)
+            .action("default", crate::product::NAME)
             .show()
             .map_err(|error| error.to_string())?;
         // The wait lasts until the notification is clicked or closed; it holds a
@@ -100,7 +100,7 @@ impl Notifier for DesktopNotifier {
         // what goes to the terminal, so the callback is not needed here.
         drop(on_click);
         notify_rust::Notification::new()
-            .appname(crate::app::product::NAME)
+            .appname(crate::product::NAME)
             .summary(&notice.title)
             .body(&notice.body)
             .show()
@@ -113,7 +113,7 @@ impl Notifier for DesktopNotifier {
         // Clicking a toast to reach the terminal is not in this round (R6).
         drop(on_click);
         notify_rust::Notification::new()
-            .appname(crate::app::product::NAME)
+            .appname(crate::product::NAME)
             .summary(&notice.title)
             .body(&notice.body)
             .show()

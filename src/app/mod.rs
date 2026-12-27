@@ -18,8 +18,6 @@
 
 /// Built-in AI assistant state: provider library, local history, and explicit context (R5, R6).
 pub mod ai;
-/// Login scripts and triggers inside one terminal pane (R3).
-pub mod automation;
 /// The batch task panel: its model, its preview and its run (R19, R21).
 pub mod batch;
 #[cfg(feature = "ui-capture")]
@@ -27,24 +25,16 @@ pub mod capture;
 #[cfg(any(test, feature = "ui-capture"))]
 pub mod catalog;
 pub mod components;
-pub mod copy;
 /// The RDP and VNC surfaces a desktop session draws (R18-R20, R23).
 pub mod desktop;
 /// The clipboard a remote desktop shares with this computer (R1-R4).
 pub mod desktop_clipboard;
 /// The system's file and folder chooser, behind a seam a test can answer (R8).
 pub mod file_prompt;
-pub mod files;
-pub mod forwarding;
-pub mod glyphs;
-pub mod hosts;
 /// Process-level multi-window coordinator (`AppHub`) and window geometry clamping (R5, R12).
 pub mod hub;
 pub mod icons;
-/// ZMODEM and trzsz transfers inside one terminal pane (R8).
-pub mod inband;
 pub mod keymap;
-pub mod layout;
 /// Shared Markdown renderer for AI replies and runbook notes (ADR-1).
 pub mod markdown;
 /// Local MCP Server controller and GPUI backend bridge (R1, R7, R8, R10, R11).
@@ -53,36 +43,19 @@ pub mod mcp;
 pub mod mcp_client;
 /// On-demand SSH remote monitoring state (R1, R2).
 pub mod monitor;
-pub mod monogram;
-pub mod nav;
 /// Runbook notes library and panel state (R2, R3, R4).
 pub mod notes;
-/// Desktop notifications for terminals in the background (R2).
-pub mod notify;
-pub mod os_icons;
 pub mod palette;
-/// Clickable file paths in terminal output (R6).
-pub mod path_open;
-pub mod product;
-/// The loopback bridge that carries a remote desktop through its proxy (R5).
-pub mod proxy_bridge;
-pub mod remote;
+/// The step from a decoded image preview to an image GPUI draws (R4).
+pub mod render_image;
 /// The serial sessions a saved device opens, and the port list behind them (R17, R21).
 pub mod scrollbar;
 pub mod serial;
-/// The local shell profiles configured in Settings (R6).
-pub mod shells;
 pub mod snippets;
-/// Telnet sessions a saved Telnet record opens, directly or through SSH jumps (R6).
-pub mod telnet;
 pub mod terminal;
 pub mod text_area;
 pub mod text_field;
 pub mod theme;
-pub mod transfers;
-/// Self-update: the stages of an update, its failures in words, and the seam the window
-/// calls the updater through (R2, R3).
-pub mod update;
 mod view;
 /// IDE-style unified workbench layout state (R2, R3).
 pub mod workbench;
@@ -93,6 +66,11 @@ mod tests;
 
 pub use hub::{AppHub, MIN_WINDOW_SIZE, gpui_window_bounds_to_saved};
 pub use keymap::TERMINAL_KEY_CONTEXT;
+// The logic that draws nothing has a crate of its own; its modules keep their paths here.
+pub use shellune_app_model::{
+    automation, copy, files, forwarding, glyphs, hosts, inband, layout, monogram, nav, notify,
+    os_icons, path_open, product, proxy_bridge, remote, shells, telnet, transfers, update,
+};
 pub use view::ShelluneView;
 
 use std::path::PathBuf;

@@ -28,7 +28,7 @@ pub(crate) const MAX_SIZE_WIDTH: f32 = 140.0;
 
 /// Which fixed-width column of the file list is being resized by drag (R4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResizableFileColumn {
+pub enum ResizableFileColumn {
     Permissions,
     Modified,
     Size,
@@ -36,10 +36,10 @@ pub(crate) enum ResizableFileColumn {
 
 /// Logical pixel widths of the resizable file list columns, persisted locally (R4).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FileColumnWidths {
-    pub(crate) permissions: f32,
-    pub(crate) modified: f32,
-    pub(crate) size: f32,
+pub struct FileColumnWidths {
+    pub permissions: f32,
+    pub modified: f32,
+    pub size: f32,
 }
 
 impl Default for FileColumnWidths {
@@ -55,7 +55,7 @@ impl Default for FileColumnWidths {
 impl FileColumnWidths {
     /// Clamps all column widths to safe, readable bounds.
     #[must_use]
-    pub(crate) fn clamped(self) -> Self {
+    pub fn clamped(self) -> Self {
         Self {
             permissions: clamp_finite(
                 self.permissions,
@@ -80,7 +80,7 @@ impl FileColumnWidths {
 
     /// Reads the current logical width of one resizable column.
     #[must_use]
-    pub(crate) const fn get(self, column: ResizableFileColumn) -> f32 {
+    pub const fn get(self, column: ResizableFileColumn) -> f32 {
         match column {
             ResizableFileColumn::Permissions => self.permissions,
             ResizableFileColumn::Modified => self.modified,
@@ -89,7 +89,7 @@ impl FileColumnWidths {
     }
 
     /// Sets one column's logical width, clamped to its valid range. Returns whether it changed.
-    pub(crate) fn set(&mut self, column: ResizableFileColumn, width: f32) -> bool {
+    pub fn set(&mut self, column: ResizableFileColumn, width: f32) -> bool {
         let next = match column {
             ResizableFileColumn::Permissions => clamp_finite(
                 width,
@@ -120,7 +120,7 @@ impl FileColumnWidths {
     }
 
     /// Resets one column back to its default width. Returns whether it changed.
-    pub(crate) fn reset(&mut self, column: ResizableFileColumn) -> bool {
+    pub fn reset(&mut self, column: ResizableFileColumn) -> bool {
         let default = match column {
             ResizableFileColumn::Permissions => DEFAULT_PERMISSIONS_WIDTH,
             ResizableFileColumn::Modified => DEFAULT_MODIFIED_WIDTH,
@@ -132,7 +132,7 @@ impl FileColumnWidths {
     /// Loads remembered column widths from `data_root/files-columns.json`, falling back
     /// to defaults when the file is missing or unreadable.
     #[must_use]
-    pub(crate) fn load_from(data_root: &Path) -> Self {
+    pub fn load_from(data_root: &Path) -> Self {
         let path = data_root.join(COLUMNS_FILE_NAME);
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
@@ -158,7 +158,7 @@ impl FileColumnWidths {
     }
 
     /// Atomically saves remembered column widths to `data_root/files-columns.json`.
-    pub(crate) fn save_to(&self, data_root: &Path) {
+    pub fn save_to(&self, data_root: &Path) {
         let clamped = self.clamped();
         let value = serde_json::json!({
             "permissions": clamped.permissions,

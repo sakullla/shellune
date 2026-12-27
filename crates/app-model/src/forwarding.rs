@@ -85,7 +85,7 @@ pub enum ForwardPhase {
 }
 
 impl ForwardPhase {
-    pub(crate) fn run(&self) -> Option<(SessionId, u64)> {
+    pub fn run(&self) -> Option<(SessionId, u64)> {
         Some((self.session()?, self.generation()?))
     }
 
@@ -190,7 +190,7 @@ pub enum ForwardStart {
 
 /// A session moving to another window carries its listeners, in-flight
 /// starts, diagnostics and traffic counters along with its event channel.
-pub(crate) struct MovingForwards {
+pub struct MovingForwards {
     link: ForwardLink,
     rows: Vec<ForwardRow>,
 }
@@ -310,7 +310,7 @@ impl ForwardCenter {
 
     /// A window cannot represent two active listeners for one saved rule,
     /// or a different route under the same ID. Check before detaching anything.
-    pub(crate) fn accepts(&self, source: &Self, session: SessionId) -> bool {
+    pub fn accepts(&self, source: &Self, session: SessionId) -> bool {
         source.active_on(session).iter().all(|rule| {
             self.book
                 .rule(rule.id())
@@ -321,7 +321,7 @@ impl ForwardCenter {
 
     /// Detaches a session's forwarding carrier without stopping active listeners,
     /// for cross-window tab transfer (R5).
-    pub(crate) fn take_session_carrier(&mut self, session: SessionId) -> Option<MovingForwards> {
+    pub fn take_session_carrier(&mut self, session: SessionId) -> Option<MovingForwards> {
         let link = self.carriers.remove(&session)?;
         let rows = self
             .active_on(session)
@@ -339,7 +339,7 @@ impl ForwardCenter {
         Some(MovingForwards { link, rows })
     }
 
-    pub(crate) fn insert_session_carrier(&mut self, session: SessionId, moving: MovingForwards) {
+    pub fn insert_session_carrier(&mut self, session: SessionId, moving: MovingForwards) {
         self.carriers.insert(session, moving.link);
         for row in moving.rows {
             let id = row.rule.id();
@@ -375,7 +375,7 @@ impl ForwardCenter {
 
     /// Rows in saved order, after the filter.
     #[must_use]
-    #[cfg(any(test, feature = "ui-capture"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rows(&self) -> Vec<ForwardRow> {
         self.book
             .rules()
@@ -880,7 +880,7 @@ impl ForwardCenter {
 
     /// Marks one saved rule as listening, for a test or a capture that cannot bind a
     /// socket.
-    #[cfg(any(test, feature = "ui-capture"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn note_listening_for_test(
         &mut self,
         id: ForwardId,
@@ -900,7 +900,7 @@ impl ForwardCenter {
     }
 
     /// Attaches a link whose commands the caller can read. Nothing is bound.
-    #[cfg(any(test, feature = "ui-capture"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn attach_observed_for_test(
         &mut self,
         session: SessionId,
@@ -911,13 +911,13 @@ impl ForwardCenter {
     }
 
     /// Whether the rule is in the listening phase.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_listening_for_test(&self, id: ForwardId) -> bool {
         matches!(self.phase.get(&id), Some(ForwardPhase::Listening { .. }))
     }
 
     /// Records live traffic stats for one listening rule, for tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn note_stats_for_test(
         &mut self,
         id: ForwardId,
@@ -968,7 +968,7 @@ impl Default for ForwardCenter {
     }
 }
 
-pub(super) fn endpoint(host: &str, port: &str, listen: bool) -> Result<Endpoint, String> {
+pub fn endpoint(host: &str, port: &str, listen: bool) -> Result<Endpoint, String> {
     let host = host.trim();
     let host = if host.is_empty() && listen {
         "127.0.0.1"

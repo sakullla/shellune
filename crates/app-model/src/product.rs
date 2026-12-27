@@ -18,6 +18,7 @@ pub const APP_ID: &str = "shellune";
 /// Cargo package (and therefore binary) name of the main application.
 ///
 /// Packaging, release notes and the identity checks in the delivery step read it
-/// from here instead of hard-coding the name again (R18).
+/// from here instead of hard-coding the name again (R18). It is written out: this
+/// crate's own `CARGO_PKG_NAME` is another name.
 #[allow(dead_code)]
-pub const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
+pub const PACKAGE_NAME: &str = "shellune";

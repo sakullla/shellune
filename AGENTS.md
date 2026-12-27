@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-Shellune is a Rust 2024 workspace. The desktop application starts in `src/main.rs`, and its GPUI views live in `src/app/`. Put shared domain types in `crates/core/` and terminal emulation or local shell handling in `crates/terminal/`. SSH and SFTP share `crates/ssh/`. RDP and VNC share `crates/desktop/`. Serial sessions, storage, sync, and updates each have their own crate under `crates/`.
+Shellune is a Rust 2024 workspace. The desktop application starts in `src/main.rs`, and its GPUI views live in `src/app/`. Application logic and copy that need no GPUI live in `crates/app-model/`, which `src/app/` re-exports. Put shared domain types in `crates/core/` and terminal emulation or local shell handling in `crates/terminal/`. SSH and SFTP share `crates/ssh/`. RDP and VNC share `crates/desktop/`. Serial sessions, storage, sync, and updates each have their own crate under `crates/`.
 
 Application icons live in `assets/icons/`. Platform installers and release tooling live in `packaging/`. See `vendor/README.md` for the patches carried by vendored dependencies.
 

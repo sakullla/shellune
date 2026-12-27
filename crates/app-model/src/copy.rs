@@ -7,7 +7,7 @@
 //! and renderable.
 //!
 //! The product name, pronunciation and the two taglines stay in
-//! [`crate::app::product`] because R18 fixes them independently of the UI
+//! [`crate::product`] because R18 fixes them independently of the UI
 //! language.
 
 use shellune_core::{SessionState, SnippetProblem, TabAccent, TransferState};

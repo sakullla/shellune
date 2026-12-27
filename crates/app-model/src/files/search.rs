@@ -6,7 +6,7 @@ use shellune_core::{BrowseFailure, BrowseResponse, DirEntry, SessionId, join_pat
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Phase {
+pub enum Phase {
     Confirm,
     Running,
     Complete,
@@ -16,12 +16,12 @@ pub(crate) enum Phase {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Hit {
+pub struct Hit {
     pub relative: String,
     entry: DirEntry,
 }
 
-pub(crate) struct FileSearch {
+pub struct FileSearch {
     pub root: String,
     pub query: String,
     pub phase: Phase,
@@ -34,7 +34,7 @@ pub(crate) struct FileSearch {
     pending: Option<(u64, String)>,
 }
 
-pub(super) struct Reveal {
+pub struct Reveal {
     request: u64,
     directory: String,
     entry: DirEntry,
@@ -169,11 +169,11 @@ impl SessionFiles {
 }
 
 impl FileViews {
-    pub(crate) fn search(&self, session: SessionId) -> Option<&FileSearch> {
+    pub fn search(&self, session: SessionId) -> Option<&FileSearch> {
         self.sessions.get(&session)?.search.as_ref()
     }
 
-    pub(crate) fn prepare_search(&mut self, session: SessionId) -> bool {
+    pub fn prepare_search(&mut self, session: SessionId) -> bool {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
@@ -187,7 +187,7 @@ impl FileViews {
         true
     }
 
-    pub(crate) fn start_search(&mut self, session: SessionId, name: &str) -> bool {
+    pub fn start_search(&mut self, session: SessionId, name: &str) -> bool {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
@@ -204,7 +204,7 @@ impl FileViews {
         files.advance_search()
     }
 
-    pub(crate) fn stop_search(&mut self, session: SessionId) {
+    pub fn stop_search(&mut self, session: SessionId) {
         if let Some(files) = self.sessions.get_mut(&session)
             && let Some(search) = &mut files.search
             && search.phase == Phase::Running
@@ -213,13 +213,13 @@ impl FileViews {
         }
     }
 
-    pub(crate) fn close_search(&mut self, session: SessionId) {
+    pub fn close_search(&mut self, session: SessionId) {
         if let Some(files) = self.sessions.get_mut(&session) {
             files.search = None;
         }
     }
 
-    pub(crate) fn move_search_cursor(&mut self, session: SessionId, down: bool) -> Option<usize> {
+    pub fn move_search_cursor(&mut self, session: SessionId, down: bool) -> Option<usize> {
         let search = self.sessions.get_mut(&session)?.search.as_mut()?;
         let end = search.matches.len().checked_sub(1)?;
         let index = match (search.cursor, down) {
@@ -232,7 +232,7 @@ impl FileViews {
         Some(index)
     }
 
-    pub(crate) fn locate_hit(&mut self, session: SessionId, index: usize) -> bool {
+    pub fn locate_hit(&mut self, session: SessionId, index: usize) -> bool {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
@@ -265,7 +265,7 @@ impl FileViews {
 
     /// A target that disappeared after the search must not silently select a
     /// similarly named entry. The view scrolls or reports this once per click.
-    pub(crate) fn take_reveals(&mut self) -> Vec<(SessionId, String, bool)> {
+    pub fn take_reveals(&mut self) -> Vec<(SessionId, String, bool)> {
         self.sessions
             .iter_mut()
             .filter_map(|(&id, files)| {

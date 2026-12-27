@@ -186,7 +186,7 @@ impl TransferSummary {
 }
 
 /// Live transfer channel and tasks detached from one window for cross-window tab transfer (R5).
-pub(crate) struct DetachedSessionTransfers {
+pub struct DetachedSessionTransfers {
     channel: Option<Box<dyn TransferChannel>>,
     inband: Option<Box<dyn TransferChannel>>,
     settling: Option<Box<dyn TransferChannel>>,
@@ -258,7 +258,7 @@ impl TransferViews {
 
     /// Detaches one session's live transfer channel and tasks without cancelling them,
     /// for cross-window tab transfer (R5).
-    pub(crate) fn take_session(&mut self, session: SessionId) -> Option<DetachedSessionTransfers> {
+    pub fn take_session(&mut self, session: SessionId) -> Option<DetachedSessionTransfers> {
         let channel = self.channels.remove(&session);
         let inband = self.inband.remove(&session);
         let settling = self.settling.remove(&session);
@@ -292,11 +292,7 @@ impl TransferViews {
     }
 
     /// Re-attaches a session's live transfer channel and tasks transferred from another window (R5).
-    pub(crate) fn insert_session(
-        &mut self,
-        session: SessionId,
-        detached: DetachedSessionTransfers,
-    ) {
+    pub fn insert_session(&mut self, session: SessionId, detached: DetachedSessionTransfers) {
         if let Some(channel) = detached.channel {
             self.channels.insert(session, channel);
         }
@@ -377,7 +373,7 @@ impl TransferViews {
     }
 
     /// Tasks whose target exists and that wait for the user's decision.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn awaiting_overwrite(&self) -> Vec<&Transfer> {
         self.queue.awaiting_overwrite()
@@ -454,7 +450,7 @@ impl TransferViews {
     ///
     /// Returns [`TransferProblem`] when there is no file name, no directory or no
     /// connection; in each case no task exists afterwards.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upload(
         &mut self,
         session: SessionId,
@@ -944,7 +940,7 @@ impl TransferViews {
     /// No connection is asked and no byte is written: the task, its progress and its
     /// failure are applied to the queue exactly as a worker's events would be, so the row
     /// a shot shows is the row this build draws from real state (R2).
-    #[cfg(feature = "ui-capture")]
+    #[cfg(feature = "test-support")]
     pub fn seed_for_capture(
         &mut self,
         task: Transfer,
@@ -976,7 +972,7 @@ impl TransferViews {
     /// The two reports are divided by the same sampler the window uses, at the interval
     /// the measurement needs; the row a shot draws is therefore the row this build would
     /// draw from a worker that kept reporting (R2, R6).
-    #[cfg(feature = "ui-capture")]
+    #[cfg(feature = "test-support")]
     pub fn seed_history_for_capture(&mut self, session: SessionId, conflict: bool) {
         for i in 0..24 {
             let task = Transfer::queued(
@@ -1009,7 +1005,7 @@ impl TransferViews {
         }
     }
 
-    #[cfg(feature = "ui-capture")]
+    #[cfg(feature = "test-support")]
     pub fn seed_measured_for_capture(
         &mut self,
         task: Transfer,
@@ -1051,7 +1047,7 @@ impl TransferViews {
     ///
     /// The window samples on its own frame timer; a test cannot wait for one, so it
     /// states the moments instead. Nothing else about the measurement changes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn sample_at_for_test(&mut self, now: Instant) {
         self.sample(now);
     }
@@ -1237,7 +1233,7 @@ pub(crate) const TRANSFER_TOP_FOLLOW_EPSILON_PX: f32 = 4.0;
 
 /// Returns `true` when a vertical scroll handle's `y` offset is at the top of the list.
 #[must_use]
-pub(crate) fn is_scroll_at_top(offset_y: f32) -> bool {
+pub fn is_scroll_at_top(offset_y: f32) -> bool {
     offset_y >= -TRANSFER_TOP_FOLLOW_EPSILON_PX
 }
 
@@ -1247,7 +1243,7 @@ pub(crate) fn is_scroll_at_top(offset_y: f32) -> bool {
 /// - If the user had scrolled down to browse history, preserves their reading position by
 ///   shifting downward by the height growth `(new_max_y - old_max_y)` rather than jumping to top.
 #[must_use]
-pub(crate) fn next_scroll_offset_after_prepend(
+pub fn next_scroll_offset_after_prepend(
     current_offset_y: f32,
     old_max_y: f32,
     new_max_y: f32,

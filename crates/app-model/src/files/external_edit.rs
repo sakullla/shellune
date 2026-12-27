@@ -11,11 +11,11 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 /// Polling cadence for active SFTP external-edit temp files (R3).
-pub(crate) const EXTERNAL_EDIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub const EXTERNAL_EDIT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Synchronization mode of an active SFTP external-edit session (R3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ExternalEditSyncMode {
+pub enum ExternalEditSyncMode {
     /// Automatically upload whenever the local temp file's SHA-256 content fingerprint changes.
     #[default]
     Auto,
@@ -30,7 +30,7 @@ pub(crate) enum ExternalEditSyncMode {
 /// Captures `(len, mtime)` on all platforms plus `(ino, ctime, ctime_nsec)` on Unix so
 /// same-second atomic rename saves with identical byte length are still noticed and hashed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileStamp {
+pub struct FileStamp {
     pub(crate) len: u64,
     pub(crate) modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -62,7 +62,7 @@ impl FileStamp {
     /// Reads the current filesystem stamp of `path`, or `None` if temporarily absent
     /// (for example mid-atomic-rename by an external editor).
     #[must_use]
-    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+    pub fn from_path(path: &Path) -> Option<Self> {
         std::fs::metadata(path)
             .ok()
             .map(|m| Self::from_metadata(&m))
@@ -71,7 +71,7 @@ impl FileStamp {
 
 /// Result of inspecting an active external-edit local temp file on one poll tick (R3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LocalPollOutcome {
+pub enum LocalPollOutcome {
     /// File is temporarily absent (e.g., mid-atomic-rename) or unreadable; wait for next tick.
     MissingOrUnreadable,
     /// Metadata stamp matches the last observation; no disk read needed.
@@ -88,7 +88,7 @@ pub(crate) enum LocalPollOutcome {
 /// recorded yet), ensuring idle files cost one `stat()` per 500 ms and no-op saves
 /// (same SHA-256) never trigger an upload.
 #[must_use]
-pub(crate) fn poll_local_file(
+pub fn poll_local_file(
     path: &Path,
     last_observed_stamp: Option<FileStamp>,
     baseline_sha256: [u8; 32],
@@ -110,7 +110,7 @@ pub(crate) fn poll_local_file(
 }
 
 /// Computes the FIPS 180-4 SHA-256 digest of a file on disk using streaming 64 KiB reads.
-pub(crate) fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
+pub fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256State::new();
     let mut buf = [0u8; 64 * 1024];
@@ -126,7 +126,7 @@ pub(crate) fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
 
 /// Computes the FIPS 180-4 SHA-256 digest of an in-memory byte slice.
 #[must_use]
-pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256State::new();
     hasher.update(data);
     hasher.finalize()

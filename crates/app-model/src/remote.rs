@@ -27,7 +27,7 @@ use shellune_ssh::{
 };
 use shellune_storage::{HostKey, HostTrust, TrustEntry, TrustError};
 
-use crate::app::copy::Strings;
+use crate::copy::Strings;
 
 /// Which authentication method the form is set to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,13 +68,13 @@ impl MethodChoice {
     #[must_use]
     pub fn label(self, strings: &Strings) -> &'static str {
         match self {
-            Self::Auto => crate::app::copy::ux().auth_auto,
+            Self::Auto => crate::copy::ux().auth_auto,
             Self::Password => strings.auth_password,
             Self::KeyFile => strings.auth_key,
             Self::EncryptedKeyFile => strings.auth_key_passphrase,
             Self::Agent => strings.auth_agent,
             Self::ManagedKey => {
-                crate::app::copy::security_for(crate::app::copy::Locale::current()).method_label
+                crate::copy::security_for(crate::copy::Locale::current()).method_label
             }
         }
     }
@@ -83,13 +83,13 @@ impl MethodChoice {
     #[must_use]
     pub fn hint(self, strings: &Strings) -> &'static str {
         match self {
-            Self::Auto => crate::app::copy::ux().auth_auto_hint,
+            Self::Auto => crate::copy::ux().auth_auto_hint,
             Self::Password => strings.auth_password_hint,
             Self::KeyFile => strings.auth_key_hint,
             Self::EncryptedKeyFile => strings.auth_key_passphrase_hint,
             Self::Agent => strings.auth_agent_hint,
             Self::ManagedKey => {
-                crate::app::copy::security_for(crate::app::copy::Locale::current()).method_hint
+                crate::copy::security_for(crate::copy::Locale::current()).method_hint
             }
         }
     }
@@ -236,8 +236,8 @@ impl FailurePhase {
 
     /// The card's title for this side, in the window's language.
     #[must_use]
-    pub fn title(self, locale: crate::app::copy::Locale) -> &'static str {
-        let strings = crate::app::copy::proxy_for(locale);
+    pub fn title(self, locale: crate::copy::Locale) -> &'static str {
+        let strings = crate::copy::proxy_for(locale);
         match self {
             Self::Proxy => strings.phase_proxy,
             Self::ProxyAuth => strings.phase_proxy_auth,
@@ -833,11 +833,9 @@ impl RemotePanel {
             MethodChoice::ManagedKey => match self.managed_key.take() {
                 Some(private_key) => AuthMethod::managed_key(private_key),
                 None => {
-                    return Err(
-                        crate::app::copy::security_for(crate::app::copy::Locale::current())
-                            .managed_missing
-                            .to_owned(),
-                    );
+                    return Err(crate::copy::security_for(crate::copy::Locale::current())
+                        .managed_missing
+                        .to_owned());
                 }
             },
         };
@@ -1553,7 +1551,7 @@ impl AttemptLink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::copy::{CHINESE, ENGLISH};
+    use crate::copy::{CHINESE, ENGLISH};
     use shellune_ssh::PresentedKey;
 
     fn prompt() -> HostKeyPrompt {
@@ -1600,7 +1598,7 @@ mod tests {
         // crate's English label.
         assert_eq!(
             MethodChoice::ManagedKey.label(&ENGLISH),
-            crate::app::copy::ENGLISH_SECURITY.method_label
+            crate::copy::ENGLISH_SECURITY.method_label
         );
     }
 

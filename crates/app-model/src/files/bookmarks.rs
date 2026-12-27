@@ -19,7 +19,7 @@ pub(super) struct ConnectionBookmarks {
 }
 
 impl ConnectionBookmarks {
-    pub(super) fn cancel(&mut self, source: FileSource) {
+    pub fn cancel(&mut self, source: FileSource) {
         if self
             .pending
             .remove(&source)
@@ -29,7 +29,7 @@ impl ConnectionBookmarks {
         }
     }
 
-    pub(super) fn cancel_all(&mut self) {
+    pub fn cancel_all(&mut self) {
         self.pending.clear();
         self.deferred.clear();
         self.errors.clear();
@@ -39,30 +39,21 @@ impl ConnectionBookmarks {
 impl FileViews {
     /// Only a saved SSH configuration at the time of login may supply a
     /// persistent remote key. Saving a quick connection later does not qualify.
-    pub(crate) fn bind_bookmark_host(
-        &mut self,
-        session: SessionId,
-        host: &shellune_core::HostConfig,
-    ) {
+    pub fn bind_bookmark_host(&mut self, session: SessionId, host: &shellune_core::HostConfig) {
         if let Some(files) = self.sessions.get_mut(&session) {
             files.bookmarks.location = Some(Location::ssh(host));
         }
     }
 
-    pub(crate) fn bookmark_host(&self, session: SessionId) -> Option<&Location> {
+    pub fn bookmark_host(&self, session: SessionId) -> Option<&Location> {
         self.sessions.get(&session)?.bookmarks.location.as_ref()
     }
 
-    pub(crate) fn temporary_bookmarks(&mut self, session: SessionId) -> Option<&mut Vec<Bookmark>> {
+    pub fn temporary_bookmarks(&mut self, session: SessionId) -> Option<&mut Vec<Bookmark>> {
         Some(&mut self.sessions.get_mut(&session)?.bookmarks.temporary)
     }
 
-    pub(crate) fn open_bookmark(
-        &mut self,
-        session: SessionId,
-        source: FileSource,
-        path: String,
-    ) -> bool {
+    pub fn open_bookmark(&mut self, session: SessionId, source: FileSource, path: String) -> bool {
         let Some(files) = self.sessions.get_mut(&session) else {
             return false;
         };
@@ -75,7 +66,7 @@ impl FileViews {
 
     /// The visible directory and its entries must stay bound to a newly
     /// opened action, even when the user has already requested a bookmark.
-    pub(crate) fn cancel_bookmark(&mut self, session: SessionId, source: FileSource) {
+    pub fn cancel_bookmark(&mut self, session: SessionId, source: FileSource) {
         if let Some(files) = self.sessions.get_mut(&session) {
             files.bookmarks.cancel(source);
         }
@@ -83,7 +74,7 @@ impl FileViews {
 
     /// A completed transfer is not a user navigation. Coalesce refreshes
     /// until we know which directory the panel will actually display.
-    pub(crate) fn refresh_after_write(&mut self, session: SessionId, source: FileSource) {
+    pub fn refresh_after_write(&mut self, session: SessionId, source: FileSource) {
         if let Some(files) = self.sessions.get_mut(&session)
             && (files.bookmarks.pending.contains_key(&source)
                 || files.bookmarks.deferred.contains(&source))
@@ -94,7 +85,7 @@ impl FileViews {
         }
     }
 
-    pub(crate) fn take_bookmark_errors(&mut self) -> Vec<(FileSource, BrowseFailure)> {
+    pub fn take_bookmark_errors(&mut self) -> Vec<(FileSource, BrowseFailure)> {
         self.sessions
             .values_mut()
             .flat_map(|files| files.bookmarks.errors.drain(..))

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use shellune_core::{LocalShell, LocalShellKind, ShellEnvVar};
 
-use crate::app::copy::{self, Locale};
+use crate::copy::{self, Locale};
 
 /// The fields of the profile form, as typed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
