@@ -1,6 +1,21 @@
 # 界面简洁化：改动前后截图
 
-## before
+目录名沿用开工时的编号，改动随 0.10.0 发布。
+
+## 代表页面
+
+英文、默认浅色、1120×720。改动前为 `314f4030`，改动后为 `4fb00c9d`。
+
+| 页面 | 改动前 | 改动后 |
+| --- | --- | --- |
+| 主机 | ![改动前](before/home-hosts.webp) | ![改动后](after/home-hosts.webp) |
+| 终端分屏与底栏 | ![改动前](before/terminal-split.webp) | ![改动后](after/terminal-split.webp) |
+| 文件面板 | ![改动前](before/files-dual.webp) | ![改动后](after/files-dual.webp) |
+| 隧道抽屉 | ![改动前](before/forwards-list.webp) | ![改动后](after/forwards-list.webp) |
+| 监控侧栏 | ![改动前](before/monitor-side.webp) | ![改动后](after/monitor-side.webp) |
+| 设置 | ![改动前](before/settings.webp) | ![改动后](after/settings.webp) |
+
+## 改动前的完整基线
 
 基线提交 `314f4030`（0.9.2）的界面，在任何代码改动之前拍摄。共 400 张：50 个场景 ×
 深浅主题 × 中英文 × 1120×720 与 720×480，按 `<尺寸>-<语言>` 分目录。四轮均为
