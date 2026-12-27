@@ -201,7 +201,9 @@ impl ShelluneView {
         self.home_menu = None;
         self.session_menu = None;
         self.session_more = None;
-        self.files_menu = None;
+        if self.files_menu.is_some() {
+            self.leave_files_menu(window, cx);
+        }
         self.settle_pending_tool_focus(window, cx);
         self.palette_search_ready = self
             .active
@@ -372,6 +374,9 @@ impl ShelluneView {
     /// A page-level focus does not replace a field noted on the previous frame. The
     /// click that opens the overlay may already have blurred that field.
     pub(super) fn remember_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files_menu.is_some() {
+            self.leave_files_menu(window, cx);
+        }
         let current = window.focused(cx);
         if let Some(handle) = current.as_ref()
             && !self.is_page_focus(handle)

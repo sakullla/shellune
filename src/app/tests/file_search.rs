@@ -1626,6 +1626,9 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     cx: &mut TestAppContext,
 ) {
     let (view, cx) = remote_view(cx);
+    // As the application starts: Escape and the shortcuts are actions, answered before
+    // any key listener.
+    cx.update(|_, app| app.bind_keys(key_bindings(Platform::current())));
     let id = live_remote(cx, &view);
     let remote = open_files(cx, &view, id);
     let header = bounds_of(cx, "files.header");
@@ -1757,6 +1760,7 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
         }
     }
 
+    every_way_out_of_a_file_menu_says_where_the_keyboard_goes(cx, &view, id, &remote);
     the_list_keeps_the_keyboard_when_the_control_that_had_it_goes(cx, &view, id, &remote);
 }
 
@@ -1926,29 +1930,335 @@ fn the_list_keeps_the_keyboard_when_the_control_that_had_it_goes(
     redraw(cx);
     assert!(cx.debug_bounds("files.more").is_some());
 
-    // The connection takes the whole view with it, from the dock and from the drawer.
+    // The file channel goes while the session lives on: its shell gets nothing.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.simulate_files_disconnect_for_test(id, cx)
+        })
+    });
+    redraw(cx);
+    assert!(cx.debug_bounds("files.panel").is_none());
+    for key in ["up", "tab", "f2", "enter"] {
+        press_key(cx, key);
+    }
+    assert_eq!(sent_bytes(&pane, cx), sent, "the file channel closed");
+
     for drawer in [false, true] {
-        if drawer {
-            open_files(cx, view, id);
-            click(cx, "files.dock.toggle");
-            redraw(cx);
-            assert!(cx.debug_bounds("drawer.files.body").is_some());
-            on_a_command(cx);
+        for automatic in [false, true] {
+            a_lost_connection_leaves_the_keyboard_a_way_back(cx, view, id, drawer, automatic);
         }
+    }
+}
+
+/// Closes the menus of the file view every way there is, and runs every line of them:
+/// the keyboard ends on the list, or on what the line opened, and never in the shell.
+fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    remote: &FileAnswers,
+) {
+    const LIST: Option<FilesStop> = Some(FilesStop::Body);
+    const FIELD: Option<FilesStop> = Some(FilesStop::QuestionLocal);
+    let pane = cx.update(|_, app| view.read(app).pane_of(id).expect("a terminal").clone());
+    let stop = |cx: &mut VisualTestContext| files_stop(cx, view).map(|(_, stop)| stop);
+    let read_again = |cx: &mut VisualTestContext| {
         cx.update(|_, app| {
             view.update(app, |view, cx| {
-                view.simulate_files_disconnect_for_test(id, cx)
+                view.files_list_at_for_test(id, FileSource::Remote, "/home/deploy", cx)
             })
         });
+        let entries = [("docs", Directory), ("notes.txt", File)];
+        remote.reply(requested(remote, "/home/deploy"), "/home/deploy", &entries);
+        pump_files(cx, view);
         redraw(cx);
-        assert!(cx.debug_bounds("files.panel").is_none());
-        for key in ["up", "tab", "f2", "enter"] {
-            press_key(cx, key);
+    };
+    let open = |cx: &mut VisualTestContext, from: &'static str| {
+        click(cx, "files.row.1");
+        if from == "files.more" {
+            click(cx, from);
+        } else {
+            right_click(cx, from);
         }
-        assert_eq!(
-            sent_bytes(&pane, cx),
-            sent,
-            "disconnected, drawer: {drawer}"
-        );
+        redraw(cx);
+        assert!(cx.debug_bounds("files.menu").is_some(), "{from}");
+    };
+    read_again(cx);
+
+    for from in ["files.row.0", "files.row.1", "files.list", "files.more"] {
+        for way in ["Escape", "a press outside", "the palette", "the tab list"] {
+            let sent = sent_bytes(&pane, cx);
+            open(cx, from);
+            match way {
+                "Escape" => {}
+                "a press outside" => {
+                    cx.simulate_click(point(px(5.0), px(400.0)), Modifiers::default())
+                }
+                "the palette" => cx.update(|window, app| {
+                    view.update(app, |view, cx| view.toggle_palette(window, cx))
+                }),
+                _ => cx.update(|window, app| {
+                    view.update(app, |view, cx| view.toggle_tab_list(window, cx))
+                }),
+            }
+            redraw(cx);
+            if way != "a press outside" {
+                press_key(cx, "escape");
+            }
+            redraw(cx);
+            assert!(cx.debug_bounds("files.menu").is_none(), "{from}, {way}");
+            assert_eq!(stop(cx), LIST, "{from}, {way}");
+            press_key(cx, "up");
+            press_key(cx, "enter");
+            assert_eq!(sent_bytes(&pane, cx), sent, "{from}, {way}");
+            read_again(cx);
+        }
     }
+
+    // What each line leaves the keyboard on. `None` is a layer of its own.
+    let run = |cx: &mut VisualTestContext,
+               from: &'static str,
+               line: &'static str,
+               lands: Option<FilesStop>| {
+        let sent = sent_bytes(&pane, cx);
+        open(cx, from);
+        click(cx, line);
+        redraw(cx);
+        assert_eq!(stop(cx), lands, "{from}, {line}");
+        // These two type into the shell on purpose; the keyboard still stays.
+        let typed = sent_bytes(&pane, cx);
+        let types = line.ends_with("_terminal");
+        assert_eq!(typed != sent, types, "{from}, {line}");
+        press_key(cx, "up");
+        press_key(cx, "down");
+        assert_eq!(sent_bytes(&pane, cx), typed, "{from}, {line}");
+        if lands != LIST {
+            press_key(cx, "escape");
+            redraw(cx);
+            assert_eq!(stop(cx), LIST, "{from}, {line}, then Escape");
+            assert_eq!(sent_bytes(&pane, cx), typed, "{from}, {line}, then Escape");
+        }
+        read_again(cx);
+    };
+    let delete = Some(FilesStop::QuestionCancel);
+    let search = Some(FilesStop::Filter);
+    for (from, lines) in [
+        (
+            "files.row.0",
+            &[
+                ("files.menu.open", LIST),
+                ("files.menu.to_local", LIST),
+                ("files.menu.download", FIELD),
+                ("files.menu.cd_terminal", LIST),
+                ("files.menu.send_path_terminal", LIST),
+                ("files.menu.rename", FIELD),
+                ("files.menu.chmod", FIELD),
+                ("files.menu.copy_path", LIST),
+                ("files.menu.delete", delete),
+            ][..],
+        ),
+        (
+            "files.row.1",
+            &[
+                ("files.menu.view", LIST),
+                ("files.menu.edit_external", LIST),
+                ("files.menu.to_local", LIST),
+                ("files.menu.download", FIELD),
+                ("files.menu.send_path_terminal", LIST),
+            ],
+        ),
+        (
+            "files.list",
+            &[
+                ("files.menu.new_file", FIELD),
+                ("files.menu.new", FIELD),
+                ("files.menu.upload", FIELD),
+                ("files.menu.goto", FIELD),
+                ("files.menu.bookmarks", None),
+                ("files.menu.search", search),
+                ("files.menu.hidden", LIST),
+                ("files.menu.mark_all", LIST),
+                ("files.menu.refresh", LIST),
+                ("files.menu.copy_path", LIST),
+                ("files.menu.cd_terminal", LIST),
+                ("files.menu.send_path_terminal", LIST),
+            ],
+        ),
+        (
+            "files.more",
+            &[
+                ("files.menu.new_file", FIELD),
+                ("files.menu.goto", FIELD),
+                ("files.menu.bookmarks", None),
+                ("files.menu.search", search),
+                ("files.menu.hidden", LIST),
+                ("files.menu.mark_all", LIST),
+                ("files.menu.focus", LIST),
+                ("files.menu.focus", LIST),
+            ],
+        ),
+    ] {
+        for (line, lands) in lines {
+            run(cx, from, line, *lands);
+        }
+    }
+
+    // Attaching a file opens the assistant, which takes the keys with it.
+    let sent = sent_bytes(&pane, cx);
+    let wide = cx.update(|window, _| window.viewport_size());
+    cx.simulate_resize(size(px(1120.0), px(720.0)));
+    open(cx, "files.row.1");
+    click(cx, "files.menu.attach_ai");
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.composer.focused").is_some());
+    press_key(cx, "up");
+    press_key(cx, "enter");
+    assert_eq!(sent_bytes(&pane, cx), sent, "attached to the assistant");
+
+    // Taking turns with the assistant leaves the command row the least room, so "⋯"
+    // carries the panel's own controls. The tool in front hides the list, not its keys.
+    let take_turns = |cx: &mut VisualTestContext| {
+        click(cx, "files.row.1");
+        while cx.debug_bounds("right_dock.tab.files").is_none() {
+            click(cx, "right_dock.layout.toggle");
+            redraw(cx);
+        }
+        click(cx, "right_dock.tab.files");
+        redraw(cx);
+    };
+    take_turns(cx);
+    click(cx, "files.row.1");
+    click(cx, "right_dock.tab.ai");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.panel").is_none());
+    press_key(cx, "up");
+    press_key(cx, "enter");
+    assert_eq!(sent_bytes(&pane, cx), sent, "the assistant came in front");
+    click(cx, "right_dock.tab.files");
+    redraw(cx);
+    run(cx, "files.more", "files.menu.dock_layout", LIST);
+    take_turns(cx);
+    run(cx, "files.more", "files.menu.dual", LIST);
+    run(cx, "files.more", "files.menu.single", LIST);
+    run(cx, "files.more", "files.menu.dock", LIST);
+    assert!(cx.debug_bounds("drawer.files.body").is_some());
+    click(cx, "files.dock.toggle");
+    redraw(cx);
+    take_turns(cx);
+    // Closing the panel is the one line that asks for the terminal.
+    open(cx, "files.more");
+    click(cx, "files.menu.close");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.panel").is_none());
+    assert!(cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)));
+    assert_eq!(sent_bytes(&pane, cx), sent, "closed");
+    cx.update(|_, app| view.update(app, |view, cx| view.toggle_ai_side_panel(cx)));
+    redraw(cx);
+    assert!(cx.debug_bounds("ai.side_panel").is_none());
+    click(cx, "session.files");
+    read_again(cx);
+    cx.simulate_resize(wide);
+    redraw(cx);
+}
+
+/// The connection is lost while the keyboard is on the file list. An ended terminal
+/// takes it, so Enter and Tab reach the way back; one that reconnects by itself does not,
+/// so nothing is typed into the shell it comes back with. Ends connected.
+fn a_lost_connection_leaves_the_keyboard_a_way_back(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    drawer: bool,
+    automatic: bool,
+) {
+    let why = format!("drawer: {drawer}, automatic: {automatic}");
+    let on_terminal = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            let pane = view.read(app).pane_of(id).cloned();
+            pane.is_some_and(|pane| pane.read(app).focus_handle().is_focused(window))
+        })
+    };
+    let come_back = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.script_remote_attempt(vec![shellune_ssh::RemoteEvent::Connected], cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, app| view.update(app, |view, cx| view.pump_remote_once(cx)));
+        cx.run_until_parked();
+        redraw(cx);
+        cx.update(|_, app| view.read(app).pane_of(id).expect("a new terminal").clone())
+    };
+    let set_automatic = |cx: &mut VisualTestContext, enabled: bool| {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                let config = shellune_core::AutoReconnectConfig {
+                    enabled,
+                    max_attempts: 4,
+                    initial_delay_secs: 3,
+                    max_delay_secs: 30,
+                };
+                view.set_auto_reconnect_for_test(config, cx);
+            })
+        });
+    };
+    let lose = |cx: &mut VisualTestContext| {
+        if cx.debug_bounds("drawer.close").is_some() {
+            click(cx, "drawer.close");
+            redraw(cx);
+        }
+        open_files(cx, view, id);
+        if drawer != cx.debug_bounds("drawer.files.body").is_some() {
+            click(cx, "files.dock.toggle");
+            redraw(cx);
+        }
+        click(cx, "files.row.1");
+        press_key(cx, "tab");
+        lose_pane_with(view, cx, id, "connection reset");
+        redraw(cx);
+        assert!(cx.debug_bounds("files.panel").is_none(), "{why}");
+    };
+    set_automatic(cx, automatic);
+    lose(cx);
+    if automatic {
+        assert!(cx.debug_bounds("terminal.auto_reconnect").is_some());
+        assert!(cx.debug_bounds("terminal.failure.enter").is_none());
+        assert!(!on_terminal(cx), "{why}");
+        press_key(cx, "enter");
+        assert!(cx.debug_bounds("terminal.auto_reconnect").is_some());
+        for _ in 0..4 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        let pane = come_back(cx);
+        assert!(!on_terminal(cx), "{why}");
+        let sent = sent_bytes(&pane, cx);
+        press_key(cx, "up");
+        press_key(cx, "enter");
+        assert_eq!(sent_bytes(&pane, cx), sent, "{why}");
+
+        // Giving the automatic reconnect up leaves an ended terminal like any other.
+        lose(cx);
+        assert!(!on_terminal(cx), "{why}");
+        cx.update(|_, app| {
+            view.update(app, |view, cx| view.cancel_auto_reconnect_for_test(id, cx))
+        });
+        redraw(cx);
+        redraw(cx);
+    }
+    assert!(on_terminal(cx), "{why}");
+    assert!(cx.debug_bounds("terminal.failure.enter").is_some(), "{why}");
+    press_key(cx, "tab");
+    assert!(!on_terminal(cx), "Tab goes to the banner, {why}");
+    press_key(cx, "shift-tab");
+    assert!(on_terminal(cx), "{why}");
+    press_key(cx, "enter");
+    assert!(
+        cx.debug_bounds("terminal.failure").is_none(),
+        "Enter reconnects, {why}"
+    );
+    come_back(cx);
+    set_automatic(cx, false);
 }

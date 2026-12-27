@@ -190,7 +190,7 @@ impl ShelluneView {
     }
 
     /// Gives the keyboard to the terminal under the banner of session `id`.
-    fn banner_focus_terminal(
+    pub(super) fn banner_focus_terminal(
         &mut self,
         id: SessionId,
         window: &mut Window,
@@ -666,8 +666,10 @@ impl ShelluneView {
                 // Enter in the terminal below does the same (see `banner_offers_reconnect`):
                 // the keycap says so inside the button where there is room for it
                 // (ADR-8). A desktop or serial session reads its keys elsewhere, so it
-                // is not promised there.
+                // is not promised there, nor while an automatic reconnect keeps the
+                // keyboard out of the terminal.
                 let enter_reconnects = self.pane_for(id).is_some()
+                    && !self.auto_reconnects.contains_key(&id)
                     && !self.workspace.session(id).is_some_and(|session| {
                         matches!(session.kind(), SessionKind::Serial { .. })
                     });

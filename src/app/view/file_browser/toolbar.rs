@@ -95,6 +95,11 @@ pub(in crate::app::view) struct BarState {
     column: Cell<Option<(SessionId, FileSource)>>,
     /// The column whose control, menu or question has the keyboard, as of the last frame.
     held: Option<(SessionId, FileSource)>,
+    /// The handle `held` was read from.
+    held_by: Option<FocusHandle>,
+    /// The session whose lost connection took the file view, while an automatic
+    /// reconnect keeps the keyboard out of its terminal.
+    pub(in crate::app::view) parked: Option<SessionId>,
     /// The session whose files were drawn last.
     drawn: Cell<Option<SessionId>>,
     /// Where the "⋯" button was drawn, so the keyboard opens its menu in the same place.
@@ -111,6 +116,8 @@ impl BarState {
             fit: Cell::default(),
             column: Cell::default(),
             held: None,
+            held_by: None,
+            parked: None,
             drawn: Cell::default(),
             more_at: Rc::default(),
         }
@@ -167,12 +174,11 @@ impl ShelluneView {
     /// filtered away, a folder read again, a button that no longer applies. By the time
     /// the window reports the loss, nothing says where the keyboard was.
     pub(in crate::app::view) fn files_note_keyboard(&mut self, window: &Window, cx: &gpui::App) {
-        // A closed menu or question takes its focus handle with it; the note stays.
         let Some(focused) = window.focused(cx) else {
             return;
         };
         // Read from the last frame: the session may have lost its files since.
-        self.files_bar.held = self.files_bar.drawn.get().and_then(|id| {
+        let held = self.files_bar.drawn.get().and_then(|id| {
             if let Some(menu) = &self.files_menu
                 && menu.focus == focused
             {
@@ -193,6 +199,12 @@ impl ShelluneView {
                 || bar.contains(&&focused);
             held.then(|| (id, column.unwrap_or_else(|| self.files_active_column(id))))
         });
+        // A menu that just closed still has the focus here and is no longer in the view,
+        // so what was noted of the same handle stays.
+        if held.is_some() || self.files_bar.held_by.as_ref() != Some(&focused) {
+            self.files_bar.held = held;
+            self.files_bar.held_by = held.map(|_| focused);
+        }
     }
 
     /// Keeps the keyboard in the file view when the control that had it is gone, and
@@ -216,19 +228,56 @@ impl ShelluneView {
                 .map(|source| self.files_panel_focus(source))
                 .find(|panel| container.contains(panel, window))
                 .unwrap_or(container)
+        } else if self.files.is_open(id) && self.shows_terminal(self.workspace.destination()) {
+            // Another tool of the dock is in front of the view.
+            &self.root_focus
         } else if self.files.can_browse(id) {
             // The view was closed or left, so the page decides.
             return false;
-        } else if self.files_hosted_in_bottom_drawer() && self.bottom_drawer_drawn() {
-            // The connection took the view with it; the drawer says so in its place.
-            &self.bottom_drawer_focus
+        } else if self.files_session_over(id) && !self.auto_reconnects.contains_key(&id) {
+            // An ended terminal types nothing, and Enter and Tab there are the way back.
+            return false;
         } else {
-            &self.root_focus
+            // The connection took the view with it, and the terminal may come back live.
+            self.files_bar.parked = Some(id);
+            if self.files_hosted_in_bottom_drawer() && self.bottom_drawer_drawn() {
+                &self.bottom_drawer_focus
+            } else {
+                &self.root_focus
+            }
         }
         .clone();
         window.focus(&handle);
         cx.notify();
         true
+    }
+
+    fn files_session_over(&self, id: SessionId) -> bool {
+        self.workspace
+            .status(id)
+            .is_some_and(|status| status.phase() == crate::app::workspace::SessionPhase::Ended)
+    }
+
+    /// Once no automatic reconnect is left for the session the keyboard was parked for,
+    /// its ended terminal takes the keys, unless the user has moved them since.
+    pub(in crate::app::view) fn files_settle_parked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.files_bar.parked else {
+            return;
+        };
+        // Read from the tab: a reconnect takes the pane, and `active` with it, for a while.
+        let untouched = self.workspace.layout().active_session() == Some(id)
+            && (self.root_focus.is_focused(window) || self.bottom_drawer_focus.is_focused(window));
+        if untouched && self.auto_reconnects.contains_key(&id) {
+            return;
+        }
+        self.files_bar.parked = None;
+        if untouched && self.files_session_over(id) {
+            self.banner_focus_terminal(id, window, cx);
+        }
     }
 
     /// Unfolds the filter of the columns on screen and puts the keyboard in it; a second

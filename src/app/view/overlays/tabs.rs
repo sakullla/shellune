@@ -63,7 +63,6 @@ impl ShelluneView {
         self.home_menu = None;
         self.session_menu = None;
         self.session_more = None;
-        self.files_menu = None;
         self.remember_focus(window, cx);
         let strings = self.strings();
         let field = cx.new(|cx| {

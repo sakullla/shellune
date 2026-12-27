@@ -103,10 +103,23 @@ impl ShelluneView {
         }
     }
 
+    /// Closes the menu; the column it was opened on has the keyboard from the next frame.
     pub(super) fn close_files_menu(&mut self, cx: &mut Context<Self>) {
         self.files_menu_focus_pending = false;
-        if self.files_menu.take().is_some() {
+        if let Some(menu) = self.files_menu.take() {
+            if self.active == Some(menu.session) && self.files.is_open(menu.session) {
+                self.files_panel_focus_pending = Some(menu.source);
+            }
             cx.notify();
+        }
+    }
+
+    /// Closes the menu for a layer about to open over it. The column has the keyboard at
+    /// once, so the layer remembers the column rather than a menu that is gone.
+    pub(super) fn leave_files_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_files_menu(cx);
+        if let Some(source) = self.files_panel_focus_pending.take() {
+            window.focus(self.files_panel_focus(source));
         }
     }
 
@@ -768,6 +781,9 @@ impl ShelluneView {
                     let metrics = view.metrics();
                     view.right_dock
                         .cycle_layout(available, view.viewport_height, metrics);
+                    // With one tool on screen at a time, the one asked from stays.
+                    view.right_dock
+                        .focus(crate::app::workbench::DockTool::Files);
                     cx.notify();
                 }),
             ));
@@ -812,8 +828,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.files_menu = None;
-        self.files_menu_focus_pending = false;
+        self.leave_files_menu(window, cx);
         window.focus(self.files_panel_focus(source));
         action(self, window, cx);
         cx.notify();
@@ -886,10 +901,7 @@ impl ShelluneView {
                 true
             }
             "escape" => {
-                let source = menu.source;
                 self.close_files_menu(cx);
-                let focus = self.files_panel_focus(source).clone();
-                window.focus(&focus);
                 true
             }
             _ => false,

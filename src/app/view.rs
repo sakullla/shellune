@@ -8018,6 +8018,17 @@ impl ShelluneView {
             cx.notify();
             return;
         }
+        if self.files_bar.parked == Some(id)
+            && self
+                .workspace
+                .session(id)
+                .is_some_and(|session| matches!(session.state(), SessionState::Connected))
+        {
+            // An automatic reconnect came back while the keyboard was still where the
+            // file view left it: nobody asked for the new shell to be typed into.
+            cx.notify();
+            return;
+        }
         self.pane_focus_pending = Some(id);
         if let Some(window) = cx.active_window() {
             let _ = window.update(cx, |_view, window, _cx| window.focus(&handle));
@@ -12053,6 +12064,7 @@ impl ShelluneView {
             state.generation = self.auto_reconnect_generation;
         }
         self.manual_disconnects.remove(&id);
+        self.files_bar.parked = None;
         self.reconnect_session(id, cx);
     }
 
@@ -16892,6 +16904,7 @@ impl ShelluneView {
         } else if self.active == Some(id) {
             self.monitor_sync_polling(true, cx);
         }
+        self.files_bar.parked.take_if(|parked| *parked == id);
         if self.pending_open_files.remove(&id) == Some(tag.generation) {
             if self
                 .workspace
@@ -24595,6 +24608,13 @@ impl ShelluneView {
             self.file_bookmarks = None;
             self.restore_focus_pending = true;
         }
+        if self
+            .files_menu
+            .as_ref()
+            .is_some_and(|menu| menu.session == id)
+        {
+            self.files_menu = None;
+        }
         if self.active == Some(id) {
             self.files_on_close();
         }
@@ -32018,6 +32038,7 @@ impl Render for ShelluneView {
             }));
         }
         self.files_note_keyboard(window, cx);
+        self.files_settle_parked(window, cx);
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
         self.last_scale_factor = window.scale_factor();
