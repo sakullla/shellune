@@ -1627,7 +1627,7 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
 ) {
     let (view, cx) = remote_view(cx);
     let id = live_remote(cx, &view);
-    let _remote = open_files(cx, &view, id);
+    let remote = open_files(cx, &view, id);
     let header = bounds_of(cx, "files.header");
     let toolbar = bounds_of(cx, "files.toolbar");
     assert!(toolbar.bottom() <= header.top() + px(0.5));
@@ -1725,10 +1725,14 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
         assert!(cx.debug_bounds(command).is_some(), "{command}");
     }
     press_key(cx, "escape");
-    // One mark brings every box into view.
+    // One mark brings every box into view, and leaves a marked row's size readable.
     click(cx, "files.mark.0");
+    click(cx, "files.mark.1");
     assert!(cx.debug_bounds("files.check.1.shown").is_some());
     assert!(cx.debug_bounds("files.mark.all.shown").is_some());
+    assert!(cx.debug_bounds("files.actions.0.hidden").is_some());
+    assert!(cx.debug_bounds("files.actions.1.shown").is_some());
+    press_key(cx, "escape");
 
     // Narrowing the dock folds commands into the menu instead of cutting them off.
     cx.simulate_resize(size(px(1280.0), px(800.0)));
@@ -1751,5 +1755,200 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
                 );
             }
         }
+    }
+
+    the_list_keeps_the_keyboard_when_the_control_that_had_it_goes(cx, &view, id, &remote);
+}
+
+/// Every way a focused control of the file view leaves the screen hands the keyboard to
+/// its column's list, and nothing typed next reaches the shell. Ends disconnected.
+fn the_list_keeps_the_keyboard_when_the_control_that_had_it_goes(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    remote: &FileAnswers,
+) {
+    let pane = cx.update(|_, app| view.read(app).pane_of(id).expect("a terminal").clone());
+    let sent = sent_bytes(&pane, cx);
+    let names: Vec<String> = (0..200).map(|index| format!("file-{index:03}")).collect();
+    let entries: Vec<_> = names.iter().map(|name| (name.as_str(), File)).collect();
+    let list = |cx: &mut VisualTestContext, path: &str, entries: &[(&str, _)]| {
+        remote.reply(requested(remote, path), path, entries);
+        pump_files(cx, view);
+        redraw(cx);
+    };
+    let on_a_command = |cx: &mut VisualTestContext| {
+        click(cx, "files.row.1");
+        press_key(cx, "tab");
+        assert_eq!(
+            files_stop(cx, view),
+            Some((FileSource::Remote, FilesStop::RowAction(0)))
+        );
+    };
+    let on_the_list = |cx: &mut VisualTestContext, source: FileSource, why: &str| {
+        redraw(cx);
+        assert_eq!(
+            files_stop(cx, view),
+            Some((source, FilesStop::Body)),
+            "{why}"
+        );
+        press_key(cx, "home");
+        press_key(cx, "down");
+        press_key(cx, "up");
+        assert_eq!(sent_bytes(&pane, cx), sent, "{why}");
+    };
+
+    on_a_command(cx);
+    press_key(cx, "f5");
+    on_the_list(cx, FileSource::Remote, "refresh");
+    list(cx, "/home/deploy", &entries);
+    on_the_list(cx, FileSource::Remote, "the row did not come back");
+    press_key(cx, "f2");
+    assert!(cx.debug_bounds("files.question").is_some());
+    press_key(cx, "escape");
+
+    on_a_command(cx);
+    let rows = bounds_of(cx, "files.list");
+    cx.simulate_event(ScrollWheelEvent {
+        position: rows.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-3000.0))),
+        modifiers: Modifiers::default(),
+        touch_phase: Default::default(),
+    });
+    on_the_list(cx, FileSource::Remote, "the wheel took the row out of view");
+
+    on_a_command(cx);
+    press_key(cx, "backspace");
+    on_the_list(cx, FileSource::Remote, "parent folder");
+    list(cx, "/home", &entries);
+    on_the_list(cx, FileSource::Remote, "parent folder read");
+
+    // Rename and delete from the row's own commands.
+    on_a_command(cx);
+    press_key(cx, "tab");
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    assert!(cx.debug_bounds("files.question").is_some());
+    cx.simulate_input("x");
+    press_key(cx, "enter");
+    on_the_list(cx, FileSource::Remote, "rename sent");
+    let answer = |cx: &mut VisualTestContext| {
+        let (request, action) = match remote.requests().last().cloned() {
+            Some(BrowseRequest::Rename { request, from, to }) => {
+                (request, shellune_core::MutationAction::Rename { from, to })
+            }
+            Some(BrowseRequest::Delete {
+                request,
+                path,
+                kind,
+            }) => (
+                request,
+                shellune_core::MutationAction::Delete { path, kind },
+            ),
+            other => panic!("expected a change, got {other:?}"),
+        };
+        let step = shellune_core::MutationStep::done("/home/file-001", Some(File));
+        remote.changed(
+            request,
+            shellune_core::MutationOutcome::new(action, vec![step]),
+        );
+        pump_files(cx, view);
+        list(cx, "/home", &entries);
+    };
+    answer(cx);
+    on_the_list(cx, FileSource::Remote, "renamed");
+    on_a_command(cx);
+    press_key(cx, "shift-tab");
+    for _ in 0..4 {
+        press_key(cx, "tab");
+    }
+    press_key(cx, "enter");
+    assert_eq!(
+        files_stop(cx, view),
+        Some((FileSource::Remote, FilesStop::QuestionCancel))
+    );
+    press_key(cx, "tab");
+    press_key(cx, "enter");
+    on_the_list(cx, FileSource::Remote, "delete sent");
+    answer(cx);
+    on_the_list(cx, FileSource::Remote, "deleted");
+
+    // The filter goes with the list it narrows; the row it hides was its command's.
+    on_a_command(cx);
+    press_key(cx, "ctrl-f");
+    cx.simulate_input("file-15");
+    cx.run_until_parked();
+    press_key(cx, "f5");
+    on_the_list(cx, FileSource::Remote, "refresh from the filter");
+    list(cx, "/home", &entries);
+    assert!(cx.debug_bounds("files.actions.1.hidden").is_some());
+    on_the_list(cx, FileSource::Remote, "filtered");
+    click(cx, "files.filter.toggle");
+    press_key(cx, "escape");
+    press_key(cx, "escape");
+
+    on_a_command(cx);
+    cx.update(|_, app| view.update(app, |view, cx| view.toggle_files_dual_pane(cx)));
+    on_the_list(cx, FileSource::Remote, "both columns");
+    on_a_command(cx);
+    click(cx, "files.show.local");
+    on_the_list(cx, FileSource::Local, "this computer");
+    click(cx, "files.show.remote");
+    on_the_list(cx, FileSource::Remote, "the server");
+
+    // Without SFTP and without room to dock, "⋯" has nothing to offer and is not drawn.
+    let wide = cx.update(|window, _| window.viewport_size());
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    redraw(cx);
+    click(cx, "files.row.1");
+    while files_stop(cx, view).map(|(_, stop)| stop) != Some(FilesStop::More) {
+        press_key(cx, "tab");
+    }
+    press_key(cx, "f5");
+    redraw(cx);
+    remote.fail(
+        requested(remote, "/home"),
+        BrowseFailure::Unavailable {
+            reason: "no sftp".into(),
+        },
+    );
+    pump_files(cx, view);
+    redraw(cx);
+    assert!(cx.debug_bounds("files.more").is_none());
+    on_the_list(cx, FileSource::Remote, "the menu had nothing left");
+    let mut walk = Vec::new();
+    for _ in 0..8 {
+        press_key(cx, "tab");
+        walk.push(files_stop(cx, view).expect("a stop").1);
+    }
+    assert!(!walk.contains(&FilesStop::More), "{walk:?}");
+    cx.simulate_resize(wide);
+    redraw(cx);
+    assert!(cx.debug_bounds("files.more").is_some());
+
+    // The connection takes the whole view with it, from the dock and from the drawer.
+    for drawer in [false, true] {
+        if drawer {
+            open_files(cx, view, id);
+            click(cx, "files.dock.toggle");
+            redraw(cx);
+            assert!(cx.debug_bounds("drawer.files.body").is_some());
+            on_a_command(cx);
+        }
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.simulate_files_disconnect_for_test(id, cx)
+            })
+        });
+        redraw(cx);
+        assert!(cx.debug_bounds("files.panel").is_none());
+        for key in ["up", "tab", "f2", "enter"] {
+            press_key(cx, key);
+        }
+        assert_eq!(
+            sent_bytes(&pane, cx),
+            sent,
+            "disconnected, drawer: {drawer}"
+        );
     }
 }

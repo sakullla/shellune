@@ -540,22 +540,28 @@ impl ShelluneView {
                     )));
                 }
             }
-            None => self.files_folder_lines(menu, &mut lines),
+            None => {
+                self.files_folder_lines(menu.session, menu.source, menu.toolbar, &mut lines);
+            }
         }
         lines
     }
 
     /// What can be done in the folder on screen. The empty part of a list and the
     /// toolbar's "⋯" share it; "⋯" adds what the toolbar had no room for.
-    fn files_folder_lines(&self, menu: &FilesMenu, lines: &mut Vec<Line>) {
+    fn files_folder_lines(
+        &self,
+        id: SessionId,
+        source: FileSource,
+        toolbar: bool,
+        lines: &mut Vec<Line>,
+    ) {
         let strings = self.strings();
         let ux = copy::ux();
         let locale = self.workspace.locale();
         let zh = locale == crate::app::copy::Locale::Chinese;
         let words = copy::sftp_ux::sftp_ux_for(locale);
         let search = copy::file_search::for_locale(locale);
-        let id = menu.session;
-        let source = menu.source;
         let remote = source == FileSource::Remote;
         let unavailable = remote && self.files_failed_for_want_of_sftp(id);
         let listed = self
@@ -582,7 +588,7 @@ impl ShelluneView {
             );
         }
         // The toolbar already draws upload, refresh, and a failed column's download.
-        if remote && !menu.toolbar {
+        if remote && !toolbar {
             push(
                 lines,
                 strings.transfers_upload,
@@ -653,7 +659,7 @@ impl ShelluneView {
                 );
             }
         }
-        if !menu.toolbar {
+        if !toolbar {
             push(
                 lines,
                 strings.files_refresh,
@@ -702,9 +708,17 @@ impl ShelluneView {
                 );
             }
         }
-        if menu.toolbar {
+        if toolbar {
             self.files_layout_lines(id, lines);
         }
+    }
+
+    /// Whether the toolbar's "⋯" has anything to offer. A server without SFTP, in a
+    /// window too small to dock, can leave it with nothing, and then it is not drawn.
+    pub(super) fn files_has_more(&self, id: SessionId) -> bool {
+        let mut lines = Vec::new();
+        self.files_folder_lines(id, self.files_active_column(id), true, &mut lines);
+        !lines.is_empty()
     }
 
     /// Where the files are drawn, as far as the toolbar does not already offer it.

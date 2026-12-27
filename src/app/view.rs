@@ -28474,7 +28474,9 @@ impl ShelluneView {
                 if self.files_can_filter(id) {
                     stops.push((source, FilesStop::FilterToggle));
                 }
-                stops.push((source, FilesStop::More));
+                if self.files_has_more(id) {
+                    stops.push((source, FilesStop::More));
+                }
             }
             if let Some(dialog) = self
                 .files_dialog
@@ -32010,9 +32012,12 @@ impl Render for ShelluneView {
         }
         if self.focus_lost_watch.is_none() {
             self.focus_lost_watch = Some(cx.on_focus_lost(window, |view, window, cx| {
-                view.reclaim_focus(window, cx);
+                if !view.files_keep_keyboard(window, cx) {
+                    view.reclaim_focus(window, cx);
+                }
             }));
         }
+        self.files_note_keyboard(window, cx);
         self.viewport_width = window.viewport_size().width;
         self.viewport_height = window.viewport_size().height;
         self.last_scale_factor = window.scale_factor();

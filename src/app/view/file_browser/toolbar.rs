@@ -93,6 +93,10 @@ pub(in crate::app::view) struct BarState {
     pub(in crate::app::view) fit: Cell<BarFit>,
     /// The column that last held the keyboard: in the dual layout the shared row acts on it.
     column: Cell<Option<(SessionId, FileSource)>>,
+    /// The column whose control, menu or question has the keyboard, as of the last frame.
+    held: Option<(SessionId, FileSource)>,
+    /// The session whose files were drawn last.
+    drawn: Cell<Option<SessionId>>,
     /// Where the "⋯" button was drawn, so the keyboard opens its menu in the same place.
     more_at: Rc<Cell<gpui::Point<Pixels>>>,
 }
@@ -106,6 +110,8 @@ impl BarState {
             row_focus: std::array::from_fn(|_| std::array::from_fn(|_| cx.focus_handle())),
             fit: Cell::default(),
             column: Cell::default(),
+            held: None,
+            drawn: Cell::default(),
             more_at: Rc::default(),
         }
     }
@@ -147,11 +153,82 @@ impl ShelluneView {
     /// Remembers which column holds the keyboard. Pressing the shared row takes the
     /// keyboard out of the columns, so the last one is what its commands mean.
     pub(super) fn files_note_column(&self, id: SessionId, window: &Window, cx: &gpui::App) {
+        self.files_bar.drawn.set(Some(id));
         for source in [FileSource::Local, FileSource::Remote] {
             if self.files_panel_focus(source).contains_focused(window, cx) {
                 self.files_bar.column.set(Some((id, source)));
             }
         }
+    }
+
+    /// Notes, before a frame is built, whether the file view holds the keyboard.
+    ///
+    /// Any of its controls can be missing from the coming frame: a row scrolled or
+    /// filtered away, a folder read again, a button that no longer applies. By the time
+    /// the window reports the loss, nothing says where the keyboard was.
+    pub(in crate::app::view) fn files_note_keyboard(&mut self, window: &Window, cx: &gpui::App) {
+        // A closed menu or question takes its focus handle with it; the note stays.
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        // Read from the last frame: the session may have lost its files since.
+        self.files_bar.held = self.files_bar.drawn.get().and_then(|id| {
+            if let Some(menu) = &self.files_menu
+                && menu.focus == focused
+            {
+                return Some((id, menu.source));
+            }
+            let column = [FileSource::Local, FileSource::Remote]
+                .into_iter()
+                .find(|source| self.files_panel_focus(*source).contains(&focused, window));
+            // In the drawer the command row stands outside the file view's own box.
+            let bar = [
+                &self.files_toolbar_upload_focus,
+                &self.files_toolbar_download_focus,
+                &self.files_bar.filter_focus,
+                &self.files_bar.more_focus,
+            ];
+            let held = column.is_some()
+                || self.files_container_focus.contains(&focused, window)
+                || bar.contains(&&focused);
+            held.then(|| (id, column.unwrap_or_else(|| self.files_active_column(id))))
+        });
+    }
+
+    /// Keeps the keyboard in the file view when the control that had it is gone, and
+    /// answers whether it did. Left to the page, the keyboard would go to the terminal,
+    /// and keys meant for the list would be typed into the shell.
+    pub(in crate::app::view) fn files_keep_keyboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((id, source)) = self.files_bar.held.take() else {
+            return false;
+        };
+        if self.active != Some(id) || self.palette.is_some() || self.has_blocking_modal(cx) {
+            return false;
+        }
+        let container = &self.files_container_focus;
+        let handle = if self.root_focus.contains(container, window) {
+            [source, self.files_active_column(id)]
+                .into_iter()
+                .map(|source| self.files_panel_focus(source))
+                .find(|panel| container.contains(panel, window))
+                .unwrap_or(container)
+        } else if self.files.can_browse(id) {
+            // The view was closed or left, so the page decides.
+            return false;
+        } else if self.files_hosted_in_bottom_drawer() && self.bottom_drawer_drawn() {
+            // The connection took the view with it; the drawer says so in its place.
+            &self.bottom_drawer_focus
+        } else {
+            &self.root_focus
+        }
+        .clone();
+        window.focus(&handle);
+        cx.notify();
+        true
     }
 
     /// Unfolds the filter of the columns on screen and puts the keyboard in it; a second
@@ -454,25 +531,27 @@ impl ShelluneView {
             .files_menu
             .as_ref()
             .is_some_and(|menu| menu.toolbar && menu.session == id);
-        let more = div()
-            .flex_none()
-            .on_children_prepainted(move |bounds, _window, _cx| {
-                if let Some(button) = bounds.first() {
-                    more_at.set(button.bottom_left());
-                }
-            })
-            .child(
-                self.files_bar_icon(
-                    "files.more",
-                    Icon::More,
-                    words.more_actions,
-                    menu_open,
-                    cx,
-                    move |view, _, cx| view.files_open_more(id, cx),
+        let more = self.files_has_more(id).then(|| {
+            div()
+                .flex_none()
+                .on_children_prepainted(move |bounds, _window, _cx| {
+                    if let Some(button) = bounds.first() {
+                        more_at.set(button.bottom_left());
+                    }
+                })
+                .child(
+                    self.files_bar_icon(
+                        "files.more",
+                        Icon::More,
+                        words.more_actions,
+                        menu_open,
+                        cx,
+                        move |view, _, cx| view.files_open_more(id, cx),
+                    )
+                    .track_focus(&self.files_bar.more_focus)
+                    .focus(files_focus_ring),
                 )
-                .track_focus(&self.files_bar.more_focus)
-                .focus(files_focus_ring),
-            );
+        });
         let has_tabs = tabs.is_some();
         let (dock_icon, dock_tip) = if in_drawer {
             (Icon::SplitRight, words.dock_to_right)
@@ -524,7 +603,7 @@ impl ShelluneView {
                     .focus(files_focus_ring),
                 )
             })
-            .child(more)
+            .children(more)
             .children(layout.filter(|_| !fit.layout_folded))
             .when(!fit.dock_folded, |row| {
                 row.child(self.files_bar_icon(

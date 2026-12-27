@@ -854,7 +854,7 @@ impl ShelluneView {
                     .gap(metrics.space(spacing::HAIRLINE))
                     // The keyboard's row keeps its commands in view, so its name ends
                     // before them rather than under them.
-                    .when(selected || marked, |cell| cell.pr(covered))
+                    .when(selected, |cell| cell.pr(covered))
                     .child(
                         div()
                             .min_w_0()
@@ -991,8 +991,10 @@ impl ShelluneView {
                     cx.notify();
                 }),
             );
+        // A mark alone does not bring the commands: they stand on the sizes, which are
+        // what a batch is chosen by, and the batch has its own bar.
         let attention = components::Attention {
-            selected: marked,
+            selected: false,
             cursor: selected,
             menu_open: self.files_menu.as_ref().is_some_and(|menu| {
                 menu.session == id
