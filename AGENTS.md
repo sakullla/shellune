@@ -25,7 +25,7 @@ Use four-space indentation and rustfmt. Use `snake_case` for modules and functio
 
 ## Testing
 
-Keep unit tests beside the implementation in `#[cfg(test)]` modules. Use the GPUI test harness for window interactions. Place integration tests in the owning crate’s `tests/` directory, as a module of an existing test program where possible. Name files by feature, such as `crates/ssh/tests/ssh/forwarding.rs`, and test functions by expected behavior, such as `a_blank_name_falls_back_to_the_program`.
+Keep unit tests beside the implementation in `#[cfg(test)]` modules. Use the GPUI test harness for window interactions. Place integration tests in the owning crate’s `tests/` directory, as a module of an existing test program where possible. Name files by feature, such as `crates/ssh/tests/ssh/forwarding.rs`, and test functions by expected behavior, such as `a_changed_identity_states_both_fingerprints_and_stays_failed`.
 
 For daily work, test only what a change affects:
 

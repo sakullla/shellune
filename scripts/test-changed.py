@@ -10,14 +10,18 @@ dependencies come from "cargo metadata", so a new crate needs no change here.
     its tests/, examples/       that crate alone: nothing else compiles them
     src/ of the application     the application, narrowed to the test modules of the
                                 feature when FEATURES knows it, otherwise all its tests
+    tests/ of the application   all tests of the application
     crates/app-model/src/       that crate, and the application narrowed in the same way
     scripts/*.py                the script's own --self-test
     docs/, *.md, LICENSE        nothing, outside a crate
+    a .rs file of no crate      the whole workspace
     another file                the crates whose sources name the file or its directory
     Cargo.toml (any), Cargo.lock, toolchain, .cargo/, vendor/, .github/, and every file
     that fits nowhere above     the whole workspace
 
 Narrowing the application is a judgement, not a proof: a feature can break another one.
+A test module is only named when src/app/tests.rs declares it and it holds a test that
+runs; otherwise all tests of the application run, so a filter never passes on nothing.
 The whole suite still runs before a delivery (--all) and in CI.
 
 Usage:
@@ -36,6 +40,7 @@ code of the command that failed.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -56,19 +61,21 @@ OWN_DIRECTORIES = {"tests", "examples", "benches"}
 
 # The window tests (src/app/tests/<name>.rs) of each feature of the application. A
 # feature is the first name of a path below src/app, src/app/view or crates/app-model/src:
-# view/batch/editor.rs belongs to "batch". The tests inside the feature's own files are always added. Leave out
-# what several features share (theme, components, copy, workspace, view, ...): a missing
-# entry runs every test of the application. --self-test checks that the modules exist.
+# view/batch/editor.rs belongs to "batch". The tests inside the feature's own files are
+# always added. Leave out what several features share (theme, components, copy, workspace,
+# view, ...): a missing entry runs every test of the application. --self-test checks that
+# every feature has a source file and every module a test that runs.
 FEATURES = {
-    "ai": ["ai_mention_diff_ux", "ai_ux", "file_search", "inline_ai_ux", "side_panels_ux", "tool_policy_ux"],
+    "ai": ["ai_mention_diff_ux", "ai_ux", "file_search", "inline_ai_ux", "menus_redesign_ux",
+           "side_panels_ux", "tool_policy_ux", "workspace_polish_ux"],
     "backup": ["backup_sync", "backup_ux", "vault"],
     "batch": ["batch"],
-    "desktop": ["desktop", "reconnect"],
+    "desktop": ["desktop", "reconnect", "vault"],
     "desktop_clipboard": ["desktop"],
     "file_bookmarks": ["file_search", "transfers"],
-    "file_browser": ["file_search", "sftp_ux", "transfer_queue", "transfers"],
+    "file_browser": ["close_ux", "file_search", "sftp_ux", "transfer_queue", "transfers"],
     "file_search": ["file_search"],
-    "files": ["file_search", "sftp_ux", "transfer_queue", "transfers"],
+    "files": ["close_ux", "file_search", "sftp_ux", "transfer_queue", "transfers"],
     "forwarding": ["hosts", "terminal_ops_ux", "tunnels"],
     "home": ["foundation_ux", "home_list_ux", "host_dialog_ux", "hosts", "shell_chrome_ux"],
     "host_dialog": ["backup_sync", "connection_ux", "host_dialog_ux", "host_identity",
@@ -77,7 +84,7 @@ FEATURES = {
     "mcp": ["mcp", "tool_policy_ux", "workspace_polish_ux"],
     "mcp_client": ["mcp", "tool_policy_ux"],
     "monitor": ["monitor_ux", "workspace_polish_ux"],
-    "notes": ["side_panels_ux"],
+    "notes": ["side_panels_ux", "tool_policy_ux"],
     "paste": ["paste_ux", "terminal_ops_ux"],
     "proxy_bridge": ["desktop"],
     "security": ["backup_sync", "host_identity", "trusted_hosts", "vault", "vault_library", "windows"],
@@ -164,14 +171,44 @@ def workspace(root: Path) -> dict[str, Package]:
 
 
 def owner(path: str, packages: dict[str, Package]) -> Package | None:
-    """The member whose directory holds the file; the application owns only src/ and build.rs."""
+    """The member whose directory holds the file; the application owns src/, tests/ and build.rs."""
     owners = [package for package in packages.values()
               if package.directory and path.startswith(package.directory + "/")]
     if owners:
         return max(owners, key=lambda package: len(package.directory))
-    if path == "build.rs" or path.startswith("src/"):
+    if path == "build.rs" or path.startswith(("src/", "tests/")):
         return next((package for package in packages.values() if not package.directory), None)
     return None
+
+
+def counter():
+    """scripts/check-tests.py, which reads Rust source without comments and strings."""
+    if "check_tests" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("check_tests", Path(__file__).with_name("check-tests.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["check_tests"] = module
+    return sys.modules["check_tests"]
+
+
+def has_window_tests(name: str, root: Path) -> bool:
+    """Whether the filter app::tests::<name>:: is sure to run a test on this machine."""
+    parent, file = root / "src/app/tests.rs", root / "src/app/tests" / f"{name}.rs"
+    if not parent.is_file() or not file.is_file():
+        return False
+    check = counter()
+    declarations = check.strip(parent.read_text(encoding="utf-8"))
+    declared = re.search(rf"(?:^|[;}}])\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(name)}\s*;", declarations)
+    source = file.read_text(encoding="utf-8")
+    # A module or test that only some platforms compile proves nothing about this one.
+    if not declared or re.search(r"#!\s*\[\s*cfg\b", check.strip(source)):
+        return False
+    try:
+        tests, ignored = check.count(source)
+    except check.CountError:
+        return False
+    gated = len(re.findall(r"#\s*\[\s*cfg(?:_attr)?\b", check.strip(source)))
+    return tests - ignored - gated > 0
 
 
 def dependents(names: set[str], packages: dict[str, Package]) -> dict[str, str]:
@@ -216,14 +253,15 @@ def application_filters(path: str, root: Path) -> list[str] | None:
     in_model = parts[:len(model)] == model
     below = parts[len(model):] if in_model else parts[2:]
     if not in_model and below[0] == "tests" and len(below) == 2:
-        # A removed module leaves tests.rs changed as well, which selects everything.
-        return [f"app::tests::{below[1][:-3]}::"] if (root / path).is_file() else None
+        name = below[1][:-3]
+        return [f"app::tests::{name}::"] if has_window_tests(name, root) else None
     if below[0] == "view" and len(below) > 1:
         below = below[1:]
     feature = below[0].removesuffix(".rs")
     modules = FEATURES.get(feature)
-    if modules is None or any(not (root / "src/app/tests" / f"{name}.rs").is_file() for name in modules):
+    if modules is None or not all(has_window_tests(name, root) for name in modules):
         return None
+    # The first two hold the tests inside the feature's own files and may match none.
     return [f"app::{feature}::", f"app::view::{feature}::", *(f"app::tests::{name}::" for name in modules)]
 
 
@@ -258,6 +296,9 @@ def scope_of(files: list[str], root: Path, packages: dict[str, Package]) -> Scop
             else:
                 filters.update(selected)
             reason = f"{package.name}, " + ("all tests" if selected is None else "tests of the feature")
+        elif file.suffix == ".rs":
+            scope.full = True
+            reason = "the whole workspace: no crate owns this source"
         elif file.parts[0] == "docs" or path in UNTESTED_NAMES or file.suffix == ".md":
             reason = "nothing to test"
         elif file.parts[0] == "scripts" and file.suffix == ".py":
@@ -380,11 +421,14 @@ def self_test() -> int:
     repository = Path(__file__).resolve().parent.parent
     for feature, modules in FEATURES.items():
         for name in modules:
-            expect(f"FEATURES[{feature!r}]: src/app/tests/{name}.rs does not exist",
-                   (repository / "src/app/tests" / f"{name}.rs").is_file())
-    guard = (repository / "src/app/theme.rs")
-    expect(f"{GUARD} does not exist", guard.is_file() and re.search(r"^mod guard \{", guard.read_text("utf-8"), re.M)
-           is not None)
+            expect(f"FEATURES[{feature!r}]: src/app/tests/{name}.rs is not declared or has no test",
+                   has_window_tests(name, repository))
+        expect(f"FEATURES[{feature!r}] names no source file", any(
+            (repository / directory / f"{feature}{suffix}").exists()
+            for directory in ["src/app", "src/app/view", f"{MODEL}/src"] for suffix in [".rs", ""]))
+    theme = repository / "src/app/theme.rs"
+    guard = re.search(r"^mod guard \{.*?^\}", theme.read_text("utf-8"), re.M | re.S) if theme.is_file() else None
+    expect(f"{GUARD} does not exist or has no test", guard is not None and counter().count(guard.group())[0] > 0)
 
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw).resolve()
@@ -420,8 +464,17 @@ def self_test() -> int:
             write(f"crates/{name}/src/lib.rs")
         write("crates/wire/src/lib.rs", '// starts scripts/server.sh\n')
         write("crates/core/tests/flow.rs")
-        for name in ["mod", "theme", "batch", "tests", "tests/batch", "tests/hosts", "view/batch/editor"]:
+        for name in ["mod", "theme", "batch", "view/batch/editor"]:
             write(f"src/app/{name}.rs")
+        test = "#[test]\nfn works() {}\n"
+        write("src/app/tests.rs", "mod batch;\nmod hosts;\n// mod undeclared;\nmod empty;\nmod ignored;\n"
+                                  "#[cfg(windows)]\nmod gated;\nmod partly;\n")
+        for name in ["batch", "hosts", "undeclared", "gated"]:
+            write(f"src/app/tests/{name}.rs", test)
+        write("src/app/tests/empty.rs", "// #[test]\nfn helper() {}\n")
+        write("src/app/tests/ignored.rs", "#[ignore]\n" + test)
+        write("src/app/tests/partly.rs", "#[cfg(windows)]\n" + test)
+        write("tests/whole.rs", test)
         write("build.rs", 'fn main() { println!("cargo:rerun-if-changed=assets/icons/a.ico"); }\n')
         for name in ["vendor/x/src/lib.rs", ".github/workflows/ci.yml", ".gitignore",
                      "docs/a.md", "README.md", "scripts/server.sh", "assets/icons/b.svg", "tool/make.py"]:
@@ -453,6 +506,11 @@ def self_test() -> int:
             ("logic of a feature and a crate below", ["crates/app-model/src/batch.rs", "crates/under/src/lib.rs"],
              {"app-model-x", "under-x", "app-x"}, None, []),
             ("a window test", ["src/app/tests/hosts.rs"], {"app-x"}, ["app::tests::hosts::", GUARD], []),
+            ("an integration test of the application", ["src/app/batch.rs", "tests/whole.rs"], {"app-x"}, None, []),
+            *((f"a window test that would run nothing: {name}", [f"src/app/tests/{name}.rs"], {"app-x"}, None, [])
+              for name in ["undeclared", "empty", "ignored", "gated", "partly"]),
+            ("a window test, and one that would run nothing", ["src/app/tests/hosts.rs", "src/app/tests/empty.rs"],
+             {"app-x"}, None, []),
             ("two features", ["src/app/batch.rs", "src/app/tests/hosts.rs"], {"app-x"},
              sorted([*batch, "app::tests::hosts::"]), []),
             ("a shared file of the application", ["src/app/batch.rs", "src/app/theme.rs"], {"app-x"}, None, []),
@@ -479,9 +537,15 @@ def self_test() -> int:
             expect(f"{name}: expected {wanted}, got {found}", found == wanted)
         for path in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", "vendor/x/src/lib.rs",
                      "vendor/README.md", ".github/workflows/ci.yml", "crates/core/Cargo.toml",
-                     "crates/removed/src/lib.rs", "tool/make.py", "unknown.bin"]:
+                     "crates/removed/src/lib.rs", "tool/make.py", "unknown.bin", "tool/lib.rs", "docs/lib.rs"]:
             scope = scope_of(["crates/alone/src/lib.rs", path], root, packages)
             expect(f"{path} selects the whole workspace", scope.full and set(scope.packages) == everything)
+
+        # A feature is not narrowed to a window test module that lost its tests.
+        write("src/app/tests/batch.rs", "fn helper() {}\n")
+        expect("a feature whose window tests are gone runs every test",
+               scope_of(["src/app/batch.rs"], root, packages).filters is None)
+        write("src/app/tests/batch.rs", test)
 
         commands = plan(scope_of(["src/app/batch.rs", "crates/alone/src/lib.rs"], root, packages), False)
         expect("a check comes before the tests, and a filter reaches only the application", commands == [

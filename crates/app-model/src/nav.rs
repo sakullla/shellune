@@ -251,7 +251,7 @@ impl Destination {
             .map_or(0, |index| index + 1)
     }
 
-    /// Keystroke string accepted by [`gpui::KeyBinding::new`].
+    /// Keystroke string accepted by `gpui::KeyBinding::new`.
     ///
     /// Top-level destinations use `Cmd/Ctrl+Shift+1..3` so `Cmd/Ctrl+1..9` stay free
     /// for direct tab switching (R6). The readable label of the same shortcut is the

@@ -3196,7 +3196,8 @@ pub mod contrast {
 
 /// The guard that keeps views on the tokens (ADR-1).
 ///
-/// It reads the non-test source of `src/app` and checks two things:
+/// It reads the non-test source of `src/app` and `crates/app-model/src` (`SOURCE_ROOTS`)
+/// and checks two things:
 ///
 /// * no colour literal - `rgb(<digit>`, `rgba(<digit>`, `hsla(<digit>` or a six-digit
 ///   hex value - outside this module (the palettes and the terminal's ANSI table live
