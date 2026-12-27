@@ -200,8 +200,10 @@ def has_window_tests(name: str, root: Path) -> bool:
     declarations = check.strip(parent.read_text(encoding="utf-8"))
     declared = re.search(rf"(?:^|[;}}])\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+{re.escape(name)}\s*;", declarations)
     source = file.read_text(encoding="utf-8")
-    # A module or test that only some platforms compile proves nothing about this one.
-    if not declared or re.search(r"#!\s*\[\s*cfg\b", check.strip(source)):
+    # A module or test that only some platforms compile proves nothing about this one. The
+    # tests inside an inline module with a condition are not told apart from the others.
+    conditional = r"#!\s*\[\s*cfg\b|#\s*\[\s*cfg(?:_attr)?\b[^;{}]*?\bmod\s+\w+\s*\{"
+    if not declared or re.search(conditional, check.strip(source)):
         return False
     try:
         tests, ignored = check.count(source)
@@ -309,7 +311,8 @@ def scope_of(files: list[str], root: Path, packages: dict[str, Package]) -> Scop
             reason = "its self-test" if has_test else "nothing to test"
         elif names := mentions(path, root, packages, sources):
             changed |= names
-            if application in names:
+            # Such a file belongs to no feature, also when only the logic of MODEL names it.
+            if any(name == application or packages[name].directory == MODEL for name in names):
                 filters = None
             reason = "named in " + ", ".join(sorted(names))
         else:
@@ -463,21 +466,25 @@ def self_test() -> int:
             write(f"crates/{name}/Cargo.toml", crate(f"{name}-x", dependencies))
             write(f"crates/{name}/src/lib.rs")
         write("crates/wire/src/lib.rs", '// starts scripts/server.sh\n')
+        write("crates/app-model/src/lib.rs", '// reads assets/model/list.txt\n')
+        write("crates/alone/src/lib.rs", '// reads assets/alone/a.txt\n')
         write("crates/core/tests/flow.rs")
         for name in ["mod", "theme", "batch", "view/batch/editor"]:
             write(f"src/app/{name}.rs")
         test = "#[test]\nfn works() {}\n"
         write("src/app/tests.rs", "mod batch;\nmod hosts;\n// mod undeclared;\nmod empty;\nmod ignored;\n"
-                                  "#[cfg(windows)]\nmod gated;\nmod partly;\n")
+                                  "#[cfg(windows)]\nmod gated;\nmod partly;\nmod inline;\n")
         for name in ["batch", "hosts", "undeclared", "gated"]:
             write(f"src/app/tests/{name}.rs", test)
         write("src/app/tests/empty.rs", "// #[test]\nfn helper() {}\n")
         write("src/app/tests/ignored.rs", "#[ignore]\n" + test)
         write("src/app/tests/partly.rs", "#[cfg(windows)]\n" + test)
+        write("src/app/tests/inline.rs", "#[cfg(windows)]\n#[allow(unused)]\npub(super) mod only {\n" + test * 3 + "}\n")
         write("tests/whole.rs", test)
         write("build.rs", 'fn main() { println!("cargo:rerun-if-changed=assets/icons/a.ico"); }\n')
         for name in ["vendor/x/src/lib.rs", ".github/workflows/ci.yml", ".gitignore",
-                     "docs/a.md", "README.md", "scripts/server.sh", "assets/icons/b.svg", "tool/make.py"]:
+                     "docs/a.md", "README.md", "scripts/server.sh", "assets/icons/b.svg",
+                     "assets/model/list.txt", "tool/make.py"]:
             write(name)
         write("scripts/tool.py", 'add_argument("--self-test")')
         git("init", "-q", "-b", "main")
@@ -508,7 +515,7 @@ def self_test() -> int:
             ("a window test", ["src/app/tests/hosts.rs"], {"app-x"}, ["app::tests::hosts::", GUARD], []),
             ("an integration test of the application", ["src/app/batch.rs", "tests/whole.rs"], {"app-x"}, None, []),
             *((f"a window test that would run nothing: {name}", [f"src/app/tests/{name}.rs"], {"app-x"}, None, [])
-              for name in ["undeclared", "empty", "ignored", "gated", "partly"]),
+              for name in ["undeclared", "empty", "ignored", "gated", "partly", "inline"]),
             ("a window test, and one that would run nothing", ["src/app/tests/hosts.rs", "src/app/tests/empty.rs"],
              {"app-x"}, None, []),
             ("two features", ["src/app/batch.rs", "src/app/tests/hosts.rs"], {"app-x"},
@@ -529,6 +536,10 @@ def self_test() -> int:
             ("a removed script", ["scripts/gone.py"], set(), None, []),
             ("a file a crate names", ["scripts/server.sh"], {"wire-x", "store-x", "app-x"}, None, []),
             ("a file in a directory a crate names", ["assets/icons/b.svg"], {"app-x"}, None, []),
+            ("a feature and a file the shared logic names", ["src/app/batch.rs", "assets/model/list.txt"],
+             {"app-model-x", "app-x"}, None, []),
+            ("a feature and a file a crate beside names", ["src/app/batch.rs", "assets/alone/a.txt"],
+             {"alone-x", "app-x"}, batch, []),
         ]
         for name, files, expected, filters, scripts in cases:
             scope = scope_of(files, root, packages)
