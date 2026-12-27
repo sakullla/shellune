@@ -86,6 +86,20 @@ async fn trust_rechecks_the_vault_after_verification_without_touching_either_loc
             view.security_hold_verify_for_test(true);
         })
     });
+    // The right button and Shift+F10 open the same row menu, and Escape leaves the
+    // keyboard on the list.
+    let selected =
+        |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).trust_selection_for_test());
+    right_click(cx, "security.trust.row.1");
+    click(cx, "security.trust.menu.select");
+    assert_eq!(selected(cx), 1);
+    cx.simulate_keystrokes("shift-f10");
+    assert!(cx.debug_bounds("security.trust.menu.delete").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("security.trust.menu.delete").is_none());
+    cx.simulate_keystrokes("shift-f10");
+    click(cx, "security.trust.menu.select");
+    assert_eq!(selected(cx), 0);
     click(cx, "security.trust.select-all");
     click(cx, "security.trust.batch-delete");
     click(cx, "security.dialog.submit");

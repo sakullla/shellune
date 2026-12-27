@@ -271,7 +271,7 @@ impl ShelluneView {
         } else if self.tab_menu.is_some() {
             self.close_tab_menu(window, cx);
         } else if self.home_menu.is_some() {
-            self.close_home_menu(cx);
+            self.dismiss_home_menu(window, cx);
         } else if self.host_menu.is_some() {
             self.close_host_menu(window, cx);
         } else if self.files_menu.is_some() {

@@ -191,7 +191,8 @@ fn labels(metrics: Metrics) -> Div {
 /// The banners, the progress bars and the skeleton.
 fn feedback(metrics: Metrics) -> Div {
     let banner = |tone: Tone, icon: Icon, words: &'static str, action: &'static str| {
-        components::inline_banner(tone, icon, words, metrics)
+        components::inline_banner_frame(tone, icon, metrics)
+            .child(div().flex_1().min_w_0().truncate().child(words))
             .rounded(gpui::px(theme::radius::MEDIUM))
             .child(components::compact_button(
                 action,
@@ -310,11 +311,6 @@ fn lists(metrics: Metrics) -> Div {
             false,
             metrics,
         ))
-        .child(
-            samples(metrics)
-                .child(components::sidebar_icon_item(Icon::Server, true, metrics))
-                .child(components::sidebar_icon_item(Icon::Layers, false, metrics)),
-        )
         .child(row("build-01", "deploy@192.0.2.11", ControlState::Resting))
         .child(row(
             "api-02",

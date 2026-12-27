@@ -1246,9 +1246,6 @@ impl ShelluneView {
                     .flex()
                     .items_start()
                     .gap(metrics.space(spacing::TIGHT))
-                    .rounded(metrics.radius_medium())
-                    .p(metrics.space(spacing::SNUG))
-                    .bg(theme::swatch(palette::SURFACE_SUNKEN))
                     .child(icons::icon(
                         icons::Icon::AlertTriangle,
                         metrics.icon_size(),

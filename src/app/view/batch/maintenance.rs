@@ -78,7 +78,7 @@ impl ShelluneView {
                 .items_center()
                 .gap(metrics.space(spacing::TIGHT))
                 .child(
-                    components::button_with_state(
+                    components::compact_button_with_state(
                         format!(
                             "{} ({count})",
                             self.batch_label("Check updates", "检查更新")
@@ -512,7 +512,7 @@ impl ShelluneView {
         let footer = components::modal_footer(metrics)
             .child(
                 self.editor_button(
-                    components::button(
+                    components::compact_button(
                         if self.batch.view().is_active_run() {
                             self.batch_label("Back to results", "返回结果")
                         } else {
@@ -529,7 +529,7 @@ impl ShelluneView {
             )
             .child(
                 self.editor_button(
-                    components::button(
+                    components::compact_button(
                         if queued {
                             self.batch_queue_label(reboots)
                         } else if reboots {

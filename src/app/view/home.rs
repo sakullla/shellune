@@ -667,9 +667,56 @@ impl ShelluneView {
     }
 
     fn is_host_session(&self, host_id: HostId, id: SessionId) -> bool {
-        self.workspace
-            .session(id)
-            .is_some_and(|session| self.matches_saved_target(host_id, session))
+        self.workspace.session(id).is_some_and(|session| {
+            self.matches_saved_target(host_id, session) || self.is_reaching(host_id, session)
+        })
+    }
+
+    /// Whether `session` is still on its way to the saved record `id` as it reads now.
+    /// Pressing the record again returns to that attempt instead of dialling twice.
+    fn is_reaching(&self, id: HostId, session: &Session) -> bool {
+        let host = match session.kind() {
+            SessionKind::Local { .. } => return false,
+            SessionKind::Remote { host }
+            | SessionKind::Rdp { host }
+            | SessionKind::Vnc { host }
+            | SessionKind::Serial { host }
+            | SessionKind::Telnet { host } => *host,
+        };
+        if host != id
+            || !matches!(
+                session.state(),
+                SessionState::Connecting
+                    | SessionState::VerifyingHost
+                    | SessionState::Authenticating
+            )
+        {
+            return false;
+        }
+        let Some(record) = self.book.connection(id) else {
+            return false;
+        };
+        let attempt = self
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == session.id());
+        // A dial made for a tunnel opens no terminal to go back to.
+        if attempt.is_some_and(|attempt| attempt.forward_only) {
+            return false;
+        }
+        let route = match attempt {
+            Some(attempt) => attempt.resume.as_ref(),
+            None => self
+                .panes
+                .iter()
+                .find(|open| open.tag == session.tag())
+                .and_then(|open| open.resume.as_ref()),
+        };
+        match (route, attempt) {
+            (Some(route), _) => ResumeIdentity::saved(&record, &self.book).as_ref() == Some(route),
+            (None, Some(attempt)) => self.book.host(id) == Some(&attempt.target),
+            (None, None) => true,
+        }
     }
 
     /// Default activation, shared by the keyboard, the row and its action.
@@ -681,7 +728,13 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.point_at_host(id, cx);
-        if !self.record_is_open(id) {
+        let in_use = self
+            .workspace
+            .sessions()
+            .items()
+            .iter()
+            .any(|session| self.is_host_session(id, session.id()));
+        if !in_use {
             self.connect_saved_connection(id, cx);
             return;
         }
@@ -883,6 +936,14 @@ impl ShelluneView {
         {
             let copy = copy::redesign_ux::redesign_ux_for(self.workspace.locale());
             self.toast(Tone::Warning, copy.host_session_gone, None, cx);
+        } else if self.pane_for(session).is_none()
+            && self.desktop_for(session).is_none()
+            && !self.has_session_form(session)
+        {
+            // Still on its way, with neither a surface nor a form: its tab says how far.
+            if !self.drafts_hold_session_switch(session, cx) {
+                self.show_terminal_start(session, cx);
+            }
         } else {
             self.activate_in(session, window, cx);
         }
@@ -1361,6 +1422,38 @@ impl ShelluneView {
         } else {
             false
         }
+    }
+
+    /// Opens the menu of a sidebar group. Like a host's menu it takes the keyboard, so
+    /// no key reaches the search or the list behind it.
+    fn open_group_menu(
+        &mut self,
+        path: GroupPath,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_open_launcher();
+        self.host_menu = None;
+        self.remember_focus(window, cx);
+        self.home_menu = Some(HomeMenu::Group(path, position));
+        window.focus(&self.root_focus.clone());
+        cx.notify();
+    }
+
+    /// Closes the page's menu without a choice: the keyboard goes back to where it was
+    /// when a group's menu took it. The other menus never take it.
+    pub(super) fn dismiss_home_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let took_keys = matches!(self.home_menu, Some(HomeMenu::Group(..)));
+        let closed = self.close_home_menu(cx);
+        if took_keys {
+            self.restore_overlay_focus(window, cx);
+        }
+        closed
     }
 
     /// The title of the page: the name of the place the list shows.
@@ -3289,8 +3382,8 @@ impl ShelluneView {
                             .absolute()
                             .inset_0()
                             .occlude()
-                            .on_any_mouse_down(cx.listener(|this, _event, _window, cx| {
-                                this.close_home_menu(cx);
+                            .on_any_mouse_down(cx.listener(|this, _event, window, cx| {
+                                this.dismiss_home_menu(window, cx);
                             })),
                     )
                     .child(
@@ -4674,13 +4767,10 @@ fn group_tree_row_element(
         .id(SharedString::from(format!("hosts.tree.{number}.more")))
         .debug_selector(move || format!("hosts.tree.{number}.more"))
         .tooltip(components::tooltip(copy::ux().home_card_more))
-        .on_click(move |event: &gpui::ClickEvent, _window, cx| {
+        .on_click(move |event: &gpui::ClickEvent, window, cx| {
             cx.stop_propagation();
             let _ = more_weak.update(cx, |this, cx| {
-                this.dismiss_open_launcher();
-                this.host_menu = None;
-                this.home_menu = Some(HomeMenu::Group(more_path.clone(), event.position()));
-                cx.notify();
+                this.open_group_menu(more_path.clone(), event.position(), window, cx);
             });
         });
     let toggle = if group.has_children {
@@ -4767,13 +4857,11 @@ fn group_tree_row_element(
         })
         .on_mouse_down(
             gpui::MouseButton::Right,
-            move |event: &gpui::MouseDownEvent, _window, cx| {
+            move |event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 let _ = menu_weak.update(cx, |this, cx| {
-                    this.dismiss_open_launcher();
-                    this.host_menu = None;
-                    this.home_menu = Some(HomeMenu::Group(menu_path.clone(), event.position));
-                    cx.notify();
+                    this.remember_exact_focus(window, cx);
+                    this.open_group_menu(menu_path.clone(), event.position, window, cx);
                 });
             },
         )

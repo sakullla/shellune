@@ -23,6 +23,8 @@ locale_table! {
         manage_snippets: "Manage…", "管理…";
         /// Show or hide the bar of favorite saved commands under the terminal.
         snippet_bar: "Shortcut bar", "快捷栏";
+        /// The menu entry that adds a row to the selection, checked while it is in it.
+        select_row: "Select", "选择";
         /// The submenu of the session menu about the session's log.
         logs_submenu: "Session log", "会话记录";
         /// Browse the saved logs of this session's target.

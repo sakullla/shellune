@@ -107,7 +107,7 @@ impl ShelluneView {
         );
         let row_gap = metrics.space(spacing::TIGHT);
         let height =
-            visible + metrics.control_height() + metrics.compact_control_height() + row_gap * 2.;
+            visible + metrics.control_height() + metrics.compact_control_height() + row_gap * 3.;
         let search = div()
             .w_full()
             .h(metrics.control_height())
@@ -214,6 +214,8 @@ impl ShelluneView {
             .flex()
             .w_full()
             .h(height)
+            // The body clips at its edge: room for the glow of the focused search field.
+            .pt(row_gap)
             .min_w_0()
             .flex_none()
             .gap(metrics.space(spacing::BASE))

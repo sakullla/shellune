@@ -38,14 +38,6 @@ use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, ThemeChoice, Tone, palette, spacing};
 use crate::app::workspace::{AttentionKind, NotifyKind, SectionState};
 
-#[cfg(test)]
-thread_local! {
-    /// The width the Markdown probe is drawn at with the labelled code toolbar of an
-    /// AI reply, when a test asks for it.
-    static LABELED_MARKDOWN_PROBE: std::cell::Cell<Option<f32>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// The ring of the bar's colour around a notice badge, so the dot stands off the
 /// control it marks; unscaled, like a border.
 const NOTICE_BADGE_RIM: f32 = 1.5;
@@ -4306,6 +4298,10 @@ pub(crate) enum PickerKind {
     VaultFilter,
     /// The context menu of one record of the vault.
     VaultRow,
+    /// The context menu of one accepted host key.
+    TrustRow,
+    /// The context menu of one row of the monitor's tables.
+    MonitorRow,
     /// How to sign in, in the host form.
     HostMethod,
     /// How to sign in, in quick connect.
@@ -4317,9 +4313,6 @@ pub(crate) enum PickerKind {
         crate::app::workbench::BottomDrawerTab,
         super::drawer::DrawerMenu,
     ),
-    /// The picker the tests drive directly.
-    #[cfg(test)]
-    Probe,
 }
 
 impl PickerKind {
@@ -4338,7 +4331,7 @@ impl PickerKind {
     pub(crate) fn is_command_menu(self) -> bool {
         matches!(
             self,
-            Self::AiMore | Self::NotesDetailMore(_) | Self::Drawer(..)
+            Self::AiMore | Self::NotesDetailMore(_) | Self::MonitorRow | Self::Drawer(..)
         )
     }
 
@@ -4383,6 +4376,8 @@ pub(crate) struct PickerItem {
     pub chosen: bool,
     /// Whether the choice can be taken now.
     pub enabled: bool,
+    /// Whether the choice destroys something; it is drawn in the danger ink.
+    pub danger: bool,
     /// Optional section heading drawn above the first visible item of a group.
     pub group: Option<SharedString>,
     search_alias: Option<SharedString>,
@@ -4405,6 +4400,7 @@ impl PickerItem {
             badge: None,
             chosen: false,
             enabled: true,
+            danger: false,
             group: None,
             search_alias: None,
             wraps: false,
@@ -4437,6 +4433,13 @@ impl PickerItem {
     #[must_use]
     pub fn chosen(mut self, chosen: bool) -> Self {
         self.chosen = chosen;
+        self
+    }
+
+    /// The same choice, marked as one that destroys something or not.
+    #[must_use]
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
         self
     }
 
@@ -4534,8 +4537,8 @@ pub(crate) fn picker_resolve_highlight(
 }
 
 /// Moves the picker highlight from `current` to the next (`down == true`) or
-/// previous (`down == false`) enabled row in `visible`, skipping disabled rows
-/// and clamping at the first/last enabled row.
+/// previous (`down == false`) enabled row in `visible`, skipping disabled rows. Stays
+/// where it is when there is none further on.
 #[must_use]
 pub(crate) fn picker_step_highlight(
     items: &[PickerItem],
@@ -4543,7 +4546,7 @@ pub(crate) fn picker_step_highlight(
     current: usize,
     down: bool,
 ) -> Option<usize> {
-    let active = picker_resolve_highlight(items, visible, current)?;
+    let active = current.min(visible.len().checked_sub(1)?);
     if down {
         (active + 1..visible.len())
             .find(|&row| items[visible[row]].enabled)
@@ -4582,6 +4585,47 @@ pub(crate) fn picker_child_index(
     child_idx
 }
 
+/// Which choice of a list is meant, however the list is rebuilt while it is open.
+///
+/// A place in the list is not enough: a transfer that starts to wait for an answer puts
+/// "overwrite" where "copy path" was. Nor is a selector, which may be numbered. A choice
+/// is the same one when it has the same name and reads the same; where two read the same,
+/// their second part has to agree as well.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PickerMark {
+    selector: SharedString,
+    label: SharedString,
+    detail: Option<SharedString>,
+}
+
+impl PickerMark {
+    fn of(items: &[PickerItem], index: usize) -> Self {
+        let item = &items[index];
+        let twin = items
+            .iter()
+            .enumerate()
+            .any(|(other, twin)| other != index && twin.label == item.label);
+        Self {
+            selector: item.selector.clone(),
+            label: item.label.clone(),
+            detail: item.detail.clone().filter(|_| twin),
+        }
+    }
+
+    fn is(&self, item: &PickerItem) -> bool {
+        self.selector == item.selector
+            && self.label == item.label
+            && (self.detail.is_none() || self.detail == item.detail)
+    }
+
+    /// The element a choice is drawn as. A press on one choice and a release on another
+    /// that took its place are two elements, and so no click.
+    fn element_id(&self) -> SharedString {
+        let detail = self.detail.clone().unwrap_or_default();
+        format!("{}\n{}\n{detail}", self.selector, self.label).into()
+    }
+}
+
 /// What a pick does: the view, and the index of the item in the list it was given.
 type PickHandler = Rc<dyn Fn(&mut ShelluneView, usize, &mut Window, &mut Context<ShelluneView>)>;
 
@@ -4592,8 +4636,14 @@ pub(crate) struct OpenPicker {
     query: gpui::Entity<TextField>,
     /// The search the list was last narrowed by: a new phrase marks the first row.
     phrase: String,
-    /// The row Enter takes, as an index into the narrowed list.
+    /// The row the mark starts on, as an index into the narrowed list.
     highlight: usize,
+    /// The choice Enter takes, once a frame has shown it. The mark stays with it when the
+    /// list is rebuilt, and never passes to the choice that took its place.
+    marked: std::cell::RefCell<Option<PickerMark>>,
+    /// Whether the marked choice is no longer offered: the picker closes before the next
+    /// frame.
+    lost: std::cell::Cell<bool>,
     scroll: gpui::ScrollHandle,
     list_scroll: gpui::UniformListScrollHandle,
     pub(super) model_catalog: std::cell::OnceCell<super::ai::ModelCatalog>,
@@ -4614,6 +4664,20 @@ impl OpenPicker {
     /// Marks the picker as not drawn yet in the frame that is starting.
     pub(super) fn begin_frame(&self) {
         self.drawn.set(false);
+    }
+
+    /// The row of the marked choice in the list as it is now: the starting row before
+    /// anything was marked, `None` in a list with nothing to take, and an error when the
+    /// marked choice is gone.
+    fn marked_row(&self, items: &[PickerItem], visible: &[usize]) -> Result<Option<usize>, ()> {
+        match self.marked.borrow().as_ref() {
+            None => Ok(picker_resolve_highlight(items, visible, self.highlight)),
+            Some(mark) => visible
+                .iter()
+                .position(|&index| mark.is(&items[index]))
+                .map(Some)
+                .ok_or(()),
+        }
     }
 
     /// Whether the last frame drew the picker.
@@ -4673,6 +4737,7 @@ impl ShelluneView {
             {
                 picker.phrase = text;
                 picker.highlight = 0;
+                picker.marked.replace(None);
                 picker.scroll.set_offset(Default::default());
                 picker.scroll.scroll_to_item(0);
                 picker
@@ -4693,6 +4758,8 @@ impl ShelluneView {
             query,
             phrase: String::new(),
             highlight: 0,
+            marked: Default::default(),
+            lost: Default::default(),
             scroll: gpui::ScrollHandle::new(),
             list_scroll: Default::default(),
             model_catalog: Default::default(),
@@ -4717,6 +4784,18 @@ impl ShelluneView {
         }
     }
 
+    /// Before a frame is built: closes the picker whose marked choice went away while it
+    /// was open, and gives the keyboard back.
+    pub(crate) fn settle_lost_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .open_picker
+            .as_ref()
+            .is_some_and(|picker| picker.lost.get())
+        {
+            self.close_picker(window, cx);
+        }
+    }
+
     /// Escape's step for the picker: closes it when it is on screen. One left open
     /// by a panel that has gone is dropped without spending the key.
     pub(super) fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -4729,18 +4808,19 @@ impl ShelluneView {
         drawn
     }
 
-    /// Takes the choice at `index` of `items`: closes the picker, then does the pick.
+    /// Takes the choice `mark` names in `items`: closes the picker, then does the pick.
+    /// One that is not offered, or not now, does nothing.
     fn take_pick(
         &mut self,
         items: &[PickerItem],
-        index: usize,
+        mark: &PickerMark,
         on_pick: &PickHandler,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !items.get(index).is_some_and(|item| item.enabled) {
+        let Some(index) = items.iter().position(|item| item.enabled && mark.is(item)) else {
             return;
-        }
+        };
         self.close_picker(window, cx);
         on_pick(self, index, window, cx);
         cx.notify();
@@ -4778,16 +4858,19 @@ impl ShelluneView {
         }
         let visible = picker_matches(items, search.text());
         let last = visible.len().saturating_sub(1);
+        let Ok(marked) = picker.marked_row(items, &visible) else {
+            cx.stop_propagation();
+            return;
+        };
         let next = match key {
             "down" | "up" => {
-                picker_step_highlight(items, &visible, picker.highlight, key == "down")
+                picker_step_highlight(items, &visible, marked.unwrap_or(0), key == "down")
             }
             "home" => picker_resolve_highlight(items, &visible, 0),
             "end" => picker_resolve_highlight(items, &visible, last),
             "pageup" | "pagedown" => {
                 let step = PICKER_ROWS as usize - 1;
-                let current =
-                    picker_resolve_highlight(items, &visible, picker.highlight).unwrap_or(0);
+                let current = marked.unwrap_or(0);
                 let goal = if key == "pageup" {
                     current.saturating_sub(step)
                 } else {
@@ -4796,8 +4879,10 @@ impl ShelluneView {
                 picker_resolve_highlight(items, &visible, goal)
             }
             "enter" => {
-                if let Some(row) = picker_resolve_highlight(items, &visible, picker.highlight) {
-                    self.take_pick(items, visible[row], on_pick, window, cx);
+                // A choice that cannot be taken just now is not swapped for another one.
+                if let Some(row) = marked {
+                    let mark = PickerMark::of(items, visible[row]);
+                    self.take_pick(items, &mark, on_pick, window, cx);
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -4806,7 +4891,9 @@ impl ShelluneView {
             _ => unreachable!(),
         };
         if let Some(row) = next {
-            picker.highlight = row;
+            picker
+                .marked
+                .replace(Some(PickerMark::of(items, visible[row])));
             let child = if row == 0 {
                 0
             } else {
@@ -4972,90 +5059,6 @@ impl ShelluneView {
         self.markdown_code_actions_for(SharedString::from("md"), cx)
     }
 
-    /// The picker the tests drive: a drop-down over `count` choices drawn above the
-    /// page, which records what is picked.
-    #[cfg(test)]
-    pub(super) fn picker_probe(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let count = self.picker_probe.as_ref()?.count;
-        let items = (0..count)
-            .map(|index| {
-                let name = if index % 2 == 0 { "alpha" } else { "bravo" };
-                PickerItem::new(
-                    format!("picker.probe.item.{index}"),
-                    format!("{name} {index}"),
-                )
-                .detail(format!("host-{index}.example"))
-            })
-            .collect();
-        Some(
-            div()
-                .absolute()
-                .top(px(48.0))
-                .left(px(48.0))
-                .occlude()
-                .child(self.select_control(
-                    PickerKind::Probe,
-                    "picker.probe.trigger",
-                    "Probe",
-                    None,
-                    true,
-                    items,
-                    |this, index, _window, cx| {
-                        if let Some(probe) = this.picker_probe.as_mut() {
-                            probe.picked.push(index);
-                        }
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .into_any_element(),
-        )
-    }
-
-    /// The Markdown the tests draw through the shared renderer, with code buttons: the
-    /// icon toolbar, or the labelled one of an AI reply at the width a test chose.
-    #[cfg(test)]
-    pub(super) fn markdown_probe(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let source = self.markdown_probe.as_ref()?;
-        let blocks = shellune_core::parse_markdown(source);
-        let labeled = LABELED_MARKDOWN_PROBE.with(std::cell::Cell::get);
-        let mut options = self.markdown_options("probe", cx);
-        if labeled.is_some() {
-            options = options.with_labeled_code_toolbar(crate::app::markdown::LabeledCodeToolbar {
-                target: Some(SharedString::from("probe")),
-                on_more: Rc::new(|_, _, _| {}),
-                open_more: None,
-            });
-        }
-        Some(
-            div()
-                .absolute()
-                .top(px(120.0))
-                .left(px(48.0))
-                .w(px(labeled.unwrap_or(480.0)))
-                .occlude()
-                .debug_selector(|| "probe.markdown".to_owned())
-                .child(crate::app::markdown::render_markdown(
-                    &blocks,
-                    &options,
-                    self.metrics(),
-                ))
-                .into_any_element(),
-        )
-    }
-
-    /// The Markdown probe is not drawn outside the tests.
-    #[cfg(not(test))]
-    pub(super) fn markdown_probe(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
-        None
-    }
-
-    /// The probe's picker is not drawn outside the tests.
-    #[cfg(not(test))]
-    pub(super) fn picker_probe(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
-        None
-    }
-
     /// Whether any picker is open, for a test.
     #[cfg(test)]
     pub(crate) fn picker_open_for_test(&self) -> bool {
@@ -5070,11 +5073,4 @@ impl ShelluneView {
             .as_ref()
             .map(|picker| picker.drawn_rows.borrow().clone())
     }
-}
-
-/// The tests' picker: how many choices it offers and what was picked.
-#[cfg(test)]
-pub(crate) struct PickerProbe {
-    count: usize,
-    picked: Vec<usize>,
 }

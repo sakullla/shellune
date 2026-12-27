@@ -2439,9 +2439,10 @@ pub struct TerminalPane {
     /// Openable `http(s)://` URL under the pointer when the right-click menu opened.
     menu_link: Option<String>,
     /// The keyboard cursor of the open menu, shared by the right-click menu and the
-    /// "more" menu (ADR-5): the row's index in the menu's row list, `None` when the
-    /// menu was opened with the pointer and no arrow key has been pressed yet.
-    menu_cursor: Option<usize>,
+    /// "more" menu (ADR-5), `None` when the menu was opened with the pointer and no arrow
+    /// key has been pressed yet. It is the row itself and not its place: output that ends
+    /// a selection takes rows out of the open menu, and "clear" must not slide under it.
+    menu_cursor: Option<MenuRow>,
     /// Scroll position of the right-click menu's card, so the cursor row can be
     /// scrolled into view in a menu taller than its cap.
     menu_scroll: gpui::ScrollHandle,
@@ -10138,13 +10139,27 @@ impl TerminalPane {
         cx.notify();
     }
 
-    /// Whether a row of the open menu can be activated, per row index.
-    fn open_menu_selectable(&self, cx: &mut Context<Self>) -> Vec<bool> {
-        let rows = if self.menu.is_some() {
+    /// The rows of the open menu.
+    fn open_menu_rows(&self, cx: &mut Context<Self>) -> Vec<MenuRow> {
+        if self.menu.is_some() {
             self.context_menu_rows(cx)
         } else {
             self.more_menu_rows()
-        };
+        }
+    }
+
+    /// Where the keyboard's row is in `rows`, if it is still there.
+    fn menu_cursor_in(&self, rows: &[MenuRow]) -> Option<usize> {
+        let mark = self.menu_cursor?;
+        rows.iter().position(|row| match (row, mark) {
+            (MenuRow::Context(command, _), MenuRow::Context(marked, _)) => *command == marked,
+            (MenuRow::Tool(command, _), MenuRow::Tool(marked, _)) => *command == marked,
+            _ => *row == mark,
+        })
+    }
+
+    /// Whether a row of a menu can be activated, per row index.
+    fn menu_selectable(rows: &[MenuRow]) -> Vec<bool> {
         rows.iter()
             .map(|row| match row {
                 MenuRow::Context(_, enabled) | MenuRow::Tool(_, enabled) => *enabled,
@@ -10185,7 +10200,9 @@ impl TerminalPane {
             }
             return;
         }
-        let selectable = self.open_menu_selectable(cx);
+        let rows = self.open_menu_rows(cx);
+        let selectable = Self::menu_selectable(&rows);
+        let mut cursor = self.menu_cursor_in(&rows);
         let scroll = if self.menu.is_some() {
             self.menu_scroll.clone()
         } else {
@@ -10193,25 +10210,22 @@ impl TerminalPane {
         };
         match keystroke.key.as_str() {
             "up" => {
-                self.menu_cursor = components::step_menu_cursor(self.menu_cursor, &selectable, -1);
+                cursor = components::step_menu_cursor(cursor, &selectable, -1);
             }
             "down" => {
-                self.menu_cursor = components::step_menu_cursor(self.menu_cursor, &selectable, 1);
+                cursor = components::step_menu_cursor(cursor, &selectable, 1);
             }
             "home" => {
-                self.menu_cursor = selectable.iter().position(|row| *row);
+                cursor = selectable.iter().position(|row| *row);
             }
             "end" => {
-                self.menu_cursor = selectable.iter().rposition(|row| *row);
+                cursor = selectable.iter().rposition(|row| *row);
             }
             "right" if self.menu.is_some() => {
-                let Some(index) = self.menu_cursor else {
+                let Some(index) = cursor else {
                     return;
                 };
-                let on_submenu = matches!(
-                    self.context_menu_rows(cx).get(index),
-                    Some(MenuRow::Submenu)
-                );
+                let on_submenu = matches!(rows.get(index), Some(MenuRow::Submenu));
                 if self.menu_submenu.parent_key("right", index, on_submenu) {
                     cx.notify();
                 }
@@ -10221,13 +10235,8 @@ impl TerminalPane {
                 if event.is_held {
                     return;
                 }
-                let Some(index) = self.menu_cursor else {
+                let Some(index) = cursor else {
                     return;
-                };
-                let rows = if self.menu.is_some() {
-                    self.context_menu_rows(cx)
-                } else {
-                    self.more_menu_rows()
                 };
                 match rows.get(index) {
                     Some(MenuRow::Submenu) => {
@@ -10248,7 +10257,8 @@ impl TerminalPane {
             }
             _ => return,
         }
-        if let Some(index) = self.menu_cursor {
+        self.menu_cursor = cursor.map(|index| rows[index]);
+        if let Some(index) = cursor {
             // The tools menu draws its three font rows as one line, its last child.
             let child = if self.menu.is_some() {
                 index
@@ -10409,8 +10419,8 @@ impl TerminalPane {
         self.note_menu_highlight();
         let rows = self.context_menu_rows(cx);
         self.menu_cursor = rows
-            .iter()
-            .position(|row| matches!(row, MenuRow::Context(_, true)));
+            .into_iter()
+            .find(|row| matches!(row, MenuRow::Context(_, true)));
         cx.notify();
     }
 
@@ -10439,8 +10449,8 @@ impl TerminalPane {
         self.more_menu = Some(corner);
         self.menu_cursor = self
             .more_menu_rows()
-            .iter()
-            .position(|row| matches!(row, MenuRow::Tool(_, true)));
+            .into_iter()
+            .find(|row| matches!(row, MenuRow::Tool(_, true)));
         cx.notify();
     }
 
@@ -10518,8 +10528,8 @@ impl TerminalPane {
     /// The menu cursor's row, for tests that walk a menu by key.
     #[cfg(test)]
     #[must_use]
-    pub fn menu_cursor_for_test(&self) -> Option<usize> {
-        self.menu_cursor
+    pub fn menu_cursor_for_test(&self, cx: &mut Context<Self>) -> Option<usize> {
+        self.menu_cursor_in(&self.open_menu_rows(cx))
     }
 
     /// Whether the right-click menu is open, for tests.
@@ -11657,8 +11667,8 @@ impl TerminalPane {
         self.more_menu = Some(point(px(CAPTURE_TOOLS_MENU_X), px(CAPTURE_TOOLS_MENU_Y)));
         self.menu_cursor = self
             .more_menu_rows()
-            .iter()
-            .position(|row| matches!(row, MenuRow::Tool(_, true)));
+            .into_iter()
+            .find(|row| matches!(row, MenuRow::Tool(_, true)));
         cx.notify();
     }
 
@@ -12833,6 +12843,7 @@ impl TerminalPane {
         let metrics = theme::metrics();
         let viewport = window.viewport_size();
         let rows = self.context_menu_rows(cx);
+        let cursor = self.menu_cursor_in(&rows);
         let mut menu = components::menu_card("terminal.menu", metrics)
             .min_w(metrics.scale(CONTEXT_MENU_MIN_WIDTH))
             .id("terminal.menu.scroll")
@@ -12849,7 +12860,7 @@ impl TerminalPane {
                 }
                 MenuRow::Context(command, enabled) => {
                     let (label, icon, shortcut, id) = self.context_command_visual(command);
-                    let selected = self.menu_cursor == Some(index) && enabled;
+                    let selected = cursor == Some(index) && enabled;
                     let ux =
                         crate::app::copy::menus_redesign_ux::menus_redesign_ux_for(self.locale);
                     let hint = match command {
@@ -12899,8 +12910,7 @@ impl TerminalPane {
                     });
                 }
                 MenuRow::Submenu => {
-                    let selected =
-                        self.menu_cursor == Some(index) && !self.menu_submenu.keyboard_inside();
+                    let selected = cursor == Some(index) && !self.menu_submenu.keyboard_inside();
                     let place = self.menu_split_row.clone();
                     menu = menu.child(
                         components::menu_submenu_entry(
@@ -14048,7 +14058,8 @@ impl TerminalPane {
     fn tool_entries(&self, metrics: Metrics, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let strings = self.locale.strings();
         let can_copy = self.core.has_selection();
-        let selected = |index: usize| self.menu_cursor == Some(index);
+        let cursor = self.menu_cursor_in(&self.more_menu_rows());
+        let selected = |index: usize| cursor == Some(index);
         // A shortcut reads the same here as in the context menu and the session's
         // "more" menu (R5).
         let copy = components::menu_entry_selected(
@@ -14088,7 +14099,7 @@ impl TerminalPane {
         .on_click(cx.listener(|this, _event, window, cx| {
             this.run_tool_command(ToolCommand::Mode, window, cx);
         }));
-        let step = match self.menu_cursor {
+        let step = match cursor {
             Some(3) => Some(FontStep::Decrease),
             Some(4) => Some(FontStep::Reset),
             Some(5) => Some(FontStep::Increase),

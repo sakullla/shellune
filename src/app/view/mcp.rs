@@ -7908,7 +7908,7 @@ impl ShelluneView {
             .px(px(0.))
     }
 
-    /// One part of the settings card, under a subtle hairline.
+    /// One part of the settings page, under a subtle hairline.
     fn mcp_page_part(selector: &'static str, metrics: theme::Metrics) -> Div {
         div()
             .flex()
@@ -7916,7 +7916,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
-            .px(metrics.space(spacing::BASE))
             .py(metrics.space(spacing::SNUG))
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
@@ -8004,11 +8003,9 @@ impl ShelluneView {
         self.mcp_wire_settings_inputs(cx);
         let running = self.mcp_settings_endpoint().is_some();
         let mut card = self
-            .settings_surface_card("mcp-server")
-            .p(px(0.))
+            .settings_block("mcp-server")
             .gap(px(0.))
             .flex_none()
-            .overflow_hidden()
             .child(self.mcp_status_section(running, cx));
 
         // While off, the page is the status card and its note; only the folded
@@ -8235,8 +8232,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::HALF))
-            .px(metrics.space(spacing::BASE))
-            .py(metrics.space(spacing::SNUG))
+            .pb(metrics.space(spacing::SNUG))
             .debug_selector(|| "settings.mcp.header".to_owned())
             .child(state_line)
             .children(endpoint_line)
@@ -8914,7 +8910,6 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.space(spacing::HAIRLINE))
-                .px(metrics.space(spacing::TIGHT))
                 .py(metrics.space(spacing::HAIRLINE))
                 .debug_selector(|| "settings.mcp.advanced".to_owned())
                 .child(components::section_label(redesign.local_advanced, metrics))
@@ -8965,7 +8960,6 @@ impl ShelluneView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.space(spacing::BASE))
                     .py(metrics.space(spacing::SNUG))
                     .child(heading),
             );
@@ -9048,12 +9042,15 @@ impl ShelluneView {
                 .min_w_0()
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(self.settings_card_row(
-                    "mcp-port",
-                    strings.port_label,
-                    redesign.local_port_hint,
-                    port_control,
-                )),
+                .child(
+                    self.settings_explained_row(
+                        "mcp-port",
+                        strings.port_label,
+                        redesign.local_port_hint,
+                        port_control,
+                    )
+                    .py(metrics.space(spacing::SNUG)),
+                ),
         );
 
         // Configurable approval wait timeout (15..=600s, default 120s, R8/R9).
@@ -9131,12 +9128,15 @@ impl ShelluneView {
                 .min_w_0()
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(self.settings_card_row(
-                    "mcp-timeout",
-                    strings.timeout_label,
-                    redesign.local_timeout_hint,
-                    timeout_control,
-                )),
+                .child(
+                    self.settings_explained_row(
+                        "mcp-timeout",
+                        strings.timeout_label,
+                        redesign.local_timeout_hint,
+                        timeout_control,
+                    )
+                    .py(metrics.space(spacing::SNUG)),
+                ),
         );
 
         // Bearer Token (masked by default) + Show/Hide + Copy + Rotate (confirmed inline).
@@ -9234,19 +9234,21 @@ impl ShelluneView {
                 .min_w_0()
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(self.settings_card_row(
-                    "mcp-token",
-                    strings.token_label,
-                    redesign.local_token_hint,
-                    token_control,
-                )),
+                .child(
+                    self.settings_explained_row(
+                        "mcp-token",
+                        strings.token_label,
+                        redesign.local_token_hint,
+                        token_control,
+                    )
+                    .py(metrics.space(spacing::SNUG)),
+                ),
         );
         if let Some(warning) = self.mcp.token_warning() {
             section = section.child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.space(spacing::BASE))
                     .pb(metrics.space(spacing::SNUG))
                     .child(Self::mcp_notice(
                         Tone::Warning,
@@ -9261,7 +9263,6 @@ impl ShelluneView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(metrics.space(spacing::BASE))
                     .pb(metrics.space(spacing::SNUG))
                     .child(
                         components::banner(Tone::Warning, metrics)
@@ -9432,7 +9433,7 @@ impl ShelluneView {
                 .py(metrics.space(spacing::HALF))
                 .when(!first, |row| {
                     row.border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
+                        .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 })
                 .debug_selector(move || format!("settings.mcp.tool.{name}"))
                 .child(
@@ -9479,11 +9480,10 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SURFACE))
+            // The edge is the keyboard's: it is drawn only while the list has the focus.
             .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .px(metrics.space(spacing::SNUG))
-            .py(metrics.space(spacing::TIGHT))
+            .border_color(theme::clear())
+            .pr(crate::app::scrollbar::track_width(metrics))
             .child(group_label(
                 strings.tools_direct_label,
                 "settings.mcp.tools.direct",

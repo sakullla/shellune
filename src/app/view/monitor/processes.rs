@@ -1,6 +1,8 @@
 //! Process table, tree, selection details and per-process actions.
 
+use super::menu::MonitorRow;
 use super::*;
+use gpui::MouseButton;
 
 const PROCESS_TOOLBAR_WIDTH: f32 = 700.0;
 const COMMAND_EXTRA_WIDTH: f32 = 96.0;
@@ -488,6 +490,10 @@ impl ShelluneView {
                 }
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                self.monitor_row_menu_listener(session_id, MonitorRow::Process(pid), cx),
+            )
             .child(number(pid.to_string(), COL_PID_WIDTH))
             .child(name_cell);
         let wide = columns == ProcessColumns::Wide;

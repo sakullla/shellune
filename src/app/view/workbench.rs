@@ -23,6 +23,9 @@ use crate::app::workbench::{
     WorkbenchLeftState, WorkbenchRegion, step_workbench_region,
 };
 
+/// The narrowest shared column that names the tools taking turns in it, before zoom. The
+/// active tool's own row stands beside them; a narrower column shows their icons.
+const DOCK_NAMES_MIN_WIDTH: f32 = 620.0;
 /// Subtle border opacity separating the left workbench sidebar from the workspace canvas.
 const SIDEBAR_BORDER_ALPHA: f32 = 0.55;
 /// Width of the draggable divider between right-dock panels, before scaling.
@@ -182,6 +185,26 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Gives the keyboard back to what had it before the quick hosts took it, or to the
+    /// terminal when that is no longer on screen.
+    pub(super) fn leave_quick_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self
+            .quick_hosts_return
+            .take()
+            .and_then(|handle| handle.upgrade());
+        if !self.shows_terminal(self.workspace.destination()) {
+            return;
+        }
+        match before.filter(|handle| self.root_focus.contains(handle, window)) {
+            Some(handle) => {
+                self.pane_focus_pending = None;
+                window.focus(&handle);
+            }
+            None => self.pane_focus_pending = self.active,
+        }
+        cx.notify();
+    }
+
     /// Explicitly sets the unified left workbench sidebar mode (`Expanded` / `Rail` / `Hidden`).
     pub(super) fn set_workbench_left_mode(
         &mut self,
@@ -308,8 +331,9 @@ impl ShelluneView {
                 )
                 .child(div().flex_1().h_full().bg(theme::scrim()).on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         if this.workbench_left.close_overlay() {
+                            this.leave_quick_hosts(window, cx);
                             cx.notify();
                         }
                     }),
@@ -1132,6 +1156,11 @@ impl ShelluneView {
         }
     }
 
+    /// Whether the tools sharing the column of `tool` are told by name there.
+    pub(super) fn dock_tabs_named(&self, tool: DockTool) -> bool {
+        self.right_dock_tool_width(tool) >= self.metrics().scale(DOCK_NAMES_MIN_WIDTH)
+    }
+
     /// Compact switcher tab strip integrated directly into the active panel's single
     /// header bar when 2 tools share 1 column (`SingleTabbed` or `NarrowFull`),
     /// eliminating double headers (R2).
@@ -1153,10 +1182,12 @@ impl ShelluneView {
             .filter(|t| tools.contains(t))
             .or_else(|| tools.last().copied())?;
         let metrics = self.metrics();
+        let named = self.dock_tabs_named(active);
 
         let mut tabs = div()
             .flex()
-            .flex_1()
+            .when(named, |tabs| tabs.flex_1())
+            .when(!named, |tabs| tabs.flex_none())
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE))
             .min_w_0()
@@ -1166,7 +1197,7 @@ impl ShelluneView {
             let selected = tool == active;
             let (icon, label) = self.dock_tool_label(tool);
             let selector = format!("right_dock.tab.{}", tool.id());
-            tabs = tabs.child(
+            let button = if named {
                 components::icon_label_button_sized(
                     icon,
                     label,
@@ -1178,19 +1209,25 @@ impl ShelluneView {
                     components::ButtonSize::Compact,
                     metrics,
                 )
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
                 .h(metrics.hit_target())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.right_dock.contains(tool) {
-                        this.right_dock.focus(tool);
-                    } else {
-                        this.open_right_dock_tool(tool, cx);
-                    }
-                    this.sync_session_side_panel_from_dock();
-                    this.monitor_follow_surface(cx);
-                    cx.notify();
-                })),
+            } else {
+                components::toggle_icon_button(icon, selected, metrics).flex_none()
+            };
+            tabs = tabs.child(
+                button
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .when(!named, |button| button.tooltip(components::tooltip(label)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.right_dock.contains(tool) {
+                            this.right_dock.focus(tool);
+                        } else {
+                            this.open_right_dock_tool(tool, cx);
+                        }
+                        this.sync_session_side_panel_from_dock();
+                        this.monitor_follow_surface(cx);
+                        cx.notify();
+                    })),
             );
         }
         Some(tabs)

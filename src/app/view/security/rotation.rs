@@ -331,7 +331,7 @@ impl ShelluneView {
         let copy = public_key.to_owned();
         let gap = metrics.space(spacing::TIGHT);
         let mut actions = div().flex().items_center().flex_wrap().gap(gap).child(
-            components::compact_button(strings.copy_public_key, Variant::Primary, metrics)
+            components::compact_button(strings.copy_public_key, Variant::Secondary, metrics)
                 .id("security.rotation.copy")
                 .debug_selector(|| "security.rotation.copy".to_owned())
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -378,9 +378,18 @@ impl ShelluneView {
                 }))
             }),
         );
-        components::settings_surface_card(metrics)
+        // The page's one solid button stays "New password": what a rotation left behind is
+        // a note above the list, told from it by the hairline under it.
+        div()
+            .flex()
+            .flex_col()
             .flex_none()
+            .w_full()
+            .min_w_0()
             .gap(gap)
+            .pb(metrics.space(spacing::SNUG))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "security.rotation.result".to_owned())
             .child(
                 div()

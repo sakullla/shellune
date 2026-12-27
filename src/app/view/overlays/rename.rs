@@ -305,7 +305,7 @@ impl ShelluneView {
             .child(restore.debug_selector(|| "tab.rename.auto".to_owned()))
             .child(div().flex_1())
             .child(components::tab_button(
-                components::button(copy::ux().fwd_cancel, Variant::Secondary, metrics)
+                components::button(copy::ux().fwd_cancel, Variant::Ghost, metrics)
                     .id("tab.rename.cancel")
                     .debug_selector(|| "tab.rename.cancel".to_owned())
                     .on_click(cx.listener(|view, _, window, cx| view.close_tab_rename(window, cx))),

@@ -514,10 +514,10 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
             .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SURFACE))
+            // The edge is the keyboard's: it is drawn only while the list has the focus.
             .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .p(metrics.space(spacing::SNUG))
+            .border_color(theme::clear())
+            .pr(crate::app::scrollbar::track_width(metrics))
             .children(
                 events
                     .iter()

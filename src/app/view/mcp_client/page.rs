@@ -41,7 +41,6 @@ fn row(metrics: theme::Metrics) -> Div {
 fn section(metrics: theme::Metrics) -> Div {
     stack(metrics)
         .flex_none()
-        .px(metrics.space(spacing::BASE))
         .py(metrics.space(spacing::SNUG))
         .border_t_1()
         .border_color(theme::swatch(palette::BORDER_SUBTLE))
@@ -113,13 +112,11 @@ impl ShelluneView {
         let ux = mcp_redesign_ux_for(locale);
         let metrics = self.metrics();
         let card = self
-            .settings_surface_card("ext-mcp-clients")
-            .p(px(0.))
+            .settings_block("ext-mcp-clients")
             .gap(px(0.))
-            .flex_none()
-            .overflow_hidden();
+            .flex_none();
         if let Some(problem) = self.ext_mcp.library.read_problem() {
-            return card.p(metrics.space(spacing::BASE)).child(
+            return card.child(
                 components::callout_frame(Tone::Danger, "settings.ext_mcp.read_problem", metrics)
                     .child(
                         stack(metrics)
@@ -144,7 +141,6 @@ impl ShelluneView {
             return card.child(
                 stack(metrics)
                     .items_center()
-                    .px(metrics.space(spacing::BASE))
                     .py(metrics.space(spacing::LOOSE + spacing::BASE))
                     .gap(metrics.space(spacing::SNUG))
                     .debug_selector(|| "settings.ext_mcp.empty".to_owned())
@@ -187,8 +183,7 @@ impl ShelluneView {
             row(metrics)
                 .debug_selector(|| "settings.ext_mcp.header".to_owned())
                 .justify_between()
-                .px(metrics.space(spacing::BASE))
-                .py(metrics.space(spacing::SNUG))
+                .pb(metrics.space(spacing::SNUG))
                 .child(inline_title(summary, metrics))
                 .child(add),
         )
@@ -663,7 +658,7 @@ impl ShelluneView {
             .gap(px(0.))
             .debug_selector(|| "settings.ext_mcp.editor".to_owned());
         if editor.saving {
-            return form.p(metrics.space(spacing::BASE)).child(
+            return form.child(
                 row(metrics)
                     .child(components::loading_indicator(metrics))
                     .child(inline_title(ux.external_save_busy, metrics)),
@@ -745,7 +740,7 @@ impl ShelluneView {
             );
         let mut fields = stack(metrics)
             .gap(metrics.space(spacing::SNUG))
-            .p(metrics.space(spacing::BASE))
+            .pb(metrics.space(spacing::BASE))
             .child(header)
             .child(common)
             .child(row(metrics).child(transport));

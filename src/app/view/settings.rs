@@ -1235,7 +1235,7 @@ fn terminal_block_for_control_focus(id: &str) -> Option<usize> {
 /// A row is here because its sentence says something a name cannot and that matters
 /// before the control is touched: what is protected or sent and where a secret is kept,
 /// what is recorded, replaced or left behind, or when a change takes effect.
-const KEPT_HINTS: [&str; 25] = [
+const KEPT_HINTS: [&str; 26] = [
     // Security and privacy.
     "ssh_profile",
     "auto_reconnect",
@@ -1264,6 +1264,8 @@ const KEPT_HINTS: [&str; 25] = [
     "sync-auto",
     "module-monitor-status-pill",
     "update-auto",
+    // The placeholders a command may use, which nothing else on the row names.
+    "external-editor",
 ];
 
 /// Whether row `id` draws the sentence under its name.
@@ -1806,13 +1808,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(self.metrics().space(spacing::SNUG))
-            .debug_selector(move || format!("settings.card.{id}"))
-    }
-
-    /// The framed card of the settings pages that have not moved to
-    /// [`Self::settings_card`] or [`Self::settings_block`] yet.
-    pub(super) fn settings_surface_card(&self, id: &'static str) -> Div {
-        components::settings_surface_card(self.metrics())
             .debug_selector(move || format!("settings.card.{id}"))
     }
 
@@ -5822,21 +5817,6 @@ impl ShelluneView {
         control: impl IntoElement,
     ) -> Div {
         self.settings_row_with(id, label, hint, true, control)
-    }
-
-    /// A [`Self::settings_explained_row`] with the side padding of a framed card, for the
-    /// MCP server page, which still draws one.
-    pub(super) fn settings_card_row(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        hint: &'static str,
-        control: impl IntoElement,
-    ) -> Div {
-        let metrics = self.metrics();
-        self.settings_explained_row(id, label, hint, control)
-            .px(metrics.space(spacing::BASE))
-            .py(metrics.space(spacing::SNUG))
     }
 
     /// The row is at most as wide as its section. Its label keeps a floor, and the control

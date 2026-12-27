@@ -1,7 +1,9 @@
 //! Container overview, engine selection, statistics and lifecycle controls.
 
+use super::menu::MonitorRow;
 use super::*;
 use crate::app::monitor::image_key;
+use gpui::MouseButton;
 
 /// Commands and the displayed details use the same sampled container and privilege.
 struct ContainerRow<'a> {
@@ -21,15 +23,48 @@ struct ContainerRow<'a> {
 
 impl ContainerRow<'_> {
     fn name(&self) -> &str {
-        if self.item.name.is_empty() {
-            &self.item.id
-        } else {
-            &self.item.name
-        }
+        container_name(self.item)
     }
 
     fn running(&self) -> bool {
-        self.item.state.eq_ignore_ascii_case("running")
+        container_running(self.item)
+    }
+}
+
+pub(super) fn container_name(item: &ContainerInfo) -> &str {
+    if item.name.is_empty() {
+        &item.id
+    } else {
+        &item.name
+    }
+}
+
+pub(super) fn container_running(item: &ContainerInfo) -> bool {
+    item.state.eq_ignore_ascii_case("running")
+}
+
+/// What can be done to a container, for its details and its menu: the action, its words
+/// and the end of its selector.
+pub(super) fn container_lifecycle(
+    running: bool,
+    ux: &MonitorUxStrings,
+) -> Vec<(ContainerAction, &'static str, &'static str)> {
+    if running {
+        vec![
+            (ContainerAction::Stop, ux.action_stop, "stop"),
+            (ContainerAction::Restart, ux.action_restart, "restart"),
+            (
+                ContainerAction::ForceStop,
+                ux.action_force_stop,
+                "forcestop",
+            ),
+            (ContainerAction::Remove, ux.action_remove, "remove"),
+        ]
+    } else {
+        vec![
+            (ContainerAction::Start, ux.action_start, "start"),
+            (ContainerAction::Remove, ux.action_remove, "remove"),
+        ]
     }
 }
 
@@ -152,6 +187,7 @@ impl ShelluneView {
                         let pick = image_key(image);
                         let selected = chosen == Some(pick.as_str());
                         let selector = format!("monitor.img.{reference}");
+                        let menu = MonitorRow::Image(pick.clone());
                         let row = table::row(selected, metrics)
                             .id(SharedString::from(format!("monitor.img.{pick}")))
                             .debug_selector(move || selector.clone())
@@ -160,6 +196,10 @@ impl ShelluneView {
                                 st.container_actions_for = (!selected).then(|| pick.clone());
                                 cx.notify();
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                self.monitor_row_menu_listener(session_id, menu, cx),
+                            )
                             .child(table::name(reference.clone(), metrics))
                             .when(wide, |row| {
                                 row.child(table::cell(None, metrics).child(image.created.clone()))
@@ -179,15 +219,14 @@ impl ShelluneView {
                                 let id = image.id.clone();
                                 self.monitor_stop(b)
                                     .on_click(cx.listener(move |view, _, _, cx| {
-                                        let st =
-                                            view.monitor.ensure(session_id, &view.monitor_prefs);
-                                        st.pending_confirm = Some(MonitorConfirm::ImageRemove {
+                                        view.monitor_request_image_remove(
+                                            session_id,
                                             engine,
                                             privilege,
-                                            id: id.clone(),
-                                            reference: reference.clone(),
-                                        });
-                                        cx.notify();
+                                            id.clone(),
+                                            reference.clone(),
+                                            cx,
+                                        );
                                     }))
                             });
                             table::details(metrics)
@@ -470,6 +509,10 @@ impl ShelluneView {
                 st.container_actions_for = (!selected).then(|| pick.clone());
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                self.monitor_row_menu_listener(session_id, MonitorRow::Container(cid.clone()), cx),
+            )
             .child(
                 table::name(row.name().to_owned(), metrics)
                     .id(SharedString::from(format!("monitor.ctr.name.{cid}")))
@@ -625,28 +668,12 @@ impl ShelluneView {
             (row.session_id, row.kind, row.metrics, row.can_act);
         let (engine, privilege) = (row.engine, row.privilege);
         let cid = &row.item.id;
-        let lifecycle: &[(ContainerAction, &str, &str)] = if row.running() {
-            &[
-                (ContainerAction::Stop, ux.action_stop, "stop"),
-                (ContainerAction::Restart, ux.action_restart, "restart"),
-                (
-                    ContainerAction::ForceStop,
-                    ux.action_force_stop,
-                    "forcestop",
-                ),
-                (ContainerAction::Remove, ux.action_remove, "remove"),
-            ]
-        } else {
-            &[
-                (ContainerAction::Start, ux.action_start, "start"),
-                (ContainerAction::Remove, ux.action_remove, "remove"),
-            ]
-        };
+        let lifecycle = container_lifecycle(row.running(), ux);
         let key = cid.clone();
         let mut commands = table::commands(metrics)
             .debug_selector(move || format!("monitor.ctr.actions.{key}"))
             .children(self.monitor_container_terminals(row, "", cx));
-        for &(action, label, tag) in lifecycle {
+        for (action, label, tag) in lifecycle {
             let act_cid = cid.clone();
             let act_cname = row.name().to_owned();
             let btn = components::compact_button(label, Variant::Ghost, metrics)

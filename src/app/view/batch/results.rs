@@ -326,8 +326,6 @@ impl ShelluneView {
             .p(metrics.space(spacing::TIGHT))
             .rounded(metrics.radius_medium())
             .bg(theme::swatch(palette::SURFACE_SUNKEN))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .font_family(crate::app::terminal::monospace_family())
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_SECONDARY));
@@ -460,7 +458,7 @@ impl ShelluneView {
                     },
                     format!("stderr · {stderr_count}"),
                     if stderr_only {
-                        Variant::Primary
+                        Variant::Secondary
                     } else {
                         Variant::Ghost
                     },

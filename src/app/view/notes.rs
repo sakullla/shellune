@@ -229,12 +229,6 @@ fn builtin_template_label(id: &str, strings: &copy::NotesStrings) -> &'static st
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// How often this test's thread was asked which Markdown files to import.
-    pub(crate) static IMPORT_PROMPTS: Cell<usize> = const { Cell::new(0) };
-}
-
 impl ShelluneView {
     /// Whether the Runbook Notes module is enabled on this device (R1).
     #[must_use]
@@ -2453,8 +2447,6 @@ impl ShelluneView {
         if !self.notes_enabled || !self.notes.can_write() {
             return;
         }
-        #[cfg(test)]
-        IMPORT_PROMPTS.with(|count| count.set(count.get() + 1));
         // The test platform has no file dialog to open.
         if cfg!(test) {
             return;

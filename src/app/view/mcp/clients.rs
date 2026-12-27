@@ -260,7 +260,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
-            .px(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::HALF))
             .when(index > 0, |row| {
                 row.border_t_1()
@@ -450,10 +449,7 @@ impl ShelluneView {
             .min_w_0()
             .max_h(metrics.scale(MCP_CLIENTS_MAX_HEIGHT))
             .pr(crate::app::scrollbar::track_width(metrics))
-            .overflow_y_scroll()
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE));
+            .overflow_y_scroll();
         let now = crate::app::remote::now_unix();
         for (index, group) in groups(sessions).into_iter().enumerate() {
             list = list.child(self.mcp_client_head(&group, index, now, cx));

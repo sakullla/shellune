@@ -384,12 +384,13 @@ fn an_mcp_approval_cannot_follow_a_replacement_pane(cx: &mut TestAppContext) {
     });
     let (gate, mut receiver) = shellune_mcp::approval_channel();
 
-    for (instance, expected_approval) in [
+    for (case, instance, expected_approval) in [
         (
+            "the pane was replaced",
             shellune_core::EventTag::new(session, live.generation.wrapping_add(1)),
             false,
         ),
-        (live, true),
+        ("the same pane", live, true),
     ] {
         let mut call = gate.request_for_session(
             shellune_mcp::ApprovalRequest {
@@ -416,11 +417,12 @@ fn an_mcp_approval_cannot_follow_a_replacement_pane(cx: &mut TestAppContext) {
         cx.run_until_parked();
         click(cx, "mcp.approval.approve");
         let std::task::Poll::Ready(Ok(decision)) = call.as_mut().poll(&mut poll) else {
-            panic!("decision was not delivered");
+            panic!("{case}: decision was not delivered");
         };
         assert_eq!(
             matches!(decision, shellune_mcp::ApprovalDecision::Approved),
-            expected_approval
+            expected_approval,
+            "{case}"
         );
     }
 }
@@ -674,6 +676,53 @@ fn t7_external_mcp_defaults_to_ask_records_redacted_audit_and_respects_deny_and_
     click(cx, "ai.approval.approve");
     wait_for_ai_stream(cx, &view);
     assert_eq!(ext_calls.lock().unwrap().as_slice(), &["restart_worker"]);
+    let offered = |ai_server: &shellune_ai::testing::MockAiServer| {
+        let requests = ai_server.recorded_requests();
+        let body: serde_json::Value =
+            serde_json::from_str(&requests.last().expect("a request").body).expect("request JSON");
+        body["tools"].to_string().contains(namespaced)
+    };
+    assert!(
+        offered(&ai_server),
+        "an allowed tool is offered to the model"
+    );
+
+    // Blocked on the settings page, the tool is no longer offered. A model that calls it
+    // anyway is refused: no card asks, and nothing reaches the server.
+    go(cx, GoToSettings);
+    click(cx, "settings.category.external-mcp");
+    click(cx, "settings.ext_mcp.server.0.tools.toggle");
+    click(cx, "settings.ext_mcp.server.0.grant.never");
+    cx.update(|_, app| view.update(app, |v, cx| v.open_ai_panel(cx)));
+    cx.run_until_parked();
+    ai_server.enqueue(tool_call_reply(
+        "ext_call_3",
+        namespaced,
+        serde_json::json!({ "queue": "mail" }),
+    ));
+    ai_server.enqueue(shellune_ai::testing::MockResponse::openai_sse(
+        "Local-model",
+        &["The tool is blocked."],
+    ));
+    send(cx, &view, "Restart it once more");
+    let deadline = std::time::Instant::now() + AI_STREAM_WAIT;
+    while cx.update(|_, app| view.read(app).ai_is_streaming_for_test()) {
+        cx.run_until_parked();
+        assert_eq!(pending_tool(cx, &view), None, "a blocked tool never asks");
+        assert!(std::time::Instant::now() < deadline, "the reply ended");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(cx.debug_bounds("ai.approval.approve").is_none());
+    assert_eq!(
+        ext_calls.lock().unwrap().len(),
+        1,
+        "a blocked tool never reaches the server"
+    );
+    assert!(!offered(&ai_server), "a blocked tool is not offered");
+    assert_eq!(
+        tool_records(cx, &view).last().expect("the call").status,
+        "policy_denied"
+    );
 
     stop.store(true, std::sync::atomic::Ordering::Release);
 }

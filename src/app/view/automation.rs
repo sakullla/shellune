@@ -886,6 +886,21 @@ impl ShelluneView {
     // The trigger form
     // -----------------------------------------------------------------------
 
+    /// Opens the connection settings scrolled to the global triggers, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_triggers(&mut self, cx: &mut Context<Self>) {
+        use super::settings::{Category, Item};
+        self.capture_settings_page(Item::Triggers, cx);
+        self.settings_reveal_item(Category::Connection, Item::Triggers);
+    }
+
+    /// Opens the editor of the first global trigger, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_trigger_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_trigger_editor(Scope::Global, Some(0), window, cx);
+        self.capture_triggers(cx);
+    }
+
     /// Opens the trigger form, empty for a new trigger or filled with trigger `index`.
     pub(super) fn open_trigger_editor(
         &mut self,
@@ -1292,6 +1307,47 @@ impl ShelluneView {
             }))
     }
 
+    /// The switch of one trigger: one of its row's list buttons, drawn as what it is.
+    fn trigger_switch(
+        &self,
+        scope: Scope,
+        index: usize,
+        on: bool,
+        pointed: Option<ListAction>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let metrics = self.metrics();
+        let strings = copy::automation_for(self.workspace.locale());
+        let action = ListAction::Toggle(index);
+        let selector = format!("{}.trigger.toggle.{index}", scope.prefix());
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .min_h(metrics.hit_target())
+            .px(metrics.scale(spacing::HAIRLINE))
+            .rounded(px(radius::MEDIUM))
+            .border_1()
+            .border_color(if pointed == Some(action) {
+                theme::swatch(palette::ACCENT)
+            } else {
+                theme::clear()
+            })
+            .cursor_pointer()
+            .child(components::switch(on, metrics))
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
+            .tooltip(components::tooltip(if on {
+                strings.triggers_enabled
+            } else {
+                strings.triggers_disabled
+            }))
+            .on_click(cx.listener(move |view, _event, window, cx| {
+                view.automation_ui.list_cursor = None;
+                view.run_list_action(scope, ListKind::Triggers, action, window, cx);
+            }))
+    }
+
     /// The list button the arrows point at, while that list holds the keyboard.
     fn pointed_list_action(&self, scope: Scope, kind: ListKind) -> Option<ListAction> {
         let actions = self.list_actions(scope, kind);
@@ -1384,7 +1440,7 @@ impl ShelluneView {
                     ListKind::Script,
                     ListAction::Edit(index),
                     strings.edit,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     format!("{prefix}.step.edit.{index}"),
                     pointed,
                     cx,
@@ -1535,25 +1591,27 @@ impl ShelluneView {
             )
             .child(components::form_label(strings.step_send, metrics))
             .child(
-                components::segmented(metrics)
-                    .child(
-                        ring(
-                            components::segment(strings.step_send_text, !editor.vault, metrics),
-                            FormOption::SendText,
+                div().flex().child(
+                    components::segmented(metrics)
+                        .child(
+                            ring(
+                                components::segment(strings.step_send_text, !editor.vault, metrics),
+                                FormOption::SendText,
+                            )
+                            .id(SharedString::from(format!("{prefix}.step.send.text")))
+                            .debug_selector(move || format!("{prefix}.step.send.text"))
+                            .on_click(option_click(FormOption::SendText, cx)),
                         )
-                        .id(SharedString::from(format!("{prefix}.step.send.text")))
-                        .debug_selector(move || format!("{prefix}.step.send.text"))
-                        .on_click(option_click(FormOption::SendText, cx)),
-                    )
-                    .child(
-                        ring(
-                            components::segment(strings.step_send_vault, editor.vault, metrics),
-                            FormOption::SendVault,
-                        )
-                        .id(SharedString::from(format!("{prefix}.step.send.vault")))
-                        .debug_selector(move || format!("{prefix}.step.send.vault"))
-                        .on_click(option_click(FormOption::SendVault, cx)),
-                    ),
+                        .child(
+                            ring(
+                                components::segment(strings.step_send_vault, editor.vault, metrics),
+                                FormOption::SendVault,
+                            )
+                            .id(SharedString::from(format!("{prefix}.step.send.vault")))
+                            .debug_selector(move || format!("{prefix}.step.send.vault"))
+                            .on_click(option_click(FormOption::SendVault, cx)),
+                        ),
+                ),
             );
         if editor.vault {
             if self.vault_locked() {
@@ -1635,10 +1693,9 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .pt(metrics.scale(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || format!("{prefix}.step.form"))
             .child(field(
                 format!("{prefix}.step.field.expect"),
@@ -1761,10 +1818,7 @@ impl ShelluneView {
                 }
                 TriggerAction::Notify => action_name(action, strings).to_owned(),
             };
-            let count = copy::fill(
-                strings.triggers_count,
-                &[("count", &self.trigger_count(trigger.id()).to_string())],
-            );
+            let fired = self.trigger_count(trigger.id());
             let on = trigger.enabled();
             list = list.child(
                 div()
@@ -1777,10 +1831,9 @@ impl ShelluneView {
                     .when(index > 0, |row| {
                         row.pt(metrics.scale(spacing::TIGHT))
                             .border_t_1()
-                            .border_color(theme::swatch(palette::BORDER))
+                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
                     })
                     .debug_selector(move || format!("{prefix}.trigger.{index}"))
-                    .when(!on, |row| row.opacity(0.6))
                     .child(
                         div()
                             .flex()
@@ -1793,7 +1846,11 @@ impl ShelluneView {
                                     .truncate()
                                     .text_size(metrics.body_size())
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                    .text_color(theme::swatch(if on {
+                                        palette::TEXT_PRIMARY
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    }))
                                     .child(SharedString::from(trigger.name().to_owned())),
                             )
                             .child(
@@ -1807,45 +1864,32 @@ impl ShelluneView {
                                         trigger.pattern()
                                     ))),
                             )
-                            .child(
+                            .children((fired > 0).then(|| {
                                 div()
                                     .text_size(metrics.caption_size())
                                     .text_color(theme::swatch(palette::TEXT_MUTED))
                                     .debug_selector(move || {
                                         format!("{prefix}.trigger.count.{index}")
                                     })
-                                    .child(SharedString::from(count)),
-                            ),
+                                    .child(copy::fill(
+                                        strings.triggers_count,
+                                        &[("count", &fired.to_string())],
+                                    ))
+                            })),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_none()
+                            .items_center()
                             .gap(metrics.scale(spacing::HAIRLINE))
-                            .child(self.list_button(
-                                scope,
-                                ListKind::Triggers,
-                                ListAction::Toggle(index),
-                                if on {
-                                    strings.triggers_enabled
-                                } else {
-                                    strings.triggers_disabled
-                                },
-                                if on {
-                                    Variant::Secondary
-                                } else {
-                                    Variant::Ghost
-                                },
-                                format!("{prefix}.trigger.toggle.{index}"),
-                                pointed,
-                                cx,
-                            ))
+                            .child(self.trigger_switch(scope, index, on, pointed, cx))
                             .child(self.list_button(
                                 scope,
                                 ListKind::Triggers,
                                 ListAction::Edit(index),
                                 strings.edit,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 format!("{prefix}.trigger.edit.{index}"),
                                 pointed,
                                 cx,
@@ -1882,9 +1926,14 @@ impl ShelluneView {
                 ),
             ));
         }
-        // The settings page puts the item's own title and hint above the flat hairline card (R13).
+        // The settings page puts the item's own title and hint above the list (R13).
         let mut group = if scope == Scope::Global {
-            components::settings_surface_card(metrics)
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::SNUG))
                 .debug_selector(move || prefix.to_owned())
                 .child(list)
         } else {
@@ -1967,7 +2016,7 @@ impl ShelluneView {
                 this.automation_options_key(event, window, cx);
             }))
             .child(components::form_label(strings.trigger_action, metrics))
-            .child(actions);
+            .child(div().flex().child(actions));
         if editor.action == ActionChoice::Highlight {
             let mut colors = components::segmented(metrics);
             for color in TriggerColor::ALL {
@@ -2002,7 +2051,7 @@ impl ShelluneView {
             }
             choices = choices
                 .child(components::form_label(strings.trigger_color, metrics))
-                .child(colors);
+                .child(div().flex().child(colors));
         }
         choices = choices.child(
             div().flex().child(
@@ -2031,11 +2080,9 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .gap(metrics.scale(spacing::SNUG))
-            .p(metrics.scale(spacing::BASE))
-            .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SURFACE))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .pt(metrics.scale(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || format!("{prefix}.form"))
             .child(
                 components::form_row(metrics)

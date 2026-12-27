@@ -29,8 +29,9 @@ pub(super) struct FilesMenu {
     /// Whether the toolbar's "⋯" opened it: it then names its column and also offers
     /// where the files are drawn.
     pub(super) toolbar: bool,
-    /// Index among actionable (non-divider) menu lines currently highlighted by keyboard.
-    pub(super) selected: usize,
+    /// The command the mark is on, by its selector: a line that comes or goes while the
+    /// menu is open cannot slide another command under it. `None` is the first line.
+    pub(super) selected: Option<&'static str>,
     /// Focus handle so arrow keys, Enter and Escape drive the open menu.
     pub(super) focus: FocusHandle,
 }
@@ -82,7 +83,7 @@ impl ShelluneView {
             entry,
             position,
             toolbar: false,
-            selected: 0,
+            selected: None,
             focus: cx.focus_handle(),
         });
         self.files_menu_focus_pending = true;
@@ -845,67 +846,50 @@ impl ShelluneView {
         };
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        let lines = self.files_menu_lines(&menu);
-        let actions: Vec<Action> = lines
+        let actions: Vec<(&'static str, Action)> = self
+            .files_menu_lines(&menu)
             .into_iter()
-            .filter_map(|line| line.map(|(_, _, _, _, action)| action))
+            .flatten()
+            .map(|(_, _, _, selector, action)| (selector, action))
             .collect();
         let count = actions.len();
         if count == 0 {
             return false;
         }
-        let step = |current: usize, delta: isize| -> usize {
-            ((current as isize + delta).rem_euclid(count as isize)) as usize
-        };
-        match key {
-            "down" if !modifiers.modified() => {
-                if let Some(active) = &mut self.files_menu {
-                    active.selected = step(active.selected.min(count - 1), 1);
-                }
-                cx.notify();
-                true
-            }
-            "up" if !modifiers.modified() => {
-                if let Some(active) = &mut self.files_menu {
-                    active.selected = step(active.selected.min(count - 1), -1);
-                }
-                cx.notify();
-                true
-            }
+        // `None` when the marked command is no longer offered.
+        let at = menu.selected.map_or(Some(0), |marked| {
+            actions.iter().position(|(selector, _)| *selector == marked)
+        });
+        let next = match key {
+            "down" if !modifiers.modified() => at.map_or(0, |at| (at + 1) % count),
+            "up" if !modifiers.modified() => at.map_or(count - 1, |at| (at + count - 1) % count),
             "tab" if !modifiers.control && !modifiers.alt && !modifiers.platform => {
-                let delta = if modifiers.shift { -1 } else { 1 };
-                if let Some(active) = &mut self.files_menu {
-                    active.selected = step(active.selected.min(count - 1), delta);
+                if modifiers.shift {
+                    at.map_or(count - 1, |at| (at + count - 1) % count)
+                } else {
+                    at.map_or(0, |at| (at + 1) % count)
                 }
-                cx.notify();
-                true
             }
-            "home" if !modifiers.modified() => {
-                if let Some(active) = &mut self.files_menu {
-                    active.selected = 0;
-                }
-                cx.notify();
-                true
-            }
-            "end" if !modifiers.modified() => {
-                if let Some(active) = &mut self.files_menu {
-                    active.selected = count - 1;
-                }
-                cx.notify();
-                true
-            }
+            "home" if !modifiers.modified() => 0,
+            "end" if !modifiers.modified() => count - 1,
             "enter" | "space" if !modifiers.modified() => {
-                let index = menu.selected.min(count - 1);
-                let source = menu.source;
-                self.run_files_menu_line(source, &actions[index], window, cx);
-                true
+                match at {
+                    Some(at) => self.run_files_menu_line(menu.source, &actions[at].1, window, cx),
+                    None => self.close_files_menu(cx),
+                }
+                return true;
             }
             "escape" => {
                 self.close_files_menu(cx);
-                true
+                return true;
             }
-            _ => false,
+            _ => return false,
+        };
+        if let Some(active) = &mut self.files_menu {
+            active.selected = Some(actions[next].0);
         }
+        cx.notify();
+        true
     }
 
     /// The menu, when one is open.
@@ -918,12 +902,9 @@ impl ShelluneView {
         let metrics = self.metrics();
         let viewport = window.viewport_size();
         let lines = self.files_menu_lines(&menu);
-        let action_count = lines.iter().filter(|line| line.is_some()).count();
-        let selected = if action_count == 0 {
-            0
-        } else {
-            menu.selected.min(action_count - 1)
-        };
+        let selected = menu
+            .selected
+            .or_else(|| lines.iter().flatten().next().map(|line| line.3));
 
         // The shared menu card and entries: the file view's menu is the same object as
         // the tab's and the terminal's (R6).
@@ -953,15 +934,12 @@ impl ShelluneView {
             );
         }
         let source = menu.source;
-        let mut action_index = 0usize;
         for line in lines {
             let Some((label, icon, danger, selector, action)) = line else {
                 list = list.child(components::menu_divider(metrics));
                 continue;
             };
-            let current = action_index;
-            action_index += 1;
-            let is_selected = current == selected;
+            let is_selected = selected == Some(selector);
             list = list.child(
                 components::menu_entry(label, selector, Some(icon), true, danger, metrics)
                     .when(is_selected, |el| {
@@ -970,9 +948,9 @@ impl ShelluneView {
                     .on_hover(cx.listener(move |view, hovered: &bool, _window, cx| {
                         if *hovered
                             && let Some(active) = &mut view.files_menu
-                            && active.selected != current
+                            && active.selected != Some(selector)
                         {
-                            active.selected = current;
+                            active.selected = Some(selector);
                             cx.notify();
                         }
                     }))

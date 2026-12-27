@@ -79,4 +79,43 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
         Some(&(jobs[1], shellune_core::OverwriteChoice::KeepExisting))
     );
     assert!(transfers.cancels().is_empty());
+
+    // The row menu of a waiting transfer: [cancel, copy source, copy target]. While it is
+    // open the transfer comes upon an existing file, and other commands take those places.
+    // The mark goes to none of them, wherever it was, and a press on the old command let
+    // go over a new one is no click.
+    let decided = transfers.decisions().len();
+    for (case, downs, job) in [
+        ("the second line was marked", 1, jobs[2]),
+        ("the third line was marked", 2, jobs[3]),
+    ] {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                view.open_transfer_menu_for_test(job, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        for _ in 0..downs {
+            tap(cx, "down");
+        }
+        let marked = ["cancel", "source.copy", "destination.copy"][downs];
+        let place = cx
+            .debug_bounds(match downs {
+                1 => "transfers.menu.source.copy",
+                _ => "transfers.menu.destination.copy",
+            })
+            .unwrap_or_else(|| panic!("{case}: {marked} is offered"))
+            .center();
+        cx.simulate_mouse_down(place, MouseButton::Left, Modifiers::default());
+        transfers.push(TransferEvent::target_exists(job, Some(987)));
+        pump_files(cx, &view);
+        cx.simulate_mouse_up(place, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        tap(cx, "enter");
+        assert_eq!(transfers.decisions().len(), decided, "{case}");
+        assert!(transfers.cancels().is_empty(), "{case}");
+        if cx.update(|_, app| view.read(app).picker_open_for_test()) {
+            tap(cx, "escape");
+        }
+    }
 }

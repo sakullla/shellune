@@ -2,11 +2,27 @@
 //! the rows scroll. Only visible rows build labels and event handlers.
 
 use super::*;
+use crate::app::view::shell::{PickerItem, PickerKind};
+use gpui::{Pixels, Point};
 
-const ROW_HEIGHT: f32 = 66.;
 const SOURCE: f32 = 100.;
 const DATE: f32 = 90.;
-const ACTIONS: f32 = 124.;
+
+/// What a row's menu offers, in order: everything its hidden buttons do.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowCommand {
+    Details,
+    Copy,
+    Select,
+    Delete,
+}
+
+const ROW_COMMANDS: [RowCommand; 4] = [
+    RowCommand::Details,
+    RowCommand::Copy,
+    RowCommand::Select,
+    RowCommand::Delete,
+];
 
 impl ShelluneView {
     pub(super) fn trust_actions_busy(&self) -> bool {
@@ -52,6 +68,13 @@ impl ShelluneView {
         let on_list = self.security.trust.focus.is_focused(window);
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
+        if on_list
+            && mods.shift
+            && mods.number_of_modifiers() == 1
+            && key.eq_ignore_ascii_case("f10")
+        {
+            return self.open_trust_cursor_menu(window, cx);
+        }
         if (!typing && !on_list)
             || self.security.dialog.is_some()
             || field.is_composing()
@@ -104,7 +127,7 @@ impl ShelluneView {
             .bounds()
             .size
             .height
-            / self.metrics().scale(ROW_HEIGHT))
+            / self.vault_row_height())
         .floor()
         .max(1.) as usize;
         let next = match key {
@@ -334,10 +357,139 @@ impl ShelluneView {
                 ),
             );
         }
-        page.child(
-            card.child(self.trust_header())
-                .child(self.trust_table(rows, cx)),
-        )
+        page.child(card.child(self.trust_table(rows, cx)))
+            .children(self.trust_menu(cx))
+    }
+
+    // -----------------------------------------------------------------------
+    // The context menu
+    // -----------------------------------------------------------------------
+
+    /// The row whose menu is open.
+    fn trust_menu_target(&self) -> Option<&Arc<Row>> {
+        let (row, _) = self.security.trust.menu.as_ref()?;
+        self.picker_is_open(PickerKind::TrustRow).then_some(row)
+    }
+
+    fn trust_menu_items(&self, row: &Row) -> Vec<PickerItem> {
+        let strings = self.security_strings();
+        let select =
+            copy::menus_redesign_ux::menus_redesign_ux_for(self.workspace.locale()).select_row;
+        let free = !self.trust_actions_busy();
+        ROW_COMMANDS
+            .into_iter()
+            .map(|command| {
+                let (name, label, icon) = match command {
+                    RowCommand::Details => ("open", strings.trust_details_action, Icon::Info),
+                    RowCommand::Copy => ("copy", strings.trust_copy_fingerprint, Icon::Copy),
+                    RowCommand::Select => ("select", select, Icon::Check),
+                    RowCommand::Delete => ("delete", strings.delete, Icon::Trash),
+                };
+                PickerItem::new(
+                    format!("security.trust.menu.{name}"),
+                    label.trim_end_matches('…'),
+                )
+                .icon(icon)
+                .chosen(command == RowCommand::Select && self.security.trust.is_selected(row))
+                .enabled(free || matches!(command, RowCommand::Copy | RowCommand::Select))
+            })
+            .collect()
+    }
+
+    fn run_trust_command(&mut self, row: Arc<Row>, command: RowCommand, cx: &mut Context<Self>) {
+        match command {
+            RowCommand::Details => self.inspect_trust(row, cx),
+            RowCommand::Copy => self.copy_text(row.entry.fingerprint().to_owned(), cx),
+            RowCommand::Select => {
+                self.security.trust.toggle(&row);
+                cx.notify();
+            }
+            RowCommand::Delete => self.review_trust(Some(row), cx),
+        }
+    }
+
+    /// Opens the menu of row `i` at `position`, over a row that becomes the cursor's.
+    fn open_trust_menu(
+        &mut self,
+        i: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.visible_trust_rows().get(i).cloned() else {
+            return;
+        };
+        self.close_picker(window, cx);
+        self.settings_nav.clear_nav_focus();
+        self.security.trust.cursor = Some(i);
+        // The menu hands the keyboard back to the list, whichever way it was opened.
+        window.focus(&self.security.trust.focus);
+        self.security.trust.menu = Some((row, position));
+        self.toggle_picker(PickerKind::TrustRow, ROW_COMMANDS.len(), window, cx);
+    }
+
+    /// Shift+F10: the menu of the row under the cursor, just below it.
+    fn open_trust_cursor_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(i) = self.security.trust.cursor else {
+            return false;
+        };
+        let list = self.security.trust.scroll.0.borrow().base_handle.clone();
+        let (area, offset) = (list.bounds(), list.offset());
+        let below = area.top() + offset.y + self.vault_row_height() * (i + 1) as f32;
+        let position = gpui::point(
+            area.left() + self.metrics().space(spacing::LOOSE),
+            below.clamp(area.top(), area.bottom().max(area.top())),
+        );
+        self.open_trust_menu(i, position, window, cx);
+        true
+    }
+
+    fn trust_menu(&self, cx: &mut Context<Self>) -> Option<gpui::Anchored> {
+        let row = self.trust_menu_target()?.clone();
+        let position = self.security.trust.menu.as_ref()?.1;
+        let menu = self.picker_popover(
+            PickerKind::TrustRow,
+            self.trust_menu_items(&row),
+            move |this, index, _window, cx| {
+                if let Some(command) = ROW_COMMANDS.get(index) {
+                    this.run_trust_command(row.clone(), *command, cx);
+                }
+            },
+            cx,
+        )?;
+        Some(gpui::anchored().position(position).child(div().child(menu)))
+    }
+
+    /// Before a frame is built: drops a row menu whose row or page has gone, and leaves
+    /// the keyboard with the list when that is still there.
+    pub(in crate::app::view) fn trust_settle_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_picker_kind() != Some(PickerKind::TrustRow) {
+            return;
+        }
+        let shown = self.workspace.destination() == crate::app::view::Destination::Settings
+            && self
+                .settings_nav
+                .shows_item(crate::app::view::settings::Item::HostTrust);
+        let rows = self.visible_trust_rows();
+        if shown
+            && self
+                .trust_menu_target()
+                .is_some_and(|row| rows.contains(row))
+        {
+            return;
+        }
+        self.open_picker = None;
+        if shown && !self.has_blocking_modal(cx) {
+            if rows.is_empty() {
+                window.focus(&self.security.trust_search.read(cx).focus_handle().clone());
+            } else {
+                window.focus(&self.security.trust.focus);
+            }
+        }
     }
 
     fn trust_scope(&self, rows: &[Arc<Row>], total: usize, cx: &mut Context<Self>) -> Div {
@@ -403,13 +555,17 @@ impl ShelluneView {
         }
         line = line.child(div().flex_1().min_w_0());
         if selected == 0 {
-            return line.child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .truncate()
-                    .child(strings.trust_shortcuts),
-            );
+            // The keys are worth a line only to someone who is on the list with them.
+            return line.when(state.cursor.is_some(), |line| {
+                line.child(
+                    div()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .truncate()
+                        .debug_selector(|| "security.trust.shortcuts".to_owned())
+                        .child(strings.trust_shortcuts),
+                )
+            });
         }
         let busy = self.trust_actions_busy();
         line.when(hidden > 0, |el| {
@@ -457,42 +613,6 @@ impl ShelluneView {
         )
     }
 
-    fn trust_header(&self) -> Div {
-        let metrics = self.metrics();
-        let strings = self.security_strings();
-        div()
-            .flex()
-            .flex_none()
-            .w_full()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .px(metrics.space(spacing::SNUG))
-            .h(metrics.control_height())
-            .text_size(metrics.caption_size())
-            .font_weight(metrics.medium_weight())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .child(div().flex_none().w(metrics.hit_target()))
-            .child(div().flex_1().min_w_0().child(format!(
-                "{}  ·  {}",
-                strings.trust_endpoint, strings.label_fingerprint
-            )))
-            .child(
-                div()
-                    .flex_none()
-                    .w(metrics.scale(SOURCE))
-                    .child(strings.trust_status),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(metrics.scale(DATE))
-                    .child(strings.trust_time),
-            )
-            .child(div().flex_none().w(metrics.scale(ACTIONS)))
-    }
-
     fn trust_table(&self, rows: Rows, cx: &mut Context<Self>) -> Div {
         let state = &self.security.trust;
         let weak = cx.entity().downgrade();
@@ -523,7 +643,7 @@ impl ShelluneView {
             ))
     }
 
-    fn trust_row(&self, i: usize, row: &Arc<Row>, cx: &mut Context<Self>) -> Div {
+    fn trust_row(&self, i: usize, row: &Arc<Row>, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics();
         let strings = self.security_strings();
         let state = &self.security.trust;
@@ -564,7 +684,8 @@ impl ShelluneView {
             .flex_1()
             .min_w_0()
             .flex_col()
-            .gap(metrics.space(spacing::HAIRLINE))
+            .line_height(gpui::relative(1.3))
+            .gap(metrics.space(spacing::HALF))
             .id(("trust.info", i))
             .tooltip(components::tooltip(hint))
             .child(
@@ -578,8 +699,8 @@ impl ShelluneView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(metrics.label_size())
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(metrics.body_size())
+                            .font_weight(metrics.medium_weight())
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .debug_selector(move || format!("security.trust.host.{i}"))
                             .child(security_highlighted(&row.server, &state.query)),
@@ -624,32 +745,38 @@ impl ShelluneView {
                 el.tooltip(components::tooltip(strings.trust_conflict_hint))
             })
             .child(div().min_w_0().truncate().child(source));
+        let attention = components::Attention {
+            selected,
+            cursor,
+            menu_open: self.trust_menu_target() == Some(row),
+        };
+        // Like the marks of the files list: in view once the batch has begun.
+        let select = components::RevealedActions::new(
+            format!("security.trust.mark.{i}"),
+            components::ROW_GROUP,
+            components::Attention {
+                selected: selected || !state.selected.is_empty(),
+                ..attention
+            },
+            div().child(select),
+        );
         let controls = div()
             .flex()
             .flex_none()
             .items_center()
-            .justify_end()
-            .w(metrics.scale(ACTIONS))
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HALF))
             .child(
-                components::compact_button_with_state(
-                    strings.trust_details_action,
-                    Variant::Ghost,
-                    if busy {
-                        ControlState::Disabled
-                    } else {
-                        ControlState::Resting
-                    },
-                    metrics,
-                )
-                .id(("trust.details", i))
-                .debug_selector(move || format!("security.trust.details.{i}"))
-                .when(!busy, |el| {
-                    el.on_click(cx.listener(move |view, _, _, cx| {
-                        cx.stop_propagation();
-                        view.inspect_trust(details.clone(), cx);
-                    }))
-                }),
+                components::icon_only_button(Icon::Info, metrics)
+                    .id(("trust.details", i))
+                    .debug_selector(move || format!("security.trust.details.{i}"))
+                    .tooltip(components::tooltip(strings.trust_details_action))
+                    .when(busy, |el| el.opacity(0.5).cursor_default())
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.inspect_trust(details.clone(), cx);
+                        }))
+                    }),
             )
             .child(
                 components::icon_only_button(Icon::Copy, metrics)
@@ -674,48 +801,49 @@ impl ShelluneView {
                         }))
                     }),
             );
-        div().w_full().min_w_0().h(metrics.scale(ROW_HEIGHT)).child(
-            div()
-                .id(("trust.row", i))
-                .flex()
-                .size_full()
-                .min_w_0()
-                .items_center()
-                .gap(metrics.space(spacing::TIGHT))
-                .px(metrics.space(spacing::SNUG))
-                .border_b_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .when(cursor, |el| {
-                    el.border_1()
-                        .rounded(metrics.radius_small())
-                        .border_color(theme::swatch(palette::ACCENT))
-                })
-                .when(selected, |el| el.bg(theme::swatch(palette::ACCENT_TINT)))
-                .when(!busy, |el| {
-                    el.cursor_pointer()
-                        .when(!selected, |el| {
-                            el.hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-                        })
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.inspect_trust(inspect.clone(), cx)
-                        }))
-                })
-                .child(select)
-                .child(facts)
-                .child(origin)
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w_0()
-                        .w(metrics.scale(DATE))
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .debug_selector(move || format!("security.trust.meta.{i}"))
-                        .child(accepted),
+        let face = if cursor {
+            ControlState::Selected
+        } else {
+            ControlState::Resting
+        };
+        components::list_row_frame(face, metrics)
+            .when(selected, |el| el.bg(theme::swatch(palette::ACCENT_TINT)))
+            .h(self.vault_row_height())
+            .id(("trust.row", i))
+            .debug_selector(move || format!("security.trust.row.{i}"))
+            .when(!busy, |el| {
+                el.cursor_pointer().on_click(
+                    cx.listener(move |view, _, _, cx| view.inspect_trust(inspect.clone(), cx)),
                 )
-                .child(controls),
-        )
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.open_trust_menu(i, event.position, window, cx);
+                }),
+            )
+            .child(select)
+            .child(facts)
+            .child(origin)
+            .child(
+                div()
+                    .flex_none()
+                    .min_w_0()
+                    .w(metrics.scale(DATE))
+                    .truncate()
+                    .text_right()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(move || format!("security.trust.meta.{i}"))
+                    .child(accepted),
+            )
+            .child(components::RevealedActions::new(
+                format!("security.trust.actions.{i}"),
+                components::ROW_GROUP,
+                attention,
+                controls,
+            ))
     }
 }
 

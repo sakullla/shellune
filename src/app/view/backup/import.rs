@@ -296,7 +296,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .px(metrics.scale(spacing::BASE))
             .py(metrics.scale(spacing::TIGHT))
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
@@ -390,10 +389,11 @@ impl ShelluneView {
             )
         });
         let metrics = self.metrics();
-        let mut counts = components::settings_surface_card(metrics)
-            .p(px(0.0))
-            .gap(px(0.0))
-            .overflow_hidden()
+        let mut counts = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
             .debug_selector(|| "backup.import.counts".to_owned());
         let mut unchanged = Vec::new();
         for (id, label, change) in [
@@ -462,7 +462,6 @@ impl ShelluneView {
                 .items_center()
                 .min_w_0()
                 .gap(metrics.space(spacing::TIGHT))
-                .px(metrics.space(spacing::BASE))
                 .py(metrics.space(spacing::SNUG))
                 .text_size(metrics.caption_size())
                 .text_color(theme::swatch(palette::TEXT_MUTED))

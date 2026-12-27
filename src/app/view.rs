@@ -1492,6 +1492,10 @@ pub struct ShelluneView {
     workbench_quick_collapsed_groups: std::collections::HashSet<String>,
     /// Whether the Quick Host Tree search box should take keyboard focus on the next frame (R2).
     focus_quick_hosts_pending: bool,
+    /// What had the keyboard before the quick hosts took it.
+    quick_hosts_return: Option<gpui::WeakFocusHandle>,
+    /// The open context menu of a monitor row.
+    monitor_row_menu: Option<monitor::RowMenu>,
     /// Highlighted row index for keyboard Up/Down/Enter navigation in Quick Host Tree (R2, R3).
     workbench_quick_selected: usize,
     /// Concurrent multi-panel right dock state lifting SFTP vs AI/Notes/Monitor exclusion (R3).
@@ -1606,15 +1610,6 @@ pub struct ShelluneView {
     jump_picker: Option<host_dialog::JumpPicker>,
     /// The one drop-down picker that is open, wherever it is drawn (ADR-2).
     open_picker: Option<shell::OpenPicker>,
-    /// The picker the tests drive, when one is shown.
-    #[cfg(test)]
-    picker_probe: Option<shell::PickerProbe>,
-    /// The Markdown the tests draw through the shared renderer, when one is shown.
-    #[cfg(test)]
-    markdown_probe: Option<String>,
-    /// The read-only block the tests draw over a page that is not Markdown.
-    #[cfg(test)]
-    readonly_probe: Option<String>,
     /// The tunnel form's through-host picker, while it is open (ADR-7).
     forward_host_picker: Option<forwarding::ForwardHostPicker>,
     /// The keyboard stop of the tunnel form's through-host control.
@@ -2239,7 +2234,9 @@ pub struct ShelluneView {
     /// one line instead of growing a row of controls for every low-frequency command.
     session_more: Option<(SessionId, gpui::Point<gpui::Pixels>)>,
     /// The row of the head's "more" menu the keyboard is on (ADR-6).
-    session_more_cursor: Option<usize>,
+    session_more_cursor: Option<sessions::MoreRow>,
+    /// The command the keyboard is on in the open submenu of that menu.
+    session_more_sub_cursor: Option<sessions::MoreAction>,
     /// Scroll position of the head's "more" menu, so the keyboard's row can be brought
     /// into view in a window shorter than the menu.
     session_more_scroll: gpui::ScrollHandle,
@@ -3516,6 +3513,15 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// The same column with the AI chat in front, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_ai_shared_dock(&mut self, cx: &mut Context<Self>) {
+        self.capture_files_shared_dock(cx);
+        self.right_dock.focus(DockTool::Ai);
+        self.sync_session_side_panel_from_dock();
+        cx.notify();
+    }
+
     /// Opens the file toolbar's "⋯" menu, for a capture.
     #[cfg(feature = "ui-capture")]
     pub fn capture_open_files_more(
@@ -4764,6 +4770,8 @@ impl ShelluneView {
             workbench_quick_list: gpui::UniformListScrollHandle::new(),
             workbench_quick_collapsed_groups: std::collections::HashSet::new(),
             focus_quick_hosts_pending: false,
+            quick_hosts_return: None,
+            monitor_row_menu: None,
             workbench_quick_selected: 0,
             right_dock: RightDockState::new(),
             right_dock_drag: None,
@@ -4844,12 +4852,6 @@ impl ShelluneView {
             next_host_test_id: 1,
             jump_picker: None,
             open_picker: None,
-            #[cfg(test)]
-            picker_probe: None,
-            #[cfg(test)]
-            markdown_probe: None,
-            #[cfg(test)]
-            readonly_probe: None,
             forward_host_picker: None,
             forward_host_focus: cx.focus_handle(),
             remote_more: false,
@@ -4992,6 +4994,7 @@ impl ShelluneView {
             session_menu: None,
             session_more: None,
             session_more_cursor: None,
+            session_more_sub_cursor: None,
             session_more_scroll: gpui::ScrollHandle::new(),
             session_more_submenu: components::SubmenuState::new(),
             session_more_rows: Rc::default(),
@@ -7899,6 +7902,8 @@ impl ShelluneView {
 
     /// Puts the placeholders of the long-lived fields in the current language.
     fn relabel_fields(&self, cx: &mut Context<Self>) {
+        // A form opened before the next frame words its fields from here as well.
+        self.workspace.locale().set_current();
         let strings = self.strings();
         let labels = [
             (&self.shell_path, strings.shell_custom_placeholder),
@@ -11700,7 +11705,7 @@ impl ShelluneView {
                             cx.notify();
                             return false;
                         }
-                        view.reconnect_session(id, cx);
+                        view.redial_session(id, cx);
                         false
                     })
                     .unwrap_or(false);
@@ -11720,8 +11725,6 @@ impl ShelluneView {
             self.auto_reconnect_generation = self.auto_reconnect_generation.saturating_add(1);
             state.generation = self.auto_reconnect_generation;
         }
-        self.manual_disconnects.remove(&id);
-        self.files_bar.parked = None;
         self.reconnect_session(id, cx);
     }
 
@@ -11782,8 +11785,15 @@ impl ShelluneView {
         self.cancel_auto_reconnect(id, cx);
     }
 
-    /// Starts the ended session of `id` again in its own tab.
+    /// Starts the ended session of `id` again in its own tab, because the user asked for
+    /// it: the terminal it comes back with takes the keyboard.
     pub fn reconnect_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
+        self.files_unpark(id);
+        self.redial_session(id, cx);
+    }
+
+    /// [`Self::reconnect_session`] without being asked: a countdown that ran out.
+    fn redial_session(&mut self, id: SessionId, cx: &mut Context<Self>) {
         self.manual_disconnects.remove(&id);
         let Some(session) = self.workspace.session(id) else {
             return;
@@ -19614,24 +19624,6 @@ impl ShelluneView {
         self.question_watch = Some(watch);
     }
 
-    /// What one frame drew of the host form, for the tests that prove the dialog is
-    /// never missing between two frames (R7).
-    #[cfg(test)]
-    fn record_frame(&self, forms_drawn: (bool, bool)) {
-        let marks = FrameMarks {
-            form_open: self.hosts.draft().is_some() || self.hosts.protocol_draft().is_some(),
-            host_dialog: forms_drawn.0,
-            connection_dialog: forms_drawn.1,
-            dimmed: self.modal_drawn.get(),
-            form_protocol: match (self.hosts.draft(), self.hosts.protocol_draft()) {
-                (Some(_), _) => Some(ProtocolKind::Ssh.wire_name()),
-                (_, Some(draft)) => Some(draft.protocol().wire_name()),
-                _ => None,
-            },
-        };
-        FRAME_MARKS.with(|frames| frames.borrow_mut().push(marks));
-    }
-
     /// Closes whatever floats above the page, one layer at a time, and says whether
     /// anything was closed (R5).
     ///
@@ -19754,6 +19746,7 @@ impl ShelluneView {
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
         if self.workbench_left.close_overlay() {
+            self.leave_quick_hosts(window, cx);
             cx.notify();
             return true;
         }
@@ -19971,7 +19964,7 @@ impl ShelluneView {
         if self.close_mcp_status_popover(cx) {
             return true;
         }
-        if self.close_home_menu(cx) {
+        if self.dismiss_home_menu(window, cx) {
             return true;
         }
         if self.tab_rename.is_some() {
@@ -20148,6 +20141,7 @@ impl ShelluneView {
                 .is_focused(window)
         {
             self.toggle_workbench_left(cx);
+            self.leave_quick_hosts(window, cx);
             return true;
         }
         // Docked AI/Notes side-panel layers sit below floating session/tab menus:
@@ -22311,6 +22305,8 @@ impl ShelluneView {
 
         let dock_tool = Self::side_panel_to_dock_tool(active);
         let integrated_tabs = self.right_dock_integrated_tabs(cx);
+        // Icons alone take no more than they need: what is left keeps Close at the end.
+        let spacer = (integrated_tabs.is_some() && action.is_none()).then(|| div().flex_1());
         let leading = match integrated_tabs {
             Some(tabs) => tabs.into_any_element(),
             None => leading,
@@ -22330,6 +22326,7 @@ impl ShelluneView {
             .debug_selector(|| "side_panel.header".to_owned())
             .child(leading)
             .children(action)
+            .children(spacer)
             .children(dock_layout_toggle)
             .children(narrow_back)
             .child(
@@ -22565,35 +22562,6 @@ impl ShelluneView {
         )
     }
 
-    /// The read-only block the tests draw over a page that is not Markdown.
-    #[cfg(test)]
-    fn readonly_probe(&self) -> Option<gpui::AnyElement> {
-        let text = self.readonly_probe.as_ref()?;
-        Some(
-            div()
-                .absolute()
-                .top(px(120.0))
-                .left(px(48.0))
-                .w(px(360.0))
-                .occlude()
-                .child(components::readonly_code_block(
-                    "probe.readonly",
-                    text,
-                    &self.readonly_surface(),
-                    Some(px(120.0)),
-                    None,
-                    self.metrics(),
-                ))
-                .into_any_element(),
-        )
-    }
-
-    /// The read-only probe is not drawn outside the tests.
-    #[cfg(not(test))]
-    fn readonly_probe(&self) -> Option<gpui::AnyElement> {
-        None
-    }
-
     /// Whether a selectable read-only block is on screen and unobstructed, so the
     /// shared selection may live in it and Cmd/Ctrl+C copies from it (R4).
     fn readonly_surface_visible(&self, cx: &gpui::App) -> bool {
@@ -22630,10 +22598,6 @@ impl ShelluneView {
             return false;
         }
         if self.table_reader.is_some() {
-            return true;
-        }
-        #[cfg(test)]
-        if self.markdown_probe.is_some() {
             return true;
         }
         if (self.tool == Some(shell::Tool::Ai)
@@ -30809,6 +30773,7 @@ impl Render for ShelluneView {
             self.return_to_models = false;
             self.restore_model_selector(window, cx);
         }
+        self.settle_lost_picker(window, cx);
         self.settle_method_menu(window, cx);
         self.settle_host_form_focus(window, cx);
         // The open picker says again whether it is on screen in this frame.
@@ -30937,6 +30902,7 @@ impl Render for ShelluneView {
             window.focus(&handle);
         }
         self.vault_settle_keyboard(window, cx);
+        self.trust_settle_menu(window, cx);
         let any_form_modal_open = self.host_fields.is_some()
             || self.protocol_fields.is_some()
             || self.hosts.group_editor().is_some()
@@ -31095,6 +31061,13 @@ impl Render for ShelluneView {
         {
             let handle = self.workbench_quick_search.read(cx).focus_handle().clone();
             if !handle.is_focused(window) {
+                // Pressing the switch leaves the bare window focused; what had the
+                // keyboard before it is the content noted last.
+                self.quick_hosts_return = window
+                    .focused(cx)
+                    .filter(|focused| !self.is_page_focus(focused))
+                    .map(|focused| focused.downgrade())
+                    .or_else(|| self.focus_return.clone());
                 window.focus(&handle);
             }
         }
@@ -31822,12 +31795,8 @@ impl Render for ShelluneView {
         // inside one can still defer its own right-click menu: gpui refuses a
         // deferred draw inside another. They are built before they are laid down,
         // so the window knows whether a dialog was drawn in this frame.
-        // The two host forms are built first so the frame they were drawn in can be
-        // recorded for the tests that check the dialog never goes missing (R7).
         let host_dialog = self.host_dialog_overlay(window, cx);
         let connection_dialog = self.connection_dialog_overlay(window, cx);
-        #[cfg(test)]
-        let forms_drawn = (host_dialog.is_some(), connection_dialog.is_some());
         // Collect only active overlays so steady frames allocate zero overlay Vec slots (R13).
         let mut layers: Vec<Div> = Vec::new();
         let mut push_layer = |layer: Option<Div>| {
@@ -31894,8 +31863,6 @@ impl Render for ShelluneView {
         };
         push_layer(session_more_below);
         push_layer(close_question);
-        #[cfg(test)]
-        self.record_frame(forms_drawn);
         let modal_drawn = self.modal_drawn.replace(false);
         let in_flow_approval = (!modal_drawn)
             .then(|| self.mcp_approval_banner(false, cx))
@@ -31971,43 +31938,11 @@ impl Render for ShelluneView {
                 .children(floating_approval)
                 .children(toasts)
                 .children(session_more_above)
-                .children(self.picker_probe(cx))
-                .children(self.markdown_probe(cx))
-                .children(self.readonly_probe())
                 // The start fading out over the page it became, above everything (R3).
                 .children(self.startup_crossfade()),
             )
             .into_any_element()
     }
-}
-
-/// What one frame drew of the host form (R7).
-///
-/// The window draws several frames while a form changes protocol - the click, the
-/// rebuilt fields and the focus that follows them. A frame in which the form is open
-/// but no dialog is drawn is the frame a person sees as a flash: the dimming goes out
-/// and the page shows through. Tests read this log instead of trying to photograph the
-/// transition.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FrameMarks {
-    /// Whether a host or connection form was open when the frame was laid out.
-    pub form_open: bool,
-    /// Whether the SSH host dialog was among the frame's layers.
-    pub host_dialog: bool,
-    /// Whether the other protocol's dialog was among the frame's layers.
-    pub connection_dialog: bool,
-    /// Whether the frame drew a modal, and so its dimming.
-    pub dimmed: bool,
-    /// The protocol the open form was for, when one was open.
-    pub form_protocol: Option<&'static str>,
-}
-
-#[cfg(test)]
-thread_local! {
-    static FRAME_MARKS: std::cell::RefCell<Vec<FrameMarks>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
 }
 
 /// A window-sized layer at the top-left of the root, for a dialog or a menu.

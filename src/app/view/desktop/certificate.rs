@@ -2,6 +2,11 @@
 //! so a long issuer cannot push either decision below the visible area.
 use super::*;
 use crate::app::scrollbar;
+use gpui::AnyElement;
+
+/// The room the scrolled data keeps however short the pane is: one fingerprint, with
+/// its label and copy button.
+const FINGERPRINT_MIN_HEIGHT: f32 = 84.0;
 
 fn fingerprint_block(
     label: &'static str,
@@ -75,11 +80,11 @@ fn fingerprint_block(
 }
 
 impl DesktopPane {
-    pub(super) fn certificate_card(&self, metrics: Metrics, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn certificate_card(&self, metrics: Metrics, cx: &mut Context<Self>) -> AnyElement {
         let strings = self.locale.strings();
         let zh = self.locale == Locale::Chinese;
         let Some(question) = &self.certificate else {
-            return div();
+            return div().into_any_element();
         };
         let previous = self
             .previous_pin
@@ -185,6 +190,7 @@ impl DesktopPane {
         .w(metrics.scale(564.))
         .max_w_full()
         .min_w_0()
+        .max_h_full()
         .debug_selector(|| "desktop.certificate".to_owned());
         if previous.is_some() {
             card = card.child(
@@ -212,7 +218,8 @@ impl DesktopPane {
                 .flex_col()
                 .w_full()
                 .min_w_0()
-                .min_h_0()
+                // Gives way first in a short pane, but never below a whole fingerprint.
+                .min_h(metrics.scale(FINGERPRINT_MIN_HEIGHT))
                 .child(
                     div()
                         .id("desktop.certificate.scroll")
@@ -308,5 +315,9 @@ impl DesktopPane {
                     })),
                 ),
         )
+        // A pane too short even for that scrolls the whole card, buttons included.
+        .id("desktop.certificate.card")
+        .overflow_y_scroll()
+        .into_any_element()
     }
 }

@@ -45,7 +45,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, Entity, FontWeight, SharedString, Stateful, Window, div, px};
+use gpui::{Context, Div, Entity, FontWeight, SharedString, Stateful, Window, div};
 use shellune_core::{ForwardBook, SecretString};
 use shellune_storage::{
     ForwardStore, GroupService, HostBook, KdfParams, LocalData, LocalState, PersistError,
@@ -66,7 +66,7 @@ use crate::app::copy::{self, SyncStrings};
 use crate::app::icons::Icon;
 use crate::app::nav::Destination;
 use crate::app::text_field::TextField;
-use crate::app::theme::{self, Tone, palette, radius, spacing};
+use crate::app::theme::{self, Tone, palette, spacing};
 
 /// How long after the last saved change an automatic upload starts. Edits made in a
 /// burst become one upload.
@@ -2431,6 +2431,14 @@ impl ShelluneView {
         let running_upload = matches!(self.sync.running, Some(SyncJob::Upload));
         let running_pull = matches!(self.sync.running, Some(SyncJob::Pull));
         let sync_busy = self.sync.running.is_some();
+        // While the sync is stopped, the way out of that is the page's one solid button.
+        let save_variant = if !sync_busy
+            && (self.sync_rollback_pending() || configured && self.sync.newer_format().is_some())
+        {
+            Variant::Secondary
+        } else {
+            Variant::Primary
+        };
         let test_button = components::compact_button_with_state(
             if testing {
                 strings.testing
@@ -2503,7 +2511,7 @@ impl ShelluneView {
             .child(self.text_button(
                 SharedString::from("settings.sync.save"),
                 strings.save,
-                Variant::Primary,
+                save_variant,
                 cx,
                 |this, cx| this.save_sync_settings(cx),
             ))
@@ -2930,20 +2938,12 @@ impl ShelluneView {
         };
         let keep = |side: MergeSide, selector: String, label: &'static str| {
             let picked = chosen == Some(side);
-            components::compact_button(
-                label,
-                if picked {
-                    Variant::Primary
-                } else {
-                    Variant::Secondary
-                },
-                metrics,
-            )
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.choose_document_side(index, side, cx);
-            }))
+            components::segment(label, picked, metrics)
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.choose_document_side(index, side, cx);
+                }))
         };
         div()
             .flex()
@@ -2951,14 +2951,9 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
-            .p(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
-            .border_color(theme::swatch(if chosen.is_some() {
-                palette::BORDER
-            } else {
-                palette::BORDER_STRONG
-            }))
+            .pt(metrics.scale(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || format!("sync.records.row.{index}"))
             .child(
                 div()
@@ -2981,21 +2976,19 @@ impl ShelluneView {
                 format!("sync.records.remote.value.{index}"),
             ))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(keep(
-                        MergeSide::Local,
-                        format!("sync.records.local.{index}"),
-                        strings.vault_keep_local,
-                    ))
-                    .child(keep(
-                        MergeSide::Remote,
-                        format!("sync.records.remote.{index}"),
-                        strings.vault_keep_remote,
-                    )),
+                div().flex().child(
+                    components::segmented(metrics)
+                        .child(keep(
+                            MergeSide::Local,
+                            format!("sync.records.local.{index}"),
+                            strings.vault_keep_local,
+                        ))
+                        .child(keep(
+                            MergeSide::Remote,
+                            format!("sync.records.remote.{index}"),
+                            strings.vault_keep_remote,
+                        )),
+                ),
             )
     }
 
@@ -3215,10 +3208,9 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::HAIRLINE))
-                .p(metrics.scale(spacing::TIGHT))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
+                .pt(metrics.scale(spacing::SNUG))
+                .border_t_1()
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .debug_selector(move || format!("sync.vault.conflict.row.{index}"))
                 .child(
                     div()
@@ -3246,44 +3238,34 @@ impl ShelluneView {
                         .child(SharedString::from(remote_line)),
                 );
             let keep = |which: u8, picked: bool, selector: String, label: &'static str| {
-                components::compact_button(
-                    label,
-                    if picked {
-                        Variant::Primary
-                    } else {
-                        Variant::Secondary
-                    },
-                    metrics,
-                )
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    let side = if which == 0 {
-                        VaultChoiceSide::Local
-                    } else {
-                        VaultChoiceSide::Remote
-                    };
-                    this.choose_vault_side(index, side, cx);
-                }))
+                components::segment(label, picked, metrics)
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        let side = if which == 0 {
+                            VaultChoiceSide::Local
+                        } else {
+                            VaultChoiceSide::Remote
+                        };
+                        this.choose_vault_side(index, side, cx);
+                    }))
             };
             row = row.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(keep(
-                        0,
-                        chosen == Some(VaultChoiceSide::Local),
-                        format!("sync.vault.conflict.local.{index}"),
-                        strings.vault_keep_local,
-                    ))
-                    .child(keep(
-                        1,
-                        chosen == Some(VaultChoiceSide::Remote),
-                        format!("sync.vault.conflict.remote.{index}"),
-                        strings.vault_keep_remote,
-                    )),
+                div().flex().child(
+                    components::segmented(metrics)
+                        .child(keep(
+                            0,
+                            chosen == Some(VaultChoiceSide::Local),
+                            format!("sync.vault.conflict.local.{index}"),
+                            strings.vault_keep_local,
+                        ))
+                        .child(keep(
+                            1,
+                            chosen == Some(VaultChoiceSide::Remote),
+                            format!("sync.vault.conflict.remote.{index}"),
+                            strings.vault_keep_remote,
+                        )),
+                ),
             );
             body = body.child(row);
         }
@@ -3484,67 +3466,6 @@ impl ShelluneView {
     #[must_use]
     pub fn exit_waiting_for_test(&self) -> bool {
         self.exit_after_held_writes.is_some()
-    }
-
-    /// Opens the vault half of a conflict with one record and one trust
-    /// disagreement, the shape ADR-5 asks the user about one by one. Nothing
-    /// is applied by opening it.
-    #[cfg(test)]
-    pub fn open_sync_vault_conflict_for_test(&mut self, cx: &mut Context<Self>) {
-        use shellune_sync::{TrustIdentity, VaultConflict, VaultRecordKind, VaultRecordSide};
-        let report = ConflictReport {
-            first_sync: false,
-            remote_platform: "linux".to_owned(),
-            remote_app_version: env!("CARGO_PKG_VERSION").to_owned(),
-            remote_created_unix: 1_794_816_000,
-            vault: vec![
-                VaultConflict::Record {
-                    kind: VaultRecordKind::Credential,
-                    id: "credential-1".to_owned(),
-                    name: "Prod login".to_owned(),
-                    local: VaultRecordSide {
-                        name: "Prod login".to_owned(),
-                        deleted: false,
-                        counter: 3,
-                        device_id: "device-a".to_owned(),
-                    },
-                    remote: VaultRecordSide {
-                        name: "Prod login".to_owned(),
-                        deleted: false,
-                        counter: 4,
-                        device_id: "device-b".to_owned(),
-                    },
-                },
-                VaultConflict::Trust {
-                    host: "web.example.com".to_owned(),
-                    port: 22,
-                    algorithm: "ssh-ed25519".to_owned(),
-                    local: Some(TrustIdentity {
-                        algorithm: "ssh-ed25519".to_owned(),
-                        fingerprint: "SHA256:locallocallocallocallocallocallocal".to_owned(),
-                        accepted_unix: 1,
-                    }),
-                    remote: Some(TrustIdentity {
-                        algorithm: "ssh-ed25519".to_owned(),
-                        fingerprint: "SHA256:remoteremoteremoteremoteremoterem".to_owned(),
-                        accepted_unix: 2,
-                    }),
-                    remote_source_platform: "linux".to_owned(),
-                    remote_app_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    remote_created_unix: 1_794_816_000,
-                },
-            ],
-            document: Vec::new(),
-            per_record: false,
-        };
-        self.sync.vault_choices = report
-            .vault
-            .iter()
-            .map(|conflict| (choice_key_of(conflict), None))
-            .collect();
-        self.sync.conflict = Some(report);
-        self.sync.dialog = true;
-        cx.notify();
     }
 
     /// Whether the top bar draws the sync marker, and which one.

@@ -1,6 +1,8 @@
 //! Service status and confirmed service actions.
 
+use super::menu::MonitorRow;
 use super::*;
+use gpui::MouseButton;
 
 /// What the rows of one service sample share.
 #[derive(Clone, Copy)]
@@ -329,7 +331,7 @@ impl ShelluneView {
                     .into_any_element()
             })
         };
-        let running = matches!(svc.state, ServiceState::Active | ServiceState::Activating);
+        let running = service_running(svc.state);
         let (label, tone) = match svc.state {
             ServiceState::Active => (wb.monitor_services_filter_active, Tone::Positive),
             ServiceState::Failed => (wb.monitor_services_filter_failed, Tone::Danger),
@@ -347,6 +349,14 @@ impl ShelluneView {
                 st.selected_service = (!selected).then(|| unit.clone());
                 cx.notify();
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                self.monitor_row_menu_listener(
+                    session_id,
+                    MonitorRow::Service(svc.name.clone()),
+                    cx,
+                ),
+            )
             .child(
                 table::name(svc.name.clone(), metrics)
                     .id(("monitor.service.name", idx))
@@ -373,18 +383,9 @@ impl ShelluneView {
             return table::slot(row, None);
         }
 
-        let actions: &[ServiceAction] = if running {
-            &[
-                ServiceAction::Restart,
-                ServiceAction::Reload,
-                ServiceAction::Stop,
-            ]
-        } else {
-            &[ServiceAction::Start, ServiceAction::Restart]
-        };
         let mut commands = table::commands(metrics)
             .debug_selector(move || format!("monitor.service.actions.{idx}"));
-        for &action in actions {
+        for &action in service_actions(svc.state) {
             if action.supported_by(manager) {
                 commands = commands.child(lifecycle(action, cx));
             }
@@ -467,5 +468,22 @@ impl ShelluneView {
             );
         }
         card
+    }
+}
+
+fn service_running(state: ServiceState) -> bool {
+    matches!(state, ServiceState::Active | ServiceState::Activating)
+}
+
+/// What can be done to a service, for its details and its menu.
+pub(super) fn service_actions(state: ServiceState) -> &'static [ServiceAction] {
+    if service_running(state) {
+        &[
+            ServiceAction::Restart,
+            ServiceAction::Reload,
+            ServiceAction::Stop,
+        ]
+    } else {
+        &[ServiceAction::Start, ServiceAction::Restart]
     }
 }

@@ -240,10 +240,13 @@ impl ShelluneView {
                 if stop {
                     self.panel_menu_stop(button, open, cx)
                 } else {
-                    button.on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        open(this, window, cx);
-                    }))
+                    // Like a stop, a press leaves the keyboard where it was.
+                    button
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            open(this, window, cx);
+                        }))
                 }
             })
             .children(menu)

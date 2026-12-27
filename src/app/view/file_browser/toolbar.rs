@@ -11,6 +11,8 @@ use std::cell::Cell;
 
 /// Room kept for the names of the two tools that share one dock column, before scaling.
 const DOCK_TABS_ROOM: f32 = 192.0;
+/// The same for a column too narrow to name them.
+const DOCK_ICONS_ROOM: f32 = 56.0;
 /// Room kept for the labelled way back to the terminal, before scaling.
 const BACK_ROOM: f32 = 96.0;
 /// The most a column's source name takes of its path row.
@@ -100,6 +102,11 @@ pub(in crate::app::view) struct BarState {
     /// The session whose lost connection took the file view, while an automatic
     /// reconnect keeps the keyboard out of its terminal.
     pub(in crate::app::view) parked: Option<SessionId>,
+    /// Whether the keyboard was left on the drawer's files page rather than on the window.
+    parked_in_drawer: bool,
+    /// The user asked for the session back: the next frame takes the keyboard off the
+    /// drawer it was left on, so that the new terminal can have it.
+    leave_drawer: bool,
     /// The session whose files were drawn last.
     drawn: Cell<Option<SessionId>>,
     /// Where the "⋯" button was drawn, so the keyboard opens its menu in the same place.
@@ -118,6 +125,8 @@ impl BarState {
             held: None,
             held_by: None,
             parked: None,
+            parked_in_drawer: false,
+            leave_drawer: false,
             drawn: Cell::default(),
             more_at: Rc::default(),
         }
@@ -240,7 +249,9 @@ impl ShelluneView {
         } else {
             // The connection took the view with it, and the terminal may come back live.
             self.files_bar.parked = Some(id);
-            if self.files_hosted_in_bottom_drawer() && self.bottom_drawer_drawn() {
+            self.files_bar.parked_in_drawer =
+                self.files_hosted_in_bottom_drawer() && self.bottom_drawer_drawn();
+            if self.files_bar.parked_in_drawer {
                 &self.bottom_drawer_focus
             } else {
                 &self.root_focus
@@ -258,6 +269,19 @@ impl ShelluneView {
             .is_some_and(|status| status.phase() == crate::app::workspace::SessionPhase::Ended)
     }
 
+    /// Reconnecting `id` by hand is asking for its terminal, wherever the lost connection
+    /// left the keyboard.
+    pub(in crate::app::view) fn files_unpark(&mut self, id: SessionId) {
+        if self
+            .files_bar
+            .parked
+            .take_if(|parked| *parked == id)
+            .is_some()
+        {
+            self.files_bar.leave_drawer = self.files_bar.parked_in_drawer;
+        }
+    }
+
     /// Once no automatic reconnect is left for the session the keyboard was parked for,
     /// its ended terminal takes the keys, unless the user has moved them since.
     pub(in crate::app::view) fn files_settle_parked(
@@ -265,12 +289,25 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if std::mem::take(&mut self.files_bar.leave_drawer)
+            && self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::Files)
+            && self.bottom_drawer_focus.is_focused(window)
+        {
+            window.focus(&self.root_focus);
+        }
         let Some(id) = self.files_bar.parked else {
             return;
         };
+        // A drawer opened since, or turned to another page, is where the user went: only
+        // the very place the keyboard was left at counts as untouched.
+        let left_there = if self.files_bar.parked_in_drawer {
+            self.bottom_drawer_showing(crate::app::workbench::BottomDrawerTab::Files)
+                && self.bottom_drawer_focus.is_focused(window)
+        } else {
+            self.root_focus.is_focused(window)
+        };
         // Read from the tab: a reconnect takes the pane, and `active` with it, for a while.
-        let untouched = self.workspace.layout().active_session() == Some(id)
-            && (self.root_focus.is_focused(window) || self.bottom_drawer_focus.is_focused(window));
+        let untouched = self.workspace.layout().active_session() == Some(id) && left_there;
         if untouched && self.auto_reconnects.contains_key(&id) {
             return;
         }
@@ -540,9 +577,13 @@ impl ShelluneView {
         let back = (!in_drawer)
             .then(|| self.right_dock_back_to_terminal_button(cx))
             .flatten();
+        let named = tabs.is_some() && self.dock_tabs_named(DockTool::Files);
         let extra = metrics.scale(
-            if tabs.is_some() { DOCK_TABS_ROOM } else { 0.0 }
-                + if back.is_some() { BACK_ROOM } else { 0.0 },
+            match &tabs {
+                Some(_) if named => DOCK_TABS_ROOM,
+                Some(_) => DOCK_ICONS_ROOM,
+                None => 0.0,
+            } + if back.is_some() { BACK_ROOM } else { 0.0 },
         );
         let needs = self.files_bar_needs(id, !in_drawer, layout.is_some(), extra);
         let fit = BarFit::of(room, &needs);
@@ -601,7 +642,6 @@ impl ShelluneView {
                     .focus(files_focus_ring),
                 )
         });
-        let has_tabs = tabs.is_some();
         let (dock_icon, dock_tip) = if in_drawer {
             (Icon::SplitRight, words.dock_to_right)
         } else {
@@ -622,7 +662,7 @@ impl ShelluneView {
             }))
             .children(tabs)
             .child(switch)
-            .when(!in_drawer && !has_tabs, |row| row.child(div().flex_1()))
+            .when(!in_drawer && !named, |row| row.child(div().flex_1()))
             .child(upload)
             .when(failed, |row| {
                 row.child(

@@ -67,12 +67,15 @@ use crate::app::theme::{self, Metrics, Tone, palette, radius, spacing};
 mod charts;
 mod containers;
 mod header;
+mod menu;
 mod ports;
 mod processes;
 mod resources;
 mod runtime;
 mod table;
 mod telemetry;
+
+pub(super) use menu::RowMenu;
 
 fn monitor_runtime() -> Result<&'static tokio::runtime::Runtime, MonitorError> {
     static MONITOR_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
@@ -1459,7 +1462,6 @@ impl ShelluneView {
         if state.container_action_busy || state.sample_predates_connection(MonitorTab::Containers) {
             return;
         }
-        state.container_actions_for = None;
         if action.requires_confirmation() {
             state.pending_confirm = Some(MonitorConfirm::ContainerAction {
                 engine,
@@ -1472,6 +1474,32 @@ impl ShelluneView {
             return;
         }
         self.monitor_execute_container_action(session_id, engine, privilege, action, id, name, cx);
+    }
+
+    /// Asks before removing an image: the row's button and its menu both come here (R2).
+    fn monitor_request_image_remove(
+        &mut self,
+        session_id: SessionId,
+        engine: ContainerEngine,
+        privilege: ContainerPrivilege,
+        id: String,
+        reference: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.monitor_session_connected(session_id, cx) {
+            return;
+        }
+        let state = self.monitor.ensure(session_id, &self.monitor_prefs);
+        if state.container_action_busy || state.sample_predates_connection(MonitorTab::Containers) {
+            return;
+        }
+        state.pending_confirm = Some(MonitorConfirm::ImageRemove {
+            engine,
+            privilege,
+            id,
+            reference,
+        });
+        cx.notify();
     }
 
     /// Runs one container command against the session's engine: over SSH with the
@@ -2085,6 +2113,11 @@ impl ShelluneView {
         {
             return;
         }
+        if self.monitor_row_menu_open() {
+            // The menu is walked with the arrows; Tab must not reach what is under it.
+            cx.stop_propagation();
+            return;
+        }
         let surface = self.destination_focus(Destination::Monitor).clone();
         for _ in 0..MAX_TAB_STEPS {
             if modifiers.shift {
@@ -2111,6 +2144,15 @@ impl ShelluneView {
         let Some(id) = self.active else {
             return;
         };
+        if self.monitor_row_menu_open() {
+            return;
+        }
+        if crate::app::terminal::is_menu_key(&event.keystroke) {
+            if self.open_monitor_chosen_menu(id, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         let fullscreen = self.workspace.destination() == Destination::Monitor;
         let modifiers = &event.keystroke.modifiers;
         let Some(state) = self.monitor.get_mut(id) else {
@@ -2368,15 +2410,17 @@ impl ShelluneView {
                     .child(self.monitor_disconnected_card(session_id, metrics, cx)),
             );
         }
-        panel.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .child(body),
-        )
+        panel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(body),
+            )
+            .children(self.monitor_row_popover(session_id, connected, cx))
     }
 
     /// Says that what is shown stands still, with the way on beside it (R7).
@@ -2457,6 +2501,12 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.open_picker_kind() == Some(super::shell::PickerKind::MonitorRow)
+            && !self.monitor_row_menu_open()
+        {
+            // The menu went with its row.
+            self.open_picker = None;
+        }
         let Some((id, _)) = self.monitor.keyboard.take() else {
             return false;
         };
@@ -3273,6 +3323,36 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.capture_monitor_fixture_state(tab, fullscreen, false, cx)
+    }
+
+    /// Puts the shown monitor into one of the states in which it stops sampling: paused
+    /// by hand, or stopped after repeated failures.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_monitor_stopped(&mut self, paused: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.active else {
+            return;
+        };
+        let state = self.monitor.ensure(id, &self.monitor_prefs);
+        if paused {
+            state.paused = true;
+        } else {
+            while !state.polling_stopped {
+                state.apply_failure_for_tab(
+                    state.active_tab,
+                    MonitorFailure::Transient("the probe timed out after 10 s".to_owned()),
+                    now_unix_ms(),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// Draws the monitor of a session without a transport as disconnected. Nothing is
+    /// sampled: only a connected session is.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_monitor_disconnected(&mut self, cx: &mut Context<Self>) {
+        self.monitor.frozen = false;
+        cx.notify();
     }
 
     /// Gives the session in front a fixture sample whose processor is high, with the

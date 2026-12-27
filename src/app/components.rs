@@ -2064,9 +2064,6 @@ const TOOLTIP_LINES: usize = 8;
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let metrics = theme::metrics();
-        #[cfg(test)]
-        SHOWN_TOOLTIP.with(|shown| *shown.borrow_mut() = Some(self.text.to_string()));
-
         let size = metrics.caption_size();
         let cap = metrics
             .scale(TOOLTIP_TEXT_WIDTH)
@@ -2113,14 +2110,6 @@ impl Render for Tooltip {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The words of the tooltip drawn last, for the tests.
-    static SHOWN_TOOLTIP: std::cell::RefCell<Option<String>> = const {
-        std::cell::RefCell::new(None)
-    };
-}
-
 /// Builds the tooltip callback a stateful element takes.
 pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
@@ -2146,7 +2135,7 @@ pub fn card(metrics: Metrics) -> Div {
         .elevation(Elevation::Raised)
 }
 
-/// Quiet section heading above a Settings group card, with optional concise subtitle (R13).
+/// Quiet section heading above a group of settings, with optional concise subtitle (R13).
 pub fn settings_section_heading(
     title: impl Into<SharedString>,
     subtitle: Option<&str>,
@@ -2157,7 +2146,6 @@ pub fn settings_section_heading(
         .flex_col()
         .w_full()
         .min_w_0()
-        .px(metrics.space(spacing::HAIRLINE))
         .gap(metrics.space(spacing::HAIRLINE))
         .child(
             div()
@@ -2180,30 +2168,11 @@ pub fn settings_section_heading(
         })
 }
 
-/// Clean flat-hairline card container for Settings sub-pages (R13).
-///
-/// Shares the Settings surface layer, subtle border, and comfortable padding without
-/// adding nested shadow clutter so complex panels (Security, Sync, AI, MCP) stay calm.
-pub fn settings_surface_card(metrics: Metrics) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .gap(metrics.space(spacing::SNUG))
-        .p(metrics.space(spacing::BASE))
-        .rounded(metrics.radius_large())
-        .bg(theme::swatch(palette::CARD))
-        .border_1()
-        .border_color(theme::swatch(palette::BORDER))
-}
-
 /// A section told by space alone: a quiet heading over rows divided by the subtle
 /// hairline, with no fill, no edge and no side padding, so its words line up with the
 /// page's and it never draws a box inside a box (R1, ADR-1).
 ///
-/// It replaces [`settings_surface_card`] page by page. Row `i` is `<selector>.row.<i>`.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+/// Row `i` is `<selector>.row.<i>`.
 pub fn plain_section(
     selector: &'static str,
     title: Option<SharedString>,
@@ -2219,9 +2188,7 @@ pub fn plain_section(
         .w_full()
         .min_w_0()
         .children(title.map(|title| {
-            settings_section_heading(title, note, metrics)
-                .px(px(0.0))
-                .pb(metrics.space(spacing::HAIRLINE))
+            settings_section_heading(title, note, metrics).pb(metrics.space(spacing::HAIRLINE))
         }))
         .children(rows.into_iter().enumerate().map(|(index, row)| {
             div()
@@ -3425,37 +3392,6 @@ pub fn form_hint(text: impl Into<SharedString>, metrics: Metrics) -> Div {
         .child(text.into())
 }
 
-/// One titled group of a dialog's form - "Basics", "Sign in with", "X11" - (ADR-7):
-/// a hairline card with an icon and a heading at its top and the group's fields under
-/// it. No fill of its own, so the fields inside keep their contrast on both themes;
-/// the edge alone tells where one group ends and the next begins.
-pub fn form_group(icon: Icon, title: impl Into<SharedString>, metrics: Metrics) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(metrics.space(spacing::SNUG))
-        .w_full()
-        .min_w_0()
-        .px(metrics.space(spacing::BASE))
-        .py(metrics.space(spacing::SNUG))
-        .rounded(metrics.radius_large())
-        .border_1()
-        .border_color(theme::swatch(palette::BORDER))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::TIGHT))
-                .min_w_0()
-                .child(icons::icon(
-                    icon,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_SECONDARY),
-                ))
-                .child(form_section(title, metrics).flex_1().min_w_0()),
-        )
-}
-
 /// The head of a folded part of a form - "Advanced" - (ADR-7): a chevron that says
 /// whether it is open, the part's name and a line of what is inside. Flat until
 /// pointed at, like a ghost button, so a folded part does not read as a second card.
@@ -3962,25 +3898,6 @@ pub fn sidebar_item_with(
         }))
 }
 
-/// A sidebar entry folded to its icon, for the collapsed sidebar: a square target with
-/// the chosen fill when it is the current one. Its label is the caller's tooltip.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
-pub fn sidebar_icon_item(icon: Icon, selected: bool, metrics: Metrics) -> Div {
-    let ink = theme::swatch(if selected {
-        palette::TEXT_PRIMARY
-    } else {
-        palette::TEXT_SECONDARY
-    });
-    navigation_entry(div(), selected, metrics)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(metrics.control_height())
-        .rounded(metrics.radius_medium())
-        .child(icons::icon(icon, metrics.icon_size(), ink))
-}
-
 /// The width of the left global activity rail in non-terminal workspaces, before zoom.
 pub const ACTIVITY_RAIL_WIDTH: f32 = 48.0;
 
@@ -4075,32 +3992,8 @@ pub fn toolbar_row(metrics: Metrics) -> Div {
 }
 
 /// The bar a state is stated in above the content it is about, without covering it
-/// (ADR-2, ADR-6): a tone icon, one sentence, and the caller's commands after it.
-///
-/// It is one line high at rest; the sentence ends in an ellipsis rather than pushing the
-/// commands off the bar, and the caller keeps the whole sentence in a tooltip or in a
-/// detail it unfolds under the bar. The tone's tint is the fill and a hairline closes it
-/// off from what is under it.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
-pub fn inline_banner(
-    tone: Tone,
-    icon: Icon,
-    message: impl Into<SharedString>,
-    metrics: Metrics,
-) -> Div {
-    inline_banner_frame(tone, icon, metrics).child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-            .child(line_text(message)),
-    )
-}
-
-/// The [`inline_banner`] without its sentence: the tint, the hairline and the tone's
-/// icon, for a caller that draws its own sentence - one with a tooltip and a selector
-/// of its own - and its commands after it.
+/// (ADR-2, ADR-6): the tone's tint, a hairline that closes it off from what is under it
+/// and the tone's icon. The caller adds its one sentence and its commands after it.
 pub fn inline_banner_frame(tone: Tone, icon: Icon, metrics: Metrics) -> Div {
     div()
         .flex()

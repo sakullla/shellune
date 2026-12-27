@@ -1455,7 +1455,9 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let current = self.batch.view();
-        let mut segments = components::segmented(metrics);
+        // Four short names always fit in one row. Wrapping would let a rounded width push
+        // the last one below the track, over the run's state.
+        let mut segments = components::segmented(metrics).flex_nowrap().flex_none();
         let entries = [
             (
                 BatchCenterView::Library,
@@ -1506,6 +1508,7 @@ impl ShelluneView {
         let queued = self.batch.queued_runs().len();
         div()
             .flex()
+            .flex_none()
             .items_center()
             .flex_wrap()
             .gap(metrics.space(spacing::TIGHT))
@@ -1536,11 +1539,9 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .gap(metrics.space(spacing::HAIRLINE))
-            .p(metrics.space(spacing::SNUG))
-            .rounded(metrics.radius_medium())
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
+            .pt(metrics.space(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "batch.queue".to_owned())
             .child(components::section_label(wb.batch_queue_heading, metrics));
         for (idx, task) in queued.iter().enumerate() {
@@ -2124,6 +2125,10 @@ impl ShelluneView {
             components::segment(ux.batch_history_filter_any, any_selected, metrics)
                 .id("batch.history.filter.any")
                 .debug_selector(|| "batch.history.filter.any".to_owned())
+                .tooltip(components::tooltip(format!(
+                    "{} · F7",
+                    ux.batch_history_filter
+                )))
                 .when(!any_selected, |segment| {
                     segment
                         .cursor_pointer()
@@ -2164,10 +2169,7 @@ impl ShelluneView {
                     .items_center()
                     .flex_wrap()
                     .gap(metrics.space(spacing::TIGHT))
-                    .child(components::section_label(
-                        format!("{} · F7", ux.batch_history_filter),
-                        metrics,
-                    ))
+                    .child(components::section_label(ux.batch_history_filter, metrics))
                     .child(filters)
                     .child(
                         div()
@@ -2400,14 +2402,16 @@ impl ShelluneView {
                             .debug_selector(|| "batch.history.detail.when".to_owned())
                             .child(SharedString::from(when)),
                     )
-                    .child(components::chip(
-                        copy::fill(
-                            ux.batch_count_steps,
-                            &[("count", &run.task().steps().len().to_string())],
-                        ),
-                        Tone::Neutral,
-                        metrics,
-                    )),
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(copy::fill(
+                                ux.batch_count_steps,
+                                &[("count", &run.task().steps().len().to_string())],
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -2454,12 +2458,13 @@ impl ShelluneView {
                         )
                     })
                     .child(
-                        components::compact_button(
+                        components::compact_button_with_state(
                             self.batch_label("Failed or interrupted hosts", "失败或中断的主机"),
+                            Variant::Secondary,
                             if self.batch.history_failed_only {
-                                Variant::Primary
+                                ControlState::Selected
                             } else {
-                                Variant::Secondary
+                                ControlState::Resting
                             },
                             metrics,
                         )
@@ -2916,7 +2921,7 @@ impl ShelluneView {
                             self.batch_queue_label(false)
                         };
                         self.editor_button(
-                            components::button(label, Variant::Primary, metrics)
+                            components::compact_button(label, Variant::Primary, metrics)
                                 .id("batch.preview.queue")
                                 .debug_selector(|| "batch.preview.queue".to_owned())
                                 .tooltip(components::tooltip(self.batch_label(
@@ -2932,7 +2937,7 @@ impl ShelluneView {
                         // A second run would replace the page of the one already going,
                         // so the button is drawn unable to answer instead of answering
                         // with a refusal after the click (R13).
-                        components::button_with_state(
+                        components::compact_button_with_state(
                             ux.batch_confirm,
                             Variant::Primary,
                             ControlState::Disabled,
@@ -2952,7 +2957,7 @@ impl ShelluneView {
                         )))
                     } else {
                         self.editor_button(
-                            components::button(
+                            components::compact_button(
                                 if self.batch.maintenance() {
                                     self.batch_label("Review task", "核对任务")
                                 } else {

@@ -26,10 +26,7 @@ impl ShelluneView {
             cx,
             move |view, cx| view.cancel_question(subject, cx),
         );
-        let mut table = components::settings_surface_card(metrics)
-            .p(px(0.))
-            .gap(px(0.))
-            .overflow_hidden();
+        let mut table = div().flex().flex_col().w_full().min_w_0();
         let binding = |label: String| {
             div()
                 .flex_1()
@@ -55,12 +52,10 @@ impl ShelluneView {
                 .min_w_0()
                 .items_center()
                 .gap(metrics.space(spacing::SNUG))
-                .px(metrics.space(spacing::BASE))
-                .py(metrics.space(spacing::SNUG))
+                .py(metrics.space(spacing::TIGHT))
         };
         table = table.child(
             row()
-                .bg(theme::swatch(palette::CHROME))
                 .child(div().flex_1())
                 .child(binding(ux.shortcuts_current.into()))
                 .child(binding(ux.shortcuts_default.into())),

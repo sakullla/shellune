@@ -6008,7 +6008,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_diagnostics_copy: "复制诊断",
     batch_diagnostics_copied: "诊断已复制，其中不含凭据",
     batch_run_background: "转入后台继续运行",
-    batch_run_background_hint: "运行会继续；点击顶栏的活动指示可回到本页。",
+    batch_run_background_hint: "运行会继续，点顶栏指示可返回。",
     batch_indicator_running: "批量 {done}/{total}",
     batch_indicator_failed: "批量：{failed} 台失败",
     batch_run_save_failed: "运行记录未能写入",

@@ -1815,8 +1815,13 @@ impl ShelluneView {
                     }),
                 )
         } else {
+            // While the row above offers to unlock, that is the page's one solid button.
+            let variant = match action {
+                Some((_, _, Variant::Primary)) => Variant::Secondary,
+                _ => Variant::Primary,
+            };
             div().flex().items_center().child(
-                components::compact_button(strings.master_setup_action, Variant::Primary, metrics)
+                components::compact_button(strings.master_setup_action, variant, metrics)
                     .id("security.master.setup")
                     .debug_selector(|| "security.master.setup".to_owned())
                     .when(!master_busy, |btn| {
@@ -6619,16 +6624,17 @@ impl ShelluneView {
             let label = kind.label();
             let selected = kind == chosen;
             let selector = format!("security.dialog.kind.{label}");
-            let mut btn = components::compact_button(
+            let mut btn = components::compact_button_with_state(
                 if kind.is_post_quantum() {
                     SharedString::from(format!("{label} ({})", strings.pq_chip))
                 } else {
                     SharedString::from(label)
                 },
+                Variant::Secondary,
                 if selected {
-                    Variant::Primary
+                    ControlState::Selected
                 } else {
-                    Variant::Secondary
+                    ControlState::Resting
                 },
                 metrics,
             )

@@ -459,6 +459,18 @@ impl ShelluneView {
             .map(|handle| handle.downgrade());
     }
 
+    /// Called before [`Self::remember_focus`] for a menu opened with the right button: that
+    /// press moves no focus, so a page that has the keyboard is where the user was, and
+    /// not a field noted earlier.
+    pub(super) fn remember_exact_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(handle) = window.focused(cx)
+            && handle != self.root_focus
+            && !self.is_overlay_internal_focus(&handle, cx)
+        {
+            self.focus_return = Some(handle.downgrade());
+        }
+    }
+
     /// Returns the keyboard to the element that opened the overlay, or to the page.
     pub(super) fn restore_overlay_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.is_some() || self.has_blocking_modal(cx) {
@@ -1842,6 +1854,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remember_exact_focus(window, cx);
         self.open_tab_menu_at(TabMenuTarget::Session(id), event.position, window, cx);
     }
 
@@ -1955,6 +1968,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remember_exact_focus(window, cx);
         self.open_host_menu_at(id, event.position, window, cx);
     }
 
@@ -2010,6 +2024,8 @@ impl ShelluneView {
                 .max(metrics.scale(MENU_MIN_HEIGHT));
         let mut menu = components::menu_card("host.menu", metrics)
             .id("host.menu")
+            // A set width, so the longest labels are measured against the whole row.
+            .w(metrics.scale(HOST_MENU_WIDTH))
             .max_h(max_height)
             .overflow_y_scroll()
             .child(
@@ -2196,7 +2212,7 @@ impl ShelluneView {
                             .position(clamp_menu(
                                 position,
                                 viewport,
-                                metrics.scale(HOST_MENU_WIDTH),
+                                metrics.scale(HOST_MENU_WIDTH) + metrics.space(spacing::TIGHT),
                                 metrics.header_height() + metrics.space(spacing::HALF),
                             ))
                             .snap_to_window_with_margin(metrics.space(spacing::TIGHT))

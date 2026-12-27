@@ -2999,10 +2999,12 @@ impl DesktopPane {
         } else {
             format!("{proto} · {enc_label}")
         };
-        let display_label = if compact {
-            format!("{proto} · {enc_label}")
+        // The size is in the tooltip. An encrypted session needs no words in a narrow bar;
+        // an unencrypted one is always named.
+        let display_label = if compact && encrypted {
+            proto.to_owned()
         } else {
-            full_label.clone()
+            format!("{proto} · {enc_label}")
         };
         let zoom_desc = match self.zoom.percent() {
             Some(p) => format!("{p}%"),
@@ -3026,16 +3028,12 @@ impl DesktopPane {
             .gap(metrics.space(spacing::HAIRLINE))
             .h(metrics.hit_target())
             .px(metrics.space(spacing::TIGHT))
-            .rounded(metrics.radius_small())
-            .bg(theme::swatch(palette::SURFACE))
-            .border_1()
-            .border_color(if encrypted {
-                theme::swatch(palette::BORDER)
-            } else {
-                theme::swatch(palette::WARNING)
-            })
             .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .text_color(if encrypted {
+                theme::swatch(palette::TEXT_SECONDARY)
+            } else {
+                Tone::Warning.text()
+            })
             .tooltip(components::tooltip(tip))
             .child(icons::icon(icon, metrics.small_icon_size(), tone_color))
             .child(SharedString::from(display_label))
@@ -3157,12 +3155,16 @@ impl DesktopPane {
     /// button the user does instead of calling the method behind it.
     fn controls(&self, metrics: Metrics, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         const COMPACT_BADGE_THRESHOLD: f32 = 820.0;
+        // Every control fits one line of a pane this wide. Only a narrower one - a split
+        // of a small window - folds the bar onto a second line.
+        const ONE_LINE_WIDTH: f32 = 660.0;
         let strings = self.locale.strings();
         let pane_width = self
             .viewport
             .map(|b| f32::from(b.size.width))
             .unwrap_or_else(|| f32::from(window.viewport_size().width));
         let compact_badges = pane_width < f32::from(metrics.scale(COMPACT_BADGE_THRESHOLD));
+        let folds = pane_width < f32::from(metrics.scale(ONE_LINE_WIDTH));
         let zoom = self.zoom.percent().map(|percent| format!("{percent}%"));
         let fullscreen = if self.fullscreen {
             strings.desktop_fullscreen_exit
@@ -3182,7 +3184,7 @@ impl DesktopPane {
         let mut bar = components::floating_bar(metrics)
             .max_w_full()
             .min_w_0()
-            .flex_wrap()
+            .when(folds, |bar| bar.flex_wrap())
             .justify_center()
             .debug_selector(|| "desktop.controls".to_owned())
             .id(SharedString::from("desktop.controls.bar"))
@@ -3729,7 +3731,7 @@ impl DesktopPane {
                 .justify_end()
                 .gap(metrics.scale(spacing::TIGHT))
                 .child(
-                    components::button(strings.host_cancel, Variant::Secondary, metrics)
+                    components::button(strings.host_cancel, Variant::Ghost, metrics)
                         .id("desktop.signin.cancel")
                         .track_focus(&cancel_focus)
                         .focus(|s| {

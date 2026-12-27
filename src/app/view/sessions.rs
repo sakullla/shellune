@@ -433,8 +433,27 @@ impl ShelluneView {
         self.open_session_more(id, position, window, cx);
         self.session_more_cursor = self
             .session_more_rows(id, cx)
-            .iter()
-            .position(MoreRow::selectable);
+            .into_iter()
+            .find(MoreRow::selectable);
+    }
+
+    /// Where the keyboard's row is in `rows`, if it is still there.
+    fn session_more_at(&self, rows: &[MoreRow]) -> Option<usize> {
+        let mark = self.session_more_cursor?;
+        rows.iter().position(|row| match (row, mark) {
+            // A step that reached its end is still the same step.
+            (MoreRow::Font(step, _), MoreRow::Font(marked, _)) => *step == marked,
+            _ => *row == mark,
+        })
+    }
+
+    /// Notes which command of the open submenu the keyboard is on.
+    fn mark_session_more_sub(&mut self, items: &[(MoreAction, bool)]) {
+        self.session_more_sub_cursor = self
+            .session_more_submenu
+            .highlight()
+            .and_then(|row| items.get(row))
+            .map(|(action, _)| *action);
     }
 
     /// Whether the head's more menu is open.
@@ -500,6 +519,13 @@ impl ShelluneView {
                 .then_some(MoreRow::Submenu(submenu))
         };
         // What is run in this session, what it is connected with, how it is shown.
+        if self.right_click_pastes(id)
+            && self
+                .pane_for(id)
+                .is_some_and(|pane| pane.read(cx).can_search())
+        {
+            rows.push(MoreRow::Action(MoreAction::Find));
+        }
         rows.extend(submenu(MoreSubmenu::Snippets));
         if self.command_history_enabled() && self.pane_for(id).is_some() {
             rows.push(MoreRow::Action(MoreAction::CommandHistory));
@@ -527,6 +553,13 @@ impl ShelluneView {
             rows.push(MoreRow::Action(MoreAction::Close));
         }
         rows
+    }
+
+    /// Whether session `id` is a terminal without a right-click menu, whose Find and
+    /// Split therefore belong in "⋯".
+    fn right_click_pastes(&self, id: SessionId) -> bool {
+        self.terminal_right_click == crate::app::terminal::TerminalRightClick::Paste
+            && self.pane_for(id).is_some()
     }
 
     /// The commands of one submenu of the head's "more" menu, in order, each with
@@ -563,14 +596,16 @@ impl ShelluneView {
                     (MoreAction::LogHistory, true),
                 ]
             }),
-            // A terminal has them in its right-click menu; the right button of a remote
-            // desktop is the remote computer's (R2).
-            MoreSubmenu::Split if self.desktop_for(id).is_some() => vec![
-                (MoreAction::Split(SplitAxis::LeftRight), true),
-                (MoreAction::Split(SplitAxis::TopBottom), true),
-                (MoreAction::SplitWith(SplitAxis::LeftRight), true),
-                (MoreAction::SplitWith(SplitAxis::TopBottom), true),
-            ],
+            // A terminal has them in its right-click menu, unless that button pastes; the
+            // right button of a remote desktop is the remote computer's (R2).
+            MoreSubmenu::Split if self.desktop_for(id).is_some() || self.right_click_pastes(id) => {
+                vec![
+                    (MoreAction::Split(SplitAxis::LeftRight), true),
+                    (MoreAction::Split(SplitAxis::TopBottom), true),
+                    (MoreAction::SplitWith(SplitAxis::LeftRight), true),
+                    (MoreAction::SplitWith(SplitAxis::TopBottom), true),
+                ]
+            }
             MoreSubmenu::Split => Vec::new(),
             MoreSubmenu::Transfers => {
                 let mut items = vec![(MoreAction::Transfers, true)];
@@ -624,6 +659,7 @@ impl ShelluneView {
                 "session.more.files_focus",
                 Icon::Maximize,
             )),
+            MoreAction::Find => (strings.terminal_search, "session.more.find", Icon::Search),
             MoreAction::FocusMode => (ux.focus_mode_enter, "session.more.focus_mode", Icon::Focus),
             MoreAction::Broadcast => (
                 wb.terminal_bar_broadcast,
@@ -721,6 +757,7 @@ impl ShelluneView {
             MoreAction::Bar(BarControl::Notes) => "notes.toggle_panel",
             MoreAction::Bar(BarControl::Monitor) => "monitor.toggle_panel",
             MoreAction::Bar(BarControl::Drawer) => "drawer.toggle",
+            MoreAction::Find => "terminal.search",
             MoreAction::FocusMode => "view.focus",
             MoreAction::Broadcast => "broadcast.toggle",
             MoreAction::BottomDrawer => "drawer.toggle",
@@ -849,6 +886,11 @@ impl ShelluneView {
                 BarControl::Drawer => self.toggle_bottom_drawer(cx),
             },
             MoreAction::FilesMode => self.files_toggle_focus(cx),
+            MoreAction::Find => {
+                if let Some(pane) = self.pane_for(id).cloned() {
+                    pane.update(cx, |pane, cx| pane.toggle_search(window, cx));
+                }
+            }
             MoreAction::FocusMode => self.toggle_focus_mode(window, cx),
             MoreAction::Broadcast => self.toggle_active_broadcast(window, cx),
             MoreAction::BottomDrawer => self.toggle_bottom_drawer(cx),
@@ -926,11 +968,14 @@ impl ShelluneView {
             return true;
         }
         let rows = self.session_more_rows(id, cx);
+        // The mark is the command itself, not its place: a session that ends while the
+        // menu is open cannot slide "Close" under it. A command that is gone has no mark.
+        let mut cursor = self.session_more_at(&rows);
         if let Some(open) = self.session_more_submenu.open_row()
             && self.session_more_submenu.keyboard_inside()
         {
             let submenu = match rows.get(open) {
-                Some(MoreRow::Submenu(submenu)) => *submenu,
+                Some(MoreRow::Submenu(submenu)) if cursor == Some(open) => *submenu,
                 _ => {
                     self.session_more_submenu.close();
                     cx.notify();
@@ -943,32 +988,36 @@ impl ShelluneView {
                 .key_where(key, items.len(), |i| items[i].1)
             {
                 components::SubmenuKey::Activate(row) => {
-                    if let Some((action, true)) = items.get(row).copied() {
-                        self.run_session_more(id, action, window, cx);
+                    match items.get(row).copied() {
+                        Some((action, true)) if self.session_more_sub_cursor == Some(action) => {
+                            self.run_session_more(id, action, window, cx);
+                        }
+                        // Another command took the marked one's place.
+                        _ => {
+                            self.session_more_submenu.close();
+                            cx.notify();
+                        }
                     }
                 }
-                components::SubmenuKey::Moved | components::SubmenuKey::Back => cx.notify(),
+                components::SubmenuKey::Moved => {
+                    self.mark_session_more_sub(&items);
+                    cx.notify();
+                }
+                components::SubmenuKey::Back => cx.notify(),
                 components::SubmenuKey::Ignored => {}
             }
             return true;
         }
         let selectable: Vec<bool> = rows.iter().map(MoreRow::selectable).collect();
-        self.session_more_cursor = self.session_more_cursor.filter(|&i| i < rows.len());
         self.session_more_submenu.close();
         match key {
-            "down" => {
-                self.session_more_cursor =
-                    components::step_menu_cursor(self.session_more_cursor, &selectable, 1)
-            }
-            "up" => {
-                self.session_more_cursor =
-                    components::step_menu_cursor(self.session_more_cursor, &selectable, -1)
-            }
-            "home" => self.session_more_cursor = selectable.iter().position(|row| *row),
-            "end" => self.session_more_cursor = selectable.iter().rposition(|row| *row),
+            "down" => cursor = components::step_menu_cursor(cursor, &selectable, 1),
+            "up" => cursor = components::step_menu_cursor(cursor, &selectable, -1),
+            "home" => cursor = selectable.iter().position(|row| *row),
+            "end" => cursor = selectable.iter().rposition(|row| *row),
             "left" => {}
             "right" | "enter" | "space" => {
-                let Some(index) = self.session_more_cursor else {
+                let Some(index) = cursor else {
                     return true;
                 };
                 match rows.get(index).copied() {
@@ -977,6 +1026,7 @@ impl ShelluneView {
                         self.session_more_submenu.open_now(index, true);
                         self.session_more_submenu
                             .key_where("home", items.len(), |i| items[i].1);
+                        self.mark_session_more_sub(&items);
                     }
                     Some(MoreRow::Action(action)) if key != "right" => {
                         self.run_session_more(id, action, window, cx);
@@ -992,7 +1042,7 @@ impl ShelluneView {
             }
             letter if letter.chars().count() == 1 && !event.is_held => {
                 let first = letter.to_lowercase();
-                let start = self.session_more_cursor.map_or(0, |i| i + 1);
+                let start = cursor.map_or(0, |i| i + 1);
                 if let Some(index) = (0..rows.len())
                     .map(|i| (i + start) % rows.len())
                     .find(|&i| {
@@ -1006,12 +1056,13 @@ impl ShelluneView {
                         label.to_lowercase().starts_with(&first)
                     })
                 {
-                    self.session_more_cursor = Some(index);
+                    cursor = Some(index);
                 }
             }
             _ => {}
         }
-        if let Some(cursor) = self.session_more_cursor {
+        self.session_more_cursor = cursor.map(|index| rows[index]);
+        if let Some(cursor) = cursor {
             // The three font steps are one line of the menu.
             let steps = rows[..=cursor]
                 .iter()
@@ -1160,7 +1211,7 @@ impl ShelluneView {
         let viewport = window.viewport_size();
         let rows = self.session_more_rows(id, cx);
         let cursor = self
-            .session_more_cursor
+            .session_more_at(&rows)
             .filter(|_| !self.session_more_submenu.keyboard_inside());
         let mut menu = menu_card("session.more.menu", metrics)
             .w(metrics.scale(SESSION_MORE_WIDTH))
@@ -1321,7 +1372,8 @@ impl ShelluneView {
             }));
         let items = self.session_more_submenu_items(id, submenu, cx);
         for (row, (action, enabled)) in items.into_iter().enumerate() {
-            let selected = self.session_more_submenu.highlight() == Some(row);
+            let selected = self.session_more_submenu.highlight() == Some(row)
+                && self.session_more_sub_cursor == Some(action);
             panel = panel.child(self.session_more_entry(id, action, enabled, selected, cx));
         }
         crate::app::terminal::submenu_beside(place, viewport, panel.into_any_element(), metrics)
@@ -1410,6 +1462,7 @@ impl ShelluneView {
     ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
             cx.stop_propagation();
+            this.remember_exact_focus(window, cx);
             this.open_session_menu(id, event.position, window, cx);
         })
     }
@@ -1420,7 +1473,7 @@ pub(super) const MENU_BUTTON: MouseButton = MouseButton::Right;
 
 /// One row of the head's "more" menu, as the keyboard walks it (ADR-6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoreRow {
+pub(super) enum MoreRow {
     /// The hairline between groups.
     Divider,
     /// A command.
@@ -1444,7 +1497,7 @@ impl MoreRow {
 
 /// The submenus of the head's "more" menu (ADR-6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoreSubmenu {
+pub(super) enum MoreSubmenu {
     /// Saved commands: insert, manage, the bar of favorites.
     Snippets,
     /// The session's log: start or stop, browse.
@@ -1459,9 +1512,10 @@ enum MoreSubmenu {
 
 /// A command of the head's "more" menu or one of its submenus (ADR-6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MoreAction {
+pub(super) enum MoreAction {
     Bar(BarControl),
     FilesMode,
+    Find,
     FocusMode,
     Broadcast,
     BottomDrawer,
@@ -1512,8 +1566,11 @@ impl ShelluneView {
                 .iter()
                 .position(|row| *row == MoreRow::Submenu(MoreSubmenu::Split))
                 .ok_or_else(|| "the split control is missing".to_owned())?;
-            self.session_more_cursor = Some(row);
+            let split = MoreSubmenu::Split;
+            self.session_more_cursor = Some(MoreRow::Submenu(split));
             self.session_more_submenu.open_now(row, true);
+            let items = self.session_more_submenu_items(id, split, cx);
+            self.mark_session_more_sub(&items);
         }
         Ok(())
     }

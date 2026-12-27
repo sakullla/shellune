@@ -455,6 +455,33 @@ async fn deleting_a_group_moves_its_hosts_and_never_deletes_one(cx: &mut TestApp
     seed_many(&store, 20);
     let (view, cx) = hosts_view(cx, store);
 
+    // Its menu holds the keys while it is open, and Escape gives them back to what had
+    // them: the search with its text, or the list.
+    click(cx, "hosts.search");
+    let search = cx.update(|window, app| window.focused(app).expect("the search"));
+    let list = cx.update(|_, app| {
+        let view = view.read(app);
+        view.destination_focus(Destination::Hosts).clone()
+    });
+    for (before, name) in [(search, "the search"), (list, "the list")] {
+        cx.update(|window, _| window.focus(&before));
+        redraw(cx);
+        right_click(cx, "hosts.tree.0");
+        for key in ["x", "down", "enter"] {
+            press_key(cx, key);
+        }
+        assert!(cx.debug_bounds("hosts.group.menu").is_some(), "{name}");
+        press_key(cx, "escape");
+        redraw(cx);
+        assert!(cx.debug_bounds("hosts.group.menu").is_none(), "{name}");
+        assert!(cx.update(|window, _| before.is_focused(window)), "{name}");
+        assert_eq!(destination_of(&view, cx), Destination::Hosts, "{name}");
+    }
+    assert_eq!(
+        cx.update(|_, app| view.read(app).hosts_state().search().to_owned()),
+        ""
+    );
+
     // A group is renamed or deleted from its own right-click menu (ADR-3).
     right_click(cx, "hosts.tree.0");
     assert!(cx.debug_bounds("hosts.group.menu").is_some());

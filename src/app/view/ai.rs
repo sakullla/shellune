@@ -8784,10 +8784,15 @@ impl ShelluneView {
                 "ai.more.context",
                 copy::ai_ux::ai_ux_for(self.workspace.locale()).usage_title,
             )
-            .detail(self.ai_context_share(conv_id, cx))
             .group(strings.assistant_group),
             AiMoreAction::Inspector(AiInspectorKind::Usage),
         ));
+        // Reading it walks the whole conversation, so only the open menu does.
+        if self.picker_is_open(PickerKind::AiMore)
+            && let Some((usage, _)) = more.last_mut()
+        {
+            usage.detail = Some(self.ai_context_share(conv_id, cx).into());
+        }
         if !self.ext_mcp.library.servers().is_empty() {
             let mut external = PickerItem::new(
                 "ai.more.external",
@@ -13024,7 +13029,7 @@ impl ShelluneView {
 
         if self.ai_providers.providers().is_empty() {
             return page.child(
-                self.settings_surface_card("ai-providers").child(
+                self.settings_block("ai-providers").child(
                     div()
                         .debug_selector(|| "settings.ai.empty".to_owned())
                         .child(components::empty_state(
@@ -13038,15 +13043,10 @@ impl ShelluneView {
             );
         }
 
-        // One card per provider: what it is, where it talks to, and what it answers
-        // with. The default one is the only card with the accent edge.
+        // One row per provider: what it is, where it talks to, and what it answers
+        // with. The default one is named by its badge.
         let default_id = self.ai_providers.default_provider_id();
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT));
+        let mut list = div().flex().flex_col().w_full().min_w_0();
         for (idx, provider) in self.ai_providers.providers().iter().enumerate() {
             let id = provider.id();
             let is_default = default_id == Some(id);
@@ -13074,7 +13074,7 @@ impl ShelluneView {
                 );
             }
             btn_row = btn_row.child(
-                components::compact_button(strings.edit_provider, Variant::Secondary, metrics)
+                components::compact_button(strings.edit_provider, Variant::Ghost, metrics)
                     .id(("settings.ai.edit", idx))
                     .debug_selector(move || format!("settings.ai.edit.{idx}"))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -13107,7 +13107,7 @@ impl ShelluneView {
                     );
             } else if manage {
                 btn_row = btn_row.child(
-                    components::compact_button(strings.delete_provider, Variant::Danger, metrics)
+                    components::compact_button(strings.delete_provider, Variant::Ghost, metrics)
                         .id(("settings.ai.delete", idx))
                         .debug_selector(move || format!("settings.ai.delete.{idx}"))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -13137,15 +13137,11 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .gap(metrics.scale(spacing::HALF))
-                    .p(metrics.scale(spacing::BASE))
-                    .rounded(px(radius::LARGE))
-                    .bg(theme::swatch(palette::CARD))
-                    .border_1()
-                    .border_color(theme::swatch(if is_default {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
+                    .py(metrics.scale(spacing::SNUG))
+                    .when(idx > 0, |row| {
+                        row.border_t_1()
+                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+                    })
                     .debug_selector(move || format!("settings.ai.provider.{idx}"))
                     .child(
                         div()
@@ -13211,6 +13207,13 @@ impl ShelluneView {
                                             Tone::Warning,
                                             metrics,
                                         ))
+                                    })
+                                    .when(!provider.has_api_key(), |row| {
+                                        row.child(components::settings_pill_badge(
+                                            strings.key_none_badge,
+                                            Tone::Warning,
+                                            metrics,
+                                        ))
                                     }),
                             )
                             .child(btn_row),
@@ -13223,73 +13226,21 @@ impl ShelluneView {
                             .truncate()
                             .font_family(crate::app::terminal::monospace_family())
                             .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .tooltip(components::tooltip(base_url.clone()))
                             .child(base_url),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
                             .w_full()
                             .min_w_0()
-                            .gap(metrics.scale(spacing::TIGHT))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .min_w_0()
-                                    .max_w_full()
-                                    .gap(metrics.scale(spacing::HAIRLINE))
-                                    .px(metrics.scale(spacing::NARROW))
-                                    .py(px(components::HAIRLINE_WIDTH))
-                                    .rounded(px(radius::SMALL))
-                                    .bg(theme::swatch(palette::SURFACE_SELECTED))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(metrics.caption_size())
-                                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                                            .child(if zh {
-                                                "默认模型"
-                                            } else {
-                                                "Default model"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(crate::app::terminal::monospace_family())
-                                            .text_size(metrics.caption_size())
-                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                            .child(SharedString::from(provider.model().to_owned())),
-                                    ),
-                            )
-                            .child(components::settings_pill_badge(
-                                models_label,
-                                Tone::Neutral,
-                                metrics,
-                            ))
-                            .child(components::settings_pill_badge(
-                                protocol_label,
-                                Tone::Neutral,
-                                metrics,
-                            ))
-                            .child(components::settings_pill_badge(
-                                if provider.has_api_key() {
-                                    strings.key_stored_badge
-                                } else {
-                                    strings.key_none_badge
-                                },
-                                if provider.has_api_key() {
-                                    Tone::Positive
-                                } else {
-                                    Tone::Warning
-                                },
-                                metrics,
-                            )),
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(SharedString::from(format!(
+                                "{} \u{b7} {models_label} \u{b7} {protocol_label}",
+                                provider.model()
+                            ))),
                     ),
             );
         }
@@ -13440,7 +13391,7 @@ impl ShelluneView {
         entries.extend((0..host_rules).map(|i| self.ai_rule_entry_focus(3 + i, cx)));
         entries.push(self.ai_rule_entry_focus(2, cx));
         entries.extend((0..shortcuts).map(|i| self.ai_rule_entry_focus(3 + host_rules + i, cx)));
-        self.settings_surface_card("ai-rules")
+        self.settings_block("ai-rules")
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 if this.open_picker_kind().is_some()
@@ -13475,7 +13426,6 @@ impl ShelluneView {
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .p(px(0.0))
             .gap(px(0.0))
             .child(self.settings_ai_rules_section(cx))
             .child(self.settings_ai_slash_section(cx))
@@ -13495,10 +13445,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .pb(metrics.scale(spacing::BASE))
             .debug_selector(|| "settings.ai.rules".to_owned())
             .child(self.settings_section_header(
                 strings.rules_section_title,
@@ -13518,11 +13465,7 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::TIGHT))
-                .p(metrics.scale(spacing::BASE))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER_STRONG))
-                .bg(theme::swatch(palette::SURFACE))
+                .py(metrics.scale(spacing::TIGHT))
                 .debug_selector(|| "settings.ai.global_rule.editor".to_owned())
                 .child(
                     div()
@@ -13574,11 +13517,6 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .gap(metrics.scale(spacing::HALF))
-                    .p(metrics.scale(spacing::SNUG))
-                    .rounded(px(radius::MEDIUM))
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .bg(theme::swatch(palette::SURFACE))
                     .child(
                         div()
                             .flex()
@@ -13717,11 +13655,7 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::TIGHT))
-                .p(metrics.scale(spacing::BASE))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER_STRONG))
-                .bg(theme::swatch(palette::SURFACE))
+                .py(metrics.scale(spacing::TIGHT))
                 .debug_selector(|| "settings.ai.host_rule.editor".to_owned())
                 .child(self.select_control_styled(
                     PickerKind::AiHostRule,
@@ -13915,10 +13849,9 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
-            .px(metrics.scale(spacing::BASE))
-            .py(metrics.scale(spacing::SNUG))
+            .py(metrics.scale(spacing::BASE))
             .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "settings.ai.slash".to_owned())
             .child(
                 div()
@@ -13979,11 +13912,7 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .gap(metrics.scale(spacing::TIGHT))
-                .p(metrics.scale(spacing::BASE))
-                .rounded(px(radius::MEDIUM))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER_STRONG))
-                .bg(theme::swatch(palette::SURFACE))
+                .py(metrics.scale(spacing::TIGHT))
                 .debug_selector(|| "settings.ai.slash.editor".to_owned())
                 .child(components::field_row(strings.slash_cmd_label, metrics).child(cmd_f.clone()))
                 .child(

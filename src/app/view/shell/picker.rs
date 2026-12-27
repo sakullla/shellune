@@ -92,7 +92,15 @@ impl ShelluneView {
                 .map(|&index| items[index].selector.to_string())
                 .collect(),
         ));
-        let marked = picker_resolve_highlight(&items, &visible, picker.highlight);
+        let Ok(marked) = picker.marked_row(&items, &visible) else {
+            picker.lost.set(true);
+            let view = cx.entity_id();
+            cx.defer(move |cx| cx.notify(view));
+            return None;
+        };
+        picker
+            .marked
+            .replace(marked.map(|row| PickerMark::of(&items, visible[row])));
         let row_height = metrics.compact_control_height();
 
         let is_model = kind == PickerKind::AiProvider;
@@ -124,6 +132,8 @@ impl ShelluneView {
                 let hover = theme::swatch(palette::SURFACE_HOVER);
                 let ink = theme::swatch(if !enabled {
                     palette::TEXT_MUTED
+                } else if item.danger {
+                    palette::DANGER
                 } else if selected {
                     palette::ACCENT_ON_TINT
                 } else {
@@ -143,9 +153,10 @@ impl ShelluneView {
                     Some(parts.join(" · ").into())
                 });
                 let selector = item.selector.clone();
+                let mark = PickerMark::of(&items, index);
                 let mut entry =
                     div()
-                        .id(item.selector.clone())
+                        .id(mark.element_id())
                         .debug_selector(move || selector.to_string())
                         .w_full()
                         .min_w_0()
@@ -165,7 +176,11 @@ impl ShelluneView {
                         .text_size(metrics.label_size())
                         .text_color(ink)
                         .when(selected && enabled, |entry| {
-                            entry.bg(theme::swatch(palette::ACCENT_TINT))
+                            entry.bg(theme::swatch(if item.danger {
+                                palette::DANGER_TINT
+                            } else {
+                                palette::ACCENT_TINT
+                            }))
                         })
                         .when(enabled && !selected, |entry| {
                             entry.hover(move |style| style.bg(hover))
@@ -229,7 +244,7 @@ impl ShelluneView {
                                 .as_ref()
                                 .is_some_and(|p| p.query == identity)
                             {
-                                this.take_pick(&items, index, &on_pick, window, cx);
+                                this.take_pick(&items, &mark, &on_pick, window, cx);
                             }
                         });
                     });

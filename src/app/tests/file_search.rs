@@ -604,8 +604,8 @@ fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
     press_key(cx, "enter");
     assert_eq!(sent_bytes(&pane, cx), sent, "attached to the assistant");
 
-    // Taking turns with the assistant leaves the command row the least room, so "⋯"
-    // carries the panel's own controls. The tool in front hides the list, not its keys.
+    // Taking turns with the assistant puts both tools' icons in the command row, which
+    // keeps the panel's own controls. The tool in front hides the list, not its keys.
     let take_turns = |cx: &mut VisualTestContext| {
         click(cx, "files.row.1");
         while cx.debug_bounds("right_dock.tab.files").is_none() {
@@ -625,11 +625,17 @@ fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
     assert_eq!(sent_bytes(&pane, cx), sent, "the assistant came in front");
     click(cx, "right_dock.tab.files");
     redraw(cx);
-    run(cx, "files.more", "files.menu.dock_layout", LIST);
-    take_turns(cx);
+    for control in [
+        "right_dock.layout.toggle",
+        "files.dock.toggle",
+        "files.panel.close",
+    ] {
+        assert!(cx.debug_bounds(control).is_some(), "{control}");
+    }
     run(cx, "files.more", "files.menu.dual", LIST);
     run(cx, "files.more", "files.menu.single", LIST);
-    run(cx, "files.more", "files.menu.dock", LIST);
+    click(cx, "files.dock.toggle");
+    redraw(cx);
     assert!(cx.debug_bounds("drawer.files.body").is_some());
     // The drawer is no taller for the files than for the other pages.
     let header = bounds_of(cx, "bottom_drawer.header");
@@ -642,9 +648,9 @@ fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
     click(cx, "files.dock.toggle");
     redraw(cx);
     take_turns(cx);
-    // Closing the panel is the one line that asks for the terminal.
-    open(cx, "files.more");
-    click(cx, "files.menu.close");
+    // Closing the panel is the one control that asks for the terminal.
+    click(cx, "files.row.1");
+    click(cx, "files.panel.close");
     redraw(cx);
     assert!(cx.debug_bounds("files.panel").is_none());
     assert!(cx.update(|window, app| pane.read(app).focus_handle().is_focused(window)));
@@ -735,6 +741,39 @@ fn a_lost_connection_leaves_the_keyboard_a_way_back(
         press_key(cx, "up");
         press_key(cx, "enter");
         assert_eq!(sent_bytes(&pane, cx), sent, "{why}");
+
+        // Reconnecting by hand meanwhile is asking for the terminal, by the shortcut too.
+        lose(cx);
+        assert!(!on_terminal(cx), "{why}");
+        cx.dispatch_action(crate::app::actions::ReconnectSession);
+        come_back(cx);
+        assert!(on_terminal(cx), "the shortcut asked for it, {why}");
+
+        // A drawer opened while the countdown runs is where the user is: giving up does
+        // not take the keyboard out of it.
+        lose(cx);
+        if !drawer {
+            cx.dispatch_action(crate::app::actions::ToggleBottomDrawer);
+            redraw(cx);
+        }
+        click(cx, "drawer.tab.transfers");
+        redraw(cx);
+        redraw(cx);
+        let in_drawer = |cx: &mut VisualTestContext| {
+            cx.update(|window, app| {
+                let drawer = view.read(app).bottom_drawer_focus_for_test();
+                drawer.contains_focused(window, app)
+            })
+        };
+        assert!(in_drawer(cx), "{why}");
+        cx.update(|_, app| {
+            view.update(app, |view, cx| view.cancel_auto_reconnect_for_test(id, cx))
+        });
+        redraw(cx);
+        redraw(cx);
+        assert!(in_drawer(cx), "the user opened the drawer, {why}");
+        cx.update(|_, app| view.update(app, |view, cx| view.reconnect_session(id, cx)));
+        come_back(cx);
 
         // Giving the automatic reconnect up leaves an ended terminal like any other.
         lose(cx);

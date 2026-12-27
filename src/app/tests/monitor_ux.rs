@@ -145,11 +145,17 @@ async fn process_confirmation_rechecks_the_pid_and_command_before_dispatch(
     different_command.command_line = "/usr/bin/worker --other-job".to_owned();
     let mut different_user = process(4242, "worker", Some(3.0));
     different_user.user = "another-owner".to_owned();
-    for updates in [
-        vec![vec![]],
-        vec![vec![different_command]],
-        vec![vec![different_user]],
-        vec![vec![], vec![process(4242, "worker", Some(6.0))]],
+    for (case, updates) in [
+        ("the process ended", vec![vec![]]),
+        (
+            "another command took the pid",
+            vec![vec![different_command]],
+        ),
+        ("another user took the pid", vec![vec![different_user]]),
+        (
+            "it ended and the pid came back",
+            vec![vec![], vec![process(4242, "worker", Some(6.0))]],
+        ),
     ] {
         vcx.update(|_, app| {
             view.update(app, |v, cx| {
@@ -161,13 +167,15 @@ async fn process_confirmation_rechecks_the_pid_and_command_before_dispatch(
                 state.confirm_process(&proc, ProcessAction::Signal(ProcessSignal::Kill), false);
                 state.apply_processes(vec![process(4242, "worker", Some(2.0))]);
                 assert!(
-                    state.confirm_target_current(state.pending_confirm.as_ref().expect("pending"))
+                    state.confirm_target_current(state.pending_confirm.as_ref().expect("pending")),
+                    "{case}: a fresh sample of the same process keeps the question"
                 );
                 for sample in updates {
                     state.apply_processes(sample);
                 }
                 assert!(
-                    !state.confirm_target_current(state.pending_confirm.as_ref().expect("pending"))
+                    !state.confirm_target_current(state.pending_confirm.as_ref().expect("pending")),
+                    "{case}"
                 );
                 cx.notify();
             });
@@ -178,12 +186,13 @@ async fn process_confirmation_rechecks_the_pid_and_command_before_dispatch(
         vcx.update(|_, app| {
             let v = view.read(app);
             let state = v.monitor_state_for_test(id).expect("state");
-            assert!(state.pending_confirm.is_none());
+            assert!(state.pending_confirm.is_none(), "{case}");
             assert_eq!(
                 state.process_notice.as_ref().map(|(tone, _)| *tone),
-                Some(crate::app::theme::Tone::Warning)
+                Some(crate::app::theme::Tone::Warning),
+                "{case}"
             );
-            assert_eq!(v.monitor_process_action_count_for_test(), 0);
+            assert_eq!(v.monitor_process_action_count_for_test(), 0, "{case}");
         });
     }
 }
@@ -287,22 +296,72 @@ async fn container_actions_follow_the_id_and_clear_when_the_target_changes(
         bounds_of(vcx, "monitor.img.demo:2"),
     );
     assert!(second.top() - first.bottom() < px(1.0), "only one is open");
-    click(vcx, "monitor.img.remove");
-    redraw(vcx);
-    vcx.update(|_, app| {
-        let st = view.read(app).monitor_state_for_test(id).expect("state");
-        assert!(matches!(
-            &st.pending_confirm,
-            Some(crate::app::monitor::MonitorConfirm::ImageRemove { reference, .. })
-                if reference == "demo:2"
-        ));
-    });
-    click(vcx, "monitor.confirm.cancel");
+    for from in ["the details", "the menu", "the menu key"] {
+        match from {
+            "the details" => click(vcx, "monitor.img.remove"),
+            _ => {
+                if from == "the menu" {
+                    right_click(vcx, "monitor.img.demo:2");
+                } else {
+                    press_key(vcx, "shift-f10");
+                }
+                redraw(vcx);
+                click(vcx, "monitor.menu.remove");
+            }
+        }
+        redraw(vcx);
+        vcx.update(|_, app| {
+            let st = view.read(app).monitor_state_for_test(id).expect("state");
+            assert!(
+                matches!(
+                    &st.pending_confirm,
+                    Some(crate::app::monitor::MonitorConfirm::ImageRemove { id, reference, .. })
+                        if reference == "demo:2" && id == "sha256:9999"
+                ),
+                "{from}"
+            );
+        });
+        click(vcx, "monitor.confirm.cancel");
+        redraw(vcx);
+    }
     click(vcx, "monitor.containers.sub.containers");
     redraw(vcx);
     press_key(vcx, "down");
     press_key(vcx, "down");
     redraw(vcx);
+    // Asking and thinking better of it leave the container chosen, whether the question
+    // comes from the details or from the menu of the row, which asks the same one.
+    let asked = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, app| {
+            let st = view.read(app).monitor_state_for_test(id).expect("state");
+            assert!(!st.container_action_busy, "nothing runs unasked");
+            assert_eq!(st.container_actions_for.as_deref(), Some("abcd11223344"));
+            st.pending_confirm.clone()
+        })
+    };
+    let remove = Some(crate::app::monitor::MonitorConfirm::ContainerAction {
+        engine: ContainerEngine::Docker,
+        privilege: ContainerPrivilege::CurrentUser,
+        action: shellune_ssh::monitor::ContainerAction::Remove,
+        id: "abcd11223344".into(),
+        name: "web".into(),
+    });
+    for menu in [true, false] {
+        if menu {
+            right_click(vcx, "monitor.ctr.row.abcd11223344");
+            redraw(vcx);
+            click(vcx, "monitor.menu.remove");
+        } else {
+            scroll_wholly_into_view(vcx, "monitor.containers.list", "monitor.ctr.remove");
+            click(vcx, "monitor.ctr.remove");
+        }
+        redraw(vcx);
+        assert!(vcx.debug_bounds("monitor.confirm").is_some());
+        assert_eq!(asked(vcx), remove, "from the menu: {menu}");
+        click(vcx, "monitor.confirm.cancel");
+        redraw(vcx);
+        assert_eq!(asked(vcx), None, "from the menu: {menu}");
+    }
     scroll_wholly_into_view(vcx, "monitor.containers.list", "monitor.ctr.remove");
     click(vcx, "monitor.ctr.remove");
     redraw(vcx);
@@ -534,6 +593,46 @@ fn the_monitor_keeps_the_keyboard_when_the_control_that_had_it_goes(
     assert!(vcx.debug_bounds("monitor.process.details").is_none());
     kept(vcx, "the process ended");
 
+    // The menu of a row holds the keys, gives them back to the list, asks what the details
+    // ask, and is gone with the process it was opened for.
+    let menu_drawn = |vcx: &mut VisualTestContext| {
+        redraw(vcx);
+        vcx.debug_bounds("monitor.menu.copy_pid").is_some()
+    };
+    change(vcx, &|st| st.selected_pid = None);
+    right_click(vcx, "monitor.process.1");
+    assert!(menu_drawn(vcx));
+    for key in ["x", "tab", "down"] {
+        press_key(vcx, key);
+    }
+    assert!(menu_drawn(vcx), "Tab stays in the menu");
+    escape(vcx);
+    assert!(!menu_drawn(vcx));
+    kept(vcx, "the menu closed");
+    press_key(vcx, "shift-f10");
+    assert!(menu_drawn(vcx), "the chosen row's menu, from the keyboard");
+    let dangerous = if cfg!(target_os = "windows") {
+        "monitor.menu.end"
+    } else {
+        "monitor.menu.sig.kill"
+    };
+    click(vcx, dangerous);
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    let ran = vcx.update(|_, app| view.read(app).monitor_process_action_count_for_test());
+    assert_eq!(ran, 0, "the menu does not skip the question");
+    escape(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_none());
+    right_click(vcx, "monitor.process.1");
+    assert!(menu_drawn(vcx));
+    change(vcx, &|st| {
+        let mut other = rows(&[1, 3]);
+        other[0].command_line = "/usr/bin/other".to_owned();
+        st.apply_processes(other);
+    });
+    assert!(!menu_drawn(vcx), "the number belongs to another process");
+    kept(vcx, "the menu went with its process");
+
     // A question answered, a menu picked from, a notice acted on.
     change(vcx, &|st| {
         let entry = process(3, "worker", Some(3.0));
@@ -584,6 +683,10 @@ fn the_monitor_keeps_the_keyboard_when_the_control_that_had_it_goes(
         let st = view.read(app).monitor_state_for_test(id).expect("state");
         assert_eq!(st.selected_port_row(), Some(1));
     });
+    right_click(vcx, "monitor.port.0");
+    redraw(vcx);
+    click(vcx, "monitor.menu.copy_endpoint");
+    kept(vcx, "the address was copied from the menu");
     redraw(vcx);
     click(vcx, "monitor.port.details.copy");
     change(vcx, &|st| {
@@ -611,6 +714,27 @@ fn the_monitor_keeps_the_keyboard_when_the_control_that_had_it_goes(
     click(vcx, "monitor.service.stop.0");
     redraw(vcx);
     assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    escape(vcx);
+    right_click(vcx, "monitor.service.0");
+    redraw(vcx);
+    // The marked command cannot run while another one does. It keeps the mark, and Enter
+    // does not take the next command that can.
+    change(vcx, &|st| st.service_action_busy = true);
+    press_key(vcx, "enter");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.menu.stop").is_some());
+    change(vcx, &|st| st.service_action_busy = false);
+    press_key(vcx, "enter");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    escape(vcx);
+    right_click(vcx, "monitor.service.0");
+    redraw(vcx);
+    click(vcx, "monitor.menu.stop");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.confirm").is_some());
+    escape(vcx);
+    click(vcx, "monitor.service.stop.0");
     escape(vcx);
     press_key(vcx, "down");
     assert!(vcx.debug_bounds("monitor.service.stop.0").is_none());

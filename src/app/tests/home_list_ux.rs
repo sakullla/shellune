@@ -226,6 +226,29 @@ async fn a_rows_commands_a_right_press_and_a_drag_never_connect(cx: &mut TestApp
     // A hand that shakes by a pixel still means the press.
     press_at(cx, from, from + point(px(1.0), px(1.0)), 1, (NONE, NONE));
     assert!(dialled(&view, cx));
+
+    // While that attempt is on its way another press returns to it; only the menu's
+    // Connect starts a second one.
+    let dialling = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.update(app, |view, cx| view.script_remote_attempt(vec![], cx)));
+        cx.run_until_parked();
+        cx.update(|_, app| view.read(app).open_tabs())
+    };
+    let tabs = dialling(cx);
+    assert_eq!(tabs.len(), 1);
+    click(cx, "nav.hosts");
+    press_at(cx, from, from, 1, (NONE, NONE));
+    redraw(cx);
+    assert_eq!(destination_of(&view, cx), Destination::LocalShells);
+    assert_eq!(cx.update(|_, app| view.read(app).open_tabs()), tabs);
+    assert_eq!(
+        cx.update(|_, app| view.read(app).active_session()),
+        Some(tabs[0])
+    );
+    click(cx, "nav.hosts");
+    click(cx, "hosts.more.0");
+    click(cx, "host.menu.connect");
+    assert_eq!(dialling(cx).len(), 2, "the menu always opens another");
 }
 
 #[gpui::test]

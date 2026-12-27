@@ -29,9 +29,10 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     cx.simulate_resize(size(px(1920.0), px(1080.0)));
     cx.run_until_parked();
-    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
-        return;
-    }
+    assert!(
+        !cx.update(|_window, app| view.read(app).workspace().shells().is_empty()),
+        "this test needs a local shell"
+    );
 
     // R1 check: switching density from Regular -> Compact at 100% text scale reduces chrome/row
     // heights while keeping body_size() unchanged.

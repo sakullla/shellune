@@ -2638,7 +2638,6 @@ fn labeled_code_header(
         wide: Some(wide.into_any_element()),
         narrow: Some(narrow.into_any_element()),
         height: metrics.compact_control_height(),
-        key: SharedString::from(format!("{}.code.header.{}", options.prefix, block.index)),
         drawn: None,
     }
     .into_any_element()
@@ -2885,14 +2884,6 @@ fn worded_code_button(
         .into_any_element()
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Whether the labelled code toolbar named by its header selector was last drawn
-    /// in words, for the tests.
-    static LABELED_CODE_DRAWN: RefCell<HashMap<SharedString, bool>> =
-        RefCell::new(HashMap::new());
-}
-
 /// Draws `wide` when its natural width fits the width its parent gives this element,
 /// else `narrow`; both on one row of `height`. Which one fits is read from the laid
 /// out row itself, so it holds in every language and at every text size.
@@ -2900,7 +2891,6 @@ struct FitSwitch {
     wide: Option<AnyElement>,
     narrow: Option<AnyElement>,
     height: Pixels,
-    key: SharedString,
     drawn: Option<AnyElement>,
 }
 
@@ -2966,10 +2956,6 @@ impl Element for FitSwitch {
             cx,
         );
         drawn.prepaint_at(bounds.origin, window, cx);
-        #[cfg(test)]
-        LABELED_CODE_DRAWN.with(|drawn| {
-            drawn.borrow_mut().insert(self.key.clone(), fits);
-        });
         self.drawn = Some(drawn);
     }
 

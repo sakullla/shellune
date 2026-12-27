@@ -358,9 +358,10 @@ async fn nested_splits_keep_input_and_resize_on_the_active_pane(cx: &mut TestApp
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     cx.simulate_resize(design_window());
     cx.run_until_parked();
-    if cx.update(|_window, app| view.read(app).workspace().shells().is_empty()) {
-        return;
-    }
+    assert!(
+        !cx.update(|_window, app| view.read(app).workspace().shells().is_empty()),
+        "this test needs a local shell"
+    );
     new_default_shell(cx);
     cx.update(|window, app| {
         view.update(app, |view, cx| {

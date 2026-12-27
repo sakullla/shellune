@@ -158,38 +158,39 @@ async fn menu_keys_walk_the_cursor_skip_disabled_wrap_and_never_reach_the_shell(
     );
     // Copy and Paste are disabled, Select All is the first enabled command.
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.menu_cursor_for_test(cx))),
         Some(2),
         "opening by keyboard preselects the first enabled row"
     );
 
     cx.simulate_keystrokes("down");
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.menu_cursor_for_test(cx))),
         Some(4),
         "Down skips the divider"
     );
     cx.simulate_keystrokes("up");
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.menu_cursor_for_test(cx))),
         Some(2),
         "Up skips the divider back"
     );
     cx.simulate_keystrokes("up");
-    let wrapped = cx.update(|_window, app| pane.read(app).menu_cursor_for_test());
+    let wrapped =
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.menu_cursor_for_test(cx)));
     assert!(
         wrapped.unwrap_or(0) > 4,
         "Up on the first row wraps to the last enabled row: {wrapped:?}"
     );
     cx.simulate_keystrokes("home");
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.menu_cursor_for_test(cx))),
         Some(2),
         "Home jumps to the first enabled row"
     );
     cx.simulate_keystrokes("end");
     assert_eq!(
-        cx.update(|_window, app| pane.read(app).menu_cursor_for_test()),
+        cx.update(|_window, app| pane.update(app, |pane, cx| pane.menu_cursor_for_test(cx))),
         wrapped,
         "End jumps to the last enabled row"
     );

@@ -116,6 +116,8 @@ pub(super) struct State {
     focus: gpui::FocusHandle,
     scroll: gpui::UniformListScrollHandle,
     reading: Option<u64>,
+    /// The row whose context menu was asked for, and where.
+    menu: Option<(Arc<Row>, gpui::Point<gpui::Pixels>)>,
 }
 
 impl State {
@@ -129,6 +131,7 @@ impl State {
             focus: cx.focus_handle().tab_stop(true),
             scroll: gpui::UniformListScrollHandle::default(),
             reading: None,
+            menu: None,
         }
     }
 

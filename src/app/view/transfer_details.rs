@@ -435,6 +435,17 @@ impl ShelluneView {
         self.open_drawer_row_menu(RowTarget::Transfer(id), position, &list, window, cx);
     }
 
+    /// Opens the drawer's menu of one transfer, for a test.
+    #[cfg(test)]
+    pub(crate) fn open_transfer_menu_for_test(
+        &mut self,
+        id: TransferId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_transfer_menu(id, gpui::point(px(200.), px(200.)), window, cx);
+    }
+
     /// Shift+F10: the menu of the row under the cursor.
     fn open_transfer_cursor_menu(
         &mut self,

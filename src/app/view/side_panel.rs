@@ -6,11 +6,7 @@ use gpui::{AnyElement, App, Context, Div, FocusHandle, Window, div};
 
 use super::{SessionSidePanel, ShelluneView};
 use crate::app::nav::Destination;
-use crate::app::theme::{self, palette, spacing};
-
-/// The narrowest column whose head holds the names of the tools sharing it as well as
-/// the panel's own row, before zoom. A narrower one keeps the names on a row above.
-const SHARED_HEAD_MIN_WIDTH: f32 = 620.0;
+use crate::app::theme::spacing;
 
 /// The panel that has the keyboard, as of the last frame.
 pub(super) struct HeldKeyboard {
@@ -36,40 +32,24 @@ impl ShelluneView {
         actions: AnyElement,
         cx: &mut Context<Self>,
     ) -> Div {
-        let metrics = self.metrics();
         if self.right_dock_integrated_tabs(cx).is_none() {
             return self.side_panel_header_row(panel, leading, Some(actions), cx);
         }
+        // One row for the tools sharing the column and the panel's own title and actions:
+        // a narrow column names the tools by their icons (R6).
         let own = div()
             .flex()
             .items_center()
             .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(self.metrics().space(spacing::HAIRLINE))
             .child(leading)
             .child(actions);
-        let empty = || div().into_any_element();
-        let width = self.right_dock_tool_width(Self::side_panel_to_dock_tool(panel));
-        if width >= metrics.scale(SHARED_HEAD_MIN_WIDTH) {
-            let own = own.flex_1().into_any_element();
-            return self.side_panel_header_row(panel, empty(), Some(own), cx);
-        }
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .child(
-                self.side_panel_header_row(panel, empty(), None, cx)
-                    .border_b_0(),
-            )
-            .child(
-                own.w_full()
-                    .px(metrics.space(spacing::SNUG))
-                    .pb(metrics.space(spacing::TIGHT)),
-            )
+        self.side_panel_header_row(
+            panel,
+            div().into_any_element(),
+            Some(own.flex_1().into_any_element()),
+            cx,
+        )
     }
 
     /// Notes, before a frame is built, which of the two panels holds the keyboard. Its

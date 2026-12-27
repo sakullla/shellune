@@ -193,22 +193,14 @@ impl ShelluneView {
             .and_then(|id| self.ai_providers.get(id))
             .is_some_and(AiProviderConfig::has_api_key);
 
-        let mut preset_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "settings.ai.presets".to_owned());
+        let mut preset_row =
+            components::segmented(metrics).debug_selector(|| "settings.ai.presets".to_owned());
         for preset in AiProviderPreset::ALL {
             let selector = preset.selector();
             preset_row = preset_row.child(
-                components::compact_button(
+                components::segment(
                     ai_preset_label(preset, self.workspace.locale()),
-                    if editor.preset == preset {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
+                    editor.preset == preset,
                     metrics,
                 )
                 .id(selector)
@@ -221,19 +213,11 @@ impl ShelluneView {
             );
         }
 
-        let protocol_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+        let protocol_row = components::segmented(metrics)
             .child(
-                components::compact_button(
+                components::segment(
                     strings.protocol_openai,
-                    if editor.protocol == AiProtocol::OpenAiCompatible {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
+                    editor.protocol == AiProtocol::OpenAiCompatible,
                     metrics,
                 )
                 .id("settings.ai.protocol.openai")
@@ -245,13 +229,9 @@ impl ShelluneView {
                 }),
             )
             .child(
-                components::compact_button(
+                components::segment(
                     strings.protocol_openai_responses,
-                    if editor.protocol == AiProtocol::OpenAiResponses {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
+                    editor.protocol == AiProtocol::OpenAiResponses,
                     metrics,
                 )
                 .id("settings.ai.protocol.responses")
@@ -263,13 +243,9 @@ impl ShelluneView {
                 }),
             )
             .child(
-                components::compact_button(
+                components::segment(
                     strings.protocol_anthropic,
-                    if editor.protocol == AiProtocol::Anthropic {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
+                    editor.protocol == AiProtocol::Anthropic,
                     metrics,
                 )
                 .id("settings.ai.protocol.anthropic")
@@ -435,9 +411,7 @@ impl ShelluneView {
                         .px(metrics.scale(spacing::HALF))
                         .py(metrics.scale(spacing::HAIRLINE))
                         .rounded(px(radius::SMALL))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .bg(theme::swatch(palette::CARD))
+                        .bg(theme::swatch(palette::SURFACE_SELECTED))
                         .child(
                             div()
                                 .min_w_0()
@@ -523,11 +497,7 @@ impl ShelluneView {
         }
 
         // Generation options: max_output_limit, reasoning_effort (R2, R10).
-        let mut effort_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
+        let mut effort_row = components::segmented(metrics)
             .debug_selector(|| "settings.ai.editor.reasoning".to_owned());
         for (opt, label, sel) in [
             (
@@ -553,25 +523,17 @@ impl ShelluneView {
         ] {
             let active = editor.reasoning_effort == opt;
             effort_row = effort_row.child(
-                components::compact_button(
-                    label,
-                    if active {
-                        Variant::Primary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .id(sel)
-                .debug_selector(move || sel.to_owned())
-                .when(!save_pending, |btn| {
-                    btn.on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if let Some(ed) = this.ai_provider_editor.as_mut() {
-                            ed.reasoning_effort = opt;
-                        }
-                        cx.notify();
-                    }))
-                }),
+                components::segment(label, active, metrics)
+                    .id(sel)
+                    .debug_selector(move || sel.to_owned())
+                    .when(!save_pending, |btn| {
+                        btn.on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(ed) = this.ai_provider_editor.as_mut() {
+                                ed.reasoning_effort = opt;
+                            }
+                            cx.notify();
+                        }))
+                    }),
             );
         }
 
@@ -622,14 +584,17 @@ impl ShelluneView {
                 )
                 .child(control)
         };
-        let mut fields = if self.chat_models.is_some() {
-            div().flex().flex_col().w_full().min_w_0()
-        } else {
-            components::settings_surface_card(metrics)
-        }
-        .gap(metrics.space(spacing::SNUG));
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::SNUG));
         if editor.id.is_none() || expanded {
-            fields = fields.child(labelled(strings.field_preset, preset_row));
+            fields = fields.child(labelled(
+                strings.field_preset,
+                div().flex().child(preset_row),
+            ));
         }
         fields = fields
             .child(field(strings.field_name, 0).child(name_control))
@@ -639,7 +604,10 @@ impl ShelluneView {
                 metrics,
             ));
         if editor.preset == AiProviderPreset::Custom || expanded {
-            fields = fields.child(labelled(strings.field_protocol, protocol_row));
+            fields = fields.child(labelled(
+                strings.field_protocol,
+                div().flex().child(protocol_row),
+            ));
         }
 
         fields = fields
@@ -709,7 +677,7 @@ impl ShelluneView {
             .children(model_catalog)
             .child(field(strings.field_models_extra, 5).child(extra_models_section));
         // The generation options stay folded behind one disclosure: few providers
-        // need them, and a folded part must not read as a second card.
+        // need them.
         form = form.child(
             components::disclosure(
                 expanded,
@@ -725,6 +693,8 @@ impl ShelluneView {
                 },
                 metrics,
             )
+            .border_color(theme::clear())
+            .px(px(0.0))
             .on_children_prepainted(self.reveal_provider_control(&editor.advanced_focus))
             .id("settings.ai.advanced")
             .track_focus(&editor.advanced_focus)
@@ -766,16 +736,9 @@ impl ShelluneView {
                                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                 .child(strings.field_reasoning_effort),
                         )
-                        .child(effort_row),
+                        .child(div().flex().child(effort_row)),
                 );
-            form = form.child(
-                components::form_group(
-                    Icon::Settings,
-                    if zh { "生成参数" } else { "Generation" },
-                    metrics,
-                )
-                .child(advanced),
-            );
+            form = form.child(advanced);
         }
         form
     }

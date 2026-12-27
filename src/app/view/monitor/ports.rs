@@ -1,7 +1,9 @@
 //! Search, inspect and reuse listening addresses from a single monitor sample.
 
+use super::menu::MonitorRow;
 use super::*;
 use crate::app::monitor::{PortScope, port_key};
+use gpui::MouseButton;
 
 const PORT_STATE_WIDTH: f32 = 90.0;
 
@@ -216,7 +218,10 @@ impl ShelluneView {
         )
     }
 
-    fn port_copy_key(session_id: SessionId, entry: &NetworkPortEntry) -> (String, String) {
+    pub(super) fn port_copy_key(
+        session_id: SessionId,
+        entry: &NetworkPortEntry,
+    ) -> (String, String) {
         let bind = format_socket_endpoint(&entry.local_address, entry.local_port);
         let key = format!(
             "monitor.endpoint.{session_id:?}.{}.{bind}",
@@ -281,6 +286,10 @@ impl ShelluneView {
         }
 
         table::row(selected, metrics)
+            .on_mouse_down(
+                MouseButton::Right,
+                self.monitor_row_menu_listener(session_id, MonitorRow::Port(key.clone()), cx),
+            )
             .id(SharedString::from(format!(
                 "{copy_key}.{:?}.{idx}",
                 entry.pid

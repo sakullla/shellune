@@ -1022,13 +1022,87 @@ async fn a_conflict_asks_and_cancel_keeps_both_sides(cx: &mut TestAppContext) {
 /// dismissed question keeps the conflict (ADR-5, R8).
 #[gpui::test]
 async fn vault_conflicts_are_answered_one_by_one(cx: &mut TestAppContext) {
-    let dir = TempDir::new("sync-vault-conflict");
-    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    seed_vault(&dir, &secrets);
-    let (view, cx) = vault_window(cx, &dir, &secrets);
-    cx.update(|_window, app| {
-        view.update(app, |view, cx| view.open_sync_vault_conflict_for_test(cx))
-    });
+    let server = shellune_sync::testing::WebDavServer::start(SYNC_USER, SYNC_PASSWORD);
+    let (machine_a, machine_b) = (
+        TempDir::new("sync-vault-conflict-a"),
+        TempDir::new("sync-vault-conflict-b"),
+    );
+    let credential = shellune_core::CredentialId::new();
+    let fingerprint = |seed: u8| shellune_core::sha256_fingerprint(&[seed; 32]).unwrap();
+    // One password and one accepted identity, both changed by whoever wrote last.
+    let save = |dir: &TempDir, secrets: &shellune_storage::MemorySecrets, version, seed: u8| {
+        let mut content = shellune_storage::VaultContent::new();
+        content
+            .insert_credential(shellune_storage::VaultCredentialRecord::new(
+                shellune_core::CredentialMeta::new(
+                    credential,
+                    "Prod login".to_owned(),
+                    Some("deploy".to_owned()),
+                    shellune_core::VaultRecordVersion::new(version, format!("device-{seed}")),
+                ),
+                shellune_core::SecretString::new(format!("password-{seed}")),
+            ))
+            .unwrap();
+        let mut trust = shellune_storage::HostTrust::new();
+        let key = shellune_storage::HostKey::new(
+            "ssh-ed25519",
+            fingerprint(seed),
+            format!("AAAAidentity{seed}"),
+        )
+        .unwrap();
+        trust
+            .accept("web.example.com", 22, &key, 1_700_000_000)
+            .unwrap();
+        content.set_trust(trust);
+        shellune_storage::VaultStore::at(dir.path())
+            .save_records(
+                &content,
+                &[],
+                &[shellune_storage::UnsealSource::LocalMachine],
+                shellune_storage::KdfParams::new(8, 1, 1).unwrap(),
+                secrets,
+            )
+            .unwrap();
+    };
+    let machine = |dir: &TempDir| {
+        let secrets = Arc::new(shellune_storage::MemorySecrets::new());
+        configure_sync(dir, &secrets, &server, true);
+        let service = shellune_sync::SyncService::new(
+            shellune_storage::LocalData::at(dir.path()),
+            shellune_storage::Platform::current(),
+            secrets.clone(),
+        )
+        .with_kdf(shellune_storage::KdfParams::new(8, 1, 1).unwrap());
+        (secrets, service)
+    };
+    let (secrets_a, a) = machine(&machine_a);
+    let (secrets, b) = machine(&machine_b);
+    save(&machine_a, &secrets_a, 1, 1);
+    let _ = a.sync().expect("A uploads its vault");
+    let _ = b.sync().expect("B takes it over");
+    save(&machine_a, &secrets_a, 9, 2);
+    let _ = a.sync().expect("A uploads its change");
+    save(&machine_b, &secrets, 9, 3);
+    // What B's vault holds: the password and the identity of the server.
+    let held = || {
+        let content = shellune_storage::VaultStore::at(machine_b.path())
+            .open(
+                &shellune_storage::UnsealSource::LocalMachine,
+                secrets.as_ref(),
+            )
+            .expect("B's vault opens");
+        (
+            content
+                .credential(credential)
+                .and_then(|record| record.secret())
+                .map(|secret| secret.expose().to_owned()),
+            content
+                .trust()
+                .entry("web.example.com", 22)
+                .map(|entry| entry.fingerprint().to_owned()),
+        )
+    };
+    let (view, cx) = sync_window(cx, &machine_b, &secrets, Destination::Settings);
     assert!(sync_conflict_open(&view, cx));
     assert!(
         cx.debug_bounds("sync.vault.conflict.row.0").is_some(),
@@ -1047,6 +1121,7 @@ async fn vault_conflicts_are_answered_one_by_one(cx: &mut TestAppContext) {
         sync_conflict_open(&view, cx),
         "a conflict with an open record applies nothing"
     );
+    assert_eq!(held(), (Some("password-3".into()), Some(fingerprint(3))));
 
     // The trust row names both fingerprints in full, and answering it lets
     // the choices go.
@@ -1056,6 +1131,11 @@ async fn vault_conflicts_are_answered_one_by_one(cx: &mut TestAppContext) {
     assert!(
         !sync_conflict_open(&view, cx),
         "the answered choices leave the question"
+    );
+    assert_eq!(
+        held(),
+        (Some("password-3".into()), Some(fingerprint(2))),
+        "this computer's password stays and the cloud's identity is taken over"
     );
 }
 

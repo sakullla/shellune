@@ -4627,6 +4627,132 @@ fn seed_sync_conflict(root: &Path) -> Result<(), String> {
     seed_sync_with(root, shellune_sync::LastResult::Conflict)
 }
 
+/// Three global triggers, one of them off, in the book the settings page reads.
+fn seed_triggers(root: &Path) -> Result<(), String> {
+    use shellune_core::{Trigger, TriggerAction, TriggerColor};
+    seed_hosts(root)?;
+    let mut book = HostStore::at(root)
+        .load()
+        .map_err(|error| format!("the host fixture could not be read back: {error}"))?;
+    let mut triggers = Vec::new();
+    for (name, pattern, action) in [
+        (
+            "Failed units",
+            "(?i)failed|error",
+            TriggerAction::Highlight {
+                color: TriggerColor::Red,
+            },
+        ),
+        (
+            "Build finished",
+            "Finished .* target",
+            TriggerAction::Notify,
+        ),
+        (
+            "Pager",
+            "--More--",
+            TriggerAction::Send { text: " ".into() },
+        ),
+    ] {
+        triggers.push(
+            Trigger::new(name, pattern, action)
+                .map_err(|error| format!("the trigger fixture is not valid: {error:?}"))?,
+        );
+    }
+    triggers[2].set_enabled(false);
+    book.set_triggers(triggers)
+        .map_err(|error| format!("the trigger fixture is not valid: {error:?}"))?;
+    HostStore::at(root)
+        .save(&book)
+        .map(|_| ())
+        .map_err(|error| format!("the trigger fixture could not be written: {error}"))
+}
+
+fn show_trigger_editor(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_trigger_editor(window, cx);
+    Ok(())
+}
+
+/// Four finished recordings in the four states a log can end in, the first with text.
+fn seed_session_logs(root: &Path) -> Result<(), String> {
+    use shellune_storage::session_logs::{LogEntry, LogOutcome, SessionLogs};
+    let directory = SessionLogs::default().prepare_directory(root)?;
+    let mut entries = Vec::new();
+    for (index, (source, target, raw, outcome)) in [
+        ("api-02", "deploy@192.0.2.24", false, LogOutcome::Saved),
+        (
+            "edge-03",
+            "ops@198.51.100.7",
+            true,
+            LogOutcome::Partial(512),
+        ),
+        ("pwsh", "local shell", false, LogOutcome::Unfinished),
+        (
+            "stage-01",
+            "deploy@198.51.100.31",
+            false,
+            LogOutcome::Failed,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = directory.join(format!("fixture-{index}.log"));
+        std::fs::write(&path, SSH_TRANSCRIPT_PLAIN)
+            .map_err(|error| format!("the log fixture could not be written: {error}"))?;
+        entries.push(LogEntry {
+            source: source.to_owned(),
+            target: target.to_owned(),
+            proxy_host_id: None,
+            started_at: 1_794_816_000 - index as u64 * 5_400,
+            path,
+            raw,
+            outcome,
+        });
+    }
+    SessionLogs::update(root, |logs| logs.entries = entries).map(|_| ())
+}
+
+/// The recorded output of the log shots: plain lines, as the recorder writes them.
+const SSH_TRANSCRIPT_PLAIN: &str = "deploy@api-02:~$ systemctl --failed\n\
+      UNIT            LOAD   ACTIVE SUB    DESCRIPTION\n\
+    * nginx.service   loaded failed failed A high performance web server\n\
+    1 loaded units listed.\n\
+    deploy@api-02:~$ sudo systemctl restart nginx\n\
+    deploy@api-02:~$ curl -sI localhost | head -1\n\
+    HTTP/1.1 200 OK\n\
+    deploy@api-02:~$ exit\n";
+
+fn show_session_logs(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.open_session_logs(None, cx);
+    Ok(())
+}
+
+fn show_session_log_preview(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_session_logs(view, window, cx)?;
+    view.capture_session_log_preview(cx);
+    Ok(())
+}
+
+fn session_logs_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    match view.capture_session_logs() {
+        Some(4) => Ok(()),
+        shown => Err(format!("the log browser lists {shown:?} logs, not 4")),
+    }
+}
+
 /// Opens the sync category over saved settings (R7, R8).
 fn show_sync_settings(
     view: &mut ShelluneView,
@@ -6521,7 +6647,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "文件 · 与 AI 共用停靠列",
         category: Category::Terminal,
         fixture: "one simulated remote session answered from fixture listings beside an idle AI panel",
-        evidence: "shows the dock's tool names inside the file toolbar; no server or model was contacted",
+        evidence: "shows the dock's tools inside the file toolbar; no server or model was contacted",
         start: || page(Destination::LocalShells),
         prepare: seed_hosts,
         install: |view, window, cx| {
@@ -7295,6 +7421,58 @@ pub const SCENARIOS: &[Scenario] = &[
         },
     },
     Scenario {
+        id: "monitor-paused",
+        title: "监控 · 已暂停",
+        category: Category::Terminal,
+        fixture: "the monitor-side fixture with sampling paused by hand",
+        evidence: "shows how the paused state is named and resumed; nothing was sampled",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_monitor_side(view, window, cx)?;
+            view.capture_monitor_stopped(true, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, false)
+        },
+    },
+    Scenario {
+        id: "monitor-failed",
+        title: "监控 · 采样失败",
+        category: Category::Terminal,
+        fixture: "the monitor-side fixture after repeated failed samples",
+        evidence: "shows the failure over the last values and the way to try again; nothing was sampled",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_monitor_side(view, window, cx)?;
+            view.capture_monitor_stopped(false, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, false)
+        },
+    },
+    Scenario {
+        id: "monitor-disconnected",
+        title: "监控 · 连接已断开",
+        category: Category::Terminal,
+        fixture: "a saved host's terminal whose connection was lost, with the last sample beside it",
+        evidence: "shows that the values are from before the loss; no host was contacted",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_disconnected(view, window, cx)?;
+            view.capture_monitor_state(crate::app::monitor::MonitorTab::Resources, false, cx)?;
+            view.capture_monitor_disconnected(cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, false)
+        },
+    },
+    Scenario {
         id: "monitor-fullscreen",
         title: "监控 · 全屏（资源）",
         category: Category::Terminal,
@@ -7726,6 +7904,53 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_backup_import,
         install: show_backup_replace,
         ready: backup_import_ready,
+    },
+    Scenario {
+        id: "settings-triggers",
+        title: "设置 · 自动化触发器",
+        category: Category::Settings,
+        fixture: "three global triggers in the book, one of them off",
+        evidence: "shows the list, its actions and the add button; no session runs, so no trigger fires",
+        start: || page(Destination::Settings),
+        prepare: seed_triggers,
+        install: |view, _, cx| {
+            view.capture_triggers(cx);
+            Ok(())
+        },
+        ready: |view, _cx| settings_page_is_on(view, ("connection", "triggers")),
+    },
+    Scenario {
+        id: "settings-trigger-edit",
+        title: "设置 · 编辑触发器",
+        category: Category::Settings,
+        fixture: "the settings-triggers list with the first one open in the editor",
+        evidence: "shows the editor beside the list it belongs to; nothing was saved",
+        start: || page(Destination::Settings),
+        prepare: seed_triggers,
+        install: show_trigger_editor,
+        ready: |view, _cx| settings_page_is_on(view, ("connection", "triggers")),
+    },
+    Scenario {
+        id: "session-logs",
+        title: "会话日志 · 列表",
+        category: Category::Terminal,
+        fixture: "four recordings: saved, partial, unfinished and failed",
+        evidence: "shows the list and its actions; the files are fixtures, no session was recorded",
+        start: || page(Destination::Hosts),
+        prepare: seed_session_logs,
+        install: show_session_logs,
+        ready: session_logs_ready,
+    },
+    Scenario {
+        id: "session-log-preview",
+        title: "会话日志 · 查看",
+        category: Category::Terminal,
+        fixture: "the first recording of session-logs open in the viewer",
+        evidence: "shows the viewer, its facts and the actions of one log; nothing was opened outside",
+        start: || page(Destination::Hosts),
+        prepare: seed_session_logs,
+        install: show_session_log_preview,
+        ready: session_logs_ready,
     },
     Scenario {
         id: "settings-sync",
@@ -8682,6 +8907,53 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_session_more,
         ready: session_more_ready,
+    },
+    Scenario {
+        id: "menu-session-more-paste",
+        title: "菜单 · 右键粘贴时的会话更多菜单",
+        category: Category::Overlay,
+        fixture: "local transcript, the right button set to paste, and the session menu open",
+        evidence: "shows Find and Split, which are otherwise in the right-click menu",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            view.set_terminal_right_click(crate::app::terminal::TerminalRightClick::Paste, cx);
+            show_session_more(view, window, cx)
+        },
+        ready: session_more_ready,
+    },
+    Scenario {
+        id: "monitor-row-menu",
+        title: "监控 · 容器行右键菜单",
+        category: Category::Overlay,
+        fixture: "the docked monitor's container fixture with the menu of its first row open",
+        evidence: "shows the commands of a row over its open details. No container was asked",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_terminal(view, window, cx)?;
+            view.capture_monitor_state(crate::app::monitor::MonitorTab::Containers, false, cx)?;
+            view.capture_monitor_row_menu(window, cx);
+            Ok(())
+        },
+        ready: |view, _| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Containers, false)
+        },
+    },
+    Scenario {
+        id: "ai-shared-dock",
+        title: "AI · 与文件共用停靠列",
+        category: Category::Terminal,
+        fixture: "one simulated remote session with its files behind an idle AI panel",
+        evidence: "shows the tools' icons and the conversation's title in one header row",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_files(view, window, cx)?;
+            view.capture_ai_shared_dock(cx);
+            Ok(())
+        },
+        ready: files_ready,
     },
     Scenario {
         id: "menu-session-split",

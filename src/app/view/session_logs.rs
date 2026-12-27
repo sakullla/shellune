@@ -853,6 +853,18 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// How many logs the open browser lists, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_session_logs(&self) -> Option<usize> {
+        Some(self.log_browser.as_ref()?.filtered().count())
+    }
+
+    /// Opens the first listed log in the viewer, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_session_log_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_session_log(0, cx);
+    }
+
     fn preview_session_log(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(browser) = self.log_browser.as_mut() else {
             return;
@@ -1057,13 +1069,25 @@ impl ShelluneView {
                 Action::Reveal => ("logs.reveal", strings.reveal, false),
                 Action::Forget => ("logs.forget", strings.forget, false),
             };
-            let variant = if active || action == Action::Open {
-                Variant::Primary
-            } else {
-                Variant::Secondary
+            let base = match action {
+                // One of two formats, so a pair of segments rather than two buttons.
+                Action::Format(_) => components::segment(label, active, metrics),
+                Action::Open => components::compact_button(label, Variant::Primary, metrics),
+                Action::Back | Action::Forget => {
+                    components::compact_button(label, Variant::Ghost, metrics)
+                }
+                _ => components::compact_button_with_state(
+                    label,
+                    Variant::Secondary,
+                    if active {
+                        components::ControlState::Selected
+                    } else {
+                        components::ControlState::Resting
+                    },
+                    metrics,
+                ),
             };
-            components::compact_button(label, variant, metrics)
-                .id(id)
+            base.id(id)
                 .debug_selector(move || id.to_owned())
                 .h(metrics.hit_target())
                 .when(browser.button == Some(action), |button| {
@@ -1135,41 +1159,39 @@ impl ShelluneView {
                             range
                                 .map(move |index| {
                                     let entry = &entries_rc[index];
-                                    let (status, tone) = match entry.outcome {
-                                        LogOutcome::Saved => (strings.saved, Tone::Positive),
-                                        LogOutcome::Partial(_) => (strings.partial, Tone::Warning),
-                                        LogOutcome::Failed => (strings.failed, Tone::Danger),
+                                    // A log that was saved whole is the ordinary case and
+                                    // carries no mark; every other end is named.
+                                    let status = match entry.outcome {
+                                        LogOutcome::Saved => None,
+                                        LogOutcome::Partial(_) => {
+                                            Some((strings.partial, Tone::Warning))
+                                        }
+                                        LogOutcome::Failed => Some((strings.failed, Tone::Danger)),
                                         LogOutcome::Unfinished
                                             if active_paths.contains(&entry.path) =>
                                         {
-                                            (ux.terminal_log_indicator, Tone::Accent)
+                                            Some((ux.terminal_log_indicator, Tone::Accent))
                                         }
                                         LogOutcome::Unfinished => {
-                                            (strings.unfinished, Tone::Warning)
+                                            Some((strings.unfinished, Tone::Warning))
                                         }
-                                    };
-                                    let format = if entry.raw {
-                                        strings.raw
-                                    } else {
-                                        strings.plain
                                     };
                                     let when = crate::app::hosts::format_unix(entry.started_at);
                                     let selector = format!("logs.row.{index}");
-                                    div()
+                                    let state = if index == cursor {
+                                        components::ControlState::Selected
+                                    } else {
+                                        components::ControlState::Resting
+                                    };
+                                    let facts = if entry.raw {
+                                        format!("{} \u{b7} {}", entry.target, strings.raw)
+                                    } else {
+                                        entry.target.clone()
+                                    };
+                                    components::list_row_frame(state, metrics)
                                         .id(SharedString::from(selector.clone()))
                                         .debug_selector(move || selector.clone())
-                                        .flex()
-                                        .items_center()
-                                        .w_full()
-                                        .min_w_0()
-                                        .gap(metrics.space(spacing::TIGHT))
-                                        .p(metrics.space(spacing::TIGHT))
-                                        .rounded(metrics.radius_medium())
                                         .cursor_pointer()
-                                        .hover(|row| row.bg(theme::swatch(palette::SURFACE_HOVER)))
-                                        .when(index == cursor, |row| {
-                                            row.bg(theme::swatch(palette::SURFACE_SELECTED))
-                                        })
                                         .child(
                                             div()
                                                 .flex()
@@ -1186,36 +1208,24 @@ impl ShelluneView {
                                                     div()
                                                         .text_size(metrics.caption_size())
                                                         .text_color(muted)
-                                                        .font_family(terminal::monospace_family())
                                                         .truncate()
-                                                        .child(entry.target.clone()),
+                                                        .child(facts),
                                                 ),
                                         )
+                                        .children(status.map(|(status, tone)| {
+                                            components::chip(status, tone, metrics)
+                                        }))
                                         .child(
                                             div()
-                                                .flex()
-                                                .flex_col()
                                                 .flex_none()
-                                                .items_end()
-                                                .child(
-                                                    div()
-                                                        .text_size(metrics.caption_size())
-                                                        .text_color(muted)
-                                                        .whitespace_nowrap()
-                                                        .debug_selector(move || {
-                                                            format!("logs.time.{index}")
-                                                        })
-                                                        .child(when),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(metrics.caption_size())
-                                                        .text_color(muted)
-                                                        .whitespace_nowrap()
-                                                        .child(format),
-                                                ),
+                                                .text_size(metrics.caption_size())
+                                                .text_color(muted)
+                                                .whitespace_nowrap()
+                                                .debug_selector(move || {
+                                                    format!("logs.time.{index}")
+                                                })
+                                                .child(when),
                                         )
-                                        .child(components::chip(status, tone, metrics))
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.preview_session_log(index, cx)
                                         }))
@@ -1255,7 +1265,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .min_h_0()
-                    .px(metrics.space(spacing::BASE))
+                    .px(metrics.space(spacing::LOOSE))
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.space(spacing::TIGHT))
                     .child(bar)
@@ -1276,7 +1286,7 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(metrics.space(spacing::BASE))
+                    .px(metrics.space(spacing::LOOSE))
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.space(spacing::TIGHT))
                     .child(
@@ -1286,11 +1296,11 @@ impl ShelluneView {
                     )
                     .child(caption().whitespace_normal().child(strings.privacy))
                     .child(
-                        div()
-                            .flex()
-                            .gap(metrics.space(spacing::HALF))
-                            .child(button(Action::Format(false)))
-                            .child(button(Action::Format(true))),
+                        div().flex().child(
+                            components::segmented(metrics)
+                                .child(button(Action::Format(false)))
+                                .child(button(Action::Format(true))),
+                        ),
                     )
                     .child(
                         div()
@@ -1318,7 +1328,7 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .px(metrics.space(spacing::BASE))
+                    .px(metrics.space(spacing::LOOSE))
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.space(spacing::TIGHT));
 
@@ -1372,9 +1382,7 @@ impl ShelluneView {
                                 .max_h(metrics.scale(HIT_CARD_MAX_HEIGHT))
                                 .overflow_hidden()
                                 .p(metrics.space(spacing::TIGHT))
-                                .bg(theme::swatch(palette::CANVAS))
-                                .border_1()
-                                .border_color(theme::swatch(palette::ACCENT))
+                                .bg(theme::swatch(palette::SURFACE_SELECTED))
                                 .rounded(metrics.radius_medium())
                                 .text_size(metrics.label_size())
                                 .font_family(terminal::monospace_family())
@@ -1399,49 +1407,37 @@ impl ShelluneView {
                         .child(button(Action::EndFind));
                 } else {
                     let location = preview.entry.path.display().to_string();
-                    let meta_bar = div()
-                        .flex()
-                        .flex_none()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(metrics.space(spacing::TIGHT))
+                    // What was recorded and where, with the one thing to do in it beside.
+                    let facts = preview.content.as_ref().ok().map(|content| {
+                        let lines = copy::fill(
+                            strings.lines_count,
+                            &[("lines", &content.line_count().to_string())],
+                        );
+                        format!("{lines} \u{b7} {}", format_byte_size(content.file_len()))
+                    });
+                    container = container
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
                                 .items_center()
-                                .gap(metrics.space(spacing::HALF))
+                                .gap(metrics.space(spacing::SNUG))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .font_weight(metrics.medium_weight())
+                                        .debug_selector(|| "logs.source".into())
+                                        .child(preview.entry.source.clone()),
+                                )
+                                .children(
+                                    facts.map(|facts| caption().whitespace_nowrap().child(facts)),
+                                )
                                 .when(
                                     preview.content.is_ok() && preview.read_error.is_none(),
                                     |bar| bar.child(button(Action::Find)),
-                                )
-                                .when_some(preview.content.as_ref().ok(), |bar, content| {
-                                    let lines_chip = copy::fill(
-                                        strings.lines_count,
-                                        &[("lines", &content.line_count().to_string())],
-                                    );
-                                    bar.child(components::chip(
-                                        SharedString::from(lines_chip),
-                                        Tone::Neutral,
-                                        metrics,
-                                    ))
-                                    .child(components::chip(
-                                        SharedString::from(format_byte_size(content.file_len())),
-                                        Tone::Neutral,
-                                        metrics,
-                                    ))
-                                }),
-                        );
-                    container = container
-                        .child(meta_bar)
-                        .child(
-                            div()
-                                .flex_none()
-                                .w_full()
-                                .whitespace_normal()
-                                .font_weight(metrics.medium_weight())
-                                .debug_selector(|| "logs.source".into())
-                                .child(preview.entry.source.clone()),
+                                ),
                         )
                         .child(
                             caption()
@@ -1474,11 +1470,6 @@ impl ShelluneView {
                         .w_full()
                         .min_w_0()
                         .gap(metrics.space(spacing::TIGHT))
-                        .p(metrics.space(spacing::BASE))
-                        .bg(theme::swatch(palette::CANVAS))
-                        .border_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .rounded(metrics.radius_medium())
                         .debug_selector(|| "logs.preview".into())
                         .child(
                             div()
@@ -1623,9 +1614,7 @@ impl ShelluneView {
                             .min_h_0()
                             .overflow_hidden()
                             .py(metrics.space(spacing::HAIRLINE))
-                            .bg(theme::swatch(palette::CANVAS))
-                            .border_1()
-                            .border_color(theme::swatch(palette::BORDER))
+                            .bg(theme::swatch(palette::SURFACE_SUNKEN))
                             .rounded(metrics.radius_medium())
                             .debug_selector(|| "logs.preview".into())
                             .child(viewer_list)
