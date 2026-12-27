@@ -1352,19 +1352,6 @@ impl ShelluneView {
         cx.stop_propagation();
     }
 
-    /// Closes the connection form a test opened from the list, as its own close does.
-    #[cfg(test)]
-    pub fn hide_connection_for_test(&mut self, cx: &mut Context<Self>) {
-        self.hide_connection(cx);
-    }
-
-    /// Whether one of the home page's menus is open.
-    #[cfg(test)]
-    #[must_use]
-    pub fn home_menu_open(&self) -> bool {
-        self.home_menu.is_some()
-    }
-
     /// Closes the home page's menu, when one is open.
     pub(super) fn close_home_menu(&mut self, cx: &mut Context<Self>) -> bool {
         let picker_open = self.hosts.session_choice.take().is_some();
@@ -1951,12 +1938,6 @@ impl ShelluneView {
             self.show_home_section(HomeSection::Group(path.clone()), cx);
             self.focus_group_row(&path, window, cx);
         }
-    }
-
-    /// The group that currently holds virtual keyboard focus, for compatibility with tests.
-    #[cfg(test)]
-    pub fn group_focus_paths_for_test(&self) -> Vec<GroupPath> {
-        self.focused_group_path.iter().cloned().collect()
     }
 
     /// The sidebar group whose row holds the keys, if one is currently visible.
@@ -4297,16 +4278,6 @@ impl ShelluneView {
         Rc::new(rows)
     }
 
-    #[cfg(test)]
-    pub fn home_tag_column_shown_for_test(&self) -> bool {
-        let list = self
-            .hosts
-            .list(&self.book, &self.groups, &|id| self.record_is_open(id));
-        self.host_rows_snapshot(&list)
-            .iter()
-            .any(|row| row.show_meta.tag && row.group.is_some())
-    }
-
     // -----------------------------------------------------------------------
     // The group dialog
     // -----------------------------------------------------------------------
@@ -4928,31 +4899,5 @@ pub(crate) mod home_highlights {
                     .push((true, text.to_owned(), ranges.to_vec()));
             });
         }
-    }
-
-    pub fn clear() {
-        DRAWN.with(|drawn| drawn.borrow_mut().clear());
-    }
-
-    pub fn ranges_of(text: &str) -> Option<Vec<std::ops::Range<usize>>> {
-        DRAWN.with(|drawn| {
-            drawn
-                .borrow()
-                .iter()
-                .rev()
-                .find(|(_, candidate, _)| candidate == text)
-                .map(|(_, _, ranges)| ranges.clone())
-        })
-    }
-
-    pub fn tag_ranges_of(text: &str) -> Option<Vec<std::ops::Range<usize>>> {
-        DRAWN.with(|drawn| {
-            drawn
-                .borrow()
-                .iter()
-                .rev()
-                .find(|(is_tag, candidate, _)| *is_tag && candidate == text)
-                .map(|(_, _, ranges)| ranges.clone())
-        })
     }
 }

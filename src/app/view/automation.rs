@@ -2010,15 +2010,4 @@ impl ShelluneView {
         }
         form.child(self.form_actions(prefix, cx))
     }
-
-    /// Takes `next` as the records on disk, as a write from any page does, for the
-    /// tests.
-    #[cfg(test)]
-    pub(crate) fn adopt_hosts_for_test(
-        &mut self,
-        next: shellune_storage::HostBook,
-        cx: &mut Context<Self>,
-    ) {
-        self.adopt_written_hosts(next, "", false, cx);
-    }
 }

@@ -1408,15 +1408,6 @@ pub(crate) mod peer {
             start
         }
 
-        /// A remote `rz`: it starts as the protocol crate's receiver does, and what it
-        /// writes first (its `ZRINIT`) is returned for the pane.
-        pub(crate) fn rz() -> (Self, Vec<u8>) {
-            let mut peer = Self::default();
-            let first = peer.receive_own(&hex_header(Header::new(kind::ZRQINIT)));
-            peer.heard.clear();
-            (peer, first)
-        }
-
         /// Whether its transfer still runs.
         pub(crate) fn running(&self) -> bool {
             self.session.is_some()

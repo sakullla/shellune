@@ -3115,14 +3115,6 @@ pub fn session_kind_label(kind: &SessionKind, shell_fallback: &str) -> String {
     }
 }
 
-/// Minimum contrast for body text (WCAG AA).
-#[cfg(test)]
-pub const BODY_CONTRAST_FLOOR: f64 = 4.5;
-
-/// Minimum contrast for large text, status dots and focus rings (WCAG AA).
-#[cfg(test)]
-pub const GRAPHIC_CONTRAST_FLOOR: f64 = 3.0;
-
 /// WCAG 2.1 contrast arithmetic.
 ///
 /// It lives behind `cfg(test)` because nothing in the application needs to
@@ -3199,13 +3191,6 @@ pub mod contrast {
             ratio(foreground.dark(), background.dark()),
             ratio(foreground.light(), background.light()),
         )
-    }
-
-    /// The lower of the pair's two contrasts: the floor holds in both palettes only if
-    /// this reaches it.
-    pub fn worst(foreground: super::Token, background: super::Token) -> f64 {
-        let (dark, light) = both(foreground, background);
-        dark.min(light)
     }
 }
 

@@ -2121,13 +2121,6 @@ thread_local! {
     };
 }
 
-/// The words of the tooltip drawn since the last call, if one was drawn, for the tests
-/// that read what hovering a control says.
-#[cfg(test)]
-pub fn take_shown_tooltip() -> Option<String> {
-    SHOWN_TOOLTIP.with(|shown| shown.borrow_mut().take())
-}
-
 /// Builds the tooltip callback a stateful element takes.
 pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
@@ -2625,19 +2618,6 @@ pub mod drawn {
 
     pub(super) fn keep(text: SharedString, layout: TextLayout) {
         LINES.with(|lines| lines.borrow_mut().push((text, layout)));
-    }
-
-    /// The line `text` was last shaped into: the words that were drawn, with the "…"
-    /// where they were cut.
-    pub fn shown(text: &str) -> Option<String> {
-        LINES.with(|lines| {
-            lines
-                .borrow()
-                .iter()
-                .rev()
-                .find(|(words, _)| words.as_ref() == text)
-                .map(|(_, layout)| layout.text())
-        })
     }
 }
 
@@ -4360,14 +4340,11 @@ pub fn labelled_switch(
         .child(switch(on, metrics))
 }
 
-// The redesign primitives live in their own module so the ones no surface uses yet
-// do not each carry an allowance; the surfaces adopt them task by task.
+// The redesign primitives live in their own module.
 #[allow(unused_imports)]
 pub use redesign::*;
 
 mod redesign {
-    #![cfg_attr(not(test), allow(dead_code))]
-
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -4899,13 +4876,6 @@ mod redesign {
                 detail: None,
             }
         }
-
-        /// The same option with a quieter second part.
-        #[must_use]
-        pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
-            self.detail = Some(detail.into());
-            self
-        }
     }
 
     /// What a drop-down does with a choice or a dismissal.
@@ -5168,120 +5138,6 @@ mod redesign {
                     .right(metrics.space(spacing::HALF))
                     .child(button),
             )
-    }
-
-    /// A settings section (ADR-2): a quiet title and at most one line of subtitle over
-    /// the [`settings_group`]s the caller adds. Longer explanations belong in a tooltip.
-    pub fn settings_section(
-        selector: &'static str,
-        title: impl Into<SharedString>,
-        subtitle: Option<&str>,
-        metrics: Metrics,
-    ) -> Div {
-        div()
-            .debug_selector(move || selector.to_owned())
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(
-                settings_section_heading(title, subtitle, metrics)
-                    .debug_selector(move || format!("{selector}.heading")),
-            )
-    }
-
-    /// A group of settings rows in one flat card (ADR-2): the rows are divided by the
-    /// subtle hairline, never boxed again inside it. Row `i` is `<selector>.row.<i>`.
-    pub fn settings_group(
-        selector: &'static str,
-        rows: impl IntoIterator<Item = AnyElement>,
-        metrics: Metrics,
-    ) -> Div {
-        let subtle = theme::swatch(palette::BORDER_SUBTLE);
-        let mut group = div()
-            .debug_selector(move || selector.to_owned())
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .rounded(metrics.radius_large())
-            .bg(theme::swatch(palette::CARD))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER));
-        for (index, row) in rows.into_iter().enumerate() {
-            group = group.child(
-                div()
-                    .debug_selector(move || format!("{selector}.row.{index}"))
-                    .w_full()
-                    .min_w_0()
-                    .px(metrics.space(spacing::BASE))
-                    .py(metrics.space(spacing::SNUG))
-                    .when(index > 0, |row| row.border_t_1().border_color(subtle))
-                    .child(row),
-            );
-        }
-        group
-    }
-
-    /// One row of a [`settings_group`]: a label and an optional one-line hint on the left;
-    /// the caller appends the control, which sits at the far end.
-    pub fn settings_group_row(
-        label: impl Into<SharedString>,
-        hint: Option<SharedString>,
-        metrics: Metrics,
-    ) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::SNUG))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(metrics.space(spacing::HALF))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(metrics.label_size())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(label.into()),
-                    )
-                    .children(hint.map(|hint| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(hint)
-                    })),
-            )
-    }
-
-    /// The track of a [`segmented`] choice that stays on one line (ADR-2): where its
-    /// options do not fit they scroll sideways inside the track instead of wrapping.
-    pub fn segmented_scroll(selector: &'static str, metrics: Metrics) -> gpui::Stateful<Div> {
-        div()
-            .id(selector)
-            .debug_selector(move || selector.to_owned())
-            .flex()
-            .flex_row()
-            .flex_nowrap()
-            .flex_shrink()
-            .items_center()
-            .min_w_0()
-            .max_w_full()
-            .overflow_x_scroll()
-            .gap(metrics.space(spacing::HALF))
-            .p(metrics.space(spacing::HALF))
-            .rounded(metrics.radius_medium())
-            .bg(theme::swatch(palette::SEGMENT_TRACK))
-            .border_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
     }
 }
 

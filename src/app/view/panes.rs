@@ -693,42 +693,6 @@ impl ShelluneView {
         self.workspace.selected_shell().cloned()
     }
 
-    /// The shell entry a split or a reconnect of a live local session starts, for
-    /// Unix-only tests.
-    #[cfg(all(test, unix))]
-    pub fn shell_of_session_for_test(&self, id: SessionId) -> Option<LocalShell> {
-        let program = match self.workspace.session(id)?.kind() {
-            SessionKind::Local { shell } => shell.clone(),
-            _ => return None,
-        };
-        self.shell_of_session(id, program)
-    }
-
-    /// The shell entry a waiting local pane with `program`, in a tab saved as
-    /// `name`, starts, for the tests.
-    #[cfg(test)]
-    pub fn shell_for_target_for_test(
-        &self,
-        program: Option<String>,
-        name: Option<&str>,
-    ) -> Option<LocalShell> {
-        self.shell_for_target(program, None, name)
-    }
-
-    /// The shell entry the waiting local pane `pane` starts with, for the tests: the
-    /// same lookup a click on the pane does.
-    #[cfg(test)]
-    pub fn shell_of_waiting_pane_for_test(&self, pane: PaneId) -> Option<LocalShell> {
-        let leaf = self
-            .workspace
-            .layout()
-            .leaves()
-            .into_iter()
-            .find(|leaf| leaf.id() == pane)?
-            .clone();
-        self.shell_for_local_leaf(pane, leaf.target())
-    }
-
     /// The shell entry a waiting pane with a local `target` starts with (R6).
     fn shell_for_local_leaf(&self, pane: PaneId, target: &PaneTarget) -> Option<LocalShell> {
         let PaneTarget::Local { shell, profile } = target else {
@@ -3021,19 +2985,6 @@ impl ShelluneView {
         (Some(badge), room)
     }
 
-    /// The pane count the strip's tab at `index` draws beside its title, if it draws
-    /// one, for the tests.
-    #[cfg(test)]
-    pub fn tab_pane_count_for_test(&self, index: usize, window: &Window) -> Option<usize> {
-        self.tab_panes_badge(index, window).0.map(|_| {
-            self.workspace
-                .layout()
-                .tabs()
-                .get(index)
-                .map_or(0, |tab| tab.pane_count())
-        })
-    }
-
     pub(super) fn close_pending_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_tab_indexes(cx, |candidate| candidate == index);
     }
@@ -3213,12 +3164,6 @@ fn find_node(node: &Node, pane: PaneId) -> Option<&Node> {
     }
 }
 
-#[cfg(test)]
-fn first_split_id(node: &Node) -> Option<u64> {
-    let (id, _, _, _, _) = node.split()?;
-    Some(id)
-}
-
 fn all_split_ids(node: &Node) -> Vec<u64> {
     let mut ids = Vec::new();
     fn collect(node: &Node, out: &mut Vec<u64>) {
@@ -3242,24 +3187,6 @@ fn split_ratio(node: &Node, split: u64) -> Option<u16> {
 
 #[cfg(test)]
 impl ShelluneView {
-    pub fn focus_first_split_divider_for_test(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let split = self
-            .workspace
-            .layout()
-            .active_tab()
-            .and_then(|tab| first_split_id(tab.root()));
-        self.split_focused_divider = split;
-        if let Some(split) = split {
-            let handle = self.divider_focus_handle(split, cx);
-            window.focus(&handle);
-        }
-        cx.notify();
-    }
-
     pub fn split_active_for_test(
         &mut self,
         axis: SplitAxis,
@@ -3328,31 +3255,6 @@ impl ShelluneView {
         self.layout_error.as_deref()
     }
 
-    pub fn layout_tab_count_for_test(&self) -> usize {
-        self.workspace.layout().tabs().len()
-    }
-
-    pub fn leaf_ids_for_test(&self) -> Vec<PaneId> {
-        self.workspace
-            .layout()
-            .leaves()
-            .iter()
-            .map(|leaf| leaf.id())
-            .collect()
-    }
-
-    pub fn leaf_snapshot_for_test(
-        &self,
-        pane: PaneId,
-    ) -> Option<(bool, PaneTarget, Option<SessionId>)> {
-        self.workspace
-            .layout()
-            .leaves()
-            .iter()
-            .find(|leaf| leaf.id() == pane)
-            .map(|leaf| (leaf.is_pending(), leaf.target().clone(), leaf.session()))
-    }
-
     pub fn split_pending_for_test(
         &mut self,
         axis: SplitAxis,
@@ -3364,14 +3266,6 @@ impl ShelluneView {
         self.present_active_pane(window, cx);
         self.checkpoint_layout();
         Some(id)
-    }
-
-    pub fn connect_leaf_for_test(&mut self, pane: PaneId, cx: &mut Context<Self>) {
-        self.connect_leaf(pane, None, cx);
-    }
-
-    pub fn local_error_for_test(&self) -> Option<String> {
-        self.local_error.clone()
     }
 
     pub fn close_pending_for_test(&mut self, cx: &mut Context<Self>) -> bool {

@@ -211,15 +211,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub fn set_workbench_left_mode_for_test(
-        &mut self,
-        mode: WorkbenchLeftMode,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_workbench_left_mode(mode, cx);
-    }
-
     /// Keeps legacy `home_sidebar_fold` and `workbench_left_mode_pref` synchronized with
     /// [`Self::workbench_left`].
     pub(super) fn sync_left_sidebar_prefs(&mut self) {

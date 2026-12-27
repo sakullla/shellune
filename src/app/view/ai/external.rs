@@ -75,11 +75,6 @@ impl ShelluneView {
         available
     }
 
-    #[cfg(test)]
-    pub(crate) fn ai_available_external_tools_for_test(&self) -> usize {
-        self.ai_available_tools(&self.ai_conversation_id()).tools
-    }
-
     /// What the servers offer this conversation, as its menu says it; `None` in pure chat,
     /// where the mode already says that no tool is used.
     pub(super) fn ai_ext_mcp_state(&self, conversation: &str) -> Option<String> {

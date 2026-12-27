@@ -3400,13 +3400,6 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub fn monitor_active_tab_for_test(&self) -> Option<MonitorTab> {
-        self.active
-            .and_then(|id| self.monitor.get(id))
-            .map(|st| st.active_tab)
-    }
-
-    #[cfg(test)]
     pub fn monitor_probe_count_for_test(&self) -> usize {
         self.monitor.probe_dispatch_count
     }
@@ -3414,31 +3407,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn monitor_process_action_count_for_test(&self) -> usize {
         self.monitor.process_action_count
-    }
-
-    #[cfg(test)]
-    pub fn monitor_service_action_log_for_test(
-        &self,
-    ) -> Vec<(ServiceManagerKind, String, ServiceAction, ServicePrivilege)> {
-        self.monitor.service_action_log.clone()
-    }
-
-    #[cfg(test)]
-    pub fn set_monitor_service_action_mock_for_test(
-        &mut self,
-        result: Option<Result<(), MonitorError>>,
-    ) {
-        self.monitor.service_action_mock_result = result;
-    }
-
-    #[cfg(test)]
-    pub fn monitor_local_launches_for_test(&self) -> Vec<shellune_core::LocalShell> {
-        self.monitor.local_launches.clone()
-    }
-
-    #[cfg(test)]
-    pub fn monitor_prefs_for_test(&self) -> &crate::app::monitor::MonitorPrefs {
-        &self.monitor_prefs
     }
 
     /// Has the monitor take a scripted SSH session for a connected one.
@@ -3461,96 +3429,13 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub fn monitor_pending_confirm_for_test(&self, session_id: SessionId) -> bool {
-        self.monitor
-            .get(session_id)
-            .is_some_and(|st| st.pending_confirm.is_some())
-    }
-
-    #[cfg(test)]
-    pub fn monitor_available_for_active_for_test(&self) -> bool {
-        self.monitor_available_for_active()
-    }
-
-    #[cfg(test)]
-    pub fn monitor_source_kind_for_test(&self, id: SessionId) -> Option<MonitorSourceKind> {
-        self.monitor_source_kind(id)
-    }
-
-    #[cfg(test)]
     pub fn monitor_poll_timer_session_for_test(&self) -> Option<SessionId> {
         self.monitor.poll_timer_session
     }
 
     #[cfg(test)]
-    pub fn monitor_filter_texts_for_test(&self, cx: &gpui::App) -> (String, String) {
-        let proc_text = self
-            .monitor_process_filter_field
-            .as_ref()
-            .map(|f| f.read(cx).text().to_owned())
-            .unwrap_or_default();
-        let ctr_text = self
-            .monitor_container_filter_field
-            .as_ref()
-            .map(|f| f.read(cx).text().to_owned())
-            .unwrap_or_default();
-        (proc_text, ctr_text)
-    }
-
-    #[cfg(test)]
-    pub fn monitor_set_filter_texts_for_test(
-        &mut self,
-        process_filter: &str,
-        container_filter: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.ensure_monitor_filter_fields(cx);
-        if let Some(field) = self.monitor_process_filter_field.as_ref() {
-            let text = process_filter.to_owned();
-            field.update(cx, |field, cx| field.set_text(text, cx));
-        }
-        if let Some(field) = self.monitor_container_filter_field.as_ref() {
-            let text = container_filter.to_owned();
-            field.update(cx, |field, cx| field.set_text(text, cx));
-        }
-    }
-
-    #[cfg(test)]
-    pub fn monitor_dispatch_probe_for_test(
-        &mut self,
-        session_id: SessionId,
-        cx: &mut Context<Self>,
-    ) {
-        self.monitor_dispatch_probe(session_id, cx);
-    }
-
-    #[cfg(test)]
-    pub fn monitor_confirm_proceed_for_test(
-        &mut self,
-        session_id: SessionId,
-        cx: &mut Context<Self>,
-    ) {
-        self.monitor_confirm_proceed(session_id, cx);
-    }
-
-    #[cfg(test)]
-    pub fn monitor_window_activation_for_test(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.monitor_on_window_activation(active, cx);
-    }
-
-    #[cfg(test)]
     pub fn set_monitor_status_pill_for_test(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.set_monitor_status_pill_enabled(enabled, cx);
-    }
-
-    #[cfg(test)]
-    pub fn monitor_telemetry_pill_active_for_test(&self) -> bool {
-        self.monitor_telemetry_pill_active()
-    }
-
-    #[cfg(test)]
-    pub fn monitor_ai_context_chips_for_test(&self) -> Vec<shellune_ai::ContextChip> {
-        self.ai_panel.context.chips().to_vec()
     }
 }
 

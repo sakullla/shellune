@@ -89,11 +89,6 @@ impl ShelluneView {
         result
     }
 
-    #[cfg(test)]
-    pub fn forward_visible_count_for_test(&self, _: &App) -> usize {
-        self.matching_forwards().rows.len()
-    }
-
     pub(in crate::app::view) fn forward_list_active(&self) -> bool {
         !self.forwards.book().rules().is_empty()
             && self.forwards.editor().is_none()

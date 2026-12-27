@@ -21,9 +21,6 @@
 //! * Windows: not in this round (R6). Toasts keep notify-rust's default sender, and
 //!   coming back to the window soon after is what goes to the terminal.
 
-#[cfg(test)]
-use std::sync::{Arc, Mutex};
-
 /// One notification, already decided on and worded by the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemNotice {
@@ -141,39 +138,4 @@ pub fn escape_markup(text: &str) -> String {
         }
     }
     escaped
-}
-
-/// A notifier that records instead of showing, for tests.
-#[cfg(test)]
-#[derive(Default)]
-pub struct RecordingNotifier {
-    shown: Mutex<Vec<SystemNotice>>,
-}
-
-#[cfg(test)]
-impl RecordingNotifier {
-    /// A recording notifier behind the shared handle the window keeps.
-    #[must_use]
-    pub fn shared() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// What it was asked to show, oldest first.
-    #[must_use]
-    pub fn shown(&self) -> Vec<SystemNotice> {
-        self.shown
-            .lock()
-            .map(|shown| shown.clone())
-            .unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-impl Notifier for RecordingNotifier {
-    fn show(&self, notice: &SystemNotice, _on_click: OnClick) -> Result<(), String> {
-        if let Ok(mut shown) = self.shown.lock() {
-            shown.push(notice.clone());
-        }
-        Ok(())
-    }
 }

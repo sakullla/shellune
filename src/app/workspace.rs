@@ -12,8 +12,6 @@
 //! cannot show a live session, a saved host or a finished transfer that no layer
 //! ever produced.
 
-#[cfg(test)]
-use shellune_core::WorkspaceSnapshot;
 use shellune_core::{
     ForwardRule, HostConfig, HostId, LocalShell, PaneId, PaneTarget, PanelConfig, PanelSection,
     RestoredWindow, SavedWindowBounds, Session, SessionFailure, SessionId, SessionKind,
@@ -353,18 +351,6 @@ impl SessionStatus {
     pub fn diagnostic(&self) -> Option<&str> {
         self.diagnostic.as_deref()
     }
-
-    /// Whether the session ended the way it was asked to: a clean exit is not an error.
-    #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn ended_as_expected(&self) -> bool {
-        match &self.state {
-            SessionState::Disconnected(failure) | SessionState::Failed(failure) => {
-                failure.ended_as_expected()
-            }
-            _ => false,
-        }
-    }
 }
 
 /// The most a short reason keeps of a diagnostic no known pattern matched, in characters.
@@ -532,37 +518,6 @@ pub fn sanitize_diagnostic(reason: &str) -> String {
     }
     cleaned.push_str(rest);
     cleaned
-}
-
-/// Why a notice is shown under the header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Notice {
-    /// The requested action does not exist in this build.
-    ///
-    /// Every main button of the redesigned header does real work (the transfers page
-    /// leads to a file view or to the hosts), so the window no longer raises this; the
-    /// model keeps the honest answer for a request that has no implementation.
-    #[cfg_attr(not(test), allow(dead_code))]
-    UnavailableBuild,
-}
-
-impl Notice {
-    /// Localized notice text.
-    pub fn text(self, strings: &Strings) -> &'static str {
-        match self {
-            Self::UnavailableBuild => strings.unavailable_notice,
-        }
-    }
-}
-
-/// What happened when the header's primary action was requested.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub enum PrimaryOutcome {
-    /// Nothing was started, and the user was told why.
-    Unavailable,
-    /// The section that owns the action handled it.
-    Delegated,
 }
 
 /// Which background notices may mark a tab (R7).
@@ -806,7 +761,6 @@ pub struct Workspace {
     /// down as if the user had chosen it.
     default_shell: Option<String>,
     local_font_size: f32,
-    notice: Option<Notice>,
     /// Which context panel is beside the session workspace.
     context: PanelSection,
     /// Tabs and the pane tree. Leaves name sessions; they do not own a second copy.
@@ -871,7 +825,6 @@ impl Workspace {
             local_entries: BTreeMap::new(),
             default_shell: None,
             local_font_size: shellune_terminal::DEFAULT_FONT_SIZE,
-            notice: None,
             context: PanelSection::None,
             layout: SessionLayout::new(),
             attention: AttentionSettings::default(),
@@ -902,12 +855,9 @@ impl Workspace {
         self.destination
     }
 
-    /// Shows another destination and clears any stale notice.
+    /// Shows another destination.
     pub fn select(&mut self, destination: Destination) {
-        if self.destination != destination {
-            self.destination = destination;
-            self.notice = None;
-        }
+        self.destination = destination;
     }
 
     /// Records which context panel is open. This does not start a task.
@@ -1166,17 +1116,6 @@ impl Workspace {
             .map_err(|error| error.to_string())
     }
 
-    /// Captures this window as a single-window snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the tree could not be written.
-    #[cfg(test)]
-    pub fn capture_snapshot(&self) -> Result<WorkspaceSnapshot, String> {
-        let window = self.capture_window_workspace(None)?;
-        WorkspaceSnapshot::from_windows(vec![window]).map_err(|error| error.to_string())
-    }
-
     /// Replaces the layout with pending panes from a single restored window (R5).
     pub fn install_restored_window(&mut self, restored: &RestoredWindow) {
         self.context = restored.panel().section();
@@ -1332,16 +1271,6 @@ impl Workspace {
         self.motion = self.motion.next();
     }
 
-    /// The notice currently shown, if any.
-    pub fn notice(&self) -> Option<Notice> {
-        self.notice
-    }
-
-    /// Removes the notice.
-    pub fn dismiss_notice(&mut self) {
-        self.notice = None;
-    }
-
     /// All sessions, in the order they were opened.
     pub fn sessions(&self) -> &Section<Session> {
         &self.sessions
@@ -1489,42 +1418,9 @@ impl Workspace {
         }
     }
 
-    /// Runs the primary action of the current destination.
-    ///
-    /// A capability this build does not implement reports
-    /// [`PrimaryOutcome::Unavailable`] and shows a notice instead of pretending the
-    /// action happened.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn request_primary(&mut self) -> PrimaryOutcome {
-        if !self.can_act(self.destination) {
-            self.notice = Some(Notice::UnavailableBuild);
-            return PrimaryOutcome::Unavailable;
-        }
-        PrimaryOutcome::Delegated
-    }
-
-    /// Whether the primary action of a destination has an implementation.
-    ///
-    /// The local terminal can always be attempted: a machine with no shell still
-    /// gets a real answer from the launch, which is more honest than greying the
-    /// action out. Saving a host is the same kind of action: the store answers
-    /// whether it could be written, so the button is never greyed out on a guess.
-    /// The other destinations arrive with their own steps.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn can_act(&self, destination: Destination) -> bool {
-        matches!(destination, Destination::LocalShells | Destination::Hosts)
-    }
-
     /// Shells that exist on this machine.
     pub fn shells(&self) -> &[LocalShell] {
         &self.shells
-    }
-
-    /// Replaces the discovered shells, keeping the selection inside the list.
-    #[cfg(test)]
-    pub fn set_shells(&mut self, shells: Vec<LocalShell>) {
-        self.discovered = shells;
-        self.rebuild_shells();
     }
 
     /// The shells the user configured, in the order they were added (R6).
@@ -1847,12 +1743,6 @@ impl Workspace {
     #[must_use]
     pub fn program_title(&self, id: SessionId) -> Option<&str> {
         self.program_titles.get(&id).map(String::as_str)
-    }
-
-    /// Replaces the session list, for the model tests that pin one rule at a time.
-    #[cfg(test)]
-    pub fn set_sessions_for_test(&mut self, sessions: Vec<Session>) {
-        self.sessions.replace(SectionStatus::Ready, sessions);
     }
 
     /// One session, by identity.

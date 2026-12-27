@@ -7762,20 +7762,6 @@ impl ShelluneView {
 
 #[cfg(test)]
 impl ShelluneView {
-    /// Holds (or releases) the finish of the next vault job, so the busy state
-    /// the window draws while work is in flight can be asserted.
-    pub fn security_hold_finish_for_test(&mut self, hold: bool) {
-        self.security.hold_finish = hold;
-    }
-
-    /// Lets a held job finish, and applies what it did.
-    pub fn security_release_finish_for_test(&mut self, cx: &mut Context<Self>) {
-        self.security.hold_finish = false;
-        if let Some(result) = self.security.held.take() {
-            self.security_finished(result, cx);
-        }
-    }
-
     /// Holds (or releases) the finish of the next system verification prompt.
     pub fn security_hold_verify_for_test(&mut self, hold: bool) {
         self.security.hold_verify = hold;
@@ -7802,22 +7788,6 @@ impl ShelluneView {
         }
     }
 
-    /// Returns the vault list scroll handle for tests verifying independent master-detail scroll.
-    pub fn security_list_scroll_for_test(&self) -> ScrollHandle {
-        self.security.list_scroll.0.borrow().base_handle.clone()
-    }
-
-    /// Returns the name of the currently opened detail record, if any, for tests.
-    pub fn security_detail_name_for_test(&self) -> Option<String> {
-        let vault = self.security.content.as_ref()?;
-        match self.security.detail? {
-            SecurityRecord::Key(id) => vault.key(id).map(|r| r.meta().name().to_owned()),
-            SecurityRecord::Credential(id) => {
-                vault.credential(id).map(|r| r.meta().name().to_owned())
-            }
-        }
-    }
-
     /// Triggers a background vault re-read (`warming = true`) for tests.
     pub fn security_reread_for_test(&mut self, cx: &mut Context<Self>) {
         self.vault_reread(cx);
@@ -7839,30 +7809,8 @@ impl ShelluneView {
         self.security_lock_now(cx);
     }
 
-    /// Starts an independent verification prompt (`security_begin_always`) for concurrent-prompt tests.
-    pub fn security_begin_always_for_test(&mut self, cx: &mut Context<Self>) {
-        self.security_begin_always(Vec::new(), cx);
-    }
-
-    /// Reads the open dialog's `name` field text, when present, for tests.
-    pub fn security_dialog_name_for_test(&self, cx: &App) -> Option<String> {
-        dialog_name(self.security.dialog.as_ref()?).map(|field| field.read(cx).text().to_owned())
-    }
-
     pub(crate) fn security_pem_area_for_test(&self) -> Option<Entity<TextArea>> {
         dialog_pem(self.security.dialog.as_ref()?).cloned()
-    }
-
-    pub(crate) fn security_password_input_for_test(&self, cx: &App) -> Option<String> {
-        let SecurityDialog::Credential(form) = self.security.dialog.as_ref()? else {
-            return None;
-        };
-        Some(form.secret.read(cx).text().to_owned())
-    }
-
-    /// Reads the open import dialog's `pem` field text, when present, for tests.
-    pub fn security_dialog_pem_for_test(&self, cx: &App) -> Option<String> {
-        dialog_pem(self.security.dialog.as_ref()?).map(|field| field.read(cx).text().to_owned())
     }
 
     /// Whether a vault detail card is currently open.
@@ -7906,27 +7854,6 @@ impl ShelluneView {
             .unwrap_or_default()
     }
 
-    /// The password of one shared credential, for the assertions that follow a
-    /// connection's credential to the value it really signs in with.
-    pub fn security_credential_password_for_test(&self, id: CredentialId) -> Option<String> {
-        self.security
-            .content
-            .as_ref()
-            .and_then(|vault| vault.credential(id))
-            .and_then(|record| record.secret())
-            .map(|secret| secret.expose().to_owned())
-    }
-
-    /// The one-time private key body a connection would receive, by identity.
-    pub fn security_key_body_for_test(&self, id: KeyId) -> Option<String> {
-        self.security
-            .content
-            .as_ref()
-            .and_then(|vault| vault.key(id))
-            .and_then(|record| record.private_key())
-            .map(|secret| secret.expose().to_owned())
-    }
-
     /// The notice of the last operation, and whether it refused or failed.
     pub fn security_notice_for_test(&self) -> Option<(String, bool)> {
         self.security
@@ -7948,11 +7875,6 @@ impl ShelluneView {
             | Some(SecurityDialog::DeleteTrust { refusal, .. }) => refusal.clone(),
             _ => None,
         }
-    }
-
-    /// Whether a vault job is in flight.
-    pub fn security_busy_for_test(&self) -> bool {
-        self.security.busy()
     }
 
     /// The unlocked vault itself, for the assertions that follow a connection's
@@ -8031,72 +7953,10 @@ impl ShelluneView {
         self.security.lock.engaged()
     }
 
-    /// Snapshot of the trust book mirrored inside the open vault, when open.
-    pub fn security_vault_trust_snapshot_for_test(&self) -> Option<shellune_storage::HostTrust> {
-        self.security
-            .content
-            .as_ref()
-            .map(|vault| vault.trust().clone())
-    }
-
-    /// The currently selected key kind in an open GenerateKey/RotateKey dialog.
-    pub fn security_generate_kind_for_test(&self) -> Option<keys_api::ManagedKeyKind> {
-        match self.security.dialog.as_ref()? {
-            SecurityDialog::GenerateKey { kind, .. } | SecurityDialog::RotateKey { kind, .. } => {
-                Some(*kind)
-            }
-            _ => None,
-        }
-    }
-
-    /// Injects a target path for the next `security_prompt_export_path` call in tests.
-    pub fn security_set_export_prompt_path_for_test(&mut self, path: PathBuf) {
-        self.security.export_prompt_path = Some(path);
-    }
-
-    /// Whether an in-memory local unseal secret is currently cached.
-    pub fn security_has_local_unseal_secret_for_test(&self) -> bool {
-        self.security.local_unseal_secret.is_some()
-    }
-
-    /// Whether `trust_sync_dirty` still marks local trust entries awaiting Vault reconciliation.
-    pub fn security_trust_sync_dirty_for_test(&self) -> bool {
-        self.security.trust_sync_dirty
-    }
-
-    /// Re-runs the start-up decision about the lock, as a relaunch would, so
-    /// a test can change the verifier first and watch what a machine like
-    /// that would really do (R3, R4).
-    pub fn security_relaunch_for_test(&mut self, cx: &mut Context<Self>) {
-        *self.hub_vault.borrow_mut() = crate::app::hub::SharedVaultState::default();
-        self.security.vault_epoch = self.security.vault_epoch.wrapping_add(1);
-        self.security.warming = false;
-        self.security.replace_content(None);
-        self.security.lock.locked = false;
-        self.vault_warm(cx);
-    }
-
-    /// The biometric switch as it stands on this device.
-    pub fn security_biometric_for_test(&self) -> bool {
-        self.security.lock.settings.biometric_unlock == Some(true)
-    }
-
     /// Unlocks the vault the way the page's button does: one system
     /// verification, then the file opens.
     pub fn security_unlock_for_test(&mut self, cx: &mut Context<Self>) {
         self.security_begin(Vec::new(), cx);
-    }
-
-    /// The rows of the host-trust page: host, port, algorithm, fingerprint and
-    /// whether the vault holds the record.
-    pub fn security_trust_rows_for_test(
-        &self,
-        _cx: &App,
-    ) -> Vec<(String, u16, String, String, bool)> {
-        self.visible_trust_rows()
-            .iter()
-            .map(|row| row.test_values())
-            .collect()
     }
 
     /// Addresses currently stored in the vault.
@@ -8145,62 +8005,10 @@ impl ShelluneView {
         self.security.revealed
     }
 
-    /// Whether the one-shot sensitive-operation grant flag is currently set.
-    pub fn security_operation_granted_for_test(&self) -> bool {
-        self.security.operation_granted
-    }
-
     /// The saved sync passphrase, the one secret a vault backup and a
     /// passwordless WebDAV share (R9).
     pub fn saved_sync_passphrase_for_test(&self) -> Option<SecretString> {
         self.saved_sync_passphrase()
-    }
-
-    /// Configured idle lock timeout in minutes, for multi-window sync tests.
-    pub fn security_idle_lock_minutes_for_test(&self) -> Option<u16> {
-        self.security.lock.settings.idle_lock_minutes
-    }
-
-    /// Whether an idle auto-lock timer deadline is currently armed on this window.
-    pub fn security_has_idle_deadline_for_test(&self) -> bool {
-        self.security.lock.idle_deadline.is_some()
-    }
-
-    /// Sets the idle lock timeout through the real save & broadcast path, for tests.
-    pub fn security_set_idle_minutes_for_test(
-        &mut self,
-        minutes: &str,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.security_set_idle_minutes(minutes, cx)
-    }
-
-    /// Writes a host password into the Vault via the real `host_secrets_flush` ->
-    /// `host_secrets_finished` path, for multi-window sync tests.
-    pub fn security_save_host_password_for_test(
-        &mut self,
-        id: HostId,
-        secret: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.security
-            .pending_host_secrets
-            .insert(id, PendingHostSecret::Set(SecretString::new(secret)));
-        self.host_secrets_flush(cx);
-    }
-
-    /// Writes an AI provider key into the Vault via the real `ai_secrets_flush` ->
-    /// `ai_secrets_finished` path, for multi-window sync tests.
-    pub fn security_save_ai_key_for_test(
-        &mut self,
-        id: shellune_core::AiProviderId,
-        secret: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.security
-            .pending_ai_secrets
-            .insert(id, PendingAiSecret::Set(SecretString::new(secret)));
-        self.ai_secrets_flush(cx);
     }
 }
 
@@ -9813,17 +9621,6 @@ fn credential_is_weak(record: &VaultCredentialRecord) -> bool {
         .secret()
         .and_then(|secret| password_strength(secret.expose()))
         .is_some_and(|estimate| estimate.level == Strength::Weak)
-}
-
-/// The generator, under the name the tests reach it by.
-#[cfg(test)]
-pub(crate) fn generate_password_for_test(
-    length: usize,
-    letters: bool,
-    digits: bool,
-    symbols: bool,
-) -> String {
-    generate_password(length, letters, digits, symbols)
 }
 
 /// Generates a password of `length` characters from the chosen classes, with

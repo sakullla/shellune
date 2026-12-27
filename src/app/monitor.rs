@@ -19,8 +19,6 @@ use shellune_core::monitor::{
     TrendSeriesF64, build_process_tree,
 };
 use shellune_ssh::Cancel;
-#[cfg(test)]
-use shellune_ssh::monitor::RawResourceSample;
 use shellune_ssh::monitor::{
     ContainerAction, ContainerEngine, ContainerEnginePreference, ContainerImage, ContainerInfo,
     ContainerNetwork, ContainerOverview, ContainerPrivilege, ContainerVolume, DiskMountUsage,
@@ -881,13 +879,6 @@ impl SessionMonitorState {
         !self.paused && !self.polling_stopped
     }
 
-    /// Applies a successful resource probe sample and updates selected disk/interface defaults.
-    #[cfg(test)]
-    pub fn apply_resource_sample(&mut self, sample: RawResourceSample) {
-        let snapshot = self.sampler.record_sample(sample);
-        self.adopt_resource_snapshot(snapshot);
-    }
-
     /// Applies a successful extended resource probe sample with isolated per-core CPU
     /// and block-device disk I/O counters (R9).
     pub fn apply_extended_resource_sample(&mut self, sample: ExtendedResourceSample) {
@@ -1128,12 +1119,6 @@ impl SessionMonitorState {
         self.container_notice = None;
         self.pending_confirm = None;
         true
-    }
-
-    /// Applies a successful container overview probe result.
-    #[cfg(test)]
-    pub fn apply_containers(&mut self, overview: ContainerOverview) {
-        self.apply_containers_with_runtime((overview, ContainerRuntimeDetails::default()));
     }
 
     /// Applies a successful container overview paired with isolated live stats and mounts (R9).

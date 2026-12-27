@@ -187,14 +187,6 @@ fn scroll_handle_for(key: &SharedString) -> ScrollHandle {
     })
 }
 
-/// How far code block `index` of the document named `prefix` can scroll sideways, in
-/// pixels, for the tests that check a long line is reached and not cut.
-#[cfg(test)]
-pub fn code_scroll_room_for_test(prefix: &str, index: usize) -> f32 {
-    let key = SharedString::from(format!("{prefix}.code.body.{index}"));
-    f32::from(scroll_handle_for(&key).max_offset().width)
-}
-
 /// Parses Markdown once for repeated draws of the same source.
 #[must_use]
 pub fn parse_markdown_cached(content: &str) -> Rc<Vec<MdBlock>> {
@@ -601,17 +593,6 @@ impl MarkdownSelectionHandle {
             state.text.clear();
         }
         Some(plain_click)
-    }
-
-    /// Sets a selection range programmatically in tests.
-    #[cfg(test)]
-    pub fn set_for_test(&self, block_id: impl Into<SharedString>, text: &str, range: Range<usize>) {
-        let mut state = self.state.borrow_mut();
-        state.active_id = Some(block_id.into());
-        state.anchor = clamp_char_boundary(text, range.start);
-        state.head = clamp_char_boundary(text, range.end);
-        state.text = text.to_owned();
-        state.dragging = false;
     }
 }
 
@@ -2910,14 +2891,6 @@ thread_local! {
     /// in words, for the tests.
     static LABELED_CODE_DRAWN: RefCell<HashMap<SharedString, bool>> =
         RefCell::new(HashMap::new());
-}
-
-/// Whether code block `index` of the document named `prefix` last drew its labelled
-/// toolbar in words (`Some(true)`) or as icons (`Some(false)`), for a test.
-#[cfg(test)]
-pub fn labeled_code_in_words_for_test(prefix: &str, index: usize) -> Option<bool> {
-    let key = SharedString::from(format!("{prefix}.code.header.{index}"));
-    LABELED_CODE_DRAWN.with(|drawn| drawn.borrow().get(&key).copied())
 }
 
 /// Draws `wide` when its natural width fits the width its parent gives this element,

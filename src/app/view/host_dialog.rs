@@ -524,18 +524,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// The search, the marked candidate and how many candidates the open jump picker
-    /// shows, for the tests.
-    #[cfg(test)]
-    pub(crate) fn jump_picker_for_test(&self, cx: &App) -> Option<(String, usize, usize)> {
-        let picker = self.jump_picker.as_ref()?;
-        Some((
-            picker.search.read(cx).text().to_owned(),
-            picker.highlight,
-            self.jump_picker_candidates(cx).len(),
-        ))
-    }
-
     /// Shows the authentication fields of an empty host in an off-screen capture.
     #[cfg(feature = "ui-capture")]
     pub fn capture_host_auth_editor(&mut self, method: AuthMethodKind, cx: &mut Context<Self>) {
@@ -2516,32 +2504,6 @@ impl ShelluneView {
             state.cancel.store(true, Ordering::Relaxed);
             state.task = None;
         }
-    }
-
-    /// Current Test Connection outcome label (`"running"|"passed"|"failed"|"cancelled"`), for tests.
-    #[cfg(test)]
-    pub fn host_test_outcome_for_test(&self) -> Option<&'static str> {
-        self.host_test_state.as_ref().map(|s| match s.outcome {
-            HostTestOutcome::Running => "running",
-            HostTestOutcome::Passed => "passed",
-            HostTestOutcome::Failed => "failed",
-            HostTestOutcome::Cancelled => "cancelled",
-        })
-    }
-
-    /// Returns `(status_label, detail)` for one Test Connection stage, for GPUI tests.
-    #[cfg(test)]
-    pub fn host_test_stage_for_test(&self, idx: usize) -> Option<(&'static str, Option<String>)> {
-        let stage = self.host_test_state.as_ref()?.stages.get(idx)?;
-        let status = match stage.status {
-            HostTestStageStatus::Pending => "pending",
-            HostTestStageStatus::Running => "running",
-            HostTestStageStatus::Passed => "passed",
-            HostTestStageStatus::Warning => "warning",
-            HostTestStageStatus::Failed => "failed",
-            HostTestStageStatus::Skipped => "skipped",
-        };
-        Some((status, stage.detail.clone()))
     }
 
     /// Cancels the in-flight Test Connection and marks the diagnostic panel Cancelled.

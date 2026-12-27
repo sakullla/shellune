@@ -252,24 +252,4 @@ impl ShelluneView {
             },
         ))
     }
-
-    #[cfg(test)]
-    pub fn draft_ready_for_test(&self, cx: &gpui::App) -> bool {
-        self.draft_destination(cx).is_some()
-    }
-
-    #[cfg(test)]
-    pub fn block_draft_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.block_draft
-            .as_ref()
-            .map(|d| d.area.read(cx).text().to_owned())
-    }
-    #[cfg(test)]
-    pub fn edit_block_draft_for_test(&self, text: &str, cx: &mut Context<Self>) {
-        self.block_draft
-            .as_ref()
-            .unwrap()
-            .area
-            .update(cx, |area, cx| area.replace_all(text, cx));
-    }
 }

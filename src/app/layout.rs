@@ -518,16 +518,6 @@ impl SessionLayout {
         self.clear_armed();
     }
 
-    /// The armed split target and axis, when the next launch will split a pane.
-    #[cfg(test)]
-    #[must_use]
-    pub fn armed_split(&self) -> Option<(PaneId, SplitAxis)> {
-        match self.armed {
-            Some(Armed::Split { pane, axis }) => Some((pane, axis)),
-            _ => None,
-        }
-    }
-
     /// Updates a tab's fallback automatic title when given a non-blank label.
     pub(crate) fn set_tab_auto_title(&mut self, id: TabId, title: &str) {
         let trimmed = title.trim();

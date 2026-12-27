@@ -4776,16 +4776,6 @@ impl TerminalPane {
             .filter(|device| !device.is_empty())
     }
 
-    /// Current formatted serial line settings summary, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn serial_settings_for_test(&self) -> String {
-        self.serial
-            .as_ref()
-            .map(|s| s.settings().to_owned())
-            .unwrap_or_default()
-    }
-
     /// Returns the live [`SharedSshTransport`] backing this terminal pane, if any (R10).
     #[must_use]
     pub fn shared_ssh_transport(&self) -> Option<SharedSshTransport> {
@@ -5870,20 +5860,6 @@ impl TerminalPane {
         self.adopt_events(tag, vec![SourceEvent::Data(bytes.to_vec())], cx);
     }
 
-    /// Selects from one viewport cell to another, both included, as a drag would.
-    #[cfg(test)]
-    pub fn select_for_test(
-        &mut self,
-        from: (usize, usize),
-        to: (usize, usize),
-        cx: &mut Context<Self>,
-    ) {
-        self.core
-            .begin_selection(from.0, from.1, Side::Left, SelectionType::Simple);
-        self.core.extend_selection(to.0, to.1, Side::Right);
-        cx.notify();
-    }
-
     /// The text the current selection holds, as a copy would take it.
     #[cfg(test)]
     #[must_use]
@@ -5916,13 +5892,6 @@ impl TerminalPane {
     #[must_use]
     pub fn font_size(&self) -> f32 {
         self.font_size
-    }
-
-    /// Size of one character cell, as the window measured it.
-    #[cfg(test)]
-    #[must_use]
-    pub fn cell_size(&self) -> CellSize {
-        self.cell
     }
 
     /// Applies updated terminal personalization, cursor, scrollback, theme and
@@ -6001,47 +5970,12 @@ impl TerminalPane {
         cx.notify();
     }
 
-    /// The personalization configuration currently applied to this pane.
-    #[cfg(test)]
-    #[must_use]
-    pub fn style_config(&self) -> &TerminalStyleConfig {
-        &self.style_config
-    }
-
     /// Resolved font family and fallback chain currently in use by this pane, for the
     /// tests and for the ligature captures' readiness (R9).
     #[cfg(any(test, feature = "ui-capture"))]
     #[must_use]
     pub fn resolved_font(&self) -> &ResolvedTerminalFont {
         &self.resolved_font
-    }
-
-    /// Scrollback line limit configured on the underlying terminal core.
-    #[cfg(test)]
-    #[must_use]
-    pub fn scrollback_limit(&self) -> usize {
-        self.core.scrollback_limit()
-    }
-
-    /// Default cursor style configured on the underlying terminal core.
-    #[cfg(test)]
-    #[must_use]
-    pub fn default_cursor_style(&self) -> shellune_terminal::CursorStyle {
-        self.core.default_cursor_style()
-    }
-
-    /// Current shown palette used to answer OSC 4/10/11/12 queries.
-    #[cfg(test)]
-    #[must_use]
-    pub fn shown_palette_for_test(&self) -> &ShownPalette {
-        self.core.shown_palette()
-    }
-
-    /// Whether the right-click context menu is currently open.
-    #[cfg(test)]
-    #[must_use]
-    pub fn context_menu_open(&self) -> bool {
-        self.menu.is_some()
     }
 
     /// Switches the language of the labels the pane draws itself.
@@ -6244,23 +6178,10 @@ impl TerminalPane {
         self.workbench_bar_managed.set(managed);
     }
 
-    /// Focus handle of the embedded find-bar `TextField`, for focus checks and tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn search_field_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
-        self.search_field.read(cx).focus_handle().clone()
-    }
-
     /// The grid the pane is showing, for tests that assert the layout.
     #[cfg(test)]
     pub fn grid(&self) -> GridSize {
         self.grid
-    }
-
-    /// The visible row the cursor stands on, for tests that assert what is covered.
-    #[cfg(test)]
-    pub(crate) fn cursor_row_for_test(&self) -> Option<usize> {
-        self.core.snapshot().cursor.map(|cursor| cursor.row)
     }
 
     /// Opens the right-click menu at `position`, the way a right click on the grid
@@ -6285,19 +6206,6 @@ impl TerminalPane {
     #[cfg(any(test, feature = "ui-capture"))]
     pub fn visible_text(&self) -> Vec<String> {
         self.core.snapshot().text()
-    }
-
-    /// The last text the pane put on the clipboard.
-    #[cfg(test)]
-    pub fn last_copy(&self) -> Option<&str> {
-        self.last_copy.as_deref()
-    }
-
-    /// The kind of selection being kept, even one that covers nothing yet; `None`
-    /// while a press has not begun one.
-    #[cfg(test)]
-    pub fn selection_kind(&self) -> Option<SelectionType> {
-        self.core.selection_kind()
     }
 
     /// Selects from the first character of `from` to the last of `to`, for a capture
@@ -6484,28 +6392,6 @@ impl TerminalPane {
         self.flush_protocol_writes(cx);
     }
 
-    /// Lines the view is scrolled back by.
-    #[cfg(test)]
-    pub fn display_offset(&self) -> usize {
-        self.core.display_offset()
-    }
-
-    /// The visible row and the first and last painted grid column of the current
-    /// search match, for tests that measure what the floating controls dodge.
-    #[cfg(test)]
-    pub fn current_match_geometry_for_test(&self) -> Option<(f32, usize, usize)> {
-        let row = self.current_match_visible_row()?;
-        let (first, last) = self.current_match_columns()?;
-        Some((row, first, last))
-    }
-
-    /// Lines of scrollback above the screen.
-    #[cfg(test)]
-    #[must_use]
-    pub fn history_len(&self) -> usize {
-        self.core.history()
-    }
-
     /// Applies whatever the shell wrote since the last poll.
     ///
     /// The polling task waits on the window's timer, which a test cannot advance, so
@@ -6540,17 +6426,6 @@ impl TerminalPane {
         self.serial.is_some()
     }
 
-    /// Whether the pane still holds a source it can send to, for a test.
-    ///
-    /// A serial pane whose session is over must answer `false`: while it answers
-    /// `true` the writer thread and the send queue are still alive behind a device
-    /// nothing is talking over (R21).
-    #[cfg(test)]
-    #[must_use]
-    pub fn holds_source(&self) -> bool {
-        self.source.is_some()
-    }
-
     /// Chooses what the Return key sends, from the next send onwards.
     pub fn set_serial_format(&mut self, format: NewlineFormat, cx: &mut Context<Self>) {
         if let Some(serial) = self.serial.as_mut()
@@ -6582,26 +6457,6 @@ impl TerminalPane {
             serial.refresh_ports_for(self.locale);
             cx.notify();
         }
-    }
-
-    /// Puts a port list in front of the pane without asking the system.
-    ///
-    /// The tests use it to drive the situations a machine cannot be made to produce on
-    /// demand - a list that could not be read, and an answer with nothing in it - while
-    /// the control above stays the only path the application uses.
-    #[cfg(test)]
-    pub fn show_serial_ports(&mut self, ports: PortScan, cx: &mut Context<Self>) {
-        if let Some(serial) = self.serial.as_mut() {
-            serial.show_ports(ports);
-            cx.notify();
-        }
-    }
-
-    /// The one line this pane says about its serial line, when it says one.
-    #[cfg(test)]
-    #[must_use]
-    pub fn serial_note(&self) -> Option<&str> {
-        self.serial.as_ref().and_then(SerialPane::note)
     }
     /// Increases or decreases the font size by one step.
     pub fn step_font_size(&mut self, larger: bool, cx: &mut Context<Self>) {
@@ -7391,41 +7246,6 @@ impl TerminalPane {
     #[must_use]
     pub fn login_script_status_for_test(&self) -> Option<crate::app::automation::ScriptStatus> {
         self.automation.model.script_status_for_test()
-    }
-
-    /// The secrets this session's logs mask, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn masked_secrets_for_test(&self) -> usize {
-        self.automation.model.mask().len()
-    }
-
-    /// The ink of the cells showing `needle` on the first visible row that holds it
-    /// (ASCII text only), for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn foreground_of_for_test(&self, needle: &str) -> Option<Vec<shellune_terminal::Rgb>> {
-        let snapshot = self.core.snapshot();
-        snapshot.rows.iter().find_map(|row| {
-            // Where each cell's text starts in the row's text.
-            let mut text = String::new();
-            let mut starts = Vec::new();
-            for (index, cell) in row.cells.iter().enumerate() {
-                for _ in cell.text.as_str().bytes() {
-                    starts.push(index);
-                }
-                text.push_str(cell.text.as_str());
-            }
-            let at = text.find(needle)?;
-            let cells: std::collections::BTreeSet<usize> =
-                starts[at..at + needle.len()].iter().copied().collect();
-            Some(
-                cells
-                    .into_iter()
-                    .map(|index| row.cells[index].foreground)
-                    .collect(),
-            )
-        })
     }
 
     /// Reads one chunk of device output for the script and the triggers.
@@ -8747,17 +8567,6 @@ impl TerminalPane {
         self.stage_paste(&text, cx);
     }
 
-    /// Drops files on the terminal, as a drag from the file manager does.
-    #[cfg(test)]
-    pub fn drop_paths_for_test(
-        &mut self,
-        paths: &[std::path::PathBuf],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.drop_paths(paths, window, cx);
-    }
-
     /// The presentation the user chose.
     #[must_use]
     pub fn presentation(&self) -> TerminalMode {
@@ -9701,17 +9510,6 @@ impl TerminalPane {
                 .child(ops.path_complete_hint),
         );
         Some(card)
-    }
-
-    /// Current async path completion candidate names, for tests.
-    #[cfg(all(test, unix))]
-    #[must_use]
-    pub fn path_completion_candidates_for_test(&self) -> Vec<String> {
-        self.path_completion
-            .candidates
-            .iter()
-            .map(|c| c.name.clone())
-            .collect()
     }
 
     /// Writes `text` in place of the held paste: the user changed it in the dialog.
@@ -10731,92 +10529,11 @@ impl TerminalPane {
         self.menu.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn search_field_for_test(&self) -> gpui::Entity<crate::app::text_field::TextField> {
-        self.search_field.clone()
-    }
-
     /// The find bar part the keyboard is on, for tests.
     #[cfg(test)]
     #[must_use]
     pub fn search_part_for_test(&self) -> SearchPart {
         self.search_part
-    }
-
-    /// Whether the command blocks panel holds the keyboard, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn blocks_focused_for_test(&self) -> bool {
-        self.blocks_focused
-    }
-
-    /// Puts the command blocks panel on the keyboard without the walk that leads
-    /// there, so the leak-free owner can be tested on a bare pane.
-    #[cfg(test)]
-    pub fn set_blocks_focused_for_test(&mut self, focused: bool, cx: &mut Context<Self>) {
-        self.blocks_focused = focused;
-        cx.notify();
-    }
-
-    /// The blocks panel section the keyboard is on, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn blocks_part_for_test(&self) -> BlocksPart {
-        self.blocks_part
-    }
-
-    /// The selected block row, for tests that walk the list by key.
-    #[cfg(test)]
-    #[must_use]
-    pub fn block_row_for_test(&self) -> usize {
-        self.block_row
-    }
-
-    /// The block whose details are open, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn block_details_for_test(&self) -> Option<CommandBlockId> {
-        self.block_details
-    }
-
-    /// Rows the virtualized list has built since the counter was last read (R5).
-    #[cfg(test)]
-    #[must_use]
-    pub fn take_block_rows_built_for_test(&self) -> usize {
-        self.block_rows_built
-            .swap(0, std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// How often the block id list was rebuilt, for the cache test (R5).
-    #[cfg(test)]
-    #[must_use]
-    pub fn listed_ids_searches_for_test(&self) -> usize {
-        self.listed_ids_searches.get()
-    }
-
-    /// Commands fetched by visible rows since the counter was last read (R5).
-    #[cfg(test)]
-    #[must_use]
-    pub fn take_visible_row_commands_for_test(&self) -> usize {
-        self.visible_row_commands.replace(0)
-    }
-
-    /// The block panel's vertical scroll offset and overflow, for layout tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn block_panel_scroll_metrics_for_test(&self) -> (f32, f32) {
-        (
-            f32::from(self.block_panel_scrolling.panel.offset().y),
-            f32::from(self.block_panel_scrolling.panel.max_offset().height),
-        )
-    }
-
-    /// Rows built so far, without resetting the counter.
-    /// The clipboard text the last copy put there, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn last_copy_for_test(&self) -> Option<&str> {
-        self.last_copy.as_deref()
     }
 
     /// Enters the blocks panel's keyboard mode on the filter row (ADR-6). The walk
@@ -10874,12 +10591,6 @@ impl TerminalPane {
             .ok()?
             .iter()
             .position(|row| row.id == id)
-    }
-
-    #[cfg(test)]
-    pub fn open_block_details_for_test(&mut self, id: CommandBlockId, cx: &mut Context<Self>) {
-        self.block_details = Some(id);
-        cx.notify();
     }
 
     /// Applies one of the five filters, from its click or from the keyboard.
@@ -11092,12 +10803,6 @@ impl TerminalPane {
             }
             cx.notify();
         }
-    }
-
-    /// The failed command the hint is about, while the hint is drawn.
-    #[cfg(test)]
-    pub(crate) fn failure_hint_for_test(&self) -> Option<FailureHint> {
-        self.failure_hint.filter(|_| self.failure_hint_shown())
     }
 
     /// Emits a request to save command block `id` into a new Runbook note draft.
@@ -11988,51 +11693,6 @@ impl TerminalPane {
             *self.session_slot.borrow_mut() = None;
             self.bar_has_slot.set(false);
         }
-    }
-
-    /// Toggles focus mode directly on this pane for isolated unit tests.
-    #[cfg(test)]
-    pub fn set_focus_mode_for_test(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.set_focus_mode(on);
-        if on {
-            self.more_menu = None;
-        }
-        cx.notify();
-    }
-
-    /// Whether new primary-screen output arrived while parked in scrollback.
-    #[cfg(test)]
-    #[must_use]
-    pub fn unseen_output_for_test(&self) -> bool {
-        self.unseen_output
-    }
-
-    /// External URLs opened by this pane during a test.
-    #[cfg(test)]
-    #[must_use]
-    pub fn opened_urls_for_test(&self) -> &[String] {
-        &self.opened_urls
-    }
-
-    /// Currently underlined `Ctrl/⌘`-hovered link URL, if any.
-    #[cfg(test)]
-    #[must_use]
-    pub fn hovered_link_for_test(&self) -> Option<&str> {
-        self.hovered_link.as_ref().map(|link| link.url.as_str())
-    }
-
-    /// Byte offset of the caret inside the search query, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn search_cursor_for_test(&self) -> usize {
-        self.search_cursor
-    }
-
-    /// Selected byte range inside the search query, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn search_selection_for_test(&self) -> Option<Range<usize>> {
-        self.normalized_search_selection()
     }
 
     /// Counts the matches again after the grid changed.
@@ -14355,12 +14015,6 @@ impl TerminalPane {
             })
     }
 
-    /// Whether the bar's "more" menu is open, for a test.
-    #[cfg(test)]
-    pub fn more_menu_open_for_test(&self) -> bool {
-        self.more_menu.is_some()
-    }
-
     /// Ends the pane's session the way a lost connection does, for the tests of what
     /// a terminal that is over still answers.
     #[cfg(test)]
@@ -14370,86 +14024,6 @@ impl TerminalPane {
             reason: "the connection was lost".to_owned(),
         });
         cx.notify();
-    }
-
-    /// The ink one cell's text is drawn in, outside a search, through the same
-    /// dimming decision and ink the row painting uses, for the R4 test.
-    #[cfg(test)]
-    #[must_use]
-    pub fn cell_ink_for_test(&self, row: usize, column: usize) -> Option<gpui::Rgba> {
-        let snapshot = self.core.snapshot();
-        let cell = snapshot.rows.get(row)?.cells.get(column)?;
-        let canvas = color_of(palette::BACKGROUND);
-        let background = cell_background(cell, canvas).unwrap_or(canvas);
-        let dimmed = cell_dimmed(
-            cell.attributes.dim,
-            !self.state.accepts_input(),
-            cell.selected,
-            None,
-        );
-        Some(ink(color_of(cell.foreground), background, dimmed))
-    }
-
-    /// Whether the open details' "More" menu is open, for a test.
-    #[cfg(test)]
-    #[must_use]
-    pub fn block_more_open_for_test(&self) -> bool {
-        self.block_more_open
-    }
-
-    /// The words of the menu's reset row, for a test.
-    #[cfg(test)]
-    pub fn font_reset_label_for_test(&self) -> String {
-        self.font_reset_label()
-    }
-
-    /// Which rows of the "more" menu can be activated, for a test.
-    #[cfg(test)]
-    pub fn more_menu_selectable_for_test(&self) -> Vec<bool> {
-        self.more_menu_rows()
-            .iter()
-            .map(|row| match row {
-                MenuRow::Context(_, enabled) | MenuRow::Tool(_, enabled) => *enabled,
-                MenuRow::Submenu => true,
-                MenuRow::Divider => false,
-            })
-            .collect()
-    }
-
-    /// Takes a size from the settings, for a test of what "reset" goes back to.
-    #[cfg(test)]
-    pub fn set_base_font_size_for_test(&mut self, size: f32, cx: &mut Context<Self>) {
-        self.set_base_font_size(size, cx);
-    }
-
-    /// Every label of the right-click menu as it would open now, its submenu's rows
-    /// included, for a test that looks for a row two menus share.
-    #[cfg(test)]
-    pub fn context_menu_labels_for_test(&self, cx: &mut Context<Self>) -> Vec<&'static str> {
-        let mut labels = Vec::new();
-        for row in self.context_menu_rows(cx) {
-            match row {
-                MenuRow::Context(command, _) => labels.push(self.context_command_visual(command).0),
-                MenuRow::Submenu => {
-                    labels.push(
-                        crate::app::copy::menus_redesign_ux::menus_redesign_ux_for(self.locale)
-                            .split_submenu,
-                    );
-                    labels.extend(
-                        Self::SPLIT_COMMANDS.map(|command| self.context_command_visual(command).0),
-                    );
-                }
-                MenuRow::Divider | MenuRow::Tool(..) => {}
-            }
-        }
-        labels
-    }
-
-    /// Opens the bar's "more" menu the way the keyboard shortcut does, for a test
-    /// of the layers Escape walks.
-    #[cfg(test)]
-    pub fn open_tools_menu_for_test(&mut self, cx: &mut Context<Self>) {
-        self.open_tools_menu(cx);
     }
 
     /// Whether the font can still step down and up: a step past either bound would
@@ -14820,12 +14394,6 @@ impl TerminalPane {
             }
         })
         .detach();
-    }
-
-    /// Whether the blink's timer is running, and whether the cursor is dark now.
-    #[cfg(test)]
-    pub fn cursor_blink_for_test(&self) -> (bool, bool) {
-        (self.cursor_blink.running, self.cursor_blink.dark)
     }
 
     /// One row of the grid, drawn in three layers, every piece at its own column:
@@ -15355,24 +14923,6 @@ impl TerminalPane {
         Some(SharedString::from(messages.join(" \u{00B7} ")))
     }
 
-    /// The degradation note the bar is drawing, so a test reads what the user reads.
-    #[cfg(test)]
-    #[must_use]
-    pub fn environment_note_for_test(&self) -> Option<String> {
-        self.environment_note().map(|note| note.to_string())
-    }
-
-    /// Puts the notes a degraded start would report on this pane (R14, R15).
-    #[cfg(test)]
-    pub fn set_environment_notes_for_test(
-        &mut self,
-        notes: Vec<ShellEnvironmentNote>,
-        cx: &mut Context<Self>,
-    ) {
-        self.environment_notes = notes;
-        cx.notify();
-    }
-
     fn integration_note(&self) -> Option<&'static str> {
         if self.alternate_screen() || self.core.presentation() != TerminalMode::Integrated {
             return None;
@@ -15420,13 +14970,6 @@ impl TerminalPane {
     #[must_use]
     pub fn integration_status_for_test(&self) -> IntegrationStatus {
         self.integration
-    }
-
-    /// The block panel's note while it shows no blocks, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn integration_note_for_test(&self) -> Option<&'static str> {
-        self.integration_note()
     }
 
     /// Asks for the SSH integration line to be typed at the first prompt (R1,
@@ -15906,50 +15449,11 @@ impl TerminalPane {
         frame
     }
 
-    /// Where the last frame drew each image, relative to the grid's top left
-    /// corner, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn image_origins_for_test(&self) -> Vec<gpui::Point<Pixels>> {
-        let mut drawn = self.image_bounds_for_test();
-        drawn.sort_by_key(|(_, _, index)| *index);
-        drawn.into_iter().map(|(at, _, _)| at.origin).collect()
-    }
-
-    /// Each image of the frame in the order it is painted: where, relative to the
-    /// grid's top left corner, whether under the text, and its place in the
-    /// snapshot, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn image_bounds_for_test(&self) -> Vec<(Bounds<Pixels>, ImageLayer, usize)> {
-        let images = self.core.snapshot().images;
-        let mut placements = image_placements(&images, self.cell.sanitized());
-        placements.sort_by_key(|placement| placement.layer);
-        placements
-            .into_iter()
-            .map(|placement| (placement.bounds, placement.layer, placement.index))
-            .collect()
-    }
-
-    /// Scrolls the history by `lines` (positive is back), for tests.
-    #[cfg(test)]
-    pub fn scroll_for_test(&mut self, lines: i32, cx: &mut Context<Self>) {
-        self.core.scroll(lines);
-        cx.notify();
-    }
-
     /// How many images the last frame drew, for tests.
     #[cfg(test)]
     #[must_use]
     pub fn painted_images_for_test(&self) -> usize {
         self.painted_images.get()
-    }
-
-    /// How many converted images the pane keeps, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn cached_images_for_test(&self) -> usize {
-        self.image_cache.borrow().len()
     }
 
     /// How many placed images the terminal keeps, Sixel and Kitty, and how many

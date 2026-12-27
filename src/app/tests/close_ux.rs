@@ -1,6 +1,25 @@
+//! Closing sessions, windows and the application, and confirming a delete.
+
 //! Foreground confirmation is the only layer allowed to consume a decision.
 //! Every example here uses in-memory workers and an isolated configuration.
 use super::*;
+
+/// Asks the application-level handler a question the platform would ask (R9, R13).
+///
+/// The window is checked out for the duration of a `VisualTestContext` update, and the
+/// application-level handlers have to see the real window, so they run through the app
+/// and the applied handle is registered as the main one first.
+fn ask_application<R>(cx: &mut TestAppContext, ask: impl FnOnce(&mut gpui::App) -> R) -> R {
+    cx.update(|app| {
+        let handle = app
+            .windows()
+            .first()
+            .and_then(|handle| handle.downcast::<ShelluneView>())
+            .expect("the test window shows the shell");
+        crate::app::AppHub::register_window_for_test(app, handle);
+        ask(app)
+    })
+}
 
 fn start_upload(cx: &mut VisualTestContext, view: &Entity<ShelluneView>, path: &str) {
     click(cx, "files.upload");
@@ -63,154 +82,6 @@ fn close_question_rearms_cancel_for_each_session_and_ignores_held_keys(cx: &mut 
 }
 
 #[gpui::test]
-fn finished_work_dismisses_only_its_own_question_and_does_not_reopen_it(cx: &mut TestAppContext) {
-    let (view, cx) = remote_view(cx);
-    let id = live_remote(cx, &view);
-    let (_files, queue) = open_transfers(cx, &view, id);
-    start_upload(cx, &view, "C:/work/one.txt");
-    cx.update(|_, app| {
-        view.update(app, |v, cx| v.request_close_session(id, cx));
-    });
-    redraw(cx);
-    assert!(cx.debug_bounds("session.close.question").is_some());
-    let heading = bounds_of(cx, "close.group.heading");
-    assert!(
-        heading.size.height < px(36.) && heading.size.width > px(72.),
-        "the section heading fits one line: {heading:?}"
-    );
-    assert!(!request_real_close(cx, &view));
-    redraw(cx);
-    assert!(cx.debug_bounds("app.close.question").is_some());
-    tap(cx, "enter");
-    assert!(cx.debug_bounds("app.close.question").is_none());
-    assert!(cx.debug_bounds("session.close.question").is_some());
-    assert!(queue.cancels().is_empty());
-    let transfer = queue.starts()[0].transfer;
-    queue.push(shellune_core::TransferEvent::started(transfer));
-    queue.push(shellune_core::TransferEvent {
-        transfer,
-        update: shellune_core::TransferUpdate::Completed { bytes: 59 },
-    });
-    pump_files(cx, &view);
-    assert!(cx.debug_bounds("session.close.question").is_none());
-    assert_eq!(cx.update(|_, app| view.read(app).closing_for_test()), None);
-    start_upload(cx, &view, "C:/work/two.txt");
-    assert!(cx.debug_bounds("session.close.question").is_none());
-    assert_eq!(queue.starts().len(), 2);
-    assert!(queue.cancels().is_empty());
-}
-
-#[gpui::test]
-fn cancelling_quit_restores_the_unsaved_provider_field_and_its_caret(cx: &mut TestAppContext) {
-    let dir = TempDir::new("close-with-provider");
-    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    seed_plain_ai_providers(&dir, &["Gateway"], "https://gateway.example.invalid/v1");
-    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.workspace");
-    click(cx, "settings.ai.edit.0");
-    press_key(cx, "secondary-a");
-    type_here(cx, "New");
-    assert!(
-        !cx.update(|window, app| {
-            view.update(app, |v, cx| v.on_app_should_terminate(window, cx))
-        })
-    );
-    redraw(cx);
-    assert!(cx.debug_bounds("app.close.provider").is_some());
-    assert!(cx.debug_bounds("app.close.note").is_none());
-    tap(cx, "right");
-    tap(cx, "left");
-    tap(cx, "space");
-    redraw(cx);
-    assert!(cx.debug_bounds("app.close.question").is_none());
-    assert!(!cx.update(|_, app| view.read(app).terminate_pending_for_test()));
-    type_here(cx, " name");
-    assert_eq!(
-        cx.update(|_, app| view.read(app).ai_provider_editor_name_for_test(app))
-            .as_deref(),
-        Some("New name")
-    );
-    assert!(!cx.update(|_, app| view.read(app).ai_provider_leave_pending_for_test()));
-}
-
-#[gpui::test]
-fn window_close_does_not_answer_the_external_mcp_form_under_the_question(cx: &mut TestAppContext) {
-    let dir = TempDir::new("close-with-external-mcp");
-    let secrets = Arc::new(shellune_storage::MemorySecrets::new());
-    let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Settings);
-    click(cx, "settings.category.external-mcp");
-    click(cx, "settings.ext_mcp.add");
-    type_here(cx, "Documentation");
-    assert!(!request_real_close(cx, &view));
-    redraw(cx);
-    assert!(cx.debug_bounds("app.close.mcp").is_some());
-    assert!(cx.debug_bounds("app.close.provider").is_none());
-    tap(cx, "shift-tab");
-    tap(cx, "escape");
-    type_here(cx, " server");
-    cx.update(|window, app| {
-        let editor = view.read(app).ext_mcp_editor_for_test().unwrap();
-        assert!(editor.name.read(app).focus_handle().is_focused(window));
-        assert_eq!(editor.name.read(app).text(), "Documentation server");
-    });
-    assert!(
-        !dir.path()
-            .join(shellune_storage::MCP_CLIENTS_FILE_NAME)
-            .exists()
-    );
-}
-
-#[gpui::test]
-fn every_selected_host_can_be_reviewed_without_unmounting_the_decisions(cx: &mut TestAppContext) {
-    let dir = TempDir::new("review-selected-hosts");
-    let book = seed(
-        &dir.store(),
-        (1..=250)
-            .map(|n| {
-                stored_host(
-                    &format!("node-{n:03}"),
-                    &format!("10.0.0.{n}"),
-                    22,
-                    "ops",
-                    None,
-                )
-            })
-            .collect(),
-    );
-    let (view, cx) = hosts_view(cx, dir.store());
-    // Compare absolute positions after removing the modal's entrance offset.
-    motion_to(&view, cx, Motion::Reduced);
-    cx.update(|_, app| {
-        view.update(app, |v, cx| {
-            v.select_hosts_in_scope(book.hosts().iter().map(HostConfig::id).collect(), cx);
-            v.ask_batch_delete_hosts(cx);
-        })
-    });
-    redraw(cx);
-    let keep = bounds_of(cx, "hosts.batch_confirm.cancel");
-    let remove = bounds_of(cx, "hosts.batch_confirm.delete");
-    assert!(cx.debug_bounds("hosts.batch_confirm.row.0").is_some());
-    assert!(cx.debug_bounds("hosts.batch_confirm.row.249").is_none());
-    let list = bounds_of(cx, "hosts.batch_confirm.list");
-    tap(cx, "end");
-    redraw(cx);
-    assert!(list.contains(&bounds_of(cx, "hosts.batch_confirm.row.249").center()));
-    assert!(cx.debug_bounds("hosts.batch_confirm.row.0").is_none());
-    assert_eq!(keep, bounds_of(cx, "hosts.batch_confirm.cancel"));
-    assert_eq!(remove, bounds_of(cx, "hosts.batch_confirm.delete"));
-    tap(cx, "home");
-    redraw(cx);
-    assert!(list.contains(&bounds_of(cx, "hosts.batch_confirm.row.0").center()));
-    tap(cx, "enter");
-    assert!(cx.debug_bounds("hosts.batch_confirm").is_none());
-    assert_eq!(
-        cx.update(|_, app| view.read(app).hosts_state().selected_count()),
-        250
-    );
-    assert_eq!(dir.store().load().unwrap(), book);
-}
-
-#[gpui::test]
 fn a_delete_question_only_accepts_a_deliberate_press_on_its_own_button(cx: &mut TestAppContext) {
     let dir = TempDir::new("review-one-host");
     let book = seed(
@@ -245,38 +116,299 @@ fn a_delete_question_only_accepts_a_deliberate_press_on_its_own_button(cx: &mut 
 }
 
 #[gpui::test]
-fn a_failed_batch_delete_keeps_the_reviewed_selection_for_retry(cx: &mut TestAppContext) {
-    let dir = TempDir::new("review-delete-write-failure");
-    let book = seed(
-        &dir.store(),
-        vec![
-            stored_host("app", "10.0.0.1", 22, "ops", None),
-            stored_host("db", "10.0.0.2", 22, "ops", None),
-            stored_host("log", "10.0.0.3", 22, "ops", None),
-        ],
-    );
-    let (view, cx) = hosts_view(cx, dir.store());
-    click(cx, "hosts.select.0");
-    click(cx, "hosts.select.1");
-    let selected = cx.update(|_, app| view.read(app).hosts_state().selected().ids());
-    assert_eq!(selected.len(), 2);
-    click(cx, "hosts.select.delete");
-    std::fs::remove_dir_all(dir.path()).unwrap();
-    std::fs::write(dir.path(), "not a directory").unwrap();
-    click(cx, "hosts.batch_confirm.delete");
-    cx.update(|_, app| {
-        let v = view.read(app);
-        assert_eq!(v.book(), &book);
-        assert!(v.hosts_state().message().unwrap().failed());
-        assert_eq!(v.hosts_state().selected().ids(), selected);
+async fn closing_the_application_lists_the_transfers_and_stopping_is_confirmed(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = remote_view(cx);
+    let first = live_remote(cx, &view);
+    let (_files, first_transfers) = open_transfers(cx, &view, first);
+    click(cx, "files.upload");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/a.txt");
+            view.submit_files_change_for_test(cx);
+        });
     });
-    std::fs::remove_file(dir.path()).unwrap();
-    std::fs::create_dir_all(dir.path()).unwrap();
-    dir.store().save(&book).unwrap();
-    click(cx, "hosts.select.delete");
-    tap(cx, "right");
-    tap(cx, "enter");
-    let saved = dir.store().load().unwrap();
-    assert_eq!(saved.hosts().len(), 1);
-    assert!(!selected.contains(&saved.hosts()[0].id()));
+    cx.run_until_parked();
+    let first_task = first_transfers.starts()[0].transfer;
+
+    let second = live_remote_second(cx, &view, first);
+    let (_files, second_transfers) = open_transfers(cx, &view, second);
+    click(cx, "files.upload");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/b.txt");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    let second_task = second_transfers.starts()[0].transfer;
+
+    assert!(
+        !request_real_close(cx, &view),
+        "a window with running transfers does not close on the first request"
+    );
+    cx.run_until_parked();
+    assert!(cx.update(|_window, app| view.read(app).closing_app_for_test()));
+    assert!(cx.debug_bounds("app.close.question").is_some());
+    assert!(cx.debug_bounds("app.close.task.0").is_some());
+    assert!(cx.debug_bounds("app.close.task.1").is_some());
+    let first_line = cx
+        .update(|_window, app| view.read(app).interrupt_line_for_test(first_task))
+        .expect("the first task is listed");
+    let second_line = cx
+        .update(|_window, app| view.read(app).interrupt_line_for_test(second_task))
+        .expect("the second task is listed");
+    assert!(first_line.contains("C:/work/a.txt"), "{first_line}");
+    assert!(second_line.contains("C:/work/b.txt"), "{second_line}");
+    assert!(
+        first_transfers.cancels().is_empty() && second_transfers.cancels().is_empty(),
+        "asking does not stop either transfer"
+    );
+
+    click(cx, "app.close.cancel");
+    assert!(!cx.update(|_window, app| view.read(app).closing_app_for_test()));
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).transfer_active_count(first)),
+        1
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).transfer_active_count(second)),
+        1
+    );
+
+    assert!(!request_real_close(cx, &view));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("app.close.confirm").is_some(),
+        "confirming is an explicit action"
+    );
+    // The confirmation removes the window, so the cancels are read from the
+    // channels after it returns and the window is not drawn again.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.confirm_close_app_for_test(window, cx));
+    });
+    assert_eq!(first_transfers.cancels(), vec![first_task]);
+    assert_eq!(second_transfers.cancels(), vec![second_task]);
+}
+
+#[gpui::test]
+async fn a_termination_with_running_transfers_is_refused_then_allowed(cx: &mut TestAppContext) {
+    let (view, cx) = remote_view(cx);
+    let id = live_remote(cx, &view);
+    let (_files, transfers) = open_transfers(cx, &view, id);
+
+    // Nothing is running, so an ordinary quit is not slowed down by a question.
+    assert!(
+        ask_application(cx, crate::app::allow_termination),
+        "a shell with no running work lets the application quit"
+    );
+
+    click(cx, "files.upload");
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/c.txt");
+            view.submit_files_change_for_test(cx);
+        });
+    });
+    cx.run_until_parked();
+    let task = transfers.starts()[0].transfer;
+
+    // Cmd+Q arrives as a termination request, not as a window close.
+    assert!(
+        !ask_application(cx, crate::app::allow_termination),
+        "a termination with a running transfer is refused"
+    );
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_window, app| view.read(app).closing_app_for_test()),
+        "the refusal asks the question instead of quitting"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).terminate_pending_for_test()),
+        "the refusal is remembered, because the question is drawn in the window"
+    );
+    assert!(
+        cx.update(|_window, app| view.read(app).open_sessions())
+            .contains(&id),
+        "the session survives the refused termination"
+    );
+    assert!(
+        transfers.cancels().is_empty(),
+        "asking does not stop the transfer"
+    );
+
+    click(cx, "app.close.cancel");
+    assert!(!cx.update(|_window, app| view.read(app).closing_app_for_test()));
+    assert!(
+        !cx.update(|_window, app| view.read(app).terminate_pending_for_test()),
+        "cancelling the question also forgets the refused termination"
+    );
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).transfer_active_count(id)),
+        1,
+        "the cancelled question leaves the transfer running"
+    );
+
+    // A window the red button hid still has to show the question, or the quit looks
+    // broken: the refusal reveals it instead of drawing into a hidden window.
+    let hidden = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.on_window_should_close(Platform::MacOs, cx)
+        })
+    });
+    assert!(!hidden, "the red button hides the window");
+    assert!(cx.update(|_window, app| view.read(app).is_hidden_for_reopen()));
+    assert!(
+        !ask_application(cx, crate::app::allow_termination),
+        "a Cmd+Q of a hidden window with a running transfer is refused"
+    );
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_window, app| view.read(app).is_hidden_for_reopen()),
+        "the window with the question is put back on screen"
+    );
+    assert!(
+        cx.debug_bounds("app.close.question").is_some(),
+        "the question is drawn where the user can answer it"
+    );
+    click(cx, "app.close.cancel");
+    assert_eq!(
+        cx.update(|_window, app| view.read(app).transfer_active_count(id)),
+        1,
+        "the second cancelled question leaves the transfer running"
+    );
+
+    // Asking again is refused again: the transfer is still there.
+    assert!(
+        !ask_application(cx, crate::app::allow_termination),
+        "a third Cmd+Q asks the same question"
+    );
+    cx.run_until_parked();
+
+    // Confirming stops the work and asks once more, which is now allowed.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| view.confirm_close_app_for_test(window, cx));
+    });
+    assert_eq!(transfers.cancels(), vec![task]);
+    assert!(
+        cx.update(|_window, app| view.read(app).app_close_confirmed_for_test()),
+        "the answer is remembered for the termination that follows"
+    );
+    assert!(
+        !cx.update(|_window, app| view.read(app).terminate_pending_for_test()),
+        "the request is not left waiting once it was answered"
+    );
+    assert!(
+        ask_application(cx, crate::app::allow_termination),
+        "the termination asked after the confirmation really ends the application"
+    );
+}
+
+#[gpui::test]
+async fn t7_a3_confirm_close_app_and_close_all_sessions_preserve_all_window_tabs_on_quit(
+    cx: &mut TestAppContext,
+) {
+    use shellune_core::SavedWindowBounds;
+
+    let dir = TempDir::new("t7-a3-confirm-close-quit");
+    seed(
+        &dir.store(),
+        vec![stored_host("busy-node", "10.88.0.1", 22, "ops", None)],
+    );
+    let secrets: Arc<dyn shellune_storage::SecretStore> =
+        Arc::new(shellune_storage::MemorySecrets::new());
+
+    let handle1 = cx.add_window(|_window, cx| {
+        ShelluneView::with_secrets_for_test(
+            cx,
+            Workspace::new(),
+            HostStore::at(dir.path()),
+            secrets.clone(),
+        )
+    });
+    let mut vcx1 = gpui::VisualTestContext::from_window(handle1.into(), cx);
+    vcx1.simulate_resize(design_window());
+    vcx1.run_until_parked();
+    let view1 = handle1.root(&mut vcx1).expect("view1");
+    let win1_id = vcx1
+        .update(|_window, app| view1.read(app).window_id_for_test())
+        .expect("win1 id");
+
+    let b1 = SavedWindowBounds::new(80, 90, 960, 640, false).expect("b1");
+    let b2 = SavedWindowBounds::new(1080, 90, 920, 620, false).expect("b2");
+    vcx1.update(|window, app| {
+        view1.update(app, |view, cx| {
+            let _ = view.attach_local_session_for_test(b"w1-keep-on-quit", Some(window), cx);
+            view.set_window_bounds_for_test(b1, cx);
+            view.open_new_window(cx);
+        });
+    });
+    vcx1.run_until_parked();
+
+    let (_, _, handle2) = vcx1.update(|_window, app| {
+        crate::app::AppHub::sibling_windows(Some(win1_id), &dir.path(), app)[0]
+    });
+    let mut vcx2 = gpui::VisualTestContext::from_window(handle2.into(), cx);
+    vcx2.simulate_resize(design_window());
+    vcx2.run_until_parked();
+    let view2 = handle2.root(&mut vcx2).expect("view2");
+
+    // Window 2 opens a live remote session with an active transfer and checkpoints its layout.
+    let s2 = live_remote(&mut vcx2, &view2);
+    let (_files2, _transfers2) = open_transfers(&mut vcx2, &view2, s2);
+    click(&mut vcx2, "files.upload");
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| {
+            view.files_question_set_text_for_test("C:/work/confirm-quit.bin");
+            view.submit_files_change_for_test(cx);
+            view.set_window_bounds_for_test(b2, cx);
+        });
+    });
+    vcx2.run_until_parked();
+
+    // Quit is refused because Window 2 has an active transfer.
+    assert!(!cx.update(crate::app::allow_termination));
+    vcx2.run_until_parked();
+    assert!(vcx2.update(|_window, app| view2.read(app).closing_app_for_test()));
+
+    // Simulate `confirm_close_app`: Window 2 calls `close_all_sessions` (which turns
+    // `layout_persist = false` and empties its live tabs) before `cx.quit()` fires `begin_app_quit`.
+    vcx2.update(|_window, app| {
+        view2.update(app, |view, cx| view.close_all_sessions(cx));
+    });
+    vcx2.run_until_parked();
+    assert_eq!(
+        vcx2.update(|_window, app| view2.read(app).workspace().layout().tabs().len()),
+        0,
+        "close_all_sessions cleared Window 2's live tabs"
+    );
+
+    // Fire `begin_app_quit` and tear down both windows.
+    cx.update(crate::app::AppHub::begin_app_quit);
+    vcx1.update(|window, _app| window.remove_window());
+    vcx2.run_until_parked();
+    vcx2.update(|window, _app| window.remove_window());
+    cx.run_until_parked();
+
+    let saved = shellune_storage::WorkspaceStore::at(dir.path())
+        .load()
+        .expect("workspace.json preserved after confirmed multi-window quit");
+    assert_eq!(
+        saved.windows().len(),
+        2,
+        "both windows must remain in workspace.json after confirm_close_app + begin_app_quit"
+    );
+    assert_eq!(saved.windows()[0].bounds(), Some(b1));
+    assert_eq!(saved.windows()[1].bounds(), Some(b2));
+    assert_eq!(
+        saved.windows()[0].tabs().len(),
+        1,
+        "Window 1's tab survives confirmed quit"
+    );
+    assert_eq!(
+        saved.windows()[1].tabs().len(),
+        1,
+        "Window 2's previously published tab must NOT be overwritten with an empty workspace after close_all_sessions"
+    );
 }

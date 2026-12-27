@@ -618,10 +618,3 @@ impl ShelluneView {
         Some(self.ai_composer_layer(card, tight))
     }
 }
-
-#[cfg(test)]
-impl ShelluneView {
-    pub(crate) fn ai_preview_scroll_for_test(&self) -> gpui::ScrollHandle {
-        self.ai_panel.preview_scroll.clone()
-    }
-}

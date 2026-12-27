@@ -594,11 +594,6 @@ impl ShelluneView {
         watching
     }
 
-    #[cfg(test)]
-    pub(crate) fn poll_batch_for_test(&mut self, cx: &mut Context<Self>) -> bool {
-        self.poll_batch(cx)
-    }
-
     // -----------------------------------------------------------------------
     // The task centre: saved tasks, this run, and the stored history
     // (R11, R12, R13)
@@ -4588,18 +4583,6 @@ impl ShelluneView {
         (factory, gate)
     }
 
-    #[cfg(test)]
-    pub(crate) fn capture_batch_check(&mut self, plan: fixture::Plan, cx: &mut Context<Self>) {
-        let factory = std::sync::Arc::new(fixture::Factory::new(
-            std::sync::Arc::new(plan),
-            &fixture::Gate::new(),
-        ));
-        let task = self.batch.check_task(cx).unwrap();
-        self.batch.start_task(task, factory, false).unwrap();
-        self.batch_polling = false;
-        cx.notify();
-    }
-
     /// Types one command per step into the preview, adding the steps a person would add.
     ///
     /// # Errors
@@ -4643,20 +4626,6 @@ impl ShelluneView {
         self.open_batch_history(cx);
     }
 
-    /// Sets the batch run host search text, for a test.
-    #[cfg(test)]
-    pub fn set_batch_run_search_for_test(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.batch_run_search
-            .update(cx, |field, cx| field.set_text(query, cx));
-        cx.notify();
-    }
-
-    /// Whether the batch output pane is currently expanded, for a test.
-    #[cfg(test)]
-    pub fn batch_output_expanded_for_test(&self) -> bool {
-        self.batch_output_expanded
-    }
-
     /// Opens the detail of one stored run, by its place in the list the filter keeps.
     pub fn capture_batch_stored(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let id = self
@@ -4676,25 +4645,6 @@ impl ShelluneView {
     /// Leaves the run page with the run still going.
     pub fn capture_batch_background(&mut self, cx: &mut Context<Self>) {
         self.background_batch(cx);
-    }
-
-    /// Confirms the editor with a fixture, handing the answer back.
-    ///
-    /// The other helpers start a run and ignore the refusal; this one returns it, so a
-    /// test can drive the branch that answers a second confirmation (R13).
-    #[cfg(test)]
-    pub fn capture_batch_confirm(
-        &mut self,
-        plan: fixture::Plan,
-        cx: &mut Context<Self>,
-    ) -> (Result<(), crate::app::batch::ConfirmRefusal>, fixture::Gate) {
-        let gate = fixture::Gate::new();
-        let factory = std::sync::Arc::new(fixture::Factory::new(std::sync::Arc::new(plan), &gate));
-        let shared: std::sync::Arc<dyn shellune_ssh::batch::TransportFactory> = factory.clone();
-        let outcome = self.batch.confirm(cx, shared);
-        self.batch_polling = false;
-        cx.notify();
-        (outcome, gate)
     }
 
     /// Reads the runner until the page is in a state the caller names, or until the

@@ -606,18 +606,6 @@ impl ShelluneView {
         self.startup == Startup::Splash
     }
 
-    /// Whether the start is still fading out over the page it became.
-    #[cfg(test)]
-    pub fn splash_fading(&self) -> bool {
-        self.splash_fading
-    }
-
-    /// Whether the page is still fading in under the start.
-    #[cfg(test)]
-    pub fn page_entering(&self) -> bool {
-        self.page_entering
-    }
-
     /// The stages that ended so far, in order.
     #[cfg(test)]
     pub fn startup_reports(&self) -> Vec<StageReport> {

@@ -114,13 +114,6 @@ pub(crate) struct Browser {
     focused: Option<Action>,
 }
 
-#[cfg(test)]
-impl Browser {
-    pub(crate) fn editing_name<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
-        self.editor.as_ref().map(|ed| ed.name.read(cx).text())
-    }
-}
-
 fn field(placeholder: &str, value: String, command: bool, cx: &mut Context<ShelluneView>) -> Field {
     let mut previous = value.clone();
     let f = cx.new(|cx| {

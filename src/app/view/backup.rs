@@ -1961,54 +1961,6 @@ impl ShelluneView {
         ))
     }
 
-    /// What the preview says beyond the counts: the passwords it removes from this
-    /// machine (by name), the servers whose trusted key differs, and the values taken
-    /// from another platform.
-    #[cfg(test)]
-    #[must_use]
-    pub fn backup_notes_for_test(&self) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
-        let Some(BackupDialog::Import(dialog)) = self.backup.as_ref() else {
-            return None;
-        };
-        let ImportStage::Preview(preview) = &dialog.stage else {
-            return None;
-        };
-        let plan = &preview.plan;
-        Some((
-            plan.secrets_to_forget()
-                .iter()
-                .map(|id| preview.name_of(*id))
-                .collect(),
-            plan.trust_conflicts()
-                .iter()
-                .map(|conflict| format!("{}:{}", conflict.host, conflict.port))
-                .collect(),
-            plan.fallbacks()
-                .iter()
-                .map(|fallback| fallback.value.clone())
-                .collect(),
-        ))
-    }
-
-    /// What the applied import reported: the passwords saved, and the names whose
-    /// password the credential store would not remove.
-    #[cfg(test)]
-    #[must_use]
-    pub fn backup_applied_for_test(&self) -> Option<(usize, Vec<String>)> {
-        let Some(BackupDialog::Import(dialog)) = self.backup.as_ref() else {
-            return None;
-        };
-        let ImportStage::Applied {
-            saved,
-            not_forgotten,
-            ..
-        } = &dialog.stage
-        else {
-            return None;
-        };
-        Some((*saved, not_forgotten.clone()))
-    }
-
     /// What the export dialog's two passphrase fields hold, for the tests.
     #[cfg(test)]
     #[must_use]
@@ -2020,13 +1972,6 @@ impl ShelluneView {
             dialog.passphrase.read(cx).text().to_owned(),
             dialog.confirm.read(cx).text().to_owned(),
         ))
-    }
-
-    /// Opens the backup export dialog with `include_vault` already enabled, for tests.
-    #[cfg(test)]
-    pub fn open_backup_export_with_vault_for_test(&mut self, cx: &mut Context<Self>) {
-        self.open_backup_export(cx);
-        self.select_export_contents(Contents::Vault, cx);
     }
 
     /// Why the export dialog refuses to start, for the tests.

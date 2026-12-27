@@ -1645,45 +1645,4 @@ impl ShelluneView {
     pub fn broadcast_picker_open_for_test(&self) -> bool {
         self.broadcast_picker_open()
     }
-
-    /// How many broadcast groups the window holds, for tests.
-    #[cfg(test)]
-    pub fn broadcast_group_count_for_test(&self) -> usize {
-        self.broadcasts.len()
-    }
-
-    /// Whether `tab` currently participates in an active broadcast group (drives both the
-    /// tab broadcast badge and the inline broadcast bar), for tests.
-    #[cfg(test)]
-    pub fn tab_in_broadcast_for_test(&self, tab: TabId) -> bool {
-        self.tab_in_broadcast(tab)
-    }
-
-    /// Saves a command into the library, for tests.
-    #[cfg(test)]
-    pub fn add_snippet_for_test(&mut self, name: &str, body: &str) -> shellune_core::SnippetId {
-        self.snippets
-            .create(name, body)
-            .expect("the command is saved")
-    }
-
-    /// The number the mark of the pane with the keys gives, for tests.
-    #[cfg(test)]
-    pub fn broadcast_focus_count_for_test(&self, cx: &gpui::App) -> Option<String> {
-        let group = self.broadcast_group_of(self.active?)?;
-        Some(self.broadcast_reach_number(group, cx))
-    }
-
-    /// What the paste dialog says about the panes a broadcast paste goes to, for tests.
-    #[cfg(test)]
-    pub fn broadcast_paste_receivers_for_test(&self, cx: &gpui::App) -> Option<String> {
-        let (id, pane) = self.paste_prompt(cx)?;
-        self.broadcast_paste_receivers(id, &pane, cx)
-    }
-
-    /// Closes a whole tab the way its menu does, for tests.
-    #[cfg(test)]
-    pub fn close_tab_for_test(&mut self, tab: TabId, cx: &mut Context<Self>) {
-        self.close_tab_by_id(tab, cx);
-    }
 }

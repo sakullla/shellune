@@ -177,11 +177,6 @@ impl ShelluneView {
             .map(|c| c.id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn transfers_center_scroll_for_test(&self) -> gpui::ScrollHandle {
-        self.transfer_inspection.center_scroll.clone()
-    }
-
     fn place_transfer_cursor(
         &mut self,
         scope: Scope,

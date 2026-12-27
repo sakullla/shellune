@@ -568,25 +568,11 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn ext_mcp_editor_for_test(&self) -> Option<&ExternalMcpEditor> {
-        self.ext_mcp.editor.as_ref()
-    }
-
-    #[cfg(test)]
     pub(crate) fn ext_mcp_status_for_test(
         &self,
         id: ExternalMcpServerId,
     ) -> Option<ExternalMcpServerStatus> {
         self.ext_mcp.runtime(id).map(|rt| rt.status.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ext_mcp_active_tool_names_for_test(&self) -> Vec<String> {
-        self.ext_mcp
-            .active_tool_routes()
-            .into_iter()
-            .map(|r| r.namespaced_name)
-            .collect()
     }
 }
 

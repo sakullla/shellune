@@ -499,18 +499,6 @@ impl ShelluneView {
             .collect()
     }
 
-    /// The note the notes panel or tool shows, for a test.
-    #[cfg(test)]
-    pub(crate) fn shown_note_for_test(&self) -> Option<NoteId> {
-        self.notes_panel.selected
-    }
-
-    /// The action of every toast on screen, oldest first, for a test.
-    #[cfg(test)]
-    pub(crate) fn toast_actions(&self) -> Vec<Option<ToastAction>> {
-        self.toasts.iter().map(|toast| toast.action).collect()
-    }
-
     /// Detail body of the most recently shown toast, for security tests asserting
     /// no secret was echoed into corner notifications.
     #[cfg(test)]

@@ -432,47 +432,6 @@ impl ShelluneView {
         cx.stop_propagation();
     }
 
-    /// The search, the marked candidate and how many candidates the open through-host
-    /// picker shows, for the tests.
-    #[cfg(test)]
-    pub(crate) fn forward_host_picker_for_test(&self, cx: &App) -> Option<(String, usize, usize)> {
-        let picker = self.forward_host_picker.as_ref()?;
-        Some((
-            picker.search.read(cx).text().to_owned(),
-            picker.highlight,
-            self.forward_host_candidates().len(),
-        ))
-    }
-
-    /// The host the tunnel form goes through, for the tests.
-    #[cfg(test)]
-    pub(crate) fn forward_editor_host_for_test(&self) -> Option<HostId> {
-        self.forwards.editor().and_then(|editor| editor.host)
-    }
-
-    /// Whether the through-host control holds the keyboard, for the tests.
-    #[cfg(test)]
-    pub(crate) fn forward_host_control_focused_for_test(&self, window: &Window) -> bool {
-        self.forward_host_focus.is_focused(window)
-    }
-
-    /// The current forward editor's `(label, listen_host, listen_port, target_host, target_port)`,
-    /// for tests verifying cross-module Monitor -> Forward Port prefilling (R10).
-    #[cfg(test)]
-    pub(crate) fn forward_editor_fields_for_test(
-        &self,
-        cx: &App,
-    ) -> Option<(String, String, String, String, String)> {
-        self.forwards.editor()?;
-        Some((
-            self.forward_label.read(cx).text().to_owned(),
-            self.forward_listen_host.read(cx).text().to_owned(),
-            self.forward_listen_port.read(cx).text().to_owned(),
-            self.forward_target_host.read(cx).text().to_owned(),
-            self.forward_target_port.read(cx).text().to_owned(),
-        ))
-    }
-
     /// The through-host control: the chosen host as a field that opens a searchable
     /// list, with the list under it while it is open (ADR-7).
     fn forward_host_control(&self, editor: &ForwardEditor, cx: &mut Context<Self>) -> gpui::Div {
@@ -1167,53 +1126,16 @@ impl ShelluneView {
             .map(|request| (request.rule.id(), request.action))
     }
 
-    /// The kind the open tunnel form has chosen, for a test.
-    #[cfg(test)]
-    pub fn forward_editor_kind_for_test(&self) -> Option<ForwardKind> {
-        self.forwards.editor().map(|editor| editor.kind)
-    }
-
     /// Saves the open forward form, for a test.
     #[cfg(test)]
     pub fn save_forward_for_test(&mut self, cx: &mut Context<Self>) {
         self.save_forward(cx);
     }
 
-    /// Sets the label field on the forward form, for a test.
-    #[cfg(test)]
-    pub fn set_forward_label_for_test(&mut self, label: &str, cx: &mut Context<Self>) {
-        self.forward_label
-            .update(cx, |field, cx| field.set_text(label, cx));
-    }
-
-    /// Sets the target fields on the forward form, for a test.
-    #[cfg(test)]
-    pub fn set_forward_target_for_test(&mut self, host: &str, port: &str, cx: &mut Context<Self>) {
-        self.forward_target_host
-            .update(cx, |field, cx| field.set_text(host, cx));
-        self.forward_target_port
-            .update(cx, |field, cx| field.set_text(port, cx));
-    }
-
-    /// Sets the forwards search box text, for a test.
-    #[cfg(test)]
-    pub fn set_forward_search_for_test(&mut self, query: &str, cx: &mut Context<Self>) {
-        self.forward_search
-            .update(cx, |field, cx| field.set_text(query, cx));
-        cx.notify();
-    }
-
     /// The current list-level action error on the forwards page, for a test.
     #[cfg(test)]
     pub fn forward_action_error_for_test(&self) -> Option<String> {
         self.forwards.action_error().map(str::to_owned)
-    }
-
-    /// Marks one saved rule as carrier-lost, for a test.
-    #[cfg(test)]
-    pub fn note_forward_carrier_lost_for_test(&mut self, id: ForwardId, cx: &mut Context<Self>) {
-        self.forwards.note_carrier_lost_for_test(id);
-        cx.notify();
     }
 
     /// Sets the `auto_start` toggle on the open forward form, for tests.
@@ -1256,12 +1178,6 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) {
         self.auto_start_forwards_for_session(session, host_id, cx);
-    }
-
-    /// Which hosts the forward dialog is listing, for a test.
-    #[cfg(test)]
-    pub fn forward_scope_for_test(&self) -> ForwardScope {
-        self.forwards.scope()
     }
 
     fn forward_question(

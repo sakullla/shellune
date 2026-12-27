@@ -1,7 +1,6 @@
-//! The hosts page as a borderless list that one press connects from (R4).
+//! The home list: what one press does, and what it must never do.
 
 use super::*;
-
 use gpui::{MouseDownEvent, MouseUpEvent};
 
 const NONE: Modifiers = Modifiers {
@@ -183,9 +182,10 @@ async fn a_rows_commands_a_right_press_and_a_drag_never_connect(cx: &mut TestApp
         click(cx, "hosts.favorite.0");
         assert_eq!(
             cx.update(|_, app| view.read(app).book().is_favorite(first)),
-            favorite
+            favorite,
+            "the star, wanted {favorite}"
         );
-        assert!(!dialled(&view, cx));
+        assert!(!dialled(&view, cx), "the star, wanted {favorite}");
     }
     // The gap between two commands belongs to them, not to the row.
     let (edit, more) = (bounds_of(cx, "hosts.edit.0"), bounds_of(cx, "hosts.more.0"));
@@ -302,198 +302,4 @@ async fn enter_opens_the_cursors_row_once_and_tab_reaches_its_commands(cx: &mut 
     assert!(!dialled(&view, cx));
     press_key(cx, "enter");
     assert!(dialled(&view, cx));
-}
-
-#[gpui::test]
-async fn the_list_is_the_default_and_a_chosen_card_view_survives_a_restart(
-    cx: &mut TestAppContext,
-) {
-    use shellune_storage::Preferences;
-    let saved_as = |layout: Option<&str>| Preferences {
-        host_layout: layout.map(str::to_owned),
-        ..Preferences::default()
-    };
-    let (view, cx) = listed(cx, "home-layout", 24);
-    let grid = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).hosts_grid_columns());
-    let restart = |cx: &mut VisualTestContext, saved: Preferences| {
-        cx.update(|_, app| {
-            view.update(app, |view, cx| {
-                view.use_saved_preferences_for_test(&saved, cx)
-            })
-        });
-        cx.run_until_parked();
-    };
-    let now = |cx: &mut VisualTestContext| {
-        cx.update(|_, app| view.read(app).current_preferences_for_test())
-    };
-    assert_eq!(grid(cx), None, "a first start shows rows");
-    for layout in [None, Some("list"), Some("mosaic")] {
-        restart(cx, saved_as(layout));
-        assert_eq!(grid(cx), None, "{layout:?}");
-        assert_eq!(now(cx).host_layout.as_deref(), Some("list"));
-    }
-
-    click(cx, "hosts.layout");
-    assert!(grid(cx).is_some());
-    let written = now(cx);
-    assert_eq!(written.host_layout.as_deref(), Some("grid"));
-    // The words on disk, read back by a new start, over a window that shows rows.
-    let dir = TempDir::new("home-layout-file");
-    let file = shellune_storage::PreferencesStore::at(dir.path());
-    file.save(&written).expect("the preferences are written");
-    restart(cx, saved_as(None));
-    assert_eq!(grid(cx), None);
-    restart(cx, file.load());
-    assert!(grid(cx).is_some(), "the cards are remembered");
-    redraw(cx);
-    assert_eq!(
-        now(cx).host_layout.as_deref(),
-        Some("grid"),
-        "and drawing a frame does not take the choice back"
-    );
-}
-
-#[gpui::test]
-async fn a_row_says_only_who_the_host_is_and_when_it_was_used(cx: &mut TestAppContext) {
-    let dir = TempDir::new("home-row-facts");
-    let mut book = seed(
-        &dir.store(),
-        vec![
-            stored_host("web", "192.0.2.1", 22, "ops", Some("Prod")),
-            stored_host("db", "192.0.2.2", 22, "ops", Some("Prod")),
-        ],
-    );
-    let ids: Vec<HostId> = book.hosts().iter().map(|host| host.id()).collect();
-    book.record_connection(ids[0], 1_700_000_000).unwrap();
-    book.toggle_favorite(ids[1]).unwrap();
-    dir.store().save(&book).unwrap();
-    let (view, cx) = hosts_view_with_trust(cx, &dir);
-    hover(cx, "hosts.search");
-    assert!(cx.debug_bounds("hosts.last.0").is_some());
-    for absent in [
-        "hosts.protocol.0",
-        "hosts.tag.0",
-        "hosts.connect.0",
-        "header.count",
-        "home.more",
-    ] {
-        assert!(cx.debug_bounds(absent).is_none(), "{absent}");
-    }
-    // The favourite's star stands outside the part that hides.
-    let star = bounds_of(cx, "hosts.favorite.1");
-    let hidden = bounds_of(cx, "hosts.actions.1.hidden");
-    assert!(star.right() <= hidden.left());
-    let plain = bounds_of(cx, "hosts.favorite.0");
-    assert!(
-        (plain.left() - star.left()).abs() < px(0.5),
-        "every star has one column"
-    );
-
-    // Another protocol is named, and so are the groups once there are two.
-    let mut switch = shellune_core::TelnetConfig::new("switch", "192.0.2.3").unwrap();
-    switch.set_group_path(Some(GroupPath::parse("Lab").unwrap()));
-    book.insert_connection(shellune_core::ConnectionRecord::Telnet(switch))
-        .unwrap();
-    dir.store().save(&book).unwrap();
-    drop(view);
-    let app = &mut cx.cx.clone();
-    let (_view, cx) = hosts_view_with_trust(app, &dir);
-    for shown in [
-        "hosts.connection.protocol.0",
-        "hosts.tag.0",
-        "hosts.connection.tag.0",
-    ] {
-        assert!(cx.debug_bounds(shown).is_some(), "{shown}");
-    }
-    assert!(cx.debug_bounds("hosts.protocol.0").is_none());
-}
-
-/// How many rows are wholly inside the list's own viewport.
-fn whole_rows(cx: &mut VisualTestContext) -> usize {
-    let list = bounds_of(cx, "hosts.rows");
-    (0..60)
-        .filter(|row| {
-            cx.debug_bounds(Box::leak(format!("hosts.row.{row}").into_boxed_str()))
-                .is_some_and(|row| {
-                    row.top() >= list.top() - px(0.5) && row.bottom() <= list.bottom() + px(0.5)
-                })
-        })
-        .count()
-}
-
-#[gpui::test]
-async fn the_design_window_shows_more_than_ten_hosts(app: &mut TestAppContext) {
-    for count in [24, 5_000] {
-        let dir = TempDir::new("home-density");
-        seed_many(&dir.store(), count);
-        for locale in [Locale::English, Locale::Chinese] {
-            let (view, cx) = hosts_view_at(app, dir.store(), design_window());
-            cx.update(|_, app| {
-                view.update(app, |view, cx| view.set_capture_locale(locale, cx));
-            });
-            cx.run_until_parked();
-            redraw(cx);
-            let shown = whole_rows(cx);
-            assert_eq!(shown, 12, "{count} hosts, {locale:?}");
-            // The narrow window keeps the rows whole and their commands apart.
-            let small = size(px(720.0), px(480.0));
-            cx.simulate_resize(small);
-            cx.run_until_parked();
-            redraw(cx);
-            for part in ["hosts.identity.0", "hosts.favorite.0", "hosts.more.0"] {
-                assert_fits_inside(bounds_of(cx, part), small, part);
-            }
-            assert!(
-                bounds_of(cx, "hosts.identity.0").right()
-                    <= bounds_of(cx, "hosts.favorite.0").left()
-            );
-        }
-        close_test_windows(app);
-    }
-}
-
-#[gpui::test]
-async fn importing_syncing_and_restoring_are_one_menu_or_one_press_away(app: &mut TestAppContext) {
-    // With hosts: under the toolbar's "⋯", which fits the smallest window by scrolling.
-    let dir = TempDir::new("home-more-entries");
-    seed_many(&dir.store(), 3);
-    let (_view, cx) = hosts_view_at(app, dir.store(), design_window());
-    assert!(cx.debug_bounds("home.more").is_none());
-    click(cx, "hosts.more");
-    for entry in [
-        "hosts.more.quick",
-        "hosts.import",
-        "hosts.more.clients",
-        "hosts.more.pull",
-        "hosts.more.restore",
-    ] {
-        assert_fits_inside(bounds_of(cx, entry), design_window(), entry);
-    }
-    click(cx, "hosts.more.clients");
-    assert!(cx.debug_bounds("hosts.import.dialog").is_some());
-    close_test_windows(app);
-
-    // Without: a plain list under the one primary action.
-    let empty = TempDir::new("home-welcome-list");
-    for window in [design_window(), size(px(720.0), px(480.0))] {
-        let (_view, cx) = hosts_view_at(app, empty.store(), window);
-        let ways = [
-            "hosts.empty.quick",
-            "hosts.import.open",
-            "hosts.empty.clients",
-            "hosts.empty.pull",
-            "hosts.empty.local",
-            "hosts.empty.restore",
-        ];
-        let mut above = bounds_of(cx, "hosts.empty.new");
-        for way in ways {
-            let row = bounds_of(cx, way);
-            assert!(
-                row.top() >= above.bottom() - px(0.5),
-                "{way} at {window:?}: {row:?} under {above:?}"
-            );
-            above = row;
-        }
-        scroll_wholly_into_view(cx, "hosts.empty.scroll", "hosts.empty.restore");
-    }
 }

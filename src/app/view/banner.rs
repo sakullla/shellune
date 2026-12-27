@@ -1009,13 +1009,6 @@ impl ShelluneView {
     pub fn keeps_reconnect_screen_for_test(&self, id: SessionId) -> bool {
         self.reconnect_screens.contains_key(&id)
     }
-
-    /// Forgets the kept last screen of session `id`, for a test about the card of a
-    /// session that has nothing to show.
-    #[cfg(test)]
-    pub fn forget_reconnect_screen_for_test(&mut self, id: SessionId) {
-        self.forget_reconnect_screen(id);
-    }
 }
 
 /// The frame of a banner over a terminal (ADR-8): a calm strip on the raised surface

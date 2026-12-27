@@ -321,12 +321,6 @@ impl ShelluneView {
         }
     }
 
-    /// The follow switch's tooltip, for a test (R15).
-    #[cfg(test)]
-    pub fn files_follow_tooltip_for_test(&self, id: SessionId) -> String {
-        self.files_follow_tooltip(id)
-    }
-
     fn files_panel(
         &self,
         id: SessionId,

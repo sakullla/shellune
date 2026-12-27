@@ -3442,71 +3442,11 @@ impl ShelluneView {
 // ---------------------------------------------------------------------------
 
 impl ShelluneView {
-    /// How many sync jobs ended, whether one runs, and the reason of the last failure.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_progress_for_test(&self) -> (usize, bool, Option<String>) {
-        (
-            self.sync.finished,
-            self.sync_slot_busy()
-                || self.sync.queued.is_some()
-                || self.sync.waiting_backup.is_some(),
-            self.sync.failure.clone(),
-        )
-    }
-
     /// Whether the conflict question is on screen.
     #[cfg(test)]
     #[must_use]
     pub fn sync_conflict_open_for_test(&self) -> bool {
         self.sync_dialog_open()
-    }
-
-    /// Sets the sync form fields directly in window tests.
-    #[cfg(test)]
-    pub fn set_sync_form_for_test(
-        &mut self,
-        url: &str,
-        username: &str,
-        password: &str,
-        passphrase: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.sync.network = false;
-        self.sync
-            .url
-            .update(cx, |f, cx| f.set_text(url.to_owned(), cx));
-        self.sync
-            .username
-            .update(cx, |f, cx| f.set_text(username.to_owned(), cx));
-        self.sync
-            .password
-            .update(cx, |f, cx| f.set_text(password.to_owned(), cx));
-        self.sync
-            .passphrase
-            .update(cx, |f, cx| f.set_text(passphrase.to_owned(), cx));
-        cx.notify();
-    }
-
-    /// Whether saving the sync settings will pull, as the first start asked (R4).
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_pull_after_save_for_test(&self) -> bool {
-        self.sync.pull_after_save
-    }
-
-    /// The current inline form problem on the sync settings page, if any.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_form_problem_for_test(&self) -> Option<String> {
-        self.sync.form_problem.clone()
-    }
-
-    /// The currently saved sync configuration, if any.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_config_for_test(&self) -> Option<SyncConfig> {
-        self.sync.config.clone()
     }
 
     /// Stops the next finished job before the window takes it in: what it wrote is on
@@ -3539,54 +3479,11 @@ impl ShelluneView {
         self.data_writes_held()
     }
 
-    /// Whether any held writes (including Runbook notes and AI providers) are pending.
-    #[cfg(test)]
-    #[must_use]
-    pub fn held_writes_pending_for_test(&self) -> bool {
-        self.held_writes_pending()
-    }
-
-    /// Holds data writes directly so tests can verify held-write accounting.
-    #[cfg(test)]
-    pub fn hold_data_writes_for_test(&mut self) {
-        self.hold_data_writes();
-    }
-
-    /// Localized label `document_name` assigns to a rebase/sync document kind.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_document_name_for_test(&self, raw: &str) -> &'static str {
-        document_name(raw, copy::sync_for(self.workspace.locale()))
-    }
-
     /// Whether a close or quit waits for held saves to be written.
     #[cfg(test)]
     #[must_use]
     pub fn exit_waiting_for_test(&self) -> bool {
         self.exit_after_held_writes.is_some()
-    }
-
-    /// Checks the cloud as "resolve conflict" would without one: a sync in either
-    /// direction, started by a person.
-    #[cfg(test)]
-    pub fn check_sync_for_test(&mut self, cx: &mut Context<Self>) {
-        self.request_sync(SyncJob::Check, cx);
-    }
-
-    /// Opens the conflict question with a fixed report; nothing is resolved.
-    #[cfg(test)]
-    pub fn open_sync_conflict_for_test(&mut self, cx: &mut Context<Self>) {
-        self.sync.conflict = Some(ConflictReport {
-            first_sync: false,
-            remote_platform: "linux".to_owned(),
-            remote_app_version: env!("CARGO_PKG_VERSION").to_owned(),
-            remote_created_unix: 1_794_816_000,
-            vault: Vec::new(),
-            document: Vec::new(),
-            per_record: false,
-        });
-        self.sync.dialog = true;
-        cx.notify();
     }
 
     /// Opens the vault half of a conflict with one record and one trust
@@ -3650,78 +3547,6 @@ impl ShelluneView {
         cx.notify();
     }
 
-    /// Opens a conflict whose data part names two places both sides changed,
-    /// answerable one by one, as a sync with a base reports it.
-    #[cfg(test)]
-    pub fn open_sync_record_conflict_for_test(&mut self, cx: &mut Context<Self>) {
-        use shellune_storage::{ConflictSection, DocumentConflict};
-        let report = ConflictReport {
-            first_sync: false,
-            remote_platform: "windows".to_owned(),
-            remote_app_version: env!("CARGO_PKG_VERSION").to_owned(),
-            remote_created_unix: 1_794_816_000,
-            vault: Vec::new(),
-            document: vec![
-                DocumentConflict {
-                    key: "shared/hosts/hosts/[a]/address".to_owned(),
-                    section: ConflictSection::Host,
-                    record: Some("web".to_owned()),
-                    field: "address".to_owned(),
-                    local: Some("10.0.0.3".to_owned()),
-                    remote: Some("10.0.0.2".to_owned()),
-                },
-                DocumentConflict {
-                    key: "shared/hosts/hosts/[b]".to_owned(),
-                    section: ConflictSection::Host,
-                    record: Some("db".to_owned()),
-                    field: String::new(),
-                    local: None,
-                    remote: Some("{…}".to_owned()),
-                },
-            ],
-            per_record: true,
-        };
-        self.sync.vault_choices = Vec::new();
-        self.sync.document_choices = document_choices_of(&report);
-        self.sync.conflict = Some(report);
-        self.sync.dialog = true;
-        cx.notify();
-    }
-
-    /// The answers chosen so far for the data part of the open conflict.
-    #[cfg(test)]
-    pub fn sync_document_choices_for_test(
-        &self,
-    ) -> Vec<(String, Option<shellune_storage::MergeSide>)> {
-        self.sync.document_choices.clone()
-    }
-
-    /// Whether an automatic sync is waiting for the vault to be unlocked.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_deferred_for_test(&self) -> bool {
-        self.sync.deferred_locked
-    }
-
-    /// What the connection test said: `None` before or while it runs, then whether it
-    /// passed and its sentence.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_test_for_test(&self) -> Option<(bool, String)> {
-        match &self.sync.test {
-            TestStatus::Idle | TestStatus::Running => None,
-            TestStatus::Passed => Some((true, self.sync_strings().test_ok.to_owned())),
-            TestStatus::Failed(reason) => Some((false, reason.clone())),
-        }
-    }
-
-    /// The status sentence and the form's refusal.
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_status_for_test(&self) -> (String, Option<String>) {
-        (self.sync_status_text().0, self.sync.form_problem.clone())
-    }
-
     /// Whether the top bar draws the sync marker, and which one.
     #[cfg(test)]
     #[must_use]
@@ -3738,13 +3563,6 @@ impl ShelluneView {
         } else {
             None
         }
-    }
-
-    /// Whether sync is paused at data a newer build wrote, for tests (R7).
-    #[cfg(test)]
-    #[must_use]
-    pub fn sync_paused_for_test(&self) -> bool {
-        self.sync.paused.is_some()
     }
 
     /// Opens the sync category, for a capture. The capture window is offline: the page

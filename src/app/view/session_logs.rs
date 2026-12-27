@@ -161,13 +161,6 @@ impl LogContent {
             }
         }
     }
-
-    /// Joined text snapshot for unit/UI tests (capped to keep multi-MB tests fast).
-    #[cfg(test)]
-    fn joined_preview_for_test(&self) -> String {
-        let count = self.line_count().min(256);
-        self.read_range(0..count).unwrap_or_default().join("\n")
-    }
 }
 
 fn append_decoded_lines(chunk: &str, current: &mut String, out: &mut Vec<String>) {
@@ -216,8 +209,6 @@ struct Preview {
     content: Result<Rc<LogContent>, String>,
     read_error: Option<String>,
     viewer_scroll: gpui::UniformListScrollHandle,
-    #[cfg(test)]
-    cached_test_text: Option<String>,
 }
 
 fn check_file(path: &Path) -> std::io::Result<()> {
@@ -345,16 +336,12 @@ impl LogBrowser {
         let content = LogContent::open(&entry.path)
             .map(Rc::new)
             .map_err(|error| error.to_string());
-        #[cfg(test)]
-        let cached_test_text = content.as_ref().ok().map(|c| c.joined_preview_for_test());
         self.page = Page::Preview(Box::new(Preview {
             entry,
             stamp,
             content,
             read_error: None,
             viewer_scroll: gpui::UniformListScrollHandle::new(),
-            #[cfg(test)]
-            cached_test_text,
         }));
         self.scroll.set_offset(Default::default());
         self.button = None;
@@ -651,110 +638,6 @@ impl ShelluneView {
         self.restore_focus_pending = false;
         self.field_focus_pending = Some(search_focus);
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_preview_unavailable_for_test(&self) -> bool {
-        self.log_browser.as_ref().is_some_and(|browser| {
-            matches!(&browser.page, Page::Preview(p) if p.content.is_err())
-                && !browser
-                    .actions()
-                    .iter()
-                    .any(|a| matches!(a, Action::Find | Action::Open | Action::Reveal))
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_highlight_starts_at_top_for_test(&self, expected: &str) -> bool {
-        matches!(self.log_browser.as_ref().and_then(|b|b.find.as_ref()).and_then(|f|f.result.as_ref()),
-            Some(Ok(Some(hit))) if hit.highlight.start == 0 && &hit.text[hit.highlight.clone()] == expected)
-    }
-
-    /// Keep the completion queued until both transitions have run in one update.
-    #[cfg(test)]
-    pub(crate) fn switch_during_log_search_for_test(&mut self, cx: &mut Context<Self>) {
-        self.preview_session_log(0, cx);
-        self.session_log_action(Action::Find, cx);
-        self.log_browser
-            .as_mut()
-            .unwrap()
-            .find
-            .as_mut()
-            .unwrap()
-            .query = "error".into();
-        self.find_in_log(0, cx);
-        self.session_log_action(Action::Back, cx);
-        self.preview_session_log(1, cx);
-        self.session_log_action(Action::Find, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_search_is_empty_for_test(&self) -> bool {
-        self.log_browser
-            .as_ref()
-            .and_then(|b| b.find.as_ref())
-            .is_some_and(|f| f.result.is_none() && f.query.is_empty())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_match_for_test(&self) -> Option<(usize, usize, u64)> {
-        let find = self.log_browser.as_ref()?.find.as_ref()?;
-        let hit = find.result.as_ref()?.as_ref().ok()?.as_ref()?;
-        Some((hit.index, hit.total, hit.page))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_line_count_for_test(&self) -> Option<usize> {
-        let browser = self.log_browser.as_ref()?;
-        let Page::Preview(preview) = &browser.page else {
-            return None;
-        };
-        preview.content.as_ref().ok().map(|c| c.line_count())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_viewer_scroll_y_for_test(&self) -> Option<f32> {
-        let browser = self.log_browser.as_ref()?;
-        let Page::Preview(preview) = &browser.page else {
-            return None;
-        };
-        let y = preview.viewer_scroll.0.borrow().base_handle.offset().y;
-        Some(f32::from(y))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_read_error_for_test(&self) -> Option<&str> {
-        let browser = self.log_browser.as_ref()?;
-        let Page::Preview(preview) = &browser.page else {
-            return None;
-        };
-        preview
-            .content
-            .as_ref()
-            .err()
-            .or(preview.read_error.as_ref())
-            .map(String::as_str)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn log_find_open_for_test(&self) -> bool {
-        self.log_browser
-            .as_ref()
-            .is_some_and(|browser| browser.find.is_some())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn session_logs_for_test(&self) -> Option<(usize, Option<&str>)> {
-        let browser = self.log_browser.as_ref()?;
-        let text = if let Page::Preview(preview) = &browser.page {
-            Some(match &preview.content {
-                Ok(_) => preview.cached_test_text.as_deref().unwrap_or(""),
-                Err(err) => err.as_str(),
-            })
-        } else {
-            None
-        };
-        Some((browser.filtered().count(), text))
     }
 
     /// Layered Escape handler invoked by `dismiss_window_overlay` below floating menus,

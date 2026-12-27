@@ -2023,13 +2023,6 @@ impl HostsPanel {
         self.draft.as_mut()
     }
 
-    /// Whether a form is open.
-    #[cfg(test)]
-    #[must_use]
-    pub fn is_editing(&self) -> bool {
-        self.draft.is_some()
-    }
-
     /// Opens an empty form for a new host.
     /// Re-reads the numbers a form that inherits would be dialled with (R20).
     ///
@@ -2317,12 +2310,6 @@ impl HostsPanel {
     #[must_use]
     pub fn scope(&self) -> SelectionScope {
         self.scope
-    }
-
-    /// Chooses what a selection means: the current result, or every saved host.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn set_scope(&mut self, scope: SelectionScope) {
-        self.scope = scope;
     }
 
     /// The hosts the user picked.
@@ -6675,10 +6662,7 @@ Host a3
                 .copied()
                 .filter(|name| ["web", "idle"].contains(name))
                 .collect();
-            let reached = named(
-                list.ssh_ids_in_scope(SelectionScope::CurrentResults)
-                    .as_ref(),
-            );
+            let reached = named(list.ssh_ids_in_scope(SelectionScope::CurrentResults));
             if reached != ssh {
                 failures.push(format!(
                     "{case}: a command reaches {reached:?}, expected {ssh:?}"

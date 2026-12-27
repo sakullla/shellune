@@ -195,12 +195,6 @@ impl Destination {
             .unwrap_or(0)
     }
 
-    /// Whether this destination is one of [`Destination::PAGES`].
-    #[cfg(test)]
-    pub fn is_page(self) -> bool {
-        Self::PAGES.contains(&self)
-    }
-
     /// Destination name in the current language.
     pub fn label(self, strings: &Strings) -> &'static str {
         match self {

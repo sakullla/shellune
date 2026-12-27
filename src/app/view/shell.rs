@@ -1398,25 +1398,6 @@ impl ShelluneView {
         controls[first..].to_vec()
     }
 
-    /// The selectors of the bar controls of session `id` that its bar had no room for,
-    /// for a test.
-    #[cfg(test)]
-    pub fn session_bar_hidden_for_test(&self, id: SessionId, cx: &App) -> Vec<&'static str> {
-        self.session_bar_hidden(id, cx)
-            .into_iter()
-            .map(|control| match control {
-                BarControl::Reconnect => "session.reconnect",
-                BarControl::SaveHost => "session.save_host",
-                BarControl::Close => "session.close",
-                BarControl::Files => "session.files",
-                BarControl::Ai => "session.sidebar.ai",
-                BarControl::Notes => "session.sidebar.notes",
-                BarControl::Monitor => "session.monitor",
-                BarControl::Drawer => "workbench.drawer.toggle",
-            })
-            .collect()
-    }
-
     /// The session bar on its own, for when no terminal is on screen to carry it: the
     /// file view, or a session that has no terminal (yet).
     pub(super) fn standalone_session_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -1754,12 +1735,6 @@ impl ShelluneView {
         }))
     }
 
-    /// Whether the top row draws its compact form, for a test.
-    #[cfg(test)]
-    pub fn header_compact_for_test(&self) -> bool {
-        self.header_compact()
-    }
-
     /// The narrowest a session tab becomes in the row as it is drawn now (R2).
     pub(super) fn tab_min_width(&self, title: Pixels) -> Pixels {
         if self.header_compact() {
@@ -1782,12 +1757,6 @@ impl ShelluneView {
                 .tab_min_width()
                 .max(fixed + title.min(metrics.name_min_width()))
         }
-    }
-
-    /// The narrowest a session tab becomes in the row as it is drawn now, for a test.
-    #[cfg(test)]
-    pub fn tab_min_width_for_test(&self) -> Pixels {
-        self.tab_min_width(px(0.0))
     }
 
     /// A square icon button of the top bar.
@@ -3221,12 +3190,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn tool_for_test(&self) -> Option<Tool> {
         self.tool
-    }
-
-    /// Whether the inline connection form is currently rendered in the active tab, for a test.
-    #[cfg(test)]
-    pub fn connection_inline_for_test(&self) -> bool {
-        self.connection_inline()
     }
 }
 
@@ -5077,28 +5040,6 @@ impl ShelluneView {
         )
     }
 
-    /// Draws `source` through the shared Markdown renderer, for a test.
-    #[cfg(test)]
-    pub(crate) fn show_markdown_probe_for_test(&mut self, source: &str, cx: &mut Context<Self>) {
-        LABELED_MARKDOWN_PROBE.with(|probe| probe.set(None));
-        self.markdown_probe = Some(source.to_owned());
-        cx.notify();
-    }
-
-    /// Draws `source` through the shared Markdown renderer `width` wide, with the
-    /// labelled code toolbar of an AI reply, for a test.
-    #[cfg(test)]
-    pub(crate) fn show_labeled_markdown_probe_for_test(
-        &mut self,
-        source: &str,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) {
-        LABELED_MARKDOWN_PROBE.with(|probe| probe.set(Some(width)));
-        self.markdown_probe = Some(source.to_owned());
-        cx.notify();
-    }
-
     /// The Markdown probe is not drawn outside the tests.
     #[cfg(not(test))]
     pub(super) fn markdown_probe(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -5109,16 +5050,6 @@ impl ShelluneView {
     #[cfg(not(test))]
     pub(super) fn picker_probe(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
         None
-    }
-
-    /// Draws the probe picker over `count` choices, for a test.
-    #[cfg(test)]
-    pub(crate) fn show_picker_probe_for_test(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.picker_probe = Some(PickerProbe {
-            count,
-            picked: Vec::new(),
-        });
-        cx.notify();
     }
 
     /// Whether any picker is open, for a test.
@@ -5134,14 +5065,6 @@ impl ShelluneView {
         self.open_picker
             .as_ref()
             .map(|picker| picker.drawn_rows.borrow().clone())
-    }
-
-    /// What is typed in the open picker's search, for a test.
-    #[cfg(test)]
-    pub(crate) fn picker_query_for_test(&self, cx: &App) -> Option<String> {
-        self.open_picker
-            .as_ref()
-            .map(|picker| picker.query.read(cx).text().to_owned())
     }
 }
 

@@ -77,18 +77,6 @@ impl Row {
             strings.trust_from_this_mac
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn test_values(&self) -> (String, u16, String, String, bool) {
-        let (host, port, algorithm) = self.address.clone();
-        (
-            host,
-            port,
-            algorithm,
-            self.entry.fingerprint().to_owned(),
-            self.from_vault,
-        )
-    }
 }
 
 fn index(local: &HostTrust, vault: Option<&HostTrust>) -> Rows {
@@ -233,18 +221,7 @@ pub(crate) struct Review(Arc<[Arc<Row>]>);
 
 #[cfg(test)]
 impl ShelluneView {
-    pub(crate) fn trust_search_for_test(&self) -> Entity<TextField> {
-        self.security.trust_search.clone()
-    }
-
     pub(crate) fn trust_selection_for_test(&self) -> usize {
         self.security.trust.selected.len()
-    }
-
-    pub(crate) fn trust_review_size_for_test(&self) -> Option<usize> {
-        match &self.security.dialog {
-            Some(SecurityDialog::DeleteTrust { review, .. }) => Some(review.0.len()),
-            _ => None,
-        }
     }
 }

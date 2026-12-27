@@ -31,7 +31,6 @@ locale_table! {
         history_once: "Ran once", "执行 1 次";
         history_empty: "No commands recorded yet. Commands run in terminals, AI, or MCP appear here.", "暂无命令历史。在终端、AI 或 MCP 中执行过的命令会自动记录在此。";
         history_no_match: "No commands match the current filter.", "没有匹配当前筛选条件的命令。";
-        history_run: "Run", "执行";
         history_delete: "Delete from history", "从历史中删除";
         history_clear_ask: "Clear history…", "清空历史…";
         history_insert: "Insert", "填入";
@@ -159,7 +158,6 @@ locale_table! {
 
         // Host multi-tags & safe ssh quick connect (R6)
         host_tags_label: "Tags", "标签";
-        host_tags_placeholder: "Comma-separated tags, e.g. prod, web, cn", "逗号分隔标签，如 prod, web, cn";
         host_tags_hint: "Up to 16 tags, 32 characters each.", "最多 16 个标签，单个不超过 32 个字符。";
         host_filter_all_tags: "All tags", "全部标签";
         host_filter_tag_prefix: "Tag", "标签";

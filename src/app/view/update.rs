@@ -1305,34 +1305,6 @@ impl ShelluneView {
         }
     }
 
-    /// Why the release on offer is only on its page.
-    #[cfg(test)]
-    #[must_use]
-    pub fn update_unavailable_for_test(&self) -> Option<String> {
-        match &self.update.stage {
-            UpdateStage::Available(release) => release
-                .unavailable
-                .map(|reason| unavailable_text(reason, self.update_strings())),
-            _ => None,
-        }
-    }
-
-    /// The question's lines, when it is on screen.
-    #[cfg(test)]
-    #[must_use]
-    pub fn update_confirm_for_test(&self) -> Option<Vec<String>> {
-        self.update
-            .confirm
-            .map(|_| self.active_work().lines(self.update_strings()))
-    }
-
-    /// Whether an update waits for held saves.
-    #[cfg(test)]
-    #[must_use]
-    pub fn update_waiting_for_test(&self) -> bool {
-        self.update.waiting.is_some()
-    }
-
     /// Opens the update card with a fixed release on offer, for a capture: nothing is
     /// sent, and nothing can be downloaded.
     #[cfg(feature = "ui-capture")]

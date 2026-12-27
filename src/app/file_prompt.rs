@@ -103,11 +103,4 @@ impl ScriptedPrompts {
             .map(|(request, _)| *request)
             .collect()
     }
-
-    /// Answers the oldest request; returns what it asked for.
-    pub fn answer(&self, paths: Option<Vec<PathBuf>>) -> Option<PathRequest> {
-        let (request, sender) = self.0.borrow_mut().pop_front()?;
-        let _ = sender.send(paths);
-        Some(request)
-    }
 }

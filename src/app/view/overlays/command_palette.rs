@@ -29,17 +29,6 @@ impl ShelluneView {
         self.palette.as_ref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn palette_selection_bounds(&self) -> Option<gpui::Bounds<Pixels>> {
-        let (_, query) = palette::parse_query(&self.palette_query);
-        let index = rows(&self.palette_matches.entries, !query.trim().is_empty())
-            .iter()
-            .position(|row| *row == Row::Item(self.palette_selected))?;
-        let mut bounds = self.palette_scroll.bounds_for_item(index)?;
-        bounds.origin += self.palette_scroll.offset();
-        Some(bounds)
-    }
-
     pub(in crate::app::view) fn palette_overlay(
         &self,
         window: &Window,

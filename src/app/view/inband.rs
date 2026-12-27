@@ -209,12 +209,6 @@ impl ShelluneView {
         true
     }
 
-    /// The folders remembered for in-band transfers, for the tests.
-    #[cfg(test)]
-    pub(crate) fn inband_dirs_for_test(&self) -> InbandDirs {
-        self.inband_dirs.clone()
-    }
-
     /// Remembers the folder downloads are offered to go to, as a previous transfer
     /// would have.
     #[cfg(test)]

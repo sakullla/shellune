@@ -163,8 +163,6 @@ pub struct Strings {
     pub next_step: &'static str,
     /// Primary action on the hosts destination.
     pub primary_hosts: &'static str,
-    /// Feedback after an unavailable action was requested.
-    pub unavailable_notice: &'static str,
     /// Suffix for a count of hosts.
     pub count_hosts: &'static str,
     /// Suffix for a count of exactly one host.
@@ -1468,7 +1466,6 @@ pub static ENGLISH: Strings = Strings {
     recovery_choose_shell: "Choose a shell",
     next_step: "Next step",
     primary_hosts: "New host",
-    unavailable_notice: "This action is not available in this build, so nothing was started.",
     count_hosts: "hosts",
     count_host_one: "host",
     local_shell_fallback: "System shell",
@@ -2139,7 +2136,6 @@ pub static CHINESE: Strings = Strings {
     recovery_choose_shell: "选择 Shell",
     next_step: "下一步",
     primary_hosts: "新建主机",
-    unavailable_notice: "当前版本没有实现这个操作，因此没有启动任何任务。",
     count_hosts: "台主机",
     count_host_one: "台主机",
     local_shell_fallback: "系统 Shell",
@@ -11621,6 +11617,19 @@ mod ux_tests {
             tool_policy_ux::tool_policy_for,
             workbench_ux::workbench_ux_for,
         );
+        // Some of its words are the same in both languages, such as "AI".
+        let terminal = terminal_ops_ux::terminal_ops_ux_for;
+        for (en, zh) in terminal(Locale::English)
+            .all()
+            .into_iter()
+            .zip(terminal(Locale::Chinese).all())
+        {
+            assert!(
+                !en.trim().is_empty() && !zh.trim().is_empty(),
+                "{en:?} / {zh:?}"
+            );
+            assert_eq!(placeholders(en), placeholders(zh), "{en} / {zh}");
+        }
         for zh in shared_for(Locale::Chinese).all() {
             assert!(
                 zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),

@@ -2,11 +2,6 @@
 use super::*;
 
 impl ShelluneView {
-    #[cfg(test)]
-    pub(crate) fn ai_provider_editor_for_test(&self) -> &AiProviderEditor {
-        self.ai_provider_editor.as_ref().expect("provider editor")
-    }
-
     pub(super) fn ai_seed_approval_stream(&mut self, session_id: SessionId) -> String {
         let conv_id = self.ai_conversation_id();
         let scope = self.ai_scope_key();

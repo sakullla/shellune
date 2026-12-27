@@ -9787,46 +9787,6 @@ impl ShelluneView {
         Ok(id)
     }
 
-    /// Types `text` into the notes search field, as a person would.
-    #[cfg(test)]
-    pub(crate) fn notes_search_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.ensure_notes_search_field(cx);
-        if let Some(field) = self.notes_panel.search.clone() {
-            field.update(cx, |field, cx| field.set_text(text.to_owned(), cx));
-        }
-    }
-
-    /// The text in the notes search field, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_search_text_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.notes_panel
-            .search
-            .as_ref()
-            .map(|field| field.read(cx).text().to_owned())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notes_select_for_test(&mut self, id: NoteId, cx: &mut Context<Self>) {
-        self.notes_panel.selected = Some(id);
-        // In the side panel's single column, choosing a note opens its page.
-        if self.notes_side_panel_drawn() {
-            self.notes_panel.side_detail = Some(id);
-        }
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn note_is_dangling_for_test(&self, id: NoteId) -> bool {
-        self.notes
-            .get(id)
-            .is_some_and(|note| self.note_is_dangling(note))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_notes_editor_for_test(&mut self, cx: &mut Context<Self>) {
-        self.open_new_note_tool(cx);
-    }
-
     /// Whether the notes side panel is drawn beside a terminal now, for a test.
     #[cfg(test)]
     pub(crate) fn notes_editor_saved_for_test(&self, cx: &App) -> Option<bool> {
@@ -9834,46 +9794,9 @@ impl ShelluneView {
         Some(self.notes_editor_saved(editor, cx))
     }
 
-    /// Whether the side panel's filters are put on show, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_filters_open_for_test(&self) -> bool {
-        self.notes_filters_open
-    }
-
-    /// How often the import has asked for files, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_import_prompts_for_test(&self) -> usize {
-        IMPORT_PROMPTS.with(Cell::get)
-    }
-
-    /// Why the notes could not be read, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_read_problem_for_test(&self) -> Option<&str> {
-        self.notes.read_problem()
-    }
-
     #[cfg(test)]
     pub(crate) fn notes_side_panel_drawn_for_test(&self) -> bool {
         self.notes_side_panel_drawn()
-    }
-
-    /// Whether the session's notes side panel is open, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_side_panel_open_for_test(&self) -> bool {
-        self.right_dock
-            .contains(crate::app::workbench::DockTool::Notes)
-    }
-
-    /// The scope the notes list is narrowed to, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_scope_filter_for_test(&self) -> NotesFilter {
-        self.notes_panel.scope_filter.clone()
-    }
-
-    /// Whether the note editor is open, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_open_for_test(&self) -> bool {
-        self.notes_panel.editor.is_some()
     }
 
     /// Opens the notes dialog over the page, for a test.
@@ -9927,24 +9850,6 @@ impl ShelluneView {
         }
     }
 
-    /// The editor body's scroll offset, how far it scrolls, and its viewport, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_body_scroll_for_test(
-        &self,
-        cx: &gpui::App,
-    ) -> Option<(Pixels, Pixels, gpui::Bounds<Pixels>)> {
-        self.notes_panel
-            .editor
-            .as_ref()
-            .map(|editor| editor.body.read(cx).scroll_for_test())
-    }
-
-    /// Whether the editor asks which version of its note to keep, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_asks_overwrite_for_test(&self) -> bool {
-        self.notes_question() == Some(NoteQuestion::Overwrite)
-    }
-
     /// Which of the editor's title, tags and body has the keyboard, for a test.
     #[cfg(test)]
     pub(crate) fn notes_editor_focused_field_for_test(
@@ -9962,12 +9867,6 @@ impl ShelluneView {
         .position(|focus| focus.is_focused(window))
     }
 
-    /// What holds the keyboard for the draft's preview, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_preview_focus_for_test(&self) -> &gpui::FocusHandle {
-        &self.notes_preview_focus
-    }
-
     /// Gives the keyboard to the editor's body, for a test.
     #[cfg(test)]
     pub(crate) fn focus_notes_editor_body_for_test(
@@ -9980,209 +9879,10 @@ impl ShelluneView {
         }
     }
 
-    /// Gives the keyboard to the editor's title field, for a test.
-    #[cfg(test)]
-    pub(crate) fn focus_notes_editor_title_for_test(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(editor) = self.notes_panel.editor.as_ref() {
-            window.focus(editor.title.read(cx).focus_handle());
-        }
-    }
-
-    /// The open note editor's current `(title, tags, body)`, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_values_for_test(
-        &self,
-        cx: &gpui::App,
-    ) -> Option<(String, String, String)> {
-        let editor = self.notes_panel.editor.as_ref()?;
-        Some((
-            editor.title.read(cx).text().to_owned(),
-            format_tags_input(&editor.effective_tags(cx)),
-            editor.body.read(cx).text().to_owned(),
-        ))
-    }
-
-    /// The open note editor's committed tag chips, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_tag_chips_for_test(&self) -> Option<Vec<String>> {
-        self.notes_panel
-            .editor
-            .as_ref()
-            .map(|editor| editor.tag_chips.clone())
-    }
-
-    /// Sets the editor's title text, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_set_editor_title_for_test(&self, text: &str, cx: &mut Context<Self>) {
-        if let Some(editor) = self.notes_panel.editor.as_ref() {
-            editor
-                .title
-                .update(cx, |field, cx| field.set_text(text.to_owned(), cx));
-        }
-    }
-
-    /// Sets the editor's tag input text, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_set_editor_tags_input_for_test(&self, text: &str, cx: &mut Context<Self>) {
-        if let Some(editor) = self.notes_panel.editor.as_ref() {
-            editor
-                .tags
-                .update(cx, |field, cx| field.set_text(text.to_owned(), cx));
-        }
-    }
-
-    /// Focuses the editor's tag input field, for a test.
-    #[cfg(test)]
-    pub(crate) fn focus_notes_editor_tags_for_test(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(editor) = self.notes_panel.editor.as_ref() {
-            window.focus(editor.tags.read(cx).focus_handle());
-        }
-    }
-
-    /// Whether the editor's body is currently in monospace mode, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_monospace_for_test(&self, cx: &gpui::App) -> Option<bool> {
-        self.notes_panel
-            .editor
-            .as_ref()
-            .map(|editor| editor.monospace && editor.body.read(cx).monospace())
-    }
-
-    /// Active editor mode, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_mode_for_test(&self) -> Option<NoteEditorMode> {
-        self.notes_panel.editor.as_ref().map(|editor| editor.mode)
-    }
-
-    /// Field-level invalid flags `(title_invalid, tags_invalid, body_invalid)` on the open editor.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_invalid_fields_for_test(
-        &self,
-        cx: &gpui::App,
-    ) -> Option<(bool, bool, bool)> {
-        let editor = self.notes_panel.editor.as_ref()?;
-        Some((
-            editor.title_problem.is_some(),
-            editor.tags_problem.is_some(),
-            editor.body_problem.is_some() && editor.body.read(cx).invalid(),
-        ))
-    }
-
-    /// Active tag filter in the notes panel, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_tag_filter_for_test(&self) -> Option<String> {
-        self.notes_panel.tag_filter.clone()
-    }
-
-    /// Active sort order in the notes panel, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_sort_for_test(&self) -> NotesSort {
-        self.notes_panel.sort
-    }
-
-    /// Ordered visible note IDs in the notes panel, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_visible_ids_for_test(&self) -> Vec<NoteId> {
-        self.filtered_notes().into_iter().map(Note::id).collect()
-    }
-
     /// Whether the narrow side-panel list is collapsed, for a test.
     #[cfg(test)]
     pub(crate) fn notes_side_detail_for_test(&self) -> Option<NoteId> {
         self.notes_panel.side_detail
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notes_autosave_status_for_test(&self) -> &'static str {
-        match self.notes_autosave_status {
-            NotesAutoSaveStatus::Idle => "idle",
-            NotesAutoSaveStatus::Saving => "saving",
-            NotesAutoSaveStatus::Saved => "saved",
-            NotesAutoSaveStatus::Draft => "draft",
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notes_side_header_expanded_for_test(&self) -> bool {
-        self.notes_side_header_expanded
-    }
-
-    /// Whether the `{{var}}` parameter-fill dialog is currently open, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_template_fill_open_for_test(&self) -> bool {
-        self.notes_panel.template_fill.is_some()
-    }
-
-    /// Sets one parameter value inside the open `{{var}}` dialog by index, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_set_template_var_for_test(
-        &self,
-        index: usize,
-        value: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.notes_panel.template_fill.as_ref()
-            && let Some(field) = dialog.fields.get(index)
-        {
-            field.update(cx, |f, cx| f.set_text(value.to_owned(), cx));
-        }
-    }
-
-    /// Reads every parameter field value inside the open `{{var}}` dialog, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_template_var_values_for_test(&self, cx: &gpui::App) -> Vec<String> {
-        self.notes_panel
-            .template_fill
-            .as_ref()
-            .map(|dialog| {
-                dialog
-                    .fields
-                    .iter()
-                    .map(|f| f.read(cx).text().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Resets checked Markdown task items on `id`, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_reset_tasks_for_test(&mut self, id: NoteId, cx: &mut Context<Self>) {
-        self.reset_note_tasks(id, cx);
-    }
-
-    /// Exports a note directly to `path`, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_export_to_path_for_test(
-        &mut self,
-        id: NoteId,
-        path: &Path,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        self.export_note_to_path(id, path, cx)
-    }
-
-    /// Whether the standalone notes modal is wide enough for editor Split mode, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_editor_split_available_for_test(&self, window: &Window) -> bool {
-        self.notes_editor_split_available(window)
-    }
-
-    /// Triggers every `NoteProblem` field mapping helper directly, for a test.
-    #[cfg(test)]
-    pub(crate) fn notes_apply_problem_for_test(
-        &mut self,
-        problem: &NoteProblem,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = self.apply_note_problem(problem, cx);
     }
 }
 

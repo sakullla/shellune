@@ -958,9 +958,4 @@ impl ShelluneView {
                 .child(self.drawer_block_detail(choice, block, reason, cx)),
         )
     }
-
-    #[cfg(test)]
-    pub(crate) fn drawer_blocks_filtered_count_for_test(&self, _cx: &App) -> usize {
-        self.drawer_blocks.rows.len()
-    }
 }

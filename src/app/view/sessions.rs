@@ -794,21 +794,6 @@ impl ShelluneView {
         })
     }
 
-    /// The shortcut the head's "more" menu shows beside the row `selector`, for a test.
-    #[cfg(test)]
-    pub fn session_more_shortcut_for_test(&self, selector: &str) -> Option<String> {
-        let action = match selector {
-            "session.more.command_history" => MoreAction::CommandHistory,
-            "session.more.monitor" => MoreAction::Bar(BarControl::Monitor),
-            "session.more.split_right" => MoreAction::Split(SplitAxis::LeftRight),
-            "session.more.split_down" => MoreAction::Split(SplitAxis::TopBottom),
-            "session.more.close" => MoreAction::Close,
-            "session.reconnect" => MoreAction::Bar(BarControl::Reconnect),
-            _ => return None,
-        };
-        self.session_more_shortcut(action)
-    }
-
     /// The words, selector and icon of a submenu row of the head's "more" menu.
     fn session_more_submenu_visual(
         &self,
@@ -909,24 +894,6 @@ impl ShelluneView {
             }
             MoreAction::Close => self.request_close_session(id, cx),
         }
-    }
-
-    /// Whether the bar of session `id` has the monitor toggle, or its menu when the bar
-    /// is too narrow, for tests (R1).
-    #[cfg(test)]
-    pub fn session_bar_has_monitor_for_test(&self, id: SessionId, cx: &gpui::App) -> bool {
-        self.session_bar_controls(id, cx)
-            .contains(&BarControl::Monitor)
-    }
-
-    #[cfg(test)]
-    pub fn run_session_more_monitor_for_test(
-        &mut self,
-        id: SessionId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.run_session_more(id, MoreAction::Bar(BarControl::Monitor), window, cx);
     }
 
     /// One key while the head's "more" menu is open (ADR-6). The terminal under it
@@ -1433,70 +1400,6 @@ impl ShelluneView {
                 Icon::Layers,
             ),
         }
-    }
-
-    /// The row index of a submenu in the open session menu.
-    #[cfg(test)]
-    pub fn session_more_row_of_for_test(&self, cx: &gpui::App, name: &str) -> Option<usize> {
-        let (id, _) = self.session_more?;
-        let wanted = match name {
-            "snippets" => MoreSubmenu::Snippets,
-            "logs" => MoreSubmenu::Logs,
-            "split" => MoreSubmenu::Split,
-            "transfers" => MoreSubmenu::Transfers,
-            "display" => MoreSubmenu::Display,
-            _ => return None,
-        };
-        self.session_more_rows(id, cx)
-            .iter()
-            .position(|row| *row == MoreRow::Submenu(wanted))
-    }
-
-    /// Every label of the menu of session `id`, its submenus' rows included, for a test
-    /// that looks for a row two menus share.
-    #[cfg(test)]
-    pub fn session_more_labels_for_test(&self, id: SessionId, cx: &gpui::App) -> Vec<&'static str> {
-        let mut labels = Vec::new();
-        for row in self.session_more_rows(id, cx) {
-            match row {
-                MoreRow::Action(action) => labels.push(self.session_more_visual(id, action).0),
-                MoreRow::Submenu(submenu) => {
-                    labels.push(self.session_more_submenu_visual(submenu).0);
-                    for (action, _) in self.session_more_submenu_items(id, submenu, cx) {
-                        labels.push(self.session_more_visual(id, action).0);
-                    }
-                }
-                MoreRow::Divider | MoreRow::Font(..) => {}
-            }
-        }
-        labels
-    }
-
-    /// The selectors of the submenus the menu of session `id` offers, for a test.
-    #[cfg(test)]
-    pub fn session_more_submenus_for_test(
-        &self,
-        id: SessionId,
-        cx: &gpui::App,
-    ) -> Vec<&'static str> {
-        self.session_more_rows(id, cx)
-            .into_iter()
-            .filter_map(|row| match row {
-                MoreRow::Submenu(submenu) => Some(self.session_more_submenu_visual(submenu).1),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The keyboard row of the head's "more" menu and whether the keys are in its
-    /// submenu, for a test.
-    #[cfg(test)]
-    pub fn session_more_keys_for_test(&self) -> (Option<usize>, Option<usize>, bool) {
-        (
-            self.session_more_cursor,
-            self.session_more_submenu.open_row(),
-            self.session_more_submenu.keyboard_inside(),
-        )
     }
 
     /// The right-click handler of a session row.

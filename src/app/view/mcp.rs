@@ -2446,17 +2446,6 @@ impl ShelluneView {
     // Non-Blocking Interactive Approval Actions (R8)
     // -----------------------------------------------------------------------
 
-    /// Approves only the exact pending MCP approval matching `request_id` (R8, R10).
-    ///
-    /// If `request_id` already timed out or was cancelled before the click landed,
-    /// surfaces an expiry toast once and prunes cancelled items without touching any
-    /// unseen queued approval request. A second press for a request already answered
-    /// does nothing and says nothing.
-    #[cfg(test)]
-    pub(crate) fn mcp_approve_request(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
-        self.mcp_decide(request_id, true, cx);
-    }
-
     /// Rejects only the exact pending MCP approval matching `request_id` (R8, R10).
     ///
     /// Never advances into or mutates an unseen queued approval if `request_id`
@@ -4364,28 +4353,6 @@ impl ShelluneView {
                 rx
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_set_approval_edit_text_for_test(
-        &mut self,
-        text: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.mcp
-            .approval_edit_area
-            .update(cx, |area, cx| area.replace_all(text, cx));
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_banner_has_expand_stop_for_test(&self, cx: &gpui::App) -> bool {
-        self.mcp_banner_stops(cx).contains(&McpStop::ApprovalExpand)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sanitize_diff_text_for_test(raw: &str, max_chars: usize) -> String {
-        sanitize_diff_text(raw, max_chars)
     }
 
     /// Reads a bounded raw UTF-8 text file via multiplexed SFTP for `sftp_write_file`
@@ -9702,29 +9669,6 @@ impl ShelluneView {
         self.mcp_enqueue_approval(pending, prune_after, cx);
     }
 
-    /// Gives the keyboard to one MCP stop the way a walk into it would; for the banner
-    /// this is the explicit press on its surface.
-    #[cfg(test)]
-    pub(crate) fn mcp_focus_stop_for_test(
-        &mut self,
-        stop: McpStop,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if stop.in_banner() {
-            self.mcp.approval_key_front = self
-                .mcp
-                .shared
-                .borrow()
-                .pending_approvals
-                .front()
-                .map(shellune_mcp::PendingApproval::request_id);
-        }
-        let handle = self.mcp_focus_handle(stop, cx);
-        window.focus(&handle);
-        cx.notify();
-    }
-
     /// The MCP stop that holds the keyboard, if any.
     #[cfg(test)]
     pub(crate) fn mcp_focused_stop_for_test(
@@ -9738,132 +9682,10 @@ impl ShelluneView {
             .find(|stop| self.mcp_focus_handle(*stop, cx).is_focused(window))
     }
 
-    /// Whether the advanced port and token section is drawn unfolded.
-    #[cfg(test)]
-    pub(crate) fn mcp_advanced_shown_for_test(&self, cx: &gpui::App) -> bool {
-        self.mcp_advanced_shown(cx)
-    }
-
-    /// Turns the MCP setting on or off in memory only: nothing is saved, started or
-    /// stopped. Layout tests use it to draw the page of a switched-on server.
-    #[cfg(test)]
-    pub(crate) fn mcp_set_enabled_in_memory_for_test(
-        &mut self,
-        enabled: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let current = self.mcp.settings();
-        self.mcp.set_settings(
-            McpSettings::new(enabled, current.port)
-                .with_approval_timeout_secs(current.approval_timeout_secs),
-        );
-        cx.notify();
-    }
-
-    /// The settings page's stops in Tab order, as drawn now.
-    #[cfg(test)]
-    pub(crate) fn mcp_settings_stops_for_test(&self, cx: &gpui::App) -> Vec<McpStop> {
-        self.mcp_settings_stops(cx)
-    }
-
-    /// How many toasts this window has shown since it opened, expired ones included.
-    #[cfg(test)]
-    pub(crate) fn mcp_toasts_shown_for_test(&self) -> u64 {
-        self.next_toast
-    }
-
-    /// Seconds the banner's countdown shows for the front approval, and whether it warns.
-    #[cfg(test)]
-    pub(crate) fn mcp_front_approval_countdown_for_test(
-        &self,
-        cx: &Context<Self>,
-    ) -> Option<(u64, bool)> {
-        self.mcp_front_approval_countdown(cx)
-    }
-
-    /// Whether the inline token-rotation question is open.
-    #[cfg(test)]
-    pub(crate) fn mcp_token_rotate_confirm_for_test(&self) -> bool {
-        self.mcp.token_rotate_confirm
-    }
-
-    /// Whether the port field holds a port, and whether "Apply port" can be pressed.
-    #[cfg(test)]
-    pub(crate) fn mcp_port_input_for_test(&self, cx: &gpui::App) -> (bool, bool) {
-        (
-            self.mcp_port_field_value(cx).is_some(),
-            self.mcp_port_apply_enabled(cx),
-        )
-    }
-
-    /// Whether the front approval shows its whole content: short content always does,
-    /// long content only once unfolded.
-    #[cfg(test)]
-    pub(crate) fn mcp_front_approval_expanded_for_test(&self) -> Option<bool> {
-        let shared = self.mcp.shared.borrow();
-        let request = shared.pending_approvals.front()?.request();
-        Some(
-            !approval_content_is_long(request.operation.full_content())
-                || self.mcp.approval_expanded == Some(request.request_id),
-        )
-    }
-
-    /// The masked config preview for an arbitrary [`McpClientPreset`].
-    #[cfg(test)]
-    pub(crate) fn mcp_preset_preview_for_test(&self, preset: McpClientPreset) -> Option<String> {
-        self.mcp_preset_preview(preset)
-    }
-
-    /// Active loopback self-test state.
-    #[cfg(test)]
-    pub(crate) fn mcp_probe_state_for_test(&self) -> McpProbeState {
-        self.mcp.probe_state.clone()
-    }
-
-    /// Overrides the loopback self-test state for deterministic keyboard tests.
-    #[cfg(test)]
-    pub(crate) fn mcp_set_probe_state_for_test(
-        &mut self,
-        state: McpProbeState,
-        cx: &mut Context<Self>,
-    ) {
-        self.mcp.probe_state = state;
-        cx.notify();
-    }
-
-    /// Whether the Bearer Token is currently revealed in MCP Settings.
-    #[cfg(test)]
-    pub(crate) fn mcp_token_revealed_for_test(&self) -> bool {
-        self.mcp.token_revealed
-    }
-
-    /// Whether the displayed approval is minimized.
-    #[cfg(test)]
-    pub(crate) fn mcp_review_minimized_for_test(&self) -> bool {
-        self.mcp.approval_minimized.is_some()
-            && self.mcp.approval_minimized == self.mcp.displayed_approval_id()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_displayed_approval_id_for_test(&self) -> Option<Uuid> {
-        self.mcp.displayed_approval_id()
-    }
-
     /// Snapshot of in-memory Recent Activity audit events (oldest to newest).
     #[cfg(test)]
     pub(crate) fn mcp_audit_events_for_test(&self) -> Vec<McpAuditEvent> {
         self.mcp.audit_events_snapshot()
-    }
-
-    /// Appends a synthetic audit event directly for activity list tests.
-    #[cfg(test)]
-    pub(crate) fn mcp_push_audit_event_for_test(
-        &mut self,
-        event: McpAuditEvent,
-        cx: &mut Context<Self>,
-    ) {
-        self.mcp.push_audit_event(event);
-        cx.notify();
     }
 
     #[cfg(test)]
@@ -9882,35 +9704,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn mcp_pending_approval_count_for_test(&self) -> usize {
         self.mcp.pending_approval_count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_call_queued_for_test(&self) -> bool {
-        self.mcp
-            .shared
-            .borrow()
-            .backend_queue
-            .as_ref()
-            .unwrap()
-            .has_pending_for_test()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_running_commands_for_test(&self) -> Vec<Uuid> {
-        self.mcp
-            .shared
-            .borrow()
-            .running_commands
-            .iter()
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mcp_review_target_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.mcp.with_displayed_approval(|_, pending, _| {
-            self.approval_display_target(&pending.request().operation, pending.session_tag(), cx)
-        })
     }
 
     #[cfg(test)]
@@ -9941,45 +9734,6 @@ impl ShelluneView {
     #[cfg(test)]
     pub(crate) fn mcp_bound_port_for_test(&self) -> Option<u16> {
         self.mcp.bound_port()
-    }
-
-    /// Whether the menu under the approval card's Reject is open.
-    #[cfg(test)]
-    pub(crate) fn mcp_deny_menu_open_for_test(&self) -> bool {
-        self.mcp.deny_menu.is_open()
-    }
-
-    /// Whether the approval card shows its rejection reason field.
-    #[cfg(test)]
-    pub(crate) fn mcp_deny_reason_shown_for_test(&self) -> bool {
-        self.mcp.approval_deny_reason_open.is_some()
-            && self.mcp.approval_deny_reason_open == self.mcp.displayed_approval_id()
-    }
-
-    /// The client whose configuration the settings page shows.
-    #[cfg(test)]
-    pub(crate) fn mcp_client_preset_for_test(&self) -> McpClientPreset {
-        self.mcp.client_preset
-    }
-
-    /// The port saved in `mcp.json` (`0` is automatic).
-    #[cfg(test)]
-    pub(crate) fn mcp_saved_port_for_test(&self) -> u16 {
-        self.mcp.settings().port
-    }
-
-    /// How many MCP client sessions are connected.
-    #[cfg(test)]
-    pub(crate) fn mcp_active_session_count_for_test(&self) -> usize {
-        self.mcp.active_sessions().len()
-    }
-
-    /// The fill of the last approval card drawn and the variant of its Approve button.
-    #[cfg(test)]
-    pub(crate) fn mcp_approval_style_for_test(
-        &self,
-    ) -> Option<(crate::app::theme::Token, Variant)> {
-        self.mcp.approval_style_drawn.get()
     }
 
     #[cfg(test)]

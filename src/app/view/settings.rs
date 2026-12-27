@@ -6877,20 +6877,6 @@ impl ShelluneView {
         self.key_rows(cx).into_iter().map(|spec| spec.id).collect()
     }
 
-    /// Whether the chosen navigation entry is drawn with the focus ring.
-    #[cfg(test)]
-    #[must_use]
-    pub fn settings_nav_ringed_for_test(&self) -> bool {
-        self.settings_nav_ringed()
-    }
-
-    /// Whether the category column has the keyboard, for the tests that walk it.
-    #[cfg(test)]
-    #[must_use]
-    pub fn settings_nav_focused_for_test(&self) -> bool {
-        self.settings_nav.nav_focus
-    }
-
     /// Which page the settings show, as identifiers, for the capture scenarios and tests.
     #[cfg(any(test, feature = "ui-capture"))]
     #[must_use]
@@ -6900,17 +6886,6 @@ impl ShelluneView {
             category.id(),
             category.items()[self.settings_nav.item_of(category)].id(),
         )
-    }
-
-    /// Shows the category named `id` the way a press on its sidebar entry does, for tests
-    /// that walk every page whatever the window's sidebar shows.
-    #[cfg(test)]
-    pub fn settings_select_category_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
-        let category = Category::ALL
-            .into_iter()
-            .find(|category| category.id() == id)
-            .unwrap_or_else(|| panic!("no settings category {id}"));
-        self.settings_select_category(category, cx);
     }
 
     /// Opens one settings page, for a capture (R2).

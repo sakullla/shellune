@@ -118,11 +118,6 @@ impl<T> McpAsyncQueue<T> {
         }
     }
 
-    #[cfg(test)]
-    pub fn has_pending_for_test(&self) -> bool {
-        !self.state.lock().unwrap().items.is_empty()
-    }
-
     /// Awaits the next queued item, returning `None` once the queue is closed.
     pub async fn next(&self) -> Option<T> {
         loop {

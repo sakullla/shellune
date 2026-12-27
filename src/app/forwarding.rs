@@ -547,18 +547,6 @@ impl ForwardCenter {
             .collect()
     }
 
-    /// Marks one rule as dropped due to carrier loss, for multi-host restart tests.
-    #[cfg(test)]
-    pub fn mark_dropped_for_test(&mut self, id: ForwardId) {
-        self.phase.insert(
-            id,
-            ForwardPhase::Failed {
-                failure: ForwardFailure::CarrierLost,
-                generation: 1,
-            },
-        );
-    }
-
     /// Active rule ids belonging to one host.
     #[must_use]
     pub fn active_ids_for_host(&self, host: HostId) -> Vec<ForwardId> {
@@ -943,18 +931,6 @@ impl ForwardCenter {
                 active_connections,
                 tx_bytes,
                 rx_bytes,
-            },
-        );
-    }
-
-    /// Marks one rule as failed due to carrier loss, for tests.
-    #[cfg(test)]
-    pub fn note_carrier_lost_for_test(&mut self, id: ForwardId) {
-        self.phase.insert(
-            id,
-            ForwardPhase::Failed {
-                generation: 1,
-                failure: ForwardFailure::CarrierLost,
             },
         );
     }

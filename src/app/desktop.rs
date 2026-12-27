@@ -1992,10 +1992,6 @@ pub mod scripted {
     pub struct ScriptedLink {
         events: Arc<Mutex<Vec<LinkEvent>>>,
         log: Arc<Mutex<Log>>,
-        /// When set, every send fails with this error.
-        fail: Option<LinkError>,
-        /// What the link reports as its proxy's failure (R5).
-        proxy_failure: Option<shellune_ssh::ConnectError>,
     }
 
     impl ScriptedLink {
@@ -2006,18 +2002,9 @@ pub mod scripted {
                 Self {
                     events: Arc::new(Mutex::new(events)),
                     log: log.clone(),
-                    fail: None,
-                    proxy_failure: None,
                 },
                 log,
             )
-        }
-
-        /// A link that reports these events and then fails every send.
-        pub fn failing_after(events: Vec<LinkEvent>, error: LinkError) -> (Self, Arc<Mutex<Log>>) {
-            let (mut link, log) = Self::new(events);
-            link.fail = Some(error);
-            (link, log)
         }
 
         /// A handle that can add events after the pane has started.
@@ -2028,9 +2015,6 @@ pub mod scripted {
         }
 
         fn record(&self, input: DesktopInput) -> Result<(), LinkError> {
-            if let Some(error) = &self.fail {
-                return Err(error.clone());
-            }
             let mut log = match self.log.lock() {
                 Ok(log) => log,
                 Err(poisoned) => poisoned.into_inner(),
@@ -2090,9 +2074,6 @@ pub mod scripted {
         }
 
         fn set_audio_muted(&self, muted: bool) -> Result<(), LinkError> {
-            if let Some(error) = &self.fail {
-                return Err(error.clone());
-            }
             let mut log = match self.log.lock() {
                 Ok(log) => log,
                 Err(poisoned) => poisoned.into_inner(),
@@ -2107,10 +2088,6 @@ pub mod scripted {
                 Err(poisoned) => poisoned.into_inner(),
             };
             log.shutdowns += 1;
-        }
-
-        fn proxy_failure(&self) -> Option<shellune_ssh::ConnectError> {
-            self.proxy_failure.clone()
         }
     }
 

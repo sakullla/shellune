@@ -659,43 +659,4 @@ impl ShelluneView {
         }
         picker.child(components::form_hint(strings.credential_note, metrics))
     }
-
-    /// Opens the form of a saved SSH host, as its row's edit entry does, for the tests.
-    #[cfg(test)]
-    pub(crate) fn open_edit_host_for_test(
-        &mut self,
-        host: &shellune_core::HostConfig,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_edit_host(host, cx);
-    }
-
-    /// Types `text` into one field of the open host form, whether or not the field is
-    /// drawn right now, for the tests.
-    #[cfg(test)]
-    pub(crate) fn set_host_draft_text_for_test(
-        &mut self,
-        field: crate::app::hosts::HostField,
-        text: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(entity) = self
-            .host_fields
-            .as_ref()
-            .map(|fields| fields.get(field).clone())
-        {
-            entity.update(cx, |text_field, cx| text_field.set_text(text, cx));
-        }
-    }
-
-    /// The proxy type the open form of `form` holds, for the tests.
-    #[cfg(test)]
-    pub(crate) fn proxy_kind_for_test(&self, ssh: bool) -> Option<ProxyKind> {
-        let form = if ssh {
-            ProxyForm::Host
-        } else {
-            ProxyForm::Connection
-        };
-        self.proxy_draft(form).and_then(ProxyDraft::kind)
-    }
 }

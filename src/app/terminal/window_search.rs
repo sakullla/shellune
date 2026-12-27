@@ -170,11 +170,6 @@ impl TerminalPane {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn window_search_active(&self) -> bool {
-        self.window_search.is_some()
-    }
-
     pub(super) fn start_window_query(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.window_search.as_mut() else {
             return;

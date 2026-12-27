@@ -826,20 +826,6 @@ impl DesktopPane {
         self.stage
     }
 
-    /// The step the session stopped on, when it ended after it started.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub fn failed_stage(&self) -> Option<DesktopStage> {
-        self.failed_stage
-    }
-
-    /// How the picture is scaled into the pane (R18).
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub fn zoom(&self) -> DesktopZoom {
-        self.zoom
-    }
-
     /// Whether this pane asked the window to fill the screen (R18).
     #[must_use]
     pub fn is_fullscreen(&self) -> bool {
@@ -1213,20 +1199,6 @@ impl DesktopPane {
         cx.notify();
     }
 
-    /// Forces the pending toolbar auto-hide timer to fire immediately, for tests.
-    #[cfg(test)]
-    pub fn trigger_controls_auto_hide_for_test(&mut self, cx: &mut Context<Self>) {
-        let token = self.controls_idle_token;
-        self.auto_hide_controls_if_idle(token, cx);
-    }
-
-    /// Whether the bar over the picture is folded away, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn controls_collapsed_for_test(&self) -> bool {
-        self.controls_collapsed
-    }
-
     /// Fit and 100% are the two steps the readout names, so pressing it moves
     /// between them and the +/- buttons keep their own ladder.
     ///
@@ -1322,23 +1294,6 @@ impl DesktopPane {
         self.layer_reason
             .as_deref()
             .filter(|reason| !reason.trim().is_empty())
-    }
-
-    /// What the last [`Self::start`] was handed to sign in with, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn started_password(&self) -> Option<Option<&str>> {
-        self.started_password
-            .as_ref()
-            .map(|password| password.as_deref())
-    }
-
-    /// Supply the transport for the inline prompt's next sign-in without
-    /// dialing the network. The prompt still updates the account normally.
-    #[cfg(test)]
-    pub(crate) fn sign_in_link_for_test(&mut self, link: Box<dyn DesktopLink>) {
-        assert!(self.link.is_none() && self.sign_in.is_some());
-        self.link = Some(link);
     }
 
     /// Starts the session: dials it and takes the first frames.
@@ -1864,24 +1819,10 @@ impl DesktopPane {
         cx.notify();
     }
 
-    /// Whether a chunked clipboard-typing run is currently streaming, for tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn is_typing_clipboard_for_test(&self) -> bool {
-        self.type_clipboard.is_some()
-    }
-
     /// Whether the controls over the picture are currently mounted in the element tree (R2).
     pub(crate) fn controls_shown(&self) -> bool {
         !self.controls_collapsed
             && (self.controls_visible || self.bar_hovered || self.special_keys_open)
-    }
-
-    /// Whether the bar is drawn, for the tests.
-    #[cfg(test)]
-    #[must_use]
-    pub fn controls_shown_for_test(&self) -> bool {
-        self.controls_shown()
     }
 
     /// Records the pointer arriving on or leaving the bar itself.

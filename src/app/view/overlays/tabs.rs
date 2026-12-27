@@ -118,11 +118,6 @@ impl ShelluneView {
         }
     }
 
-    #[cfg(test)]
-    pub fn tab_list_open_for_test(&self) -> bool {
-        self.tab_list.is_some()
-    }
-
     pub(super) fn tab_list_name(&self, id: SessionId) -> String {
         match self.tab_label(id) {
             (title, TitleSource::Program) => format!("{title} · {}", self.tab_auto_title(id)),

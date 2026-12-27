@@ -324,31 +324,6 @@ impl ShelluneView {
         }
     }
 
-    /// Whether the profile form is open, for the tests.
-    #[cfg(test)]
-    pub(crate) fn shell_profile_form_open_for_test(&self) -> bool {
-        self.shell_profile.is_some()
-    }
-
-    /// Which stop of the shell profiles holds the keyboard - the list `list`, the
-    /// form's buttons `actions` or one of its fields `field` - for the tests.
-    #[cfg(test)]
-    pub(crate) fn focused_shell_profile_stop_for_test(
-        &self,
-        window: &Window,
-        cx: &gpui::App,
-    ) -> Option<&'static str> {
-        if self.shell_profiles_focus.is_focused(window) {
-            Some("list")
-        } else if self.shell_profile_actions_focus.is_focused(window) {
-            Some("actions")
-        } else if self.shell_profile_form_focused(window, cx) {
-            Some("field")
-        } else {
-            None
-        }
-    }
-
     /// Saves the profile form, or keeps it open with the reason it was refused.
     pub(super) fn save_shell_profile(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.shell_profile.as_ref() else {

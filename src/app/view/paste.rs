@@ -153,33 +153,6 @@ impl ShelluneView {
         });
     }
 
-    /// The text in the paste dialog's editor, for a test.
-    #[cfg(test)]
-    pub fn paste_area_for_test(&self) -> Entity<TextArea> {
-        self.paste_editor
-            .as_ref()
-            .expect("a reviewed paste")
-            .area
-            .clone()
-    }
-
-    #[cfg(test)]
-    pub fn paste_editor_text_for_test(&self, cx: &gpui::App) -> Option<String> {
-        self.paste_editor
-            .as_ref()
-            .map(|editor| editor.area.read(cx).text().to_owned())
-    }
-
-    /// Replaces the text in the paste dialog's editor, for a test.
-    #[cfg(test)]
-    pub fn set_paste_editor_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
-        if let Some(editor) = self.paste_editor.as_ref() {
-            editor
-                .area
-                .update(cx, |area, cx| area.set_text_for_test(text, cx));
-        }
-    }
-
     /// Drops the waiting paste without writing anything.
     pub(super) fn cancel_paste_prompt(&mut self, cx: &mut Context<Self>) -> bool {
         if self.block_draft.is_some() {

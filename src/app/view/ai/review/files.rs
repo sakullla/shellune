@@ -342,27 +342,6 @@ impl ShelluneView {
             .child(actions)
     }
 
-    #[cfg(test)]
-    pub(crate) fn displayed_file_decision_for_test(
-        &self,
-    ) -> impl FnOnce(&mut Self, &mut Context<Self>) + use<> {
-        let id = self.ai_conversation_id();
-        let batch = self
-            .ai_panel
-            .streams
-            .get(&id)
-            .unwrap()
-            .current_multi_file_approval
-            .as_ref()
-            .unwrap();
-        let key = ReviewKey {
-            conversation: id.into(),
-            id: batch.deny_reason.entity_id(),
-        };
-        let decision = Decision::shown(&key, batch);
-        move |view, cx| decision.apply(view, cx)
-    }
-
     fn review_file_list(
         &self,
         batch: &AiMultiFileApprovalBatch,

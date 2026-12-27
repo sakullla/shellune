@@ -84,8 +84,6 @@ pub mod transfers;
 /// calls the updater through (R2, R3).
 pub mod update;
 mod view;
-#[cfg(test)]
-pub use view::custom_titlebar as titlebar_for_test;
 /// IDE-style unified workbench layout state (R2, R3).
 pub mod workbench;
 pub mod workspace;
@@ -93,8 +91,6 @@ pub mod workspace;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub use hub::clamp_saved_bounds;
 pub use hub::{AppHub, MIN_WINDOW_SIZE, gpui_window_bounds_to_saved};
 pub use keymap::TERMINAL_KEY_CONTEXT;
 pub use view::ShelluneView;
@@ -263,20 +259,6 @@ pub enum ReopenChoice {
     OpenMain,
 }
 
-/// Decides between restoring a surviving window and creating the main one (R13).
-///
-/// `open` is what the application still has. A remembered handle that is no longer in it
-/// is stale - that window was really closed - and must not keep a new window from being
-/// opened.
-#[cfg(test)]
-#[must_use]
-pub fn reopen_choice(main: Option<WindowId>, open: &[WindowId]) -> ReopenChoice {
-    match main {
-        Some(id) if open.contains(&id) => ReopenChoice::Activate(id),
-        _ => ReopenChoice::OpenMain,
-    }
-}
-
 /// Multi-window reopen decision (R5): prefers `last_active` when still alive, otherwise
 /// falls back to the first surviving registered window, and opens a fresh window only
 /// when none survive.
@@ -370,13 +352,6 @@ pub fn reopen_main_window(cx: &mut App) -> Result<(), String> {
         }
         ReopenChoice::OpenMain => open_startup_windows(cx),
     }
-}
-
-/// The `0xRRGGBB` floor a window opens on: the canvas of the palette `choice` gives
-/// under the system's `appearance` (R7).
-#[cfg_attr(not(test), allow(dead_code))]
-fn initial_floor(choice: theme::ThemeChoice, appearance: gpui::WindowAppearance) -> u32 {
-    initial_floor_with_preset(choice, theme::UiThemePreset::Default, appearance)
 }
 
 /// The `0xRRGGBB` floor a window opens on for a linked shell+terminal [`theme::UiThemePreset`]

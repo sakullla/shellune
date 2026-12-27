@@ -251,20 +251,6 @@ impl ShelluneView {
         self.security_set_notice(tone, summary, cx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn security_import_known_hosts_from_text(
-        &mut self,
-        text: &str,
-        cx: &mut Context<Self>,
-    ) -> KnownHostsImportReport {
-        let preview = self
-            .effective_trust()
-            .preview_openssh_known_hosts(text, remote_now());
-        self.commit_trust_import(&preview, cx)
-            .expect("commit the reviewed host keys");
-        preview.report
-    }
-
     pub(super) fn security_choose_export_known_hosts(&mut self, cx: &mut Context<Self>) {
         let epoch = self.security.vault_epoch;
         if !self.trust_picker_current(epoch) {

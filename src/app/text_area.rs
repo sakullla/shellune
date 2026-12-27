@@ -286,13 +286,6 @@ impl TextArea {
         }
     }
 
-    /// Whether monospace rendering is currently enabled.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub fn monospace(&self) -> bool {
-        self.monospace
-    }
-
     /// Removes the area's own outer border, focus halo, and background so a parent
     /// container can provide a unified card frame around the editor and its toolbar.
     pub fn set_frameless(&mut self, frameless: bool, cx: &mut Context<Self>) {
@@ -547,16 +540,6 @@ impl TextArea {
     #[cfg(test)]
     pub fn set_text_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
         self.replace_all(text, cx);
-    }
-
-    /// The box's scroll offset, how far it can scroll, and its viewport, for a test.
-    #[cfg(test)]
-    pub fn scroll_for_test(&self) -> (Pixels, Pixels, gpui::Bounds<Pixels>) {
-        (
-            self.scroll.offset().y,
-            self.scroll.max_offset().height,
-            self.scroll.bounds(),
-        )
     }
 
     fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut LineModel)) {

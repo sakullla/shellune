@@ -68,9 +68,6 @@ enum FillTarget {
 
 /// The form that fills in the variables of one command before it is used (R2).
 pub(crate) struct SnippetFill {
-    /// The command being used.
-    #[cfg_attr(not(test), allow(dead_code))]
-    id: SnippetId,
     /// Its name, for the title.
     name: String,
     /// Its body as it was when the form opened.
@@ -237,7 +234,6 @@ impl ShelluneView {
             return;
         }
         self.open_snippet_fill(
-            id,
             snippet.name().to_owned(),
             snippet.body().to_owned(),
             snippet.send_mode(),
@@ -259,7 +255,6 @@ impl ShelluneView {
             self.open_snippet_text_as_batch(&static_command(command.body()), cx);
         } else {
             self.open_snippet_fill(
-                id,
                 command.name().to_owned(),
                 command.body().to_owned(),
                 command.send_mode(),
@@ -291,7 +286,6 @@ impl ShelluneView {
             return;
         }
         self.open_snippet_fill(
-            id,
             snippet.name().to_owned(),
             snippet.body().to_owned(),
             snippet.send_mode(),
@@ -306,7 +300,6 @@ impl ShelluneView {
     #[allow(clippy::too_many_arguments)]
     fn open_snippet_fill(
         &mut self,
-        id: SnippetId,
         name: String,
         body: String,
         send_mode: SnippetSendMode,
@@ -361,7 +354,6 @@ impl ShelluneView {
             .detach();
         }
         let mut fill = SnippetFill {
-            id,
             name,
             body,
             send_mode,
@@ -757,55 +749,3 @@ impl ShelluneView {
 // ---------------------------------------------------------------------------
 // Test hooks
 // ---------------------------------------------------------------------------
-
-#[cfg(test)]
-impl ShelluneView {
-    /// The variables the open fill-in form asks for, with what each field holds.
-    pub fn snippet_fill_values_for_test(&self, cx: &gpui::App) -> Option<Vec<(String, String)>> {
-        let fill = self.snippet_fill.as_ref()?;
-        Some(
-            fill.variables
-                .iter()
-                .zip(fill.fields.iter())
-                .map(|(variable, field)| (variable.name.clone(), field.read(cx).text().to_owned()))
-                .collect(),
-        )
-    }
-
-    /// The field of the fill-in form that holds the keyboard, if one does.
-    pub fn snippet_fill_focused_for_test(&self, window: &Window, cx: &gpui::App) -> Option<usize> {
-        let fill = self.snippet_fill.as_ref()?;
-        fill.fields
-            .iter()
-            .position(|field| field.read(cx).focus_handle().is_focused(window))
-    }
-
-    /// The variable the fill-in form says is missing, if it says so.
-    pub fn snippet_fill_missing_for_test(&self) -> Option<usize> {
-        self.snippet_fill.as_ref().and_then(|fill| fill.missing)
-    }
-
-    /// The command the fill-in form is for.
-    pub fn snippet_fill_id_for_test(&self) -> Option<SnippetId> {
-        self.snippet_fill.as_ref().map(|fill| fill.id)
-    }
-
-    pub fn reload_commands_for_test(&mut self, cx: &mut Context<Self>) {
-        self.reload_command_library();
-        cx.notify();
-    }
-
-    /// Whether the chooser is open.
-    pub fn snippet_picker_open_for_test(&self) -> bool {
-        self.snippet_picker.is_some()
-    }
-
-    /// The names the chooser lists for what is typed.
-    pub fn snippet_picker_names_for_test(&self) -> Vec<String> {
-        self.snippet_picker
-            .iter()
-            .flat_map(|picker| picker.results.iter())
-            .map(|&index| self.snippets.snippets()[index].name().to_owned())
-            .collect()
-    }
-}

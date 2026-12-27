@@ -708,24 +708,6 @@ impl SnippetsPanel {
         matches
     }
 
-    /// Unranked selection used by the legacy filter tests.
-    #[cfg(test)]
-    pub fn filtered_indices(&self, snippets: &[Snippet]) -> Vec<usize> {
-        let query = self.query.trim().to_lowercase();
-        let words = query.split_whitespace().collect::<Vec<_>>();
-        snippets
-            .iter()
-            .enumerate()
-            .filter_map(|(index, snippet)| {
-                (self.includes(snippet)
-                    && SearchEntry::from_snippet(snippet)
-                        .rank(&query, &words)
-                        .is_some())
-                .then_some(index)
-            })
-            .collect()
-    }
-
     /// The row the keyboard is on.
     #[must_use]
     pub fn selected(&self) -> usize {

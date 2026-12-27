@@ -1433,32 +1433,6 @@ impl ShelluneView {
         self.palette_matches = results;
     }
 
-    /// The palette's current search, for tests.
-    #[cfg(test)]
-    pub fn palette_titles(&self) -> Vec<String> {
-        self.palette_matches
-            .entries
-            .iter()
-            .map(|entry| entry.title.clone())
-            .collect()
-    }
-
-    /// The detail line the palette shows under each current result, for tests.
-    #[cfg(test)]
-    pub fn palette_details(&self) -> Vec<(String, String)> {
-        self.palette_matches
-            .entries
-            .iter()
-            .map(|entry| (entry.title.clone(), entry.detail.clone()))
-            .collect()
-    }
-
-    /// The name the list of all tabs gives the tab of session `id`, for tests.
-    #[cfg(test)]
-    pub fn tab_list_name_for_test(&self, id: SessionId) -> String {
-        self.tab_list_name(id)
-    }
-
     /// The highlighted entry, for keyboard-navigation tests.
     #[cfg(test)]
     pub fn palette_selected_title(&self) -> Option<String> {
@@ -1476,15 +1450,6 @@ impl ShelluneView {
             .into_iter()
             .find(|entry| entry.title == title)
             .and_then(|entry| entry.shortcut)
-    }
-
-    /// All commands currently listed in the palette, for R1 module toggle tests.
-    #[cfg(test)]
-    pub fn palette_commands(&self) -> Vec<Command> {
-        self.palette_entries()
-            .into_iter()
-            .map(|entry| entry.command)
-            .collect()
     }
 
     /// Moves the highlight and keeps it in view.
@@ -2638,32 +2603,6 @@ impl ShelluneView {
         }
         cx.notify();
         true
-    }
-
-    /// The rows of the menu of the tab known by session `id`, by selector, each with
-    /// whether it can run, for a test.
-    #[cfg(test)]
-    pub fn tab_menu_selectors_for_test(
-        &self,
-        id: SessionId,
-        cx: &App,
-    ) -> Vec<(&'static str, bool)> {
-        self.tab_menu_rows(TabMenuTarget::Session(id), cx)
-            .into_iter()
-            .flatten()
-            .map(|(action, enabled)| (self.tab_menu_visual(action).1, enabled))
-            .collect()
-    }
-
-    /// The selector of the tab menu's row the keyboard is on, and the colour marked in
-    /// the row of colours, for a test.
-    #[cfg(test)]
-    pub fn tab_menu_keys_for_test(&self) -> (Option<&'static str>, Option<TabAccent>) {
-        (
-            self.tab_menu_cursor
-                .map(|action| self.tab_menu_visual(action).1),
-            self.tab_menu_swatch,
-        )
     }
 
     /// The tab menu, where it was opened.
@@ -5351,66 +5290,8 @@ impl ShelluneView {
     }
 
     #[cfg(test)]
-    pub fn open_custom_highlights_for_test(
-        &mut self,
-        scope: shellune_core::HighlightScope,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_custom_highlights_modal(scope, cx);
-    }
-
-    #[cfg(test)]
-    pub fn custom_highlight_rules_for_test(&self) -> Vec<shellune_core::CustomHighlightRule> {
-        self.custom_highlight_rules.clone()
-    }
-
-    #[cfg(test)]
     pub fn toggle_snippet_quick_bar_for_test(&mut self, cx: &mut Context<Self>) {
         self.toggle_snippet_quick_bar(cx);
-    }
-
-    #[cfg(test)]
-    pub fn snippet_quick_bar_open_for_test(&self) -> bool {
-        self.snippet_quick_bar_open
-    }
-
-    #[cfg(test)]
-    pub fn history_focused_control_for_test(&self, window: &Window) -> Option<String> {
-        self.command_history_modal
-            .as_ref()?
-            .ring
-            .focused_control(window)
-            .map(|name| name.to_string())
-    }
-
-    #[cfg(test)]
-    pub fn history_search_for_test(&self) -> gpui::Entity<TextField> {
-        self.command_history_modal.as_ref().unwrap().search.clone()
-    }
-
-    #[cfg(test)]
-    pub fn command_history_visible_count_for_test(&self, _cx: &App) -> usize {
-        self.command_history_modal
-            .as_ref()
-            .map_or(0, |modal| modal.results.indices.len())
-    }
-
-    /// What the keyword highlight dialog has on top, for a test.
-    #[cfg(test)]
-    pub fn highlight_view_for_test(&self) -> Option<&'static str> {
-        let modal = self.custom_highlights_modal.as_ref()?;
-        Some(match modal.view {
-            _ if modal.menu_open => "menu",
-            _ if modal.question.is_some() => "question",
-            HighlightView::List => "list",
-            HighlightView::Edit { .. } => "edit",
-            HighlightView::Import => "import",
-        })
-    }
-
-    #[cfg(test)]
-    pub fn history_bounds_error_for_test(&self) -> Option<String> {
-        self.history_bounds_error.clone()
     }
 }
 
