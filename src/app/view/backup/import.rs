@@ -596,8 +596,6 @@ impl ShelluneView {
             ));
         }
         let mut choice = components::segmented(metrics)
-            .flex_none()
-            .flex_nowrap()
             .id("backup.mode.control")
             .debug_selector(|| "backup.mode".to_owned())
             .track_focus(&controls.choice)

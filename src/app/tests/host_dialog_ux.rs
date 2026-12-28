@@ -41,6 +41,63 @@ async fn invalid_test_and_save_focus_the_problem_and_escape_keeps_a_draft_by_def
     click(vcx, "hosts.new");
     assert!(vcx.debug_bounds("hosts.editor.tabs").is_none());
     click(vcx, "hosts.editor.tab.network");
+    // Every choice of a setting stays inside its track and above the note under it, at
+    // every text size and in the narrowest window.
+    let window = vcx.update(|window, _| window.viewport_size());
+    for (tab, track, choices) in [
+        (
+            "auth",
+            "hosts.editor.x11",
+            &["off", "restricted", "trusted"][..],
+        ),
+        (
+            "network",
+            "hosts.editor.connection",
+            &["inherit", "off", "override"],
+        ),
+        (
+            "network",
+            "hosts.editor.auto_reconnect",
+            &["inherit", "enabled", "disabled"],
+        ),
+        ("network", "hosts.editor.protocol", &["sftp", "scp"]),
+        (
+            "auth",
+            "hosts.editor.security_profile",
+            &["modern", "strict_pq", "legacy"],
+        ),
+    ] {
+        for locale in [Locale::English, Locale::Chinese] {
+            for zoom in crate::app::theme::Zoom::ALL {
+                vcx.simulate_resize(size(px(720.0), px(480.0)));
+                vcx.update(|_, app| {
+                    view.update(app, |view, cx| {
+                        view.workspace_mut_for_test().set_locale(locale);
+                        view.set_zoom_for_test(zoom, cx);
+                    })
+                });
+                click(vcx, &format!("hosts.editor.tab.{tab}"));
+                redraw(vcx);
+                let Some(around) = vcx.debug_bounds(track) else {
+                    panic!("{track} is not on {tab}");
+                };
+                for choice in choices {
+                    let choice = format!("{track}.{choice}");
+                    let what = format!("{locale:?} {zoom:?}: {choice}");
+                    assert_inside_bounds(bounds_of(vcx, &choice), around, &what);
+                }
+            }
+        }
+    }
+    click(vcx, "hosts.editor.tab.network");
+    vcx.simulate_resize(window);
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_locale(Locale::Chinese);
+            view.set_zoom_for_test(crate::app::theme::Zoom::Regular, cx);
+        })
+    });
+    redraw(vcx);
     // No address is supplied, so validation must stop before any network operation.
     click(vcx, "hosts.editor.test");
     assert!(vcx.debug_bounds("hosts.editor.test.result").is_none());

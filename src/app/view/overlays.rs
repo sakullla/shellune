@@ -2800,9 +2800,10 @@ impl ShelluneView {
         let prefix = row.selector();
         let mut swatches = div()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(metrics.space(spacing::HAIRLINE))
+            // The menu is as wide as its widest row, so its colours stay on one line.
+            .when(renaming, |line| line.flex_wrap())
             .when(!renaming, |line| line.px(metrics.space(spacing::NARROW)))
             .py(metrics.space(spacing::HALF))
             .debug_selector(move || format!("{prefix}.accents"));

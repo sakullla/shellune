@@ -198,7 +198,7 @@ impl ShelluneView {
                     }),
             );
         if !retry {
-            let mut scopes = components::segmented(metrics).flex_nowrap().flex_none();
+            let mut scopes = components::segmented(metrics);
             for scope in SelectionScope::ALL {
                 scopes = scopes.child(
                     components::segment(scope.label(ux), self.batch.scope() == scope, metrics)

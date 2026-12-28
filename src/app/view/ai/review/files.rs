@@ -321,7 +321,8 @@ impl ShelluneView {
             .track_scroll(&batch.files_scroll)
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_shrink()
+            .min_h_0()
             .min_w_0()
             .w_full()
             .max_h(metrics.scale(FILE_LIST_HEIGHT))
@@ -455,8 +456,14 @@ impl ShelluneView {
         }
         // The focus border lives outside the viewport, so an End jump can
         // reveal the complete final row without losing the border thickness.
+        //
+        // In a window too short for the list, the preview and the decision, the list
+        // scrolls inside what is left: the decision is always whole.
         div()
-            .flex_none()
+            .flex()
+            .flex_col()
+            .flex_shrink()
+            .min_h(metrics.hit_target())
             .min_w_0()
             .w_full()
             .track_focus(&batch.file_focus)

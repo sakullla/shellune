@@ -391,7 +391,18 @@ impl ShelluneView {
         let locale = self.workspace.locale();
         let ux = monitor_ux_for(locale);
         let wb = workbench_ux_for(locale);
-        let group = |label: &'static str, choices: Vec<Stateful<Div>>| {
+        // In a panel narrower than a group of choices, the group takes the whole line and
+        // wraps inside it, instead of running past the panel's edge.
+        let room = self.monitor_surface_width(metrics) - metrics.space(spacing::SNUG) * 2.0;
+        let group = |label: &'static str, names: Vec<String>, choices: Vec<Stateful<Div>>| {
+            let gap = metrics.space(spacing::HALF);
+            let reserved = names
+                .iter()
+                .map(|name| {
+                    components::segment_reserved_width(name, metrics).max(metrics.hit_target())
+                        + gap
+                })
+                .fold(gap * 2.0, |sum, width| sum + width);
             div()
                 .flex()
                 .flex_wrap()
@@ -405,7 +416,13 @@ impl ShelluneView {
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .child(label),
                 )
-                .child(monitor_choices(metrics).children(choices))
+                .child(
+                    monitor_choices(metrics)
+                        .when(reserved > room, |track| {
+                            track.flex_shrink().w_full().min_w_0().flex_wrap()
+                        })
+                        .children(choices),
+                )
         };
         let range = (state.active_tab == MonitorTab::Resources).then(|| {
             let choices = MonitorTimeWindow::ALL.into_iter().map(|window| {
@@ -423,7 +440,10 @@ impl ShelluneView {
                     cx.notify();
                 }))
             });
-            group(ux.time_range, choices.collect())
+            let names = MonitorTimeWindow::ALL
+                .map(|window| self.monitor_window_label(window).to_owned())
+                .to_vec();
+            group(ux.time_range, names, choices.collect())
         });
         let current = self.monitor_prefs.interval_secs();
         let intervals = MONITOR_INTERVAL_PRESETS.iter().map(|&secs| {
@@ -447,7 +467,8 @@ impl ShelluneView {
                 view.set_monitor_interval_secs(secs, cx);
             }))
         });
-        let intervals = group(ux.interval_seconds, intervals.collect());
+        let names = MONITOR_INTERVAL_PRESETS.iter().map(|secs| secs.to_string());
+        let intervals = group(ux.interval_seconds, names.collect(), intervals.collect());
         let watching = self.monitor_prefs.status_pill_enabled();
         let watch = self
             .monitor_stop(
@@ -503,7 +524,9 @@ fn status_line(
         .flex()
         .flex_none()
         .items_center()
-        .when(!inline, |line| line.flex_wrap().max_w_full())
+        .when(!inline, |line| {
+            components::with_slack(line.flex_wrap().max_w_full())
+        })
         .gap(metrics.space(spacing::NARROW))
         .mr(metrics.space(spacing::TIGHT))
         .text_size(metrics.caption_size())

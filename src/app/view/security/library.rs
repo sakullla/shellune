@@ -10,6 +10,8 @@ const MIN_LIST_HEIGHT: f32 = 260.0;
 const SEARCH_MIN_WIDTH: f32 = 196.0;
 const USAGE_WIDTH: f32 = 157.0;
 const DATE_WIDTH: f32 = 88.0;
+/// The narrowest page whose rows still have columns beside the name.
+const COLUMNS_MIN_WIDTH: f32 = 560.0;
 /// The line height of a record's name and facts, relative to their text.
 const ROW_LINE_HEIGHT: f32 = 1.3;
 
@@ -23,6 +25,12 @@ impl ShelluneView {
     }
 
     /// The page's one button: a menu of what can be added to the vault.
+    /// Opens the menu of the button for a new record, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub(crate) fn capture_vault_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_picker(PickerKind::VaultNew, 3, window, cx);
+    }
+
     pub(super) fn vault_new(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();
@@ -277,10 +285,22 @@ impl ShelluneView {
             ))
     }
 
+    /// The record whose details stand beside the list, when the list shows it.
+    fn vault_open_detail(&self, matches: &Matches) -> Option<SecurityRecord> {
+        self.security
+            .detail
+            .filter(|detail| matches.rows.iter().any(|row| row.record == *detail))
+    }
+
     pub(super) fn vault_library(&self, mut page: Div, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let matches = self.vault_matches();
         let is_empty = self.security.catalog().is_empty();
+        // The list alone stops where a row can still be read across; with a record's
+        // details beside it, the two share the page.
+        if !is_empty && self.vault_open_detail(&matches).is_none() {
+            page = page.max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH));
+        }
         if !self.vault_search_drawn() {
             page = page.track_focus(&self.security.list_focus);
         }
@@ -293,11 +313,9 @@ impl ShelluneView {
             }
             return page.child(self.vault_empty(is_empty, cx));
         }
-        let active = self
-            .security
-            .detail
-            .filter(|d| matches.rows.iter().any(|r| r.record == *d));
-        let detail = active.and_then(|record| self.security_detail(record, cx));
+        let detail = self
+            .vault_open_detail(&matches)
+            .and_then(|record| self.security_detail(record, cx));
         let independent = self.home_vault_independent_split();
         let inspector = detail.is_some();
         let list = self.vault_list(matches.rows, inspector, cx);
@@ -443,7 +461,10 @@ impl ShelluneView {
             };
             line = line.child(components::chip_within(label, Tone::Warning, metrics));
         }
-        let sub = if inspector && row.hosts > 0 {
+        // Without room for columns the name comes first: what uses the record joins the second
+        // line, and when it was made is in the tooltip.
+        let narrow = self.home_records_width() < metrics.scale(COLUMNS_MIN_WIDTH);
+        let sub = if (inspector || narrow) && row.hosts > 0 {
             format!("{usage}  ·  {meta}")
         } else {
             meta.clone()
@@ -472,6 +493,7 @@ impl ShelluneView {
         } else {
             ControlState::Resting
         };
+        let columns = !inspector && !narrow;
         components::list_row_frame(state, metrics)
             .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
             .h(self.vault_row_height())
@@ -479,8 +501,12 @@ impl ShelluneView {
             .debug_selector(move || format!("security.{kind}.{number}"))
             .cursor_pointer()
             .child(components::leading_icon(icon, highlight, metrics))
-            .child(text.id("vault-facts").tooltip(components::tooltip(hint)))
-            .when(!inspector, |el| {
+            .child(
+                text.debug_selector(move || format!("security.{kind}.facts.{number}"))
+                    .id("vault-facts")
+                    .tooltip(components::tooltip(hint)),
+            )
+            .when(columns, |el| {
                 el.child(
                     div()
                         .flex_none()

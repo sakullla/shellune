@@ -18411,8 +18411,6 @@ impl ShelluneView {
             .w_full()
             .px(metrics.space(spacing::SNUG))
             .py(metrics.space(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(move || format!("hosts.import.row.{index}"));
         self.ring_import_row(line, ringed, position)
             .child(check)
@@ -23024,7 +23022,7 @@ impl ShelluneView {
     /// Logical width of the docked files workspace rail.
     pub(super) fn files_area_width(&self) -> gpui::Pixels {
         if self.files_hosted_in_bottom_drawer() {
-            return (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
+            return self.bottom_drawer_width();
         }
         if self.effective_right_dock_tools().len() > 1 {
             return self.right_dock_tool_width(DockTool::Files);

@@ -11,7 +11,7 @@ This script owns the rest of the command:
 
 * it builds the binary with every feature of the workspace, as the checks and tests do,
   or takes the one that is already built (--no-build, --bin);
-* it passes the filters through (--list, --quick, --theme, --size, --only) and captures
+* it passes the filters through (--list, --quick, --theme, --zoom, --size, --only) and captures
   into a staging directory;
 * a round publishes into a directory of its own: a full run into docs/verification/ui, a
   quick or filtered run into a subdirectory of it (quick/, only-home-hosts/ ...), so a
@@ -81,7 +81,7 @@ def slug(text: str) -> str:
     return cleaned[:60] or "run"
 
 
-def round_key(quick: bool, theme, sizes, only, language=None) -> str:
+def round_key(quick: bool, theme, sizes, only, language=None, zoom=None) -> str:
     """Which round this run takes, as a directory name below the published root.
 
     A round keeps every shot it took and only ever replaces itself, so a quick run is
@@ -96,6 +96,8 @@ def round_key(quick: bool, theme, sizes, only, language=None) -> str:
         parts.append("theme-" + slug(theme))
     if language:
         parts.append("language-" + slug(language))
+    if zoom:
+        parts.append("zoom-" + slug(zoom))
     for size in sizes or []:
         parts.append("size-" + slug(size))
     for pattern in only or []:
@@ -1032,6 +1034,7 @@ def self_test() -> int:
         assert round_key(False, "both", None, None) == "theme-both"
         assert round_key(True, None, None, None) == "quick"
         assert round_key(False, "light", None, None) == "theme-light"
+        assert round_key(False, None, None, None, "zh", "115") == "language-zh+zoom-115"
         assert round_key(False, None, ["1536x864"], None) == "size-1536x864"
         assert round_key(False, "dark", None, ["home-hosts"]) == "theme-dark+only-home-hosts"
         long_key = round_key(False, None, None, ["a" * 40, "b" * 40])
@@ -1073,6 +1076,8 @@ def main(argv) -> int:
     parser.add_argument("--theme", choices=("dark", "light", "both"),
                         help="which palettes to capture")
     parser.add_argument("--language", choices=("en", "zh"), help="language of the shots (default: en)")
+    parser.add_argument("--zoom", choices=("90", "100", "115"),
+                        help="text size of the shots in percent (default: the scenario's own)")
     parser.add_argument("--size", action="append", metavar="WIDTH[xHEIGHT]",
                         help="keep the shots at this logical size; repeatable")
     parser.add_argument("--only", action="append", metavar="PATTERN",
@@ -1100,6 +1105,8 @@ def main(argv) -> int:
     passthrough = []
     if arguments.language:
         passthrough += ["--language", arguments.language]
+    if arguments.zoom:
+        passthrough += ["--zoom", arguments.zoom]
     if arguments.list:
         passthrough.append("--list")
     if arguments.quick:
@@ -1141,7 +1148,8 @@ def main(argv) -> int:
     # A full run publishes at the root and every narrower run publishes beside it, in a
     # directory of its own: a quick run replaces the quick round, never the baseline it
     # did not shoot.
-    key = round_key(arguments.quick, arguments.theme, arguments.size, arguments.only, arguments.language)
+    key = round_key(arguments.quick, arguments.theme, arguments.size, arguments.only,
+                    arguments.language, arguments.zoom)
     dest = round_directory(published, key)
     print("round " + key + " publishes to " + str(dest))
     return capture(published, dest, binary, passthrough)

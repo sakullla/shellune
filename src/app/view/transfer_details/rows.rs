@@ -24,8 +24,7 @@ impl ShelluneView {
         } else {
             1.0
         };
-        (self.viewport_width - self.workbench_left_inline_width()) * share
-            >= self.metrics().scale(ROOMY_LIST_WIDTH)
+        self.bottom_drawer_width() * share >= self.metrics().scale(ROOMY_LIST_WIDTH)
     }
 
     pub(super) fn transfer_list(&self, scope: Scope, cx: &mut Context<Self>) -> Div {

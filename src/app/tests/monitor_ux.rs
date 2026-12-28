@@ -790,6 +790,10 @@ fn fullscreen(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool 
 #[gpui::test]
 async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let small = size(px(720.0), px(480.0));
+    vcx.simulate_resize(small);
+    let small_title = title_in_page(vcx);
+    vcx.simulate_resize(design_window());
     let title = title_in_page(vcx);
     vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let offered = |vcx: &mut VisualTestContext| {
@@ -846,6 +850,14 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
         title,
         "the title stands where the hosts' does"
     );
+    vcx.simulate_resize(small);
+    assert_eq!(
+        title_in_page(vcx),
+        small_title,
+        "also in the smallest window"
+    );
+    vcx.simulate_resize(design_window());
+    redraw(vcx);
     let details = ["cpu", "memory", "disk", "network"]
         .map(|id| -> &'static str { format!("monitor.{id}.detail").leak() });
     for detail in details {
@@ -1024,6 +1036,39 @@ fn the_filters_stay_in_their_track_above_the_table(
                 vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
                 vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
                 redraw(vcx);
+            }
+            // The menu of the sampling times, at the widest spacing as well.
+            use crate::app::theme::UiDensity;
+            for density in [UiDensity::Comfortable, UiDensity::Auto] {
+                vcx.update(|_, app| {
+                    view.update(app, |v, cx| {
+                        v.set_ui_density_for_test(density, cx);
+                        v.monitor_state_mut_for_test(id)
+                            .select_tab(MonitorTab::Resources);
+                    })
+                });
+                redraw(vcx);
+                assert_inside_bounds(
+                    bounds_of(vcx, "monitor.header.updated"),
+                    bounds_of(vcx, "monitor.header"),
+                    &format!("{place} {zoom:?} {locale:?} {density:?}: the last sample"),
+                );
+                click(vcx, "monitor.interval");
+                redraw(vcx);
+                let menu = bounds_of(vcx, "monitor.interval.menu");
+                for choice in [
+                    "window.1m",
+                    "window.15m",
+                    "interval.option.1",
+                    "interval.option.60",
+                ] {
+                    let choice = format!("monitor.{choice}");
+                    let at = bounds_of(vcx, &choice);
+                    let what = format!("{place} {zoom:?} {locale:?} {density:?}: {choice}");
+                    assert_inside_bounds(at, menu, &what);
+                    assert!(menu.right() - at.right() >= px(8.0), "{what}: {at:?}");
+                }
+                click(vcx, "monitor.interval");
             }
             for (tab, track, choices, below) in [
                 (

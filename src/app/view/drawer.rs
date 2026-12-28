@@ -463,7 +463,7 @@ impl ShelluneView {
             + metrics.space(spacing::TIGHT) * 2.0
             + metrics.space(spacing::HALF) * 2.0
             + gap * 2.0;
-        let width = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0)) - frame;
+        let width = self.bottom_drawer_width() - frame;
         let all_named = tabs_meta.iter().fold(px(0.0), |sum, (_, _, label, badge)| {
             sum + named(label, *badge)
         });

@@ -197,6 +197,10 @@ impl ShelluneView {
                                 .map(|label| {
                                     if item.wraps && !kind.uses_list() {
                                         label.flex_1().whitespace_normal()
+                                    } else if item.detail.is_none() {
+                                        // The rest of the row: a label as wide as its words may
+                                        // be rounded narrower and lose the last of them.
+                                        label.flex_1().truncate()
                                     } else {
                                         label.flex_shrink().truncate()
                                     }
@@ -218,9 +222,6 @@ impl ShelluneView {
                                 .text_color(theme::swatch(palette::TEXT_MUTED))
                                 .child(detail)
                         }))
-                        .when(item.detail.is_none() && !item.wraps, |entry| {
-                            entry.child(div().flex_1())
-                        })
                         .children(item.badge.clone().map(|(label, tone)| {
                             components::chip_within(label, tone, metrics).max_w(relative(0.36))
                         }))

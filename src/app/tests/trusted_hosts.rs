@@ -86,6 +86,35 @@ async fn trust_rechecks_the_vault_after_verification_without_touching_either_loc
             view.security_hold_verify_for_test(true);
         })
     });
+    // The two commands stay on the page in the smallest window with the largest text.
+    for locale in [Locale::English, Locale::Chinese] {
+        for zoom in Zoom::ALL {
+            let window = size(px(720.), px(480.));
+            cx.simulate_resize(window);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_zoom_for_test(zoom, cx);
+                })
+            });
+            redraw(cx);
+            let what = format!("{locale:?} {zoom:?}");
+            let toolbar = bounds_of(cx, "security.trust.toolbar");
+            assert_within_width(toolbar, window, &what);
+            for part in ["search", "import", "export"] {
+                let part = format!("security.trust.{part}");
+                assert_inside_bounds(bounds_of(cx, &part), toolbar, &format!("{what}: {part}"));
+            }
+        }
+    }
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_locale(Locale::English);
+            view.set_zoom_for_test(Zoom::Regular, cx);
+        })
+    });
+    redraw(cx);
     // The right button and Shift+F10 open the same row menu, and Escape leaves the
     // keyboard on the list.
     let selected =

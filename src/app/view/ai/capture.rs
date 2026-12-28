@@ -575,6 +575,40 @@ impl ShelluneView {
         Ok(())
     }
 
+    /// The full page of a conversation whose command waits for an answer, with three
+    /// messages that came meanwhile.
+    pub(crate) fn capture_ai_page_review(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.capture_chat_overlay(ChatOverlay::Command, window, cx)?;
+        self.workspace.select(Destination::Ai);
+        for (tone, title, detail) in [
+            (
+                Tone::Danger,
+                "build-01",
+                "Connection lost: the server closed the connection",
+            ),
+            (
+                Tone::Warning,
+                "api-02",
+                "Upload paused: 2 files already exist",
+            ),
+            (Tone::Positive, "Saved", ""),
+        ] {
+            let detail = (!detail.is_empty()).then(|| detail.to_owned());
+            self.toast(tone, title, detail, cx);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_ai_page_review_ready(&self) -> Result<(), String> {
+        (self.ai_page_review_drawn() && self.capture_toast_count() == 3)
+            .then_some(())
+            .ok_or_else(|| "the page shows no waiting request with three messages".to_owned())
+    }
+
     fn capture_chat_review(
         &mut self,
         scene: ChatOverlay,

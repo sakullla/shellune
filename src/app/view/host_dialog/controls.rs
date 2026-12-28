@@ -544,7 +544,11 @@ impl ShelluneView {
         );
         let metrics = self.metrics();
         let anchor = focus.clone();
-        let mut row = components::segmented(metrics)
+        let choices = choices.map(|(value, id, label)| (value, id, label.into()));
+        let labels = choices
+            .iter()
+            .map(|(_, _, label): &(T, &'static str, SharedString)| label.as_ref());
+        let mut row = components::segmented_in(self.host_form_width(), labels, metrics)
             .relative()
             .track_focus(focus)
             .on_mouse_down(

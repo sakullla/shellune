@@ -892,6 +892,14 @@ impl DesktopPane {
         cx.notify();
     }
 
+    /// Draws the pane as it is in full screen, for a capture: the window itself, which is
+    /// never shown, keeps its size.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen = true;
+        cx.notify();
+    }
+
     /// Enters or leaves the whole window.
     pub fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_fullscreen(!self.fullscreen, window, cx);
@@ -3227,7 +3235,7 @@ impl DesktopPane {
         const COMPACT_BADGE_THRESHOLD: f32 = 820.0;
         // Every control fits one line of a pane this wide. Only a narrower one - a split
         // of a small window - folds the bar onto a second line.
-        const ONE_LINE_WIDTH: f32 = 660.0;
+        const ONE_LINE_WIDTH: f32 = 610.0;
         let strings = self.locale.strings();
         let pane_width = self
             .viewport

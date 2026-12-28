@@ -1210,26 +1210,52 @@ pub fn segment(label: impl Into<SharedString>, selected: bool, metrics: Metrics)
 
 /// The track a row of [`segment`]s sits in.
 ///
-/// The track shrinks to its column and wraps. `flex_none` would keep it at the sum of its
-/// segments: the settings scroller's horizontal overflow is visible, so that sum becomes
-/// the scroller's minimum width, the row grows past the window, and `flex_wrap` never
-/// sees a definite line to wrap on. The test font draws CJK narrower than the DirectWrite
-/// font the window uses, so the same track stays inside the test window and still paints
-/// past the right edge on Windows.
+/// It is as wide as its segments and stays on one line. A track sized to its content may be
+/// rounded narrower than its segments, and one that wraps would then draw the last of them
+/// below itself, over what follows. Choices that may not fit their column take
+/// [`segmented_lines`], or [`segmented_in`] where the room is known.
 pub fn segmented(metrics: Metrics) -> Div {
     div()
         .flex()
-        .flex_shrink()
-        .flex_wrap()
+        .flex_none()
         .items_center()
-        .min_w_0()
-        .max_w_full()
         .gap(metrics.space(spacing::HALF))
         .p(metrics.space(spacing::HALF))
         .rounded(metrics.radius_medium())
         .bg(theme::swatch(palette::SEGMENT_TRACK))
         .border_1()
         .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+}
+
+/// A [`segmented`] track for choices that may need more than one line: it takes the whole
+/// width of its column, which gives the line it wraps in a known length.
+pub fn segmented_lines(metrics: Metrics) -> Div {
+    segmented(metrics)
+        .flex_shrink()
+        .flex_wrap()
+        .min_w_0()
+        .max_w_full()
+        .w_full()
+}
+
+/// The track for `labels` in a column of `room`: one line where all of them fit, else as
+/// many as they need.
+pub(crate) fn segmented_in<'a>(
+    room: Pixels,
+    labels: impl IntoIterator<Item = &'a str>,
+    metrics: Metrics,
+) -> Div {
+    // Every segment with the gap after it, then the track's own padding and border.
+    let gap = metrics.space(spacing::HALF);
+    let reserved = labels
+        .into_iter()
+        .map(|label| segment_reserved_width(label, metrics) + gap)
+        .fold(gap + px(HAIRLINE_WIDTH * 2.0), |sum, width| sum + width);
+    if reserved <= room {
+        segmented(metrics)
+    } else {
+        segmented_lines(metrics)
+    }
 }
 
 /// Em widths reserved so a label is at least as wide as a UI font, not the test font.
@@ -2791,8 +2817,9 @@ pub const PAGE_MARGIN: f32 = spacing::LOOSE;
 /// The space between a full page's title and its content, before density and zoom (R7).
 pub const PAGE_TITLE_GAP: f32 = spacing::BASE;
 
-/// The widest a full page's settings or form column grows, before zoom (R7). Tables and
-/// terminals take the whole page.
+/// The widest a full page's settings, form or list of names grows, before zoom (R7), so
+/// that what stands at the end of a row is read together with its start. Tables with
+/// column heads and terminals take the whole page.
 pub const PAGE_CONTENT_MAX_WIDTH: f32 = 960.0;
 
 /// The head of a full page: its title at one size and one place, so the title stays still
@@ -3487,6 +3514,15 @@ pub fn disclosure(
         )
 }
 
+/// Lets a group that wraps take a little of the line's spare room.
+///
+/// A group exactly as wide as its content can come out a fraction of a pixel short of it
+/// and wrap its last item onto a line nobody left room for.
+pub fn with_slack(mut group: Div) -> Div {
+    group.style().flex_grow = Some(0.01);
+    group
+}
+
 /// The narrowest the quiet note at the left of a [`modal_footer_noted`] is drawn
 /// before the actions move to a line of their own.
 pub const FOOTER_NOTE_MIN_WIDTH: f32 = 160.0;
@@ -3498,6 +3534,7 @@ pub const FOOTER_NOTE_MIN_WIDTH: f32 = 160.0;
 /// does not fit beside them, the actions take a line of their own and stay on the
 /// right, so the primary action is always the last thing at the right edge.
 pub fn modal_footer_noted(note: Div, actions: Div, metrics: Metrics) -> Div {
+    let actions = with_slack(actions);
     modal_footer(metrics)
         .justify_between()
         .child(

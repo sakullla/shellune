@@ -1018,7 +1018,7 @@ impl ShelluneView {
     }
 
     /// The space remaining for the records after the single unified left sidebar and page margins (R2).
-    fn home_records_width(&self) -> Pixels {
+    pub(super) fn home_records_width(&self) -> Pixels {
         let metrics = self.metrics();
         let left_width = self.workbench_left_inline_width();
         let gutter = metrics.space(super::SESSION_SHEET_GUTTER);
@@ -2134,11 +2134,16 @@ impl ShelluneView {
         let ux = copy::ux();
         let short = self.viewport_height < metrics.scale(SHORT_HEIGHT);
 
+        // The welcome is centred on the page; everything else is a list of names.
+        let widest = metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)
+            + metrics.space(components::PAGE_MARGIN) * 2.0;
         let mut body = div()
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
             .min_w_0()
+            .when(!self.home_welcome_shown(), |body| body.max_w(widest))
             .when(!short, |body| body.min_h_0())
             .gap(metrics.space(spacing::TIGHT))
             .px(metrics.space(components::PAGE_MARGIN))
@@ -2319,7 +2324,7 @@ impl ShelluneView {
             })
             .when(!short, |column| column.min_h_0().overflow_hidden())
             .child(self.home_head(list, cx))
-            .child(self.home_search_row(window, cx))
+            .child(self.home_search_row(window, cx).max_w(widest))
             .child(body)
     }
 
@@ -2531,7 +2536,7 @@ impl ShelluneView {
                         )
                         .child(control)
                 };
-                let mut protocols = components::segmented(metrics);
+                let mut protocols = components::segmented_lines(metrics);
                 for protocol in HostProtocolFilter::ALL {
                     let chosen = self.hosts.filter().protocol() == protocol;
                     protocols = protocols.child(
@@ -2550,7 +2555,7 @@ impl ShelluneView {
                             })),
                     );
                 }
-                let mut statuses = components::segmented(metrics);
+                let mut statuses = components::segmented_lines(metrics);
                 for status in HostStatusFilter::ALL {
                     let chosen = self.hosts.filter().status() == status;
                     statuses = statuses.child(
@@ -2580,8 +2585,7 @@ impl ShelluneView {
                 if !saved_tags.is_empty() {
                     let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
                     let active_tag = self.hosts.filter().tag().map(str::to_lowercase);
-                    let mut tags_row = components::segmented(metrics)
-                        .flex_wrap()
+                    let mut tags_row = components::segmented_lines(metrics)
                         .debug_selector(|| "hosts.filter.tags".to_owned());
                     tags_row = tags_row.child(
                         components::segment(
@@ -2619,7 +2623,7 @@ impl ShelluneView {
                 }
                 // The recent view is ordered by when, so it offers no other order.
                 if self.hosts.section() != HomeSection::Recent {
-                    let mut sorts = components::segmented(metrics);
+                    let mut sorts = components::segmented_lines(metrics);
                     for sort in HostSort::ALL {
                         let chosen = self.hosts.sort() == sort;
                         sorts = sorts.child(

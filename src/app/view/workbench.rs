@@ -1179,6 +1179,23 @@ impl ShelluneView {
         }
     }
 
+    /// What the bottom drawer has beside the sidebar and the right dock.
+    pub(super) fn bottom_drawer_width(&self) -> Pixels {
+        let available = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
+        let tools = self.effective_right_dock_tools();
+        let docked = match self.right_dock_layout() {
+            // A dock over the whole width covers the drawer instead of narrowing it.
+            RightDockLayout::Hidden | RightDockLayout::NarrowFull => px(0.0),
+            RightDockLayout::SideBySide => tools
+                .iter()
+                .fold(px(0.0), |sum, &tool| sum + self.right_dock_tool_width(tool)),
+            RightDockLayout::Stacked | RightDockLayout::SingleTabbed => tools
+                .first()
+                .map_or(px(0.0), |&tool| self.right_dock_tool_width(tool)),
+        };
+        (available - docked).max(px(0.0))
+    }
+
     /// Whether `tool` is currently open AND visibly rendered in the right dock (R3).
     pub(super) fn right_dock_tool_drawn(&self, tool: DockTool) -> bool {
         if self.tool.is_some() {

@@ -101,10 +101,6 @@ const MCP_APPROVAL_MAX_SHARE: f32 = 0.6;
 /// Minimum readable width for grant scope text before wrapping the action.
 const MCP_GRANT_DESCRIPTION_MIN_WIDTH: f32 = 180.0;
 
-/// Narrowest the approval footer's timeout sentence gets before the buttons wrap
-/// under it, before zoom.
-const MCP_APPROVAL_HINT_MIN_WIDTH: f32 = 160.0;
-
 /// Maximum height of the tool list on the settings page, before zoom; a longer list
 /// scrolls inside it.
 const MCP_TOOLS_MAX_HEIGHT: f32 = 260.0;
@@ -7277,7 +7273,7 @@ impl ShelluneView {
             .children(deny_reason_row);
 
         // 3. The decision row, outside the scrolling part so it is always reachable:
-        //    the keyboard hint at the left; Reject, its menu and Approve at the right.
+        //    Reject, its menu and Approve. The key that reaches them is in Reject's tooltip.
         //    Strictly NO "Approve all" (R10).
         let deny_id = SharedString::from(format!("mcp.approval.deny.{request_id}"));
         let approve_id = SharedString::from(format!("mcp.approval.approve.{request_id}"));
@@ -7312,6 +7308,7 @@ impl ShelluneView {
                                 metrics,
                             )
                             .id(deny_id)
+                            .tooltip(components::tooltip(keyboard_hint))
                             .debug_selector(|| "mcp.approval.deny".to_owned()),
                             move |view, by_key, window, cx| {
                                 view.mcp_banner_answer(request_id, false, by_key, window, cx);
@@ -7340,21 +7337,11 @@ impl ShelluneView {
             .flex_none()
             .flex_wrap()
             .items_center()
-            .justify_between()
+            .justify_end()
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "mcp.approval.footer".to_owned())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(metrics.scale(MCP_APPROVAL_HINT_MIN_WIDTH))
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .debug_selector(|| "mcp.approval.keyboard_hint".to_owned())
-                    .child(SharedString::from(keyboard_hint)),
-            )
             .child(action_buttons);
 
         let bar_inset = metrics.space(spacing::BASE);
@@ -8323,8 +8310,6 @@ impl ShelluneView {
         // Generic transport sub-switch (Streamable HTTP vs stdio bridge).
         let generic_switch = is_generic.then(|| {
             components::segmented(metrics)
-                .flex_nowrap()
-                .flex_none()
                 .debug_selector(|| "settings.mcp.preset.generic.transport".to_owned())
                 .child(
                     self.mcp_control(
@@ -8364,8 +8349,6 @@ impl ShelluneView {
 
         // Token embed mode toggle (`EnvVar` default for project-local configs vs `Inline`).
         let token_mode_switch = components::segmented(metrics)
-            .flex_nowrap()
-            .flex_none()
             .debug_selector(|| "settings.mcp.preset.token_mode".to_owned())
             .child(
                 self.mcp_control(

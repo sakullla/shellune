@@ -5,7 +5,8 @@ use super::*;
 use crate::app::components::{Attention, ControlState};
 use crate::app::snippets::CommandTarget;
 use crate::app::view::drawer::{
-    drawer_details, drawer_page, drawer_row_height, drawer_status_icon, drawer_toolbar,
+    DETAILS_SHARE, drawer_details, drawer_page, drawer_row_height, drawer_status_icon,
+    drawer_toolbar,
 };
 use crate::app::view::shell::PickerItem;
 use crate::app::workbench::BottomDrawerTab;
@@ -15,6 +16,8 @@ use shellune_storage::{CommandHistoryEntry, CommandHistorySource};
 const HISTORY_HOST_MAX: f32 = 128.0;
 const HISTORY_TIME_WIDTH: f32 = 84.0;
 const HISTORY_PREVIEW_CHARS: usize = 180;
+/// The shortest drawer whose details have room for two lines of buttons.
+const DETAILS_TWO_LINES: f32 = 240.0;
 const HISTORY_DIALOG_WIDTH: f32 = 960.0;
 
 #[derive(Default)]
@@ -538,6 +541,7 @@ impl ShelluneView {
         modal: &CommandHistoryModal,
         entry: &CommandHistoryEntry,
         can_insert: bool,
+        short: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -628,6 +632,36 @@ impl ShelluneView {
             .gap(metrics.space(spacing::HALF))
             .debug_selector(|| "history.toolbar".to_owned());
         let index = modal.selected;
+        // In the smallest drawer the tools and the two ways to use the command need two
+        // lines, and there is height for one: the command's own buttons keep it, beside
+        // where they send it. A taller drawer has the tools again.
+        let line = [ops.history_insert, ops.history_run_confirm]
+            .into_iter()
+            .fold(metrics.hit_target() * 5.0, |sum, label| {
+                sum + components::segment_reserved_width(label, metrics)
+                    + metrics.space(spacing::TIGHT)
+            });
+        let cramped = can_insert && short && self.bottom_drawer_width() * DETAILS_SHARE < line;
+        let target = can_insert.then(|| {
+            let target = self.command_destination(modal.results.target.as_ref(), cx);
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                .id("history.destination")
+                .debug_selector(|| "history.destination".to_owned())
+                .tooltip(components::tooltip(target.clone()))
+                .child(SharedString::from(target))
+        });
+        let (beside, above) = if cramped {
+            (target, None)
+        } else {
+            (None, target)
+        };
+        actions = actions
+            .when(cramped, |row| row.flex_nowrap())
+            .children(beside.map(|target| target.flex_1()));
         for (enabled, key, action, icon, label) in [
             (
                 true,
@@ -665,7 +699,7 @@ impl ShelluneView {
                 ops.history_delete,
             ),
         ] {
-            if !enabled {
+            if !enabled || cramped {
                 continue;
             }
             let choice = modal.choice(index);
@@ -680,7 +714,7 @@ impl ShelluneView {
             actions = actions.child(modal.ring.control(key, ring_room(button), cx));
         }
         if can_insert {
-            actions = actions.child(div().flex_1());
+            actions = actions.when(!cramped, |row| row.child(div().flex_1()));
             for (key, label, action, variant, shortcut) in [
                 (
                     "history.fill",
@@ -716,20 +750,7 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT))
             .child(summary)
             .child(command)
-            .when(can_insert, |panel| {
-                let target = self.command_destination(modal.results.target.as_ref(), cx);
-                panel.child(
-                    div()
-                        .flex_none()
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(colors::TEXT_SECONDARY))
-                        .id("history.destination")
-                        .debug_selector(|| "history.destination".to_owned())
-                        .tooltip(components::tooltip(target.clone()))
-                        .child(SharedString::from(target)),
-                )
-            })
+            .children(above.map(|target| target.flex_none()))
             .child(actions)
     }
 
@@ -933,6 +954,8 @@ impl ShelluneView {
         let modal = self.command_history_modal.as_ref().expect("open history");
         let mut controls = self.history_controls(modal, cx);
         let warning = self.history_read_problem(modal, cx);
+        let short = self.bottom_drawer_showing(BottomDrawerTab::History)
+            && self.bottom_drawer_rendered_height(window) < metrics.scale(DETAILS_TWO_LINES);
         let content = if let Some(entry) = &modal.results.anchor {
             div()
                 .flex()
@@ -941,7 +964,7 @@ impl ShelluneView {
                 .min_w_0()
                 .gap(metrics.space(spacing::TIGHT))
                 .child(self.history_rows(modal, can_insert, cx))
-                .child(self.history_preview(modal, entry, can_insert, cx))
+                .child(self.history_preview(modal, entry, can_insert, short, cx))
         } else {
             let filtered = !self.command_history.is_empty();
             div()

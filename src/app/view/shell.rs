@@ -2054,12 +2054,13 @@ impl ShelluneView {
             + metrics.scale(SEGMENTED_FLOOR_PADDING) * 2.0
             + px(components::HAIRLINE_WIDTH * 2.0);
         let cap = components::settings_row_content_cap(metrics);
-        let mut control = components::segmented(metrics)
-            .min_w(floor.min(cap))
-            // A track sized to its content may be rounded narrower than its choices, and
-            // one that wraps would then draw the last of them below the others.
-            .when(floor <= cap, |track| track.flex_nowrap().flex_none())
-            .debug_selector(move || id.to_owned());
+        let mut control = if floor <= cap {
+            components::segmented(metrics)
+        } else {
+            components::segmented_lines(metrics).w_auto()
+        }
+        .min_w(floor.min(cap))
+        .debug_selector(move || id.to_owned());
         let count = options.len();
         for (index, (label, selected)) in options.into_iter().enumerate() {
             let pick = pick.clone();

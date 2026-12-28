@@ -388,7 +388,7 @@ impl ShelluneView {
         let keyed = !off && self.proxy_kind_focus.is_focused(window);
         let pointed = self.proxy_kind_pointed(form);
         let mut choices =
-            components::segmented(metrics).debug_selector(move || format!("{prefix}.kind"));
+            components::segmented_lines(metrics).debug_selector(move || format!("{prefix}.kind"));
         if !off {
             choices = choices
                 .track_focus(&self.proxy_kind_focus)

@@ -21,7 +21,7 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT))
             .px(metrics.space(spacing::BASE))
             .py(gap);
-        let (name, subtitle, icon, referencing, actions) = match record {
+        let (name, subtitle, referencing, actions) = match record {
             SecurityRecord::Key(id) => {
                 let meta = content.key(id)?.meta();
                 let hosts = self.referencing_records(Some(id), None);
@@ -91,7 +91,7 @@ impl ShelluneView {
                 let kind = profile
                     .map(|p| p.label)
                     .unwrap_or_else(|| strings.kind_key.to_owned());
-                (meta.name(), kind, Icon::Key, hosts, actions)
+                (meta.name(), kind, hosts, actions)
             }
             SecurityRecord::Credential(id) => {
                 let entry = content.credential(id)?;
@@ -133,7 +133,6 @@ impl ShelluneView {
                 (
                     meta.name(),
                     strings.kind_credential.to_owned(),
-                    Icon::Lock,
                     self.referencing_records(None, Some(id)),
                     actions,
                 )
@@ -148,7 +147,6 @@ impl ShelluneView {
             .p(gap)
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .child(components::leading_icon(icon, Tone::Accent, metrics))
             .child(
                 div()
                     .flex()
@@ -541,6 +539,7 @@ impl ShelluneView {
             .flex_none()
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .w_full()
             .flex_wrap()
             .items_center()
             .gap(metrics.space(spacing::HALF))

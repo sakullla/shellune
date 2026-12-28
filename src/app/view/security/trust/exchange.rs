@@ -312,7 +312,7 @@ impl ShelluneView {
         let section = import.section;
         let count = section.count(&data);
         let added = data.new_indices.len();
-        let mut tabs = components::segmented(metrics).w_full().flex_none();
+        let mut tabs = components::segmented_lines(metrics).flex_none();
         for target in Section::ALL {
             let n = target.count(&data);
             if n == 0 {

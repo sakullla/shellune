@@ -178,10 +178,13 @@ impl ShelluneView {
         let rows = self.visible_trust_rows();
         let total = self.trust_index().len();
         let export_scope = copy::fill(strings.trust_export_scope, &[("count", &total.to_string())]);
+        // The two commands go under the search where the three do not fit on one line.
         let toolbar = div()
             .flex()
+            .flex_wrap()
             .flex_none()
             .w_full()
+            .debug_selector(|| "security.trust.toolbar".to_owned())
             .min_w_0()
             .items_center()
             .gap(metrics.space(spacing::SNUG))

@@ -238,8 +238,9 @@ impl DesktopPane {
                     self.certificate_scroll.clone(),
                 )),
         );
+        let mut remember = None;
         if !question.fingerprint.is_empty() {
-            card = card.child(
+            remember = Some(
                 components::checkbox(
                     "desktop.certificate.remember",
                     strings.desktop_certificate_remember,
@@ -272,8 +273,11 @@ impl DesktopPane {
                 .pt(metrics.space(spacing::SNUG))
                 .border_t_1()
                 .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .justify_end()
+                .flex_wrap()
+                .items_center()
                 .gap(metrics.scale(spacing::TIGHT))
+                .children(remember)
+                .child(div().flex_1())
                 .child(
                     components::compact_button(
                         strings.desktop_certificate_reject,

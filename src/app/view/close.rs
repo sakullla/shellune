@@ -181,10 +181,6 @@ impl ShelluneView {
                         .flex_none()
                         .gap(metrics.space(spacing::HAIRLINE))
                         .py(metrics.space(spacing::TIGHT))
-                        .when(index > 0, |row| {
-                            row.border_t_1()
-                                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                        })
                         .tooltip(components::tooltip(line))
                         .child(
                             div()
@@ -248,10 +244,6 @@ impl ShelluneView {
                         .flex_none()
                         .py(metrics.space(spacing::TIGHT))
                         .gap(metrics.space(spacing::HAIRLINE))
-                        .when(index > 0, |row| {
-                            row.border_t_1()
-                                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                        })
                         .when(!heading.is_empty(), |row| {
                             row.child(
                                 div()

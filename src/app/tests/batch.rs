@@ -93,6 +93,42 @@ async fn a_preview_without_confirmation_opens_no_connection(cx: &mut TestAppCont
     preview_batch(cx, &view, 3);
     write_commands(cx, &["uptime"]);
 
+    // The way to run them is whole at every size of text and spacing.
+    use crate::app::theme::{UiDensity, Zoom};
+    for density in [
+        UiDensity::Compact,
+        UiDensity::Regular,
+        UiDensity::Comfortable,
+    ] {
+        for (zoom, locale) in Zoom::ALL
+            .into_iter()
+            .flat_map(|zoom| [(zoom, Locale::Chinese), (zoom, Locale::English)])
+        {
+            cx.simulate_resize(size(px(720.0), px(480.0)));
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_ui_density_for_test(density, cx);
+                    view.set_zoom_for_test(zoom, cx);
+                });
+            });
+            redraw(cx);
+            assert_inside_bounds(
+                bounds_of(cx, "batch.preview.confirm"),
+                bounds_of(cx, "batch.dialog.footer"),
+                &format!("{density:?} {zoom:?} {locale:?}"),
+            );
+        }
+    }
+    cx.simulate_resize(design_window());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_ui_density_for_test(UiDensity::Auto, cx);
+            view.set_zoom_for_test(Zoom::Regular, cx);
+        });
+    });
+    redraw(cx);
+
     // The commands are written, the hosts are listed, and nothing has been reached.
     cx.update(|_window, app| {
         let view = view.read(app);

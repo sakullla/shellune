@@ -2,6 +2,7 @@
 
 //! User-visible vault safety, navigation, and layout at desktop dimensions.
 use super::*;
+use crate::app::theme::{UiDensity, Zoom};
 use shellune_storage::MemorySecrets;
 
 /// Writes a vault holding one shared credential with `password`, and returns its id.
@@ -197,6 +198,27 @@ async fn the_vault_is_filtered_and_its_rows_commanded_from_the_keyboard(cx: &mut
         );
     }
     let place = bounds_of(cx, "security.credential.copy-password.0");
+
+    // In the smallest window with the largest text a row still has room for its name.
+    for (window, density, zoom) in [
+        (
+            size(px(720.0), px(480.0)),
+            UiDensity::Comfortable,
+            Zoom::Comfortable,
+        ),
+        (size(px(1120.0), px(720.0)), UiDensity::Auto, Zoom::Regular),
+    ] {
+        cx.simulate_resize(window);
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.set_ui_density_for_test(density, cx);
+                view.set_zoom_for_test(zoom, cx);
+            });
+        });
+        redraw(cx);
+        let name = bounds_of(cx, "security.credential.facts.0");
+        assert!(name.size.width > px(160.0), "{window:?}: {name:?}");
+    }
 
     // The row under the keyboard's cursor shows its commands, and nothing moves.
     click(cx, "security.search");

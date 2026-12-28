@@ -678,19 +678,14 @@ impl ShelluneView {
         };
         let footer = components::modal_footer(metrics)
             .debug_selector(|| "terminal.paste.footer".to_owned())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(|| "terminal.paste.safe".to_owned())
-                    .child(SharedString::from(hint)),
-            )
             .child(components::tab_button(
                 components::button(strings.terminal_paste_cancel, Variant::Secondary, metrics)
                     .id("terminal.paste.cancel")
                     .tab_index(2)
+                    .tooltip(components::tooltip(format!(
+                        "{} (Esc)",
+                        strings.terminal_paste_cancel
+                    )))
                     .debug_selector(|| "terminal.paste.cancel".to_owned())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if view
@@ -702,7 +697,12 @@ impl ShelluneView {
                         }
                     })),
             ))
-            .child(confirm.debug_selector(|| "terminal.paste.confirm".to_owned()));
+            .child(
+                // What the keys do here, which changes once the text is being edited.
+                confirm
+                    .tooltip(components::tooltip(hint))
+                    .debug_selector(|| "terminal.paste.confirm".to_owned()),
+            );
         Some(
             self.modal_with(
                 window,

@@ -964,8 +964,7 @@ impl ShelluneView {
         } else {
             1.0
         };
-        (self.viewport_width - self.workbench_left_inline_width()) * share
-            >= self.metrics().scale(ROOMY_LIST_WIDTH)
+        self.bottom_drawer_width() * share >= self.metrics().scale(ROOMY_LIST_WIDTH)
     }
     /// One line of the list: the tunnel, its route or what went wrong with it, and the
     /// switch. The rest is in its menu and, once chosen, in the details.

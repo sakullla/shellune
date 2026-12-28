@@ -193,8 +193,8 @@ impl ShelluneView {
             .and_then(|id| self.ai_providers.get(id))
             .is_some_and(AiProviderConfig::has_api_key);
 
-        let mut preset_row =
-            components::segmented(metrics).debug_selector(|| "settings.ai.presets".to_owned());
+        let mut preset_row = components::segmented_lines(metrics)
+            .debug_selector(|| "settings.ai.presets".to_owned());
         for preset in AiProviderPreset::ALL {
             let selector = preset.selector();
             preset_row = preset_row.child(
@@ -213,49 +213,57 @@ impl ShelluneView {
             );
         }
 
-        let protocol_row = components::segmented(metrics)
-            .child(
-                components::segment(
-                    strings.protocol_openai,
-                    editor.protocol == AiProtocol::OpenAiCompatible,
-                    metrics,
-                )
-                .id("settings.ai.protocol.openai")
-                .debug_selector(|| "settings.ai.protocol.openai".to_owned())
-                .when(!save_pending, |button| {
-                    button.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_provider_select_protocol(AiProtocol::OpenAiCompatible, cx);
-                    }))
-                }),
+        let protocol_row = components::segmented_in(
+            components::settings_row_content_cap(metrics),
+            [
+                strings.protocol_openai,
+                strings.protocol_openai_responses,
+                strings.protocol_anthropic,
+            ],
+            metrics,
+        )
+        .child(
+            components::segment(
+                strings.protocol_openai,
+                editor.protocol == AiProtocol::OpenAiCompatible,
+                metrics,
             )
-            .child(
-                components::segment(
-                    strings.protocol_openai_responses,
-                    editor.protocol == AiProtocol::OpenAiResponses,
-                    metrics,
-                )
-                .id("settings.ai.protocol.responses")
-                .debug_selector(|| "settings.ai.protocol.responses".to_owned())
-                .when(!save_pending, |button| {
-                    button.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_provider_select_protocol(AiProtocol::OpenAiResponses, cx);
-                    }))
-                }),
+            .id("settings.ai.protocol.openai")
+            .debug_selector(|| "settings.ai.protocol.openai".to_owned())
+            .when(!save_pending, |button| {
+                button.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.ai_provider_select_protocol(AiProtocol::OpenAiCompatible, cx);
+                }))
+            }),
+        )
+        .child(
+            components::segment(
+                strings.protocol_openai_responses,
+                editor.protocol == AiProtocol::OpenAiResponses,
+                metrics,
             )
-            .child(
-                components::segment(
-                    strings.protocol_anthropic,
-                    editor.protocol == AiProtocol::Anthropic,
-                    metrics,
-                )
-                .id("settings.ai.protocol.anthropic")
-                .debug_selector(|| "settings.ai.protocol.anthropic".to_owned())
-                .when(!save_pending, |button| {
-                    button.on_click(cx.listener(|this, _event, _window, cx| {
-                        this.ai_provider_select_protocol(AiProtocol::Anthropic, cx);
-                    }))
-                }),
-            );
+            .id("settings.ai.protocol.responses")
+            .debug_selector(|| "settings.ai.protocol.responses".to_owned())
+            .when(!save_pending, |button| {
+                button.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.ai_provider_select_protocol(AiProtocol::OpenAiResponses, cx);
+                }))
+            }),
+        )
+        .child(
+            components::segment(
+                strings.protocol_anthropic,
+                editor.protocol == AiProtocol::Anthropic,
+                metrics,
+            )
+            .id("settings.ai.protocol.anthropic")
+            .debug_selector(|| "settings.ai.protocol.anthropic".to_owned())
+            .when(!save_pending, |button| {
+                button.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.ai_provider_select_protocol(AiProtocol::Anthropic, cx);
+                }))
+            }),
+        );
 
         let name_control = if save_pending {
             ai_read_only_field(
@@ -498,8 +506,6 @@ impl ShelluneView {
 
         // Generation options: max_output_limit, reasoning_effort (R2, R10).
         let mut effort_row = components::segmented(metrics)
-            .flex_nowrap()
-            .flex_none()
             .debug_selector(|| "settings.ai.editor.reasoning".to_owned());
         for (opt, label, sel) in [
             (

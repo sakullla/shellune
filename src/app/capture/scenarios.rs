@@ -3064,6 +3064,21 @@ fn show_files(
     show_files_of(view, window, cx, false)
 }
 
+/// The Files page of the drawer while a transfer and a tunnel run.
+fn show_busy_drawer(
+    view: &mut ShelluneView,
+    window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    show_files(view, window, cx)?;
+    let id = view.active_session().ok_or("missing file session")?;
+    let host = saved_hosts()?.into_iter().next().ok_or("missing host")?;
+    view.capture_forwards(&host, true, cx);
+    view.capture_transfer_queue(id, false, cx);
+    view.capture_open_bottom_drawer(crate::app::workbench::BottomDrawerTab::Files, cx);
+    Ok(())
+}
+
 /// The same view on a directory that really is empty (R6).
 fn show_empty_files(
     view: &mut ShelluneView,
@@ -5553,6 +5568,20 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: home_favorites_ready,
     },
     Scenario {
+        id: "home-search-group",
+        title: "首页 · 搜索命中分组",
+        category: Category::Home,
+        fixture: "the same 24 hosts, with prod typed into the search",
+        evidence: "shows the count beside the title and the group that found each host on its row",
+        start: || page(Destination::Hosts),
+        prepare: seed_home,
+        install: |view, _window, cx| {
+            view.search_hosts("prod", cx);
+            Ok(())
+        },
+        ready: home_hosts_ready,
+    },
+    Scenario {
         id: "home-direct",
         title: "首页 · 搜索里输入 user@host",
         category: Category::Home,
@@ -5788,6 +5817,52 @@ pub const SCENARIOS: &[Scenario] = &[
             view.capture_enter_focus_mode(window, cx)
         },
         ready: desktop_folded_ready,
+    },
+    Scenario {
+        id: "desktop-fullscreen-unencrypted",
+        title: "远程桌面 · 未加密的 VNC，全屏",
+        category: Category::Desktop,
+        fixture: "the same unencrypted VNC surface drawn as in full screen; no server was dialled",
+        evidence: "shows the handle naming the unencrypted connection in full screen; the hidden \
+                   window keeps its size, so the system's own full screen is not part of it",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, _window, cx| {
+            show_desktop_folded(view, &capture_vnc_record(), cx)?;
+            let id = view.active_session().ok_or("no session")?;
+            if let Some(pane) = view.desktop_of(id).cloned() {
+                pane.update(cx, |pane, cx| pane.capture_fullscreen(cx));
+            }
+            Ok(())
+        },
+        ready: desktop_folded_ready,
+    },
+    Scenario {
+        id: "desktop-split-unencrypted",
+        title: "远程桌面 · 分屏时非当前窗格的未加密 VNC",
+        category: Category::Desktop,
+        fixture: "the same unencrypted VNC surface split with a display-only terminal, which has \
+                  the focus; no server was dialled",
+        evidence: "shows that the pane without the focus still names its unencrypted connection",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_desktop_folded(view, &capture_vnc_record(), cx)?;
+            view.capture_split_with_session(
+                SplitAxis::LeftRight,
+                LocalShell::new(SHOT_SHELL, SHOT_SHELL),
+                TRANSCRIPT.as_bytes(),
+                window,
+                cx,
+            )
+            .map(|_| ())
+            .ok_or_else(|| "the pane was not split".to_owned())
+        },
+        ready: |view, _cx| {
+            (view.open_sessions().len() == 2)
+                .then_some(())
+                .ok_or_else(|| "the two panes are not open".to_owned())
+        },
     },
     Scenario {
         id: "desktop-vnc-failed",
@@ -6665,6 +6740,43 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: files_ready,
     },
     Scenario {
+        id: "drawer-tabs-busy",
+        title: "工作区 · 抽屉页签带进行中的传输与转发",
+        category: Category::Terminal,
+        fixture: "one simulated remote session, a mixed queue of file transfers and two running \
+                  tunnels",
+        evidence: "shows the page names with their counts beside the commands of the Files page; \
+                   nothing was sent and no port was bound",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: show_busy_drawer,
+        ready: |view, _cx| {
+            (view.capture_transfer_count() == 26)
+                .then_some(())
+                .ok_or("missing transfers".into())
+        },
+    },
+    Scenario {
+        id: "drawer-tabs-busy-dock",
+        title: "工作区 · 停靠面板旁的抽屉页签",
+        category: Category::Terminal,
+        fixture: "the drawer-tabs-busy fixture with an idle AI panel beside the terminal",
+        evidence: "shows the narrow drawer's page icons with their counts beside the commands of \
+                   the Files page; nothing was sent and no port was bound",
+        start: || page(Destination::LocalShells),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            show_busy_drawer(view, window, cx)?;
+            view.open_ai_panel(cx);
+            Ok(())
+        },
+        ready: |view, _cx| {
+            (view.capture_transfer_count() == 26)
+                .then_some(())
+                .ok_or("missing transfers".into())
+        },
+    },
+    Scenario {
         id: "files-drawer-transfers",
         title: "文件 · 双栏目录与会话传输",
         category: Category::Terminal,
@@ -7019,6 +7131,24 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_ai_providers,
         install: show_ai_empty_terminal,
         ready: |view, cx| view.capture_ai_suggestions_ready(cx),
+    },
+    Scenario {
+        id: "ai-page-review-notices",
+        title: "AI · 全屏待审批与三条提示",
+        category: Category::Overlay,
+        fixture: "the fixed conversation with one command waiting for an answer and three fixed \
+                  messages",
+        evidence: "shows the messages on lines of their own, off the request and its buttons; \
+                   nothing was sent, run or decided",
+        start: || page(Destination::LocalShells),
+        prepare: seed_ai_history,
+        install: |view, window, cx| {
+            for host in saved_hosts()?.iter().take(1) {
+                view.attach_capture_remote_session(host, TRANSCRIPT.as_bytes(), Some(window), cx);
+            }
+            view.capture_ai_page_review(window, cx)
+        },
+        ready: |view, _cx| view.capture_ai_page_review_ready(),
     },
     Scenario {
         id: "ai-history",
@@ -7561,6 +7691,28 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: |view, _| settings_page_is_on(view, ("monitor", "monitor")),
     },
     Scenario {
+        id: "settings-notices",
+        title: "设置 · 提醒",
+        category: Category::Settings,
+        fixture: "default preferences",
+        evidence: "shows the notices of background sessions and of the desktop; none was sent",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: |view, window, cx| show_settings_item(view, window, cx, Item::BellNotice),
+        ready: |view, _cx| settings_page_is_on(view, ("notices", "bell-notice")),
+    },
+    Scenario {
+        id: "settings-data",
+        title: "设置 · 数据",
+        category: Category::Settings,
+        fixture: "default preferences in an isolated profile",
+        evidence: "shows where the records are, import and backup; no file was read or written",
+        start: || page(Destination::Settings),
+        prepare: nothing,
+        install: |view, window, cx| show_settings_item(view, window, cx, Item::HostsFile),
+        ready: |view, _cx| settings_page_is_on(view, ("data", "hosts-file")),
+    },
+    Scenario {
         id: "settings-connection",
         title: "设置 · 连接分类的保活与超时",
         category: Category::Settings,
@@ -7602,6 +7754,15 @@ pub const SCENARIOS: &[Scenario] = &[
         show_vault(view, cx, 0, 0);
         Ok(())
     }),
+    vault(
+        "vault-new-menu",
+        "密码库 · 新建菜单",
+        |view, window, cx| {
+            show_vault(view, cx, 2, 4);
+            view.capture_vault_new(window, cx);
+            Ok(())
+        },
+    ),
     vault(
         "vault-populated",
         "密码库 · 密钥与凭据",
@@ -8719,6 +8880,60 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: seed_batch_history,
         install: show_batch_history_list,
         ready: batch_history_list_ready,
+    },
+    Scenario {
+        id: "batch-review",
+        title: "批量任务 · 核对维护任务",
+        category: Category::Overlay,
+        fixture: "a system update with a reboot on four saved hosts, asked to run",
+        evidence: "shows what is confirmed before maintenance starts; nothing was run",
+        start: || page(Destination::Hosts),
+        prepare: seed_hosts,
+        install: |view, _window, cx| {
+            use shellune_core::MaintenanceStep as Op;
+            view.capture_batch_select(BATCH_TARGETS.len(), cx);
+            view.capture_batch_preview(cx);
+            let steps = [Op::Inspect, Op::Upgrade, Op::Reboot, Op::Verify];
+            view.capture_batch_maintenance(&steps, cx);
+            Ok(())
+        },
+        ready: |view, _cx| {
+            view.batch_panel()
+                .review
+                .is_some()
+                .then_some(())
+                .ok_or_else(|| "the maintenance is not under review".to_owned())
+        },
+    },
+    Scenario {
+        id: "batch-templates",
+        title: "批量任务 · 模板",
+        category: Category::Overlay,
+        fixture: "the built-in templates over the preview of four hosts",
+        evidence: "shows the list of templates, its search and its commands; none was used",
+        start: || page(Destination::Hosts),
+        prepare: seed_hosts,
+        install: |view, window, cx| {
+            open_batch(view, &["uptime"], cx)?;
+            view.capture_batch_templates(window, cx);
+            Ok(())
+        },
+        ready: |view, _cx| on_page(view, Destination::Batch, SectionState::Populated),
+    },
+    Scenario {
+        id: "batch-key-changed",
+        title: "批量任务 · 重启后指纹变化",
+        category: Category::Overlay,
+        fixture: "a scripted reboot of build-01 that answers with another host key",
+        evidence: "shows both fingerprints and the two answers; nothing was dialled or trusted",
+        start: || page(Destination::Hosts),
+        prepare: seed_hosts,
+        install: show_batch_key_changed,
+        ready: |view, _cx| {
+            asks_about_a_key(view)
+                .then_some(())
+                .ok_or_else(|| "no host asks about its key".to_owned())
+        },
     },
     Scenario {
         id: "batch-interrupted",
@@ -10046,6 +10261,36 @@ fn batch_interrupted_ready(view: &ShelluneView, _cx: &App) -> Result<(), String>
         return Err("a restart must not start a runner".to_owned());
     }
     Ok(())
+}
+
+fn asks_about_a_key(view: &ShelluneView) -> bool {
+    view.batch_panel().run().is_some_and(|page| {
+        let mut hosts = page.run().hosts().iter();
+        hosts.any(|host| page.question(host.target().host_id()).is_some())
+    })
+}
+
+/// Runs a reboot on a scripted host that comes back with another key.
+fn show_batch_key_changed(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    use crate::app::view::batch::fixture::{HostScript, Plan, StepScript};
+    view.capture_batch_select(1, cx);
+    view.capture_batch_preview(cx);
+    view.capture_batch_maintenance(&[shellune_core::MaintenanceStep::Reboot], cx);
+    let boot = "7f3a1c52-0d4e-4b7a-9a63-2f1f6c0e8d11\n";
+    let mut script = HostScript::new(vec![StepScript::ok(boot), StepScript::ok("")]);
+    script.changed_key = true;
+    start_batch(view, Plan::new().host(BATCH_TARGETS[0], script), cx);
+    let ready = view.capture_batch_wait(cx, asks_about_a_key);
+    if ready {
+        Ok(())
+    } else {
+        let state = view.batch_panel().run().map(|page| page.state());
+        Err(format!("the host never asked about its key: {state:?}"))
+    }
 }
 
 fn show_batch_background(

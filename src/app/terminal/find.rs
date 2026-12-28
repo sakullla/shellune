@@ -444,7 +444,6 @@ impl TerminalPane {
         )
         .child(
             components::segmented(metrics)
-                .flex_none()
                 .shadow(part_ring(SearchPart::Window))
                 .child(
                     components::segment(labels.find_pane, !window_scope, metrics)

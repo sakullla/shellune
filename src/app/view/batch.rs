@@ -1583,9 +1583,7 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let current = self.batch.view();
-        // Four short names always fit in one row. Wrapping would let a rounded width push
-        // the last one below the track, over the run's state.
-        let mut segments = components::segmented(metrics).flex_nowrap().flex_none();
+        let mut segments = components::segmented(metrics);
         let entries = [
             (
                 BatchCenterView::Library,
@@ -2242,23 +2240,16 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let offered = self.batch_history_filters();
-        // One line when every state fits. Otherwise the track takes the whole width: sized
-        // to its content, rounding could wrap its last state below it, over the list.
-        let reserved = offered
+        // What the word before the choices leaves of the line.
+        let room = self.batch_sheet_width()
+            - metrics.space(components::PAGE_MARGIN) * 2.0
+            - components::segment_reserved_width(ux.batch_history_filter, metrics);
+        let labels = offered
             .iter()
             .map(|&state| run_state_text(state, ux))
-            .chain([ux.batch_history_filter_any, ux.batch_history_filter])
-            .map(|label| {
-                components::segment_reserved_width(label, metrics) + metrics.space(spacing::TIGHT)
-            })
-            .fold(px(0.0), |sum, width| sum + width);
-        let room = self.batch_sheet_width() - metrics.space(components::PAGE_MARGIN) * 2.0;
-        let mut filters = if reserved <= room {
-            components::segmented(metrics).flex_nowrap().flex_none()
-        } else {
-            components::segmented(metrics).w_full()
-        }
-        .debug_selector(|| "batch.history.filter".to_owned());
+            .chain([ux.batch_history_filter_any]);
+        let mut filters = components::segmented_in(room, labels, metrics)
+            .debug_selector(|| "batch.history.filter".to_owned());
         let any_selected = self.batch.history_filter().is_none();
         filters = filters.child(
             components::segment(ux.batch_history_filter_any, any_selected, metrics)
@@ -3340,7 +3331,7 @@ impl ShelluneView {
     fn batch_limits_section(&self, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let mut policies = components::segmented(metrics).flex_nowrap().flex_none();
+        let mut policies = components::segmented(metrics);
         for policy in FailurePolicy::ALL {
             let selected = self.batch.on_failure() == policy;
             let label = match policy {
@@ -3833,8 +3824,7 @@ impl ShelluneView {
                         this.filter_batch_run(choice, false, cx);
                     }))
             };
-            let mut pills = components::segmented(metrics)
-                .flex_wrap()
+            let mut pills = components::segmented_lines(metrics)
                 .debug_selector(|| "batch.run.filters".to_owned())
                 .child(pill("batch.run.filter.all", ux.batch_filter_all, None, cx));
             for filter in BatchHostFilter::ALL
@@ -4770,6 +4760,24 @@ impl ShelluneView {
     /// Opens the saved tasks, for a test or a shot.
     pub fn capture_batch_library(&mut self, cx: &mut Context<Self>) {
         self.open_batch_library(cx);
+    }
+
+    /// Writes maintenance steps into the preview and asks to run them, which opens their
+    /// review. With `start` the review is confirmed on a scripted transport by the caller.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_batch_maintenance(
+        &mut self,
+        steps: &[shellune_core::MaintenanceStep],
+        cx: &mut Context<Self>,
+    ) {
+        self.batch.add_maintenance(steps, cx);
+        self.confirm_batch(cx);
+    }
+
+    /// Opens the templates over the preview, for a shot.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_batch_templates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browse_batch_templates(window, cx);
     }
 
     /// Opens the stored runs, for a test or a shot.

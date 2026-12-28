@@ -793,9 +793,25 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
         Some("approval_denied")
     );
     // Then they come a few at a time, inside the window, and each stays its full time.
+    // New messages meanwhile take the place of the one shown longest, not of the one that
+    // has just come back: no message is there for a moment only.
     let mut shown = std::collections::BTreeMap::<String, u32>::new();
+    let mut since = std::collections::BTreeMap::<String, u32>::new();
     let mut quarters = 0;
     loop {
+        if quarters > 0 && quarters % 9 == 0 && quarters <= 90 {
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.toast_with_action(
+                        Tone::Positive,
+                        format!("New {quarters}"),
+                        None,
+                        None,
+                        cx,
+                    );
+                });
+            });
+        }
         cx.refresh().expect("refresh test window");
         cx.run_until_parked();
         let titles = cx.update(|_, app| view.read(app).toast_titles());
@@ -804,7 +820,17 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
         }
         assert!(titles.len() <= 3, "{titles:?}");
         assert_fits_inside(bounds_of(cx, "toasts"), small, "toasts");
+        since.retain(|title, from| {
+            let there = titles.contains(title);
+            assert!(
+                there || quarters - *from >= 9,
+                "{title} flashed for {} quarters",
+                quarters - *from
+            );
+            there
+        });
         for title in titles {
+            since.entry(title.clone()).or_insert(quarters);
             *shown.entry(title).or_default() += 1;
         }
         quarters += 1;

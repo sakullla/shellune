@@ -21,8 +21,6 @@ impl ShelluneView {
         let refusal = self.export_refusal(dialog, cx);
         let mut options = components::segmented(metrics)
             .w_full()
-            .flex_nowrap()
-            .flex_none()
             .debug_selector(|| "backup.export.contents".to_owned());
         let busy = dialog.choosing || dialog.running;
         for contents in Contents::ALL {

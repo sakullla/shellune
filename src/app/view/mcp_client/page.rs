@@ -486,44 +486,39 @@ impl ShelluneView {
             .then_some(None)
             .into_iter()
             .chain(ExternalMcpGrant::ALL.into_iter().map(Some));
-        components::segmented(metrics)
-            .flex_nowrap()
-            .flex_none()
-            .children(options.map(|grant| {
-                let suffix = grant.map_or("default", ExternalMcpGrant::as_str);
-                let item = self.ext_mcp_control(
-                    format!("{base}.{suffix}"),
-                    components::segment(grant_label(locale, grant), selected == grant, metrics),
-                    cx,
-                );
-                match target {
-                    GrantTarget::Draft => item.on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(editor) = this.ext_mcp.editor.as_mut()
-                            && let Some(grant) = grant
-                            && editor.default_grant != grant
-                        {
-                            editor.default_grant = grant;
-                            editor.changed();
-                            cx.notify();
+        components::segmented(metrics).children(options.map(|grant| {
+            let suffix = grant.map_or("default", ExternalMcpGrant::as_str);
+            let item = self.ext_mcp_control(
+                format!("{base}.{suffix}"),
+                components::segment(grant_label(locale, grant), selected == grant, metrics),
+                cx,
+            );
+            match target {
+                GrantTarget::Draft => item.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(editor) = this.ext_mcp.editor.as_mut()
+                        && let Some(grant) = grant
+                        && editor.default_grant != grant
+                    {
+                        editor.default_grant = grant;
+                        editor.changed();
+                        cx.notify();
+                    }
+                })),
+                GrantTarget::Default(id) => item.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(grant) = grant {
+                        this.ext_mcp_set_server_grant(id, grant, cx);
+                    }
+                })),
+                GrantTarget::Tool(id, name) => {
+                    let name = name.to_owned();
+                    item.on_click(cx.listener(move |this, _, _, cx| {
+                        if selected != grant {
+                            this.ext_mcp_set_tool_grant(id, name.clone(), grant, cx);
                         }
-                    })),
-                    GrantTarget::Default(id) => {
-                        item.on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(grant) = grant {
-                                this.ext_mcp_set_server_grant(id, grant, cx);
-                            }
-                        }))
-                    }
-                    GrantTarget::Tool(id, name) => {
-                        let name = name.to_owned();
-                        item.on_click(cx.listener(move |this, _, _, cx| {
-                            if selected != grant {
-                                this.ext_mcp_set_tool_grant(id, name.clone(), grant, cx);
-                            }
-                        }))
-                    }
+                    }))
                 }
-            }))
+            }
+        }))
     }
 
     fn ext_mcp_permissions(
@@ -699,8 +694,6 @@ impl ShelluneView {
                 .max_w_full(),
             );
         let transport = components::segmented(metrics)
-            .flex_nowrap()
-            .flex_none()
             .child(
                 self.ext_mcp_control(
                     "settings.ext_mcp.editor.transport.stdio",

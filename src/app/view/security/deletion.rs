@@ -214,8 +214,6 @@ impl ShelluneView {
                             .id(("security.delete.row", i))
                             .tooltip(components::tooltip(format!("{}\n{}", row.name, subtitle)))
                             .pr(metrics.space(spacing::BASE))
-                            .border_t_1()
-                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
                             .debug_selector(move || format!("security.delete.row.{i}"))
                             .child(
                                 div()

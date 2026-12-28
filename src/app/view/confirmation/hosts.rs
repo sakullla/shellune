@@ -138,12 +138,7 @@ impl ShelluneView {
                     |i| format!("hosts.batch_confirm.row.{i}"),
                 )
             })
-            .when_some(index, |row, i| {
-                row.h(metrics.scale(54.)).when(i > 0, |row| {
-                    row.border_t_1()
-                        .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                })
-            })
+            .when(index.is_some(), |row| row.h(metrics.scale(54.)))
             .child(div().flex().flex_none().w(metrics.scale(54.)).child(
                 components::settings_pill_badge(record.protocol().label(), Tone::Neutral, metrics),
             ))

@@ -9020,12 +9020,8 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
-        // As wide as its segments, on one line: a rounded-down width would otherwise wrap
-        // the last one.
-        let mut modes = components::segmented(metrics)
-            .flex_none()
-            .flex_nowrap()
-            .debug_selector(|| "notes.editor.mode".to_owned());
+        let mut modes =
+            components::segmented(metrics).debug_selector(|| "notes.editor.mode".to_owned());
         for (mode, label, selector) in [
             (
                 NoteEditorMode::Edit,

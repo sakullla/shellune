@@ -135,7 +135,7 @@ impl ShelluneView {
             } else {
                 ""
             };
-            let mut choices = components::segmented(metrics).flex_wrap();
+            let mut choices = components::segmented_lines(metrics);
             for (id, label, steps) in self.maintenance_presets() {
                 choices = choices.child(
                     components::segment(label, active == id, metrics)
@@ -158,7 +158,7 @@ impl ShelluneView {
         let reboot = reboots.next();
         let multiple = reboots.next().is_some();
         if operations.contains(&Op::Upgrade) || multiple {
-            let mut choices = components::segmented(metrics).flex_nowrap().flex_none();
+            let mut choices = components::segmented(metrics);
             for (id, label, kind) in [
                 (
                     "batch.reboot.none",

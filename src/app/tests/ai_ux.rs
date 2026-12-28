@@ -395,6 +395,37 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
         redraw(cx);
         let sheet = bounds_of(cx, "home.card").origin;
         let place = bounds_of(cx, "header.title").origin - sheet;
+        let hosts_top = bounds_of(cx, "header.title").top();
+
+        // Every other full page but the monitor, which needs a session: `monitor_ux`.
+        for page in ["vault", "settings", "batch", "logs"] {
+            cx.update(|_, app| {
+                view.update(app, |view, cx| match page {
+                    "vault" => view.show_home_section(crate::app::hosts::HomeSection::Vault, cx),
+                    "settings" => view.workspace_mut_for_test().select(Destination::Settings),
+                    "batch" => view.capture_batch_library(cx),
+                    _ => view.open_session_logs(None, cx),
+                })
+            });
+            cx.run_until_parked();
+            let title = title_in_page(cx);
+            let sheet = bounds_of(cx, "page.header").origin;
+            assert!(
+                (title.x - place.x).abs() <= px(1.)
+                    && (title.y - sheet.y - place.y).abs() <= px(1.),
+                "{tag}: {page}: {title:?} in {sheet:?}, not {place:?}"
+            );
+            let top = bounds_of(cx, "header.title").top();
+            assert!(
+                (top - hosts_top).abs() <= px(1.),
+                "{tag}: {page} at {top:?}"
+            );
+        }
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.show_home_section(crate::app::hosts::HomeSection::All, cx)
+            })
+        });
 
         click(cx, "nav.ai");
         redraw(cx);

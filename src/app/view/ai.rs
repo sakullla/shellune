@@ -113,6 +113,8 @@ const AI_MODAL_CHAT_MAX_HEIGHT: f32 = 360.0;
 const AI_EMPTY_MAX_WIDTH: f32 = 560.0;
 const AI_COMPOSER_MIN_HEIGHT: f32 = 48.0;
 const AI_COMPOSER_FULL_MIN_HEIGHT: f32 = 56.0;
+/// The shortest window whose composer keeps its whole height under a waiting decision.
+const AI_REVIEW_SHORT_HEIGHT: f32 = 480.0;
 /// Docked panel width, before text scale, under which the composer's bottom row is
 /// drawn compact so Send stays in view (R4).
 pub(crate) const AI_COMPOSER_COMPACT_WIDTH: f32 = 340.0;
@@ -10238,6 +10240,13 @@ impl ShelluneView {
             .then(|| self.ai_suggestions(cx))
             .flatten();
 
+        let reviewing = self
+            .ai_panel
+            .streams
+            .get(conversation)
+            .is_some_and(|stream| {
+                stream.current_approval.is_some() || stream.current_multi_file_approval.is_some()
+            });
         let streaming_here = self.ai_panel.is_streaming_conversation(conversation);
         let action_button = if streaming_here {
             components::variant_icon_button(
@@ -10308,6 +10317,18 @@ impl ShelluneView {
                     } else {
                         AI_COMPOSER_MIN_HEIGHT
                     }))
+                    // While a decision waits in a short window, an empty question keeps
+                    // one line and what is asked for gets the rest.
+                    .when(
+                        reviewing
+                            && !has_text
+                            && self.viewport_height < metrics.scale(AI_REVIEW_SHORT_HEIGHT),
+                        |input| {
+                            input
+                                .min_h(metrics.control_height())
+                                .max_h(metrics.control_height())
+                        },
+                    )
                     .overflow_hidden()
                     .w_full()
                     .min_w_0()

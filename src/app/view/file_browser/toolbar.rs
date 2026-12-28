@@ -502,7 +502,6 @@ impl ShelluneView {
         // With both columns on screen neither is chosen, and either one brings back a
         // single column.
         let switch = components::segmented(metrics)
-            .flex_none()
             .child(
                 segment(
                     words.local_source,

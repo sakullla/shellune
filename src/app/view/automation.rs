@@ -1977,7 +1977,7 @@ impl ShelluneView {
                 element.border_color(theme::swatch(palette::ACCENT))
             })
         };
-        let mut actions = components::segmented(metrics).flex_nowrap().flex_none();
+        let mut actions = components::segmented(metrics);
         for action in ActionChoice::ALL {
             actions = actions.child(
                 ring(
@@ -2011,7 +2011,7 @@ impl ShelluneView {
             .child(components::form_label(strings.trigger_action, metrics))
             .child(div().flex().child(actions));
         if editor.action == ActionChoice::Highlight {
-            let mut colors = components::segmented(metrics).flex_nowrap().flex_none();
+            let mut colors = components::segmented(metrics);
             for color in TriggerColor::ALL {
                 colors = colors.child(
                     ring(

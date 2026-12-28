@@ -1271,6 +1271,10 @@ impl ShelluneView {
                     .flex_col()
                     .flex_1()
                     .w_full()
+                    .max_w(
+                        metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)
+                            + metrics.space(components::PAGE_MARGIN) * 2.0,
+                    )
                     .min_w_0()
                     .min_h_0()
                     .px(metrics.space(components::PAGE_MARGIN))
@@ -1306,8 +1310,6 @@ impl ShelluneView {
                     .child(
                         div().flex().child(
                             components::segmented(metrics)
-                                .flex_nowrap()
-                                .flex_none()
                                 .child(button(Action::Format(false)))
                                 .child(button(Action::Format(true))),
                         ),

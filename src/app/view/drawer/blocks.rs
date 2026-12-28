@@ -33,6 +33,12 @@ const FILTERS: [BlockFilter; 5] = [
 ];
 
 /// The width the status words keep, so the commands beside them line up, before zoom.
+/// How much of the drawer the list of commands takes.
+const LIST_SHARE: f32 = 0.41;
+/// The same in a drawer whose details have no room for all their words.
+const NARROW_LIST_SHARE: f32 = 0.35;
+/// What the status and the time of a command take at the head of its details.
+const HEADER_STATUS_WIDTH: f32 = 100.0;
 const STATUS_WIDTH: f32 = 80.0;
 
 type Source = (EntityId, EventTag);
@@ -546,6 +552,23 @@ impl ShelluneView {
             })
     }
 
+    /// Whether the three buttons at the head of a command's details do not fit in words
+    /// after its status.
+    fn drawer_blocks_narrow(&self) -> bool {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let words = [
+            copy::workbench_ux::workbench_ux_for(locale).blocks_jump,
+            copy::terminal_linkage_ux::terminal_linkage_for(locale).block_edit,
+            self.strings().terminal_block_rerun,
+        ]
+        .into_iter()
+        .fold(metrics.scale(HEADER_STATUS_WIDTH), |sum, label| {
+            sum + components::segment_reserved_width(label, metrics) + metrics.icon_size()
+        });
+        self.bottom_drawer_width() * (1.0 - LIST_SHARE) < words
+    }
+
     fn drawer_block_list(&self, choice: Choice, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let weak = cx.entity().downgrade();
@@ -578,7 +601,11 @@ impl ShelluneView {
         div()
             .relative()
             .h_full()
-            .w(gpui::relative(0.41))
+            .w(gpui::relative(if self.drawer_blocks_narrow() {
+                NARROW_LIST_SHARE
+            } else {
+                LIST_SHARE
+            }))
             .min_w_0()
             .overflow_hidden()
             .pr(metrics.space(spacing::TIGHT))
@@ -629,6 +656,9 @@ impl ShelluneView {
                     }))
             }
         };
+        // Here going to the command keeps its icon and tooltip, so that using and running
+        // it again stay whole, and the assistant is asked from the chosen row.
+        let narrow = self.drawer_blocks_narrow();
         let header = div()
             .flex()
             .flex_none()
@@ -663,13 +693,17 @@ impl ShelluneView {
             .child(button(
                 "jump",
                 Action::Jump,
-                components::icon_label_button_sized(
-                    Icon::ArrowUp,
-                    wb.blocks_jump,
-                    Variant::Ghost,
-                    ButtonSize::Compact,
-                    metrics,
-                ),
+                if narrow {
+                    components::icon_only_button(Icon::ArrowUp, metrics)
+                } else {
+                    components::icon_label_button_sized(
+                        Icon::ArrowUp,
+                        wb.blocks_jump,
+                        Variant::Ghost,
+                        ButtonSize::Compact,
+                        metrics,
+                    )
+                },
                 None,
                 Some(wb.blocks_navigation),
             ))
@@ -731,7 +765,7 @@ impl ShelluneView {
                     .then_some(strings.terminal_block_copy_both_retained),
             ))
             .child(div().flex_1());
-        if self.ai_enabled {
+        if self.ai_enabled && !narrow {
             footer = footer.child(button(
                 "ask_ai",
                 Action::AskAi,

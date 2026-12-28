@@ -239,9 +239,9 @@ fn builtin_ai_sftp_write_approval_renders_all_diff_variants_live_rediff_and_deny
             text.size.height > px(120. * 14.),
             "{path}: every line: {text:?}"
         );
-        for shown in ["ai.approval.target", "ai.approval.risk"] {
-            assert_inside_bounds(bounds_of(cx, shown), body, shown);
-        }
+        assert_inside_bounds(bounds_of(cx, "ai.approval.target"), body, "target");
+        let card = bounds_of(cx, "ai.approval.card");
+        assert_inside_bounds(bounds_of(cx, "ai.approval.risk"), card, "risk");
         for button in ["ai.approval.deny", "ai.approval.approve"] {
             let button_bounds = bounds_of(cx, button);
             assert_fits_inside(button_bounds, size(px(720.), px(480.)), button);
@@ -318,6 +318,11 @@ fn builtin_ai_sftp_write_approval_renders_all_diff_variants_live_rediff_and_deny
                     });
                     redraw(cx);
                     redraw(cx);
+                    if files == 1 {
+                        // The target and the first lines of a command are read at once.
+                        let body = bounds_of(cx, "ai.approval.body");
+                        assert!(body.size.height >= px(48.0), "{case}: {body:?}");
+                    }
                     // Half a pixel is the layout rounding to the screen's grid.
                     for (button, still) in buttons.into_iter().zip(still) {
                         let now = bounds_of(cx, button);

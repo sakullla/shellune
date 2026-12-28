@@ -192,6 +192,7 @@ impl ShelluneView {
                 .child(strings.x11_connect_label);
             let mut row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(metrics.space(spacing::TIGHT));
             if chosen == X11Forwarding::Off {

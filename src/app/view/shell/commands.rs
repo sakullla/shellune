@@ -916,7 +916,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.space(spacing::TIGHT));
+            .gap(metrics.space(spacing::HALF));
         let platform = crate::app::nav::Platform::current();
         let run_key = crate::app::keymap::keystroke_label(
             &format!("{}-enter", platform.keystroke_modifier()),

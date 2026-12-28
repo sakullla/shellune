@@ -3919,8 +3919,6 @@ pub struct UxStrings {
     pub hosts_delete_selected_body: &'static str,
     /// Toast after deleting multiple selected hosts
     pub hosts_deleted_many: &'static str,
-    /// Keyboard legend inside jump host picker
-    pub host_jump_keys: &'static str,
     /// Keyboard legend under the chosen jump hosts while they hold the keyboard;
     /// `{alt}` is the platform's Alt or Option modifier
     pub host_jump_list_keys: &'static str,
@@ -4660,7 +4658,6 @@ impl UxStrings {
             self.hosts_delete_selected_title,
             self.hosts_delete_selected_body,
             self.hosts_deleted_many,
-            self.host_jump_keys,
             self.host_jump_list_keys,
             self.host_jump_none_saved,
             self.pane_zoomed,
@@ -5312,7 +5309,6 @@ included",
     hosts_delete_selected_title: "Delete {count} selected connections?",
     hosts_delete_selected_body: "This removes the selected connections from this device. Open sessions and remote files are unaffected.",
     hosts_deleted_many: "Deleted {count} connections",
-    host_jump_keys: "↑↓ select · Enter add · Esc close",
     host_jump_list_keys: "↑↓ select · {alt}↑↓ move · Delete remove",
     host_jump_none_saved: "No saved SSH host to add.",
     pane_zoomed: "Zoomed",
@@ -5959,7 +5955,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     hosts_delete_selected_title: "删除所选的 {count} 条连接？",
     hosts_delete_selected_body: "只移除本机保存的这些连接，已打开的会话和远端文件不受影响。",
     hosts_deleted_many: "已删除 {count} 条连接",
-    host_jump_keys: "↑↓ 选择 · Enter 添加 · Esc 关闭",
     host_jump_list_keys: "↑↓ 选择 · {alt}↑↓ 移动 · Delete 移除",
     host_jump_none_saved: "没有可添加的已保存 SSH 主机。",
     pane_zoomed: "已放大",

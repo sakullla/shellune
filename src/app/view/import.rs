@@ -445,7 +445,7 @@ impl ShelluneView {
         let current = self.import.source();
         let keyed = self.import_controls.source.is_focused(window);
         let pointed = self.import_source_pointed();
-        let mut track = components::segmented(metrics)
+        let mut track = components::segmented_lines(metrics)
             .flex_1()
             .track_focus(&self.import_controls.source)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
@@ -1004,8 +1004,6 @@ impl ShelluneView {
             .w_full()
             .px(metrics.scale(spacing::SNUG))
             .py(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(move || format!("hosts.import.row.{index}"));
         self.ring_import_row(line, ringed, position)
             .child(check)

@@ -1131,7 +1131,6 @@ impl ShelluneView {
     fn jump_picker_card(&self, cx: &mut Context<Self>) -> Option<Div> {
         let picker = self.jump_picker.as_ref()?;
         let metrics = self.metrics();
-        let ux = copy::ux();
         let candidates = self.jump_picker_candidates(cx);
         let marked = picker.highlight.min(candidates.len().saturating_sub(1));
         // The candidates are menu entries: one compact control high, like every menu.
@@ -1271,18 +1270,7 @@ impl ShelluneView {
                     .child(picker.search.clone()),
             )
             .children(none)
-            .when(!candidates.is_empty(), |card| {
-                card.child(list).child(
-                    div()
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HAIRLINE))
-                        .border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(ux.host_jump_keys),
-                )
-            }),
+            .when(!candidates.is_empty(), |card| card.child(list)),
         )
     }
 
@@ -5394,7 +5382,7 @@ impl ShelluneView {
                     }
                 }
                 ConnectionFormField::Certificate => {
-                    let mut choices = components::segmented(metrics);
+                    let mut choices = components::segmented_lines(metrics);
                     for policy in RdpCertificatePolicy::ALL {
                         choices = choices.child(
                             components::segment(
@@ -5440,7 +5428,7 @@ impl ShelluneView {
                     );
                 }
                 ConnectionFormField::Security => {
-                    let mut choices = components::segmented(metrics);
+                    let mut choices = components::segmented_lines(metrics);
                     for security in VncSecurity::ALL {
                         choices = choices.child(
                             components::segment(
@@ -5558,7 +5546,7 @@ impl ShelluneView {
                     );
                 }
                 ConnectionFormField::Parity => {
-                    let mut choices = components::segmented(metrics);
+                    let mut choices = components::segmented_lines(metrics);
                     for parity in SerialParity::ALL {
                         choices = choices.child(
                             components::segment(parity.label(), draft.parity() == parity, metrics)
@@ -5595,7 +5583,7 @@ impl ShelluneView {
                     );
                 }
                 ConnectionFormField::StopBits => {
-                    let mut choices = components::segmented(metrics);
+                    let mut choices = components::segmented_lines(metrics);
                     for stop_bits in SerialStopBits::ALL {
                         choices = choices.child(
                             components::segment(
@@ -5638,7 +5626,7 @@ impl ShelluneView {
                     );
                 }
                 ConnectionFormField::Flow => {
-                    let mut choices = components::segmented(metrics);
+                    let mut choices = components::segmented_lines(metrics);
                     for flow in SerialFlow::ALL {
                         choices = choices.child(
                             components::segment(flow.label(), draft.flow() == flow, metrics)

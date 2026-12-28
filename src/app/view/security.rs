@@ -6045,7 +6045,7 @@ impl ShelluneView {
                             )),
                         );
                 } else {
-                    let mut kdf_row = components::segmented(metrics)
+                    let mut kdf_row = components::segmented_lines(metrics)
                         .debug_selector(|| "security.dialog.export.kdf".to_owned());
                     for (rounds, label, selector) in [
                         (

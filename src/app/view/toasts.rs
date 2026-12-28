@@ -26,7 +26,7 @@ const SHORT: Duration = Duration::from_secs(4);
 const MEDIUM: Duration = Duration::from_secs(6);
 /// How long a problem stays.
 const LONG: Duration = Duration::from_secs(9);
-/// How many toasts show at once; an older one makes way for a newer.
+/// How many toasts show at once; the one shown longest makes way for a newer.
 const MOST: usize = 3;
 
 /// One message in the corner.
@@ -157,15 +157,15 @@ impl ShelluneView {
             waiting: false,
         });
         if self.shown_toasts().count() > MOST
-            && let Some(oldest) = self.toasts.iter().position(|toast| !toast.waiting)
+            && let Some(longest) = self.toasts.iter().position(|toast| !toast.waiting)
         {
-            let toast = &mut self.toasts[oldest];
+            let toast = &mut self.toasts[longest];
             self.toast_cards_hovered.remove(&toast.id);
             if toast.kept.get() {
                 toast.waiting = true;
                 toast.covered.set(true);
             } else {
-                self.toasts.remove(oldest);
+                self.toasts.remove(longest);
             }
         }
         let stay = match tone {
@@ -179,16 +179,21 @@ impl ShelluneView {
         id
     }
 
-    /// The toasts that have a place on screen, oldest first; never more than [`MOST`].
+    /// The toasts that have a place on screen, the one shown longest first; never more than
+    /// [`MOST`].
     fn shown_toasts(&self) -> impl Iterator<Item = &Toast> {
         self.toasts.iter().filter(|toast| !toast.waiting)
     }
 
-    /// Gives the places that toasts have left to those waiting, oldest first.
+    /// Gives the places that toasts have left to those waiting, oldest first. Each goes
+    /// behind those already shown, so that the next new one does not take its place at once.
     fn show_waiting_toasts(&mut self) {
-        let free = MOST.saturating_sub(self.shown_toasts().count());
-        for toast in self.toasts.iter_mut().filter(|t| t.waiting).take(free) {
+        while self.shown_toasts().count() < MOST
+            && let Some(next) = self.toasts.iter().position(|toast| toast.waiting)
+        {
+            let mut toast = self.toasts.remove(next);
             toast.waiting = false;
+            self.toasts.push(toast);
         }
     }
 

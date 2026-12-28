@@ -76,7 +76,7 @@ const USAGE: &str = "\
 usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
                              [--theme dark|light|both] [--language en|zh] [--size <width>[x<height>]]
                              [--only <pattern>[,<pattern>...]] [--viewport <width>x<height>]
-                             [--density auto|compact|regular|comfortable]
+                             [--density auto|compact|regular|comfortable] [--zoom 90|100|115]
 
   --list                print the scenarios and their shots as JSON, capture nothing
   --quick               run the three-page preview (also the default)
@@ -88,6 +88,7 @@ usage: shellune --ui-capture [--list] [--quick] [--out <directory>]
                         repeat the flag to keep more than one
   --viewport <w>x<h>    override logical desktop dimensions (up to 4096x4096)
   --density <preset>    override spacing with auto, compact, regular or comfortable
+  --zoom <percent>      override the text size with 90, 100 or 115
   --only <pattern>      keep the scenarios whose id matches (glob: * and ?); repeat or
                         separate with commas
 
@@ -204,6 +205,7 @@ struct Options {
     /// Override the selected fixtures without duplicating their setup and assertions.
     viewport: Option<(f32, f32)>,
     density: Option<super::theme::UiDensity>,
+    zoom: Option<super::theme::Zoom>,
     /// Scenario id patterns. Empty means every scenario.
     only: Vec<String>,
     /// Where the PNGs and the manifest go.
@@ -220,6 +222,7 @@ impl Default for Options {
             sizes: Vec::new(),
             viewport: None,
             density: None,
+            zoom: None,
             only: Vec::new(),
             out: default_out(),
         }
@@ -292,6 +295,15 @@ impl Options {
                                 "--density needs auto, compact, regular or comfortable".to_owned()
                             );
                         }
+                    });
+                }
+                "--zoom" => {
+                    use super::theme::Zoom;
+                    options.zoom = Some(match arguments.next().map(String::as_str) {
+                        Some("90") => Zoom::Compact,
+                        Some("100") => Zoom::Regular,
+                        Some("115") => Zoom::Comfortable,
+                        _ => return Err("--zoom needs 90, 100 or 115".to_owned()),
                     });
                 }
                 "--size" => {
@@ -410,6 +422,9 @@ fn plan(options: &Options) -> Result<Vec<Shot>, String> {
                 }
                 if let Some(density) = options.density {
                     variant.density = density;
+                }
+                if let Some(zoom) = options.zoom {
+                    variant.zoom = zoom;
                 }
                 shots.push(Shot { scenario, variant });
             }

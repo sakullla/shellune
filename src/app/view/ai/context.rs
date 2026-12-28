@@ -434,7 +434,6 @@ impl ShelluneView {
             .gap(tight);
         if !is_image {
             let mut choices = components::segmented(metrics)
-                .flex_none()
                 .gap(px(components::HAIRLINE_WIDTH))
                 .p(px(components::HAIRLINE_WIDTH));
             for (value, label, id) in [

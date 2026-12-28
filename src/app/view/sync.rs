@@ -2831,18 +2831,19 @@ impl ShelluneView {
             |this, cx| this.resolve_sync_conflict(Resolution::Cancel, cx),
         ));
         if !newer {
+            // Either side overwrites the other's data, so neither is put forward.
             footer = footer
                 .child(self.text_button(
                     SharedString::from("sync.conflict.local"),
                     strings.use_local,
-                    Variant::Ghost,
+                    Variant::Secondary,
                     cx,
                     |this, cx| this.resolve_sync_conflict(Resolution::UseLocal, cx),
                 ))
                 .child(self.text_button(
                     SharedString::from("sync.conflict.remote"),
                     strings.use_remote,
-                    Variant::Primary,
+                    Variant::Secondary,
                     cx,
                     |this, cx| this.resolve_sync_conflict(Resolution::UseRemote, cx),
                 ));
@@ -2977,8 +2978,6 @@ impl ShelluneView {
             .child(
                 div().flex().child(
                     components::segmented(metrics)
-                        .flex_nowrap()
-                        .flex_none()
                         .child(keep(
                             MergeSide::Local,
                             format!("sync.records.local.{index}"),
@@ -3251,8 +3250,6 @@ impl ShelluneView {
             row = row.child(
                 div().flex().child(
                     components::segmented(metrics)
-                        .flex_nowrap()
-                        .flex_none()
                         .child(keep(
                             0,
                             chosen == Some(VaultChoiceSide::Local),
@@ -3392,14 +3389,14 @@ impl ShelluneView {
                     .child(self.text_button(
                         SharedString::from("sync.conflict.local"),
                         strings.use_local,
-                        Variant::Ghost,
+                        Variant::Secondary,
                         cx,
                         |this, cx| this.resolve_sync_conflict(Resolution::UseLocal, cx),
                     ))
                     .child(self.text_button(
                         SharedString::from("sync.conflict.remote"),
                         strings.use_remote,
-                        Variant::Ghost,
+                        Variant::Secondary,
                         cx,
                         |this, cx| this.resolve_sync_conflict(Resolution::UseRemote, cx),
                     ))

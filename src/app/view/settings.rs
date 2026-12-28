@@ -4996,8 +4996,6 @@ impl ShelluneView {
             )
         } else {
             let mut bar = components::segmented(metrics)
-                .flex_nowrap()
-                .flex_none()
                 .debug_selector(|| "settings.notify.threshold".to_owned())
                 .opacity(0.5);
             for (index, (label, selected)) in options.into_iter().enumerate() {

@@ -338,11 +338,15 @@ impl ShelluneView {
                     .debug_selector(|| "ai.approval.tui_warning".to_owned()),
             );
         }
-        body = body.child(
-            caption(risk_text)
-                .when(high, |line| line.text_color(theme::swatch(palette::DANGER)))
-                .debug_selector(|| "ai.approval.risk".to_owned()),
-        );
+        // A named risk leads the body. That there is none beyond the ordinary stands beside
+        // the decision, which leaves the line to the command in a short window.
+        let risk = caption(risk_text).debug_selector(|| "ai.approval.risk".to_owned());
+        let standard = if high {
+            body = body.child(risk.text_color(theme::swatch(palette::DANGER)));
+            None
+        } else {
+            Some(risk.w_auto().flex_1())
+        };
         let diff_replaces_raw = !pending.editing
             && pending
                 .sftp_write_diff
@@ -448,7 +452,10 @@ impl ShelluneView {
                     }
                 })),
             )
-            .child(div().flex_1())
+            .map(|row| match standard {
+                Some(risk) => row.child(risk),
+                None => row.child(div().flex_1()),
+            })
             .child(
                 button(
                     "ai.approval.deny",

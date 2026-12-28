@@ -23,6 +23,13 @@ impl ShelluneView {
     }
 
     /// Short choices share the heading line, leaving room for the full risk note.
+    /// What a row of a host form has at least, inside the dialog's margins.
+    pub(super) fn host_form_width(&self) -> gpui::Pixels {
+        let metrics = self.metrics();
+        metrics.scale(HOST_DIALOG_WIDTH).min(self.viewport_width)
+            - metrics.space(spacing::LOOSE) * 4.0
+    }
+
     pub(super) fn host_switch_section(&self, label: &'static str, row: Div) -> Div {
         let metrics = self.metrics();
         self.host_basic_fields()
@@ -206,7 +213,7 @@ impl ShelluneView {
         if !focused {
             keyboard.protocol_cursor.set(None);
         }
-        let mut choices = components::segmented(metrics)
+        let mut choices = components::segmented_lines(metrics)
             .w(metrics.scale(PROTOCOL_WIDTH))
             .track_focus(&keyboard.protocols)
             .debug_selector(|| "connection.protocol".to_owned());

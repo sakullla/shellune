@@ -141,16 +141,24 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
         })
     });
     let mut icons = 0;
-    for width in (400..=1000).step_by(8) {
+    // Then beside a dock, which leaves the drawer less than the window has.
+    let widths = (400..=1000).step_by(8).map(|width| (width, false));
+    for (width, dock) in widths.chain((720..=1400).step_by(20).map(|width| (width, true))) {
+        if dock && width == 720 {
+            cx.update(|_, app| view.update(app, |view, cx| view.open_ai_panel(cx)));
+        }
         cx.simulate_resize(size(px(width as f32), px(720.0)));
         redraw(cx);
+        if dock && cx.debug_bounds("right_dock.narrow").is_some() {
+            continue;
+        }
         let history = bounds_of(cx, "drawer.tab.history");
         icons += usize::from(history.size.width <= history.size.height);
         let last = bounds_of(cx, "drawer.tab.files");
         let commands = bounds_of(cx, "files.toolbar");
         assert!(
             last.right() <= commands.left(),
-            "{width}: {last:?} runs under {commands:?}"
+            "{width}, dock {dock}: {last:?} runs under {commands:?}"
         );
     }
     assert!(icons > 0, "some widths leave the other pages their icons");

@@ -375,8 +375,6 @@ impl ShelluneView {
             .debug_selector(move || format!("ai.ext_mcp.server.{index}"))
             .w_full()
             .min_w_0()
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .py(metrics.space(spacing::TIGHT))
             .gap(metrics.space(spacing::HAIRLINE))
             .child(header)
