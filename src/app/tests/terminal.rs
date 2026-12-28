@@ -734,6 +734,48 @@ async fn broadcast_input_reaches_the_chosen_terminals_and_never_the_desktop(
         second,
         "a stopped broadcast sends nothing"
     );
+
+    // Across tabs, two connections to one host carry the numbers of the tab strip.
+    let host = HostConfig::new("web", "10.0.0.5", 22, "deploy").expect("a valid host");
+    let mut scripts = Vec::new();
+    let mut singles = Vec::new();
+    for _ in 0..2 {
+        let mut script = shellune_ssh::ScriptedSession::new();
+        let session = script.take_session();
+        scripts.push(script);
+        singles.push(cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.attach_live_remote_session_for_test(&host, session, cx)
+            })
+        }));
+        cx.run_until_parked();
+    }
+    focus_broadcast_pane(cx, &view, singles[1]);
+    cx.simulate_keystrokes(&key);
+    cx.run_until_parked();
+    let (rows, strip) = cx.update(|_window, app| {
+        let view = view.read(app);
+        (
+            view.broadcast_picker_rows_for_test(app),
+            singles
+                .iter()
+                .map(|&id| view.tab_label(id).0)
+                .collect::<Vec<_>>(),
+        )
+    });
+    let listed = &rows[rows.len() - 2..];
+    assert_ne!(strip[0], strip[1], "the strip numbers tabs of one name");
+    assert_eq!(
+        listed.iter().map(|row| row.0.clone()).collect::<Vec<_>>(),
+        strip,
+        "the picker names a tab as the strip does"
+    );
+    for (row, place) in listed
+        .iter()
+        .zip(["Tab 2 \u{b7} Pane 1", "Tab 3 \u{b7} Pane 1"])
+    {
+        assert!(row.1.starts_with(place), "the place of {row:?} is {place}");
+    }
 }
 
 /// A local shell may send a Kitty image as a file on this computer; an SSH session

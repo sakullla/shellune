@@ -129,9 +129,10 @@ pub(crate) struct BroadcastPicker {
 struct PickerRow {
     /// The session in the pane; `None` for a pane that was never started.
     session: Option<SessionId>,
-    /// What the pane is called on its own header.
+    /// What the pane is called on its own header, or its tab in the strip when it is the
+    /// only pane there and all tabs are listed.
     name: String,
-    /// Where the pane sits (tab name when listing all tabs, pane position and target).
+    /// Where the pane sits (tab position when listing all tabs, pane position and target).
     place: String,
     /// Whether the pane can be in the group at all.
     selectable: bool,
@@ -656,6 +657,10 @@ impl ShelluneView {
 
     /// The rows of the picker for `tab` under `scope`: panes of the current tab or across
     /// all open tabs, in layout order.
+    ///
+    /// Across tabs, a tab of one pane is named as the strip names it, number included, so
+    /// two shells of one program are told apart. The place always gives the tab's position,
+    /// because two tabs may still share a name the user typed.
     fn broadcast_rows(
         &self,
         tab: TabId,
@@ -664,17 +669,18 @@ impl ShelluneView {
     ) -> Vec<PickerRow> {
         let strings = copy::broadcast_for(self.workspace.locale());
         let group = self.broadcast_group(tab);
-        let tabs_to_scan: Vec<&crate::app::layout::Tab> = match scope {
-            BroadcastPickerScope::CurrentTab => {
-                self.workspace.layout().tab(tab).into_iter().collect()
-            }
-            BroadcastPickerScope::AllTabs => self.workspace.layout().tabs().iter().collect(),
-        };
+        let tabs_to_scan = self
+            .workspace
+            .layout()
+            .tabs()
+            .iter()
+            .enumerate()
+            .filter(|(_, open)| scope == BroadcastPickerScope::AllTabs || open.id() == tab);
         let multi_tab_view = scope == BroadcastPickerScope::AllTabs;
         let mut rows = Vec::new();
-        for layout_tab in tabs_to_scan {
-            let tab_title = layout_tab.title().to_owned();
+        for (tab_index, layout_tab) in tabs_to_scan {
             let leaves = layout_tab.leaves();
+            let single = leaves.len() == 1;
             for (index, leaf) in leaves.into_iter().enumerate() {
                 let (name, detail, _, _) = self.leaf_identity(leaf);
                 let position = copy::fill(
@@ -685,12 +691,23 @@ impl ShelluneView {
                     Some(detail) => format!("{position} \u{b7} {detail}"),
                     None => position,
                 };
-                let place = if multi_tab_view {
-                    format!("{tab_title} \u{b7} {base_place}")
-                } else {
-                    base_place
-                };
                 let session = leaf.session();
+                let (name, place) = if multi_tab_view {
+                    let tab_title = session.map_or_else(
+                        || layout_tab.display_title().to_owned(),
+                        |id| self.tab_trusted_title(id),
+                    );
+                    let number = copy::fill(
+                        strings.paste_tab,
+                        &[("number", &(tab_index + 1).to_string())],
+                    );
+                    (
+                        if single { tab_title } else { name },
+                        format!("{number} \u{b7} {base_place}"),
+                    )
+                } else {
+                    (name, base_place)
+                };
                 let capable = session.is_some_and(|id| self.broadcast_capable(id));
                 let member = session.is_some_and(|id| group.is_some_and(|group| group.has(id)));
                 let live = session.is_some_and(|id| self.broadcast_live(id, cx));
@@ -1638,6 +1655,19 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn choose_broadcast_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.choose_active_broadcast(window, cx);
+    }
+
+    /// The name and place of every row in the open member picker, for tests.
+    #[cfg(test)]
+    pub fn broadcast_picker_rows_for_test(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        self.broadcast_picker
+            .as_ref()
+            .map_or_else(Vec::new, |picker| {
+                self.broadcast_rows(picker.tab, picker.scope, cx)
+                    .into_iter()
+                    .map(|row| (row.name, row.place))
+                    .collect()
+            })
     }
 
     /// Whether the member picker is open, for tests.
