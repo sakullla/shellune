@@ -149,9 +149,8 @@ const EDITOR_SCOPE_SIDE_MAX_WIDTH: f32 = 104.0;
 const NOTE_TAG_REMOVE_SIZE: f32 = 18.0;
 
 /// Widths before zoom. The detail pane always gets the space left after chrome.
-const NOTES_DOC_INSET: f32 = 16.0;
 const NOTES_READER_MIN_WIDTH: f32 = 404.0;
-const NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH: f32 = 540.0;
+const NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH: f32 = 524.0;
 
 /// Comfortable max width of the note document column in full-screen reading mode, before zoom.
 const NOTES_DOC_MAX_WIDTH: f32 = 780.0;
@@ -4770,8 +4769,8 @@ impl ShelluneView {
         })
     }
 
-    /// Width inside the page's sheet with a sidebar of `sidebar` beside it.
-    fn notes_sheet_width(&self, sidebar: Pixels) -> Pixels {
+    /// Width inside a full page's sheet with a sidebar of `sidebar` beside it.
+    pub(super) fn page_sheet_width(&self, sidebar: Pixels) -> Pixels {
         let gutter = self.metrics().space(super::SESSION_SHEET_GUTTER);
         let borders = px(components::HAIRLINE_WIDTH * 2.);
         (self.viewport_width - sidebar - gutter - borders).max(px(0.))
@@ -4781,12 +4780,12 @@ impl ShelluneView {
     /// do not, the sidebar folds to its icons and opens over the page.
     pub(super) fn notes_fit_beside_sidebar(&self) -> bool {
         let detail = if self.notes_panel.editor.is_some() {
-            NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * NOTES_DOC_INSET
+            NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * components::PAGE_MARGIN
         } else {
             NOTES_READER_MIN_WIDTH
         };
         let metrics = self.metrics();
-        self.notes_sheet_width(
+        self.page_sheet_width(
             metrics.scale(crate::app::workbench::WorkbenchLeftState::EXPANDED_WIDTH),
         ) >= metrics.scale(NOTES_LIST_WIDTH + detail)
     }
@@ -4795,14 +4794,15 @@ impl ShelluneView {
         let metrics = self.metrics();
         let width = window.viewport_size().width;
         if self.workspace.destination() == Destination::Notes && self.tool.is_none() {
-            let sheet_width = self.notes_sheet_width(self.workbench_left_inline_width());
+            let sheet_width = self.page_sheet_width(self.workbench_left_inline_width());
             let list_width = if self.notes.notes().is_empty() {
                 px(0.)
             } else {
                 metrics.scale(NOTES_LIST_WIDTH)
             };
             return sheet_width - list_width
-                >= metrics.scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * NOTES_DOC_INSET);
+                >= metrics
+                    .scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * components::PAGE_MARGIN);
         }
         let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
         let dialog = metrics.scale(NOTES_MODAL_WIDTH).min(width - margin * 2.0);
@@ -4942,8 +4942,9 @@ impl ShelluneView {
         if let Some(editor) = editing {
             workspace_body = workspace_body.child(
                 canvas
-                    .px(metrics.scale(NOTES_DOC_INSET))
-                    .py(metrics.space(spacing::TIGHT))
+                    .px(metrics.space(components::PAGE_MARGIN))
+                    .pt(metrics.space(components::PAGE_MARGIN))
+                    .pb(metrics.space(spacing::TIGHT))
                     .child(self.notes_editor_view(
                         editor,
                         None,
@@ -5432,9 +5433,12 @@ impl ShelluneView {
             .w(metrics.scale(NOTES_LIST_WIDTH))
             .border_r_1()
             .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::SNUG))
+            // The page's one ground. The search starts level with the page's title, and a
+            // row's words, inside its own padding, at the page's margin (R4, R7).
+            .bg(theme::swatch(super::PAGE_FLOOR))
+            .px(metrics.space(components::PAGE_MARGIN - spacing::SNUG))
+            .pt(metrics.space(components::PAGE_MARGIN))
+            .pb(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "notes.workspace.list_pane".to_owned())
             .child(self.notes_workspace_list_toolbar(visible, !filters_beside, cx));
@@ -5758,11 +5762,6 @@ impl ShelluneView {
                     .min_w_0()
                     .items_center()
                     .gap(metrics.space(spacing::TIGHT))
-                    .child(icons::icon(
-                        Icon::File,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_SECONDARY),
-                    ))
                     .child(
                         div()
                             .flex_1()
@@ -7398,14 +7397,6 @@ impl ShelluneView {
         let dangling = self.note_is_dangling(note);
         let (scope_label, scope_tone) = self.scope_badge_label(note.scope());
         let note_title = note.title().to_owned();
-        let updated = copy::fill(
-            strings.updated,
-            &[(
-                "time",
-                copy::relative_time(note.updated_unix(), now_unix(), locale).as_str(),
-            )],
-        );
-
         let mut content = div()
             .flex()
             .flex_col()
@@ -7424,16 +7415,11 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .whitespace_normal()
-            .text_size(if fit == NotesFit::Workspace {
-                metrics.heading_size()
-            } else {
-                metrics.title_size()
-            })
+            .text_size(metrics.title_size())
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .debug_selector(|| "notes.detail.title".to_owned())
             .child(title_text);
-        let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
         let parsed = parse_markdown_cached(note.body());
         let blocks_for_detail = note_blocks_for_display(note.title(), &parsed);
         let code_blocks: Vec<_> = blocks_for_detail
@@ -7494,7 +7480,9 @@ impl ShelluneView {
         // In the side panel these controls are in the panel's head.
         let header = (fit != NotesFit::SidePanel)
             .then(|| self.notes_reader_header(note, fit, show_dock, cx));
-        content = content.flex_none().child(title);
+        // On the full page the title is in that row, where every page has its title.
+        let workspace = fit == NotesFit::Workspace;
+        content = content.flex_none().when(!workspace, |col| col.child(title));
         let mut metadata = div()
             .flex()
             .flex_wrap()
@@ -7505,42 +7493,14 @@ impl ShelluneView {
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_MUTED))
             .debug_selector(|| "notes.detail.metadata".to_owned())
-            .child(
-                div()
-                    .flex_none()
-                    .debug_selector(|| "notes.detail.updated".to_owned())
-                    .child(SharedString::from(updated)),
-            );
-        if tasks_total > 0 {
-            let progress = copy::fill(
-                strings.task_progress,
-                &[
-                    ("done", &tasks_done.to_string()),
-                    ("total", &tasks_total.to_string()),
-                ],
-            );
-            metadata = metadata.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.space(spacing::HALF))
-                    .debug_selector(|| "notes.detail.tasks".to_owned())
-                    .when(tasks_done == tasks_total, |el| {
-                        el.text_color(theme::swatch(palette::POSITIVE))
-                    })
-                    .child(icons::icon(
-                        Icon::Check,
-                        metrics.small_icon_size(),
-                        theme::swatch(if tasks_done == tasks_total {
-                            palette::POSITIVE
-                        } else {
-                            palette::TEXT_MUTED
-                        }),
-                    ))
-                    .child(SharedString::from(progress)),
-            );
-        }
+            .when(workspace, |row| {
+                row.child(
+                    self.note_scope_mark(note.scope(), scope_label.clone(), scope_tone)
+                        .debug_selector(|| "notes.detail.scope".to_owned()),
+                )
+            });
+        // When it was changed and how many tasks are done are in the "…" menu (R8).
+        let has_metadata = workspace || !note.tags().is_empty() || target_session_action.is_some();
         if !focus_reading && metadata_open {
             for (idx, tag) in note.tags().iter().enumerate() {
                 let active = self.notes_panel.has_tag_filter(tag);
@@ -7583,7 +7543,7 @@ impl ShelluneView {
             }
             metadata = metadata.children(target_session_action);
         }
-        if !focus_reading && metadata_open {
+        if !focus_reading && metadata_open && has_metadata {
             content = content.child(metadata);
         }
         let total_matches =
@@ -7591,7 +7551,7 @@ impl ShelluneView {
         let find_bar = self.notes_panel.find_open.then(|| {
             self.notes_find_bar(total_matches, cx)
                 .when(fit == NotesFit::Workspace, |bar| {
-                    bar.px(metrics.scale(NOTES_DOC_INSET))
+                    bar.px(metrics.space(components::PAGE_MARGIN))
                 })
         });
 
@@ -7956,10 +7916,10 @@ impl ShelluneView {
             .min_w_0()
             .flex_1()
             .min_h_0()
-            .items_center()
-            .when(fit == NotesFit::Workspace, |pane| {
-                pane.px(metrics.space(spacing::LOOSE))
-                    .py(metrics.space(spacing::BASE))
+            .items_start()
+            .when(workspace, |pane| {
+                pane.px(metrics.space(components::PAGE_MARGIN))
+                    .pb(metrics.space(spacing::BASE))
             })
             .when(fit == NotesFit::SidePanel, |pane| {
                 pane.px(metrics.space(spacing::HAIRLINE))
@@ -9030,16 +8990,22 @@ impl ShelluneView {
                 )
             });
 
-        if frameless_workspace && effective_mode != NoteEditorMode::Split {
+        if frameless_workspace {
+            // Side by side, the source and the preview may each be as wide as a document.
+            let columns = if effective_mode == NoteEditorMode::Split {
+                2.0
+            } else {
+                1.0
+            };
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .items_center()
+                .items_start()
                 .w_full()
                 .min_w_0()
                 .min_h_0()
-                .child(editor_col.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH)))
+                .child(editor_col.max_w(metrics.scale(NOTES_DOC_MAX_WIDTH * columns)))
         } else {
             editor_col
         }
@@ -9054,8 +9020,11 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
+        // As wide as its segments, on one line: a rounded-down width would otherwise wrap
+        // the last one.
         let mut modes = components::segmented(metrics)
             .flex_none()
+            .flex_nowrap()
             .debug_selector(|| "notes.editor.mode".to_owned());
         for (mode, label, selector) in [
             (

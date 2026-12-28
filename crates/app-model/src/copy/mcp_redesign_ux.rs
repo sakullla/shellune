@@ -131,8 +131,6 @@ locale_table! {
         toast_clients_revoked: "Revoked {count} sessions of {client}", "已撤销 {client} 的 {count} 个会话";
         /// Who asks, in the approval card's title row.
         approval_from: "MCP · {caller}", "外部 MCP · {caller}";
-        /// Header above a shortened approval payload until it is expanded.
-        approval_preview: "Content preview", "内容预览";
         /// Tooltip of the "▾" beside Reject.
         deny_menu_tip: "More ways to reject", "更多拒绝方式";
         /// Reject's menu entry that shows the reason field.

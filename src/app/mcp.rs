@@ -1536,8 +1536,6 @@ pub enum McpStop {
     ApprovalReset,
     /// Copy the approval payload content.
     ApprovalCopy,
-    /// Unfold or fold the long content of the displayed approval.
-    ApprovalExpand,
     /// Inline payload editor text area in the approval banner.
     ApprovalEditInput,
     /// Disclose additional grant options, navigate to permissions, or explicitly grant.
@@ -1577,7 +1575,6 @@ impl McpStop {
                 | Self::ApprovalEdit
                 | Self::ApprovalReset
                 | Self::ApprovalCopy
-                | Self::ApprovalExpand
                 | Self::ApprovalEditInput
                 | Self::ApprovalGrants
                 | Self::ApprovalManage
@@ -1598,7 +1595,6 @@ impl McpStop {
         Self::ApprovalEdit,
         Self::ApprovalReset,
         Self::ApprovalCopy,
-        Self::ApprovalExpand,
         Self::ApprovalEditInput,
         Self::ApprovalGrants,
         Self::ApprovalManage,
@@ -1659,7 +1655,6 @@ impl McpStop {
         Self::ApprovalEdit,
         Self::ApprovalReset,
         Self::ApprovalCopy,
-        Self::ApprovalExpand,
         Self::ApprovalEditInput,
         Self::ApprovalGrants,
         Self::ApprovalManage,
@@ -1728,9 +1723,6 @@ pub struct McpController {
     pub approval_shown: Option<Uuid>,
     /// A body control to reveal after the banner has been laid out.
     pub reveal_approval_stop: Cell<Option<McpStop>>,
-    /// The request whose long content the user unfolded; any other front request starts
-    /// folded again.
-    pub approval_expanded: Option<Uuid>,
     /// Request currently open in inline payload edit mode inside the approval banner (R8).
     pub approval_edit_request: Option<Uuid>,
     /// Request whose edited text is currently loaded into [`Self::approval_edit_area`].
@@ -1870,7 +1862,6 @@ impl McpController {
             approval_note_preview_scroll: ScrollHandle::new(),
             approval_shown: None,
             reveal_approval_stop: Cell::new(None),
-            approval_expanded: None,
             approval_edit_request: None,
             approval_edited_for: None,
             approval_minimized: None,
@@ -2140,9 +2131,6 @@ impl McpController {
                 .iter()
                 .any(|pending| pending.request_id() == id)
         };
-        if self.approval_expanded.is_some_and(|id| !has(id)) {
-            self.approval_expanded = None;
-        }
         if self.selected_approval.is_some_and(|id| !has(id)) {
             self.selected_approval = None;
         }

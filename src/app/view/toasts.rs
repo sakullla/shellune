@@ -38,6 +38,8 @@ pub(super) struct Toast {
     copied: bool,
     detail: Option<String>,
     action: Option<ToastAction>,
+    /// An approval has covered it since its time last started.
+    covered: std::cell::Cell<bool>,
 }
 
 /// What the one button on a toast does (ADR-3). Pressing it does the thing and takes
@@ -144,9 +146,16 @@ impl ShelluneView {
             copied,
             detail: if copied { None } else { detail },
             action,
+            covered: std::cell::Cell::new(self.approval_covers_toasts(cx)),
         });
-        if self.toasts.len() > MOST {
-            let evicted = self.toasts.remove(0);
+        // One that a request covered may not have been read, so newer ones, such as the
+        // answer to that request, do not push it out.
+        let mut seen = (0..self.toasts.len()).filter(|&at| !self.toasts[at].covered.get());
+        let oldest = seen.next();
+        if seen.count() >= MOST
+            && let Some(oldest) = oldest
+        {
+            let evicted = self.toasts.remove(oldest);
             self.toast_cards_hovered.remove(&evicted.id);
         }
         let stay = match tone {
@@ -165,21 +174,47 @@ impl ShelluneView {
         self.toasts_hovered || !self.toast_cards_hovered.is_empty()
     }
 
+    /// Whether an approval over a dialog may be hiding the toasts.
+    fn approval_covers_toasts(&self, cx: &gpui::App) -> bool {
+        self.approval_over_toasts.get() && self.mcp_approval_open(cx)
+    }
+
+    /// Notes, for each frame, whether it draws an approval over the toasts.
+    pub(super) fn note_approval_over_toasts(&self, over: bool, cx: &gpui::App) {
+        self.approval_over_toasts.set(over);
+        if self.approval_covers_toasts(cx) {
+            for toast in &self.toasts {
+                toast.covered.set(true);
+            }
+        }
+    }
+
     /// Takes a toast away after `after`, or later while the pointer is over the
-    /// stack.
+    /// stack. One that an approval covers waits for it, then stays its full time.
     fn expire_toast(&mut self, id: u64, after: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(after).await;
-            let _ = this.update(cx, |view, cx| {
-                if !view.toasts.iter().any(|t| t.id == id) {
-                    return;
-                }
-                if view.is_toasts_hovered() {
-                    view.expire_toast(id, Duration::from_secs(2), cx);
-                } else {
+            let mut wait = after;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let next = this.update(cx, |view, cx| {
+                    let toast = view.toasts.iter().find(|t| t.id == id)?;
+                    if view.approval_covers_toasts(cx) {
+                        return Some(Duration::from_millis(500));
+                    }
+                    if toast.covered.take() {
+                        return Some(after);
+                    }
+                    if view.is_toasts_hovered() {
+                        return Some(Duration::from_secs(2));
+                    }
                     view.dismiss_toast(id, cx);
+                    None
+                });
+                match next {
+                    Ok(Some(next)) => wait = next,
+                    _ => return,
                 }
-            });
+            }
         })
         .detach();
     }
@@ -304,11 +339,16 @@ impl ShelluneView {
             .collect()
     }
 
-    /// Keep the floating stack clear of the editor's decisions, the serial
-    /// toolbar and the Back button when a dock fills the window.
+    /// Keep the floating stack clear of a waiting approval, the editor's decisions, the
+    /// serial toolbar and the Back button when a dock fills the window.
     pub(super) fn needs_inline_notices(&self, cx: &gpui::App) -> bool {
         if self.toasts.is_empty() {
             return false;
+        }
+        // A long request reaches down to where the stack stands, which would then lie over
+        // Reject and Approve and take their presses (R9).
+        if self.mcp_approval_open(cx) {
+            return true;
         }
         if self.workspace.destination() == crate::app::nav::Destination::Notes {
             return self.notes_panel.editor.is_some();
@@ -504,6 +544,11 @@ impl ShelluneView {
     #[cfg(test)]
     pub(super) fn last_toast_detail(&self) -> Option<String> {
         self.toasts.last().and_then(|toast| toast.detail.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_toasts_for_test(&mut self, cx: &mut Context<Self>) {
+        while self.dismiss_latest_toast(cx) {}
     }
 
     /// The title and detail of every toast in the corner, oldest first, for tests.

@@ -215,11 +215,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let reader = self.table_reader.as_ref()?;
-        let MdBlock::Table { rows, headers, .. } = &reader.table else {
-            return None;
-        };
-        let locale = self.workspace.locale();
-        let words = copy::shared_for(locale);
+        let words = copy::shared_for(self.workspace.locale());
         let metrics = self.metrics();
         let copied = self.is_copied_feedback(COPY);
         let copy = components::tab_button(
@@ -239,13 +235,8 @@ impl ShelluneView {
             .tooltip(components::tooltip(words.md_table_copy_tip))
             .on_click(cx.listener(|view, _, _, cx| view.copy_reader_table(cx))),
         );
-        let title = format!(
-            "{} · {}",
-            words.md_table_title,
-            markdown::table_size(rows.len(), headers.len(), locale)
-        );
         let (header, subtitle) = self.modal_header_with_trailing(
-            title,
+            words.md_table_title.to_owned(),
             None,
             Some(copy.into_any_element()),
             "table.reader.close",

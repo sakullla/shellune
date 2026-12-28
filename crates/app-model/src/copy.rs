@@ -9325,7 +9325,7 @@ notes_strings! {
     /// Note editor mode: side-by-side editor and live preview in wide modal (R6)
     mode_split: "Split", "分栏";
     /// Formatting toolbar: H2 heading
-    fmt_h2: "H2", "标题";
+    fmt_h2: "H2", "二级标题";
     /// Formatting toolbar tooltip: H2 heading
     fmt_h2_hint: "Insert level-2 heading (## )", "插入二级标题 (## )";
     /// Formatting toolbar: bold
@@ -9345,7 +9345,7 @@ notes_strings! {
     /// Formatting toolbar tooltip: task checklist item
     fmt_checklist_hint: "Insert task checkbox (- [ ] )", "插入任务清单项 (- [ ] )";
     /// Formatting toolbar: monospace toggle
-    fmt_mono: "Mono", "等宽";
+    fmt_mono: "Monospace", "等宽字体";
     /// Formatting toolbar tooltip: monospace toggle
     fmt_mono_hint: "Toggle monospace font for editing", "切换等宽字体编辑";
     /// Empty body message inside live Markdown preview
@@ -9527,6 +9527,10 @@ notes_strings! {
     fmt_group_text: "Headings & text", "标题与文本";
     /// Formatting overflow menu group heading: lists, callouts, tables, links and variables (R8)
     fmt_group_blocks: "Structure & blocks", "结构与块";
+    /// Formatting overflow menu group heading: templates and saved commands (R8)
+    fmt_group_insert: "Insert", "插入";
+    /// Formatting overflow menu group heading: how the source is shown (R8)
+    fmt_group_view: "View", "显示";
     /// Editor template menu group: built-in templates
     templates_builtin_group: "Built-in templates", "内置模板";
     /// Editor template menu group: custom templates
@@ -9875,10 +9879,6 @@ ai_strings! {
     clear_chat: "Clear chat", "清空当前对话";
     /// Clear all local history button
     clear_all_history: "Clear all history", "清空全部本机历史";
-    /// User role label
-    role_user: "You", "你";
-    /// Assistant role label
-    role_assistant: "Assistant", "AI 助手";
     /// Vault locked guidance banner (R5)
     vault_locked_title: "Vault is locked", "密码库已锁定";
     /// Vault locked guidance detail
@@ -10685,10 +10685,6 @@ mcp_strings! {
         "按 F6 将键盘移到此处的“拒绝”，再按返回。";
     /// Approval banner countdown before the request is rejected on its own
     approval_seconds_left: "{seconds}s left", "剩余 {seconds} 秒";
-    /// Unfold long approval content
-    approval_expand: "Show all", "展开全部";
-    /// Fold long approval content again
-    approval_collapse: "Collapse", "收起";
     /// Toast: approval sent
     toast_approved: "MCP request approved", "已批准 MCP 请求";
     /// Toast: rejection sent
@@ -11115,7 +11111,6 @@ shared_strings! {
     md_link_copied: "Link copied", "已复制链接";
     /// Table actions in Chat and Runbooks
     md_table_title: "Table", "表格";
-    md_table_size: "{rows} × {cols}", "{rows} 行 · {cols} 列";
     md_table_expand: "Expand", "放大查看";
     md_table_copy: "Copy table", "复制表格";
     md_table_copy_tip: "Copy just this table as Markdown", "仅复制这张表格的 Markdown 源码";

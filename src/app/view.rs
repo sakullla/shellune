@@ -1101,6 +1101,8 @@ pub struct ShelluneView {
     snippet_note: Option<SnippetNote>,
     /// The pointer is over the toasts, which holds them while they are read.
     toasts_hovered: bool,
+    /// Whether the last frame drew a waiting approval over the toasts.
+    approval_over_toasts: std::cell::Cell<bool>,
     /// Toast card ids currently under the pointer (cards occlude the stack container).
     toast_cards_hovered: std::collections::HashSet<u64>,
     /// Where the header's "▾" was last drawn, so its menu can hang from it.
@@ -4567,6 +4569,7 @@ impl ShelluneView {
             next_toast: 0,
             snippet_note: None,
             toasts_hovered: false,
+            approval_over_toasts: std::cell::Cell::new(false),
             toast_cards_hovered: std::collections::HashSet::new(),
             shell_menu_anchor: std::rc::Rc::default(),
             launcher_target: LauncherTarget::NewTab,
@@ -31728,6 +31731,7 @@ impl Render for ShelluneView {
         let floating_approval = modal_drawn
             .then(|| self.mcp_approval_banner(true, cx))
             .flatten();
+        self.note_approval_over_toasts(floating_approval.is_some(), cx);
         let left_sidebar = self.workbench_left_sidebar(window, cx);
         let workspace_drawer = (!self.shows_terminal(self.workspace.destination()))
             .then(|| self.bottom_drawer_view(window, cx))
@@ -31764,8 +31768,10 @@ impl Render for ShelluneView {
                 .min_w_0()
                 .h_full()
                 .children(header)
-                .children(inline_toasts)
+                // A message comes and goes below the request, so its buttons stay put
+                // under the pointer (R9).
                 .children(in_flow_approval)
+                .children(inline_toasts)
                 .child(workspace_row),
         );
         // Draw one scrim for the current frame, including when one dialog replaces
@@ -31792,9 +31798,11 @@ impl Render for ShelluneView {
                 })
                 .children(layers)
                 // Non-blocking top-layer MCP approval banner painted above modal scrims
-                // and dialogs whenever a modal is open, directly below toasts (R8).
-                .children(floating_approval)
+                // and dialogs whenever a modal is open (R8). It is above the toasts too: a
+                // message must not take a press meant for Reject or Approve, and one that
+                // it covers waits for the decision (`expire_toast`).
                 .children(toasts)
+                .children(floating_approval)
                 .children(session_more_above)
                 // The start fading out over the page it became, above everything (R3).
                 .children(self.startup_crossfade()),

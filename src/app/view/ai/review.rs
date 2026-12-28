@@ -106,15 +106,13 @@ impl ShelluneView {
             .min_w_0()
             .w_full()
             .gap(metrics.scale(spacing::TIGHT))
-            .child(icons::icon(
-                if high {
-                    Icon::AlertTriangle
-                } else {
-                    Icon::Sparkle
-                },
-                metrics.small_icon_size(),
-                theme::swatch(accent),
-            ))
+            .when(high, |header| {
+                header.child(icons::icon(
+                    Icon::AlertTriangle,
+                    metrics.small_icon_size(),
+                    theme::swatch(accent),
+                ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -159,38 +157,10 @@ impl ShelluneView {
                     if let Some(card) = view.ai_pending_card_mut(&conv, id) {
                         card.editing = !card.editing;
                         card.body_scroll.set_offset(Default::default());
-                        card.expanded = true;
                         card.options_open = false;
                         if card.editing {
                             window.focus(editor.read(cx).focus_handle());
                         }
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        let long = mcp::approval_has_long_preview(
-            payload.as_deref().unwrap_or(""),
-            pending.sftp_write_diff.as_ref(),
-            pending.editing,
-        );
-        if long && !pending.editing {
-            let conv = conv_id.to_owned();
-            let (icon, label) = if pending.expanded {
-                (Icon::ChevronUp, shared.approval_collapse)
-            } else {
-                (Icon::ChevronDown, shared.approval_expand)
-            };
-            header = header.child(
-                button(
-                    "ai.approval.expand",
-                    components::icon_only_button(icon, metrics),
-                )
-                .tooltip(components::tooltip(label))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if let Some(card) = view.ai_pending_card_mut(&conv, id) {
-                        card.expanded = !card.expanded;
-                        card.body_scroll.set_offset(Default::default());
                         cx.notify();
                     }
                 })),
@@ -379,7 +349,6 @@ impl ShelluneView {
                 body = body.child(mcp::render_sftp_write_diff_preview(
                     "ai.approval",
                     diff,
-                    pending.expanded,
                     true,
                     metrics,
                     locale,
@@ -390,7 +359,6 @@ impl ShelluneView {
                 body = body.child(mcp::render_sftp_write_diff_preview(
                     "ai.approval",
                     diff,
-                    pending.expanded,
                     false,
                     metrics,
                     locale,
@@ -398,13 +366,9 @@ impl ShelluneView {
             }
             if !diff_replaces_raw {
                 if let Some(text) = payload {
-                    let visible = if long && !pending.expanded {
-                        mcp::folded_approval_content(&text)
-                    } else {
-                        text
-                    };
+                    // All of it from the start: the body scrolls, the decision stays (R9).
                     body = body.child(
-                        caption(visible)
+                        caption(text)
                             .font_family(crate::app::terminal::monospace_family())
                             .text_size(metrics.label_size())
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -596,7 +560,7 @@ impl ShelluneView {
 /// selected file contains a long diff or a single unbroken command.
 const PREVIEW_HEIGHT: f32 = 284.0;
 const MIN_PREVIEW_HEIGHT: f32 = 64.0;
-const PREVIEW_RESERVE: f32 = 402.0;
+const PREVIEW_RESERVE: f32 = 270.0;
 
 impl ShelluneView {
     fn review_height(&self, extra: gpui::Pixels) -> gpui::Pixels {

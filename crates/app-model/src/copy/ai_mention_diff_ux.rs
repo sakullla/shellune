@@ -57,10 +57,7 @@ locale_table! {
         /// Warning when reading the current remote file failed prior to approval.
         diff_read_failed: "Cannot compute line diff: failed to read the current remote file ({reason}). Approving may overwrite existing remote content.",
             "无法生成行级 Diff：读取当前远端文件失败（{reason}）。批准后可能覆盖现有远端内容。";
-        /// Notice shown when a collapsed diff preview hides additional lines.
-        diff_more_lines: "… {count} more diff lines (expand to view more)",
-            "…… 其余 {count} 行差异已折叠（展开查看更多）";
-        /// Notice shown when an expanded diff preview caps extreme line counts.
+        /// Notice shown when a diff preview caps extreme line counts.
         diff_cap_reached: "… {count} additional diff lines omitted for responsiveness",
             "…… 其余 {count} 行差异已省略以保持界面流畅";
     }

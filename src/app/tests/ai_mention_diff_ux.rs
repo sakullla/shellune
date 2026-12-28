@@ -208,6 +208,46 @@ fn builtin_ai_sftp_write_approval_renders_all_diff_variants_live_rediff_and_deny
         cx.update(|_window, app| view.read(app).ai_pending_approval_risk_high_for_test()),
         Some(true)
     );
+
+    // 5. Everything that will be written is there without a press, however long: the body
+    // scrolls, and the decision stays in the smallest window with the largest text (R9).
+    let long = "listen 8080;\n".repeat(120);
+    cx.simulate_resize(size(px(720.), px(480.)));
+    for (path, preview) in [
+        ("/var/app/new.conf", SftpWritePreview::new_file(&long)),
+        (
+            "/var/app/old.conf",
+            SftpWritePreview::modified("listen 80;\n".to_owned(), &long),
+        ),
+    ] {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.set_zoom_for_test(Zoom::Comfortable, cx);
+                view.ai_present_sftp_write_approval_for_test(session, path, &long, preview, cx);
+            });
+        });
+        redraw(cx);
+        redraw(cx);
+        let text = if path.ends_with("new.conf") {
+            "ai.approval.payload"
+        } else {
+            "ai.approval.diff.hunks"
+        };
+        let body = bounds_of(cx, "ai.approval.body");
+        let text = bounds_of(cx, text);
+        assert!(
+            text.size.height > px(120. * 14.),
+            "{path}: every line: {text:?}"
+        );
+        for shown in ["ai.approval.target", "ai.approval.risk"] {
+            assert_inside_bounds(bounds_of(cx, shown), body, shown);
+        }
+        for button in ["ai.approval.deny", "ai.approval.approve"] {
+            let button_bounds = bounds_of(cx, button);
+            assert_fits_inside(button_bounds, size(px(720.), px(480.)), button);
+            assert_inside_bounds(button_bounds, bounds_of(cx, "ai.approval.card"), button);
+        }
+    }
 }
 
 fn review_window<'a>(

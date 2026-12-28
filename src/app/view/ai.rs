@@ -26,7 +26,7 @@ mod review;
 mod suggestions;
 mod welcome;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -117,8 +117,7 @@ const AI_COMPOSER_FULL_MIN_HEIGHT: f32 = 56.0;
 /// drawn compact so Send stays in view (R4).
 pub(crate) const AI_COMPOSER_COMPACT_WIDTH: f32 = 340.0;
 const AI_THINKING_MAX_HEIGHT: f32 = 140.0;
-/// Window width, before zoom, under which the page's sheet takes tighter margins.
-const AI_NARROW_WIDTH: f32 = 760.0;
+/// The widest the full page's conversation grows, before zoom (R7).
 const AI_FULLSCREEN_CONTENT_MAX_WIDTH: f32 = 760.0;
 /// Border drawn by the composer and the user message, independent of zoom.
 const AI_FRAME_BORDER: f32 = components::HAIRLINE_WIDTH;
@@ -430,6 +429,21 @@ impl ShelluneView {
             .filter(|host| !host.contains('@'))
             .unwrap_or_default();
         format!("#{code} {} · {host}", provider.name())
+    }
+
+    /// Whether a provider other than `provider` offers a model of the same name. Only then
+    /// does a model's name need its provider beside it; the tooltip always has both (R8).
+    fn ai_model_name_is_shared(&self, provider: AiProviderId, model: &str) -> bool {
+        self.ai_providers
+            .providers()
+            .iter()
+            .filter(|other| other.id() != provider)
+            .any(|other| {
+                other
+                    .all_models()
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(model))
+            })
     }
 
     fn ai_model_label(&self, resolved: &AiResolvedModel<'_>) -> String {
@@ -5668,7 +5682,6 @@ impl ShelluneView {
                 deny_focus: cx.focus_handle().tab_stop(true),
                 editing: false,
                 options_open: false,
-                expanded: false,
                 reason_open: false,
                 recheck: None,
                 call,
@@ -6070,7 +6083,6 @@ impl ShelluneView {
                 card.risk = risk;
                 card.recheck = Some(updated.full_content().to_owned());
                 card.body_scroll.set_offset(Default::default());
-                card.expanded = true;
                 card.options_open = false;
                 card.editing = false;
             }
@@ -7023,7 +7035,6 @@ impl ShelluneView {
                 items,
                 selected_index: 0,
                 editing: false,
-                expanded: false,
                 files_scroll: gpui::ScrollHandle::new(),
                 body_scroll: gpui::ScrollHandle::new(),
                 file_focus: cx.focus_handle().tab_stop(true),
@@ -7104,7 +7115,6 @@ impl ShelluneView {
                 batch.files_scroll.scroll_to_item(idx);
                 batch.body_scroll.set_offset(Default::default());
                 batch.editing = false;
-                batch.expanded = true;
                 if let Some(item) = batch.items.get_mut(idx) {
                     item.risk = risk;
                     item.recheck = Some(content);
@@ -7484,7 +7494,6 @@ impl ShelluneView {
         let mode = AiSurfaceMode::Fullscreen {
             sidebar_visible: self.workbench_left_effective_mode()
                 == crate::app::workbench::WorkbenchLeftMode::Expanded,
-            narrow: window.viewport_size().width < metrics.scale(AI_NARROW_WIDTH),
         };
         let canvas = div()
             .flex()
@@ -7644,12 +7653,8 @@ impl ShelluneView {
         let strings = copy::ai_for(self.workspace.locale());
         let fills = mode.fills_height();
         let fullscreen = mode.is_fullscreen();
-        let narrow = matches!(mode, AiSurfaceMode::Fullscreen { narrow: true, .. });
-        let h_pad = metrics.scale(if narrow {
-            spacing::SNUG
-        } else {
-            spacing::LOOSE
-        });
+        // The text starts under the page's title (R7).
+        let h_pad = metrics.space(components::PAGE_MARGIN);
         let conv_id = self.ai_conversation_id();
         // Keep composer draft strictly isolated per conversation even after tab switches (R4).
         self.ai_sync_composer_draft(&conv_id, cx);
@@ -7897,11 +7902,11 @@ impl ShelluneView {
                         .flex()
                         .flex_col()
                         .flex_none()
-                        .items_center()
+                        .items_start()
                         .w_full()
                         .min_w_0()
                         .px(h_pad)
-                        .pt(metrics.scale(spacing::TIGHT))
+                        .pb(metrics.scale(spacing::TIGHT))
                         .child(
                             div()
                                 .flex()
@@ -7973,7 +7978,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .when(fullscreen, |d| {
-                d.items_center().py(metrics.scale(spacing::TIGHT))
+                d.items_start().pb(metrics.scale(spacing::TIGHT))
             })
             .when(!fullscreen, |d| {
                 d.gap(metrics.scale(spacing::SNUG))
@@ -8054,7 +8059,10 @@ impl ShelluneView {
                     .items_center()
                     .justify_center()
                     .when(fills, |wrap| wrap.flex_1())
-                    .when(fullscreen, |wrap| wrap.px(h_pad))
+                    .when(fullscreen, |wrap| {
+                        wrap.px(h_pad)
+                            .max_w(metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH) + h_pad * 2.0)
+                    })
                     .child(self.ai_empty_state(mode, cx))
                     .children(self.ai_failure_notice(&conv_id, cx)),
             );
@@ -8066,7 +8074,6 @@ impl ShelluneView {
             }
             let latest_reply = latest_assistant_index(messages);
             let keyboard = self.ai_keyboard_reply();
-            let times = ai_times_shown(messages, now_unix(), self.workspace.locale());
             let cutoff_idx = (messages.len() > MAX_HISTORY_TURNS_SENT)
                 .then(|| messages.len().saturating_sub(MAX_HISTORY_TURNS_SENT));
             let mut rendered_messages: Vec<Div> = Vec::with_capacity(messages.len() + 2);
@@ -8091,7 +8098,6 @@ impl ShelluneView {
                     pinned,
                     keyboard == Some(idx),
                     latest_reply == Some(idx),
-                    times.get(idx).copied().unwrap_or(true),
                     in_chat_find_query.as_deref(),
                     local_active,
                     reveal_match && local_active.is_some(),
@@ -8180,13 +8186,16 @@ impl ShelluneView {
             if fullscreen {
                 // Keep the reading width on the actual scroll children. A
                 // second flex row can measure the text at its minimum width
-                // while assigning the block the full width at paint time.
-                let column = metrics.scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH);
+                // while assigning the block the full width at paint time. The width is
+                // the one there is: text measured at a width that a limit then cuts
+                // comes out short, and the end of the reply cannot be scrolled to.
+                let page = self.page_sheet_width(self.workbench_left_inline_width());
+                let column = metrics
+                    .scale(AI_FULLSCREEN_CONTENT_MAX_WIDTH)
+                    .min(page - h_pad * 2.0);
                 lines = lines
                     .gap(metrics.space(spacing::TIGHT))
                     .px((h_pad - px(AI_FRAME_BORDER)).max(px(0.0)))
-                    .pt(metrics.space(spacing::BASE))
-                    .pb(metrics.scale(spacing::TIGHT))
                     .children(
                         rendered_messages
                             .into_iter()
@@ -8254,7 +8263,7 @@ impl ShelluneView {
                         .flex()
                         .flex_col()
                         .flex_none()
-                        .items_center()
+                        .items_start()
                         .w_full()
                         .min_w_0()
                         .px(h_pad)
@@ -8430,12 +8439,12 @@ impl ShelluneView {
                 .flex()
                 .flex_col()
                 .map(dock_height)
-                .items_center()
+                .items_start()
                 .w_full()
                 .min_w_0()
                 .px(h_pad)
                 .pt(metrics.scale(spacing::TIGHT))
-                .pb(metrics.scale(if narrow { spacing::SNUG } else { spacing::BASE }))
+                .pb(metrics.scale(spacing::BASE))
                 .child(
                     div()
                         .flex()
@@ -8802,21 +8811,12 @@ impl ShelluneView {
                 let label = conv
                     .display_title()
                     .unwrap_or_else(|| strings.new_chat.to_owned());
-                let count_str = conv.messages.len().to_string();
-                let detail = if conv.updated_unix > 0 {
-                    format!(
-                        "{} · {}",
-                        copy::fill(strings.thread_message_count, &[("count", &count_str)]),
-                        copy::relative_time(conv.updated_unix, now, locale)
-                    )
-                } else {
-                    copy::fill(strings.thread_message_count, &[("count", &count_str)])
-                };
-                items.push(
-                    PickerItem::new(format!("ai.thread.pick.{idx}"), label)
-                        .detail(detail)
-                        .chosen(conv.id == conv_id),
-                );
+                let mut item = PickerItem::new(format!("ai.thread.pick.{idx}"), label)
+                    .chosen(conv.id == conv_id);
+                if conv.updated_unix > 0 {
+                    item = item.detail(copy::relative_time(conv.updated_unix, now, locale));
+                }
+                items.push(item);
                 thread_ids.push(conv.id.clone());
             }
             if items.is_empty() {
@@ -8838,6 +8838,16 @@ impl ShelluneView {
                 metrics,
             )
             .font_weight(metrics.title_weight())
+            // On the full page the name is the page's title: its text starts where the
+            // title of every other page does, with the button's padding outside it (R7).
+            .when(mode.is_fullscreen(), |trigger| {
+                trigger
+                    .h_auto()
+                    .my(-px(components::HAIRLINE_WIDTH))
+                    .text_size(metrics.heading_size())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .ml(-metrics.space(spacing::TIGHT) - px(components::HAIRLINE_WIDTH))
+            })
             .id("ai.thread.trigger")
             .debug_selector(|| "ai.thread.trigger".to_owned())
             .when(!open, |trigger| {
@@ -8871,10 +8881,7 @@ impl ShelluneView {
         });
 
         match mode {
-            AiSurfaceMode::Fullscreen {
-                sidebar_visible,
-                narrow,
-            } => {
+            AiSurfaceMode::Fullscreen { sidebar_visible } => {
                 let expand_button = (!sidebar_visible).then(|| {
                     // Pressed, it takes the keyboard from the composer: in a narrow window
                     // the sidebar covers it.
@@ -8898,10 +8905,6 @@ impl ShelluneView {
                         .max_w(relative(0.32))
                         .items_center()
                         .gap(metrics.scale(spacing::HAIRLINE))
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::HALF))
-                        .rounded_full()
-                        .bg(theme::swatch(palette::SURFACE_SELECTED))
                         .debug_selector(|| "ai.thread.host_badge".to_owned())
                         .child(
                             icons::icon(
@@ -8926,11 +8929,11 @@ impl ShelluneView {
                 } else {
                     div()
                         .id("ai.thread.title")
-                        .debug_selector(|| "ai.thread.title".to_owned())
+                        .debug_selector(|| "header.title".to_owned())
                         .flex_shrink()
                         .min_w_0()
                         .truncate()
-                        .text_size(metrics.emphasis_size())
+                        .text_size(metrics.heading_size())
                         .font_weight(metrics.title_weight())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
                         .when(has_stored_thread, |title| {
@@ -8998,8 +9001,9 @@ impl ShelluneView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(metrics.compact_control_height())
+                    .h(metrics.control_height())
                     .gap(metrics.scale(spacing::HALF))
+                    .children(expand_button)
                     .children(inline_new)
                     .children(find)
                     .child(more_button)
@@ -9014,23 +9018,19 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::TIGHT))
                     .w_full()
                     .min_w_0()
-                    .px(metrics.scale(if narrow {
-                        spacing::SNUG
-                    } else {
-                        spacing::LOOSE
-                    }))
-                    .py(metrics.scale(spacing::TIGHT))
-                    .border_b_1()
-                    .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                    // The place of every full page's title (`components::page_header`).
+                    .px(metrics.space(components::PAGE_MARGIN))
+                    .pt(metrics.space(components::PAGE_MARGIN))
+                    .pb(metrics.space(components::PAGE_TITLE_GAP))
                     .debug_selector(|| "ai.thread_bar".to_owned())
                     .child(
                         div()
                             .flex()
                             .flex_1()
                             .min_w_0()
+                            .min_h(metrics.control_height())
                             .items_center()
                             .gap(metrics.scale(spacing::TIGHT))
-                            .children(expand_button)
                             .child(title_slot)
                             .children(host_badge),
                     )
@@ -9230,10 +9230,9 @@ impl ShelluneView {
                 .as_deref()
                 .unwrap_or(copy::shared_for(locale).select_placeholder)
                 .to_owned();
-            let multiple = self.ai_providers.providers().len() > 1;
             let model_detail = resolved
                 .as_ref()
-                .filter(|_| multiple)
+                .filter(|r| self.ai_model_name_is_shared(r.provider.id(), &r.model))
                 .map(|r| SharedString::from(self.ai_provider_label(r.provider)));
             let model_tooltip = resolved.as_ref().map(|r| {
                 let model = self.ai_model_label(r);
@@ -9256,6 +9255,19 @@ impl ShelluneView {
                         let mut items: Vec<PickerItem> = Vec::new();
                         let mut targets: Vec<(AiProviderId, String)> = Vec::new();
 
+                        // How many providers offer each name, ASCII case aside.
+                        let mut offered: HashMap<String, usize> = HashMap::new();
+                        for provider in self.ai_providers.providers() {
+                            let names: HashSet<String> = provider
+                                .all_models()
+                                .iter()
+                                .map(|name| name.to_ascii_lowercase())
+                                .collect();
+                            for name in names {
+                                *offered.entry(name).or_default() += 1;
+                            }
+                        }
+
                         for provider in self.ai_providers.providers() {
                             let all_models = provider.all_models();
                             let source = self.ai_provider_label(provider);
@@ -9270,10 +9282,13 @@ impl ShelluneView {
                                 )
                                 .tooltip(format!("{model_name} · {source}"))
                                 .chosen(is_chosen);
-                                if multiple {
+                                if offered
+                                    .get(&model_name.to_ascii_lowercase())
+                                    .is_some_and(|providers| *providers > 1)
+                                {
                                     item = item.detail(source.clone());
                                 } else {
-                                    item = item.search_alias(provider.name().to_owned());
+                                    item = item.search_alias(source.clone());
                                 }
                                 if m_idx == 0
                                     && self.ai_providers.default_provider_id()
@@ -9308,7 +9323,7 @@ impl ShelluneView {
                         components::TriggerShape {
                             quiet: true,
                             shrink: components::TriggerShrink::DetailFirst,
-                            parts: None,
+                            parts: Some("ai.provider.trigger"),
                         },
                         model_tooltip,
                         items,
@@ -9665,71 +9680,66 @@ impl ShelluneView {
                 ],
             )
         });
-        // Keep the metadata in the same order and scale as a finished answer.
         // A long model identifier must never push the live status off screen.
         let status_color = theme::swatch(if awaiting {
             palette::WARNING
         } else {
             palette::ACCENT_ON_TINT
         });
-        let mut bubble = ai_bubble(true, metrics)
-            .debug_selector(|| "ai.streaming".to_owned())
+        let status = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .min_h(metrics.compact_control_height())
+            .gap(metrics.space(spacing::TIGHT))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .child(
                 div()
+                    .id("ai.streaming.status")
+                    .debug_selector(|| "ai.streaming.status".to_owned())
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .w_full()
                     .min_w_0()
-                    .min_h(metrics.compact_control_height())
-                    .gap(metrics.space(spacing::TIGHT))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .max_w_full()
+                    .gap(metrics.space(spacing::NARROW))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(status_color)
+                    .tooltip(components::tooltip(status_label.clone()))
                     .child(
-                        div()
-                            .id("ai.streaming.status")
-                            .debug_selector(|| "ai.streaming.status".to_owned())
-                            .flex()
-                            .items_center()
-                            .min_w_0()
-                            .max_w_full()
-                            .gap(metrics.space(spacing::NARROW))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(status_color)
-                            .tooltip(components::tooltip(status_label.clone()))
-                            .child(
-                                icons::icon(Icon::Sparkle, metrics.icon_size(), status_color)
-                                    .flex_none(),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(components::line_text(status_label)),
-                            ),
+                        icons::icon(Icon::Sparkle, metrics.icon_size(), status_color).flex_none(),
                     )
                     .child(
                         div()
-                            .id("ai.streaming.model")
                             .min_w_0()
-                            .max_w(relative(0.45))
                             .truncate()
-                            .tooltip(components::tooltip(stream.model_name.clone()))
-                            .child(components::line_text(stream.model_name.clone())),
-                    )
-                    .when_some(step_tag, |row, tag| {
-                        row.child(
-                            div()
-                                .whitespace_nowrap()
-                                .flex_none()
-                                .debug_selector(|| "ai.streaming.step".to_owned())
-                                .child(tag),
-                        )
-                    })
-                    .when(!awaiting, |row| {
-                        row.child(components::loading_indicator(metrics))
-                    }),
-            );
+                            .child(components::line_text(status_label)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ai.streaming.model")
+                    .min_w_0()
+                    .max_w(relative(0.45))
+                    .truncate()
+                    .tooltip(components::tooltip(stream.model_name.clone()))
+                    .child(components::line_text(stream.model_name.clone())),
+            )
+            .when_some(step_tag, |row, tag| {
+                row.child(
+                    div()
+                        .whitespace_nowrap()
+                        .flex_none()
+                        .debug_selector(|| "ai.streaming.step".to_owned())
+                        .child(tag),
+                )
+            })
+            .when(!awaiting, |row| {
+                row.child(components::loading_indicator(metrics))
+            });
+        let mut bubble = ai_bubble(true, metrics).debug_selector(|| "ai.streaming".to_owned());
         if !stream.thinking.trim().is_empty() {
             let expanded = stream.is_thinking_expanded();
             let chevron = if expanded {
@@ -9808,7 +9818,9 @@ impl ShelluneView {
             };
             bubble = bubble.child(body);
         }
-        ai_bubble_row(true).child(bubble)
+        // The status stands where the finished reply has its actions, so the text above it
+        // stays where it is when the reply ends.
+        ai_bubble_row(true).child(bubble.child(status))
     }
 
     /// The banner over the composer of `conversation` when its last attempt could not
@@ -10470,7 +10482,6 @@ impl ShelluneView {
         always_show_actions: bool,
         keyboard_on: bool,
         is_last_reply: bool,
-        show_time: bool,
         find_query: Option<&str>,
         active_find_match: Option<usize>,
         reveal_match: bool,
@@ -10480,199 +10491,12 @@ impl ShelluneView {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
-        let shared = copy::shared_for(locale);
         let is_assistant = msg.role == AiMessageRole::Assistant;
-        let role_label = if is_assistant {
-            strings.role_assistant
-        } else {
-            strings.role_user
-        };
         let content = SharedString::new(msg.content.as_str());
         let group = SharedString::from(format!("ai-msg-{idx}"));
-        // A time the message before already said is not said again; the full local
-        // date and time of every message is one hover away on its header (R7).
-        let timestamp = (msg.created_unix > 0 && show_time)
-            .then(|| copy::relative_time(msg.created_unix, now_unix(), locale));
-        let stamp = ai_message_stamp(msg, locale).map(SharedString::from);
         let conv_id = self.ai_conversation_id();
         let streaming_here = self.ai_panel.is_streaming_conversation(&conv_id);
         let can_edit = !is_assistant && !streaming_here;
-        let model_tag = is_assistant
-            .then(|| msg.model.clone())
-            .flatten()
-            .filter(|m| !m.trim().is_empty());
-        let usage_tag = is_assistant.then_some(msg.usage).flatten().map(|u| {
-            (
-                format!("{} tokens", format_compact_tokens(u.total_units, false)),
-                copy::fill(
-                    strings.usage_badge,
-                    &[
-                        ("total", &u.total_units.to_string()),
-                        ("input", &u.input_units.to_string()),
-                        ("output", &u.output_units.to_string()),
-                    ],
-                ),
-            )
-        });
-
-        let header = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .when(is_assistant, |row| row.w_full())
-            .min_w_0()
-            .min_h(metrics.compact_control_height())
-            .gap(metrics.scale(spacing::TIGHT))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
-            .when(!is_assistant, |row| row.justify_end())
-            .child(
-                div()
-                    .id(("ai.msg.role", idx))
-                    .debug_selector(move || format!("ai.msg.{idx}.role"))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::NARROW))
-                    .whitespace_nowrap()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .when(is_assistant, |role| {
-                        role.child(icons::icon(
-                            Icon::Sparkle,
-                            metrics.icon_size(),
-                            theme::swatch(palette::ACCENT),
-                        ))
-                    })
-                    .when(!is_assistant && !always_show_actions, |role| {
-                        role.opacity(0.0)
-                            .group_hover(group.clone(), |style| style.opacity(1.0))
-                    })
-                    .when_some(stamp.clone(), |role, stamp| {
-                        role.tooltip(components::tooltip(stamp))
-                    })
-                    .child(role_label),
-            )
-            .when_some(model_tag, |row, model| {
-                row.child(
-                    div()
-                        .id(("ai.msg.model", idx))
-                        .min_w_0()
-                        .max_w(relative(0.46))
-                        .truncate()
-                        .tooltip(components::tooltip(model.clone()))
-                        .debug_selector(move || format!("ai.msg.{idx}.model"))
-                        .child(components::line_text(model)),
-                )
-            })
-            .when_some(usage_tag, |row, (label, detail)| {
-                row.child(
-                    div()
-                        .id(("ai.msg.usage", idx))
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .tooltip(components::tooltip(detail))
-                        .debug_selector(move || format!("ai.msg.{idx}.usage"))
-                        .child(SharedString::from(label)),
-                )
-            })
-            .when(msg.cancelled, |row| {
-                row.child(components::chip(
-                    strings.cancelled_badge,
-                    Tone::Warning,
-                    metrics,
-                ))
-            })
-            .when(!is_assistant, |row| {
-                let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
-                let is_copied = self.is_copied_feedback(copy_key.as_ref());
-                let copied = content.clone();
-                let menu_kind = PickerKind::AiUserMessage(idx);
-                let (menu_items, menu_actions) = if self.picker_is_open(menu_kind) {
-                    self.ai_user_menu_items(idx)
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let menu = self.picker_popover(
-                    menu_kind,
-                    menu_items,
-                    move |this, index, window, cx| {
-                        if let Some(&action) = menu_actions.get(index) {
-                            this.ai_user_menu_pick(idx, action, window, cx);
-                        }
-                    },
-                    cx,
-                );
-                // Like a reply's, a question's Edit and Copy wait for the pointer or the
-                // keyboard, so a long conversation is not a column of buttons (R7).
-                row.child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(metrics.scale(spacing::HALF))
-                        .debug_selector(move || format!("ai.msg.{idx}.actions"))
-                        .when(!always_show_actions, |tools| {
-                            tools
-                                .opacity(0.0)
-                                .group_hover(group.clone(), |style| style.opacity(1.0))
-                        })
-                        .children(menu)
-                        .when(can_edit, |tools| {
-                            tools.child(
-                                components::icon_only_button(Icon::Pencil, metrics)
-                                    .id(("ai.msg.edit", idx))
-                                    .debug_selector(move || format!("ai.msg.{idx}.edit"))
-                                    .tooltip(components::tooltip(strings.edit_and_resend))
-                                    .on_click(cx.listener(move |this, _event, window, cx| {
-                                        cx.stop_propagation();
-                                        this.ai_start_edit_turn(idx, window, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            if is_copied {
-                                components::done_icon_button(metrics)
-                            } else {
-                                components::icon_only_button(Icon::Copy, metrics)
-                            }
-                            .id(("ai.msg.copy", idx))
-                            .debug_selector(move || format!("ai.msg.{idx}.copy"))
-                            .tooltip(components::tooltip(if is_copied {
-                                shared.copied_short
-                            } else {
-                                strings.copy_message
-                            }))
-                            .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_text_with_feedback(
-                                        copied.to_string(),
-                                        copy_key.clone(),
-                                        cx,
-                                    );
-                                },
-                            )),
-                        ),
-                )
-            })
-            .when_some(timestamp, |row, ts| {
-                row.child(
-                    div()
-                        .id(("ai.msg.time", idx))
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(move || format!("ai.msg.{idx}.time"))
-                        .when_some(stamp.clone(), |time, stamp| {
-                            time.tooltip(components::tooltip(stamp))
-                        })
-                        .child(SharedString::from(ts)),
-                )
-            });
-
         let mut bubble =
             ai_bubble(is_assistant, metrics).debug_selector(move || format!("ai.msg.{idx}"));
 
@@ -10727,6 +10551,15 @@ impl ShelluneView {
                     .border_color(theme::swatch(palette::FOCUS_RING))
                     .child(ai_keyboard_mark(idx))
             });
+            let tools = self.ai_question_tools(
+                idx,
+                msg,
+                content,
+                can_edit,
+                always_show_actions,
+                &group,
+                cx,
+            );
             // Place the question controls in the free space beside a short
             // question. For longer text the toolbar gets its own line so it
             // never covers a selection or steals width from the bubble.
@@ -10735,32 +10568,28 @@ impl ShelluneView {
                 .flex_wrap()
                 .items_center()
                 .gap_x(metrics.space(spacing::TIGHT))
-                .child(header)
+                .child(tools)
                 .child(bubble.relative());
         }
-        // Keep the latest actions beside the end of the answer. Earlier answers
-        // share their metadata row with their actions so a hidden toolbar leaves
-        // no extra blank line between two short exchanges.
-        let actions = self.ai_reply_actions(
+        let reply_actions = self.ai_reply_actions(
             idx,
+            msg,
             content.clone(),
             !msg.cancelled && !streaming_here && !self.ai_compact_busy.contains(&conv_id),
             always_show_actions,
+            keyboard_on,
             cx,
         );
-        let (header, footer) = if is_last_reply {
-            #[cfg(feature = "ui-capture")]
-            let actions = {
-                let tail = self.ai_panel.capture_tail.clone();
-                actions.on_children_prepainted(move |bounds, _, _| {
-                    tail.actions.set(bounds.first().copied())
-                })
-            };
-            (header, Some(actions.mt(metrics.space(spacing::HALF))))
+        #[cfg(feature = "ui-capture")]
+        let reply_actions = if is_last_reply {
+            let tail = self.ai_panel.capture_tail.clone();
+            reply_actions.on_children_prepainted(move |bounds, _, _| {
+                tail.actions.set(bounds.first().copied())
+            })
         } else {
-            (header.child(actions.ml_auto()), None)
+            reply_actions
         };
-        bubble = bubble.group(group).child(header);
+        bubble = bubble.group(group);
 
         // Collapsible scrollable thought process block keyed by stable (conv_id, msg_id) (R4).
         if let Some(thinking_text) = self
@@ -10913,7 +10742,17 @@ impl ShelluneView {
             );
         }
 
-        bubble = bubble.children(footer);
+        if msg.cancelled {
+            bubble = bubble.child(
+                div().flex().flex_none().child(
+                    components::chip(strings.cancelled_badge, Tone::Warning, metrics)
+                        .debug_selector(move || format!("ai.msg.{idx}.cancelled")),
+                ),
+            );
+        }
+        // The actions follow the answer. Hidden ones keep their room, so the pointer
+        // moves nothing, and set one answer apart from the next.
+        bubble = bubble.child(reply_actions.mt(metrics.space(spacing::HALF)));
         ai_bubble_row(true).child(bubble.relative().when(keyboard_on, |bubble| {
             bubble.child(
                 ai_keyboard_mark(idx)
@@ -10924,6 +10763,87 @@ impl ShelluneView {
                     .bg(theme::swatch(palette::FOCUS_RING)),
             )
         }))
+    }
+
+    /// Beside a question: when it was sent, Edit and Copy. They wait for the pointer or the
+    /// keyboard, so a long conversation is not a column of buttons and times (R7, R8).
+    #[allow(clippy::too_many_arguments)]
+    fn ai_question_tools(
+        &self,
+        idx: usize,
+        msg: &AiHistoryMessage,
+        content: SharedString,
+        can_edit: bool,
+        pinned: bool,
+        group: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let strings = copy::ai_for(locale);
+        let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
+        let is_copied = self.is_copied_feedback(copy_key.as_ref());
+        let menu_kind = PickerKind::AiUserMessage(idx);
+        let (menu_items, menu_actions) = if self.picker_is_open(menu_kind) {
+            self.ai_user_menu_items(idx)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let menu = self.picker_popover(
+            menu_kind,
+            menu_items,
+            move |this, index, window, cx| {
+                if let Some(&action) = menu_actions.get(index) {
+                    this.ai_user_menu_pick(idx, action, window, cx);
+                }
+            },
+            cx,
+        );
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .min_h(metrics.compact_control_height())
+            .gap(metrics.scale(spacing::HALF))
+            .debug_selector(move || format!("ai.msg.{idx}.actions"))
+            .when(!pinned, |tools| {
+                tools
+                    .opacity(0.0)
+                    .group_hover(group.clone(), |style| style.opacity(1.0))
+            })
+            .children(menu)
+            .children(ai_message_time(idx, msg, metrics, locale))
+            .when(can_edit, |tools| {
+                tools.child(
+                    components::icon_only_button(Icon::Pencil, metrics)
+                        .id(("ai.msg.edit", idx))
+                        .debug_selector(move || format!("ai.msg.{idx}.edit"))
+                        .tooltip(components::tooltip(strings.edit_and_resend))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.ai_start_edit_turn(idx, window, cx);
+                        })),
+                )
+            })
+            .child(
+                if is_copied {
+                    components::done_icon_button(metrics)
+                } else {
+                    components::icon_only_button(Icon::Copy, metrics)
+                }
+                .id(("ai.msg.copy", idx))
+                .debug_selector(move || format!("ai.msg.{idx}.copy"))
+                .tooltip(components::tooltip(if is_copied {
+                    copy::shared_for(locale).copied_short
+                } else {
+                    strings.copy_message
+                }))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.copy_text_with_feedback(content.to_string(), copy_key.clone(), cx);
+                })),
+            )
     }
 
     /// Show the current answer's toolbar, plus any message in keyboard or menu use.
@@ -11062,12 +10982,18 @@ impl ShelluneView {
     /// The row under a reply: copy, regenerate and save to a note. It is shown on
     /// the last reply, under the pointer, and on the reply the keyboard or an open
     /// menu is on; otherwise it keeps its room so the transcript does not jump.
+    ///
+    /// When the reply came, its model and what it cost follow the buttons, only under the
+    /// pointer or on the reply the keyboard is on (R8).
+    #[allow(clippy::too_many_arguments)]
     fn ai_reply_actions(
         &self,
         idx: usize,
+        msg: &AiHistoryMessage,
         content: SharedString,
         can_regenerate: bool,
         pinned: bool,
+        keyboard_on: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -11075,6 +11001,56 @@ impl ShelluneView {
         let strings = copy::ai_for(locale);
         let shared = copy::shared_for(locale);
         let group = SharedString::from(format!("ai-msg-{idx}"));
+        let facts = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .pl(metrics.space(spacing::HALF))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .debug_selector(move || format!("ai.msg.{idx}.facts"))
+            .when(!keyboard_on, |facts| {
+                facts
+                    .opacity(0.0)
+                    .group_hover(group.clone(), |style| style.opacity(1.0))
+            })
+            .children(ai_message_time(idx, msg, metrics, locale))
+            .children(
+                msg.model
+                    .clone()
+                    .filter(|model| !model.trim().is_empty())
+                    .map(|model| {
+                        div()
+                            .id(("ai.msg.model", idx))
+                            .debug_selector(move || format!("ai.msg.{idx}.model"))
+                            .min_w_0()
+                            .truncate()
+                            .tooltip(components::tooltip(model.clone()))
+                            .child(components::line_text(model))
+                    }),
+            )
+            .children(msg.usage.map(|usage| {
+                let detail = copy::fill(
+                    strings.usage_badge,
+                    &[
+                        ("total", &usage.total_units.to_string()),
+                        ("input", &usage.input_units.to_string()),
+                        ("output", &usage.output_units.to_string()),
+                    ],
+                );
+                div()
+                    .id(("ai.msg.usage", idx))
+                    .debug_selector(move || format!("ai.msg.{idx}.usage"))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .tooltip(components::tooltip(detail))
+                    .child(SharedString::from(format!(
+                        "{} tokens",
+                        format_compact_tokens(usage.total_units, false)
+                    )))
+            }));
         let copy_key = SharedString::from(format!("ai.msg.{idx}.copy"));
         let is_copied = self.is_copied_feedback(copy_key.as_ref());
         let copied = content.clone();
@@ -11086,6 +11062,8 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
+            .w_full()
+            .min_w_0()
             .gap(metrics.scale(spacing::HALF))
             .h(metrics.hit_target())
             .debug_selector(move || format!("ai.msg.{idx}.actions"))
@@ -11172,7 +11150,7 @@ impl ShelluneView {
         } else {
             (Vec::new(), Vec::new())
         };
-        row.children(self.picker_popover(
+        row.child(facts).children(self.picker_popover(
             menu_kind,
             menu_items,
             move |this, index, window, cx| {
@@ -14973,7 +14951,32 @@ fn ai_keyboard_mark(idx: usize) -> Div {
         .debug_selector(move || format!("ai.msg.{idx}.keyboard"))
 }
 
-/// The tooltip of a message's header: when it was sent or arrived, as a full date and
+/// How long ago a message was sent or arrived; its tooltip is the full date and time.
+fn ai_message_time(
+    idx: usize,
+    msg: &AiHistoryMessage,
+    metrics: Metrics,
+    locale: copy::Locale,
+) -> Option<Stateful<Div>> {
+    let stamp = ai_message_stamp(msg, locale)?;
+    Some(
+        div()
+            .id(("ai.msg.time", idx))
+            .debug_selector(move || format!("ai.msg.{idx}.time"))
+            .flex_none()
+            .whitespace_nowrap()
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .tooltip(components::tooltip(stamp))
+            .child(SharedString::from(copy::relative_time(
+                msg.created_unix,
+                now_unix(),
+                locale,
+            ))),
+    )
+}
+
+/// The tooltip of a message's time: when it was sent or arrived, as a full date and
 /// time in the local time zone (R7). A message without a time has none.
 fn ai_message_stamp(msg: &AiHistoryMessage, locale: copy::Locale) -> Option<String> {
     (msg.created_unix > 0).then(|| {
@@ -15064,25 +15067,6 @@ fn ai_history_sections(
 fn latest_assistant_index(messages: &[AiHistoryMessage]) -> Option<usize> {
     let (last, earlier) = messages.split_last()?;
     (last.role == AiMessageRole::Assistant).then_some(earlier.len())
-}
-
-/// Which messages show their relative time: the first does, and each later one only
-/// when it reads differently from the one before, so a burst of messages is not a
-/// column of "just now" (R7).
-fn ai_times_shown(messages: &[AiHistoryMessage], now: u64, locale: copy::Locale) -> Vec<bool> {
-    let mut previous: Option<String> = None;
-    messages
-        .iter()
-        .map(|msg| {
-            if msg.created_unix == 0 {
-                return false;
-            }
-            let label = copy::relative_time(msg.created_unix, now, locale);
-            let shown = previous.as_deref() != Some(label.as_str());
-            previous = Some(label);
-            shown
-        })
-        .collect()
 }
 
 /// Questions display verbatim text, including Markdown syntax. Count only the

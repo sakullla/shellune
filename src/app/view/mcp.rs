@@ -160,20 +160,11 @@ const APPROVAL_TICK: Duration = Duration::from_secs(1);
 /// disconnected clients appear in MCP Settings and the topbar popover in real time (R9).
 const CLIENTS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Approval content longer than this many lines starts folded in the banner.
-const APPROVAL_FOLD_LINES: usize = 3;
-
-/// Approval content longer than this many characters starts folded in the banner.
-const APPROVAL_FOLD_CHARS: usize = 400;
-
 /// At or below this many seconds left, the approval countdown turns to the danger tone.
 const APPROVAL_URGENT_SECS: u64 = 10;
 
-/// Maximum diff rows shown while an approval card/banner is collapsed.
-const SFTP_DIFF_COLLAPSED_LINES: usize = 24;
-
-/// Maximum diff rows shown when expanded so massive diffs stay responsive.
-const SFTP_DIFF_EXPANDED_LINES: usize = 240;
+/// Maximum diff rows shown so massive diffs stay responsive.
+const SFTP_DIFF_MAX_LINES: usize = 240;
 
 /// Maximum characters rendered per diff line before truncating cleanly.
 const SFTP_DIFF_MAX_LINE_CHARS: usize = 320;
@@ -262,23 +253,6 @@ pub(super) fn redact_sftp_write_preview_error(
     }
 }
 
-/// Counts total displayable rows (hunk headers + diff lines) in an [`SftpWriteDiff`].
-fn sftp_write_diff_total_rows(diff: &SftpWriteDiff) -> usize {
-    match diff {
-        SftpWriteDiff::Modified(text_diff) if !text_diff.truncated => text_diff
-            .hunks
-            .iter()
-            .map(|hunk| 1 + hunk.lines.len())
-            .sum(),
-        _ => 0,
-    }
-}
-
-/// Whether `diff` has enough rows to offer an Expand/Collapse toggle.
-pub(super) fn sftp_write_diff_is_long(diff: &SftpWriteDiff) -> bool {
-    sftp_write_diff_total_rows(diff) > SFTP_DIFF_COLLAPSED_LINES
-}
-
 /// Whether `diff` already displays line-level hunks so the raw read-only well would be redundant.
 pub(super) fn sftp_write_diff_replaces_raw_well(diff: &SftpWriteDiff) -> bool {
     matches!(
@@ -287,38 +261,13 @@ pub(super) fn sftp_write_diff_replaces_raw_well(diff: &SftpWriteDiff) -> bool {
     )
 }
 
-/// Whether an approval preview has foldable content that justifies an Expand/Collapse toggle.
-/// When a non-truncated `SftpWriteDiff::Modified` replaces the raw payload well, foldability
-/// depends solely on the diff's own row count so short diffs on long files never render a no-op
-/// Expand/Collapse control or extra keyboard stop (R7, R9).
-pub(super) fn approval_has_long_preview(
-    full_content: &str,
-    sftp_write_diff: Option<&SftpWriteDiff>,
-    editing: bool,
-) -> bool {
-    let diff_replaces_raw =
-        !editing && sftp_write_diff.is_some_and(sftp_write_diff_replaces_raw_well);
-    let diff_long = sftp_write_diff.is_some_and(sftp_write_diff_is_long);
-    if diff_replaces_raw {
-        diff_long
-    } else {
-        diff_long || approval_content_is_long(full_content)
-    }
-}
-
 fn render_text_diff_hunks(
     prefix: &'static str,
     text_diff: &TextDiff,
-    expanded: bool,
     metrics: theme::Metrics,
     locale: copy::Locale,
 ) -> Stateful<Div> {
     let strings = copy::ai_mention_diff_ux::ai_mention_diff_for(locale);
-    let max_rows = if expanded {
-        SFTP_DIFF_EXPANDED_LINES
-    } else {
-        SFTP_DIFF_COLLAPSED_LINES
-    };
     let total_rows: usize = text_diff
         .hunks
         .iter()
@@ -347,7 +296,7 @@ fn render_text_diff_hunks(
     const SFTP_DIFF_MARKER_WIDTH: f32 = 12.0;
     let mut shown = 0usize;
     'outer: for hunk in &text_diff.hunks {
-        if shown >= max_rows {
+        if shown >= SFTP_DIFF_MAX_LINES {
             break;
         }
         shown += 1;
@@ -364,7 +313,7 @@ fn render_text_diff_hunks(
                 .child(SharedString::from(hunk.header())),
         );
         for line in &hunk.lines {
-            if shown >= max_rows {
+            if shown >= SFTP_DIFF_MAX_LINES {
                 break 'outer;
             }
             shown += 1;
@@ -444,12 +393,7 @@ fn render_text_diff_hunks(
 
     let omitted = total_rows.saturating_sub(shown);
     if omitted > 0 {
-        let template = if expanded {
-            strings.diff_cap_reached
-        } else {
-            strings.diff_more_lines
-        };
-        let note = copy::fill(template, &[("count", &omitted.to_string())]);
+        let note = copy::fill(strings.diff_cap_reached, &[("count", &omitted.to_string())]);
         scroll = scroll.child(
             div()
                 .flex_none()
@@ -472,7 +416,6 @@ fn render_text_diff_hunks(
 pub(super) fn render_sftp_write_diff_preview(
     prefix: &'static str,
     diff: &SftpWriteDiff,
-    expanded: bool,
     live_editing: bool,
     metrics: theme::Metrics,
     locale: copy::Locale,
@@ -507,13 +450,9 @@ pub(super) fn render_sftp_write_diff_preview(
         .min_w_0()
         .gap(metrics.scale(spacing::HAIRLINE))
         .p(metrics.scale(spacing::TIGHT))
+        // The approval around it has the one edge (R4); an overwrite that cannot be
+        // compared says so in its badge and in the sentence under it.
         .rounded(px(radius::MEDIUM))
-        .border_1()
-        .border_color(if diff.is_overwrite_warning() {
-            theme::faded(theme::swatch(palette::WARNING), 0.55)
-        } else {
-            theme::swatch(palette::BORDER_SUBTLE)
-        })
         .bg(theme::swatch(palette::CANVAS))
         .debug_selector(move || format!("{prefix}.diff"));
 
@@ -580,9 +519,9 @@ pub(super) fn render_sftp_write_diff_preview(
                     components::chip(format!("-{}", text_diff.removed), Tone::Danger, metrics)
                         .debug_selector(move || format!("{prefix}.diff.removed_count")),
                 );
-            container = container.child(head).child(render_text_diff_hunks(
-                prefix, text_diff, expanded, metrics, locale,
-            ));
+            container = container
+                .child(head)
+                .child(render_text_diff_hunks(prefix, text_diff, metrics, locale));
         }
         SftpWriteDiff::NewFile { lines, bytes } => {
             head = head.child(
@@ -646,24 +585,6 @@ pub(super) fn render_sftp_write_diff_preview(
     }
 
     container
-}
-
-/// Whether approval content is long enough to start folded in the banner.
-pub(super) fn approval_content_is_long(content: &str) -> bool {
-    content.lines().count() > APPROVAL_FOLD_LINES || content.chars().count() > APPROVAL_FOLD_CHARS
-}
-
-/// The head of long approval content as the folded banner shows it: at most the fold's
-/// lines and characters, with an ellipsis that says more follows.
-pub(super) fn folded_approval_content(content: &str) -> String {
-    let head: String = content
-        .lines()
-        .take(APPROVAL_FOLD_LINES)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut head: String = head.chars().take(APPROVAL_FOLD_CHARS).collect();
-    head.push('…');
-    head
 }
 
 /// The one-line description of an exposed MCP tool on the settings page.
@@ -2659,7 +2580,6 @@ impl ShelluneView {
                 self.mcp.approval_recheck = Some((request_id, op.full_content().to_owned()));
                 self.mcp.approval_grants_open = None;
                 self.mcp.approval_edit_request = None;
-                self.mcp.approval_expanded = Some(request_id);
                 self.mcp
                     .approval_body_scroll
                     .set_offset(gpui::point(px(0.), px(0.)));
@@ -5506,16 +5426,6 @@ impl ShelluneView {
         Some((left, left <= APPROVAL_URGENT_SECS))
     }
 
-    /// Unfolds or folds the long content of the displayed approval.
-    fn mcp_toggle_approval_expanded(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
-        self.mcp.approval_expanded = if self.mcp.approval_expanded == Some(request_id) {
-            None
-        } else {
-            Some(request_id)
-        };
-        cx.notify();
-    }
-
     /// Steps through queued approval requests (`delta` = `-1` for previous, `+1` for next) (R8).
     fn mcp_select_approval_delta(&mut self, delta: isize, cx: &mut Context<Self>) {
         let next_id = {
@@ -5959,63 +5869,38 @@ impl ShelluneView {
     }
 
     /// The approval card's stops in Tab order: queue prev/next, clickable target,
-    /// edit/copy/expand, inline editor (when open), the rejection reason (once asked for
+    /// edit/copy, inline editor (when open), the rejection reason (once asked for
     /// from Reject's menu), Reject, Reject's menu, then Approve - so F6 landing on Reject
     /// puts Approve two Tabs away and leaves past Approve (R8, ADR-4).
     fn mcp_banner_stops(&self, cx: &gpui::App) -> Vec<McpStop> {
-        let edit_request = self.mcp.approval_edit_request;
-        let Some((
-            request_id,
-            has_clickable_target,
-            editable,
-            original_long,
-            sftp_preview,
-            has_content,
-            total,
-        )) = self.mcp.with_displayed_approval(|_, displayed, total| {
-            let req = displayed.request();
-            let clickable_target = matches!(
-                req.operation,
-                ApprovalOperation::InsertTerminalText { .. }
-                    | ApprovalOperation::ExecuteTerminalCommand { .. }
-                    | ApprovalOperation::AppendNote { .. }
-                    | ApprovalOperation::UpdateNote { .. }
-                    | ApprovalOperation::SftpWriteFile { .. }
-                    | ApprovalOperation::SftpUploadFile { .. }
-                    | ApprovalOperation::SftpDownloadFile { .. }
-                    | ApprovalOperation::SftpDeletePath { .. }
-                    | ApprovalOperation::SftpRenamePath { .. }
-            );
-            let editable = approval_operation_is_editable(&req.operation);
-            let editing_req = edit_request == Some(req.request_id);
-            let original_long = approval_has_long_preview(
-                req.operation.full_content(),
-                displayed.sftp_write_diff(),
-                editing_req,
-            );
-            (
-                req.request_id,
-                clickable_target,
-                editable,
-                original_long,
-                displayed.sftp_write_preview().cloned(),
-                !matches!(req.operation, ApprovalOperation::ConnectHost { .. }),
-                total,
-            )
-        })
+        let Some((request_id, has_clickable_target, editable, has_content, total)) =
+            self.mcp.with_displayed_approval(|_, displayed, total| {
+                let req = displayed.request();
+                let clickable_target = matches!(
+                    req.operation,
+                    ApprovalOperation::InsertTerminalText { .. }
+                        | ApprovalOperation::ExecuteTerminalCommand { .. }
+                        | ApprovalOperation::AppendNote { .. }
+                        | ApprovalOperation::UpdateNote { .. }
+                        | ApprovalOperation::SftpWriteFile { .. }
+                        | ApprovalOperation::SftpUploadFile { .. }
+                        | ApprovalOperation::SftpDownloadFile { .. }
+                        | ApprovalOperation::SftpDeletePath { .. }
+                        | ApprovalOperation::SftpRenamePath { .. }
+                );
+                let editable = approval_operation_is_editable(&req.operation);
+                (
+                    req.request_id,
+                    clickable_target,
+                    editable,
+                    !matches!(req.operation, ApprovalOperation::ConnectHost { .. }),
+                    total,
+                )
+            })
         else {
             return Vec::new();
         };
-        let editing = edit_request == Some(request_id);
-        let long_content = if editable && self.mcp.approval_edited_for == Some(request_id) {
-            let edited_text = self.mcp.approval_edit_area.read(cx).text();
-            let edited_diff = sftp_preview
-                .as_ref()
-                .map(|preview| preview.recompute(edited_text));
-            approval_has_long_preview(edited_text, edited_diff.as_ref(), editing)
-        } else {
-            original_long
-        };
+        let editing = self.mcp.approval_edit_request == Some(request_id);
         let mut stops = Vec::new();
         if total > 1 {
             stops.extend([McpStop::ApprovalPrev, McpStop::ApprovalNext]);
@@ -6043,9 +5928,6 @@ impl ShelluneView {
         }
         if has_content {
             stops.push(McpStop::ApprovalCopy);
-        }
-        if has_content && long_content && !editing {
-            stops.push(McpStop::ApprovalExpand);
         }
         if editing {
             stops.push(McpStop::ApprovalEditInput);
@@ -6137,7 +6019,6 @@ impl ShelluneView {
                 | McpStop::ApprovalEdit
                 | McpStop::ApprovalReset
                 | McpStop::ApprovalCopy
-                | McpStop::ApprovalExpand
                 | McpStop::ApprovalEditInput
                 | McpStop::ApprovalManage
                 | McpStop::ApprovalAlways
@@ -6581,6 +6462,15 @@ impl ShelluneView {
         )
     }
 
+    /// Whether this window shows a waiting request with its details and its decision.
+    pub(super) fn mcp_approval_open(&self, cx: &gpui::App) -> bool {
+        self.mcp_owns_approval_banner(cx)
+            && self
+                .mcp
+                .displayed_approval_id()
+                .is_some_and(|id| self.mcp.approval_minimized != Some(id))
+    }
+
     /// Non-blocking approval banner drawn in-flow when no modal is open, or in a
     /// non-blocking top-anchored floating overlay layer painted above `modal.scrim` and
     /// modal dialogs whenever `floating == true` (R5, R8, R10).
@@ -6644,19 +6534,6 @@ impl ShelluneView {
         } else {
             Tone::Info
         };
-        let op_icon = match effective_operation {
-            ApprovalOperation::InsertTerminalText { .. }
-            | ApprovalOperation::ExecuteTerminalCommand { .. }
-            | ApprovalOperation::ConnectHost { .. } => Icon::Terminal,
-            ApprovalOperation::CreateNote { .. }
-            | ApprovalOperation::UpdateNote { .. }
-            | ApprovalOperation::AppendNote { .. } => Icon::Pencil,
-            ApprovalOperation::SftpWriteFile { .. }
-            | ApprovalOperation::SftpUploadFile { .. }
-            | ApprovalOperation::SftpDownloadFile { .. }
-            | ApprovalOperation::SftpDeletePath { .. }
-            | ApprovalOperation::SftpRenamePath { .. } => Icon::File,
-        };
         let op_label = mcp_operation_label(strings, &effective_operation);
         let caller_label = if matches!(
             effective_operation,
@@ -6679,14 +6556,6 @@ impl ShelluneView {
                 .as_ref()
                 .map(|preview| preview.recompute(content)),
             _ => None,
-        };
-        let long_content =
-            approval_has_long_preview(full_content, sftp_write_diff.as_ref(), editing);
-        let expanded = !long_content || self.mcp.approval_expanded == Some(request_id);
-        let shown_content = if expanded {
-            full_content.to_owned()
-        } else {
-            folded_approval_content(full_content)
         };
         let (seconds_left, urgent) = self
             .mcp_front_approval_countdown(cx)
@@ -6746,7 +6615,13 @@ impl ShelluneView {
             .min_w_0()
             .gap_x(metrics.space(spacing::TIGHT))
             .gap_y(metrics.space(spacing::HAIRLINE))
-            .child(icons::icon(op_icon, metrics.icon_size(), tone.text()))
+            .when(risk.is_high(), |title| {
+                title.child(icons::icon(
+                    Icon::AlertTriangle,
+                    metrics.icon_size(),
+                    tone.text(),
+                ))
+            })
             .child(
                 div()
                     .flex_none()
@@ -7074,7 +6949,8 @@ impl ShelluneView {
         });
 
         // 2. The exact content in a read-only, selectable well; Edit, Reset (when
-        //    edited), Copy and Show all / Collapse above its right edge.
+        //    edited) and Copy above its right edge. All of it is there from the start; the
+        //    details scroll, and the decision row stays (R9).
         let copy_key = format!("mcp.approval.copy.{request_id}");
         let content_copied = self.is_copied_feedback(&copy_key);
         let copy_btn = if content_copied {
@@ -7155,44 +7031,18 @@ impl ShelluneView {
                 cx,
             ),
         );
-        if long_content && !editing {
-            let toggle_label = if expanded {
-                strings.approval_collapse
-            } else {
-                strings.approval_expand
-            };
-            content_actions = content_actions.child(
-                self.mcp_control(
-                    McpStop::ApprovalExpand,
-                    components::compact_button(toggle_label, Variant::Ghost, metrics)
-                        .id(SharedString::from(format!(
-                            "mcp.approval.expand.{request_id}"
-                        )))
-                        .debug_selector(|| "mcp.approval.expand".to_owned()),
-                    move |view, _by_key, _window, cx| {
-                        view.mcp_toggle_approval_expanded(request_id, cx);
-                    },
-                    cx,
-                ),
-            );
-        }
         let content_label = match &effective_operation {
             ApprovalOperation::SftpUploadFile { .. } => redesign.approval_sftp_upload_label,
             ApprovalOperation::SftpDownloadFile { .. } => redesign.approval_sftp_download_label,
             ApprovalOperation::SftpRenamePath { .. } => redesign.approval_sftp_rename_label,
-            _ if !expanded && !editing => redesign.approval_preview,
             _ => strings.approval_content,
         };
         let content_head = div()
             .debug_selector(move || {
                 if editing {
                     "mcp.approval.content.editing".to_owned()
-                } else if !long_content {
-                    "mcp.approval.content.head".to_owned()
-                } else if expanded {
-                    "mcp.approval.content.expanded".to_owned()
                 } else {
-                    "mcp.approval.content.folded".to_owned()
+                    "mcp.approval.content.head".to_owned()
                 }
             })
             .flex()
@@ -7240,7 +7090,7 @@ impl ShelluneView {
                 .child(self.mcp.approval_edit_area.clone())
                 .into_any_element()
         } else {
-            self.mcp_readonly_well("mcp.approval.content", &shown_content, cx)
+            self.mcp_readonly_well("mcp.approval.content", full_content, cx)
                 .into_any_element()
         };
 
@@ -7412,7 +7262,6 @@ impl ShelluneView {
                         render_sftp_write_diff_preview(
                             "mcp.approval",
                             diff,
-                            expanded,
                             editing,
                             metrics,
                             locale,
@@ -7581,7 +7430,8 @@ impl ShelluneView {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .max_h(relative(MCP_APPROVAL_MAX_SHARE))
+                    // The banner's share is of the window's height, so this layer has it.
+                    .h_full()
                     .flex()
                     .flex_col()
                     .debug_selector(|| "mcp.approval.overlay".to_owned())
@@ -9590,18 +9440,13 @@ impl ShelluneView {
     pub fn capture_mcp_approval(
         &mut self,
         pending: shellune_mcp::PendingApproval,
-        expanded: bool,
         cx: &mut Context<Self>,
     ) {
         let prune_after = self
             .mcp
             .approval_timeout
             .saturating_add(APPROVAL_PRUNE_GRACE);
-        let request_id = pending.request_id();
         self.mcp_enqueue_approval(pending, prune_after, cx);
-        if expanded {
-            self.mcp.approval_expanded = Some(request_id);
-        }
         self.mcp.shared.borrow_mut().approval_ticker = None;
         self.mcp.capture_approval_seconds_left = Some(90);
         cx.notify();
@@ -9620,12 +9465,6 @@ impl ShelluneView {
             }
             if self.mcp.capture_approval_seconds_left != Some(90) {
                 return Err("the MCP approval countdown is not frozen".to_owned());
-            }
-            if let Some(front) = shared.pending_approvals.front()
-                && approval_content_is_long(front.request().operation.full_content())
-                && self.mcp.approval_expanded != Some(front.request_id())
-            {
-                return Err("the long MCP approval is not unfolded".to_owned());
             }
             return Ok(());
         }

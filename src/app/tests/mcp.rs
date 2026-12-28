@@ -691,12 +691,91 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
             "jsonrpc":"2.0","id":15,"method":"tools/call",
             "params":{"name":"execute_terminal_command","arguments":{
                 "session_id": session_id.to_string(),
-                "command": "rm -rf /tmp/never-run"
+                "command": format!("rm -rf{}", " /tmp/never-run".repeat(200))
             }}
         })
         .to_string(),
     );
     wait_for_mcp_approval(cx, &view, "mcp.approval.deny");
+    // The whole command is there without a press, and so is the decision, in the smallest
+    // window with the largest text (R9).
+    let small = size(px(720.), px(480.));
+    let before = cx.update(|window, _| window.viewport_size());
+    cx.simulate_resize(small);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(Zoom::Comfortable, cx)
+        })
+    });
+    redraw(cx);
+    redraw(cx);
+    let body = bounds_of(cx, "mcp.approval.body");
+    let command = bounds_of(cx, "mcp.approval.content");
+    assert!(
+        command.size.height > body.size.height,
+        "all of it, scrolled in the body: {command:?} in {body:?}"
+    );
+    for shown in ["mcp.approval.full_target", "mcp.approval.high_risk.reasons"] {
+        assert_inside_bounds(bounds_of(cx, shown), body, shown);
+    }
+    // Messages neither cover the decision nor move it, also over an open dialog.
+    for modal in [false, true] {
+        if modal {
+            cx.update(|window, app| {
+                view.update(app, |view, cx| view.toggle_palette(window, cx));
+            });
+        }
+        for (viewport, zoom) in [(before, Zoom::Regular), (small, Zoom::Comfortable)] {
+            let case = format!("modal {modal}, {viewport:?}");
+            cx.simulate_resize(viewport);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.set_zoom_for_test(zoom, cx);
+                    view.clear_toasts_for_test(cx);
+                });
+            });
+            redraw(cx);
+            redraw(cx);
+            assert_eq!(cx.debug_bounds("modal.scrim").is_some(), modal, "{case}");
+            let buttons = ["mcp.approval.deny", "mcp.approval.approve"];
+            let still = buttons.map(|button| bounds_of(cx, button));
+            for bounds in still {
+                assert_fits_inside(bounds, viewport, &case);
+            }
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    for n in 0..3 {
+                        let detail = Some("Connection lost. ".repeat(8));
+                        view.toast_with_action(Tone::Danger, format!("Lost {n}"), detail, None, cx);
+                    }
+                });
+            });
+            redraw(cx);
+            redraw(cx);
+            assert_eq!(buttons.map(|button| bounds_of(cx, button)), still, "{case}");
+            for open in [true, false] {
+                click(cx, "mcp.approval.grants");
+                redraw(cx);
+                assert_eq!(
+                    cx.debug_bounds("mcp.approval.manage").is_some(),
+                    open,
+                    "{case}"
+                );
+            }
+        }
+    }
+    let lost = |cx: &mut VisualTestContext| {
+        let toasts = cx.update(|_, app| view.read(app).toasts_for_test());
+        toasts
+            .iter()
+            .filter(|(title, _)| title.starts_with("Lost"))
+            .count()
+    };
+    // A message under the request waits for it, then stays its full time.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    redraw(cx);
+    assert_eq!(lost(cx), 3);
     click(cx, "mcp.approval.deny");
     let deny_reply = pump_until_mcp_reply(cx, &rx_deny).expect("exec denied");
     let deny_json: serde_json::Value = serde_json::from_str(&deny_reply.body).expect("json");
@@ -705,6 +784,20 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
         deny_json["result"]["structuredContent"]["error"]["code"].as_str(),
         Some("approval_denied")
     );
+    redraw(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    redraw(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(7));
+    redraw(cx);
+    assert_eq!(lost(cx), 3, "messages come back after the decision");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(4));
+    redraw(cx);
+    assert_eq!(lost(cx), 0);
+    cx.update(|window, app| view.update(app, |view, cx| view.toggle_palette(window, cx)));
+    redraw(cx);
     let sent_after_deny = cx.update(|_window, app| {
         view.read(app)
             .pane_for_test(session_id)

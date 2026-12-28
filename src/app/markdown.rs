@@ -997,16 +997,13 @@ fn text_block(
                 find_cursor,
             );
             if let Some(handler) = &options.on_table {
-                let size = table_size(rows.len(), headers.len(), options.locale);
                 div()
                     .w_full()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .child(table)
-                    .child(table_actions(
-                        source, size, &block_id, handler, options, metrics,
-                    ))
+                    .child(table_actions(source, &block_id, handler, options, metrics))
             } else {
                 table
             }
@@ -1309,16 +1306,8 @@ pub(crate) fn table_column_widths(
         .collect()
 }
 
-pub fn table_size(rows: usize, cols: usize, locale: Locale) -> String {
-    copy::fill(
-        copy::shared_for(locale).md_table_size,
-        &[("rows", &rows.to_string()), ("cols", &cols.to_string())],
-    )
-}
-
 fn table_actions(
     source: &std::sync::Arc<str>,
-    size: String,
     block_id: &SharedString,
     handler: &TableHandler,
     options: &MarkdownOptions,
@@ -1351,19 +1340,11 @@ fn table_actions(
     div()
         .flex()
         .items_center()
+        .justify_end()
         .min_w_0()
         .w_full()
         .pt(metrics.space(spacing::HAIRLINE))
         .gap(metrics.space(spacing::HAIRLINE))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(size),
-        )
         .child(button(
             "copy",
             TableAction::Copy,

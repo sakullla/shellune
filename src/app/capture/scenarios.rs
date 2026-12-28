@@ -3505,8 +3505,7 @@ fn show_mcp_approval_long(
 }
 
 /// Constructs the same live pending request the server would send, then freezes only its
-/// displayed countdown. The waiting call is held, not answered, and no client exists. Long
-/// content is unfolded.
+/// displayed countdown. The waiting call is held, not answered, and no client exists.
 fn install_mcp_approval(
     view: &mut ShelluneView,
     operation: shellune_mcp::ApprovalOperation,
@@ -3534,7 +3533,7 @@ fn install_mcp_approval(
     let pending = receiver
         .try_recv()
         .ok_or_else(|| "the approval fixture could not be queued".to_owned())?;
-    view.capture_mcp_approval(pending, true, cx);
+    view.capture_mcp_approval(pending, cx);
     let mut slot = match CAPTURE_APPROVAL_CALL.lock() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),

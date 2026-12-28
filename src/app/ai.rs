@@ -1065,8 +1065,6 @@ pub struct AiMultiFileApprovalBatch {
     pub selected_index: usize,
     /// Whether the selected file is currently being edited inline.
     pub editing: bool,
-    /// Whether long diffs are expanded.
-    pub expanded: bool,
     /// The file list and selected change scroll independently.
     pub files_scroll: ScrollHandle,
     pub body_scroll: ScrollHandle,
@@ -1108,7 +1106,6 @@ pub struct AiPendingToolApproval {
     pub deny_focus: FocusHandle,
     pub editing: bool,
     pub options_open: bool,
-    pub expanded: bool,
     pub reason_open: bool,
     /// Exact high-risk edit that was displayed for a second review.
     pub recheck: Option<String>,
@@ -1393,8 +1390,6 @@ pub enum AiSurfaceMode {
     Fullscreen {
         /// Whether the sidebar lists the conversations beside the sheet.
         sidebar_visible: bool,
-        /// Whether the window is narrow enough for the sheet's tighter margins.
-        narrow: bool,
     },
     /// Right-side docked panel beside an active terminal session.
     SidePanel,

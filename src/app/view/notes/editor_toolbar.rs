@@ -2,10 +2,16 @@
 
 use super::*;
 
-/// Nine buttons, two separators and a flexible spacer. Each separator also
-/// has half a space of margin on each side.
-const TOOLBAR_BUTTONS: f32 = 9.0;
-const TOOLBAR_SPACES: f32 = 15.0;
+/// What a row of the format menu does.
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Format(MarkdownFormat),
+    /// Opens the templates in the menu's place.
+    Templates,
+    /// Opens the saved commands in the menu's place.
+    Snippets,
+    Monospace,
+}
 
 impl ShelluneView {
     fn notes_apply_format(
@@ -22,27 +28,22 @@ impl ShelluneView {
         }
     }
 
+    fn notes_toggle_monospace(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.notes_panel.editor.as_mut() {
+            editor.monospace = !editor.monospace;
+            let next = editor.monospace;
+            editor
+                .body
+                .update(cx, |area, cx| area.set_monospace(next, cx));
+            cx.notify();
+        }
+    }
+
+    /// Bold, code block and checklist, and one menu with every other format, the templates
+    /// and the saved commands (R8).
     pub(super) fn notes_editor_toolbar(&self, editor: &NoteEditor, cx: &mut Context<Self>) -> Div {
         let strings = copy::notes_for(self.workspace.locale());
         let metrics = self.metrics();
-        let padding = metrics.space(spacing::HAIRLINE);
-        let gap = metrics.space(spacing::HALF);
-        let borders = px(components::HAIRLINE_WIDTH * 2.);
-        let available = self.notes_side_panel_drawn().then(|| {
-            self.right_dock_tool_width(crate::app::workbench::DockTool::Notes)
-                - metrics.scale(spacing::SNUG * 2.)
-                - borders
-                - padding * 2.
-        });
-        let decorations = gap * TOOLBAR_SPACES + borders;
-        let size = available.map_or(metrics.compact_control_height(), |room| {
-            ((room - decorations) / TOOLBAR_BUTTONS)
-                .min(metrics.compact_control_height())
-                .max(px(theme::HIT_TARGET))
-        });
-        let minimum = px(theme::HIT_TARGET) * TOOLBAR_BUTTONS;
-        let compact = available.is_some_and(|room| room < minimum + decorations);
-        let heading_in_menu = available.is_some_and(|room| room < minimum);
         let ink = theme::swatch(palette::TEXT_SECONDARY);
         let control = |id: &'static str, hint: &'static str| {
             self.panel_stop(div().id(id))
@@ -51,7 +52,7 @@ impl ShelluneView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(size)
+                .size(metrics.compact_control_height())
                 .rounded(metrics.radius_small())
                 .cursor_pointer()
                 .text_size(metrics.caption_size())
@@ -67,46 +68,6 @@ impl ShelluneView {
                 this.notes_apply_format(format, window, cx);
             }))
         };
-        let menu = |kind: PickerKind,
-                    id: &'static str,
-                    icon,
-                    count: usize,
-                    hint: &'static str,
-                    cx: &mut Context<Self>| {
-            let state = if count == 0 {
-                ControlState::Disabled
-            } else {
-                ControlState::Resting
-            };
-            div().relative().flex().flex_none().child(
-                components::icon_only_button_with_state(icon, state, metrics)
-                    .size(size)
-                    .id(id)
-                    .debug_selector(move || id.to_owned())
-                    .tooltip(components::tooltip(hint))
-                    .when(self.picker_is_open(kind), |btn| {
-                        btn.bg(theme::swatch(palette::ACCENT_TINT))
-                    })
-                    .when(count > 0, |btn| {
-                        self.panel_menu_stop(
-                            btn,
-                            move |this, window, cx| {
-                                this.toggle_picker(kind, count, window, cx);
-                            },
-                            cx,
-                        )
-                    }),
-            )
-        };
-        let divider = || {
-            div()
-                .flex_none()
-                .w(px(components::HAIRLINE_WIDTH))
-                .h(metrics.icon_size())
-                .mx(metrics.space(spacing::HALF))
-                .bg(theme::swatch(palette::BORDER_STRONG))
-        };
-
         let more_fmt_entries = [
             (
                 "notes.editor.fmt.h1",
@@ -115,6 +76,14 @@ impl ShelluneView {
                 strings.fmt_h1_hint,
                 strings.fmt_group_text,
                 MarkdownFormat::H1,
+            ),
+            (
+                "notes.editor.fmt.h2",
+                strings.fmt_h2,
+                "## ",
+                strings.fmt_h2_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::H2,
             ),
             (
                 "notes.editor.fmt.h3",
@@ -139,6 +108,14 @@ impl ShelluneView {
                 strings.fmt_strike_hint,
                 strings.fmt_group_text,
                 MarkdownFormat::Strikethrough,
+            ),
+            (
+                "notes.editor.fmt.code",
+                strings.fmt_code,
+                "`code`",
+                strings.fmt_code_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::InlineCode,
             ),
             (
                 "notes.editor.fmt.bullet",
@@ -198,59 +175,92 @@ impl ShelluneView {
             ),
         ];
 
-        let mut more = menu(
-            PickerKind::NotesFormatMore,
-            "notes.editor.fmt.more",
-            Icon::More,
-            more_fmt_entries.len() + usize::from(heading_in_menu),
-            strings.fmt_more_hint,
-            cx,
+        // The last two rows save the draft as a template and manage existing templates.
+        let template_count = BUILTIN_NOTE_TEMPLATES.len() + self.notes.templates().len() + 2;
+        let saved_snippets = self.snippets.snippets();
+        let snippet_count = saved_snippets.len();
+        let mut items = vec![
+            PickerItem::new("notes.editor.templates.trigger", strings.starter_templates)
+                .icon(Icon::File)
+                .group(strings.fmt_group_insert),
+            PickerItem::new("notes.editor.insert_snippet", strings.insert_snippet)
+                .icon(Icon::Terminal)
+                .group(strings.fmt_group_insert)
+                .enabled(snippet_count > 0)
+                .tooltip(if snippet_count == 0 {
+                    strings.insert_snippet_empty
+                } else {
+                    strings.insert_snippet_hint
+                }),
+        ];
+        let mut actions = vec![MenuAction::Templates, MenuAction::Snippets];
+        for (id, label, detail, hint, group, format) in more_fmt_entries {
+            items.push(
+                PickerItem::new(id, label)
+                    .detail(detail)
+                    .group(group)
+                    .tooltip(hint),
+            );
+            actions.push(MenuAction::Format(format));
+        }
+        items.push(
+            PickerItem::new("notes.editor.fmt.mono", strings.fmt_mono)
+                .group(strings.fmt_group_view)
+                .tooltip(strings.fmt_mono_hint)
+                .chosen(editor.monospace),
         );
-        if self.picker_is_open(PickerKind::NotesFormatMore) {
-            let (mut items, mut actions): (Vec<_>, Vec<_>) = more_fmt_entries
-                .into_iter()
-                .map(|(id, label, detail, hint, group, format)| {
-                    (
-                        PickerItem::new(id, label)
-                            .detail(detail)
-                            .group(group)
-                            .tooltip(hint),
-                        format,
-                    )
-                })
-                .unzip();
-            if heading_in_menu {
-                items.insert(
-                    1,
-                    PickerItem::new("notes.editor.fmt.h2", strings.fmt_h2)
-                        .detail("## ")
-                        .group(strings.fmt_group_text)
-                        .tooltip(strings.fmt_h2_hint),
-                );
-                actions.insert(1, MarkdownFormat::H2);
-            }
-            more = more.children(self.picker_popover(
+        actions.push(MenuAction::Monospace);
+        let count = items.len();
+        let open = [
+            PickerKind::NotesFormatMore,
+            PickerKind::NotesTemplates,
+            PickerKind::NotesInsertSnippet,
+        ]
+        .into_iter()
+        .any(|kind| self.picker_is_open(kind));
+        let mut more = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .child(
+                self.panel_menu_stop(
+                    components::icon_only_button(Icon::More, metrics)
+                        .when(open, |button| {
+                            button.bg(theme::swatch(palette::ACCENT_TINT))
+                        })
+                        .id("notes.editor.fmt.more"),
+                    move |this, window, cx| {
+                        this.toggle_picker(PickerKind::NotesFormatMore, count, window, cx);
+                    },
+                    cx,
+                )
+                .debug_selector(|| "notes.editor.fmt.more".to_owned())
+                .tooltip(components::tooltip(strings.fmt_more_hint)),
+            )
+            .children(self.picker_popover(
                 PickerKind::NotesFormatMore,
                 items,
-                move |this, index, window, cx| {
-                    if let Some(&format) = actions.get(index) {
+                move |this, index, window, cx| match actions.get(index) {
+                    Some(&MenuAction::Format(format)) => {
                         this.notes_apply_format(format, window, cx);
                     }
+                    Some(MenuAction::Templates) => {
+                        this.toggle_picker(PickerKind::NotesTemplates, template_count, window, cx);
+                    }
+                    Some(MenuAction::Snippets) => {
+                        this.toggle_picker(
+                            PickerKind::NotesInsertSnippet,
+                            snippet_count,
+                            window,
+                            cx,
+                        );
+                    }
+                    Some(MenuAction::Monospace) => this.notes_toggle_monospace(cx),
+                    None => {}
                 },
                 cx,
             ));
-        }
 
-        // The last two rows save the draft as a template and manage existing templates.
-        let count = BUILTIN_NOTE_TEMPLATES.len() + self.notes.templates().len() + 2;
-        let mut templates = menu(
-            PickerKind::NotesTemplates,
-            "notes.editor.templates.trigger",
-            Icon::File,
-            count,
-            strings.starter_templates,
-            cx,
-        );
         if self.picker_is_open(PickerKind::NotesTemplates) {
             let mut tpl_items = Vec::new();
             let mut tpl_actions: Vec<EditorTemplateAction> = Vec::new();
@@ -294,7 +304,7 @@ impl ShelluneView {
             );
             tpl_actions.push(EditorTemplateAction::Manage);
 
-            templates = templates.children(self.picker_popover(
+            more = more.children(self.picker_popover(
                 PickerKind::NotesTemplates,
                 tpl_items,
                 move |this, index, window, cx| match tpl_actions.get(index) {
@@ -313,20 +323,6 @@ impl ShelluneView {
             ));
         }
 
-        let saved_snippets = self.snippets.snippets();
-        let hint = if saved_snippets.is_empty() {
-            strings.insert_snippet_empty
-        } else {
-            strings.insert_snippet_hint
-        };
-        let mut snippets = menu(
-            PickerKind::NotesInsertSnippet,
-            "notes.editor.insert_snippet",
-            Icon::Terminal,
-            saved_snippets.len(),
-            hint,
-            cx,
-        );
         if self.picker_is_open(PickerKind::NotesInsertSnippet) {
             let snippet_items: Vec<PickerItem> = saved_snippets
                 .iter()
@@ -349,7 +345,7 @@ impl ShelluneView {
                 .collect();
 
             let bodies: Vec<_> = saved_snippets.iter().map(|s| s.body().to_owned()).collect();
-            snippets = snippets.children(self.picker_popover(
+            more = more.children(self.picker_popover(
                 PickerKind::NotesInsertSnippet,
                 snippet_items,
                 move |this, index, window, cx| {
@@ -367,24 +363,9 @@ impl ShelluneView {
             .items_center()
             .w_full()
             .min_w_0()
-            .when(!compact, |bar| bar.gap(gap))
-            .p(padding)
-            .bg(theme::swatch(palette::SURFACE))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .gap(metrics.space(spacing::HALF))
+            .p(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "notes.editor.toolbar".to_owned())
-            .when(!heading_in_menu, |bar| {
-                bar.child(
-                    button(
-                        "notes.editor.fmt.h2",
-                        strings.fmt_h2_hint,
-                        MarkdownFormat::H2,
-                        cx,
-                    )
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("H2"),
-                )
-            })
             .child(
                 button(
                     "notes.editor.fmt.bold",
@@ -395,17 +376,6 @@ impl ShelluneView {
                 .text_size(metrics.label_size())
                 .font_weight(FontWeight::BOLD)
                 .child("B"),
-            )
-            .when(!compact, |bar| bar.child(divider()))
-            .child(
-                button(
-                    "notes.editor.fmt.code",
-                    strings.fmt_code_hint,
-                    MarkdownFormat::InlineCode,
-                    cx,
-                )
-                .font_family(monospace_family())
-                .child("`x`"),
             )
             .child(
                 button(
@@ -427,28 +397,5 @@ impl ShelluneView {
                 .child(icons::icon(Icon::Check, metrics.small_icon_size(), ink)),
             )
             .child(more)
-            .child(div().flex_1().min_w_0())
-            .child(templates)
-            .child(snippets)
-            .when(!compact, |bar| bar.child(divider()))
-            .child(
-                control("notes.editor.fmt.mono", strings.fmt_mono_hint)
-                    .font_family(monospace_family())
-                    .when(editor.monospace, |b| {
-                        b.bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(editor) = this.notes_panel.editor.as_mut() {
-                            editor.monospace = !editor.monospace;
-                            let next = editor.monospace;
-                            editor
-                                .body
-                                .update(cx, |area, cx| area.set_monospace(next, cx));
-                            cx.notify();
-                        }
-                    }))
-                    .child("Aa"),
-            )
     }
 }

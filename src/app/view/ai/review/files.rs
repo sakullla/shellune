@@ -200,15 +200,6 @@ impl ShelluneView {
             )],
         );
         let editing = batch.editing;
-        let selected = batch.selected();
-        let long = selected.is_some_and(|item| {
-            !editing
-                && mcp::approval_has_long_preview(
-                    item.payload_editor.read(cx).text(),
-                    Some(&item.sftp_write_diff),
-                    false,
-                )
-        });
         let edit = key.clone();
         let header = div()
             .flex()
@@ -217,15 +208,13 @@ impl ShelluneView {
             .min_w_0()
             .w_full()
             .gap(metrics.space(spacing::TIGHT))
-            .child(icons::icon(
-                if high {
-                    Icon::AlertTriangle
-                } else {
-                    Icon::File
-                },
-                metrics.small_icon_size(),
-                accent,
-            ))
+            .when(high, |header| {
+                header.child(icons::icon(
+                    Icon::AlertTriangle,
+                    metrics.small_icon_size(),
+                    accent,
+                ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -262,7 +251,6 @@ impl ShelluneView {
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if let Some(b) = edit.current(view) {
                         b.editing = !b.editing;
-                        b.expanded = true;
                         b.body_scroll.set_offset(Default::default());
                         if b.editing
                             && let Some(file) = b.selected()
@@ -274,35 +262,7 @@ impl ShelluneView {
                         cx.notify();
                     }
                 })),
-            )
-            .when(long, |head| {
-                let expand = key.clone();
-                head.child(
-                    key.button(
-                        "ai.diff_review.expand",
-                        components::icon_only_button(
-                            if batch.expanded {
-                                Icon::ChevronUp
-                            } else {
-                                Icon::ChevronDown
-                            },
-                            metrics,
-                        ),
-                    )
-                    .tooltip(components::tooltip(if batch.expanded {
-                        common.approval_collapse
-                    } else {
-                        common.approval_expand
-                    }))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if let Some(b) = expand.current(view) {
-                            b.expanded = !b.expanded;
-                            b.body_scroll.set_offset(Default::default());
-                            cx.notify();
-                        }
-                    })),
-                )
-            });
+            );
         let files = self.review_file_list(batch, &key, &labels, cx);
         let body = self.review_file_preview(batch, cx);
         let actions = self.review_file_actions(batch, &key, high, cx);
@@ -501,7 +461,7 @@ impl ShelluneView {
             .w_full()
             .track_focus(&batch.file_focus)
             .border_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .border_color(gpui::transparent_black())
             .focus(|s| s.border_color(theme::swatch(palette::FOCUS_RING)))
             .rounded(px(radius::SMALL))
             .overflow_hidden()
@@ -598,20 +558,14 @@ impl ShelluneView {
         body = body.child(mcp::render_sftp_write_diff_preview(
             "ai.diff_review",
             &item.sftp_write_diff,
-            batch.expanded,
             batch.editing,
             metrics,
             locale,
         ));
         if !batch.editing && !mcp::sftp_write_diff_replaces_raw_well(&item.sftp_write_diff) {
-            let text = item.payload_editor.read(cx).text();
-            let visible = if batch.expanded {
-                text.to_owned()
-            } else {
-                mcp::folded_approval_content(text)
-            };
+            let text = item.payload_editor.read(cx).text().to_owned();
             body = body.child(
-                line(visible)
+                line(text)
                     .font_family(crate::app::terminal::monospace_family())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .bg(theme::swatch(palette::CANVAS))

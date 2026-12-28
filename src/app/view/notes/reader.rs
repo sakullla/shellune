@@ -4,6 +4,8 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum ReaderAction {
+    /// A line to read: it cannot be picked.
+    Fact,
     Find,
     Outline,
     Details,
@@ -18,8 +20,10 @@ enum ReaderAction {
 }
 
 impl ShelluneView {
-    /// The reader's row away from the side panel: whose note it is, Edit and the menu. In
-    /// the side panel the same controls stand in the panel's head (R6).
+    /// The reader's row away from the side panel, with Edit and the menu at its end. On the
+    /// full page it is the page's title row, at the place of `components::page_header`; in
+    /// the dialog it says whose note it is. In the side panel the same controls stand in
+    /// the panel's head (R6, R7).
     pub(super) fn notes_reader_header(
         &self,
         note: &Note,
@@ -29,25 +33,47 @@ impl ShelluneView {
     ) -> Div {
         let metrics = self.metrics();
         let workspace = fit == NotesFit::Workspace;
-        let (scope, tone) = self.scope_badge_label(note.scope());
+        let leading = if workspace {
+            let title = SharedString::from(note.title().to_owned());
+            div().flex_1().min_w_0().child(
+                div()
+                    .id("notes.detail.title")
+                    .debug_selector(|| "header.title".to_owned())
+                    .w_full()
+                    .min_w_0()
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .text_size(metrics.heading_size())
+                    .font_weight(metrics.title_weight())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .tooltip(components::tooltip(title.clone()))
+                    .child(components::line_text(title)),
+            )
+        } else {
+            let (scope, tone) = self.scope_badge_label(note.scope());
+            div().flex().flex_1().min_w_0().child(
+                self.note_scope_mark(note.scope(), scope, tone)
+                    .debug_selector(|| "notes.detail.scope".to_owned()),
+            )
+        };
         div()
             .flex()
             .flex_none()
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::HALF))
             .when(workspace, |row| {
-                row.px(metrics.scale(NOTES_DOC_INSET))
-                    .py(metrics.space(spacing::TIGHT))
+                row.gap(metrics.space(spacing::SNUG))
+                    .px(metrics.space(components::PAGE_MARGIN))
+                    .pt(metrics.space(components::PAGE_MARGIN))
+                    .pb(metrics.space(components::PAGE_TITLE_GAP))
             })
-            .when(!workspace, |row| row.pb(metrics.space(spacing::TIGHT)))
+            .when(!workspace, |row| {
+                row.gap(metrics.space(spacing::HALF))
+                    .pb(metrics.space(spacing::TIGHT))
+            })
             .debug_selector(|| "notes.detail.header".to_owned())
-            .child(
-                self.note_scope_mark(note.scope(), scope, tone)
-                    .debug_selector(|| "notes.detail.scope".to_owned()),
-            )
-            .child(div().flex_1().min_w_0())
+            .child(leading)
             .child(self.notes_reader_tools(note, workspace, false, cx))
             .when(show_dock, |row| {
                 row.child(self.notes_fullscreen_dock_button(cx))
@@ -167,12 +193,39 @@ impl ShelluneView {
         let id = note.id();
         let can_write = self.notes.can_write();
         let pinned = note.pinned();
-        let can_reset = count_markdown_tasks(note.body()).0 > 0;
+        let (tasks_done, tasks_total) = count_markdown_tasks(note.body());
         let focus = side && self.notes_panel.focus_reading;
+        let locale = self.workspace.locale();
+        // What the note is, before what can be done with it (R8).
+        let age = copy::relative_time(note.updated_unix(), now_unix(), locale);
         let mut menu = vec![(
+            PickerItem::new(
+                "notes.detail.updated",
+                copy::fill(strings.updated, &[("time", age.as_str())]),
+            )
+            .enabled(false),
+            ReaderAction::Fact,
+        )];
+        if tasks_total > 0 {
+            menu.push((
+                PickerItem::new(
+                    "notes.detail.tasks",
+                    copy::fill(
+                        strings.task_progress,
+                        &[
+                            ("done", &tasks_done.to_string()),
+                            ("total", &tasks_total.to_string()),
+                        ],
+                    ),
+                )
+                .enabled(false),
+                ReaderAction::Fact,
+            ));
+        }
+        menu.push((
             PickerItem::new("notes.detail.find", strings.find_in_note).icon(Icon::Search),
             ReaderAction::Find,
-        )];
+        ));
         if note_outline(note).len() >= 2 {
             menu.push((
                 PickerItem::new("notes.detail.outline.toggle", strings.outline_button)
@@ -225,7 +278,7 @@ impl ShelluneView {
             PickerItem::new("notes.detail.export", strings.export_markdown).icon(Icon::Download),
             ReaderAction::Export,
         ));
-        if can_reset {
+        if tasks_done > 0 {
             menu.push((
                 PickerItem::new("notes.detail.reset_tasks", strings.reset_checklist)
                     .icon(Icon::Refresh)
