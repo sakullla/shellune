@@ -482,6 +482,22 @@ async fn deleting_a_group_moves_its_hosts_and_never_deletes_one(cx: &mut TestApp
         ""
     );
 
+    // The keyboard reaches the row's "⋯" with Tab, sees it there, and gets back to it.
+    hover(cx, "hosts.search");
+    assert!(cx.debug_bounds("hosts.tree.0.actions.hidden").is_some());
+    click(cx, "hosts.search");
+    press_key(cx, "shift-tab");
+    assert!(cx.debug_bounds("hosts.tree.0.actions.shown").is_some());
+    press_key(cx, "tab");
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("hosts.group.menu").is_some());
+    press_key(cx, "escape");
+    assert!(cx.debug_bounds("hosts.group.menu").is_none());
+    press_key(cx, "shift-tab");
+    press_key(cx, "f2");
+    assert!(cx.debug_bounds("hosts.group.name").is_some());
+    click(cx, "hosts.group.cancel");
+
     // A group is renamed or deleted from its own right-click menu (ADR-3).
     right_click(cx, "hosts.tree.0");
     assert!(cx.debug_bounds("hosts.group.menu").is_some());

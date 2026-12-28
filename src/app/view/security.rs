@@ -1386,11 +1386,6 @@ impl ShelluneView {
         }
     }
 
-    /// The vault workbench in Settings uses the same list and detail pane as Home.
-    pub(super) fn security_page(&self, cx: &mut Context<Self>) -> Div {
-        self.security_workbench(false, cx)
-    }
-
     /// The first-class vault workbench mounted inside the home page's main card.
     pub(super) fn home_vault_main(
         &self,
@@ -1400,31 +1395,31 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.security_strings();
 
-        let count_or_state = if self.security.lock.locked {
-            components::chip(strings.vault_locked_badge, Tone::Warning, metrics)
-                .debug_selector(|| "header.count".to_owned())
-                .into_any_element()
+        let narrowed =
+            !self.security.query.is_empty() || self.security.filter != SecurityFilter::All;
+        let state = if self.security.lock.locked {
+            Some(
+                components::chip(strings.vault_locked_badge, Tone::Warning, metrics)
+                    .debug_selector(|| "header.count".to_owned())
+                    .into_any_element(),
+            )
         } else {
-            let total = self.security_record_count();
-            div()
-                .flex_none()
-                .px(metrics.scale(spacing::TIGHT))
-                .py(metrics.scale(spacing::HALF))
-                .rounded_full()
-                .bg(theme::swatch(palette::SURFACE_SELECTED))
-                .text_size(metrics.caption_size())
-                .font_weight(metrics.medium_weight())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .debug_selector(|| "header.count".to_owned())
-                .child(components::line_text(total.to_string()))
+            narrowed.then(|| {
+                let found = self.vault_matches().rows.len();
+                components::page_count(
+                    format!("{found} / {}", self.security_record_count()),
+                    metrics,
+                )
                 .into_any_element()
+            })
         };
 
         let mut toolbar_right = div()
+            .debug_selector(|| "security.toolbar".to_owned())
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.scale(spacing::HALF));
+            .gap(metrics.space(spacing::TIGHT));
         if self.security_topbar_lock_shown() {
             let locked = self.security.lock.locked;
             let verifying = self.security.lock.verifying;
@@ -1457,32 +1452,8 @@ impl ShelluneView {
         }
 
         if !self.security.lock.locked {
-            toolbar_right = toolbar_right.child(self.vault_actions(cx));
+            toolbar_right = toolbar_right.child(self.vault_new(cx));
         }
-        let toolbar = components::toolbar_row(metrics)
-            .debug_selector(|| "security.toolbar".to_owned())
-            .flex_wrap()
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .gap(metrics.scale(spacing::SNUG))
-                    .min_w_0()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.heading_size())
-                            .font_weight(metrics.title_weight())
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .debug_selector(|| "header.title".to_owned())
-                            .child(components::line_text(strings.vault_nav_title)),
-                    )
-                    .child(count_or_state),
-            )
-            .child(toolbar_right);
-
         let independent_split = self.home_vault_independent_split();
 
         div()
@@ -1494,16 +1465,12 @@ impl ShelluneView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w_full()
-                    .border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .child(toolbar),
-            )
+            .child(components::page_header(
+                strings.vault_nav_title,
+                state,
+                Some(toolbar_right.into_any_element()),
+                metrics,
+            ))
             .child(
                 div()
                     .id("home.vault.scroll")
@@ -1516,9 +1483,9 @@ impl ShelluneView {
                     .when(!independent_split, |col| {
                         col.overflow_y_scroll().overflow_x_hidden()
                     })
-                    .px(metrics.scale(spacing::WIDE))
-                    .py(metrics.scale(spacing::BASE))
-                    .child(self.security_workbench(true, cx)),
+                    .px(metrics.space(components::PAGE_MARGIN))
+                    .pb(metrics.space(spacing::BASE))
+                    .child(self.security_workbench(cx)),
             )
     }
 
@@ -1539,11 +1506,11 @@ impl ShelluneView {
             && self.home_vault_wide_split()
     }
 
-    /// Shared vault workbench body mounted in both Home (`in_home == true`) and Settings.
-    fn security_workbench(&self, in_home: bool, cx: &mut Context<Self>) -> Div {
+    /// The vault under its title: what it has to say, the search and the records.
+    fn security_workbench(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();
-        let independent_split = in_home && self.home_vault_independent_split();
+        let independent_split = self.home_vault_independent_split();
         let mut page = div()
             .flex()
             .flex_col()
@@ -1632,9 +1599,8 @@ impl ShelluneView {
                             metrics,
                         )
                         .id("security.locked.unlock")
-                        .when_some(self.vault_unlock_focus(), |button, focus| {
-                            button.track_focus(&focus).focus(super::files_focus_ring)
-                        })
+                        .track_focus(&self.security.unlock_focus)
+                        .focus(super::files_focus_ring)
                         .debug_selector(|| "security.locked.unlock".to_owned())
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
@@ -1689,7 +1655,7 @@ impl ShelluneView {
             );
         }
 
-        self.vault_library(page, in_home, cx)
+        self.vault_library(page, cx)
     }
 
     /// The security category's lock page: the state of this device's vault
@@ -2544,9 +2510,6 @@ impl ShelluneView {
 
     /// Chooses the record whose detail card is drawn.
     fn security_pick(&mut self, record: SecurityRecord, cx: &mut Context<Self>) {
-        if self.workspace.destination() == super::Destination::Settings {
-            self.settings_note_keys_item();
-        }
         self.security_reset_reveal();
         if self.security.detail != Some(record) {
             self.security.public_expanded = false;
@@ -4420,9 +4383,6 @@ impl ShelluneView {
     /// (R3): the "every sensitive operation" policy verifies afresh each time,
     /// and a locked vault unlocks first.
     fn security_reveal(&mut self, credential: CredentialId, cx: &mut Context<Self>) {
-        if self.workspace.destination() == super::Destination::Settings {
-            self.settings_note_keys_item();
-        }
         if self.security_begin(vec![SecurityPending::Reveal(credential)], cx) {
             return;
         }
@@ -9180,21 +9140,6 @@ impl ShelluneView {
         self.security.lock.settings.biometric_unlock = Some(true);
         self.security.lock.settings.policy = LockPolicy::UnlockVault;
         self.security.lock.settings.idle_lock_minutes = Some(15);
-    }
-
-    /// How many keys the fixture page lists, so a shot's ready check can say
-    /// the lists really drew them.
-    pub fn security_keys_count_for_capture(&self) -> usize {
-        self.security
-            .content
-            .as_ref()
-            .map(|vault| {
-                vault
-                    .keys()
-                    .filter(|record| record.meta().is_live())
-                    .count()
-            })
-            .unwrap_or_default()
     }
 }
 

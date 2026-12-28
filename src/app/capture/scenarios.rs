@@ -1866,40 +1866,6 @@ fn seed_connections(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("the connection fixture could not be written: {error}"))
 }
 
-fn show_connections_as_rows(
-    view: &mut ShelluneView,
-    _window: &mut Window,
-    cx: &mut Context<ShelluneView>,
-) -> Result<(), String> {
-    view.set_host_layout(crate::app::view::home::HostLayout::List, cx);
-    Ok(())
-}
-
-fn show_hosts_as_cards(
-    view: &mut ShelluneView,
-    _window: &mut Window,
-    cx: &mut Context<ShelluneView>,
-) -> Result<(), String> {
-    view.set_host_layout(crate::app::view::home::HostLayout::Grid, cx);
-    Ok(())
-}
-
-fn hosts_as_cards_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
-    home_hosts_ready(view, cx)?;
-    if view.hosts_grid_columns().is_none() {
-        return Err("the saved hosts have not switched to cards".into());
-    }
-    Ok(())
-}
-
-fn connections_as_rows_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
-    connections_listed_ready(view, cx)?;
-    if view.hosts_grid_columns().is_some() {
-        return Err("the saved connections have not switched to rows".into());
-    }
-    Ok(())
-}
-
 /// Where the mixed-list shot has arrived: the list holds the saved connections too.
 fn connections_listed_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
     let saved = view.book().connections().len();
@@ -2989,18 +2955,6 @@ fn show_settings_item(
     Ok(())
 }
 
-/// Opens the keys-and-passwords page with fixture records in the page's own
-/// in-memory vault: the shot shows the lists, not a vault that exists.
-fn show_settings_security(
-    view: &mut ShelluneView,
-    window: &mut Window,
-    cx: &mut Context<ShelluneView>,
-) -> Result<(), String> {
-    show_settings_item(view, window, cx, Item::KeysAndPassword)?;
-    view.capture_security_records(2, 2);
-    Ok(())
-}
-
 /// Opens the host-trust page with fixture accepted identities in the page's
 /// in-memory vault: the shot shows the searchable list, not a vault that
 /// exists (R7).
@@ -3856,15 +3810,6 @@ fn terminal_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
                 "the terminal does not show {needle:?}, so its grid did not receive the fixture"
             ));
         }
-    }
-    Ok(())
-}
-
-/// The keys-and-passwords page arrived with its rows drawn.
-fn settings_security_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    settings_page_is_on(view, ("security", "keys-and-passwords"))?;
-    if view.security_keys_count_for_capture() < 2 {
-        return Err("the fixture keys are not in the page's lists".to_owned());
     }
     Ok(())
 }
@@ -5553,26 +5498,13 @@ pub const SCENARIOS: &[Scenario] = &[
                   history stamped relative to the run and three marked as favourites, seeded on \
                   disk before the view starts",
         evidence: "shows the sidebar with its places and the group tree, the toolbar with \
-                   search, filter, layout, more and new host, and the borderless rows with avatar, \
-                   name, address, group and time; the history was written, not earned, so \
+                   title, search, filter, more and new host, and the borderless rows with avatar, \
+                   name, address and time; the history was written, not earned, so \
                    no host was ever connected",
         start: || page(Destination::Hosts),
         prepare: seed_home,
         install: no_state,
         ready: home_hosts_ready,
-    },
-    Scenario {
-        id: "home-cards",
-        title: "首页 · 24 台主机的卡片视图",
-        category: Category::Home,
-        fixture: "the same 24 hosts and history, with the card view chosen",
-        evidence: "shows the optional card view with name, address, group, tags and time, and the \
-                   star on favourites; the commands that show under the pointer are not part of \
-                   the frame",
-        start: || page(Destination::Hosts),
-        prepare: seed_home,
-        install: show_hosts_as_cards,
-        ready: hosts_as_cards_ready,
     },
     Scenario {
         id: "home-favorites",
@@ -5634,7 +5566,7 @@ pub const SCENARIOS: &[Scenario] = &[
         fixture: "the same five thousand hosts, grouped Prod/Web, Prod/DB, Prod/Edge and \
                   Staging, with the Prod group chosen in the sidebar",
         evidence: "shows the nested group tree in the sidebar with Prod chosen, the page titled \
-                   by the group and the flat list of its hosts with their group tags; opening and \
+                   by the group and the flat list of its hosts; opening and \
                    closing a group is not part of the shot, and no group was created or moved by it",
         start: || page(Destination::Hosts),
         prepare: seed_scaled_hosts,
@@ -5722,22 +5654,11 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "主机 · 桌面与串口记录及其连接动作",
         category: Category::Home,
         fixture: "six saved hosts plus one RDP, one VNC and one serial record, written before the view starts",
-        evidence: "saved records share connection, selection and management actions across protocols. The fixture never opens a connection",
+        evidence: "saved records share connection, selection and management actions across protocols, and the rows of all of them line up. The fixture never opens a connection",
         start: || page(Destination::Hosts),
         prepare: seed_connections,
         install: no_state,
         ready: connections_listed_ready,
-    },
-    Scenario {
-        id: "hosts-connections-list",
-        title: "主机 · 多协议列表",
-        category: Category::Home,
-        fixture: "the same saved connections in list view",
-        evidence: "protocol, authentication prompts, groups and actions line up across SSH, RDP, VNC and serial rows",
-        start: || page(Destination::Hosts),
-        prepare: seed_connections,
-        install: show_connections_as_rows,
-        ready: connections_as_rows_ready,
     },
     Scenario {
         id: "home-no-match",
@@ -7700,21 +7621,6 @@ pub const SCENARIOS: &[Scenario] = &[
                 .ok_or("vault dialog not opened".into())
         },
     ),
-    Scenario {
-        id: "settings-security",
-        title: "设置 · 安全：密钥与密码",
-        category: Category::Settings,
-        fixture: "no vault file; the page's in-memory vault holds two fixture keys and two \
-                  fixture passwords, public metadata only, nothing on disk",
-        evidence: "shows the actions, the search and the two lists with their chips and \
-                   connection counts; the secrets stay hidden, the fixture records never \
-                   existed on disk, and every button's behaviour is proved by the GPUI \
-                   tests, not by this frame",
-        start: || page(Destination::Settings),
-        prepare: nothing,
-        install: show_settings_security,
-        ready: settings_security_ready,
-    },
     Scenario {
         id: "settings-security-trust",
         title: "设置 · 安全：主机信任",

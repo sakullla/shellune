@@ -50,14 +50,14 @@ fn connect_remembered(
     })
 }
 
-/// A window with the settings' keys-and-passwords page open, over a scratch
+/// A window with the vault open, over a scratch
 /// data directory whose credential store is in memory.
 fn security_view<'a>(
     cx: &'a mut TestAppContext,
     dir: &TempDir,
 ) -> (Entity<ShelluneView>, &'a mut VisualTestContext) {
     let mut workspace = Workspace::new();
-    workspace.select(Destination::Settings);
+    workspace.select(Destination::Hosts);
     let store = HostStore::at(dir.path());
     let trust = TrustStore::at(dir.path());
     let (view, cx) = cx.add_window_view(move |_window, cx| {
@@ -65,11 +65,11 @@ fn security_view<'a>(
     });
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
-    click(cx, "settings.category.security");
+    click(cx, "hosts.view.vault");
     assert_inside_bounds(
-        bounds_of(cx, "security.action.new-password"),
-        bounds_of(cx, "settings.scroll"),
-        "new password",
+        bounds_of(cx, "security.new"),
+        bounds_of(cx, "home.vault"),
+        "what can be added",
     );
     (view, cx)
 }
@@ -81,7 +81,7 @@ fn generate_key_on_page(
     cx: &mut VisualTestContext,
     name: &str,
 ) -> (shellune_core::KeyId, String, String) {
-    click(cx, "security.action.generate");
+    pick(cx, "security.new", "security.action.generate");
     type_into(cx, "security.dialog.name", name);
     click(cx, "security.dialog.submit");
     cx.run_until_parked();
@@ -336,6 +336,8 @@ async fn every_sensitive_operation_verifies_anew(cx: &mut TestAppContext) {
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     seed_vault(&dir, &secrets);
     let (view, cx) = vault_window(cx, &dir, &secrets);
+    click(cx, "nav.hosts");
+    click(cx, "hosts.view.vault");
     let credential = cx.update(|_window, app| {
         view.read(app)
             .security_credentials_for_test()
@@ -428,7 +430,7 @@ async fn t4_local_master_passphrase_cross_platform_lock_unlock_wrong_passphrase_
     click(cx, "nav.hosts");
     cx.simulate_resize(size(px(1280.0), px(840.0)));
     click(cx, "hosts.view.vault");
-    click(cx, "security.action.generate");
+    pick(cx, "security.new", "security.action.generate");
     cx.simulate_input("Master Guarded Key");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -564,7 +566,7 @@ async fn rotating_a_key_moves_its_connections_and_keeps_the_old_key(cx: &mut Tes
     let (previous, _, _) = generate_key_on_page(&view, cx, "Deploy");
 
     // One host bound to it through the host editor's own picker.
-    click(cx, "nav.hosts");
+    click(cx, "hosts.view.all");
     click(cx, "hosts.new");
     type_into(cx, "hosts.field.name", "box");
     type_into(cx, "hosts.field.address", "127.0.0.1");
@@ -583,8 +585,8 @@ async fn rotating_a_key_moves_its_connections_and_keeps_the_old_key(cx: &mut Tes
 
     // A refused rotation changes nothing: unchecking the only connection and
     // submitting leaves the dialog open with the reason.
-    click(cx, "nav.settings");
-    click(cx, "settings.category.security");
+    click(cx, "nav.hosts");
+    click(cx, "hosts.view.vault");
     click(cx, "security.key.0");
     click(cx, "security.detail.action.1");
     click(cx, "security.dialog.rotate.host.box");
@@ -667,7 +669,7 @@ async fn deleting_a_referenced_key_shows_the_connections_and_needs_the_confirmat
     let (view, cx) = security_view(cx, &dir);
     generate_key_on_page(&view, cx, "Deploy");
 
-    click(cx, "nav.hosts");
+    click(cx, "hosts.view.all");
     click(cx, "hosts.new");
     type_into(cx, "hosts.field.name", "box");
     type_into(cx, "hosts.field.address", "127.0.0.1");
@@ -680,8 +682,8 @@ async fn deleting_a_referenced_key_shows_the_connections_and_needs_the_confirmat
     click(cx, "hosts.save");
     cx.run_until_parked();
 
-    click(cx, "nav.settings");
-    click(cx, "settings.category.security");
+    click(cx, "nav.hosts");
+    click(cx, "hosts.view.vault");
     click(cx, "security.key.0");
     click(cx, "security.detail.action.3");
     let dialog = bounds_of(cx, "security.dialog.delete-key");

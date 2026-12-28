@@ -1,4 +1,4 @@
-//! Keys and shared passwords use the same library on Home and in Settings.
+//! The vault's one list of keys and shared passwords.
 use super::catalog::{Entry, Matches, Visible};
 use super::commands::Tool;
 use super::*;
@@ -22,50 +22,70 @@ impl ShelluneView {
             .max(metrics.control_height() + metrics.space(spacing::NARROW))
     }
 
-    pub(super) fn vault_actions(&self, cx: &mut Context<Self>) -> Div {
+    /// The page's one button: a menu of what can be added to the vault.
+    pub(super) fn vault_new(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();
         let disabled = self.security.busy() || self.security.dialog.is_some();
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .debug_selector(|| "security.actions".to_owned());
-        for (selector, label, icon, action, variant) in [
+        let choices = [
             (
-                "security.action.import",
-                strings.import_key,
-                Icon::Import,
-                SecurityAction::Import,
-                Variant::Ghost,
+                "security.action.new-password",
+                strings.new_password,
+                Icon::Lock,
+                SecurityAction::NewCredential,
             ),
             (
                 "security.action.generate",
                 strings.generate_key,
                 Icon::Key,
                 SecurityAction::Generate,
-                Variant::Secondary,
             ),
             (
-                "security.action.new-password",
-                strings.new_password,
-                Icon::Plus,
-                SecurityAction::NewCredential,
-                Variant::Primary,
+                "security.action.import",
+                strings.import_key,
+                Icon::Import,
+                SecurityAction::Import,
             ),
-        ] {
-            let button =
-                components::icon_label_button(icon, label.trim_end_matches('…'), variant, metrics)
-                    .id(selector)
-                    .debug_selector(move || selector.to_owned());
-            actions = actions.child(if disabled {
+        ];
+        let items: Vec<_> = choices
+            .iter()
+            .map(|(selector, label, icon, action)| {
+                let item = PickerItem::new(*selector, *label).icon(*icon);
+                match action {
+                    SecurityAction::NewCredential => item.detail(self.secondary_key_label("n")),
+                    _ => item,
+                }
+            })
+            .collect();
+        let count = items.len();
+        let button = components::icon_label_button(
+            Icon::Plus,
+            strings.new_record,
+            Variant::Primary,
+            metrics,
+        )
+        .id("security.new")
+        .debug_selector(|| "security.new".to_owned());
+        div()
+            .relative()
+            .flex_none()
+            .child(if disabled {
                 button.opacity(0.55)
             } else {
-                button.on_click(cx.listener(move |this, _, _, cx| this.security_start(action, cx)))
-            });
-        }
-        actions
+                button.on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_picker(PickerKind::VaultNew, count, window, cx);
+                }))
+            })
+            .children(self.picker_popover(
+                PickerKind::VaultNew,
+                items,
+                move |this, index, _window, cx| {
+                    if let Some((.., action)) = choices.get(index) {
+                        this.security_start(*action, cx);
+                    }
+                },
+                cx,
+            ))
     }
 
     /// The search and, behind one icon, the filter. A filter in force names itself and is
@@ -257,38 +277,12 @@ impl ShelluneView {
             ))
     }
 
-    pub(super) fn vault_library(
-        &self,
-        mut page: Div,
-        in_home: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    pub(super) fn vault_library(&self, mut page: Div, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let strings = self.security_strings();
         let matches = self.vault_matches();
         let is_empty = self.security.catalog().is_empty();
         if !self.vault_search_drawn() {
             page = page.track_focus(&self.security.list_focus);
-        }
-        if !in_home {
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .mr(metrics.space(spacing::SNUG))
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(strings.secrets_hidden),
-                    )
-                    .child(self.vault_actions(cx)),
-            );
         }
         if !is_empty || !self.security.query.is_empty() {
             page = page.child(self.vault_search_bar(&matches, cx));
@@ -304,7 +298,7 @@ impl ShelluneView {
             .detail
             .filter(|d| matches.rows.iter().any(|r| r.record == *d));
         let detail = active.and_then(|record| self.security_detail(record, cx));
-        let independent = in_home && self.home_vault_independent_split();
+        let independent = self.home_vault_independent_split();
         let inspector = detail.is_some();
         let list = self.vault_list(matches.rows, inspector, cx);
         let mut split = div()
@@ -332,20 +326,7 @@ impl ShelluneView {
                     .child(card),
             );
         }
-        page.child(split)
-            .children(self.vault_menu(cx))
-            .when(!inspector && in_home, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "security.secrets.hidden".to_owned())
-                        .child(strings.secrets_hidden),
-                )
-            })
+        page.child(split).children(self.vault_menu(cx))
     }
 
     fn vault_list(&self, rows: Vec<Visible>, inspector: bool, cx: &mut Context<Self>) -> Div {
@@ -421,14 +402,15 @@ impl ShelluneView {
         let usage = match (&row.example, row.hosts) {
             (Some(name), n) if n > 1 => format!("{name}  +{}", n - 1),
             (Some(name), _) => name.clone(),
-            _ => strings.filter_unused.to_owned(),
+            // The filter finds what nothing uses; a row has nothing to say about it.
+            _ => String::new(),
         };
-        // The kind of a key is one of its quiet facts; only one that is too short is named
-        // beside the name, in words.
+        // What the record is. The fingerprint of a key is in its detail; only a key that is
+        // too short is named beside the name, in words.
         let meta = match &entry.algorithm {
-            Some((algorithm, _)) => format!("{algorithm}  ·  {}", entry.subtitle),
+            Some((algorithm, _)) => algorithm.clone(),
             None if entry.subtitle.is_empty() => strings.kind_credential.to_owned(),
-            None => entry.subtitle.clone(),
+            None => format!("{}  ·  {}", strings.kind_credential, entry.subtitle),
         };
         let mut text = div()
             .flex()
@@ -479,11 +461,12 @@ impl ShelluneView {
             remote_now(),
             self.workspace.locale(),
         );
-        let hint = format!(
-            "{}\n{meta}\n{usage} · {}",
-            entry.name,
-            copy::fill(strings.created, &[("date", &created)])
-        );
+        let created_line = copy::fill(strings.created, &[("date", &created)]);
+        let hint = if usage.is_empty() {
+            format!("{}\n{meta}\n{created_line}", entry.name)
+        } else {
+            format!("{}\n{meta}\n{usage} · {created_line}", entry.name)
+        };
         let state = if cursor {
             ControlState::Selected
         } else {
@@ -504,11 +487,7 @@ impl ShelluneView {
                         .w(metrics.scale(USAGE_WIDTH))
                         .truncate()
                         .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(if row.hosts == 0 {
-                            palette::TEXT_MUTED
-                        } else {
-                            palette::TEXT_SECONDARY
-                        }))
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
                         .child(security_highlighted(&usage, query)),
                 )
                 .child(

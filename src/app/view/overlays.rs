@@ -1598,8 +1598,7 @@ impl ShelluneView {
             }
             Command::OpenVault => {
                 self.close_tools_for_modal(cx);
-                self.select(Destination::Hosts, window, cx);
-                self.show_home_section(crate::app::hosts::HomeSection::Vault, cx);
+                self.open_vault_page(window, cx);
             }
             Command::OpenHostTrust => {
                 self.close_tools_for_modal(cx);
@@ -1607,8 +1606,7 @@ impl ShelluneView {
             }
             Command::NewVaultCredential => {
                 self.close_tools_for_modal(cx);
-                self.select(Destination::Hosts, window, cx);
-                self.show_home_section(crate::app::hosts::HomeSection::Vault, cx);
+                self.open_vault_page(window, cx);
                 self.security_open_palette_action(
                     super::security::SecurityAction::NewCredential,
                     cx,
@@ -1616,14 +1614,12 @@ impl ShelluneView {
             }
             Command::GenerateSshKey => {
                 self.close_tools_for_modal(cx);
-                self.select(Destination::Hosts, window, cx);
-                self.show_home_section(crate::app::hosts::HomeSection::Vault, cx);
+                self.open_vault_page(window, cx);
                 self.security_open_palette_action(super::security::SecurityAction::Generate, cx);
             }
             Command::ImportSshKey => {
                 self.close_tools_for_modal(cx);
-                self.select(Destination::Hosts, window, cx);
-                self.show_home_section(crate::app::hosts::HomeSection::Vault, cx);
+                self.open_vault_page(window, cx);
                 self.security_open_palette_action(super::security::SecurityAction::Import, cx);
             }
             Command::LockVault => self.security_lock_now(cx),

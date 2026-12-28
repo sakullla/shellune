@@ -150,6 +150,21 @@ async fn a_press_only_picks_while_picking_or_with_a_modifier(cx: &mut TestAppCon
     press_at(cx, edge, edge, 1, (NONE, NONE));
     assert_eq!(picked(&view, cx), 2);
 
+    // While picking, only the row with the cursor has commands beside its box.
+    let at = |cx: &mut VisualTestContext, row: usize| {
+        let edit = format!("hosts.edit.{row}");
+        cx.debug_bounds(Box::leak(edit.into_boxed_str())).is_some()
+    };
+    let cursor = cx.update(|_, app| {
+        let view = view.read(app);
+        let rows = view.connectable_host_rows();
+        rows.iter()
+            .position(|(_, id)| Some(*id) == view.hosts_cursor())
+    });
+    for row in 0..6 {
+        assert_eq!(at(cx, row), Some(row) == cursor, "row {row}");
+    }
+
     // Now a plain press picks and drops, and never connects.
     click(cx, "hosts.row.4");
     assert_eq!(picked(&view, cx), 3);
@@ -325,4 +340,88 @@ async fn enter_opens_the_cursors_row_once_and_tab_reaches_its_commands(cx: &mut 
     assert!(!dialled(&view, cx));
     press_key(cx, "enter");
     assert!(dialled(&view, cx));
+}
+
+/// A preferences file that asks for the removed card view opens as the list with every
+/// other choice kept, and a row says no more than who the host is and when it was reached.
+#[gpui::test]
+async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a_row(
+    cx: &mut TestAppContext,
+) {
+    let mut opened = None;
+    for layout in ["grid", "list", "mosaic"] {
+        let dir = TempDir::new("home-old-layout");
+        let mut hosts = crate::app::hosts::deterministic_hosts(12);
+        hosts[2]
+            .set_tags(["Billing"])
+            .expect("a tag the host accepts");
+        seed(&dir.store(), hosts);
+        let store = shellune_storage::PreferencesStore::at(dir.path());
+        let kept = shellune_storage::Preferences {
+            language: Some("zh".to_owned()),
+            theme: Some("light".to_owned()),
+            text_size: Some(115),
+            ..Default::default()
+        };
+        store.save(&kept).expect("the preferences are written");
+        let text = std::fs::read_to_string(store.path()).expect("the file reads");
+        let old = text.replacen('{', &format!("{{\"host_layout\": \"{layout}\","), 1);
+        std::fs::write(store.path(), old).expect("the old file is written");
+        let (read, problem) = store.load_reported();
+        assert!(problem.is_none(), "{layout}");
+        assert_eq!(read, kept, "{layout}");
+        opened = Some((dir, read));
+    }
+
+    let (dir, saved) = opened.expect("a file was read");
+    let (view, cx) = hosts_view_with_trust(cx, &dir);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&saved, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, app| {
+        let view = view.read(app);
+        assert_eq!(view.workspace().locale(), Locale::Chinese);
+        assert_eq!(view.theme_choice(), theme::ThemeChoice::Light);
+        assert_eq!(view.workspace().zoom(), theme::Zoom::Comfortable);
+    });
+    hover(cx, "header.title");
+    assert!(cx.debug_bounds("hosts.layout").is_none());
+    let (first, second) = (bounds_of(cx, "hosts.row.0"), bounds_of(cx, "hosts.row.1"));
+    assert_eq!(first.left(), second.left(), "one host on a line");
+    assert!(cx.debug_bounds("hosts.actions.0.hidden").is_some());
+    assert!(cx.debug_bounds("header.count").is_none(), "nothing narrows");
+
+    // The title stands at one place on the list and in the vault.
+    let title = bounds_of(cx, "header.title").origin;
+    click(cx, "hosts.view.vault");
+    assert_eq!(bounds_of(cx, "header.title").origin, title);
+    click(cx, "hosts.view.all");
+
+    // The group or tag that matched is said, in a narrow window too; a name or an address
+    // that matched says itself.
+    for narrow in [false, true] {
+        if narrow {
+            cx.simulate_resize(size(px(720.0), px(480.0)));
+        }
+        for (phrase, said) in [
+            ("prod/web", true),
+            ("bill", true),
+            ("node-0003", false),
+            ("10.10.", false),
+        ] {
+            cx.update(|_, app| view.update(app, |view, cx| view.search_hosts(phrase, cx)));
+            cx.run_until_parked();
+            let row = bounds_of(cx, "hosts.row.0");
+            let why = cx.debug_bounds("hosts.found.0");
+            assert_eq!(why.is_some(), said, "{phrase}, narrow: {narrow}");
+            if let Some(why) = why {
+                assert_inside_bounds(why, row, phrase);
+                assert!(why.size.width > px(20.0), "{phrase}, narrow: {narrow}");
+            }
+            assert!(cx.debug_bounds("header.count").is_some(), "{phrase}");
+        }
+    }
 }

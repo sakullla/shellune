@@ -1129,8 +1129,6 @@ pub struct ShelluneView {
     /// Whether the user folded the home sidebar (`Some(true)`) or opened it
     /// (`Some(false)`); until they choose, the window's width decides.
     home_sidebar_fold: Option<bool>,
-    /// How the hosts page lays out its records: dense rows or cards.
-    host_layout: home::HostLayout,
     /// The commands of the row under the hosts page's cursor, in Tab's order.
     host_action_focus: [FocusHandle; 3],
     /// Whether the last press opened a host's row, so the second half of a double press
@@ -1278,6 +1276,8 @@ pub struct ShelluneView {
     group_rows_drawn: std::rc::Rc<std::cell::Cell<usize>>,
     /// Single O(1) keyboard focus container for the virtualized sidebar group list (R10).
     group_list_focus: FocusHandle,
+    /// The "⋯" of the group row that holds the keys, which Tab reaches from the row.
+    group_more_focus: FocusHandle,
     /// Virtual keyboard focus target inside the sidebar group list (R10).
     focused_group_path: Option<GroupPath>,
     /// Highlighted candidate index inside the host/connection form's searchable group picker (R12).
@@ -1782,7 +1782,7 @@ pub struct ShelluneView {
     /// Where remembered passwords and passphrases are kept: the system credential store,
     /// or memory in tests.
     secrets: std::sync::Arc<dyn SecretStore>,
-    /// The settings' keys-and-passwords page and the unlocked vault it keeps
+    /// The vault's page and the unlocked vault it keeps
     /// (R1, ADR-7): every managed key and shared password the window can reach
     /// lives behind it, and a connection asks it for one body at a time.
     security: security::SecurityPage,
@@ -4579,7 +4579,6 @@ impl ShelluneView {
             home_more_anchor: std::rc::Rc::default(),
             home_menu: None,
             home_sidebar_fold: None,
-            host_layout: home::HostLayout::default(),
             host_action_focus: std::array::from_fn(|_| cx.focus_handle()),
             host_press_opened: false,
             store,
@@ -4624,6 +4623,7 @@ impl ShelluneView {
             group_scroll: UniformListScrollHandle::new(),
             group_rows_drawn: std::rc::Rc::new(std::cell::Cell::new(0)),
             group_list_focus: cx.focus_handle().tab_stop(true),
+            group_more_focus: cx.focus_handle().tab_stop(true),
             focused_group_path: None,
             group_picker_highlight: 0,
             group_picker_scroll: gpui::ScrollHandle::new(),
@@ -5282,7 +5282,6 @@ impl ShelluneView {
         if let Some(collapsed) = saved.sidebar_collapsed {
             self.home_sidebar_fold = Some(collapsed);
         }
-        self.host_layout = home::HostLayout::from_preference(saved.host_layout.as_deref());
         if let Some(size) = saved
             .terminal_font_size
             .filter(|size| size.is_finite() && (6.0..=72.0).contains(size))
@@ -5522,7 +5521,6 @@ impl ShelluneView {
             motion,
             sidebar_collapsed,
             workbench_left_mode,
-            host_layout,
             terminal_font_size,
             terminal_scheme,
             keymap: _,
@@ -5629,8 +5627,6 @@ impl ShelluneView {
             && motion.as_deref() == Some(expected_motion)
             && *sidebar_collapsed == self.home_sidebar_fold
             && *workbench_left_mode == self.workbench_left_mode_pref
-            // Compared by what it means, so a file that never chose is not rewritten.
-            && home::HostLayout::from_preference(host_layout.as_deref()) == self.host_layout
             && *terminal_font_size == Some(self.workspace.local_font_size())
             && terminal_scheme.as_deref() == Some(self.terminal_scheme.id())
             && *terminal_font_family == self.terminal_font_family
@@ -5726,7 +5722,6 @@ impl ShelluneView {
             ),
             sidebar_collapsed: self.home_sidebar_fold,
             workbench_left_mode: self.workbench_left_mode_pref.clone(),
-            host_layout: Some(self.host_layout.preference().to_owned()),
             terminal_font_size: Some(self.workspace.local_font_size()),
             terminal_scheme: Some(self.terminal_scheme.id().to_owned()),
             terminal_font_family: self.terminal_font_family.clone(),
@@ -6743,12 +6738,8 @@ impl ShelluneView {
             return false;
         }
         match event.keystroke.key.to_ascii_lowercase().as_str() {
-            // In the card grid Up and Down move a line and Left and Right a card; in the
-            // list Up and Down move a row and the side arrows stay unclaimed.
-            "down" => self.step_hosts_cursor(self.hosts_vertical_step(), cx),
-            "up" => self.step_hosts_cursor(-self.hosts_vertical_step(), cx),
-            "right" if self.hosts_grid_columns().is_some() => self.step_hosts_cursor(1, cx),
-            "left" if self.hosts_grid_columns().is_some() => self.step_hosts_cursor(-1, cx),
+            "down" => self.step_hosts_cursor(1, cx),
+            "up" => self.step_hosts_cursor(-1, cx),
             // "/" types itself into the search; from the page it goes there first.
             "/" if page_focused => {
                 self.focus_hosts_search(window, cx);
@@ -18990,11 +18981,7 @@ impl ShelluneView {
 
     /// Whether a vault keys/passwords workbench surface is currently visible on screen.
     pub(crate) fn is_security_keys_surface_visible(&self) -> bool {
-        (self.home_shown() && self.hosts.section() == crate::app::hosts::HomeSection::Vault)
-            || (self.workspace.destination() == Destination::Settings
-                && self
-                    .settings_nav
-                    .shows_item(settings::Item::KeysAndPassword))
+        self.home_shown() && self.hosts.section() == crate::app::hosts::HomeSection::Vault
     }
 
     /// Whether `handle` belongs to a persistent overlay/modal control rather than page content.

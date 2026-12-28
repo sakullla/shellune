@@ -4097,6 +4097,8 @@ pub(crate) enum PickerKind {
     NotesFormatMore,
     /// The notes list bulk import/export actions menu (R5).
     NotesBulkActions,
+    /// What can be added to the vault.
+    VaultNew,
     /// The vault's filter.
     VaultFilter,
     /// The context menu of one record of the vault.

@@ -3878,10 +3878,6 @@ pub struct UxStrings {
     pub home_more_quick: &'static str,
     /// The line under the quick-connect tile.
     pub home_more_quick_hint: &'static str,
-    /// The toolbar switch that lays the hosts out as cards.
-    pub home_layout_grid: &'static str,
-    /// The toolbar switch that lays the hosts out as dense rows.
-    pub home_layout_list: &'static str,
     /// The home page's menu of local terminals
     pub home_local_button: &'static str,
     /// Menu entry: a new serial connection
@@ -4675,8 +4671,6 @@ impl UxStrings {
             self.home_more_restore_hint,
             self.home_more_quick,
             self.home_more_quick_hint,
-            self.home_layout_grid,
-            self.home_layout_list,
             self.home_local_button,
             self.home_serial_new,
             self.home_favorites_section,
@@ -5011,7 +5005,7 @@ included",
     settings_sub_ext_mcp: "Connect third-party stdio or Streamable HTTP MCP servers to built-in AI.",
     settings_sub_keys: "Unbind a shortcut to let terminal programs receive the combination.",
     settings_sub_notices: "Background tab indicators and desktop alerts for bells and long commands.",
-    settings_sub_security: "Vault keys and passwords, SSH host trust, and lock policy.",
+    settings_sub_security: "SSH host trust and lock policy.",
     settings_sub_data: "Hosts storage location, SSH config import, and encrypted backups.",
     settings_sub_sync: "Keep hosts, snippets, notes, and preferences synced over WebDAV.",
     settings_sub_about: "Application version, release channel, and automatic updates.",
@@ -5347,8 +5341,6 @@ included",
     home_more_restore_hint: "Hosts, keys and settings",
     home_more_quick: "Quick connect",
     home_more_quick_hint: "Connect without saving",
-    home_layout_grid: "Show as cards",
-    home_layout_list: "Show as list",
     home_local_button: "Local terminal",
     home_serial_new: "New serial connection",
     home_favorites_section: "Favorites",
@@ -5678,7 +5670,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     settings_sub_ext_mcp: "为内置 AI 助手接入第三方 stdio 或 Streamable HTTP MCP 工具服务。",
     settings_sub_keys: "解除绑定后，终端程序就能收到对应的组合键。",
     settings_sub_notices: "后台标签页提醒与响铃、长命令完成的系统桌面通知。",
-    settings_sub_security: "保险库密钥与密码、SSH 主机信任指纹与锁定策略。",
+    settings_sub_security: "SSH 主机信任指纹与锁定策略。",
     settings_sub_data: "主机存储路径、SSH 配置导入与加密便携备份。",
     settings_sub_sync: "通过 WebDAV 跨设备同步主机、快捷命令、笔记与偏好设置。",
     settings_sub_about: "应用版本信息、更新检查与自动更新策略。",
@@ -6014,8 +6006,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     home_more_restore_hint: "从备份文件恢复主机、密钥和设置",
     home_more_quick: "快速连接",
     home_more_quick_hint: "仅连接一次，不保存主机",
-    home_layout_grid: "卡片视图",
-    home_layout_list: "列表视图",
     home_local_button: "本地终端",
     home_serial_new: "新建串口连接",
     home_favorites_section: "收藏",
@@ -8352,9 +8342,9 @@ macro_rules! security_strings {
 }
 
 security_strings! {
-    /// Settings category: keys, passwords and (later) trust and biometrics
+    /// Settings category: host trust and the lock
     settings_category: "Security", "安全";
-    /// The one page of the category this build draws
+    /// What the settings search calls the vault, which has a page of its own
     settings_item: "Keys & passwords", "密钥与密码";
     /// Under the page's name
     settings_hint: "The SSH keys and connection passwords this app keeps in its own vault",
@@ -8365,15 +8355,15 @@ security_strings! {
     method_hint: "Signs in with a private key kept in this app's vault; no key file is read",
         "使用应用密码库中的私钥登录，不再读取密钥文件";
     /// The connection form, when the method is chosen and the vault holds no key yet
-    method_none: "The vault holds no application key yet. Import or generate one in Settings.",
-        "密码库中还没有应用密钥，请先在设置中导入或生成。";
+    method_none: "The vault holds no application key yet. Import or generate one in the vault.",
+        "密码库中还没有应用密钥，请先到密码库中导入或生成。";
     /// The connection form, when the key the host names cannot be handed over
-    managed_missing: "The vault cannot hand this key over. Open the keys page and check the vault.",
-        "密码库无法提供这把密钥，请到密钥页检查密码库。";
+    managed_missing: "The vault cannot hand this key over. Open the vault and check it.",
+        "密码库无法提供这把密钥，请打开密码库检查。";
     /// A desktop connection start, when the shared password it names cannot be
     /// handed over - the vault is locked, or the record is gone
-    credential_unavailable: "The vault cannot hand this password over. Open the keys page and check the vault.",
-        "密码库无法提供这个密码，请到密钥页检查密码库。";
+    credential_unavailable: "The vault cannot hand this password over. Open the vault and check it.",
+        "密码库无法提供这个密码，请打开密码库检查。";
     /// The connection form, naming the key that will sign
     managed_chosen: "Signing in with: {name}", "登录密钥：{name}";
     /// Search field placeholder of the page
@@ -8412,6 +8402,8 @@ security_strings! {
     import_key: "Import key…", "导入密钥…";
     /// Button: generate a key
     generate_key: "Generate key…", "生成密钥…";
+    /// Button: opens the menu of what can be added to the vault
+    new_record: "New", "新建";
     /// Button: new shared password
     new_password: "New password…", "新建密码…";
     /// Dialog button
@@ -8450,9 +8442,6 @@ security_strings! {
     label_password: "Password", "密码";
     /// Detail heading: the connections that reference this record
     referenced_by: "Used by", "使用的连接";
-    /// Under the lists: the rule about secrets
-    secrets_hidden: "Secrets stay hidden by default; show or copy one at a time.",
-        "秘密默认不展示，可按需单独显示或复制。";
     /// Page line while a vault task runs on the background executor
     busy: "Working…", "处理中…";
     /// Notice prefix when the vault could not be opened or written
@@ -8757,8 +8746,8 @@ security_strings! {
     lock_enrollment_changed: "The enrolled biometrics changed, so biometric unlocking was turned off on this device. Verify with the current WebDAV password or sync passphrase, then turn it on again.",
         "已登记的生物识别发生变化，此设备的生物识别解锁已停用。请用当前 WebDAV 密码或同步口令重新解锁后再开启。";
     /// A sensitive operation was blocked while the vault is locked
-    lock_blocked: "The vault is locked. Unlock it in Settings to use this.",
-        "密码库已锁定，请在设置中解锁后再使用。";
+    lock_blocked: "Unlock the vault to use its keys and passwords.",
+        "解锁密码库后，才能使用其中的密钥和密码。";
     /// Re-enabling biometrics after it was reset needs a fresh verification
     lock_reenable_note: "Turning biometrics back on asks the system to verify you once.",
         "重新开启生物识别会请求系统验证一次。";

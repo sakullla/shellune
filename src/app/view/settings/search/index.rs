@@ -312,7 +312,10 @@ impl Document {
         let titles = LANGUAGES.map(|l| normalize(item.label(l)));
         let keywords = LANGUAGES.map(|l| normalize(aliases(item, l))).join(" ");
         let description = LANGUAGES
-            .map(|l| normalize(&format!("{} {}", item.category().label(l), item.hint(l))))
+            .map(|l| {
+                let category = item.category().label(l);
+                normalize(&format!("{category} {} {}", item.place(l), item.hint(l)))
+            })
             .join(" ");
         let children = details(item)
             .into_iter()
@@ -404,8 +407,11 @@ pub(super) fn find(input: &str) -> Vec<Hit> {
     let docs = INDEX.get_or_init(|| {
         Category::ALL
             .into_iter()
-            .flat_map(Category::items)
-            .copied()
+            .flat_map(|category| {
+                // The vault is found where it used to stand, and opens its own page.
+                let vault = (category == Category::Security).then_some(Item::KeysAndPassword);
+                vault.into_iter().chain(category.items().iter().copied())
+            })
             .map(Document::new)
             .collect()
     });

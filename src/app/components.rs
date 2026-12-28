@@ -2788,7 +2788,6 @@ pub const PAGE_CONTENT_MAX_WIDTH: f32 = 960.0;
 /// and `actions` sit at the far end. Neither moves the title as long as it is no taller
 /// than a control. The title is found as `header.title` and the whole as `page.header`;
 /// the content below starts [`PAGE_MARGIN`] from the same edge.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn page_header(
     title: impl Into<SharedString>,
     beside: Option<AnyElement>,
@@ -2827,6 +2826,17 @@ pub fn page_header(
                 .children(beside),
         )
         .children(actions)
+}
+
+/// How many records a search or a filter found, beside a [`page_header`]'s title. A page
+/// that is not narrowed counts nothing (R5).
+pub fn page_count(count: impl Into<SharedString>, metrics: Metrics) -> Div {
+    div()
+        .debug_selector(|| "header.count".to_owned())
+        .flex_none()
+        .text_size(metrics.body_size())
+        .text_color(theme::swatch(palette::TEXT_MUTED))
+        .child(line_text(count))
 }
 
 /// A centred dialog over the shared window scrim.

@@ -2,15 +2,13 @@
 //! context menu that holds every command, and the keyboard's way to both (ADR-2).
 use super::catalog::Entry;
 use super::*;
+use crate::app::hosts::HomeSection;
 use crate::app::view::Destination;
 use crate::app::view::shell::{PickerItem, PickerKind};
 use gpui::{FocusHandle, Pixels, Point};
 
 /// The most buttons a row shows: two copies, the edit and the menu.
 pub(super) const ROW_COMMANDS: usize = 4;
-
-/// The unlock button of a locked vault, as the settings search names it.
-const UNLOCK: &str = "security.locked.unlock";
 
 /// The controls beside the search, in the order Tab walks them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -450,12 +448,28 @@ impl ShelluneView {
             .collect()
     }
 
-    /// The unlock button's handle on the surface that draws it.
-    pub(super) fn vault_unlock_focus(&self) -> Option<FocusHandle> {
-        if self.workspace.destination() == Destination::Settings {
-            self.settings_target_focus(UNLOCK)
+    /// Shows the vault's page, from wherever the window is.
+    pub(in crate::app::view) fn open_vault_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(Destination::Hosts, window, cx);
+        self.show_home_section(HomeSection::Vault, cx);
+    }
+
+    /// Gives the keyboard to the vault's search, or to what stands in its place: the
+    /// unlock button of a locked vault, or the page of an empty one.
+    pub(in crate::app::view) fn focus_vault_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.vault_search_drawn() {
+            window.focus(&self.security_search_focus(cx));
+            cx.notify();
         } else {
-            Some(self.security.unlock_focus.clone())
+            self.vault_take_keyboard(window, cx);
         }
     }
 
@@ -469,7 +483,7 @@ impl ShelluneView {
     /// `None` inside when that control is no longer there.
     fn vault_stop_of(&self, handle: &FocusHandle, cx: &App) -> Option<Option<Stop>> {
         let locked = self.vault_locked();
-        if self.vault_unlock_focus().as_ref() == Some(handle) {
+        if self.security.unlock_focus == *handle {
             return Some(locked.then_some(Stop::Unlock));
         }
         if *handle == self.security.list_focus {
@@ -498,6 +512,7 @@ impl ShelluneView {
         let shown = self.is_security_keys_surface_visible();
         let covered = self.palette.is_some() || self.has_blocking_modal(cx);
         let menu_gone = match self.open_picker_kind() {
+            Some(PickerKind::VaultNew) => !shown || self.vault_locked(),
             Some(PickerKind::VaultFilter) => !shown || !self.vault_search_drawn(),
             Some(PickerKind::VaultRow) => {
                 !shown
@@ -554,8 +569,7 @@ impl ShelluneView {
     }
 
     /// Keeps the keyboard in the vault when the control that had it is gone from the
-    /// screen, and answers whether it did. The page would give it to the navigation of
-    /// the settings, where the arrows leave the vault.
+    /// screen, and answers whether it did.
     pub(in crate::app::view) fn vault_keep_keyboard(
         &mut self,
         window: &mut Window,
@@ -579,11 +593,7 @@ impl ShelluneView {
     fn vault_take_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_nav.clear_nav_focus();
         if self.vault_locked() {
-            if self.workspace.destination() == Destination::Settings {
-                self.focus_settings_control(UNLOCK, window, cx);
-            } else {
-                window.focus(&self.security.unlock_focus);
-            }
+            window.focus(&self.security.unlock_focus);
         } else if self
             .security
             .cursor

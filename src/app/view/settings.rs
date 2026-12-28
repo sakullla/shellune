@@ -444,6 +444,8 @@ pub(crate) enum Item {
     Policy,
     /// System Monitor master switch, all 5 module toggles, interval, and telemetry pill (R9).
     Monitor,
+    /// The vault. It has a page of its own beside the hosts and stands in no category:
+    /// only the settings search knows it, and leads there.
     KeysAndPassword,
     HostTrust,
     Lock,
@@ -536,7 +538,6 @@ impl Item {
         match self {
             Self::AiProviders => Icon::Plug,
             Self::ToolPermissions | Self::Lock => Icon::Lock,
-            Self::KeysAndPassword => Icon::Key,
             Self::HostTrust => Icon::Server,
             Self::AiRules => Icon::Pencil,
             Self::TerminalLinkage => Icon::Terminal,
@@ -546,7 +547,7 @@ impl Item {
 }
 const KEYS: [Item; 1] = [Item::Shortcuts];
 const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
-const SECURITY: [Item; 3] = [Item::KeysAndPassword, Item::HostTrust, Item::Lock];
+const SECURITY: [Item; 2] = [Item::HostTrust, Item::Lock];
 const DATA: [Item; 4] = [
     Item::HostsFile,
     Item::Import,
@@ -724,6 +725,14 @@ impl Item {
             }
             Self::Sync => Category::Sync,
             Self::Version | Self::Update => Category::About,
+        }
+    }
+
+    /// Where the settings search says the item is.
+    fn place(self, locale: Locale) -> &'static str {
+        match self {
+            Self::KeysAndPassword => copy::security_for(locale).vault_nav_title,
+            _ => self.category().label(locale),
         }
     }
 
@@ -1031,6 +1040,12 @@ impl SettingsNav {
             && (self.category != Category::Security || self.current() == item)
     }
 
+    /// Whether the Enter that chose a search result is still down. Its release belongs to
+    /// the search, not to the control the result put the keyboard on.
+    pub(super) fn take_search_enter_release(&mut self) -> bool {
+        std::mem::take(&mut self.consume_search_enter_release)
+    }
+
     fn ai_page(&self) -> Item {
         let selected = self.current();
         if AI_PAGES.contains(&selected) {
@@ -1333,15 +1348,13 @@ impl ShelluneView {
             .overflow_y_scroll()
             .overflow_x_hidden()
             .pt(metrics.space(spacing::BASE))
-            .pb(metrics.space(
-                if self.settings_nav.shows_item(Item::KeysAndPassword)
-                    || self.settings_nav.shows_item(Item::HostTrust)
-                {
+            .pb(
+                metrics.space(if self.settings_nav.shows_item(Item::HostTrust) {
                     spacing::BASE
                 } else {
                     spacing::LOOSE + spacing::BASE
-                },
-            ))
+                }),
+            )
             // Clear of the scrollbar's track, which lies over the edge of the rows.
             .pr(metrics.space(spacing::BASE))
             .child(self.settings_section(active, !pin_terminal_preview, cx));
@@ -1467,9 +1480,7 @@ impl ShelluneView {
                 }
             }))
             .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
-                if event.keystroke.key == "enter"
-                    && std::mem::take(&mut this.settings_nav.consume_search_enter_release)
-                {
+                if event.keystroke.key == "enter" && this.settings_nav.take_search_enter_release() {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -1505,18 +1516,6 @@ impl ShelluneView {
         {
             true
         }
-    }
-
-    /// The category currently shown in the Settings canvas.
-    #[cfg(test)]
-    pub(super) fn settings_category_in_view(&self) -> Category {
-        self.settings_nav.category
-    }
-
-    /// The id of the active category, for tests.
-    #[cfg(test)]
-    pub fn settings_category_in_view_id(&self) -> &'static str {
-        self.settings_category_in_view().id()
     }
 
     /// Scrolls the active category back to the top.
@@ -1864,8 +1863,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let highlighted = self.settings_nav.highlighted_item;
-        let list_page = self.settings_nav.shows_item(Item::KeysAndPassword)
-            || self.settings_nav.shows_item(Item::HostTrust);
+        let list_page = self.settings_nav.shows_item(Item::HostTrust);
         let mut section = div()
             .flex()
             .flex_col()
@@ -2056,7 +2054,6 @@ impl ShelluneView {
             Item::Monitor => self.settings_monitor_page(cx),
             // The global triggers: a list of their own (R3).
             Item::Triggers => self.triggers_section(super::automation::Scope::Global, cx),
-            Item::KeysAndPassword => self.security_page(cx),
             Item::HostTrust => self.trust_page(cx),
             Item::Lock => self.biometrics_page(cx),
             Item::Sync => self.sync_settings_page(cx),
@@ -6475,19 +6472,6 @@ impl ShelluneView {
         self.settings_select_item(Category::Security, index, cx);
     }
 
-    /// Marks `KeysAndPassword` as the active settings item without forcing a scroll jump,
-    /// used when the user interacts directly with the vault workbench inside Settings.
-    pub(crate) fn settings_note_keys_item(&mut self) {
-        let index = Category::Security
-            .items()
-            .iter()
-            .position(|candidate| *candidate == Item::KeysAndPassword)
-            .unwrap_or(0);
-        self.settings_nav.category = Category::Security;
-        self.settings_nav.set_item(Category::Security, index);
-        self.settings_nav.nav_focus = false;
-    }
-
     /// Opens one category, clearing any open font picker and resetting scroll to top (R13).
     pub(super) fn settings_select_category(&mut self, category: Category, cx: &mut Context<Self>) {
         if category != self.settings_nav.category
@@ -6781,11 +6765,6 @@ impl ShelluneView {
         if event.keystroke.key == "escape" {
             if self.terminal_font_picker.is_open() {
                 self.close_terminal_font_picker(Some(window), cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.settings_nav.shows_item(Item::KeysAndPassword) && self.security_close_detail(cx)
-            {
                 cx.stop_propagation();
                 return;
             }

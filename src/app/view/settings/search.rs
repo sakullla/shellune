@@ -247,6 +247,12 @@ impl ShelluneView {
         self.settings_nav.search = None;
         self.settings_nav.control_focus = None;
         self.terminal_font_picker.close();
+        if item == Item::KeysAndPassword {
+            self.settings_nav.search_target = None;
+            self.open_vault_page(window, cx);
+            self.focus_vault_search(window, cx);
+            return;
+        }
         let category = item.category();
         let index = category
             .items()
@@ -300,7 +306,6 @@ impl ShelluneView {
             None => match item {
                 Item::Shortcuts => self.keys_search.read(cx).focus_handle().clone(),
                 Item::HostTrust => self.settings_trust_field_focus(cx),
-                Item::KeysAndPassword if !self.vault_locked() => self.security_search_focus(cx),
                 Item::Sync => self.settings_sync_url_focus(cx),
                 Item::Theme => control(self, "settings.theme"),
                 Item::Language => control(self, "settings.language"),
@@ -337,7 +342,8 @@ impl ShelluneView {
                     control(self, "settings.keepalive")
                 }
                 Item::Monitor => control(self, "settings.module.monitor"),
-                Item::KeysAndPassword => control(self, "security.locked.unlock"),
+                // Answered above: the vault is not a page of the settings.
+                Item::KeysAndPassword => return,
                 Item::Lock => control(self, "security.lock.biometric"),
                 Item::BellNotice => control(self, "settings.notice.bell"),
                 Item::FinishedNotice => control(self, "settings.notice.finished"),
@@ -568,7 +574,11 @@ impl ShelluneView {
                     view.choose_settings_result(hit, window, cx)
                 }))
                 .child(crate::app::icons::icon(
-                    item.category().icon(),
+                    if item == Item::KeysAndPassword {
+                        Icon::Key
+                    } else {
+                        item.category().icon()
+                    },
                     metrics.icon_size(),
                     theme::swatch(if selected {
                         palette::ACCENT_ON_TINT
@@ -604,13 +614,13 @@ impl ShelluneView {
                                         }))
                                         .child(label),
                                 )
-                                .when(label != item.category().label(locale), |row| {
+                                .when(label != item.place(locale), |row| {
                                     row.child(
                                         div()
                                             .flex_none()
                                             .text_size(metrics.caption_size())
                                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                            .child(item.category().label(locale)),
+                                            .child(item.place(locale)),
                                     )
                                 }),
                         )

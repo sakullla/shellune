@@ -43,12 +43,13 @@ fn open_password<'a>(
 ) -> (Entity<ShelluneView>, &'a mut VisualTestContext) {
     let (view, cx) = vault_window(cx, dir, secrets);
     cx.simulate_resize(size(px(1120.0), px(720.0)));
-    click(cx, "settings.category.security");
+    click(cx, "nav.hosts");
+    click(cx, "hosts.view.vault");
     click(cx, "security.credential.0");
     for selector in ["security.detail.action.0", "security.detail.action.2"] {
         assert_inside_bounds(
             bounds_of(cx, selector),
-            bounds_of(cx, "settings.scroll"),
+            bounds_of(cx, "home.vault"),
             selector,
         );
     }
@@ -132,7 +133,7 @@ async fn vault_lock_dismisses_and_clears_an_in_progress_import_across_windows(
     let secrets = Arc::new(MemorySecrets::new());
     seed_vault(&dir, &secrets);
     let (view, cx) = open_password(cx, &dir, &secrets);
-    click(cx, "security.action.import");
+    pick(cx, "security.new", "security.action.import");
     let area = cx.update(|_, app| {
         view.update(app, |view, cx| {
             view.security_fill_import_for_test(
@@ -171,7 +172,7 @@ fn home_vault<'a>(
     click(cx, "nav.hosts");
     cx.simulate_resize(size(px(1120.0), px(720.0)));
     click(cx, "hosts.view.vault");
-    click(cx, "security.action.generate");
+    pick(cx, "security.new", "security.action.generate");
     cx.simulate_input("Unused deploy key");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -274,7 +275,7 @@ async fn the_vault_is_filtered_and_its_rows_commanded_from_the_keyboard(cx: &mut
         assert!(cx.debug_bounds(closed).is_none(), "{closed}");
     }
 
-    click(cx, "security.action.new-password");
+    pick(cx, "security.new", "security.action.new-password");
     cx.simulate_input("Old router");
     type_into(cx, "security.dialog.secret", "password1");
     click(cx, "security.dialog.submit");
@@ -394,15 +395,9 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
     click(cx, "security.menu.open");
     assert!(cx.debug_bounds("security.detail.key").is_some());
 
-    // On the settings page the same keys belong to the navigation, so the menus must keep
-    // them while they are open.
-    click(cx, "nav.settings");
-    click(cx, "settings.category.security");
+    // An open menu keeps the keys from the page behind it.
     let security = |cx: &mut VisualTestContext| {
-        assert_eq!(
-            cx.update(|_, app| view.read(app).settings_category_in_view_id()),
-            "security"
-        );
+        assert!(cx.debug_bounds("security.page").is_some());
     };
 
     click(cx, "security.credential.0");
@@ -434,12 +429,86 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
     press_key(cx, "escape");
     security(cx);
 
+    the_settings_search_leads_to_the_vault(cx, &view);
     the_vault_keeps_the_keyboard_when_the_control_that_had_it_goes(cx, &view, &dir, &secrets);
 }
 
+/// The settings draw no vault, and their search still finds it: Enter opens its page with
+/// the keyboard in the search, or on the unlock button, which that Enter does not press.
+fn the_settings_search_leads_to_the_vault(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    let search = |cx: &mut VisualTestContext, phrase: &str| {
+        click(cx, "nav.settings");
+        click(cx, "settings.category.security");
+        assert!(cx.debug_bounds("security.page").is_none());
+        for (page, drawn) in [
+            ("keys-and-passwords", false),
+            ("host-trust", true),
+            ("lock", true),
+        ] {
+            let tab = format!("settings.security.nav.{page}");
+            assert_eq!(
+                cx.debug_bounds(Box::leak(tab.into_boxed_str())).is_some(),
+                drawn,
+                "{page}"
+            );
+        }
+        click(cx, "settings.search.open");
+        cx.simulate_input(phrase);
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings.search.result.keys-and-passwords")
+                .is_some(),
+            "{phrase}"
+        );
+    };
+    let release = |cx: &mut VisualTestContext| {
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("a key"),
+        });
+        cx.run_until_parked();
+    };
+    for phrase in ["密钥与密码", "密钥", "密码"] {
+        search(cx, phrase);
+        click(cx, "settings.search.result.keys-and-passwords");
+        assert!(cx.debug_bounds("security.page").is_some(), "{phrase}");
+        assert_eq!(destination_of(view, cx), Destination::Hosts, "{phrase}");
+        assert!(
+            cx.update(|window, app| {
+                view.read(app).security_search_focus(app).is_focused(window)
+            }),
+            "{phrase}"
+        );
+    }
+
+    let authenticator = Arc::new(
+        shellune_storage::ScriptedAuthenticator::new(
+            shellune_storage::BiometricCapability::Biometrics,
+        )
+        .script([Ok(())]),
+    );
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.security_set_authenticator_for_test(authenticator);
+            view.security_enable_lock_for_test(shellune_storage::LockPolicy::UnlockVault, 15, cx);
+        })
+    });
+    cx.run_until_parked();
+    search(cx, "密钥与密码");
+    press_key(cx, "enter");
+    release(cx);
+    assert!(
+        cx.debug_bounds("security.locked").is_some(),
+        "the key that chose the result does not unlock"
+    );
+    assert!(cx.debug_bounds("security.new").is_none());
+    tap(cx, "enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("security.locked").is_none());
+}
+
 /// Every way a focused control of the vault leaves the screen hands the keyboard to the
-/// vault: nothing typed next reaches the shell or walks the settings, and a button never
-/// passes to another record under the finger. Starts and ends on the settings page.
+/// vault: nothing typed next reaches the shell, and a button never passes to another
+/// record under the finger.
 fn the_vault_keeps_the_keyboard_when_the_control_that_had_it_goes(
     cx: &mut VisualTestContext,
     view: &Entity<ShelluneView>,
@@ -471,163 +540,156 @@ fn the_vault_keeps_the_keyboard_when_the_control_that_had_it_goes(
         cx.run_until_parked();
     };
 
-    for settings in [false, true] {
-        let why = if settings { "settings" } else { "home" };
-        if settings {
-            click(cx, "nav.settings");
-            click(cx, "settings.category.security");
-        } else {
-            click(cx, "nav.hosts");
-            click(cx, "hosts.view.vault");
+    let why = "vault";
+    click(cx, "nav.hosts");
+    click(cx, "hosts.view.vault");
+    if cx.debug_bounds("security.detail.close").is_some() {
+        click(cx, "security.detail.close");
+    }
+    let stays = |cx: &mut VisualTestContext, what: &str| {
+        for key in ["down", "up"] {
+            press_key(cx, key);
+            let page = cx.debug_bounds("security.page");
+            assert!(page.is_some(), "{why}: {what}, {key}");
         }
-        if cx.debug_bounds("security.detail.close").is_some() {
-            click(cx, "security.detail.close");
-        }
-        let stays = |cx: &mut VisualTestContext, what: &str| {
-            for key in ["down", "up"] {
-                press_key(cx, key);
-                let page = cx.debug_bounds("security.page");
-                assert!(page.is_some(), "{why}: {what}, {key}");
-            }
-            assert_eq!(sent_bytes(&pane, cx), sent, "{why}: {what}");
-        };
-        let on_a_command = |cx: &mut VisualTestContext| {
-            cx.update(|window, app| {
-                view.update(app, |view, cx| view.security_focus_list(window, cx));
-            });
-            press_key(cx, "home");
-            press_key(cx, "tab");
-            assert!(!list_focused(cx) && !search_focused(cx), "{why}");
-        };
-
-        // Menus, by Escape, from the button, the row and the filter.
-        for menu in ["row", "button", "filter"] {
-            match menu {
-                "row" => right_click(cx, "security.key.0"),
-                "button" => click(cx, "security.key.more.0"),
-                _ => click(cx, "security.filter"),
-            }
-            assert!(cx.debug_bounds("picker.card").is_some(), "{why}: {menu}");
-            press_key(cx, "escape");
-            assert!(cx.debug_bounds("picker.card").is_none(), "{why}: {menu}");
-            stays(cx, menu);
-            assert!(list_focused(cx), "{why}: {menu}");
-        }
-
-        // The filter takes the row: its button is not the next record's.
-        on_a_command(cx);
-        cx.update(|_, app| {
-            view.update(app, |view, cx| {
-                view.security_filter_passwords_for_test(true, cx)
-            })
+        assert_eq!(sent_bytes(&pane, cx), sent, "{why}: {what}");
+    };
+    let on_a_command = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| view.security_focus_list(window, cx));
         });
-        cx.run_until_parked();
-        assert_eq!(records(cx), 1, "{why}");
-        assert!(list_focused(cx), "{why}: filtered");
-        stays(cx, "filtered");
-        // An open menu goes with its row, and the list still answers.
-        right_click(cx, "security.credential.0");
-        cx.update(|_, app| {
-            view.update(app, |view, cx| {
-                view.security_filter_passwords_for_test(false, cx)
-            })
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("picker.card").is_some(),
-            "{why}: still listed"
-        );
+        press_key(cx, "home");
+        press_key(cx, "tab");
+        assert!(!list_focused(cx) && !search_focused(cx), "{why}");
+    };
+
+    // Menus, by Escape, from the button, the row and the filter.
+    for menu in ["row", "button", "filter"] {
+        match menu {
+            "row" => right_click(cx, "security.key.0"),
+            "button" => click(cx, "security.key.more.0"),
+            _ => click(cx, "security.filter"),
+        }
+        assert!(cx.debug_bounds("picker.card").is_some(), "{why}: {menu}");
         press_key(cx, "escape");
+        assert!(cx.debug_bounds("picker.card").is_none(), "{why}: {menu}");
+        stays(cx, menu);
+        assert!(list_focused(cx), "{why}: {menu}");
+    }
 
-        // Read again, with the record there and with it gone.
-        on_a_command(cx);
-        cx.update(|_, app| {
-            view.update(app, |view, _| view.security_hold_open_for_test(true));
-        });
-        reread(cx);
-        redraw(cx);
-        assert_eq!(records(cx), 0, "{why}");
-        stays(cx, "being read");
-        cx.update(|_, app| {
-            view.update(app, |view, cx| view.security_release_open_for_test(cx));
-        });
-        cx.run_until_parked();
-        assert!(list_focused(cx), "{why}: read again");
-        stays(cx, "read again");
-        let full = cx
-            .update(|_, app| view.read(app).security_content_clone_for_test())
-            .expect("an open vault");
-        let key = cx.update(|_, app| view.read(app).security_keys_for_test()[0].0);
-        let mut without = full.clone();
-        without.remove_key(key).expect("the key is removed");
-        for menu in [false, true] {
-            if menu {
-                right_click(cx, "security.key.0");
-            } else {
-                on_a_command(cx);
-            }
-            save_vault(dir, secrets, &without);
-            reread(cx);
-            assert_eq!(records(cx), 1, "{why}");
-            assert!(cx.debug_bounds("picker.card").is_none(), "{why}");
-            assert!(list_focused(cx), "{why}: the record is gone, menu: {menu}");
-            stays(cx, "the record is gone");
-            save_vault(dir, secrets, &full);
-            reread(cx);
-            assert_eq!(records(cx), 2, "{why}");
+    // The filter takes the row: its button is not the next record's.
+    on_a_command(cx);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.security_filter_passwords_for_test(true, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(records(cx), 1, "{why}");
+    assert!(list_focused(cx), "{why}: filtered");
+    stays(cx, "filtered");
+    // An open menu goes with its row, and the list still answers.
+    right_click(cx, "security.credential.0");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.security_filter_passwords_for_test(false, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("picker.card").is_some(),
+        "{why}: still listed"
+    );
+    press_key(cx, "escape");
+
+    // Read again, with the record there and with it gone.
+    on_a_command(cx);
+    cx.update(|_, app| {
+        view.update(app, |view, _| view.security_hold_open_for_test(true));
+    });
+    reread(cx);
+    redraw(cx);
+    assert_eq!(records(cx), 0, "{why}");
+    stays(cx, "being read");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| view.security_release_open_for_test(cx));
+    });
+    cx.run_until_parked();
+    assert!(list_focused(cx), "{why}: read again");
+    stays(cx, "read again");
+    let full = cx
+        .update(|_, app| view.read(app).security_content_clone_for_test())
+        .expect("an open vault");
+    let key = cx.update(|_, app| view.read(app).security_keys_for_test()[0].0);
+    let mut without = full.clone();
+    without.remove_key(key).expect("the key is removed");
+    for menu in [false, true] {
+        if menu {
+            right_click(cx, "security.key.0");
+        } else {
+            on_a_command(cx);
         }
-
-        // Deleted from its own menu, opened from the keyboard.
-        on_a_command(cx);
-        press_key(cx, "shift-tab");
-        press_key(cx, "shift-f10");
-        press_key(cx, "end");
-        tap(cx, "enter");
-        assert!(cx.debug_bounds("security.delete.identity").is_some());
-        click(cx, "security.dialog.submit");
-        cx.run_until_parked();
+        save_vault(dir, secrets, &without);
+        reread(cx);
         assert_eq!(records(cx), 1, "{why}");
-        assert!(list_focused(cx), "{why}: deleted");
-        stays(cx, "deleted");
+        assert!(cx.debug_bounds("picker.card").is_none(), "{why}");
+        assert!(list_focused(cx), "{why}: the record is gone, menu: {menu}");
+        stays(cx, "the record is gone");
         save_vault(dir, secrets, &full);
         reread(cx);
+        assert_eq!(records(cx), 2, "{why}");
+    }
 
-        // Locked under a button and under a menu: the unlock button has the keys, and the
-        // list has them back once it is open.
-        for menu in [false, true] {
-            if menu {
-                right_click(cx, "security.key.0");
-            } else {
-                on_a_command(cx);
-            }
-            let authenticator = Arc::new(
-                shellune_storage::ScriptedAuthenticator::new(
-                    shellune_storage::BiometricCapability::Biometrics,
-                )
-                .script([Ok(())]),
-            );
-            cx.update(|_, app| {
-                view.update(app, |view, cx| {
-                    view.security_set_authenticator_for_test(authenticator);
-                    view.security_enable_lock_for_test(
-                        shellune_storage::LockPolicy::UnlockVault,
-                        15,
-                        cx,
-                    );
-                })
-            });
-            cx.run_until_parked();
-            assert!(cx.debug_bounds("security.locked").is_some(), "{why}");
-            assert_eq!(sent_bytes(&pane, cx), sent, "{why}: locked");
-            tap(cx, "enter");
-            cx.run_until_parked();
-            assert!(
-                cx.debug_bounds("security.locked").is_none(),
-                "{why}: Enter unlocks, menu: {menu}"
-            );
-            assert!(list_focused(cx), "{why}: unlocked, menu: {menu}");
-            stays(cx, "unlocked");
+    // Deleted from its own menu, opened from the keyboard.
+    on_a_command(cx);
+    press_key(cx, "shift-tab");
+    press_key(cx, "shift-f10");
+    press_key(cx, "end");
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("security.delete.identity").is_some());
+    click(cx, "security.dialog.submit");
+    cx.run_until_parked();
+    assert_eq!(records(cx), 1, "{why}");
+    assert!(list_focused(cx), "{why}: deleted");
+    stays(cx, "deleted");
+    save_vault(dir, secrets, &full);
+    reread(cx);
+
+    // Locked under a button and under a menu: the unlock button has the keys, and the
+    // list has them back once it is open.
+    for menu in [false, true] {
+        if menu {
+            right_click(cx, "security.key.0");
+        } else {
+            on_a_command(cx);
         }
+        let authenticator = Arc::new(
+            shellune_storage::ScriptedAuthenticator::new(
+                shellune_storage::BiometricCapability::Biometrics,
+            )
+            .script([Ok(())]),
+        );
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.security_set_authenticator_for_test(authenticator);
+                view.security_enable_lock_for_test(
+                    shellune_storage::LockPolicy::UnlockVault,
+                    15,
+                    cx,
+                );
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("security.locked").is_some(), "{why}");
+        assert_eq!(sent_bytes(&pane, cx), sent, "{why}: locked");
+        tap(cx, "enter");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("security.locked").is_none(),
+            "{why}: Enter unlocks, menu: {menu}"
+        );
+        assert!(list_focused(cx), "{why}: unlocked, menu: {menu}");
+        stays(cx, "unlocked");
     }
 }
 
