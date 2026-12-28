@@ -38,6 +38,8 @@ const DRAWER_EDITOR_MIN_HEIGHT: f32 = 640.0;
 const DRAWER_QUESTION_MIN_HEIGHT: f32 = 400.0;
 /// The same for the forms and questions of the Files page.
 const DRAWER_FILES_FORM_MIN_HEIGHT: f32 = 462.0;
+/// What the terminal keeps while a form of the file view is open under it.
+const DRAWER_FORM_TERMINAL_MIN_HEIGHT: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct BottomDrawerDrag {
@@ -234,7 +236,14 @@ impl ShelluneView {
             }
             _ => 0.0,
         };
-        let room = (available_h - BottomDrawerState::TERMINAL_MIN_HEIGHT).max(0.0);
+        // A form of the file view says what it is about to do. In a short window the
+        // terminal lends it some lines until the form is answered.
+        let terminal = if floor == DRAWER_FILES_FORM_MIN_HEIGHT {
+            DRAWER_FORM_TERMINAL_MIN_HEIGHT
+        } else {
+            BottomDrawerState::TERMINAL_MIN_HEIGHT
+        };
+        let room = (available_h - terminal).max(0.0);
         let logical_h = self
             .bottom_drawer
             .clamped_height(available_h)

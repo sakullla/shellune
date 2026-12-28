@@ -695,8 +695,6 @@ pub struct Strings {
     pub files_delete_confirm: &'static str,
     /// Button that closes a form without sending anything.
     pub files_cancel: &'static str,
-    /// Label introducing the full path a question is about.
-    pub files_target_label: &'static str,
     /// Label introducing the kind of the entry a question is about.
     pub files_kind_label: &'static str,
     /// Said about a directory that is deleted with everything inside it.
@@ -1727,7 +1725,6 @@ pub static ENGLISH: Strings = Strings {
     files_rename_confirm: "Rename",
     files_delete_confirm: "Delete",
     files_cancel: "Cancel",
-    files_target_label: "Target",
     files_kind_label: "Type",
     files_delete_recursive: "This directory and everything inside it are deleted on the server. This cannot be undone.",
     files_delete_file: "This file is deleted on the server. This cannot be undone.",
@@ -2390,7 +2387,6 @@ pub static CHINESE: Strings = Strings {
     files_rename_confirm: "重命名",
     files_delete_confirm: "删除",
     files_cancel: "取消",
-    files_target_label: "目标",
     files_kind_label: "类型",
     files_delete_recursive: "这个目录及其中的全部内容都会在服务器上删除，且无法撤销。",
     files_delete_file: "这个文件会在服务器上删除，且无法撤销。",

@@ -7,7 +7,18 @@ pub(super) use list::RowCommand;
 
 use super::*;
 
+/// How much sooner than an open form the bars above it give up their height.
+const ABOVE_QUESTION_SHRINK: f32 = 1000.0;
+
 impl ShelluneView {
+    /// What a column keeps for an open form: its least height and the margins around it.
+    fn files_question_room(&self) -> gpui::Pixels {
+        let metrics = self.metrics();
+        self.files_question_min_height()
+            + metrics.space(spacing::TIGHT) * 2.0
+            + metrics.space(spacing::SNUG)
+    }
+
     pub(super) fn files_view(
         &self,
         id: SessionId,
@@ -21,11 +32,27 @@ impl ShelluneView {
             || (!wide && window.viewport_size().height <= px(FILES_SHORT_VIEWPORT_HEIGHT));
         let shown = self.files.shown(id).unwrap_or(FileSource::Remote);
 
+        let asking = self
+            .files_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.session() == id);
+
         let mut panes = div()
             .flex()
             .flex_row()
             .flex_1()
-            .min_h_0()
+            .min_h(if asking {
+                if in_drawer {
+                    self.files_question_min_height() + metrics.space(spacing::HALF) * 2.0
+                } else {
+                    // The path stands above the form.
+                    self.files_question_room()
+                        + metrics.hit_target()
+                        + metrics.space(spacing::TIGHT)
+                }
+            } else {
+                px(0.0)
+            })
             .min_w_0()
             .overflow_hidden()
             // A removed selector keeps its last bounds, so the mode has to be a
@@ -60,7 +87,12 @@ impl ShelluneView {
                 .bg(theme::swatch(palette::CHROME))
                 .child(self.files_toolbar_controls(id, tabs, room, cx))
         });
-        let remote_edit_bar = self.files_remote_edit_bar(id, cx);
+        // An open form keeps its room: the bars above it scroll in what it leaves.
+        let remote_edit_bar = self.files_remote_edit_bar(id, cx).map(|bar| {
+            bar.when(asking, |bar| {
+                bar.flex_shrink().min_h_0().overflow_y_scroll()
+            })
+        });
 
         // In the drawer the queue has its own tab. Keep the first file stationary
         // and put a link to the current job below the two directories.
@@ -612,9 +644,10 @@ impl ShelluneView {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .when(listing || showing_search_results || asking, |content| {
+            .when(listing || showing_search_results, |content| {
                 content.min_h_0()
             })
+            .when(asking, |content| content.min_h(self.files_question_room()))
             .gap(metrics.space(if compact {
                 spacing::HAIRLINE
             } else {
@@ -630,9 +663,24 @@ impl ShelluneView {
                 spacing::HAIRLINE
             } else {
                 spacing::SNUG
-            }))
-            .children(self.file_bookmarks_popover(id, source, cx))
-            .children(active_search.map(|search| self.remote_search_inline_bar(id, search, cx)));
+            }));
+        let bookmarks = self.file_bookmarks_popover(id, source, cx);
+        let search_bar = active_search.map(|search| self.remote_search_inline_bar(id, search, cx));
+        if asking && (bookmarks.is_some() || search_bar.is_some()) {
+            // Both give way to the form, long before it does.
+            let mut above = div()
+                .id(files_element_id(source, "above_question"))
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .overflow_y_scroll()
+                .children(bookmarks)
+                .children(search_bar);
+            above.style().flex_shrink = Some(ABOVE_QUESTION_SHRINK);
+            content = content.child(above);
+        } else {
+            content = content.children(bookmarks).children(search_bar);
+        }
         let show_batch = listing
             && !asking
             && !changing
@@ -661,7 +709,19 @@ impl ShelluneView {
                     ),
             );
         }
-        content = content.child(body);
+        content = content.child(if asking {
+            // The listing has what the form leaves.
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        });
         if show_batch {
             content = content.child(self.files_selection_bar(id, source, cx));
         }
@@ -673,7 +733,9 @@ impl ShelluneView {
                 self.files_list_scroll(source),
             ));
         }
-        if let Some(report) = self.files_report(id, source) {
+        // The report of the last change stands aside while a form is open, and is back
+        // when the form is cancelled.
+        if !asking && let Some(report) = self.files_report(id, source) {
             content = content.child(report);
         }
         let drop_overlay = (source == FileSource::Remote).then(|| {

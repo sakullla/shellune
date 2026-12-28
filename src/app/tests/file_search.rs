@@ -181,7 +181,7 @@ fn every_file_form_keeps_its_answers_in_view(
             "marked",
             "files.menu.delete",
             heading,
-            "files.question.note",
+            "files.question.items",
         ),
     ];
     for drawer in [false, true] {
@@ -233,6 +233,8 @@ fn every_file_form_keeps_its_answers_in_view(
                         );
                         let answers = |cx: &mut VisualTestContext| {
                             let panel = bounds_of(cx, "files.panel");
+                            let window = cx.update(|window, _| window.viewport_size());
+                            assert_fits_inside(panel, window, &format!("{what}: the column"));
                             for button in ["files.question.cancel", "files.question.confirm"] {
                                 let at = bounds_of(cx, button);
                                 assert_inside_bounds(at, panel, &format!("{what}: {button}"));
@@ -312,6 +314,386 @@ fn every_file_form_keeps_its_answers_in_view(
             redraw(cx);
         }
     }
+    let pick_dock = |cx: &mut VisualTestContext| {
+        settle(
+            cx,
+            design_window(),
+            Locale::English,
+            UiDensity::Auto,
+            Zoom::Regular,
+        );
+        pick(cx, "files.more", "files.menu.dock");
+        redraw(cx);
+    };
+    pick_dock(cx);
+    let local = FileAnswers::accepting();
+    let channel = local.clone();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.attach_local_files_for_test(id, Box::new(channel), cx);
+            view.files_list_at_for_test(id, FileSource::Local, folder, cx);
+        })
+    });
+    local.reply(requested(&local, folder), folder, &LONG_NAMES);
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.files_list_at_for_test(id, FileSource::Remote, folder, cx)
+        })
+    });
+    remote.reply(requested(remote, folder), folder, &LONG_NAMES);
+    pump_files(cx, view);
+    for drawer in [false, true] {
+        if drawer {
+            pick_dock(cx);
+        }
+        for (source, answers) in [(FileSource::Local, &local), (FileSource::Remote, remote)] {
+            for steps in [4, 13] {
+                let what = format!("{source:?}, drawer {drawer}, {steps} steps");
+                a_form_is_read_in_full_after_a_failed_change(
+                    cx, view, source, answers, folder, steps, &what,
+                );
+            }
+        }
+    }
+    pick_dock(cx);
+    a_form_keeps_its_room_beside_everything_else(cx, view, id, remote, folder);
+}
+
+const LONG_NAMES: [(&str, shellune_core::FileKind); 6] = [
+    (
+        "shellune-2026-12-candidate-builds-for-every-platform",
+        Directory,
+    ),
+    ("shellune-2026-12-candidate-linux-x86_64.tar.gz", File),
+    ("shellune-2026-12-candidate-macos-universal.dmg", File),
+    ("shellune-2026-12-candidate-windows-arm64.msi", File),
+    ("shellune-2026-12-candidate-windows-x86_64.msi", File),
+    ("shellune-2026-12-release-notes.md", File),
+];
+
+/// The selector of one part of a column of the file view.
+fn part(source: FileSource, name: &str) -> String {
+    match source {
+        FileSource::Local => format!("files.local.{name}"),
+        FileSource::Remote => format!("files.{name}"),
+    }
+}
+
+/// Both answers are inside the column, and the rows above them have room.
+fn the_form_has_room(cx: &mut VisualTestContext, source: FileSource, what: &str) {
+    let panel = bounds_of(cx, &part(source, "panel"));
+    let rows = bounds_of(cx, "files.question.rows");
+    let window = cx.update(|window, _| window.viewport_size());
+    assert_fits_inside(panel, window, &format!("{what}: the column"));
+    assert!(rows.size.height >= px(64.0), "{what}: {rows:?}");
+    assert_inside_bounds(rows, panel, &format!("{what}: the rows"));
+    for button in ["files.question.cancel", "files.question.confirm"] {
+        let at = bounds_of(cx, button);
+        assert_inside_bounds(at, panel, &format!("{what}: {button}"));
+        assert!(rows.bottom() <= at.top() + px(0.5), "{what}: {button}");
+    }
+}
+
+/// A change the other side refused leaves a report. It stands aside for the next form,
+/// which shows what it deletes without a turn of the wheel, and it is back afterwards.
+fn a_form_is_read_in_full_after_a_failed_change(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    source: FileSource,
+    answers: &FileAnswers,
+    folder: &str,
+    steps: usize,
+    what: &str,
+) {
+    use crate::app::theme::{UiDensity, Zoom};
+    let settle = |cx: &mut VisualTestContext, window, locale, density, zoom| {
+        cx.simulate_resize(window);
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_locale(locale);
+                view.set_ui_density_for_test(density, cx);
+                view.set_zoom_for_test(zoom, cx);
+            })
+        });
+        redraw(cx);
+        redraw(cx);
+    };
+    let plain = |cx: &mut VisualTestContext| {
+        settle(
+            cx,
+            design_window(),
+            Locale::English,
+            UiDensity::Auto,
+            Zoom::Regular,
+        );
+    };
+    let row = part(source, "row.0");
+    // The smallest window has one column, which has to be this one.
+    settle(
+        cx,
+        size(px(720.0), px(480.0)),
+        Locale::English,
+        UiDensity::Auto,
+        Zoom::Regular,
+    );
+    if cx.debug_bounds(&part(source, "panel")).is_none() {
+        click(
+            cx,
+            match source {
+                FileSource::Local => "files.show.local",
+                FileSource::Remote => "files.show.remote",
+            },
+        );
+        redraw(cx);
+    }
+    plain(cx);
+    let ask = |cx: &mut VisualTestContext, command: &str| {
+        right_click(cx, &row);
+        redraw(cx);
+        click(cx, command);
+        redraw(cx);
+    };
+    ask(cx, "files.menu.delete");
+    click(cx, "files.question.confirm");
+    let Some(BrowseRequest::Delete {
+        request,
+        path,
+        kind,
+    }) = answers.requests().last().cloned()
+    else {
+        panic!("{what}: nothing was deleted");
+    };
+    let refused = (0..steps)
+        .map(|step| {
+            let path = format!("{path}/locked-{step}.bin");
+            let failure = BrowseFailure::PermissionDenied { path: path.clone() };
+            shellune_core::MutationStep::failed(path, Some(File), failure)
+        })
+        .collect();
+    let action = shellune_core::MutationAction::Delete { path, kind };
+    answers.changed(
+        request,
+        shellune_core::MutationOutcome::new(action, refused),
+    );
+    pump_files(cx, view);
+    answers.reply(requested(answers, folder), folder, &LONG_NAMES);
+    pump_files(cx, view);
+    redraw(cx);
+    let last_step = part(source, &format!("report.step.{}", steps.min(12) - 1));
+    assert!(cx.debug_bounds(&last_step).is_some(), "{what}: no report");
+
+    for (command, marked) in [
+        ("files.menu.delete", false),
+        ("files.menu.delete", true),
+        ("files.menu.rename", false),
+    ] {
+        plain(cx);
+        if marked {
+            // Five of the six: the report leaves few rows of the listing in view.
+            click(cx, &part(source, "mark.all"));
+            click(cx, &part(source, "mark.1"));
+            redraw(cx);
+        }
+        ask(cx, command);
+        let deleting = command == "files.menu.delete";
+        for window in [size(px(720.0), px(480.0)), design_window()] {
+            for locale in [Locale::English, Locale::Chinese] {
+                for density in [
+                    UiDensity::Compact,
+                    UiDensity::Regular,
+                    UiDensity::Comfortable,
+                ] {
+                    for zoom in Zoom::ALL {
+                        settle(cx, window, locale, density, zoom);
+                        let what = format!(
+                            "{what}, {command} marked {marked}, {window:?} {locale:?} {density:?} {zoom:?}"
+                        );
+                        the_form_has_room(cx, source, &what);
+                        let rows = bounds_of(cx, "files.question.rows");
+                        let mut read = vec!["files.question.heading", "files.question.target"];
+                        if deleting {
+                            read.push("files.question.note");
+                        }
+                        for words in read {
+                            let at = bounds_of(cx, words);
+                            assert_inside_bounds(at, rows, &format!("{what}: {words}"));
+                        }
+                        if marked {
+                            let note = bounds_of(cx, "files.question.note");
+                            let list = bounds_of(cx, "files.question.items");
+                            assert!(note.bottom() <= list.top() + px(0.5), "{what}: the order");
+                            let first = bounds_of(cx, "files.question.item.0");
+                            assert_inside_bounds(first, list, &format!("{what}: an entry"));
+                            assert_inside_bounds(list, rows, &format!("{what}: the entries"));
+                        }
+                        assert!(
+                            cx.debug_bounds(&part(source, "report")).is_none(),
+                            "{what}: the report"
+                        );
+                    }
+                }
+            }
+        }
+        plain(cx);
+        click(cx, "files.question.cancel");
+        redraw(cx);
+        assert!(
+            cx.debug_bounds(&last_step).is_some(),
+            "{what}: the report is lost"
+        );
+        if marked {
+            press_key(cx, "escape");
+            redraw(cx);
+        }
+    }
+}
+
+/// A file edited elsewhere, running transfers, the bookmarks and a search each take their
+/// own height above the listing. With any of them, and with all, a form keeps its room.
+fn a_form_keeps_its_room_beside_everything_else(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    remote: &FileAnswers,
+    folder: &str,
+) {
+    use crate::app::theme::{UiDensity, Zoom};
+    use shellune_ssh::{FileOpRequest, FileOpResponse, RemoteFileMeta};
+    let settle = |cx: &mut VisualTestContext, window, density, zoom| {
+        cx.simulate_resize(window);
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.set_ui_density_for_test(density, cx);
+                view.set_zoom_for_test(zoom, cx);
+            })
+        });
+        redraw(cx);
+        redraw(cx);
+    };
+    let ask_everywhere = |cx: &mut VisualTestContext, beside: &str, shown: &[&str]| {
+        for drawer in [false, true] {
+            settle(cx, design_window(), UiDensity::Auto, Zoom::Regular);
+            if drawer {
+                pick(cx, "files.more", "files.menu.dock");
+                redraw(cx);
+            }
+            if !drawer {
+                for selector in shown {
+                    assert!(cx.debug_bounds(selector).is_some(), "{beside}: {selector}");
+                }
+            }
+            click(cx, "files.upload");
+            redraw(cx);
+            for density in [
+                UiDensity::Compact,
+                UiDensity::Regular,
+                UiDensity::Comfortable,
+            ] {
+                for zoom in Zoom::ALL {
+                    settle(cx, size(px(720.0), px(480.0)), density, zoom);
+                    let what = format!("{beside}, drawer {drawer}, {density:?} {zoom:?}");
+                    the_form_has_room(cx, FileSource::Remote, &what);
+                }
+            }
+            settle(cx, design_window(), UiDensity::Auto, Zoom::Regular);
+            click(cx, "files.question.cancel");
+            redraw(cx);
+            if drawer {
+                pick(cx, "files.more", "files.menu.dock");
+                redraw(cx);
+            }
+        }
+    };
+
+    pick(cx, "files.more", "files.menu.bookmarks");
+    redraw(cx);
+    ask_everywhere(cx, "bookmarks", &["bookmarks.popover"]);
+    click(cx, "bookmarks.close");
+    pick(cx, "files.more", "files.menu.search");
+    redraw(cx);
+    ask_everywhere(cx, "search", &["files.search.panel"]);
+    click(cx, "files.search.back");
+    redraw(cx);
+
+    // The edited file has changed on the server as well: the bar says so at length.
+    let edited = "shellune-2026-12-release-notes.md";
+    let edited_path = format!("{folder}/{edited}");
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.files_open_remote_external_edit(id, edited, cx)
+        })
+    });
+    let Some(FileOpRequest::DownloadToTemp {
+        request,
+        local_temp_path,
+        ..
+    }) = remote.op_requests().last().cloned()
+    else {
+        panic!("the file was not fetched");
+    };
+    let meta = |size| RemoteFileMeta {
+        size,
+        modified_unix: Some(1_700_000_000 + size),
+        permissions: Some(0o644),
+    };
+    std::fs::write(&local_temp_path, b"notes").expect("a temporary file");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request,
+        remote_path: edited_path.clone(),
+        local_temp_path,
+        meta: meta(5),
+    });
+    pump_files(cx, view);
+    redraw(cx);
+    ask_everywhere(cx, "an edited file", &["files.edit.bar"]);
+    click(cx, "files.edit.upload");
+    let Some(FileOpRequest::UploadFromTemp { request, .. }) = remote.op_requests().last().cloned()
+    else {
+        panic!("the file was not sent back");
+    };
+    remote.reply_op(FileOpResponse::Conflict {
+        request,
+        remote_path: edited_path,
+        expected: meta(5),
+        actual: meta(9),
+    });
+    pump_files(cx, view);
+    redraw(cx);
+    ask_everywhere(
+        cx,
+        "an edit in conflict",
+        &["files.edit.bar", "files.edit.conflict"],
+    );
+
+    let transfers = TransferAnswers::accepting();
+    let channel = transfers.clone();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.attach_transfers_for_test(id, Box::new(channel), cx)
+        })
+    });
+    for index in 0..6 {
+        click(cx, "files.upload");
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.files_question_set_text_for_test(&format!("C:/work/{index}.bin"));
+                view.submit_files_change_for_test(cx);
+            })
+        });
+        redraw(cx);
+    }
+    assert_eq!(transfers.starts().len(), 6);
+    pick(cx, "files.more", "files.menu.bookmarks");
+    redraw(cx);
+    ask_everywhere(
+        cx,
+        "all of them",
+        &[
+            "files.edit.conflict",
+            "files.transfers",
+            "bookmarks.popover",
+        ],
+    );
 }
 
 #[gpui::test]

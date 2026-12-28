@@ -28332,6 +28332,18 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Puts a scripted channel behind this computer's column of one session, for a test.
+    #[cfg(test)]
+    pub(crate) fn attach_local_files_for_test(
+        &mut self,
+        id: SessionId,
+        channel: Box<dyn BrowseChannel>,
+        cx: &mut Context<Self>,
+    ) {
+        self.files.attach_local_for_test(id, channel);
+        cx.notify();
+    }
+
     /// Attaches a scripted transfer channel to one session, for a test.
     ///
     /// The window creates the real one when a connection becomes live; a test that

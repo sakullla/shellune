@@ -3,12 +3,35 @@
 //!
 //! The two buttons stay under the rows. Where the form does not fit in its column, the
 //! rows scroll and the buttons keep their place, so an answer is never out of reach.
+//! What stands around the form gives way before the rows do, and the rows never go below
+//! [`ShelluneView::files_question_min_height`].
 use super::*;
 
 type QuestionRows = Vec<(Vec<FilesStop>, Div)>;
 const DELETE_VISIBLE_ROWS: usize = 4;
+/// The entries that stay in view where the form has little room.
+const DELETE_LEAST_ROWS: usize = 1;
+/// What a form keeps for its rows whatever else is on screen, before zoom.
+const QUESTION_ROWS_MIN_HEIGHT: f32 = 72.0;
+/// The two hairlines around a form.
+const QUESTION_EDGES: f32 = 2.0;
 
 impl ShelluneView {
+    /// The least height of what a form says above its buttons.
+    fn files_question_rows_min_height(&self) -> gpui::Pixels {
+        self.metrics().scale(QUESTION_ROWS_MIN_HEIGHT)
+    }
+
+    /// The least height of an open form: some of its rows, and both of its buttons.
+    pub(super) fn files_question_min_height(&self) -> gpui::Pixels {
+        let metrics = self.metrics();
+        self.files_question_rows_min_height()
+            + metrics.control_height()
+            + metrics.space(spacing::TIGHT)
+            + metrics.space(spacing::SNUG) * 2.0
+            + px(QUESTION_EDGES)
+    }
+
     pub(super) fn files_question(
         &self,
         id: SessionId,
@@ -45,6 +68,7 @@ impl ShelluneView {
         let mut rows = vec![(
             Vec::new(),
             components::form_heading(heading, metrics)
+                .flex_none()
                 .debug_selector(|| "files.question.heading".to_owned()),
         )];
         match dialog {
@@ -87,6 +111,7 @@ impl ShelluneView {
                     rows.push((
                         Vec::new(),
                         div()
+                            .flex_none()
                             .font_family(terminal::monospace_family())
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -104,6 +129,7 @@ impl ShelluneView {
             rows.push((
                 Vec::new(),
                 div()
+                    .flex_none()
                     .whitespace_normal()
                     .text_size(metrics.label_size())
                     .text_color(Tone::Danger.text())
@@ -146,37 +172,14 @@ impl ShelluneView {
             );
         let stored = self.files_rows.clone();
         let (stops, children): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        let rows = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .gap(metrics.space(spacing::TIGHT))
-            .children(children)
-            .on_children_prepainted(move |bounds, window, _cx| {
-                let offset = window.element_offset();
-                let mut rows = stored.borrow_mut();
-                rows.retain(|(at, _, _)| *at != source);
-                for (row, stops) in bounds.iter().zip(&stops) {
-                    for stop in stops {
-                        rows.push((
-                            source,
-                            *stop,
-                            gpui::Bounds {
-                                origin: row.origin - offset,
-                                size: row.size,
-                            },
-                        ));
-                    }
-                }
-            });
         let scroll = &self.files_question_scroll;
+        let measured = scroll.clone();
         // The form takes no more height than its column has, and what it lacks is taken
-        // from the rows alone.
+        // from the rows alone: from a list of entries first, then by scrolling them all.
         Some(
             components::inline_form(tone, metrics)
                 .flex_shrink()
-                .min_h_0()
+                .min_h(self.files_question_min_height())
                 .debug_selector(|| "files.question".to_owned())
                 .child(
                     div()
@@ -184,10 +187,31 @@ impl ShelluneView {
                         .flex()
                         .flex_col()
                         .flex_shrink()
-                        .min_h_0()
+                        .min_h(self.files_question_rows_min_height())
                         // As wide as the form with its padding, so the scrollbar stands
                         // beside the rows and a field's glow is not cut.
                         .mx(-metrics.space(spacing::SNUG))
+                        // The box that scrolls has just measured its rows.
+                        .on_children_prepainted(move |_, window, _cx| {
+                            let offset = window.element_offset();
+                            let mut rows = stored.borrow_mut();
+                            rows.retain(|(at, _, _)| *at != source);
+                            for (index, stops) in stops.iter().enumerate() {
+                                let Some(row) = measured.bounds_for_item(index) else {
+                                    continue;
+                                };
+                                for stop in stops {
+                                    rows.push((
+                                        source,
+                                        *stop,
+                                        gpui::Bounds {
+                                            origin: row.origin - offset,
+                                            size: row.size,
+                                        },
+                                    ));
+                                }
+                            }
+                        })
                         .child(
                             div()
                                 .id("files.question.rows")
@@ -196,10 +220,11 @@ impl ShelluneView {
                                 .flex_col()
                                 .flex_shrink()
                                 .min_h_0()
+                                .gap(metrics.space(spacing::TIGHT))
                                 .px(metrics.space(spacing::SNUG))
                                 .overflow_y_scroll()
                                 .track_scroll(scroll)
-                                .child(rows),
+                                .children(children),
                         )
                         .child(crate::app::scrollbar::bar(
                             "files.question.scrollbar",
@@ -364,6 +389,7 @@ impl ShelluneView {
             stops,
             div()
                 .flex()
+                .flex_none()
                 .min_w_0()
                 .items_center()
                 .justify_between()
@@ -374,6 +400,7 @@ impl ShelluneView {
             rows.push((
                 Vec::new(),
                 div()
+                    .flex_none()
                     .whitespace_normal()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
@@ -416,32 +443,37 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = self.strings();
         let source = dialog.source();
-        let note = if let [only] = entries.as_ref() {
+        let warning = |text: String| {
+            div()
+                .flex_none()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(Tone::Danger.text())
+                .debug_selector(|| "files.question.note".to_owned())
+                .child(SharedString::from(text))
+        };
+        if let [only] = entries.as_ref() {
             let path = display_path(source, &join_path(directory, &only.name));
+            // The heading says what kind of entry goes, which leaves its row to the path.
+            if let Some((stops, heading)) = rows.pop() {
+                let kind = div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .debug_selector(|| "files.question.kind".to_owned())
+                    .child(SharedString::from(format!(
+                        "{} · {}",
+                        strings.files_kind_label,
+                        kind_label(only.kind, strings)
+                    )));
+                rows.push((stops, heading.child(kind)));
+            }
             // A destructive action always shows the full target, including
-            // its final component. Keep the path separate from the type.
+            // its final component.
             rows.push((
                 Vec::new(),
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(components::form_label(strings.files_target_label, metrics))
-                    .child(
-                        div()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "files.question.kind".to_owned())
-                            .child(SharedString::from(format!(
-                                "{} · {}",
-                                strings.files_kind_label,
-                                kind_label(only.kind, strings)
-                            ))),
-                    ),
-            ));
-            rows.push((
-                Vec::new(),
-                div()
+                    .flex_none()
                     .whitespace_normal()
                     .font_family(terminal::monospace_family())
                     .text_size(metrics.label_size())
@@ -449,13 +481,13 @@ impl ShelluneView {
                     .debug_selector(|| "files.question.target".to_owned())
                     .child(SharedString::from(path)),
             ));
-            match (source, only.is_folder()) {
+            let note = match (source, only.is_folder()) {
                 (FileSource::Local, true) => strings.files_delete_recursive_local,
                 (FileSource::Local, false) => strings.files_delete_file_local,
                 (FileSource::Remote, true) => strings.files_delete_recursive,
                 (FileSource::Remote, false) => strings.files_delete_file,
-            }
-            .to_owned()
+            };
+            rows.push((Vec::new(), warning(note.to_owned())));
         } else {
             let count = entries.len();
             let folders = dialog.target_folders();
@@ -467,6 +499,7 @@ impl ShelluneView {
             rows.push((
                 Vec::new(),
                 div()
+                    .flex_none()
                     .whitespace_normal()
                     .text_size(metrics.label_size())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -476,6 +509,16 @@ impl ShelluneView {
                         display_path(source, directory)
                     ))),
             ));
+            // What goes with the entries is said before them: a long list scrolls, and
+            // the consequence stays in view.
+            let note = copy::fill(
+                strings.files_delete_many_note,
+                &[
+                    ("files", &files.to_string()),
+                    ("folders", &folders.to_string()),
+                ],
+            );
+            rows.push((Vec::new(), warning(note)));
             let items = entries.clone();
             let directory = directory.to_owned();
             let height = metrics.compact_control_height();
@@ -494,6 +537,8 @@ impl ShelluneView {
                                 .h(height)
                                 .w_full()
                                 .min_w_0()
+                                // Beside the scrollbar, not under it.
+                                .pr(metrics.space(spacing::SNUG))
                                 .gap(metrics.space(spacing::TIGHT))
                                 .text_size(metrics.label_size())
                                 .debug_selector(move || format!("files.question.item.{index}"))
@@ -528,31 +573,26 @@ impl ShelluneView {
                         .collect()
                 }),
             )
-            .h(height * count.min(DELETE_VISIBLE_ROWS))
+            .flex_1()
+            .min_h_0()
             .track_scroll(scroll.clone())
             .debug_selector(|| "files.question.items".to_owned());
             rows.push((
                 Vec::new(),
-                div().relative().flex_none().w_full().child(list).child(
-                    crate::app::scrollbar::for_list("files.question.items.scrollbar", scroll),
-                ),
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink()
+                    .w_full()
+                    .h(height * count.min(DELETE_VISIBLE_ROWS))
+                    .min_h(height * DELETE_LEAST_ROWS)
+                    .child(list)
+                    .child(crate::app::scrollbar::for_list(
+                        "files.question.items.scrollbar",
+                        scroll,
+                    )),
             ));
-            copy::fill(
-                strings.files_delete_many_note,
-                &[
-                    ("files", &files.to_string()),
-                    ("folders", &folders.to_string()),
-                ],
-            )
-        };
-        rows.push((
-            Vec::new(),
-            div()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(Tone::Danger.text())
-                .debug_selector(|| "files.question.note".to_owned())
-                .child(SharedString::from(note)),
-        ));
+        }
     }
 }
