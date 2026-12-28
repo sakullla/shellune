@@ -107,6 +107,17 @@ fn bounds_of(cx: &mut VisualTestContext, selector: &str) -> gpui::Bounds<Pixels>
         .unwrap_or_else(|| panic!("{selector} was never rendered"))
 }
 
+/// Where the title of a full page stands: from the left of its head, and in the window
+/// from the top, so that a wider sidebar does not count.
+fn title_in_page(cx: &mut VisualTestContext) -> gpui::Point<Pixels> {
+    redraw(cx);
+    let title = bounds_of(cx, "header.title");
+    point(
+        title.left() - bounds_of(cx, "page.header").left(),
+        title.top(),
+    )
+}
+
 fn destination_of(view: &Entity<ShelluneView>, cx: &mut VisualTestContext) -> Destination {
     cx.update(|_window, app| view.read(app).workspace().destination())
 }

@@ -641,6 +641,21 @@ pub fn pulsing_status_dot(
         .child(dot)
 }
 
+/// A state told by its mark and its word alone, with no box around them: what a row or a
+/// line of a page says of itself (R5). [`chip`] is for a state that stands on its own.
+pub fn status_words(label: impl Into<SharedString>, tone: Tone, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.space(spacing::NARROW))
+        .whitespace_nowrap()
+        .text_size(metrics.caption_size())
+        .text_color(tone.text())
+        .child(status_dot(tone, metrics))
+        .child(line_text(label))
+}
+
 /// A compact label that carries a state's word, mark and tone.
 ///
 /// It is a hairline block, not a pill: the mark's shape and the word carry the state,

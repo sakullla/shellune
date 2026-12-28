@@ -2060,8 +2060,18 @@ impl ShelluneView {
             self.viewport_width
                 - self.workbench_left_inline_width()
                 - metrics.space(super::SESSION_SHEET_GUTTER)
+                - monitor_page_inset(metrics) * 2.0
         } else {
             self.right_dock_tool_width(DockTool::Monitor)
+        }
+    }
+
+    /// What the monitor stands on: the page in full screen, the panel beside a terminal.
+    fn monitor_floor(&self) -> theme::Token {
+        if self.workspace.destination() == Destination::Monitor {
+            super::PAGE_FLOOR
+        } else {
+            palette::SURFACE
         }
     }
 
@@ -2323,7 +2333,7 @@ impl ShelluneView {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(theme::swatch(palette::SURFACE))
+            .bg(theme::swatch(self.monitor_floor()))
             .when(fullscreen, |panel| panel.rounded(px(radius::XLARGE)))
             .track_focus(self.destination_focus(Destination::Monitor))
             .capture_key_down(cx.listener(Self::monitor_tab_key))
@@ -2345,7 +2355,10 @@ impl ShelluneView {
                 .child(
                     div()
                         .flex_1()
-                        .p(metrics.scale(spacing::SNUG))
+                        .p(metrics.space(spacing::SNUG))
+                        .when(fullscreen, |hint| {
+                            hint.px(metrics.space(components::PAGE_MARGIN))
+                        })
                         .whitespace_normal()
                         .text_size(metrics.label_size())
                         .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -2382,10 +2395,20 @@ impl ShelluneView {
                 .into_any_element(),
         };
 
-        let mut panel = panel.child(header);
+        let panel = panel.child(header);
+        // What is under the header keeps the panel's own margins; the page's are wider.
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(fullscreen, |content| {
+                content.px(monitor_page_inset(metrics))
+            });
         if let Some(state) = self.monitor.get(session_id) {
             if state.open_dropdown == Some(MonitorDropdown::Interval) {
-                panel = panel.child(self.monitor_timing_menu(session_id, state, metrics, cx));
+                content = content.child(self.monitor_timing_menu(session_id, state, metrics, cx));
             }
             // Without a sample the tab itself says why it is empty.
             if connected
@@ -2393,31 +2416,33 @@ impl ShelluneView {
                 && state.last_error.is_none()
                 && state.sampled_at_ms(active_tab).is_some()
             {
-                panel = panel.child(self.monitor_paused_note(metrics, cx));
+                content = content.child(self.monitor_paused_note(metrics, cx));
             }
         }
         if let Some(confirm) = pending_confirm {
-            panel =
-                panel.child(self.monitor_confirm_bar(session_id, &confirm, connected, metrics, cx));
+            content = content
+                .child(self.monitor_confirm_bar(session_id, &confirm, connected, metrics, cx));
         }
         if !connected {
-            panel = panel.child(
+            content = content.child(
                 div()
                     .flex_none()
-                    .px(metrics.scale(spacing::SNUG))
-                    .pt(metrics.scale(spacing::SNUG))
+                    .px(metrics.space(spacing::SNUG))
+                    .pt(metrics.space(spacing::SNUG))
                     .child(self.monitor_disconnected_card(session_id, metrics, cx)),
             );
         }
         panel
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(body),
+                content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(body),
+                ),
             )
             .children(self.monitor_row_popover(session_id, connected, cx))
     }
@@ -3811,6 +3836,12 @@ fn monitor_placeholders(rows: usize, metrics: Metrics) -> Div {
         );
     }
     column
+}
+
+/// How much further in the content of the full screen starts than that of the panel, so
+/// that its words stand under the page's title (R7).
+fn monitor_page_inset(metrics: Metrics) -> Pixels {
+    metrics.space(components::PAGE_MARGIN - spacing::SNUG)
 }
 
 fn monitor_state_label(label: impl Into<SharedString>, tone: Tone, metrics: Metrics) -> Div {

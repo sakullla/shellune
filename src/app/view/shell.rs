@@ -4099,6 +4099,8 @@ pub(crate) enum PickerKind {
     NotesFormatMore,
     /// The notes list bulk import/export actions menu (R5).
     NotesBulkActions,
+    /// The "⋯" of the batch page.
+    BatchMore,
     /// What can be added to the vault.
     VaultNew,
     /// The vault's filter.
@@ -4138,7 +4140,11 @@ impl PickerKind {
     pub(crate) fn is_command_menu(self) -> bool {
         matches!(
             self,
-            Self::AiMore | Self::NotesDetailMore(_) | Self::MonitorRow | Self::Drawer(..)
+            Self::AiMore
+                | Self::NotesDetailMore(_)
+                | Self::MonitorRow
+                | Self::BatchMore
+                | Self::Drawer(..)
         )
     }
 

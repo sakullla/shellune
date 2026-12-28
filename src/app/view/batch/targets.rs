@@ -138,6 +138,10 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let count = self.batch.target_count();
+        let selected_words = copy::fill_count(
+            self.batch_label("{count} selected", "已选 {count} 台"),
+            count,
+        );
         let retry = self.batch.is_retry();
         let compact = !wide && !self.batch_targets_expanded;
         if compact && !retry {
@@ -149,7 +153,7 @@ impl ShelluneView {
                 .debug_selector(|| "batch.targets".into())
                 .child(components::section_label(ux.batch_targets_section, metrics))
                 .child(
-                    components::badge(count, Tone::Accent, metrics)
+                    components::form_hint(selected_words, metrics)
                         .debug_selector(|| "batch.targets.count".into()),
                 )
                 .child(components::form_hint(self.batch.scope().label(ux), metrics))
@@ -165,6 +169,7 @@ impl ShelluneView {
             || (retry && self.root_focus.is_focused(window));
         let hidden = count.saturating_sub(visible.iter().filter(|(_, checked)| *checked).count());
         let only = self.batch.selected_only();
+        let searching = !search.text().trim().is_empty();
         let mut column = div()
             .flex()
             .flex_col()
@@ -183,12 +188,7 @@ impl ShelluneView {
                             .gap(metrics.space(spacing::TIGHT))
                             .child(components::section_label(ux.batch_targets_section, metrics))
                             .child(
-                                components::badge(count, Tone::Accent, metrics)
-                                    .id("batch.targets.badge")
-                                    .tooltip(components::tooltip(copy::fill(
-                                        ux.batch_targets_count,
-                                        &[("count", &count.to_string())],
-                                    )))
+                                components::form_hint(selected_words, metrics)
                                     .debug_selector(|| "batch.targets.count".into()),
                             ),
                     )
@@ -200,9 +200,8 @@ impl ShelluneView {
         if !retry {
             let mut scopes = components::segmented(metrics).flex_wrap();
             for scope in SelectionScope::ALL {
-                let label = format!("{}  {}", scope.label(ux), self.batch.scope_count(scope));
                 scopes = scopes.child(
-                    components::segment(label, self.batch.scope() == scope, metrics)
+                    components::segment(scope.label(ux), self.batch.scope() == scope, metrics)
                         .id(scope.debug_selector())
                         .tooltip(components::tooltip(ux.batch_scope_label))
                         .debug_selector(move || format!("batch.scope.{}", scope.debug_selector()))
@@ -216,10 +215,14 @@ impl ShelluneView {
         let matches = visible.len();
         let can_add = visible.iter().any(|(_, selected)| !selected);
         let toggle = components::compact_button(
-            format!(
-                "{}  {matches}",
-                self.batch_label("Select matches", "选择匹配项")
-            ),
+            if !searching {
+                self.batch_label("Select matches", "选择匹配项").to_owned()
+            } else {
+                format!(
+                    "{}  {matches}",
+                    self.batch_label("Select matches", "选择匹配项")
+                )
+            },
             Variant::Ghost,
             metrics,
         )
@@ -379,11 +382,11 @@ impl ShelluneView {
                                         ),
                                 )
                                 .children(reason.map(|label| {
-                                    components::chip_within(
-                                        label,
-                                        if missing { Tone::Warning } else { Tone::Accent },
-                                        metrics,
-                                    )
+                                    if missing {
+                                        components::status_words(label, Tone::Warning, metrics)
+                                    } else {
+                                        components::form_hint(label, metrics).flex_none()
+                                    }
                                     .when(retry, |chip| {
                                         chip.debug_selector(move || {
                                             format!("batch.retry.target.{index}.step.{start}")

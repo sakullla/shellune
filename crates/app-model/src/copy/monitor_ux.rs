@@ -76,7 +76,6 @@ locale_table! {
         process_filter_running: "Running", "运行中";
         process_filter_high_hint: "Show processes using at least 5% CPU", "仅显示 CPU 占用达到 5% 的进程";
         process_reset: "Clear filters", "清除筛选";
-        process_total: "{count} processes", "共 {count} 个进程";
         process_filter_high_cpu: "High CPU", "高 CPU";
         process_running_count: "{count} running", "{count} 运行中";
         process_zombie_count: "{count} zombie", "{count} 僵尸";
@@ -133,6 +132,7 @@ locale_table! {
         disk_available: "{free} free", "可用 {free}";
         host_info: "Host", "主机信息";
         hostname: "Host", "主机名";
+        hostname_label: "Host name", "主机名";
         os_label: "OS", "系统";
         kernel_label: "Kernel", "内核";
         arch_label: "Arch", "架构";

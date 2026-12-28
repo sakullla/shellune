@@ -1008,8 +1008,8 @@ impl ShelluneView {
                 .flex_col()
                 .flex_1()
                 .size_full()
-                .bg(theme::swatch(palette::SURFACE))
-                .p(metrics.space(spacing::BASE))
+                .bg(theme::swatch(super::PAGE_FLOOR))
+                .p(metrics.space(components::PAGE_MARGIN))
                 .debug_selector(|| "logs.browser".to_owned())
                 .child(components::empty_state(
                     Icon::Clock,
@@ -1022,12 +1022,28 @@ impl ShelluneView {
         };
         let ux = copy::ux_for(self.workspace.locale());
         let strings = copy::session_logs_for(self.workspace.locale());
-        let (header, subtitle) = self.modal_header(
-            ux.terminal_log_history.trim_end_matches('…').to_owned(),
-            None,
-            "logs.close",
-            cx,
-            Self::close_session_logs,
+        let narrowed = browser.filter || !browser.query.is_empty();
+        let count = (matches!(browser.page, Page::List) && narrowed).then(|| {
+            components::page_count(
+                format!(
+                    "{} / {}",
+                    browser.filtered().count(),
+                    browser.logs.entries.len()
+                ),
+                metrics,
+            )
+            .into_any_element()
+        });
+        let close = components::icon_only_button(Icon::Close, metrics)
+            .id("logs.close")
+            .debug_selector(|| "logs.close".to_owned())
+            .tooltip(components::tooltip(ux.tool_close))
+            .on_click(cx.listener(|view, _, _, cx| view.close_session_logs(cx)));
+        let header = components::page_header(
+            ux.terminal_log_history.trim_end_matches('…'),
+            count,
+            Some(close.into_any_element()),
+            metrics,
         );
         let muted = theme::swatch(palette::TEXT_SECONDARY);
         let caption = || {
@@ -1207,7 +1223,10 @@ impl ShelluneView {
                                                 ),
                                         )
                                         .children(status.map(|(status, tone)| {
-                                            components::chip(status, tone, metrics)
+                                            components::status_words(status, tone, metrics)
+                                                .debug_selector(move || {
+                                                    format!("logs.status.{index}")
+                                                })
                                         }))
                                         .child(
                                             div()
@@ -1245,12 +1264,7 @@ impl ShelluneView {
                         .into_any_element()
                 };
 
-                footer = footer.child(
-                    caption()
-                        .whitespace_nowrap()
-                        .mr_auto()
-                        .child(format!("{} · {count}", strings.local)),
-                );
+                footer = footer.child(caption().whitespace_nowrap().mr_auto().child(strings.local));
 
                 div()
                     .flex()
@@ -1259,7 +1273,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .min_h_0()
-                    .px(metrics.space(spacing::LOOSE))
+                    .px(metrics.space(components::PAGE_MARGIN))
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.space(spacing::TIGHT))
                     .child(bar)
@@ -1280,7 +1294,7 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(metrics.space(spacing::LOOSE))
+                    .px(metrics.space(components::PAGE_MARGIN))
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.space(spacing::TIGHT))
                     .child(
@@ -1322,7 +1336,7 @@ impl ShelluneView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .px(metrics.space(spacing::LOOSE))
+                    .px(metrics.space(components::PAGE_MARGIN))
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.space(spacing::TIGHT));
 
@@ -1628,7 +1642,7 @@ impl ShelluneView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(theme::swatch(palette::SURFACE))
+            .bg(theme::swatch(super::PAGE_FLOOR))
             .debug_selector(|| "logs.browser".to_owned())
             .child(
                 div()
@@ -1638,7 +1652,6 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .child(header)
-                    .children(subtitle)
                     .children(self.log_notices(browser.opened_after_toast)),
             )
             .child(main_content)

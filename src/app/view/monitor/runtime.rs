@@ -375,6 +375,7 @@ impl ShelluneView {
                 let first = first.supported_by(manager).then(|| lifecycle(first, cx));
                 row.child(table::quick(
                     format!("monitor.service.quick.{idx}"),
+                    self.monitor_floor(),
                     first.into_iter().chain(logs(cx)),
                     metrics,
                 ))

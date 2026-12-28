@@ -63,34 +63,32 @@ impl ShelluneView {
         let shown = list_data.matched;
         let capped = list_data.before_cap > MAX_PROCESS_ROWS;
         let (running_count, zombie_count) = st.process_state_counts();
-        let mut count_line = if capped {
+        let filtered = st.process_filter_active();
+        let mut counts = Vec::new();
+        if capped {
             // A selection pinned past the cap is drawn too, so it is counted too.
             let drawn = list_data.rows.len();
-            copy::fill(
+            counts.push(copy::fill(
                 ux.process_cap,
                 &[
                     ("shown", &drawn.to_string()),
                     ("total", &list_data.before_cap.to_string()),
                 ],
-            )
-        } else if shown == total && !st.process_filter_active() {
-            copy::fill(ux.process_total, &[("count", &total.to_string())])
-        } else {
-            copy::fill(
+            ));
+        } else if filtered {
+            counts.push(copy::fill(
                 ux.process_count,
                 &[("shown", &shown.to_string()), ("total", &total.to_string())],
-            )
-        };
-        if running_count > 0 {
-            count_line.push_str(" · ");
-            count_line.push_str(&copy::fill(
+            ));
+        }
+        if filtered && running_count > 0 {
+            counts.push(copy::fill(
                 ux.process_running_count,
                 &[("count", &running_count.to_string())],
             ));
         }
         if zombie_count > 0 {
-            count_line.push_str(" · ");
-            count_line.push_str(&copy::fill(
+            counts.push(copy::fill(
                 ux.process_zombie_count,
                 &[("count", &zombie_count.to_string())],
             ));
@@ -158,12 +156,11 @@ impl ShelluneView {
         }
         preset_row = preset_row.child(preset_chips).child(mode_chips);
 
-        // The total says nothing by itself; what a filter, the cap or a zombie changes
-        // does.
-        let counted = capped || st.process_filter_active() || zombie_count > 0;
+        // The total says nothing by itself; what a filter or the cap leaves out and a
+        // zombie do.
         root = root
             .child(toolbar.child(preset_row))
-            .children(counted.then(|| {
+            .children((!counts.is_empty()).then(|| {
                 table::margin(metrics)
                     .whitespace_normal()
                     .text_size(metrics.caption_size())
@@ -175,7 +172,7 @@ impl ShelluneView {
                             "monitor.processes.count".to_owned()
                         }
                     })
-                    .child(count_line)
+                    .child(counts.join(" · "))
             }));
 
         let heading =

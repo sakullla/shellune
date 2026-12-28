@@ -3,12 +3,8 @@
 use super::*;
 use shellune_core::{BatchProblem, BatchRun};
 
-pub(super) fn task_meta(
-    ux: &UxStrings,
-    hosts: usize,
-    steps: usize,
-    concurrency: Option<u32>,
-) -> String {
+/// How many hosts and steps a task has.
+pub(super) fn task_meta(ux: &UxStrings, hosts: usize, steps: usize) -> String {
     let mut template = ux.batch_library_row_meta.to_owned();
     if hosts == 1 {
         template = template.replace("{hosts} hosts", "{hosts} host");
@@ -18,14 +14,22 @@ pub(super) fn task_meta(
     }
     copy::fill(
         &template,
-        &[
-            ("hosts", &hosts.to_string()),
-            ("steps", &steps.to_string()),
-            (
-                "concurrency",
-                &concurrency.map_or_else(|| "–".to_owned(), |n| n.to_string()),
-            ),
-        ],
+        &[("hosts", &hosts.to_string()), ("steps", &steps.to_string())],
+    )
+}
+
+/// [`task_meta`] with how many hosts run at once, for the last look before a run.
+pub(super) fn run_meta(
+    ux: &UxStrings,
+    hosts: usize,
+    steps: usize,
+    concurrency: Option<u32>,
+) -> String {
+    let concurrency = concurrency.map_or_else(|| "–".to_owned(), |n| n.to_string());
+    format!(
+        "{} · {}",
+        task_meta(ux, hosts, steps),
+        copy::fill(ux.batch_meta_concurrency, &[("concurrency", &concurrency)])
     )
 }
 
@@ -65,10 +69,6 @@ impl ShelluneView {
                     ("done", &page.finished_hosts().to_string()),
                     ("total", &page.total_hosts().to_string()),
                     ("running", &page.running_hosts().to_string()),
-                    (
-                        "concurrency",
-                        &page.confirmed().task().concurrency().to_string(),
-                    ),
                 ],
             );
             if page.total_hosts() == 1 {

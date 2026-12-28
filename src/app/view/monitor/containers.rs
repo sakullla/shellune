@@ -534,6 +534,7 @@ impl ShelluneView {
             .when(!selected, |line| {
                 line.child(table::quick(
                     format!("monitor.ctr.quick.{cid}"),
+                    self.monitor_floor(),
                     self.monitor_container_terminals(row, "quick.", cx),
                     metrics,
                 ))

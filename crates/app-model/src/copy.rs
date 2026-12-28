@@ -3665,7 +3665,7 @@ pub struct UxStrings {
     pub batch_run_failed: &'static str,
     /// Run state: interrupted by a restart
     pub batch_run_interrupted: &'static str,
-    /// Progress line, with finished, total, running and concurrency filled in
+    /// Progress line, with finished, total and running filled in
     pub batch_run_progress: &'static str,
     /// Button: pause the run
     pub batch_run_pause: &'static str,
@@ -3779,8 +3779,10 @@ pub struct UxStrings {
     pub batch_library_delete_no: &'static str,
     /// Toast: a saved task was deleted
     pub batch_library_deleted: &'static str,
-    /// Row meta: the hosts, steps and concurrency of a saved task
+    /// Row meta: the hosts and steps of a saved task
     pub batch_library_row_meta: &'static str,
+    /// How many hosts a task runs on at once, after its hosts and steps
+    pub batch_meta_concurrency: &'static str,
     /// How many saved tasks the library does not list, with the number filled in
     #[allow(dead_code)]
     pub batch_library_more: &'static str,
@@ -3808,8 +3810,6 @@ pub struct UxStrings {
     pub batch_history_omitted: &'static str,
     /// A stored record that could not be read
     pub batch_history_damaged: &'static str,
-    /// Button: open one stored run
-    pub batch_history_open: &'static str,
     /// Button: back to the list of runs
     pub batch_history_back: &'static str,
     /// Hint: choose a host to read its output
@@ -4602,6 +4602,7 @@ impl UxStrings {
             self.batch_library_delete_no,
             self.batch_library_deleted,
             self.batch_library_row_meta,
+            self.batch_meta_concurrency,
             self.batch_library_more,
             self.batch_untitled,
             self.batch_saved,
@@ -4615,7 +4616,6 @@ impl UxStrings {
             self.batch_history_filter_any,
             self.batch_history_omitted,
             self.batch_history_damaged,
-            self.batch_history_open,
             self.batch_history_back,
             self.batch_history_no_host,
             self.batch_history_when,
@@ -5231,7 +5231,7 @@ included",
     batch_run_completed: "Completed",
     batch_run_failed: "Finished with failures",
     batch_run_interrupted: "Interrupted by a restart",
-    batch_run_progress: "{done} of {total} hosts finished · {running} running · {concurrency} at once",
+    batch_run_progress: "{done} of {total} hosts finished · {running} running",
     batch_run_pause: "Pause",
     batch_run_resume: "Resume",
     batch_run_cancel: "Cancel run",
@@ -5271,7 +5271,8 @@ included",
     batch_library_delete_yes: "Delete it",
     batch_library_delete_no: "Keep it",
     batch_library_deleted: "Task deleted",
-    batch_library_row_meta: "{hosts} hosts · {steps} steps · {concurrency} at once",
+    batch_library_row_meta: "{hosts} hosts · {steps} steps",
+    batch_meta_concurrency: "{concurrency} at once",
     batch_library_more: "and {count} more task(s), not listed",
     batch_untitled: "Untitled task",
     batch_saved: "Saved; nothing was run",
@@ -5285,7 +5286,6 @@ included",
     batch_history_filter_any: "Every status",
     batch_history_omitted: "{count} older runs are not listed",
     batch_history_damaged: "This record could not be read",
-    batch_history_open: "Details",
     batch_history_back: "All runs",
     batch_history_no_host: "Choose a host to read its output and timeline.",
     batch_history_when: "Started {time}",
@@ -5896,7 +5896,7 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_run_completed: "已完成",
     batch_run_failed: "已结束，存在失败",
     batch_run_interrupted: "应用重启导致中断",
-    batch_run_progress: "{done}/{total} 台已结束 · {running} 台运行中 · 并发 {concurrency}",
+    batch_run_progress: "{done}/{total} 台已结束 · {running} 台运行中",
     batch_run_pause: "暂停",
     batch_run_resume: "继续",
     batch_run_cancel: "取消任务",
@@ -5936,7 +5936,8 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_library_delete_yes: "删除",
     batch_library_delete_no: "保留",
     batch_library_deleted: "任务已删除",
-    batch_library_row_meta: "{hosts} 台主机 · {steps} 个步骤 · 并发 {concurrency}",
+    batch_library_row_meta: "{hosts} 台主机 · {steps} 个步骤",
+    batch_meta_concurrency: "并发 {concurrency}",
     batch_library_more: "还有 {count} 个任务未列出",
     batch_untitled: "未命名任务",
     batch_saved: "已保存，未运行任何命令",
@@ -5950,7 +5951,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_history_filter_any: "全部状态",
     batch_history_omitted: "另有 {count} 条较早运行未列出",
     batch_history_damaged: "这条记录无法读取",
-    batch_history_open: "详情",
     batch_history_back: "全部运行",
     batch_history_no_host: "选择一台主机查看它的输出与时间线。",
     batch_history_when: "开始于 {time}",

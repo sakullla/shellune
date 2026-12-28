@@ -43,30 +43,24 @@ impl ShelluneView {
                 .map(|state| status_line(state, connected, inline, locale, metrics))
         });
 
+        // The full screen is a page, and its title is the page's.
         let mut title_row = div()
             .flex()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap(metrics.scale(spacing::TIGHT))
-            .child(icons::icon(
-                Icon::Monitor,
-                metrics.small_icon_size(),
-                theme::swatch(palette::ACCENT),
-            ))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(if fullscreen {
-                        metrics.title_size()
-                    } else {
-                        metrics.label_size()
-                    })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "monitor.header.title".to_owned())
-                    .child(ux.panel_title),
-            );
+            .when(!fullscreen, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(metrics.label_size())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .debug_selector(|| "monitor.header.title".to_owned())
+                        .child(ux.panel_title),
+                )
+            });
         if let Some((session_id, kind)) = target {
             let label = self.monitor_target_label(session_id, kind);
             let target_label = div()
@@ -104,26 +98,23 @@ impl ShelluneView {
         }
 
         let head = if fullscreen {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::HAIRLINE))
-                .px(metrics.scale(spacing::SNUG))
-                .py(metrics.scale(spacing::TIGHT))
-                .child(title_row)
-                .child(
-                    self.monitor_stop(
-                        components::icon_only_button(Icon::SplitRight, metrics)
-                            .flex_none()
-                            .id("monitor.fullscreen.dock"),
-                    )
-                    .debug_selector(|| "monitor.fullscreen.dock".to_owned())
-                    .tooltip(components::tooltip(shared.dock_side_panel))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.dock_fullscreen_to_side_panel(SessionSidePanel::Monitor, window, cx);
-                    })),
+            let dock = self
+                .monitor_stop(
+                    components::icon_only_button(Icon::SplitRight, metrics)
+                        .flex_none()
+                        .id("monitor.fullscreen.dock"),
                 )
+                .debug_selector(|| "monitor.fullscreen.dock".to_owned())
+                .tooltip(components::tooltip(shared.dock_side_panel))
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.dock_fullscreen_to_side_panel(SessionSidePanel::Monitor, window, cx);
+                }));
+            components::page_header(
+                ux.panel_title,
+                Some(title_row.into_any_element()),
+                Some(dock.into_any_element()),
+                metrics,
+            )
         } else {
             self.side_panel_header_row(
                 SessionSidePanel::Monitor,
@@ -154,13 +145,19 @@ impl ShelluneView {
                     .flex_none()
                     .flex_wrap()
                     .items_center()
-                    .px(metrics.scale(spacing::SNUG))
+                    .px(if fullscreen {
+                        metrics.space(components::PAGE_MARGIN)
+                    } else {
+                        metrics.scale(spacing::SNUG)
+                    })
                     .when(status.is_some(), |row| {
                         row.pb(metrics.space(spacing::HAIRLINE))
                             .gap_y(metrics.space(spacing::HAIRLINE))
                     })
-                    .border_b_1()
-                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
+                    .when(!fullscreen, |row| {
+                        row.border_b_1()
+                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+                    })
                     .debug_selector(|| "monitor.tab_row".to_owned())
                     .child(tabs)
                     .children(status)

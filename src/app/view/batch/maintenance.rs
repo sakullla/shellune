@@ -79,10 +79,7 @@ impl ShelluneView {
                 .gap(metrics.space(spacing::TIGHT))
                 .child(
                     components::compact_button_with_state(
-                        format!(
-                            "{} ({count})",
-                            self.batch_label("Check updates", "检查更新")
-                        ),
+                        self.batch_label("Check updates", "检查更新"),
                         Variant::Secondary,
                         if enabled {
                             ControlState::Resting
@@ -238,8 +235,6 @@ impl ShelluneView {
             .gap(metrics.space(spacing::TIGHT))
             .px(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::HALF))
-            .bg(theme::swatch(palette::SURFACE))
-            .rounded(px(radius::MEDIUM))
             .debug_selector(move || format!("batch.operation.{index}"))
             .child(
                 div()
@@ -282,14 +277,12 @@ impl ShelluneView {
 
     pub(super) fn review_maintenance(&self, task: &BatchTask, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let (header, subtitle) = self.modal_header_with_trailing(
-            self.batch_label("Review maintenance", "核对维护任务")
-                .to_owned(),
+        let close = self.batch_page_close("batch.review.close", cx, Self::leave_batch_review);
+        let header = components::page_header(
+            self.batch_label("Review maintenance", "核对维护任务"),
             None,
-            None,
-            "batch.review.close",
-            cx,
-            |this, cx| this.leave_batch_review(cx),
+            Some(close.into_any_element()),
+            metrics,
         );
         // A resumed reboot only reads the boot ID. Do not ask for another
         // reboot when every selected host has already reached that checkpoint.
@@ -318,12 +311,17 @@ impl ShelluneView {
             FailurePolicy::StopAfterFailure => copy::ux().batch_failure_stop,
             FailurePolicy::SkipHost => copy::ux().batch_failure_skip,
         };
+        let concurrent = format!(
+            "{} {}",
+            self.batch_label("Concurrent", "并发"),
+            task.concurrency()
+        );
         let mut body = div()
             .flex()
             .flex_col()
             .flex_none()
-            .px(metrics.space(spacing::LOOSE))
-            .pb(metrics.space(spacing::LOOSE))
+            .px(metrics.space(components::PAGE_MARGIN))
+            .pb(metrics.space(components::PAGE_MARGIN))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.review".to_owned())
             .child(
@@ -332,27 +330,18 @@ impl ShelluneView {
                     .items_center()
                     .flex_wrap()
                     .gap(metrics.space(spacing::TIGHT))
-                    .child(components::chip(
+                    .child(components::form_hint(
                         copy::fill_count(
                             self.batch_label("{count} hosts", "{count} 台主机"),
                             task.targets().len(),
                         ),
-                        Tone::Neutral,
                         metrics,
                     ))
-                    .child(components::chip(
-                        format!(
-                            "{} {}",
-                            self.batch_label("Concurrent", "并发"),
-                            task.concurrency()
-                        ),
-                        if task.concurrency() > 1 {
-                            Tone::Warning
-                        } else {
-                            Tone::Neutral
-                        },
-                        metrics,
-                    ))
+                    .child(if task.concurrency() > 1 {
+                        components::status_words(concurrent, Tone::Warning, metrics)
+                    } else {
+                        components::form_hint(concurrent, metrics)
+                    })
                     .child(components::form_hint(policy, metrics)),
             );
         let queued = self.batch.ui.queue_after.is_some() && self.batch.is_previewing();
@@ -549,7 +538,7 @@ impl ShelluneView {
             "batch.dialog",
             ModalContent {
                 header,
-                subtitle,
+                subtitle: None,
                 body: body.into_any_element(),
                 footer: Some(footer),
             },

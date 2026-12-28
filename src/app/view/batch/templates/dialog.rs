@@ -417,34 +417,30 @@ impl ShelluneView {
                     meta.push_str(&entry.description);
                 }
                 body = body.child(
-                    div()
-                        .id(SharedString::from(id.clone()))
-                        .debug_selector(move || id.clone())
-                        .anchor_scroll(Some(b.register(StopKind::Action(Select(i)))))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_none()
-                        .flex_col()
-                        .min_w_0()
-                        .p(m.scale(spacing::SNUG))
-                        .rounded(px(radius::MEDIUM))
-                        .border_1()
-                        .border_color(theme::swatch(if selected {
-                            palette::ACCENT
+                    components::list_row_frame(
+                        if selected {
+                            components::ControlState::Selected
                         } else {
-                            palette::BORDER
-                        }))
-                        .bg(theme::swatch(palette::SURFACE))
-                        .hover(|s| s.bg(theme::swatch(palette::SURFACE_SUNKEN)))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(entry.name.clone()),
-                        )
-                        .child(components::form_hint(meta, m))
-                        .on_click(
-                            cx.listener(move |view, _, _, cx| view.template_action(Select(i), cx)),
-                        ),
+                            components::ControlState::Resting
+                        },
+                        m,
+                    )
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id.clone())
+                    .anchor_scroll(Some(b.register(StopKind::Action(Select(i)))))
+                    .cursor_pointer()
+                    .flex_col()
+                    .items_start()
+                    .gap(m.space(spacing::HALF))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(entry.name.clone()),
+                    )
+                    .child(components::form_hint(meta, m))
+                    .on_click(
+                        cx.listener(move |view, _, _, cx| view.template_action(Select(i), cx)),
+                    ),
                 );
             }
         }

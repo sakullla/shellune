@@ -772,6 +772,14 @@ impl BatchRunPage {
             .collect()
     }
 
+    /// Whether any host passes `filter`: a filter that would show nothing is not offered.
+    #[must_use]
+    pub fn offers_filter(&self, filter: BatchHostFilter) -> bool {
+        self.run.hosts().iter().any(|host| {
+            filter.matches_host(host.state(), self.questions.get(&host.target().host_id()))
+        })
+    }
+
     /// The host whose output the page shows.
     #[must_use]
     pub fn selected(&self) -> Option<HostId> {
@@ -1641,17 +1649,6 @@ impl BatchCenter {
         self.selected_only = !self.selected_only;
     }
 
-    pub fn scope_count(&self, scope: SelectionScope) -> usize {
-        if scope == SelectionScope::AllHosts {
-            self.candidates.len()
-        } else {
-            self.candidates
-                .iter()
-                .filter(|t| self.current_results.contains(&t.host_id()))
-                .count()
-        }
-    }
-
     /// Untouched implicit selections follow the scope. Once a person picks hosts,
     /// broadening the scope only adds candidates, never execution targets.
     pub fn set_scope(&mut self, scope: SelectionScope) {
@@ -2122,8 +2119,15 @@ impl BatchCenter {
     }
 
     /// Return the row to reveal in the virtual list. An empty result has no output.
+    /// A filter whose last host moved on gives way to all of them.
     pub(crate) fn align_run_host(&mut self, query: &str) -> Option<usize> {
         let page = self.active.as_mut()?;
+        if self
+            .run_host_filter
+            .is_some_and(|filter| !page.offers_filter(filter))
+        {
+            self.run_host_filter = None;
+        }
         if !query.trim().is_empty() {
             page.inspected = true;
         }
@@ -2176,6 +2180,9 @@ impl BatchCenter {
     pub(crate) fn filter_stored_hosts(&mut self, query: &str, failed_only: bool) {
         self.history_host_query = query.trim().to_lowercase();
         self.history_failed_only = failed_only;
+        if failed_only && self.stored_rows().is_empty() {
+            self.history_failed_only = false;
+        }
         let Some(run) = self.stored_summary() else {
             return;
         };
@@ -2394,6 +2401,15 @@ impl BatchCenter {
     #[must_use]
     pub fn history_filter(&self) -> Option<RunState> {
         self.history_filter
+    }
+
+    /// Whether a stored run ended in `state`.
+    #[must_use]
+    pub fn history_has(&self, state: RunState) -> bool {
+        self.history
+            .entries()
+            .iter()
+            .any(|entry| entry.summary().is_some_and(|run| run.state() == state))
     }
 
     /// The stored runs the filter keeps, newest first.
@@ -2628,6 +2644,13 @@ impl BatchCenter {
                 },
             })
             .collect();
+        if self
+            .history_filter
+            .is_some_and(|state| !self.history_has(state))
+        {
+            self.history_filter = None;
+            self.history_selected = 0;
+        }
     }
 
     /// Opens one saved definition in the editor under the identity it was saved with.

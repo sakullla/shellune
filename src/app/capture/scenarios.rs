@@ -8710,6 +8710,18 @@ pub const SCENARIOS: &[Scenario] = &[
         ready: batch_history_ready,
     },
     Scenario {
+        id: "batch-history-list",
+        title: "批量任务 · 历史运行列表",
+        category: Category::Overlay,
+        fixture: "the two stored runs of batch-history, neither of them opened",
+        evidence: "shows the list of stored runs: only the run that failed carries a state, and only \
+                   the states a stored run ended in are offered as filters",
+        start: || page(Destination::Hosts),
+        prepare: seed_batch_history,
+        install: show_batch_history_list,
+        ready: batch_history_list_ready,
+    },
+    Scenario {
         id: "batch-interrupted",
         title: "批量任务 · 重启后中断的运行",
         category: Category::Overlay,
@@ -9966,6 +9978,25 @@ fn show_batch_history(
     }
     if !opened {
         return Err("no stored run could be opened".to_owned());
+    }
+    Ok(())
+}
+
+fn show_batch_history_list(
+    view: &mut ShelluneView,
+    _window: &mut Window,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    view.capture_batch_history(cx);
+    Ok(())
+}
+
+fn batch_history_list_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
+    on_page(view, Destination::Batch, SectionState::Populated)?;
+    let panel = view.batch_panel();
+    let listed = panel.history().entries().len();
+    if panel.stored_summary().is_some() || listed != 2 {
+        return Err(format!("the list of two runs is not shown: {listed}"));
     }
     Ok(())
 }

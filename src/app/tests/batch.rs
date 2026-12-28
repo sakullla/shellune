@@ -127,6 +127,29 @@ async fn a_preview_without_confirmation_opens_no_connection(cx: &mut TestAppCont
         3,
         "one transport per host, and only after the confirmation"
     );
+
+    // Only what a host is in is offered as a filter, and a count waits for one.
+    let drawn = |cx: &mut VisualTestContext, selector: &'static str| {
+        redraw(cx);
+        cx.debug_bounds(selector).is_some()
+    };
+    assert!(drawn(cx, "batch.run.filter.done"));
+    for state in ["failed", "trust", "waiting", "running"] {
+        let selector: &'static str = format!("batch.run.filter.{state}").leak();
+        assert!(!drawn(cx, selector), "{state}");
+    }
+    assert!(!drawn(cx, "header.count"), "nothing narrows");
+    click(cx, "batch.run.filter.done");
+    assert!(drawn(cx, "header.count"));
+
+    // A run without a failure keeps its diagnostics in the menu, from the keyboard too.
+    assert!(!drawn(cx, "batch.run.diagnostics"));
+    click(cx, "batch.more");
+    assert!(drawn(cx, "batch.more.diagnostics"));
+    press_key(cx, "enter");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(copied.is_some_and(|text| text.contains("build-01")));
+    assert!(!drawn(cx, "batch.more.diagnostics"));
 }
 
 #[gpui::test]
@@ -155,6 +178,15 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
                 .all(|host| host.state() == shellune_core::HostState::Running)
         })
     }));
+
+    click(cx, "batch.run.filter.running");
+    let filter = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).batch_panel().run_host_filter())
+    };
+    assert_eq!(
+        filter(cx),
+        Some(crate::app::batch::BatchHostFilter::Running)
+    );
 
     click(cx, "batch.run.pause");
     assert!(settle_batch(cx, &view, |view| {
@@ -206,6 +238,8 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
             )
         }));
     });
+    cx.run_until_parked();
+    assert_eq!(filter(cx), None, "nothing runs, so all hosts are shown");
 }
 
 #[gpui::test]
@@ -259,9 +293,48 @@ async fn a_restart_marks_the_run_interrupted_and_the_history_shows_what_it_finis
     }
     store.save_run(&run).expect("the summary is written");
     let run_id = run.id();
+    // And one that ended well.
+    let mut whole = shellune_core::BatchRun::planned(
+        &confirmed,
+        shellune_core::BatchRunId::new(),
+        1_600_000_000,
+    );
+    let hosts: Vec<_> = whole.hosts().iter().map(|h| h.target().host_id()).collect();
+    let mut events = vec![shellune_core::BatchEventKind::RunStarted {
+        hosts: 2,
+        steps: 2,
+        concurrency: 2,
+    }];
+    for host in hosts {
+        for step in 0..2 {
+            events.push(shellune_core::BatchEventKind::StepStarted { host, step });
+            events.push(shellune_core::BatchEventKind::StepFinished {
+                host,
+                step,
+                state: shellune_core::StepState::Succeeded,
+                exit: Some(0),
+                detail: None,
+            });
+        }
+        events.push(shellune_core::BatchEventKind::HostFinished {
+            host,
+            state: shellune_core::HostState::Succeeded,
+            detail: None,
+        });
+    }
+    events.push(shellune_core::BatchEventKind::RunState {
+        state: shellune_core::RunState::Completed,
+    });
+    for kind in events {
+        whole
+            .apply(&shellune_core::BatchEvent::new(0, 1_600_000_000, kind))
+            .expect("the run accepts its own history");
+    }
+    store.save_run(&whole).expect("the summary is written");
 
     // Starting the application is what marks it: the view reads the store once.
     let (view, cx) = hosts_view(cx, dir.store());
+    let title = title_in_page(cx);
     cx.update(|_window, app| {
         view.update(app, |view, cx| view.capture_batch_history(cx));
     });
@@ -293,8 +366,27 @@ async fn a_restart_marks_the_run_interrupted_and_the_history_shows_what_it_finis
 
     // Retrying it is a new definition that goes through the editor: the confirmation is
     // where it can still be stopped, and no connection is made by the retry itself.
-    click(cx, "batch.history.open.0");
+    let (interrupted, completed) = cx.update(|_, app| {
+        let entries = view.read(app).batch_panel().history_filtered("");
+        let at = |id| entries.iter().position(|entry| entry.id() == id);
+        (at(run_id).expect("listed"), at(whole.id()).expect("listed"))
+    });
+    assert_eq!(
+        title_in_page(cx),
+        title,
+        "the title stands where the hosts' does"
+    );
+    bounds_of(cx, &format!("batch.history.state.{interrupted}"));
+    let quiet: &'static str = format!("batch.history.state.{completed}").leak();
+    assert!(cx.debug_bounds(quiet).is_none(), "a good end needs no mark");
+    assert!(cx.debug_bounds("batch.history.filter.failed").is_none());
+    assert!(cx.debug_bounds("header.count").is_none());
+    click(cx, "batch.history.filter.interrupted");
+    assert!(cx.debug_bounds("header.count").is_some());
+    click(cx, "batch.history.row.0");
     cx.run_until_parked();
+    bounds_of(cx, "batch.history.diagnostics");
+    assert!(cx.debug_bounds("batch.more").is_none());
     click(cx, "batch.history.retry");
     cx.run_until_parked();
     let (previewing, note, driving) = cx.update(|_window, app| {

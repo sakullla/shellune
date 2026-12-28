@@ -790,6 +790,7 @@ fn fullscreen(vcx: &mut VisualTestContext, view: &Entity<ShelluneView>) -> bool 
 #[gpui::test]
 async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext) {
     let (view, vcx) = monitor_window(cx, design_window(), Locale::English);
+    let title = title_in_page(vcx);
     vcx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     let offered = |vcx: &mut VisualTestContext| {
         vcx.update(|_window, app| {
@@ -840,6 +841,16 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     go(vcx);
     assert!(fullscreen(vcx, &view));
     seed_monitor(vcx, &view, id, 5);
+    assert_eq!(
+        title_in_page(vcx),
+        title,
+        "the title stands where the hosts' does"
+    );
+    let details = ["cpu", "memory", "disk", "network"]
+        .map(|id| -> &'static str { format!("monitor.{id}.detail").leak() });
+    for detail in details {
+        assert!(vcx.debug_bounds(detail).is_some(), "{detail}, open");
+    }
 
     let enter = |vcx: &mut VisualTestContext| {
         let keystroke = gpui::Keystroke::parse("enter").expect("a key");
@@ -869,6 +880,35 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     assert!(!fullscreen(vcx, &view));
     assert!(monitor_open(vcx, &view));
 
+    // Beside the terminal a section is its value and what is wrong; the figures behind it
+    // come with the rest of the section.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let mut full = snapshot(shellune_core::monitor::now_unix_ms());
+            full.cpu_percent = Some(96.0);
+            for disk in &mut full.disks {
+                disk.usage_percent = 95.0;
+            }
+            v.monitor_state_mut_for_test(id)
+                .apply_resource_snapshot(full);
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+    for detail in details {
+        assert!(vcx.debug_bounds(detail).is_none(), "{detail}, folded");
+    }
+    for warning in [
+        "monitor.section.cpu.high",
+        "monitor.disk.low",
+        "monitor.section.disk.subject",
+    ] {
+        assert!(vcx.debug_bounds(warning).is_some(), "{warning}");
+    }
+    click(vcx, "monitor.section.memory");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.memory.detail").is_some());
+
     // The process list walks with the arrows.
     go(vcx);
     vcx.update(|_window, app| {
@@ -889,6 +929,17 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
         Some(4),
         "the second by CPU"
     );
+    // The chosen row shows its commands, and Tab and Enter reach and run them.
+    redraw(vcx);
+    assert!(vcx.debug_bounds("monitor.process.copy_pid").is_some());
+    // Copying the PID is the first of its four commands, and they are the last stops.
+    for _ in 0..4 {
+        press_key(vcx, "shift-tab");
+        redraw(vcx);
+    }
+    enter(vcx);
+    let copied = vcx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("4"));
     vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
     vcx.run_until_parked();
     redraw(vcx);

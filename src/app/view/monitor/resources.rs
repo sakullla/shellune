@@ -1,7 +1,8 @@
 //! The four resource sections and the host's facts (R7, ADR-8).
 //!
-//! Each section is a summary - its name, the current value, a small trend and one line
-//! that says what the value is of - and opens into the whole chart and the details.
+//! Each section is a summary - its name, the current value and a small trend, with what
+//! needs attention under it - and opens into the figures behind the value, the whole
+//! chart and the details.
 
 use super::*;
 
@@ -45,13 +46,16 @@ impl ResourceData<'_> {
     }
 }
 
-/// What a section says while it is folded.
+/// What a section says of itself: all but `line` while it is folded.
 struct Summary {
     title: String,
+    /// Which of several things the value is of, where the notes do not make sense without.
+    subject: Option<String>,
     /// The usage the section is about, for the sections that have one.
     usage: Option<f32>,
     value: Div,
     trend: Option<AnyElement>,
+    /// The figures behind the value, said once the section is open.
     line: String,
 }
 
@@ -185,9 +189,21 @@ impl ShelluneView {
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .child(summary.title),
                     )
+                    .children(summary.subject.map(|subject| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .debug_selector(move || format!("monitor.section.{id}.subject"))
+                            .child(subject)
+                    }))
                     // High usage is said in a word, not only in colour (R3).
                     .when(high, |name| {
-                        name.child(monitor_state_label(ux.high_usage, Tone::Danger, metrics))
+                        name.child(
+                            monitor_state_label(ux.high_usage, Tone::Danger, metrics)
+                                .debug_selector(move || format!("monitor.section.{id}.high")),
+                        )
                     }),
             )
             // The whole chart below says it better once the section is open.
@@ -243,11 +259,11 @@ impl ShelluneView {
                     .toggle_section(section, fullscreen);
                 cx.notify();
             }))
-            .child(line)
-            .child(
-                reading_detail(summary.line, metrics)
-                    .debug_selector(move || format!("monitor.{id}.detail")),
-            );
+            .child(line);
+        let figures = (open && !summary.line.is_empty()).then(|| {
+            reading_detail(summary.line, metrics)
+                .debug_selector(move || format!("monitor.{id}.detail"))
+        });
         let body = |children: Vec<Div>, name: &'static str| {
             (!children.is_empty()).then(|| {
                 div()
@@ -268,7 +284,10 @@ impl ShelluneView {
             .gap(metrics.space(spacing::NARROW))
             .child(head)
             .children(body(notes, "notes"))
-            .children(open.then(|| body(details, "details")).flatten())
+            .children(
+                open.then(|| body(figures.into_iter().chain(details).collect(), "details"))
+                    .flatten(),
+            )
     }
 
     fn monitor_cpu_section(&self, data: &ResourceData<'_>, cx: &mut Context<Self>) -> Div {
@@ -299,6 +318,7 @@ impl ShelluneView {
         }
         let summary = Summary {
             title: ux.cpu_label.to_owned(),
+            subject: None,
             usage: snapshot.cpu_percent,
             value: usage_value(snapshot.cpu_percent, missing, metrics),
             trend: usage_trend(series.as_ref(), snapshot.cpu_percent, color, metrics),
@@ -373,7 +393,6 @@ impl ShelluneView {
                     } else {
                         wb.monitor_per_core_expand
                     },
-                    String::new(),
                     metrics,
                 )
                 .id("monitor.cpu.cores.toggle"),
@@ -492,6 +511,7 @@ impl ShelluneView {
         let trend = usage_trend(series.as_ref(), usage, color, metrics);
         let summary = Summary {
             title: ux.memory_label.to_owned(),
+            subject: None,
             usage,
             value: usage_value(usage, ux.metric_unavailable, metrics),
             trend,
@@ -583,17 +603,6 @@ impl ShelluneView {
     ) -> Div {
         let locale = self.workspace.locale();
         let ux = monitor_ux_for(locale);
-        let mut hint = host
-            .hostname
-            .clone()
-            .unwrap_or_else(|| ux.metric_unavailable.to_owned());
-        if let Some(uptime) = host.uptime_secs {
-            hint.push_str(&format!(
-                " · {} {}",
-                ux.uptime_label,
-                format_uptime(uptime, locale)
-            ));
-        }
         div()
             .flex()
             .flex_col()
@@ -602,7 +611,7 @@ impl ShelluneView {
             .debug_selector(|| "monitor.host".to_owned())
             .child(
                 self.monitor_stop(
-                    quiet_disclosure(expanded, ux.host_info, hint, metrics)
+                    quiet_disclosure(expanded, ux.host_info, metrics)
                         .px(metrics.space(spacing::TIGHT))
                         .id("monitor.host.toggle"),
                 )
@@ -711,6 +720,7 @@ impl ShelluneView {
         let Some(disk) = active else {
             let summary = Summary {
                 title: ux.disk_label.to_owned(),
+                subject: None,
                 usage: None,
                 value: usage_value(None, ux.metric_unavailable, metrics),
                 trend: None,
@@ -727,6 +737,7 @@ impl ShelluneView {
         let series = data.trends.then(|| state.selected_disk_series());
         let summary = Summary {
             title: ux.disk_label.to_owned(),
+            subject: (!open).then(|| disk.mount_point.clone()),
             usage: Some(disk.usage_percent),
             value: usage_value(Some(disk.usage_percent), ux.metric_unavailable, metrics),
             trend: usage_trend(series.as_ref(), Some(disk.usage_percent), color, metrics),
@@ -1141,6 +1152,7 @@ impl ShelluneView {
         let Some(net) = state.active_interface(&snapshot.net) else {
             let summary = Summary {
                 title: ux.network_label.to_owned(),
+                subject: None,
                 usage: None,
                 value: usage_value(None, ux.metric_unavailable, metrics),
                 trend: None,
@@ -1160,6 +1172,7 @@ impl ShelluneView {
         };
         let summary = Summary {
             title: ux.network_label.to_owned(),
+            subject: None,
             usage: None,
             value: div()
                 .flex()
@@ -1247,13 +1260,8 @@ fn monitor_columns(sections: Vec<Div>, two_columns: bool, metrics: Metrics) -> V
 }
 
 /// A disclosure without an edge: it stands among a section's own lines.
-fn quiet_disclosure(
-    open: bool,
-    title: impl Into<SharedString>,
-    hint: String,
-    metrics: Metrics,
-) -> Div {
-    components::disclosure(open, title, hint, metrics)
+fn quiet_disclosure(open: bool, title: impl Into<SharedString>, metrics: Metrics) -> Div {
+    components::disclosure(open, title, "", metrics)
         .border_0()
         .min_h(metrics.hit_target())
         .px(px(0.0))
@@ -1441,7 +1449,11 @@ fn monitor_host_card(
             }
         })
     };
-    let pairs: [(&str, String); 4] = [
+    let pairs: [(&str, String); 5] = [
+        (
+            ux.hostname_label,
+            host.hostname.clone().unwrap_or_else(missing),
+        ),
         (ux.os_label, host.os_name.clone().unwrap_or_else(missing)),
         (
             if host.kernel.is_some() {

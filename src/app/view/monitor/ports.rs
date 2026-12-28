@@ -324,6 +324,7 @@ impl ShelluneView {
             .when(!selected, |row| {
                 row.child(table::quick(
                     format!("monitor.port.quick.{idx}"),
+                    self.monitor_floor(),
                     quick,
                     metrics,
                 ))
@@ -385,8 +386,8 @@ impl ShelluneView {
             );
         }
         table::details(metrics)
-            .border_b_0()
             .border_t_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "monitor.port.details".to_owned())
             .child(table::facts(
                 "monitor.port.fact",

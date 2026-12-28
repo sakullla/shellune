@@ -131,9 +131,7 @@ pub(super) fn details(metrics: Metrics) -> Div {
         .px(metrics.space(spacing::SNUG))
         .pt(metrics.space(spacing::TIGHT))
         .pb(metrics.space(spacing::NARROW))
-        .mb(metrics.space(spacing::HAIRLINE))
-        .border_b_1()
-        .border_color(theme::swatch(palette::BORDER_SUBTLE))
+        .mb(metrics.space(spacing::TIGHT))
         .text_size(metrics.caption_size())
 }
 
@@ -188,9 +186,12 @@ pub(super) fn facts(
 }
 
 /// A row's most used commands, over its right end and quiet until it is pointed at or
-/// the keyboard is on one of them (ADR-2). A press between them stays with them.
+/// the keyboard is on one of them (ADR-2). A press between them stays with them. A chosen
+/// row has them in its details instead, where they hide none of its figures. `floor` is
+/// what the rows stand on.
 pub(super) fn quick(
     name: String,
+    floor: theme::Token,
     commands: impl IntoIterator<Item = AnyElement>,
     metrics: Metrics,
 ) -> Div {
@@ -212,7 +213,7 @@ pub(super) fn quick(
                     .items_center()
                     .gap(metrics.space(spacing::HALF))
                     .rounded(metrics.radius_small())
-                    .bg(theme::swatch_over(palette::SURFACE_HOVER, palette::SURFACE))
+                    .bg(theme::swatch_over(palette::SURFACE_HOVER, floor))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .children(commands),
             ),

@@ -977,6 +977,59 @@ async fn a_plain_log_keeps_what_the_terminal_showed_and_never_the_unechoed_keys(
 /// A password a device echoes back is masked in the log; a step whose text never
 /// comes fails at its timeout, says which step and why above the grid, and nothing of
 /// the later steps is sent; a session that ends stops the script (R3).
+/// The page of recorded sessions has the title of every page, names only what is not
+/// whole, and counts only what a search found.
+#[gpui::test]
+async fn the_session_logs_name_only_a_recording_that_went_wrong(cx: &mut TestAppContext) {
+    use shellune_storage::session_logs::{LogEntry, LogOutcome, SessionLogs};
+    let dir = TempDir::new("session-logs-page");
+    let outcomes = [
+        (LogOutcome::Saved, false),
+        (LogOutcome::Partial(512), true),
+        (LogOutcome::Unfinished, true),
+        (LogOutcome::Failed, true),
+    ];
+    let entries = outcomes
+        .iter()
+        .enumerate()
+        .map(|(index, (outcome, _))| LogEntry {
+            source: format!("web-{index}"),
+            target: "deploy@192.0.2.24".to_owned(),
+            proxy_host_id: None,
+            started_at: 1_700_000_000 - index as u64,
+            path: dir.path().join(format!("{index}.log")),
+            raw: false,
+            outcome: *outcome,
+        })
+        .collect();
+    SessionLogs::update(&dir.path(), |logs| logs.entries = entries).expect("the list is written");
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", None)],
+    );
+    let (view, cx) = hosts_view(cx, dir.store());
+    for narrow in [false, true] {
+        if narrow {
+            cx.simulate_resize(size(px(720.0), px(480.0)));
+        }
+        redraw(cx);
+        let title = title_in_page(cx);
+        cx.update(|_, app| view.update(app, |view, cx| view.open_session_logs(None, cx)));
+        cx.run_until_parked();
+        assert_eq!(title_in_page(cx), title, "narrow: {narrow}");
+        for (index, (outcome, marked)) in outcomes.iter().enumerate() {
+            let state: &'static str = format!("logs.status.{index}").leak();
+            assert_eq!(cx.debug_bounds(state).is_some(), *marked, "{outcome:?}");
+        }
+        assert!(cx.debug_bounds("header.count").is_none(), "nothing narrows");
+        type_here(cx, "web-3");
+        redraw(cx);
+        assert!(cx.debug_bounds("header.count").is_some());
+        assert!(cx.debug_bounds("logs.row.1").is_none());
+        click(cx, "logs.close");
+    }
+}
+
 #[gpui::test]
 async fn a_login_script_masks_an_echoed_password_and_stops_at_a_step_that_never_matches(
     cx: &mut TestAppContext,
