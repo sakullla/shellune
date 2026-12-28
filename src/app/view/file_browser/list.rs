@@ -536,17 +536,17 @@ impl ShelluneView {
                     .child(field.clone()),
             );
         }
-        if let Some((shown, total)) = self.files.counts(id, source) {
-            // "24 of 24" says a filter is narrowing nothing; until a filter or hidden
-            // dotfiles toggle hides rows, the count is just how many entries the folder holds.
-            let count = if filter.trim().is_empty() && shown == total {
-                copy::fill(strings.files_item_count, &[("total", &total.to_string())])
-            } else {
-                copy::fill(
-                    strings.files_filter_count,
-                    &[("shown", &shown.to_string()), ("total", &total.to_string())],
-                )
-            };
+        // Only a filter, or hidden dotfiles, leave a number worth reading: the folder's
+        // total alone is not drawn.
+        if let Some((shown, total)) = self
+            .files
+            .counts(id, source)
+            .filter(|(shown, total)| !filter.trim().is_empty() || shown != total)
+        {
+            let count = copy::fill(
+                strings.files_filter_count,
+                &[("shown", &shown.to_string()), ("total", &total.to_string())],
+            );
             row = row.child(
                 div()
                     .flex_none()

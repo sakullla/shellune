@@ -139,6 +139,8 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     cx.simulate_keystrokes("ctrl-f");
     cx.run_until_parked();
     assert!(cx.debug_bounds("files.filter").is_some());
+    // An empty filter narrows nothing, so there is no number.
+    assert!(cx.debug_bounds("files.filter.count").is_none());
     press_key(cx, "escape");
     redraw(cx);
     assert!(cx.debug_bounds("files.filter").is_none());

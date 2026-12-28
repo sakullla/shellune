@@ -475,7 +475,11 @@ impl ShelluneView {
             .fold(px(0.0), |sum, (tab, _, label, badge)| {
                 sum + if icons_only && *tab != active {
                     if *badge > 0 {
-                        named(&badge.to_string(), 0)
+                        // Its icon stays beside the number.
+                        super::file_browser::toolbar::compact_button_room(
+                            &badge.to_string(),
+                            metrics,
+                        ) + gap
                     } else {
                         icon_room
                     }

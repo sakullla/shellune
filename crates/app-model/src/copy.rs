@@ -786,8 +786,6 @@ pub struct Strings {
     pub files_filter_placeholder: &'static str,
     /// How many names the filter lets through, out of how many the listing holds.
     pub files_filter_count: &'static str,
-    /// How many names the listing holds, while no filter narrows it.
-    pub files_item_count: &'static str,
     /// Button that clears the filter of one column.
     pub files_filter_clear: &'static str,
     /// Said instead of the listing when the filter matches no name.
@@ -1774,7 +1772,6 @@ pub static ENGLISH: Strings = Strings {
     files_sort_modified_old: "Sorted by modified time, oldest first; press to reverse",
     files_filter_placeholder: "Filter by name",
     files_filter_count: "{shown} of {total} names",
-    files_item_count: "{total} items",
     files_filter_clear: "Clear filter",
     files_filter_none: "No name in this folder matches the filter.",
     files_marked_count: "{count} selected",
@@ -2438,7 +2435,6 @@ pub static CHINESE: Strings = Strings {
     files_sort_modified_old: "按修改时间排序，最早的在前；再次点击反向",
     files_filter_placeholder: "按名称筛选",
     files_filter_count: "{shown}/{total} 项",
-    files_item_count: "{total} 项",
     files_filter_clear: "清除筛选",
     files_filter_none: "该目录没有名称符合筛选条件。",
     files_marked_count: "已选 {count} 项",

@@ -132,7 +132,7 @@ impl BarState {
 }
 
 /// The room a compact button with an icon and `label` takes.
-fn compact_button_room(label: &str, metrics: Metrics) -> Pixels {
+pub(in crate::app::view) fn compact_button_room(label: &str, metrics: Metrics) -> Pixels {
     components::compact_label_reserved_width(label, metrics)
         + metrics.small_icon_size()
         + metrics.space(spacing::NARROW)

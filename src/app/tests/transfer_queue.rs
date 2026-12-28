@@ -118,4 +118,40 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
             tap(cx, "escape");
         }
     }
+
+    // In a narrow window the drawer's other pages keep an icon, and their number when
+    // something runs. The Files page's commands leave room for all of them.
+    let mut forwards = Vec::new();
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            let host = view.book().hosts()[0].id();
+            for port in 19000..19012 {
+                let listen = Endpoint::loopback(port).expect("listen");
+                let rule = ForwardRule::dynamic(host, listen);
+                forwards.push(view.install_listening_forward_for_test(id, rule, "127.0.0.1", port));
+            }
+            view.toggle_files_dock_placement(cx);
+        })
+    });
+    redraw(cx);
+    // Chinese, because the test font draws Latin wider than the widths reserved for it.
+    cx.update(|_, app| {
+        view.update(app, |view, _| {
+            view.workspace_mut_for_test().set_locale(Locale::Chinese)
+        })
+    });
+    let mut icons = 0;
+    for width in (400..=1000).step_by(8) {
+        cx.simulate_resize(size(px(width as f32), px(720.0)));
+        redraw(cx);
+        let history = bounds_of(cx, "drawer.tab.history");
+        icons += usize::from(history.size.width <= history.size.height);
+        let last = bounds_of(cx, "drawer.tab.files");
+        let commands = bounds_of(cx, "files.toolbar");
+        assert!(
+            last.right() <= commands.left(),
+            "{width}: {last:?} runs under {commands:?}"
+        );
+    }
+    assert!(icons > 0, "some widths leave the other pages their icons");
 }

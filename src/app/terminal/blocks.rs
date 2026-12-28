@@ -840,22 +840,22 @@ impl TerminalPane {
             }
         }
         let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
-        let count = crate::app::copy::fill(
-            ux.block_count,
-            &[("count", &self.listed_row_count().to_string())],
-        );
+        // The number is a result: with no search and no filter it would only be a total.
+        let narrowed = !self.search_query.is_empty() || self.block_filter != BlockFilter::All;
+        let count = narrowed.then(|| {
+            let count = crate::app::copy::fill(
+                ux.block_count,
+                &[("count", &self.listed_row_count().to_string())],
+            );
+            div()
+                .truncate()
+                .debug_selector(|| "terminal.blocks.condition".to_owned())
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(shell_palette::TEXT_MUTED))
+                .child(SharedString::from(count))
+        });
         header
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .text_right()
-                    .truncate()
-                    .debug_selector(|| "terminal.blocks.condition".to_owned())
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(shell_palette::TEXT_MUTED))
-                    .child(SharedString::from(count)),
-            )
+            .child(div().min_w_0().flex_1().text_right().children(count))
             .child(
                 components::icon_only_button(Icon::Minimize, metrics)
                     .id("terminal.blocks.hide")

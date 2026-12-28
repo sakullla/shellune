@@ -206,6 +206,16 @@ async fn integration_markers_become_blocks_and_the_alternate_screen_stays_classi
         "a command-end marker with no exit code is not success"
     );
 
+    // The header counts results, never the plain total.
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("terminal.blocks.condition").is_none());
+    let hide = bounds_of(cx, "terminal.blocks.hide").left();
+    click(cx, "terminal.blocks.filter.unknown");
+    assert!(cx.debug_bounds("terminal.blocks.condition").is_some());
+    assert_eq!(bounds_of(cx, "terminal.blocks.hide").left(), hide);
+    click(cx, "terminal.blocks.filter.all");
+    assert!(cx.debug_bounds("terminal.blocks.condition").is_none());
+
     let primary = cx.update(|_window, app| pane.read(app).visible_text());
     cx.update(|_window, app| {
         pane.update(app, |pane, cx| {
