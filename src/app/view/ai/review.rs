@@ -17,6 +17,20 @@ impl ShelluneView {
         }
     }
 
+    /// Whether the full-screen page is showing a request that waits for an answer.
+    pub(in crate::app::view) fn ai_page_review_drawn(&self) -> bool {
+        self.ai_enabled
+            && self.workspace.destination() == Destination::Ai
+            && self
+                .ai_panel
+                .streams
+                .get(&self.ai_conversation_id())
+                .is_some_and(|stream| {
+                    stream.current_approval.is_some()
+                        || stream.current_multi_file_approval.is_some()
+                })
+    }
+
     /// Sticky approval card pinned directly above the composer when Troubleshooting
     /// Assistant pauses before executing a write/exec/SFTP/connect tool (R3, R8, R11).
     ///

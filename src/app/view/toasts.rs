@@ -40,6 +40,11 @@ pub(super) struct Toast {
     action: Option<ToastAction>,
     /// An approval has covered it since its time last started.
     covered: std::cell::Cell<bool>,
+    /// An approval has covered it at some time, so a newer one makes it wait instead of
+    /// taking it away unread.
+    kept: std::cell::Cell<bool>,
+    /// It is not drawn until one of those on screen leaves.
+    waiting: bool,
 }
 
 /// What the one button on a toast does (ADR-3). Pressing it does the thing and takes
@@ -137,6 +142,7 @@ impl ShelluneView {
         if copied && let Some(old) = self.toasts.iter().find(|t| t.copied) {
             self.dismiss_toast(old.id, cx);
         }
+        let covers = self.approval_covers_toasts(cx);
         self.next_toast += 1;
         let id = self.next_toast;
         self.toasts.push(Toast {
@@ -146,17 +152,21 @@ impl ShelluneView {
             copied,
             detail: if copied { None } else { detail },
             action,
-            covered: std::cell::Cell::new(self.approval_covers_toasts(cx)),
+            covered: std::cell::Cell::new(covers),
+            kept: std::cell::Cell::new(covers),
+            waiting: false,
         });
-        // One that a request covered may not have been read, so newer ones, such as the
-        // answer to that request, do not push it out.
-        let mut seen = (0..self.toasts.len()).filter(|&at| !self.toasts[at].covered.get());
-        let oldest = seen.next();
-        if seen.count() >= MOST
-            && let Some(oldest) = oldest
+        if self.shown_toasts().count() > MOST
+            && let Some(oldest) = self.toasts.iter().position(|toast| !toast.waiting)
         {
-            let evicted = self.toasts.remove(oldest);
-            self.toast_cards_hovered.remove(&evicted.id);
+            let toast = &mut self.toasts[oldest];
+            self.toast_cards_hovered.remove(&toast.id);
+            if toast.kept.get() {
+                toast.waiting = true;
+                toast.covered.set(true);
+            } else {
+                self.toasts.remove(oldest);
+            }
         }
         let stay = match tone {
             _ if copied => Duration::from_secs(2),
@@ -167,6 +177,19 @@ impl ShelluneView {
         self.expire_toast(id, stay, cx);
         cx.notify();
         id
+    }
+
+    /// The toasts that have a place on screen, oldest first; never more than [`MOST`].
+    fn shown_toasts(&self) -> impl Iterator<Item = &Toast> {
+        self.toasts.iter().filter(|toast| !toast.waiting)
+    }
+
+    /// Gives the places that toasts have left to those waiting, oldest first.
+    fn show_waiting_toasts(&mut self) {
+        let free = MOST.saturating_sub(self.shown_toasts().count());
+        for toast in self.toasts.iter_mut().filter(|t| t.waiting).take(free) {
+            toast.waiting = false;
+        }
     }
 
     /// Whether the pointer is over the toast stack or any toast card.
@@ -185,12 +208,14 @@ impl ShelluneView {
         if self.approval_covers_toasts(cx) {
             for toast in &self.toasts {
                 toast.covered.set(true);
+                toast.kept.set(true);
             }
         }
     }
 
     /// Takes a toast away after `after`, or later while the pointer is over the
-    /// stack. One that an approval covers waits for it, then stays its full time.
+    /// stack. One that an approval covers, or that waits for a place, stays its full time
+    /// once it is seen.
     fn expire_toast(&mut self, id: u64, after: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let mut wait = after;
@@ -198,7 +223,7 @@ impl ShelluneView {
                 cx.background_executor().timer(wait).await;
                 let next = this.update(cx, |view, cx| {
                     let toast = view.toasts.iter().find(|t| t.id == id)?;
-                    if view.approval_covers_toasts(cx) {
+                    if toast.waiting || view.approval_covers_toasts(cx) {
                         return Some(Duration::from_millis(500));
                     }
                     if toast.covered.take() {
@@ -287,6 +312,7 @@ impl ShelluneView {
         let before = self.toasts.len();
         self.toasts.retain(|toast| toast.id != id);
         self.toast_cards_hovered.remove(&id);
+        self.show_waiting_toasts();
         if self.toasts.is_empty() {
             self.toasts_hovered = false;
             self.toast_cards_hovered.clear();
@@ -298,15 +324,10 @@ impl ShelluneView {
 
     /// Dismisses the most recent toast, for Escape; returns whether one was dismissed.
     pub(super) fn dismiss_latest_toast(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(last) = self.toasts.pop() else {
+        let Some(last) = self.shown_toasts().last().map(|toast| toast.id) else {
             return false;
         };
-        self.toast_cards_hovered.remove(&last.id);
-        if self.toasts.is_empty() {
-            self.toasts_hovered = false;
-            self.toast_cards_hovered.clear();
-        }
-        cx.notify();
+        self.dismiss_toast(last, cx);
         true
     }
 
@@ -314,8 +335,7 @@ impl ShelluneView {
     /// recording options and file actions. Details remain available on hover.
     pub(super) fn log_notices(&self, after: u64) -> Vec<gpui::Stateful<Div>> {
         let metrics = self.metrics();
-        self.toasts
-            .iter()
+        self.shown_toasts()
             .filter(|toast| toast.id > after)
             .enumerate()
             .map(|(index, toast)| {
@@ -346,8 +366,9 @@ impl ShelluneView {
             return false;
         }
         // A long request reaches down to where the stack stands, which would then lie over
-        // Reject and Approve and take their presses (R9).
-        if self.mcp_approval_open(cx) {
+        // Reject and Approve and take their presses (R9). So would the assistant's own
+        // request, at the foot of its page.
+        if self.mcp_approval_open(cx) || self.ai_page_review_drawn() {
             return true;
         }
         if self.workspace.destination() == crate::app::nav::Destination::Notes {
@@ -423,7 +444,7 @@ impl ShelluneView {
                 view.toasts_hovered = *hovered;
                 cx.notify();
             }));
-        for (index, toast) in self.toasts.iter().enumerate() {
+        for (index, toast) in self.shown_toasts().enumerate() {
             let id = toast.id;
             let tone = toast.tone;
             let title = div()
@@ -524,8 +545,7 @@ impl ShelluneView {
     /// The toasts on screen, oldest first, for a test.
     #[cfg(test)]
     pub fn toast_titles(&self) -> Vec<String> {
-        self.toasts
-            .iter()
+        self.shown_toasts()
             .map(|toast| toast.title.clone())
             .collect()
     }
@@ -533,8 +553,7 @@ impl ShelluneView {
     /// The tone and title of every toast on screen, oldest first, for a test.
     #[cfg(test)]
     pub fn toast_entries(&self) -> Vec<(Tone, String)> {
-        self.toasts
-            .iter()
+        self.shown_toasts()
             .map(|toast| (toast.tone, toast.title.clone()))
             .collect()
     }
@@ -551,7 +570,8 @@ impl ShelluneView {
         while self.dismiss_latest_toast(cx) {}
     }
 
-    /// The title and detail of every toast in the corner, oldest first, for tests.
+    /// The title and detail of every toast, also one waiting for a place, oldest first,
+    /// for tests.
     #[cfg(test)]
     pub(crate) fn toasts_for_test(&self) -> Vec<(String, Option<String>)> {
         self.toasts

@@ -248,6 +248,93 @@ fn builtin_ai_sftp_write_approval_renders_all_diff_variants_live_rediff_and_deny
             assert_inside_bounds(button_bounds, bounds_of(cx, "ai.approval.card"), button);
         }
     }
+
+    // 6. On the full page, messages neither cover the decision nor move it, and Reject
+    // takes its press (R9).
+    cx.simulate_resize(size(px(1120.), px(720.)));
+    refresh_frame(cx);
+    click(cx, "nav.hosts");
+    click(cx, "nav.ai");
+    for (viewport, zoom) in [
+        (size(px(1120.), px(720.)), Zoom::Regular),
+        (size(px(720.), px(480.)), Zoom::Regular),
+        (size(px(720.), px(480.)), Zoom::Comfortable),
+    ] {
+        for (files, card, buttons) in [
+            (
+                1,
+                "ai.approval.card",
+                ["ai.approval.deny", "ai.approval.approve"],
+            ),
+            (
+                2,
+                "ai.diff_review.card",
+                ["ai.diff_review.deny_all", "ai.diff_review.apply_selected"],
+            ),
+        ] {
+            for messages in 0..=3 {
+                let case = format!("{card}, {viewport:?}, {zoom:?}, {messages} messages");
+                cx.simulate_resize(viewport);
+                cx.update(|_, app| {
+                    view.update(app, |view, cx| {
+                        view.set_zoom_for_test(zoom, cx);
+                        view.clear_toasts_for_test(cx);
+                        let preview = || SftpWritePreview::new_file(&long);
+                        if files == 1 {
+                            view.ai_present_sftp_write_approval_for_test(
+                                session,
+                                "/var/app/new.conf",
+                                &long,
+                                preview(),
+                                cx,
+                            );
+                        } else {
+                            let files = (0..files)
+                                .map(|n| (format!("/var/app/{n}.conf"), long.clone(), preview()))
+                                .collect();
+                            view.ai_present_multi_file_approval_for_test(session, files, cx);
+                        }
+                    });
+                });
+                redraw(cx);
+                redraw(cx);
+                assert!(cx.debug_bounds("ai.fullscreen").is_some(), "{case}");
+                let still = buttons.map(|button| bounds_of(cx, button));
+                for bounds in still {
+                    assert_fits_inside(bounds, viewport, &case);
+                }
+                for n in 0..messages {
+                    cx.update(|_, app| {
+                        view.update(app, |view, cx| {
+                            let detail = Some("Connection lost. ".repeat(8));
+                            view.toast_with_action(
+                                Tone::Danger,
+                                format!("Lost {n}"),
+                                detail,
+                                None,
+                                cx,
+                            );
+                        });
+                    });
+                    redraw(cx);
+                    redraw(cx);
+                    // Half a pixel is the layout rounding to the screen's grid.
+                    for (button, still) in buttons.into_iter().zip(still) {
+                        let now = bounds_of(cx, button);
+                        let moved = (now.origin - still.origin).magnitude();
+                        assert!(
+                            moved <= 0.5 && now.size == still.size,
+                            "{case}, after {n}: {still:?} became {now:?}"
+                        );
+                    }
+                }
+                cx.simulate_click(still[0].center(), Modifiers::default());
+                cx.run_until_parked();
+                refresh_frame(cx);
+                assert!(cx.debug_bounds(card).is_none(), "{case}: Reject answers");
+            }
+        }
+    }
 }
 
 fn review_window<'a>(

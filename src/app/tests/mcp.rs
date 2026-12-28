@@ -764,6 +764,18 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
             }
         }
     }
+    // Messages under the request wait for it, however many came.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            for n in 3..9 {
+                let detail = Some("Connection lost. ".repeat(8));
+                view.toast_with_action(Tone::Danger, format!("Lost {n}"), detail, None, cx);
+            }
+        });
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(10));
+    redraw(cx);
     let lost = |cx: &mut VisualTestContext| {
         let toasts = cx.update(|_, app| view.read(app).toasts_for_test());
         toasts
@@ -771,11 +783,7 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
             .filter(|(title, _)| title.starts_with("Lost"))
             .count()
     };
-    // A message under the request waits for it, then stays its full time.
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(10));
-    redraw(cx);
-    assert_eq!(lost(cx), 3);
+    assert_eq!(lost(cx), 9);
     click(cx, "mcp.approval.deny");
     let deny_reply = pump_until_mcp_reply(cx, &rx_deny).expect("exec denied");
     let deny_json: serde_json::Value = serde_json::from_str(&deny_reply.body).expect("json");
@@ -784,18 +792,32 @@ fn mcp_terminal_read_and_interactive_approval_approve_reject_timeout_non_blockin
         deny_json["result"]["structuredContent"]["error"]["code"].as_str(),
         Some("approval_denied")
     );
-    redraw(cx);
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(1));
-    redraw(cx);
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(7));
-    redraw(cx);
-    assert_eq!(lost(cx), 3, "messages come back after the decision");
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(4));
-    redraw(cx);
-    assert_eq!(lost(cx), 0);
+    // Then they come a few at a time, inside the window, and each stays its full time.
+    let mut shown = std::collections::BTreeMap::<String, u32>::new();
+    let mut quarters = 0;
+    loop {
+        cx.refresh().expect("refresh test window");
+        cx.run_until_parked();
+        let titles = cx.update(|_, app| view.read(app).toast_titles());
+        if titles.is_empty() {
+            break;
+        }
+        assert!(titles.len() <= 3, "{titles:?}");
+        assert_fits_inside(bounds_of(cx, "toasts"), small, "toasts");
+        for title in titles {
+            *shown.entry(title).or_default() += 1;
+        }
+        quarters += 1;
+        assert!(quarters < 4 * 60, "they leave in the end: {shown:?}");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+    for n in 0..9 {
+        let title = format!("Lost {n}");
+        let stayed = shown.get(&title).copied().unwrap_or(0);
+        assert!(stayed >= 4 * 9 - 1, "{title} was seen in full: {shown:?}");
+    }
     cx.update(|window, app| view.update(app, |view, cx| view.toggle_palette(window, cx)));
     redraw(cx);
     let sent_after_deny = cx.update(|_window, app| {
