@@ -67,7 +67,7 @@ use crate::app::serial::{
 use crate::app::theme::{self, Metrics, Tone, palette as shell_palette, radius, spacing};
 
 mod blocks;
-pub(super) use blocks::{block_status_label, block_tone, duration_label};
+pub(super) use blocks::{block_status, duration_label};
 mod find;
 /// ZMODEM and trzsz in the pane's stream: the detection hook, the input barrier and
 /// the strip above the grid (R8).

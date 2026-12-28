@@ -9,7 +9,6 @@
 use gpui::prelude::*;
 use gpui::{Context, Div, FocusHandle, KeyDownEvent, Pixels, Point, Window, div};
 
-use super::file_browser::toolbar::SwitchFace;
 use super::{ShelluneView, overlay_layer};
 use crate::app::components;
 use crate::app::copy;
@@ -562,7 +561,7 @@ impl ShelluneView {
     }
 
     /// What can be done in the folder on screen. The empty part of a list and the
-    /// toolbar's "⋯" share it; "⋯" adds what the toolbar had no room for.
+    /// toolbar's "⋯" share it; "⋯" adds how the panel is laid out.
     fn files_folder_lines(
         &self,
         id: SessionId,
@@ -727,51 +726,42 @@ impl ShelluneView {
         }
     }
 
-    /// Whether the toolbar's "⋯" has anything to offer. A server without SFTP, in a
-    /// window too small to dock, can leave it with nothing, and then it is not drawn.
-    pub(super) fn files_has_more(&self, id: SessionId) -> bool {
-        let mut lines = Vec::new();
-        self.files_folder_lines(id, self.files_active_column(id), true, &mut lines);
-        !lines.is_empty()
-    }
-
-    /// Where the files are drawn, as far as the toolbar does not already offer it.
+    /// One or two columns and where the panel stands. The toolbar never draws these, so
+    /// they are here at every width; Close is here when the toolbar had no room for it.
     fn files_layout_lines(&self, id: SessionId, lines: &mut Vec<Line>) {
         let strings = self.strings();
         let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let fit = self.files_bar.fit.get();
-        let mut layout: Vec<(&'static str, Icon, &'static str, Action)> = Vec::new();
-        if fit.switch == SwitchFace::Toggle {
-            layout.push(if self.files_side_by_side() {
-                (
-                    words.single_hint,
-                    Icon::Folder,
-                    "files.menu.single",
-                    Box::new(|view, _window, cx| view.toggle_files_dual_pane(cx)),
-                )
-            } else {
-                (
-                    words.dual_hint,
-                    Icon::SplitRight,
-                    "files.menu.dual",
-                    Box::new(|view, _window, cx| view.toggle_files_dual_pane(cx)),
-                )
-            });
-        }
-        if fit.dock_folded {
-            let (label, icon) = if self.files_hosted_in_bottom_drawer() {
-                (words.dock_to_right, Icon::SplitRight)
-            } else {
-                (words.dock_to_bottom, Icon::SplitDown)
-            };
-            layout.push((
-                label,
-                icon,
+        let columns: (&'static str, Icon, &'static str, Action) = if self.files_side_by_side() {
+            (
+                words.single_hint,
+                Icon::Folder,
+                "files.menu.single",
+                Box::new(|view, _window, cx| view.toggle_files_dual_pane(cx)),
+            )
+        } else {
+            (
+                words.dual_hint,
+                Icon::SplitRight,
+                "files.menu.dual",
+                Box::new(|view, _window, cx| view.toggle_files_dual_pane(cx)),
+            )
+        };
+        let (dock_label, dock_icon) = if self.files_hosted_in_bottom_drawer() {
+            (words.dock_to_right, Icon::SplitRight)
+        } else {
+            (words.dock_to_bottom, Icon::SplitDown)
+        };
+        let mut layout: Vec<(&'static str, Icon, &'static str, Action)> = vec![
+            columns,
+            (
+                dock_label,
+                dock_icon,
                 "files.menu.dock",
                 Box::new(|view, _window, cx| view.toggle_files_dock_placement(cx)),
-            ));
-        }
-        if fit.layout_folded {
+            ),
+        ];
+        if self.right_dock_can_change_layout() {
             layout.push((
                 words.dock_layout,
                 Icon::Layers,
@@ -810,14 +800,14 @@ impl ShelluneView {
                 Box::new(move |view, window, cx| view.files_bar_close(id, window, cx)),
             ));
         }
-        if !layout.is_empty() {
-            if !lines.is_empty() {
-                lines.push(None);
-            }
-            lines.extend(layout.into_iter().map(|(label, icon, selector, action)| {
-                Some((label, icon, false, selector, action))
-            }));
+        if !lines.is_empty() {
+            lines.push(None);
         }
+        lines.extend(
+            layout.into_iter().map(|(label, icon, selector, action)| {
+                Some((label, icon, false, selector, action))
+            }),
+        );
     }
 
     /// Runs a line of the menu. The column takes the keyboard back first, so an action

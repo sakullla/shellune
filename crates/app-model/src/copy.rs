@@ -468,8 +468,6 @@ pub struct Strings {
     /// Elapsed time beside the target while a connection is pending.
     pub desktop_wait_time: &'static str,
     pub desktop_hide_controls: &'static str,
-    #[allow(dead_code)]
-    pub desktop_show_controls: &'static str,
     /// Control that makes the desktop fill the whole window.
     pub desktop_fullscreen_enter: &'static str,
     /// Control that gives the window back its own layout.
@@ -556,6 +554,8 @@ pub struct Strings {
     pub desktop_enc_vnc_tls: &'static str,
     /// Compact encryption badge text for unencrypted VNC sessions.
     pub desktop_enc_vnc_plain: &'static str,
+    /// Tooltip of the unencrypted mark of a VNC session on the bar under it.
+    pub desktop_unencrypted_tip: &'static str,
     /// Compact badge label for an RDP shared local drive.
     pub desktop_drive_badge: &'static str,
     /// Tooltip for an active RDP shared local drive badge.
@@ -645,8 +645,6 @@ pub struct Strings {
     pub files_up: &'static str,
     /// Button that lists the current directory again.
     pub files_refresh: &'static str,
-    /// Row that leads to the parent directory.
-    pub files_parent_row: &'static str,
     /// Shown while a directory is being read.
     pub files_loading: &'static str,
     /// Shown when a directory is really empty.
@@ -1619,7 +1617,6 @@ pub static ENGLISH: Strings = Strings {
     desktop_stage_establishing: "Waiting for the first picture",
     desktop_wait_time: "Waiting",
     desktop_hide_controls: "Hide desktop controls",
-    desktop_show_controls: "Show desktop controls",
     desktop_fullscreen_enter: "Full screen",
     desktop_fullscreen_exit: "Leave full screen",
     desktop_zoom_fit: "Fit",
@@ -1663,6 +1660,7 @@ pub static ENGLISH: Strings = Strings {
     desktop_enc_rdp: "TLS/NLA",
     desktop_enc_vnc_tls: "TLS",
     desktop_enc_vnc_plain: "Unencrypted",
+    desktop_unencrypted_tip: "This VNC session does not require encryption: its picture and input may cross the network in the clear.",
     desktop_drive_badge: "Drive",
     desktop_drive_badge_tip: "Shared local drive (click to open folder)",
     desktop_drive_badge_issue: "Shared local drive unavailable",
@@ -1707,7 +1705,6 @@ pub static ENGLISH: Strings = Strings {
     files_open: "Files",
     files_up: "Up",
     files_refresh: "Refresh",
-    files_parent_row: "Parent directory",
     files_loading: "Reading the directory…",
     files_empty: "This directory is empty.",
     files_empty_hint: "Create a folder or drag files between the two panes.",
@@ -2284,7 +2281,6 @@ pub static CHINESE: Strings = Strings {
     desktop_stage_establishing: "正在等待首屏画面",
     desktop_wait_time: "已等待",
     desktop_hide_controls: "收起桌面工具栏",
-    desktop_show_controls: "展开桌面工具栏",
     desktop_fullscreen_enter: "全屏",
     desktop_fullscreen_exit: "退出全屏",
     desktop_zoom_fit: "适应窗口",
@@ -2328,6 +2324,7 @@ pub static CHINESE: Strings = Strings {
     desktop_enc_rdp: "已加密 TLS/NLA",
     desktop_enc_vnc_tls: "已加密 TLS",
     desktop_enc_vnc_plain: "未加密",
+    desktop_unencrypted_tip: "此 VNC 会话未要求加密：画面和输入可能以明文在网络上传输。",
     desktop_drive_badge: "共享盘",
     desktop_drive_badge_tip: "已共享本地目录（点击打开文件夹）",
     desktop_drive_badge_issue: "共享本地目录不可用",
@@ -2372,7 +2369,6 @@ pub static CHINESE: Strings = Strings {
     files_open: "文件",
     files_up: "上级",
     files_refresh: "刷新",
-    files_parent_row: "上级目录",
     files_loading: "正在读取目录…",
     files_empty: "这个目录是空的。",
     files_empty_hint: "可以在这里新建文件夹，也可以在双栏之间拖动文件进行传输。",
@@ -7412,12 +7408,8 @@ broadcast_strings! {
         "请至少保留两个窗格；要结束广播，请选择“关闭广播输入”。";
     /// Button that closes the picker and keeps the broadcast
     picker_done: "Done", "完成";
-    /// Key hint of the picker: the arrows move between rows
-    picker_key_move: "Move", "移动";
-    /// Key hint of the picker: Space ticks a row
+    /// Tooltip of a row of the picker, before its key
     picker_key_toggle: "Select or clear", "选中或取消";
-    /// Key hint of the picker: Escape closes it
-    picker_key_done: "Done", "完成";
     /// A tab with fewer than two terminals cannot broadcast
     too_few: "Broadcast input needs at least two open terminal panes.",
         "广播输入需要至少两个已打开的终端窗格。";

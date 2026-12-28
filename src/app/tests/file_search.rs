@@ -226,6 +226,49 @@ async fn the_two_rows_the_filter_and_the_row_commands_work_by_pointer_and_keyboa
     assert!(cx.debug_bounds("files.actions.1.shown").is_some());
     press_key(cx, "escape");
 
+    // The listing holds entries alone, so the keyboard's row is in view wherever it goes.
+    // Going up has its button and Backspace, which stop at the root.
+    let answer = |cx: &mut VisualTestContext, path: &str, entries: &[(&str, _)]| {
+        remote.reply(requested(&remote, path), path, entries);
+        pump_files(cx, &view);
+        redraw(cx);
+    };
+    let folder = shellune_core::FileKind::Directory;
+    let names: Vec<String> = (0..200).map(|index| format!("file-{index:03}")).collect();
+    let long: Vec<_> = names.iter().map(|name| (name.as_str(), File)).collect();
+    click(cx, "files.row.0");
+    press_key(cx, "backspace");
+    answer(cx, "/home", &long);
+    let walk = |cx: &mut VisualTestContext, place: &str| {
+        for (key, index) in [("end", 199), ("up", 198), ("home", 0), ("down", 1)] {
+            press_key(cx, key);
+            redraw(cx);
+            let list = bounds_of(cx, "files.list");
+            let row = bounds_of(cx, &format!("files.row.{index}"));
+            assert!(
+                row.top() >= list.top() - px(0.5) && row.bottom() <= list.bottom() + px(0.5),
+                "{key} in {place}: {row:?} in {list:?}"
+            );
+        }
+    };
+    walk(cx, "/home");
+    click(cx, "files.up");
+    answer(cx, "/", &long);
+    walk(cx, "/");
+    let asked = remote.requests().len();
+    press_key(cx, "backspace");
+    assert_eq!(remote.requests().len(), asked, "nothing is above the root");
+    press_key(cx, "f5");
+    answer(cx, "/", &[]);
+    assert!(cx.debug_bounds("files.empty").is_some());
+    press_key(cx, "f5");
+    for (path, entry) in [("/", "home"), ("/home", "deploy")] {
+        answer(cx, path, &[(entry, folder)]);
+        press_key(cx, "home");
+        press_key(cx, "enter");
+    }
+    answer(cx, "/home/deploy", &[("docs", folder), ("notes.txt", File)]);
+
     // Narrowing the dock folds commands into the menu instead of cutting them off.
     cx.simulate_resize(size(px(1280.0), px(800.0)));
     for locale in [Locale::English, Locale::Chinese] {
@@ -389,7 +432,7 @@ fn the_list_keeps_the_keyboard_when_the_control_that_had_it_goes(
     click(cx, "files.show.remote");
     on_the_list(cx, FileSource::Remote, "the server");
 
-    // Without SFTP and without room to dock, "⋯" has nothing to offer and is not drawn.
+    // Without SFTP and without room to dock, "⋯" still says how the panel is laid out.
     let wide = cx.update(|window, _| window.viewport_size());
     cx.simulate_resize(size(px(720.0), px(480.0)));
     redraw(cx);
@@ -407,14 +450,12 @@ fn the_list_keeps_the_keyboard_when_the_control_that_had_it_goes(
     );
     pump_files(cx, view);
     redraw(cx);
-    assert!(cx.debug_bounds("files.more").is_none());
-    on_the_list(cx, FileSource::Remote, "the menu had nothing left");
-    let mut walk = Vec::new();
-    for _ in 0..8 {
-        press_key(cx, "tab");
-        walk.push(files_stop(cx, view).expect("a stop").1);
+    press_key(cx, "enter");
+    for line in ["files.menu.dual", "files.menu.dock"] {
+        assert!(cx.debug_bounds(line).is_some(), "{line}");
     }
-    assert!(!walk.contains(&FilesStop::More), "{walk:?}");
+    press_key(cx, "escape");
+    on_the_list(cx, FileSource::Remote, "the menu without SFTP");
     cx.simulate_resize(wide);
     redraw(cx);
     assert!(cx.debug_bounds("files.more").is_some());
@@ -605,11 +646,11 @@ fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
     assert_eq!(sent_bytes(&pane, cx), sent, "attached to the assistant");
 
     // Taking turns with the assistant puts both tools' icons in the command row, which
-    // keeps the panel's own controls. The tool in front hides the list, not its keys.
+    // keeps Close. Every choice of layout is in the menu, at any width. The tool in front hides the list, not its keys.
     let take_turns = |cx: &mut VisualTestContext| {
         click(cx, "files.row.1");
         while cx.debug_bounds("right_dock.tab.files").is_none() {
-            click(cx, "right_dock.layout.toggle");
+            pick(cx, "files.more", "files.menu.dock_layout");
             redraw(cx);
         }
         click(cx, "right_dock.tab.files");
@@ -625,16 +666,13 @@ fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
     assert_eq!(sent_bytes(&pane, cx), sent, "the assistant came in front");
     click(cx, "right_dock.tab.files");
     redraw(cx);
-    for control in [
-        "right_dock.layout.toggle",
-        "files.dock.toggle",
-        "files.panel.close",
-    ] {
-        assert!(cx.debug_bounds(control).is_some(), "{control}");
+    assert!(cx.debug_bounds("files.panel.close").is_some());
+    for control in ["right_dock.layout.toggle", "files.dock.toggle"] {
+        assert!(cx.debug_bounds(control).is_none(), "{control}");
     }
     run(cx, "files.more", "files.menu.dual", LIST);
     run(cx, "files.more", "files.menu.single", LIST);
-    click(cx, "files.dock.toggle");
+    pick(cx, "files.more", "files.menu.dock");
     redraw(cx);
     assert!(cx.debug_bounds("drawer.files.body").is_some());
     // The drawer is no taller for the files than for the other pages.
@@ -645,7 +683,7 @@ fn every_way_out_of_a_file_menu_says_where_the_keyboard_goes(
     click(cx, "drawer.tab.files");
     redraw(cx);
     assert_eq!(bounds_of(cx, "bottom_drawer.header"), header);
-    click(cx, "files.dock.toggle");
+    pick(cx, "files.more", "files.menu.dock");
     redraw(cx);
     take_turns(cx);
     // Closing the panel is the one control that asks for the terminal.
@@ -713,7 +751,7 @@ fn a_lost_connection_leaves_the_keyboard_a_way_back(
         }
         open_files(cx, view, id);
         if drawer != cx.debug_bounds("drawer.files.body").is_some() {
-            click(cx, "files.dock.toggle");
+            pick(cx, "files.more", "files.menu.dock");
             redraw(cx);
         }
         click(cx, "files.row.1");

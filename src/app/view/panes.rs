@@ -1247,6 +1247,16 @@ impl ShelluneView {
             let focus = banner.as_ref().map(|(_, focus)| focus.clone());
             pane.read(cx).set_banner_focus(focus);
         }
+        // One bar stands under the whole tab and speaks for the session in front. Every
+        // other desktop on screen says for itself that it is not encrypted.
+        let bar_drawn = !self.focus_mode && self.desktop_fullscreen.is_none();
+        for open in &self.panes {
+            if let Some(pane) = open.content.desktop() {
+                pane.read(cx).set_encryption_named_below(
+                    bar_drawn && self.bar_session() == Some(open.tag.session),
+                );
+            }
+        }
         if let Some((banner, _)) = banner {
             // The files have the terminal's place, or a remote desktop draws its own
             // card where the picture was: the banner stands above them (ADR-6, ADR-7).

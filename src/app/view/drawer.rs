@@ -17,7 +17,6 @@ pub(super) use tools::{
 };
 
 use super::ShelluneView;
-use super::file_browser::toolbar::compact_button_room;
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::icons::Icon;
@@ -437,6 +436,8 @@ impl ShelluneView {
             tabs_meta.push((BottomDrawerTab::Files, Icon::Folder, wb.drawer_tab_files, 0));
         }
 
+        // A named page needs no icon beside its name; a page left with its icon alone is
+        // told by it and by its tooltip.
         let mut tab_strip = div()
             .flex()
             .items_center()
@@ -456,7 +457,7 @@ impl ShelluneView {
             } else {
                 label.to_owned()
             };
-            compact_button_room(&text, metrics) + gap
+            components::compact_label_reserved_width(&text, metrics) + gap
         };
         let frame = icon_room * 2.0
             + metrics.space(spacing::TIGHT) * 2.0
@@ -518,17 +519,16 @@ impl ShelluneView {
             };
             let selector = format!("drawer.tab.{}", tab.id());
             tab_strip = tab_strip.child(
-                components::icon_label_button_sized(
-                    icon,
-                    SharedString::from(text),
+                components::compact_button(
+                    text,
                     if selected {
                         Variant::Secondary
                     } else {
                         Variant::Ghost
                     },
-                    components::ButtonSize::Compact,
                     metrics,
                 )
+                .flex_none()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(move || selector.clone())
                 .h(metrics.hit_target())

@@ -79,8 +79,12 @@ const NOTICE_WIDTH: f32 = 420.0;
 const ZOOM_LABEL_WIDTH: f32 = 72.0;
 
 /// How long the floating desktop toolbar stays visible without being hovered
-/// before automatically leaving the element tree (R2).
+/// before it folds to its handle (R2).
 const CONTROLS_AUTO_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// How long the pointer rests at the head of the picture before the folded toolbar comes
+/// back. A press made sooner belongs to the remote window under it.
+const CONTROLS_REVEAL_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Number of characters sent per chunk when typing clipboard text as keystrokes (R7).
 const TYPE_CLIPBOARD_CHUNK_CHARS: usize = 16;
@@ -178,6 +182,16 @@ enum InitialClipboard {
     WaitingForPicture,
     Deferred,
     Ready,
+}
+
+/// The pointer at the head of the picture while the toolbar is folded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approach {
+    Away,
+    /// It is there; the bar comes back when it stays.
+    Resting,
+    /// It pressed something there, so the bar stays folded until it has left.
+    Working,
 }
 
 struct SignIn {
@@ -597,8 +611,8 @@ pub struct DesktopPane {
     /// Whether the floating toolbar is currently visible over the picture.
     ///
     /// Revealed briefly when the first frame arrives, on top-center pointer
-    /// approach, or via Alt+Shift+T, and automatically removed from the element
-    /// tree after [CONTROLS_AUTO_HIDE_DELAY] when not hovered (R2).
+    /// approach, or via Alt+Shift+T, and automatically folded to its handle after
+    /// [CONTROLS_AUTO_HIDE_DELAY] when not hovered (R2).
     controls_visible: bool,
     /// Whether the bar over the picture is folded away on purpose.
     ///
@@ -614,6 +628,13 @@ pub struct DesktopPane {
     toolbar_cursor: Option<ToolbarControl>,
     /// Monotonic debounce token for the toolbar auto-hide timer (R2).
     controls_idle_token: u64,
+    /// What the pointer is doing at the head of the picture while the bar is folded.
+    controls_approach: Approach,
+    /// Numbers the waits of [`Approach::Resting`], so an abandoned one does nothing.
+    controls_approach_token: u64,
+    /// Whether the bar under the session says that it is not encrypted. The window sets
+    /// it on every draw; without that bar the folded handle says it.
+    encryption_named_below: std::cell::Cell<bool>,
     /// Active chunked "Type clipboard as keystrokes" transfer, if running (R7).
     type_clipboard: Option<TypeClipboardState>,
     /// Monotonic cancellation token for chunked clipboard typing (R7).
@@ -755,13 +776,16 @@ impl DesktopPane {
             starts: 0,
             // A shot of a session is a shot of its controls too, and the capture runs
             // with no pointer over the picture: there the bar starts shown.
-            controls_hovered: cfg!(feature = "ui-capture"),
+            controls_hovered: cfg!(all(feature = "ui-capture", not(test))),
             bar_hovered: false,
-            controls_visible: cfg!(feature = "ui-capture"),
+            controls_visible: cfg!(all(feature = "ui-capture", not(test))),
             controls_collapsed: false,
             special_keys_open: false,
             toolbar_cursor: None,
             controls_idle_token: 0,
+            controls_approach: Approach::Away,
+            controls_approach_token: 0,
+            encryption_named_below: std::cell::Cell::new(false),
             type_clipboard: None,
             type_clipboard_token: 0,
             #[cfg(test)]
@@ -793,6 +817,18 @@ impl DesktopPane {
     /// the next draw, or `None` when no banner is shown (ADR-6).
     pub fn set_banner_focus(&self, focus: Option<FocusHandle>) {
         *self.banner_focus.borrow_mut() = focus;
+    }
+
+    /// Whether the session may cross the network in the clear.
+    pub(super) fn is_unencrypted(&self) -> bool {
+        self.target.protocol() == shellune_core::ProtocolKind::Vnc
+            && !self.target.requires_encryption()
+    }
+
+    /// Tells the pane, for the next draw, whether the bar under it names a connection
+    /// that is not encrypted.
+    pub(super) fn set_encryption_named_below(&self, named: bool) {
+        self.encryption_named_below.set(named);
     }
 
     /// A pane already holding a link, which is how the tests drive every rule the
@@ -885,10 +921,9 @@ impl DesktopPane {
 
     /// Folds the controls over the picture away, or brings them back (R2).
     ///
-    /// When collapsed or auto-hidden, the bar is completely removed from the
-    /// element tree so it leaves zero hitboxes over the remote desktop. The
-    /// user can bring it back by moving the pointer into the top-center reveal
-    /// band or pressing Alt+Shift+T.
+    /// Folded by hand or after a while without use, the bar leaves the element tree and
+    /// a thin handle marks its place. The handle takes no press: the user brings the bar
+    /// back by resting the pointer at the top centre or pressing Alt+Shift+T.
     pub fn set_controls_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         if collapsed {
             let changed = !self.controls_collapsed
@@ -916,6 +951,7 @@ impl DesktopPane {
         let changed = self.controls_collapsed || !self.controls_visible;
         self.controls_collapsed = false;
         self.controls_visible = true;
+        self.controls_approach = Approach::Away;
         self.schedule_controls_auto_hide(cx);
         if changed {
             cx.notify();
@@ -926,18 +962,54 @@ impl DesktopPane {
     ///
     /// The stroke is also the keyboard's way onto the bar: revealing the bar hands
     /// it the input, so a keyboard-only user reaches every control the pointer
-    /// sees. Pressed while the cursor is on the bar it hands input back to the
-    /// remote desktop; pressed with the bar shown but no cursor it folds the bar
-    /// away, as it always has.
+    /// sees. Pressed again it folds the bar and the remote desktop has the keys.
     pub fn toggle_controls(&mut self, cx: &mut Context<Self>) {
-        if self.toolbar_cursor.is_some() {
-            self.toolbar_cursor = None;
-            cx.notify();
-        } else if self.controls_shown() {
+        if self.controls_shown() {
             self.set_controls_collapsed(true, cx);
         } else {
             self.reveal_controls(cx);
             self.enter_toolbar_cursor(cx);
+        }
+    }
+
+    /// Whether the toolbar, or its handle, stands over the picture: the session is live,
+    /// shows one, and is not asking anything.
+    pub(super) fn has_controls(&self) -> bool {
+        !self.images.is_empty()
+            && self.is_live()
+            && self.certificate.is_none()
+            && self.sign_in.is_none()
+    }
+
+    /// Gives the keys back to the remote desktop and lets the bar fold when it is idle.
+    fn leave_toolbar_cursor(&mut self, cx: &mut Context<Self>) {
+        if self.toolbar_cursor.take().is_some() {
+            self.schedule_controls_auto_hide(cx);
+            cx.notify();
+        }
+    }
+
+    /// Follows the pointer at the head of the picture while the bar is folded. Resting
+    /// there brings the bar back; pressing there is work on the remote desktop.
+    fn follow_controls_approach(&mut self, near: bool, cx: &mut Context<Self>) {
+        if !near {
+            self.controls_approach = Approach::Away;
+        } else if self.controls_approach == Approach::Away {
+            self.controls_approach = Approach::Resting;
+            self.controls_approach_token = self.controls_approach_token.wrapping_add(1);
+            let token = self.controls_approach_token;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(CONTROLS_REVEAL_DELAY).await;
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.controls_approach == Approach::Resting
+                        && pane.controls_approach_token == token
+                        && pane.has_controls()
+                    {
+                        pane.reveal_controls(cx);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -1086,10 +1158,7 @@ impl DesktopPane {
                 self.toolbar_cursor = Some(*control);
                 cx.notify();
             }
-            None => {
-                self.toolbar_cursor = None;
-                cx.notify();
-            }
+            None => self.leave_toolbar_cursor(cx),
             _ => {}
         }
     }
@@ -1170,7 +1239,7 @@ impl DesktopPane {
     }
 
     fn schedule_controls_auto_hide(&mut self, cx: &mut Context<Self>) {
-        if cfg!(feature = "ui-capture") {
+        if cfg!(all(feature = "ui-capture", not(test))) {
             return;
         }
         self.controls_idle_token = self.controls_idle_token.wrapping_add(1);
@@ -1613,6 +1682,9 @@ impl DesktopPane {
     /// Sends a special key combination (e.g. Ctrl+Alt+Del) to the remote desktop.
     pub fn send_special_key(&mut self, combo: SpecialKeyCombo, cx: &mut Context<Self>) {
         self.special_keys_open = false;
+        // The menu goes with the pointer still on it and never hears it leave.
+        self.bar_hovered = false;
+        self.schedule_controls_auto_hide(cx);
         if !self.can_send_input() {
             cx.notify();
             return;
@@ -2483,8 +2555,9 @@ impl DesktopPane {
         window.focus(&self.focus);
         // Clicking the picture is a statement that input belongs to the remote
         // desktop again, so the toolbar's keyboard cursor leaves with it.
-        if self.toolbar_cursor.is_some() {
-            self.toolbar_cursor = None;
+        self.leave_toolbar_cursor(cx);
+        if self.controls_approach == Approach::Resting {
+            self.controls_approach = Approach::Working;
         }
         let Some((x, y)) = self.remote_point(event.position) else {
             return;
@@ -2500,18 +2573,16 @@ impl DesktopPane {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        // Reveal a hidden/collapsed toolbar when the pointer approaches the
-        // top-center edge without holding a mouse button (R2). Evaluated purely
-        // from coordinates so the hidden state leaves zero hitboxes.
-        if !self.images.is_empty()
-            && !self.controls_shown()
-            && !self.input.held_buttons().any_button()
-            && self.certificate.is_none()
-            && self.sign_in.is_none()
-            && let Some(viewport) = self.viewport
-            && in_controls_reveal_zone(viewport, event.position)
-        {
-            self.reveal_controls(cx);
+        // A folded toolbar comes back when the pointer rests at the top centre (R2). Told
+        // purely from coordinates, so the folded state leaves zero hitboxes.
+        if self.has_controls() && !self.controls_shown() {
+            let near = self
+                .viewport
+                .is_some_and(|viewport| in_controls_reveal_zone(viewport, event.position));
+            // A drag that crosses the head of the picture is not an approach.
+            if !(near && self.input.held_buttons().any_button()) {
+                self.follow_controls_approach(near, cx);
+            }
         }
         // The overlay follows movement at display speed, including movement
         // inside one magnified desktop pixel. The cached desktop is reused.
@@ -2678,9 +2749,8 @@ impl DesktopPane {
         if self.toolbar_cursor.is_some() && keystroke.modifiers == Modifiers::default() {
             match keystroke.key.as_str() {
                 "escape" => {
-                    self.toolbar_cursor = None;
+                    self.leave_toolbar_cursor(cx);
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 "left" => {
@@ -3433,7 +3503,10 @@ impl DesktopPane {
                 components::icon_only_button(Icon::ChevronUp, metrics)
                     .id(SharedString::from("desktop.controls.collapse"))
                     .debug_selector(|| "desktop.controls.collapse".to_owned())
-                    .tooltip(components::tooltip(strings.desktop_hide_controls))
+                    .tooltip(components::tooltip(format!(
+                        "{} (Alt+Shift+T)",
+                        strings.desktop_hide_controls
+                    )))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.activate_toolbar_control(ToolbarControl::Collapse, window, cx)
                     }))
@@ -3532,59 +3605,47 @@ impl DesktopPane {
             .child(stack)
     }
 
-    /// Low-interference top-center micro-handle shown while the floating toolbar is collapsed.
-    fn controls_handle(&self, metrics: Metrics, cx: &mut Context<Self>) -> gpui::Div {
-        const CONTROLS_HANDLE_WIDTH: f32 = 48.0;
-        const CONTROLS_HANDLE_HEIGHT: f32 = 14.0;
-        const CONTROLS_HANDLE_ICON_SIZE: f32 = 10.0;
-        let strings = self.locale.strings();
-        let mut pill = div()
-            .id(SharedString::from("desktop.controls.handle"))
+    /// The mark the folded toolbar leaves at the head of the picture: a thin bar, or the
+    /// word that the session is not encrypted when nothing else on screen says it.
+    ///
+    /// It has no hitbox, so a press on it reaches the remote window under it. Resting the
+    /// pointer there brings the bar back, see [`Self::follow_controls_approach`].
+    fn controls_handle(&self, metrics: Metrics) -> gpui::Div {
+        const HANDLE_WIDTH: f32 = 48.0;
+        const HANDLE_HEIGHT: f32 = 4.0;
+        let handle = div()
             .debug_selector(|| "desktop.controls.handle".to_owned())
+            .border_color(theme::swatch(palette::BORDER_STRONG));
+        if !self.is_unencrypted() || self.encryption_named_below.get() {
+            return handle
+                .w(metrics.scale(HANDLE_WIDTH))
+                .h(px(HANDLE_HEIGHT))
+                .rounded_b(px(HANDLE_HEIGHT))
+                .border_1()
+                .border_t_0()
+                .bg(theme::swatch(palette::TEXT_MUTED));
+        }
+        handle
             .flex()
             .items_center()
-            .justify_center()
-            .w(metrics.scale(CONTROLS_HANDLE_WIDTH))
-            .h(metrics.scale(CONTROLS_HANDLE_HEIGHT))
+            .gap(metrics.space(spacing::NARROW))
+            .px(metrics.space(spacing::TIGHT))
             .rounded_b(metrics.radius_small())
-            .bg(theme::faded(theme::swatch(palette::CHROME), 0.78))
-            .border_b_1()
-            .border_l_1()
-            .border_r_1()
-            .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
-            .cursor_pointer()
-            .occlude()
-            .tooltip(components::tooltip(format!(
-                "{} (Alt+Shift+T)",
-                strings.desktop_show_controls
-            )))
-            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                if *hovered {
-                    this.reveal_controls(cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _event, _window, cx| cx.stop_propagation()),
-            )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                cx.stop_propagation();
-                this.reveal_controls(cx);
-            }))
+            .border_1()
+            .border_t_0()
+            .bg(theme::swatch(palette::CHROME))
+            .text_size(metrics.caption_size())
+            .text_color(Tone::Warning.text())
             .child(icons::icon(
-                Icon::ChevronDown,
-                metrics.scale(CONTROLS_HANDLE_ICON_SIZE),
-                theme::swatch(palette::TEXT_MUTED),
-            ));
-        pill.style().mouse_cursor = Some(CursorStyle::PointingHand);
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(pill)
+                Icon::AlertTriangle,
+                metrics.small_icon_size(),
+                Tone::Warning.text(),
+            ))
+            .child(
+                div()
+                    .debug_selector(|| "desktop.controls.handle.unencrypted".to_owned())
+                    .child(self.locale.strings().desktop_enc_vnc_plain),
+            )
     }
 
     fn submit_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4105,6 +4166,9 @@ impl Render for DesktopPane {
             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 if this.controls_hovered != *hovered {
                     this.controls_hovered = *hovered;
+                    if !*hovered {
+                        this.follow_controls_approach(false, cx);
+                    }
                     cx.notify();
                 }
             }));
@@ -4235,9 +4299,9 @@ impl Render for DesktopPane {
             },
         )));
         // The floating controls belong to the pane, not the remote session (R2, R18).
-        // When collapsed, a minimal top-center restore handle stays reachable so users
-        // can expand the bar by pointer without memorizing shortcuts.
-        if has_picture && self.is_live() && self.certificate.is_none() {
+        // Folded, it leaves a thin handle at the top centre, so users can bring the bar
+        // back by pointer without memorizing shortcuts.
+        if self.has_controls() {
             if self.controls_shown() {
                 #[cfg(test)]
                 {
@@ -4245,22 +4309,20 @@ impl Render for DesktopPane {
                 }
                 body = body.child(self.controls(metrics, window, cx));
             } else {
-                if self.controls_collapsed {
-                    body = body.child(self.controls_handle(metrics, cx));
-                }
-                if let Some(pill) = self.type_clipboard_pill(metrics, cx) {
-                    body = body.child(
-                        div()
-                            .absolute()
-                            .top(metrics.space(spacing::TIGHT))
-                            .left_0()
-                            .right_0()
-                            .px(metrics.space(spacing::TIGHT))
-                            .flex()
-                            .justify_center()
-                            .child(pill),
-                    );
-                }
+                body = body.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .px(metrics.space(spacing::TIGHT))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(metrics.space(spacing::HAIRLINE))
+                        .child(self.controls_handle(metrics))
+                        .children(self.type_clipboard_pill(metrics, cx)),
+                );
             }
         }
         if has_picture && let Some(notice) = self.notice_strip(metrics, cx) {

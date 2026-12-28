@@ -67,20 +67,21 @@ impl ShelluneView {
                     .font_weight(metrics.medium_weight())
                     .child(strings.transfers_heading),
             )
-            .child(
-                components::badge(
-                    if active > 0 { active } else { rows.len() },
-                    if conflicts > 0 {
-                        Tone::Warning
-                    } else if active > 0 {
-                        Tone::Accent
-                    } else {
-                        Tone::Neutral
-                    },
-                    metrics,
+            // Finished work is not counted: the number is what still runs or waits.
+            .when(active > 0, |heading| {
+                heading.child(
+                    components::badge(
+                        active,
+                        if conflicts > 0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Accent
+                        },
+                        metrics,
+                    )
+                    .debug_selector(|| "transfers.count".to_owned()),
                 )
-                .debug_selector(|| "transfers.count".to_owned()),
-            )
+            })
             .on_click(cx.listener(move |view, _, window, cx| {
                 let inspection = &mut view.transfer_inspection;
                 if !inspection.collapsed.remove(&id) {

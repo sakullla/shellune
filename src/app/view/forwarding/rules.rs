@@ -876,7 +876,7 @@ impl ShelluneView {
                             .font_weight(metrics.medium_weight())
                             .child(components::line_text(title)),
                     )
-                    .child(components::chip(status, tone, metrics))
+                    .child(phase_words(status, tone, metrics))
                     .child(
                         components::icon_only_button(Icon::ChevronRight, metrics)
                             .id("forwards.details.close")
@@ -1072,8 +1072,8 @@ impl ShelluneView {
         // "Saved" and "stopped" are what the start button already says.
         if !quiet {
             line = line.child(
-                components::chip(status, tone, metrics).when(listening, move |chip| {
-                    chip.debug_selector(move || format!("forwards.listening.{index}"))
+                phase_words(status, tone, metrics).when(listening, move |words| {
+                    words.debug_selector(move || format!("forwards.listening.{index}"))
                 }),
             );
         }
@@ -1137,6 +1137,27 @@ impl ShelluneView {
                 div().flex().child(more),
             ))
     }
+}
+
+/// The state of a tunnel: the mark of its tone, told apart by shape, and its words.
+fn phase_words(words: impl Into<SharedString>, tone: Tone, metrics: theme::Metrics) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.space(spacing::NARROW))
+        .text_size(metrics.caption_size())
+        .text_color(match tone {
+            Tone::Neutral | Tone::Positive => theme::swatch(palette::TEXT_SECONDARY),
+            _ => tone.text(),
+        })
+        .when(tone != Tone::Neutral, |state| {
+            state.child(components::status_mark(
+                tone,
+                metrics.text_scale(spacing::NARROW),
+            ))
+        })
+        .child(words.into())
 }
 
 /// The two ends of a tunnel with the side each is on: a local forward listens here and

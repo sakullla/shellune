@@ -1494,6 +1494,39 @@ fn show_desktop_rdp(
     Ok(())
 }
 
+/// A live desktop of `record` with its toolbar folded, the way an idle one is left. The
+/// capture never folds it by itself, so the fixture does.
+fn show_desktop_folded(
+    view: &mut ShelluneView,
+    record: &shellune_core::ConnectionRecord,
+    cx: &mut Context<ShelluneView>,
+) -> Result<(), String> {
+    let mut events = vec![LinkEvent::State {
+        state: LinkState::Connected,
+        failure: LinkFailure::None,
+        detail: 0,
+        reason: String::new(),
+    }];
+    events.extend(desktop_regions());
+    let id = mount_desktop(view, record, events, cx)?;
+    if let Some(pane) = view.desktop_of(id).cloned() {
+        pane.update(cx, |pane, cx| pane.set_controls_collapsed(true, cx));
+    }
+    Ok(())
+}
+
+/// Where a folded desktop shot has arrived: a live picture without its toolbar.
+fn desktop_folded_ready(view: &ShelluneView, cx: &App) -> Result<(), String> {
+    desktop_live_ready(view, cx)?;
+    let folded = view.open_sessions().into_iter().any(|id| {
+        view.desktop_of(id)
+            .is_some_and(|pane| !pane.read(cx).controls_shown())
+    });
+    folded
+        .then_some(())
+        .ok_or_else(|| "the desktop toolbar is not folded".to_owned())
+}
+
 /// An RDP session whose floating toolbar is under its keyboard cursor: the ring
 /// around the first enabled control, the icons and the numeric zoom readout in
 /// one bar, exactly where the keystroke that reveals the bar puts them.
@@ -5717,6 +5750,45 @@ pub const SCENARIOS: &[Scenario] = &[
         prepare: nothing,
         install: show_desktop_toolbar_cursor,
         ready: desktop_toolbar_cursor_ready,
+    },
+    Scenario {
+        id: "desktop-folded",
+        title: "远程桌面 · 工具栏收起",
+        category: Category::Desktop,
+        fixture: "a display-only RDP surface with its toolbar folded; no server was dialled",
+        evidence: "shows the thin handle an idle toolbar leaves over the picture; the folding after a \
+                   while and the press that passes through it are proved by tests",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, _window, cx| show_desktop_folded(view, &capture_rdp_record(), cx),
+        ready: desktop_folded_ready,
+    },
+    Scenario {
+        id: "desktop-folded-unencrypted",
+        title: "远程桌面 · 未加密的 VNC，工具栏收起",
+        category: Category::Desktop,
+        fixture: "a display-only VNC surface that does not require encryption, its toolbar folded; no \
+                  server was dialled",
+        evidence: "shows the bar under the session naming the unencrypted connection without a hover",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, _window, cx| show_desktop_folded(view, &capture_vnc_record(), cx),
+        ready: desktop_folded_ready,
+    },
+    Scenario {
+        id: "desktop-folded-unencrypted-focus",
+        title: "远程桌面 · 未加密的 VNC，专注模式",
+        category: Category::Desktop,
+        fixture: "the same unencrypted VNC surface in focus mode; no server was dialled",
+        evidence: "shows the handle naming the unencrypted connection when no bar is drawn, as in full \
+                   screen",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_desktop_folded(view, &capture_vnc_record(), cx)?;
+            view.capture_enter_focus_mode(window, cx)
+        },
+        ready: desktop_folded_ready,
     },
     Scenario {
         id: "desktop-vnc-failed",

@@ -1557,7 +1557,7 @@ pub fn to_remote(
 
 /// Logical vertical band along the top edge of the viewport that reveals the
 /// hidden desktop toolbar when the pointer approaches the top-center (R2).
-pub const CONTROLS_REVEAL_TOP_BAND: f32 = 12.0;
+pub const CONTROLS_REVEAL_TOP_BAND: f32 = 16.0;
 
 /// Maximum half-width of the top-center reveal hotzone, in logical pixels (R2).
 pub const CONTROLS_REVEAL_CENTER_HALF_WIDTH: f32 = 180.0;

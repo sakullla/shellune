@@ -12,14 +12,12 @@ use shellune_core::EventTag;
 use shellune_terminal::blocks::CommandBlockMeta;
 use shellune_terminal::{BlockFilter, BlockStatus, CommandBlock, CommandBlockId, CopyPart};
 
-use super::{ShelluneView, drawer_page, drawer_row_height, drawer_status_icon, drawer_toolbar};
+use super::{ShelluneView, drawer_page, drawer_row_height, drawer_toolbar};
 use crate::app::components::{self, Attention, ButtonSize, ControlState, Variant};
 use crate::app::copy;
 use crate::app::icons::Icon;
 use crate::app::scrollbar;
-use crate::app::terminal::{
-    TerminalPane, block_status_label, block_tone, duration_label, monospace_family,
-};
+use crate::app::terminal::{TerminalPane, block_status, duration_label, monospace_family};
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, spacing};
 use crate::app::view::overlays::DialogRing;
@@ -33,6 +31,9 @@ const FILTERS: [BlockFilter; 5] = [
     BlockFilter::ExitedZero,
     BlockFilter::Unknown,
 ];
+
+/// The width the status words keep, so the commands beside them line up, before zoom.
+const STATUS_WIDTH: f32 = 80.0;
 
 type Source = (EntityId, EventTag);
 
@@ -477,13 +478,6 @@ impl ShelluneView {
             "" => wb.blocks_unknown_command.to_owned(),
             text => text.replace(['\r', '\n'], " "),
         };
-        let words = block_status_label(row.status, self.strings());
-        let mark = match row.status {
-            BlockStatus::Running => Icon::Play,
-            BlockStatus::Exited(0) => Icon::Check,
-            BlockStatus::Exited(_) => Icon::Close,
-            _ => Icon::Minimize,
-        };
         let state = if active {
             ControlState::Selected
         } else {
@@ -513,13 +507,11 @@ impl ShelluneView {
                     cx.notify();
                 }
             }))
-            .child(drawer_status_icon(
-                SharedString::from(format!("drawer.block.mark.{}", row.id.get())),
-                mark,
-                block_tone(row.status),
-                Some(words.into()),
-                metrics,
-            ))
+            .child(
+                block_status(row.status, self.strings(), metrics)
+                    .min_w(metrics.scale(STATUS_WIDTH))
+                    .debug_selector(move || format!("drawer.block.status.{index}")),
+            )
             .child(
                 div()
                     .min_w_0()
@@ -530,9 +522,6 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .child(self.drawer_blocks.text(title)),
             )
-            .when(row.status == BlockStatus::Running, |item| {
-                item.child(components::loading_indicator(metrics))
-            })
             .when(self.ai_enabled, |item| {
                 let ask = components::icon_only_button(Icon::Sparkle, metrics)
                     .id(SharedString::from(format!(
@@ -647,11 +636,7 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "drawer.blocks.detail.actions".to_owned())
-            .child(components::chip(
-                block_status_label(block.status, strings),
-                block_tone(block.status),
-                metrics,
-            ))
+            .child(block_status(block.status, strings, metrics))
             .when_some(block.duration, |row, duration| {
                 row.child(
                     div()

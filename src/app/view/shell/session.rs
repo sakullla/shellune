@@ -24,6 +24,36 @@ impl ShelluneView {
             .flex_none()
     }
 
+    /// Whether session `id` is a remote desktop that may cross the network in the clear.
+    pub(super) fn desktop_unencrypted(&self, id: SessionId, cx: &App) -> bool {
+        self.desktop_for(id)
+            .is_some_and(|pane| pane.read(cx).is_unencrypted())
+    }
+
+    /// The chip the bar under an unencrypted VNC session keeps, whatever its toolbar does.
+    pub(super) fn desktop_unencrypted_chip(
+        &self,
+        id: SessionId,
+        cx: &App,
+    ) -> Option<Stateful<Div>> {
+        if !self.desktop_unencrypted(id, cx) {
+            return None;
+        }
+        let strings = self.strings();
+        Some(
+            div()
+                .id("session.desktop.unencrypted")
+                .debug_selector(|| "session.desktop.unencrypted".to_owned())
+                .flex_none()
+                .tooltip(components::tooltip(strings.desktop_unencrypted_tip))
+                .child(components::chip(
+                    strings.desktop_enc_vnc_plain,
+                    Tone::Warning,
+                    self.metrics(),
+                )),
+        )
+    }
+
     pub(in crate::app::view) fn toggle_session_chat(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.sidebar_approval()
             && (!self.side_panel_tab_drawn(SessionSidePanel::Ai) || id != self.ai_conversation_id())

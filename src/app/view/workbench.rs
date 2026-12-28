@@ -1393,6 +1393,30 @@ impl ShelluneView {
         Some(tabs)
     }
 
+    /// Whether two tools share the right dock and there is room for another arrangement
+    /// of them.
+    pub(super) fn right_dock_can_change_layout(&self) -> bool {
+        if matches!(
+            self.right_dock_layout(),
+            RightDockLayout::Hidden | RightDockLayout::NarrowFull
+        ) {
+            return false;
+        }
+        let tools = self.effective_right_dock_tools();
+        if tools.len() < 2 {
+            return false;
+        }
+        let available_w = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
+        let mut effective_dock = self.right_dock.clone();
+        effective_dock.retain(|tool| tools.contains(&tool));
+        for tool in &tools {
+            if !effective_dock.contains(*tool) {
+                let _ = effective_dock.open(*tool);
+            }
+        }
+        effective_dock.can_toggle_layout(available_w, self.viewport_height, self.metrics())
+    }
+
     /// Explicit right-dock arrangement toggle (`SideBySide` / `Stacked` / `SingleTabbed`)
     /// shown in the primary/active panel header when 2 open tools can switch layouts (R2).
     pub(super) fn right_dock_layout_toggle_button(
@@ -1400,17 +1424,11 @@ impl ShelluneView {
         for_tool: DockTool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        if !self.right_dock_can_change_layout() {
+            return None;
+        }
         let layout = self.right_dock_layout();
-        if matches!(
-            layout,
-            RightDockLayout::Hidden | RightDockLayout::NarrowFull
-        ) {
-            return None;
-        }
         let tools = self.effective_right_dock_tools();
-        if tools.len() < 2 {
-            return None;
-        }
         let host_tool = match layout {
             RightDockLayout::SingleTabbed => self
                 .right_dock
@@ -1424,17 +1442,6 @@ impl ShelluneView {
             return None;
         }
         let metrics = self.metrics();
-        let available_w = (self.viewport_width - self.workbench_left_inline_width()).max(px(0.0));
-        let mut effective_dock = self.right_dock.clone();
-        effective_dock.retain(|tool| tools.contains(&tool));
-        for tool in &tools {
-            if !effective_dock.contains(*tool) {
-                let _ = effective_dock.open(*tool);
-            }
-        }
-        if !effective_dock.can_toggle_layout(available_w, self.viewport_height, metrics) {
-            return None;
-        }
         let wb = workbench_ux_for(self.workspace.locale());
         let (icon, mode_name) = match layout {
             RightDockLayout::SideBySide => (Icon::SplitRight, wb.right_dock_mode_side_by_side),

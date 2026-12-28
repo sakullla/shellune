@@ -623,34 +623,45 @@ impl ShelluneView {
                                             .child(display_path(dialog.source, &entry.path)),
                                     ),
                             )
-                            .child(
-                                components::icon_only_button(Icon::Pencil, metrics)
-                                    .size(metrics.hit_target())
-                                    .id(SharedString::from(rename_id.clone()))
-                                    .debug_selector(move || rename_id.clone())
-                                    .tooltip(components::tooltip(words.rename))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(dialog) = &mut view.file_bookmarks {
-                                            dialog.cursor = i;
-                                        }
-                                        view.bookmark_action(Action::Rename, cx);
-                                    })),
-                            )
-                            .child(
-                                components::icon_only_button(Icon::Trash, metrics)
-                                    .size(metrics.hit_target())
-                                    .id(SharedString::from(remove_id.clone()))
-                                    .debug_selector(move || remove_id.clone())
-                                    .tooltip(components::tooltip(words.remove))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(dialog) = &mut view.file_bookmarks {
-                                            dialog.cursor = i;
-                                        }
-                                        view.bookmark_action(Action::Remove, cx);
-                                    })),
-                            )
+                            .child(components::RevealedActions::new(
+                                format!("bookmarks.row.{i}.actions"),
+                                components::ROW_GROUP,
+                                components::Attention {
+                                    cursor: selected,
+                                    ..components::Attention::default()
+                                },
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .child(
+                                        components::icon_only_button(Icon::Pencil, metrics)
+                                            .size(metrics.hit_target())
+                                            .id(SharedString::from(rename_id.clone()))
+                                            .debug_selector(move || rename_id.clone())
+                                            .tooltip(components::tooltip(words.rename))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(dialog) = &mut view.file_bookmarks {
+                                                    dialog.cursor = i;
+                                                }
+                                                view.bookmark_action(Action::Rename, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        components::icon_only_button(Icon::Trash, metrics)
+                                            .size(metrics.hit_target())
+                                            .id(SharedString::from(remove_id.clone()))
+                                            .debug_selector(move || remove_id.clone())
+                                            .tooltip(components::tooltip(words.remove))
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(dialog) = &mut view.file_bookmarks {
+                                                    dialog.cursor = i;
+                                                }
+                                                view.bookmark_action(Action::Remove, cx);
+                                            })),
+                                    ),
+                            ))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 if let Some(dialog) = &mut view.file_bookmarks {
                                     dialog.cursor = i;

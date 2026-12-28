@@ -153,8 +153,6 @@ impl TerminalPane {
                         .overflow_hidden()
                         .rounded(metrics.radius_medium())
                         .bg(theme::swatch(shell_palette::CANVAS))
-                        .border_1()
-                        .border_color(theme::swatch(shell_palette::BORDER))
                         .child(detail),
                 ),
         )
@@ -341,8 +339,6 @@ impl TerminalPane {
             .flex_none()
             .gap(metrics.scale(spacing::HAIRLINE))
             .pt(metrics.scale(spacing::HAIRLINE))
-            .border_t_1()
-            .border_color(theme::swatch(shell_palette::BORDER))
             .debug_selector(move || format!("terminal.block.detail.{}", id.get()))
             .child(
                 div()
@@ -523,11 +519,7 @@ impl TerminalPane {
                     .mr_auto()
                     .gap(metrics.space(spacing::TIGHT))
                     .debug_selector(|| "terminal.block.detail.status".to_owned())
-                    .child(components::chip(
-                        block_status_label(block.status, strings),
-                        block_tone(block.status),
-                        metrics,
-                    ))
+                    .child(block_status(block.status, strings, metrics))
                     .child(
                         div()
                             .text_size(metrics.caption_size())
@@ -1065,8 +1057,6 @@ fn block_row_element(
         details_open,
     } = visible;
     let id = row.id;
-    let status = block_status_label(row.status, strings);
-    let tone = block_tone(row.status);
     let duration = duration_label(row.duration);
     let command = if command.is_empty() {
         strings.terminal_rerun_empty.to_owned()
@@ -1114,7 +1104,7 @@ fn block_row_element(
                 .flex_none()
                 .items_center()
                 .min_w(metrics.scale(BLOCK_STATUS_WIDTH))
-                .child(components::chip(status, tone, metrics)),
+                .child(block_status(row.status, strings, metrics)),
         )
         .child(
             div()
@@ -1163,10 +1153,7 @@ fn block_row_element(
         )
 }
 
-pub(in crate::app) fn block_status_label(
-    status: BlockStatus,
-    strings: &crate::app::copy::Strings,
-) -> String {
+fn block_status_label(status: BlockStatus, strings: &crate::app::copy::Strings) -> String {
     match status {
         BlockStatus::Running => strings.terminal_block_running.to_owned(),
         BlockStatus::Unknown => strings.terminal_block_unknown.to_owned(),
@@ -1174,7 +1161,47 @@ pub(in crate::app) fn block_status_label(
     }
 }
 
-pub(in crate::app) fn block_tone(status: BlockStatus) -> Tone {
+/// A command's status as a mark and its words, without a pill round them. The mark differs
+/// in shape as well as in colour, and a non-zero exit is also heavier.
+pub(in crate::app) fn block_status(
+    status: BlockStatus,
+    strings: &crate::app::copy::Strings,
+    metrics: Metrics,
+) -> gpui::Div {
+    let tone = block_tone(status);
+    let failed = tone == Tone::Danger;
+    let mark = match status {
+        BlockStatus::Running => Icon::Play,
+        BlockStatus::Exited(0) => Icon::Check,
+        BlockStatus::Exited(_) => Icon::Close,
+        BlockStatus::Unknown => Icon::Minimize,
+    };
+    let ink = if failed || tone == Tone::Warning {
+        tone.text()
+    } else {
+        theme::swatch(shell_palette::TEXT_SECONDARY)
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.space(spacing::NARROW))
+        .text_size(metrics.caption_size())
+        .text_color(ink)
+        .when(failed, |words| words.font_weight(FontWeight::SEMIBOLD))
+        .child(crate::app::icons::icon(
+            mark,
+            metrics.small_icon_size(),
+            if status == BlockStatus::Exited(0) {
+                tone.text()
+            } else {
+                ink
+            },
+        ))
+        .child(SharedString::from(block_status_label(status, strings)))
+}
+
+fn block_tone(status: BlockStatus) -> Tone {
     match status {
         BlockStatus::Exited(0) => Tone::Positive,
         BlockStatus::Exited(_) => Tone::Danger,

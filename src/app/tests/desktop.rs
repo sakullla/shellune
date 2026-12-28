@@ -475,3 +475,117 @@ fn the_clipboard_is_offered_once_never_echoed_and_kept_when_sharing_is_off(
         "sharing off: nothing lands"
     );
 }
+
+/// The toolbar folds to a handle when it is idle. The handle takes no press, resting the
+/// pointer on it or Alt+Shift+T brings the bar back, and an unencrypted session says so in
+/// words wherever the bar under it is missing.
+#[gpui::test]
+fn the_desktop_toolbar_folds_to_a_handle_that_leaves_the_picture_alone(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_window, cx| ShelluneView::new(cx));
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    cx.simulate_resize(size(px(1120.0), px(720.0)));
+    let vnc = shellune_core::ConnectionRecord::Vnc(
+        shellune_core::VncConfig::new("monitor", "10.0.0.41").expect("a valid VNC record"),
+    );
+    let wait = |cx: &mut VisualTestContext, millis: u64| {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(millis));
+        cx.run_until_parked();
+        redraw(cx);
+    };
+    let drawn = |cx: &mut VisualTestContext, selector: &str| {
+        redraw(cx);
+        cx.debug_bounds(selector).is_some()
+    };
+    let on_strip = |cx: &mut VisualTestContext| {
+        cx.update(|window, app| view.read(app).keyboard_on_tab_strip(window))
+    };
+    const BAR: &str = "desktop.controls";
+    const HANDLE: &str = "desktop.controls.handle";
+    const WORDS: &str = "desktop.controls.handle.unencrypted";
+    const CHIP: &str = "session.desktop.unencrypted";
+    for (record, plain) in [(desktop_record("desk"), false), (vnc, true)] {
+        let (link, log) = ScriptedLink::new(live_desktop_events());
+        let id = mount_scripted_desktop(&view, cx, &record, link);
+        focus_desktop_drawn(&view, cx, id);
+        assert!(drawn(cx, BAR), "plain {plain}: the first picture shows it");
+        wait(cx, 3000);
+        assert!(!drawn(cx, BAR), "plain {plain}: idle");
+        assert!(drawn(cx, HANDLE), "plain {plain}: the handle stays");
+        assert_eq!(drawn(cx, CHIP), plain, "the bar under the session");
+        assert!(!drawn(cx, WORDS), "plain {plain}: said once");
+
+        // A press on the handle is the remote window's, and so is what follows it there.
+        let handle = bounds_of(cx, HANDLE).center();
+        let surface = bounds_of(cx, "desktop.surface");
+        let below = surface.center();
+        cx.simulate_mouse_move(below, None, Modifiers::default());
+        cx.simulate_mouse_move(handle, None, Modifiers::default());
+        cx.simulate_click(handle, Modifiers::default());
+        let expected = crate::app::desktop::to_remote(surface, (640, 400), handle)
+            .expect("the handle is over the picture");
+        assert!(
+            sent(&log).iter().any(|input| matches!(input,
+                DesktopInput::Pointer { x, y, buttons }
+                    if (*x, *y) == expected && buttons.contains(Buttons::LEFT))),
+            "plain {plain}: the press names the remote pixel under the handle"
+        );
+        cx.simulate_mouse_move(handle + point(px(3.0), px(0.0)), None, Modifiers::default());
+        wait(cx, 1000);
+        assert!(!drawn(cx, BAR), "plain {plain}: working under the handle");
+
+        // Coming back and staying unfolds it; passing by does not.
+        cx.simulate_mouse_move(below, None, Modifiers::default());
+        cx.simulate_mouse_move(handle, None, Modifiers::default());
+        cx.simulate_mouse_move(below, None, Modifiers::default());
+        wait(cx, 1000);
+        assert!(!drawn(cx, BAR), "plain {plain}: passing by");
+        cx.simulate_mouse_move(handle, None, Modifiers::default());
+        wait(cx, 400);
+        assert!(drawn(cx, BAR), "plain {plain}: resting");
+        cx.simulate_mouse_move(below, None, Modifiers::default());
+        wait(cx, 3000);
+        assert!(!drawn(cx, BAR), "plain {plain}: idle again");
+
+        // The chord is the toolbar's while the desktop has the keys, also without the
+        // window's own bars, and none of it is typed into the session.
+        for hide in ["", "alt-shift-f", "f11"] {
+            if !hide.is_empty() {
+                press_key(cx, hide);
+            }
+            assert_eq!(drawn(cx, WORDS), plain && !hide.is_empty(), "{hide}");
+            let before = sent(&log).len();
+            press_key(cx, "alt-shift-t");
+            assert!(drawn(cx, BAR), "{hide}: unfolded");
+            assert!(drawn(cx, "desktop.status_badge"), "{hide}");
+            wait(cx, 3000);
+            assert!(drawn(cx, BAR), "{hide}: it stays while the keys are on it");
+            press_key(cx, "alt-shift-t");
+            assert!(!drawn(cx, BAR), "{hide}: folded");
+            assert!(!on_strip(cx), "{hide}");
+            assert_eq!(sent(&log).len(), before, "{hide}: nothing was sent");
+            // Escape leaves the bar, which then folds by itself.
+            press_key(cx, "alt-shift-t");
+            press_key(cx, "escape");
+            wait(cx, 3000);
+            assert!(!drawn(cx, BAR), "{hide}: left");
+            if !hide.is_empty() {
+                press_key(cx, hide);
+            }
+        }
+    }
+    // Anywhere else the chord is still the way to the tab strip.
+    let mut script = shellune_ssh::ScriptedSession::new();
+    let session = script.take_session();
+    let host = stored_host("web", "10.0.0.5", 22, "deploy", None);
+    cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.attach_live_remote_session_for_test(&host, session, cx)
+        })
+    });
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(!on_strip(cx));
+    press_key(cx, "alt-shift-t");
+    assert!(on_strip(cx), "a terminal's chord goes to the strip");
+}

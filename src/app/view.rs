@@ -869,6 +869,9 @@ const CRUMB_ROOM: f32 = 240.0;
 /// ancestors between its root and the folders nearest the current one.
 const CRUMBS_SHOWN_WHOLE: usize = 4;
 
+/// What a remote desktop folds and unfolds its toolbar with, as the keymap writes it.
+const DESKTOP_TOOLBAR_CHORD: &str = "alt-shift-t";
+
 /// How many segments at the end of a folded path stay drawn, the current folder
 /// included.
 const CRUMBS_KEPT_NEAR: usize = 2;
@@ -27335,9 +27338,7 @@ impl ShelluneView {
                 if self.files_can_filter(id) {
                     stops.push((source, FilesStop::FilterToggle));
                 }
-                if self.files_has_more(id) {
-                    stops.push((source, FilesStop::More));
-                }
+                stops.push((source, FilesStop::More));
             }
             if let Some(dialog) = self
                 .files_dialog
@@ -27948,26 +27949,15 @@ impl ShelluneView {
             return;
         };
         self.files.select(id, source, Some(name));
-        let has_parent = self
-            .files
-            .browser_in(id, source)
-            .and_then(|browser| browser.path())
-            .is_some_and(|path| path != "/");
-        // The rows are the list's children after the parent row; the column header
-        // stands above the list and is not one of them.
+        // The column header stands above the list and is not one of its children.
         let scroll = self.files_list_scroll(source);
-        let target = if index == 0 {
-            0
-        } else {
-            usize::from(has_parent) + index
-        };
         let below = {
             let list = scroll.0.borrow();
-            files_entry_height(self.metrics()) * (target + 1) + list.base_handle.offset().y
+            files_entry_height(self.metrics()) * (index + 1) + list.base_handle.offset().y
                 > list.base_handle.bounds().size.height
         };
         scroll.scroll_to_item(
-            target,
+            index,
             if below {
                 gpui::ScrollStrategy::Bottom
             } else {
@@ -29053,7 +29043,24 @@ impl ShelluneView {
     /// reaches the strip at all: Tab stays with the terminal, so this is its own action
     /// (`tabs.focus_strip`, R2). Nothing happens while the strip is not drawn - focus
     /// mode, a desktop in full screen, no tabs - or while a dialog holds the keyboard.
+    ///
+    /// Its default chord is also the one a remote desktop folds its toolbar with. The
+    /// binding runs before the desktop hears the key, so the chord is handed on here
+    /// while the desktop has the keyboard. Another chord bound to the action means the
+    /// strip everywhere.
     pub(super) fn focus_tab_strip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .keymap
+            .keystrokes("tabs.focus_strip")
+            .iter()
+            .any(|keystroke| keystroke == DESKTOP_TOOLBAR_CHORD)
+            && let Some(pane) = self.active.and_then(|id| self.desktop_for(id)).cloned()
+            && pane.read(cx).focus_handle().is_focused(window)
+            && pane.read(cx).has_controls()
+        {
+            pane.update(cx, |pane, cx| pane.toggle_controls(cx));
+            return;
+        }
         if self.desktop_fullscreen.is_some()
             || self.focus_mode
             || self.palette.is_some()

@@ -1025,6 +1025,7 @@ impl ShelluneView {
             // A Telnet session that is not carried through SSH says so for as long as
             // it is on screen, whatever its state (R6).
             .children(self.telnet_unencrypted_chip(session))
+            .children(self.desktop_unencrypted_chip(id, cx))
             // "X11 off" is the default and says nothing; only a bridge that is up,
             // coming up or failed is worth a chip.
             .when_some(
@@ -1306,7 +1307,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let controls = self.session_bar_controls(id, cx);
         let slot = metrics.hit_target() + metrics.space(spacing::HAIRLINE);
-        let context = STATUS_ROOM + NOTE_ROOM * self.session_context_notes(id) as f32;
+        let context = STATUS_ROOM + NOTE_ROOM * self.session_context_notes(id, cx) as f32;
         let mut room = self.viewport_width
             - self.workbench_left_inline_width()
             - metrics.space(spacing::TIGHT) * 3.0
@@ -1329,11 +1330,12 @@ impl ShelluneView {
 
     /// How many notes stand beside the address of session `id`: clear text, X11, agent
     /// forwarding, weak or classic key exchange, an unsaved host.
-    fn session_context_notes(&self, id: SessionId) -> usize {
+    fn session_context_notes(&self, id: SessionId, cx: &App) -> usize {
         let plain = self
             .workspace
             .session(id)
-            .is_some_and(|session| self.telnet_unencrypted(session));
+            .is_some_and(|session| self.telnet_unencrypted(session))
+            || self.desktop_unencrypted(id, cx);
         let x11 = self
             .x11
             .get(&id)

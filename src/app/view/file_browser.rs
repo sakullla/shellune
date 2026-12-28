@@ -221,9 +221,7 @@ impl ShelluneView {
             .flex_wrap()
             .items_center()
             .gap(metrics.space(spacing::HALF))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .pt(metrics.space(spacing::TIGHT))
+            .pt(metrics.space(spacing::HAIRLINE))
             .child(self.icon_text_button(
                 files_element_id(source, "failure.refresh"),
                 Icon::Refresh,
@@ -369,7 +367,6 @@ impl ShelluneView {
         let showing_search_results = active_search
             .is_some_and(|search| search.phase != crate::app::files::search::Phase::Confirm);
         let header = self.files_path_bar(id, source, browser, cx);
-        let path = browser.path().map(str::to_owned);
         let changing = browser.is_changing();
         let state = browser.state();
         let filter_shown = self.files_filter_shown(id, source);
@@ -420,8 +417,7 @@ impl ShelluneView {
                         let list_id = files_element_id(source, "list");
                         let list_scroll = self.files_list_scroll(source).clone();
                         let list_base = list_scroll.0.borrow().base_handle.clone();
-                        let has_parent = path.as_deref().is_some_and(|path| path != "/");
-                        let mut list = div()
+                        let list = div()
                             .id(list_id.clone())
                             .flex()
                             .flex_col()
@@ -444,9 +440,6 @@ impl ShelluneView {
                                 gpui::MouseButton::Right,
                                 self.files_blank_menu_listener(id, source, cx),
                             );
-                        if has_parent {
-                            list = list.child(self.files_parent_row(id, source, cx));
-                        }
                         let rows = self.files.rows(id, source);
                         // A folder of hundreds of entries is drawn a screenful at a time: only
                         // the rows in view are built, so turning the list does not rebuild every
@@ -457,7 +450,7 @@ impl ShelluneView {
                             list.child(self.files_empty_list(id, source, listing.is_empty(), cx))
                                 .into_any_element()
                         } else {
-                            let count = rows.len() + usize::from(has_parent);
+                            let count = rows.len();
                             gpui::uniform_list(
                                 list_id.clone(),
                                 count,
@@ -465,14 +458,7 @@ impl ShelluneView {
                                     move |view, range: std::ops::Range<usize>, _window, cx| {
                                         let rows = view.files.rows(id, source);
                                         range
-                                            .filter_map(|position| {
-                                                if has_parent && position == 0 {
-                                                    return Some(
-                                                        view.files_parent_row(id, source, cx)
-                                                            .into_any_element(),
-                                                    );
-                                                }
-                                                let index = position - usize::from(has_parent);
+                                            .filter_map(|index| {
                                                 rows.get(index).map(|entry| {
                                                     view.files_row(id, source, index, entry, cx)
                                                         .into_any_element()

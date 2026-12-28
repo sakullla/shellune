@@ -27,7 +27,6 @@ locale_table! {
         filtering: "Try a different name or clear the filter.", "换个名称试试，或清除筛选。";
         hidden_help: "Items with names starting with a dot are hidden.", "名称以点开头的文件和目录已隐藏。";
         local_source: "Local", "本机";
-        dual_source: "Both", "双栏";
         dual_hint: "Browse local and remote folders side by side", "并排浏览本机与远程目录";
         single_hint: "Return to a single folder", "切回单栏浏览";
         view_job: "View in queue", "查看任务";

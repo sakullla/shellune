@@ -18,27 +18,26 @@ const BACK_ROOM: f32 = 96.0;
 /// The most a column's source name takes of its path row.
 const SOURCE_NAME_SHARE: f32 = 0.3;
 
-/// How the local/remote/both switch is drawn.
+/// How the switch between this computer and the server is drawn. Showing both, and where
+/// the panel stands, are in the "⋯" menu at every width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app::view) enum SwitchFace {
-    /// One button that shows the other source; "both" is in the menu.
+    /// One button that shows the other source.
     #[default]
     Toggle,
-    /// Three segments, each an icon with its name in a tooltip.
+    /// Two segments, each an icon with its name in a tooltip.
     Icons,
-    /// Three segments with their names.
+    /// Two segments with their names.
     Words,
 }
 
 /// What the command row found room for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app::view) struct BarFit {
-    pub(in crate::app::view) switch: SwitchFace,
+    switch: SwitchFace,
     upload_words: bool,
-    /// Commands that apply here but did not fit, so the menu carries them.
+    /// Close applies here but did not fit, so the menu carries it.
     pub(in crate::app::view) close_folded: bool,
-    pub(in crate::app::view) layout_folded: bool,
-    pub(in crate::app::view) dock_folded: bool,
 }
 
 /// The widths [`BarFit::of`] chooses by.
@@ -51,7 +50,6 @@ struct BarNeeds {
     switch_words: Pixels,
     upload_words: Pixels,
     close: bool,
-    layout: bool,
 }
 
 impl BarFit {
@@ -65,8 +63,6 @@ impl BarFit {
             fits
         };
         let close_folded = needs.close && !take(needs.icon);
-        let layout_folded = needs.layout && !take(needs.icon);
-        let dock_folded = !take(needs.icon);
         let switch = if !take(needs.switch_icons) {
             SwitchFace::Toggle
         } else if take(needs.switch_words - needs.switch_icons) {
@@ -78,8 +74,6 @@ impl BarFit {
             switch,
             upload_words: switch == SwitchFace::Words && take(needs.upload_words),
             close_folded,
-            layout_folded,
-            dock_folded,
         }
     }
 }
@@ -138,7 +132,7 @@ impl BarState {
 }
 
 /// The room a compact button with an icon and `label` takes.
-pub(in crate::app::view) fn compact_button_room(label: &str, metrics: Metrics) -> Pixels {
+fn compact_button_room(label: &str, metrics: Metrics) -> Pixels {
     components::compact_label_reserved_width(label, metrics)
         + metrics.small_icon_size()
         + metrics.space(spacing::NARROW)
@@ -383,12 +377,12 @@ impl ShelluneView {
             .is_some_and(|browser| browser.state().failure().is_some())
     }
 
-    fn files_bar_needs(&self, id: SessionId, close: bool, layout: bool, extra: Pixels) -> BarNeeds {
+    fn files_bar_needs(&self, id: SessionId, close: bool, extra: Pixels) -> BarNeeds {
         let metrics = self.metrics();
         let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let strings = self.strings();
         let icon = metrics.hit_target() + metrics.space(spacing::HAIRLINE);
-        let track = metrics.space(spacing::HALF) * 4.0 + px(components::HAIRLINE_WIDTH) * 2.0;
+        let track = metrics.space(spacing::HALF) * 3.0 + px(components::HAIRLINE_WIDTH) * 2.0;
         let segment = |label: &str| components::segment_reserved_width(label, metrics);
         // The switch, upload and the menu, then download and the filter where they apply.
         let mut buttons = 3.0;
@@ -401,23 +395,19 @@ impl ShelluneView {
         BarNeeds {
             fixed: extra + icon * buttons,
             icon,
-            switch_icons: track + (segment("") + metrics.small_icon_size()) * 3.0 - icon,
-            switch_words: track
-                + segment(words.local_source)
-                + segment(strings.files_show_remote)
-                + segment(words.dual_source)
+            switch_icons: track + (segment("") + metrics.small_icon_size()) * 2.0 - icon,
+            switch_words: track + segment(words.local_source) + segment(strings.files_show_remote)
                 - icon,
             upload_words: compact_button_room(strings.transfers_upload, metrics)
                 - metrics.hit_target(),
             close,
-            layout,
         }
     }
 
     /// The width the drawer keeps for this row with every command named.
     pub(in crate::app::view) fn files_drawer_bar_room(&self, id: SessionId) -> Pixels {
-        let needs = self.files_bar_needs(id, false, false, px(0.0));
-        needs.fixed + needs.icon + needs.switch_words + needs.upload_words
+        let needs = self.files_bar_needs(id, false, px(0.0));
+        needs.fixed + needs.switch_words + needs.upload_words
     }
 
     /// An icon of the command row. Enter and Space are answered by [`Self::files_key`],
@@ -448,24 +438,16 @@ impl ShelluneView {
         id: SessionId,
         face: SwitchFace,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Option<gpui::AnyElement> {
         let metrics = self.metrics();
         let strings = self.strings();
         let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let wide = self.files_side_by_side();
         let shown = self.files.shown(id).unwrap_or(FileSource::Remote);
         if face == SwitchFace::Toggle {
+            // Both are on screen: there is no other one to show.
             if wide {
-                return self
-                    .files_bar_icon(
-                        "files.layout.toggle",
-                        Icon::SplitRight,
-                        words.single_hint,
-                        false,
-                        cx,
-                        |view, _, cx| view.toggle_files_dual_pane(cx),
-                    )
-                    .into_any_element();
+                return None;
             }
             let (key, icon, tip, other) = match shown {
                 FileSource::Remote => (
@@ -481,11 +463,12 @@ impl ShelluneView {
                     FileSource::Remote,
                 ),
             };
-            return self
-                .files_bar_icon(key, icon, tip, false, cx, move |view, _, cx| {
+            return Some(
+                self.files_bar_icon(key, icon, tip, false, cx, move |view, _, cx| {
                     view.files_show(id, other, cx);
                 })
-                .into_any_element();
+                .into_any_element(),
+            );
         }
         // The host and its address are the server side's tooltip, not a row of their own.
         let named = |source| {
@@ -516,7 +499,9 @@ impl ShelluneView {
                 ))
             }
         };
-        components::segmented(metrics)
+        // With both columns on screen neither is chosen, and either one brings back a
+        // single column.
+        let switch = components::segmented(metrics)
             .flex_none()
             .child(
                 segment(
@@ -543,23 +528,11 @@ impl ShelluneView {
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.files_show(id, FileSource::Remote, cx);
                 })),
-            )
-            .child(
-                segment(words.dual_source, Icon::SplitRight, wide)
-                    .id("files.layout.toggle")
-                    .debug_selector(|| "files.layout.toggle".to_owned())
-                    .tooltip(components::tooltip(if wide {
-                        words.single_hint
-                    } else {
-                        words.dual_hint
-                    }))
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_files_dual_pane(cx))),
-            )
-            .into_any_element()
+            );
+        Some(switch.into_any_element())
     }
 
-    /// The command row: where the files are, upload, the filter, "⋯", and the panel's own
-    /// place and close. `tabs` are the names of the tools sharing this dock column.
+    /// The command row: where the files are, upload, the filter, "⋯", and close. `tabs` are the names of the tools sharing this dock column.
     pub(in crate::app::view) fn files_toolbar_controls(
         &self,
         id: SessionId,
@@ -571,9 +544,6 @@ impl ShelluneView {
         let strings = self.strings();
         let words = copy::sftp_ux::sftp_ux_for(self.workspace.locale());
         let in_drawer = self.files_hosted_in_bottom_drawer();
-        let layout = (!in_drawer)
-            .then(|| self.right_dock_layout_toggle_button(DockTool::Files, cx))
-            .flatten();
         let back = (!in_drawer)
             .then(|| self.right_dock_back_to_terminal_button(cx))
             .flatten();
@@ -585,7 +555,7 @@ impl ShelluneView {
                 None => 0.0,
             } + if back.is_some() { BACK_ROOM } else { 0.0 },
         );
-        let needs = self.files_bar_needs(id, !in_drawer, layout.is_some(), extra);
+        let needs = self.files_bar_needs(id, !in_drawer, extra);
         let fit = BarFit::of(room, &needs);
         self.files_bar.fit.set(fit);
 
@@ -621,32 +591,25 @@ impl ShelluneView {
             .files_menu
             .as_ref()
             .is_some_and(|menu| menu.toolbar && menu.session == id);
-        let more = self.files_has_more(id).then(|| {
-            div()
-                .flex_none()
-                .on_children_prepainted(move |bounds, _window, _cx| {
-                    if let Some(button) = bounds.first() {
-                        more_at.set(button.bottom_left());
-                    }
-                })
-                .child(
-                    self.files_bar_icon(
-                        "files.more",
-                        Icon::More,
-                        words.more_actions,
-                        menu_open,
-                        cx,
-                        move |view, _, cx| view.files_open_more(id, cx),
-                    )
-                    .track_focus(&self.files_bar.more_focus)
-                    .focus(files_focus_ring),
+        let more = div()
+            .flex_none()
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                if let Some(button) = bounds.first() {
+                    more_at.set(button.bottom_left());
+                }
+            })
+            .child(
+                self.files_bar_icon(
+                    "files.more",
+                    Icon::More,
+                    words.more_actions,
+                    menu_open,
+                    cx,
+                    move |view, _, cx| view.files_open_more(id, cx),
                 )
-        });
-        let (dock_icon, dock_tip) = if in_drawer {
-            (Icon::SplitRight, words.dock_to_right)
-        } else {
-            (Icon::SplitDown, words.dock_to_bottom)
-        };
+                .track_focus(&self.files_bar.more_focus)
+                .focus(files_focus_ring),
+            );
 
         div()
             .flex()
@@ -661,7 +624,7 @@ impl ShelluneView {
                 }
             }))
             .children(tabs)
-            .child(switch)
+            .children(switch)
             .when(!in_drawer && !named, |row| row.child(div().flex_1()))
             .child(upload)
             .when(failed, |row| {
@@ -692,18 +655,7 @@ impl ShelluneView {
                     .focus(files_focus_ring),
                 )
             })
-            .children(more)
-            .children(layout.filter(|_| !fit.layout_folded))
-            .when(!fit.dock_folded, |row| {
-                row.child(self.files_bar_icon(
-                    "files.dock.toggle",
-                    dock_icon,
-                    dock_tip,
-                    false,
-                    cx,
-                    |view, _, cx| view.toggle_files_dock_placement(cx),
-                ))
-            })
+            .child(more)
             .children(back)
             .when(!in_drawer && !fit.close_folded, |row| {
                 row.child(self.files_bar_icon(

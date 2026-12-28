@@ -194,40 +194,6 @@ impl ShelluneView {
             .child(action.mt(metrics.space(spacing::HALF)))
     }
 
-    /// The row that leads to the parent directory.
-    pub(super) fn files_parent_row(
-        &self,
-        id: SessionId,
-        source: FileSource,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let metrics = self.metrics();
-        let parent_id = files_element_id(source, "parent");
-        components::compact_row_frame(ControlState::Resting, false, metrics)
-            .h(files_entry_height(metrics))
-            .id(parent_id.clone())
-            .debug_selector(move || parent_id.to_string())
-            .text_size(metrics.label_size())
-            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, _event, _window, cx| {
-                view.files_up(id, source, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(metrics.hit_target())
-                    .child(icons::icon(
-                        Icon::ArrowUp,
-                        metrics.small_icon_size(),
-                        theme::swatch(palette::TEXT_MUTED),
-                    )),
-            )
-            .child(SharedString::from(self.strings().files_parent_row))
-    }
-
     /// One entry of the listing on one line: icon, name, size, and its actions.
     ///
     /// A folder opens on click; a file is selected on click and can be dragged to

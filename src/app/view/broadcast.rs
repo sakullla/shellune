@@ -984,15 +984,6 @@ impl ShelluneView {
             ));
         }
 
-        let hint = |keys: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE))
-                .child(components::kbd(keys, metrics))
-                .child(label)
-        };
-
         let header = div()
             .flex()
             .items_center()
@@ -1005,29 +996,22 @@ impl ShelluneView {
             .border_color(theme::swatch(palette::BORDER))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
                     .min_w_0()
-                    .child(icons::icon(
-                        Icon::Broadcast,
-                        metrics.icon_size(),
-                        Tone::Warning.text(),
-                    ))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.picker_title),
-                    ),
+                    .truncate()
+                    .text_size(metrics.label_size())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(strings.picker_title),
             )
             .child(
                 components::icon_only_button(Icon::Close, metrics)
                     .id("broadcast.picker.close")
                     .debug_selector(|| "broadcast.picker.close".to_owned())
                     .size(metrics.hit_target())
+                    .tooltip(components::tooltip(format!(
+                        "{} (Esc)",
+                        strings.picker_done
+                    )))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.close_broadcast_picker(window, cx);
                     })),
@@ -1104,17 +1088,6 @@ impl ShelluneView {
                         this.broadcast_select_all_live(tab, cx);
                     })),
             );
-
-        let keys = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.space(spacing::SNUG))
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
-            .child(hint("\u{2191}\u{2193}", strings.picker_key_move))
-            .child(hint("Space", strings.picker_key_toggle))
-            .child(hint("Esc", strings.picker_key_done));
 
         let footer = div()
             .flex()
@@ -1196,8 +1169,7 @@ impl ShelluneView {
                                 .debug_selector(|| "broadcast.picker.refused".to_owned())
                                 .child(strings.picker_keep_two),
                         )
-                    })
-                    .child(keys),
+                    }),
             )
             .child(footer);
 
@@ -1241,6 +1213,12 @@ impl ShelluneView {
                 move || selector.clone()
             })
             .group(components::CHECK_GROUP)
+            .when(row.selectable, |row| {
+                row.tooltip(components::tooltip(format!(
+                    "{} (Space)",
+                    copy::broadcast_for(self.workspace.locale()).picker_key_toggle
+                )))
+            })
             .flex()
             .items_center()
             .w_full()
