@@ -24,13 +24,13 @@ impl ShelluneView {
             .max(metrics.control_height() + metrics.space(spacing::NARROW))
     }
 
-    /// The page's one button: a menu of what can be added to the vault.
     /// Opens the menu of the button for a new record, for a capture.
     #[cfg(feature = "ui-capture")]
     pub(crate) fn capture_vault_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_picker(PickerKind::VaultNew, 3, window, cx);
     }
 
+    /// The page's one button: a menu of what can be added to the vault.
     pub(super) fn vault_new(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.security_strings();

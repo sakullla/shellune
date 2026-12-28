@@ -183,11 +183,18 @@ impl ShelluneView {
             && self.monitor_surface_width(metrics) < metrics.scale(ENGLISH_TABS_MIN_WIDTH);
         let mut tabs = div()
             .flex()
-            .flex_wrap()
-            .min_w_0()
             .items_center()
             .when(!compact, |tabs| tabs.gap(metrics.space(spacing::HAIRLINE)))
-            .when(stacked, |bar| bar.w_full())
+            // A row of its own wraps where the panel is too narrow for the names. Beside the
+            // controls the tabs are as wide as their names, where rounding would wrap the
+            // last one, so they stay on one line and the controls move down instead.
+            .map(|bar| {
+                if stacked {
+                    bar.flex_wrap().min_w_0().w_full()
+                } else {
+                    bar.flex_none()
+                }
+            })
             .debug_selector(|| "monitor.tabs".to_owned());
 
         for tab in self.monitor_prefs.enabled_tabs() {

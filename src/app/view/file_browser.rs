@@ -328,12 +328,10 @@ impl ShelluneView {
         };
         let question = self.files_question(id, source, cx);
         // In the drawer, the form uses its column while the opposite folder stays visible.
-        // The panel keeps its own scroll handle so Tab can still reveal validation rows.
         if self.files_hosted_in_bottom_drawer()
             && let Some(form) = question
         {
             let panel_id = files_element_id(source, "panel");
-            let scroll = self.files_panel_scroll(source);
             return div()
                 .id(panel_id.clone())
                 .debug_selector(move || panel_id.to_string())
@@ -344,20 +342,16 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .p(metrics.space(spacing::TIGHT))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
+                .px(metrics.space(spacing::TIGHT))
+                .py(metrics.space(spacing::HALF))
+                .overflow_hidden()
                 .track_focus(self.files_panel_focus(source))
                 .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
                     if view.files_key(id, source, event, window, cx) {
                         cx.stop_propagation();
                     }
                 }))
-                .child(form)
-                .child(crate::app::scrollbar::bar(
-                    files_element_id(source, "panel.scrollbar"),
-                    scroll.clone(),
-                ));
+                .child(form);
         }
         let active_search = if source == FileSource::Remote {
             self.files.search(id)
@@ -410,6 +404,16 @@ impl ShelluneView {
                     {
                         div().into_any_element()
                     }
+                    // Under a form the card has what the form leaves, and turns by itself.
+                    BrowseState::Failed(failure) if asking => div()
+                        .id(files_element_id(source, "failure.scroll"))
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.files_failure(id, source, failure, cx))
+                        .into_any_element(),
                     BrowseState::Failed(failure) => self
                         .files_failure(id, source, failure, cx)
                         .into_any_element(),
@@ -485,7 +489,11 @@ impl ShelluneView {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .min_h(
+                            // A form over the listing comes first: its answers stay in view
+                            // where the two do not fit together.
+                            .min_h(if asking {
+                                px(0.0)
+                            } else {
                                 metrics.compact_control_height()
                                     + if filter_shown {
                                         metrics.control_height()
@@ -493,8 +501,8 @@ impl ShelluneView {
                                         px(0.0)
                                     }
                                     + files_entry_height(metrics) * 2.0
-                                    + metrics.space(spacing::HAIRLINE) * 2.0,
-                            )
+                                    + metrics.space(spacing::HAIRLINE) * 2.0
+                            })
                             .overflow_hidden()
                             .gap(metrics.space(spacing::HAIRLINE))
                             .when(filter_shown, |column| {
@@ -604,7 +612,7 @@ impl ShelluneView {
             .flex_col()
             .flex_1()
             .min_w_0()
-            .when(listing || showing_search_results, |content| {
+            .when(listing || showing_search_results || asking, |content| {
                 content.min_h_0()
             })
             .gap(metrics.space(if compact {

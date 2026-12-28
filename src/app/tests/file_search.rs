@@ -108,6 +108,210 @@ async fn files_delete_confirmation_refuses_a_different_folder_or_a_newly_recursi
     click(cx, "files.question.confirm");
     assert!(cx.debug_bounds("files.question.problem").is_some());
     assert!(deleted_paths(&remote).is_empty());
+    click(cx, "files.question.cancel");
+    every_file_form_keeps_its_answers_in_view(cx, &view, id, &remote);
+}
+
+/// In the smallest window, at every text size and spacing and in both languages, each form
+/// of the file view shows both of its buttons whole, beside the terminal and in the drawer.
+/// What does not fit above them is scrolled to, by the wheel and by the keyboard.
+fn every_file_form_keeps_its_answers_in_view(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    remote: &FileAnswers,
+) {
+    use crate::app::theme::{UiDensity, Zoom};
+    let folder = "/archive/releases of the year/2026-12 candidate builds";
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.files_list_at_for_test(id, FileSource::Remote, folder, cx)
+        })
+    });
+    let entries = [
+        ("docs", Directory),
+        ("a.txt", File),
+        ("b.txt", File),
+        ("c.txt", File),
+        ("d.txt", File),
+        ("e.txt", File),
+    ];
+    remote.reply(requested(remote, folder), folder, &entries);
+    pump_files(cx, view);
+    redraw(cx);
+    let settle = |cx: &mut VisualTestContext, window, locale, density, zoom| {
+        cx.simulate_resize(window);
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_locale(locale);
+                view.set_ui_density_for_test(density, cx);
+                view.set_zoom_for_test(zoom, cx);
+            })
+        });
+        redraw(cx);
+        redraw(cx);
+    };
+    let turn = |cx: &mut VisualTestContext, at: gpui::Point<Pixels>, by: f32| {
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: at,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(by))),
+            modifiers: Modifiers::default(),
+            touch_phase: Default::default(),
+        });
+        redraw(cx);
+    };
+    // What opens each form, and the first and the last thing above its buttons.
+    let heading = "files.question.heading";
+    let forms: [(&str, &str, &str, &str); 9] = [
+        (
+            "more",
+            "files.menu.new_file",
+            heading,
+            "files.question.input",
+        ),
+        ("more", "files.menu.new", heading, "files.question.input"),
+        ("more", "files.menu.goto", heading, "files.question.input"),
+        ("row", "files.menu.rename", heading, "files.question.input"),
+        ("row", "files.menu.chmod", heading, "files.question.input"),
+        ("row", "files.menu.delete", heading, "files.question.note"),
+        ("", "files.upload", heading, "files.question.recursive"),
+        ("", "files.download.1", heading, "files.question.recursive"),
+        (
+            "marked",
+            "files.menu.delete",
+            heading,
+            "files.question.note",
+        ),
+    ];
+    for drawer in [false, true] {
+        settle(
+            cx,
+            design_window(),
+            Locale::English,
+            UiDensity::Auto,
+            Zoom::Regular,
+        );
+        if drawer {
+            pick(cx, "files.more", "files.menu.dock");
+            redraw(cx);
+        }
+        for (from, opener, first, last) in forms {
+            settle(
+                cx,
+                design_window(),
+                Locale::English,
+                UiDensity::Auto,
+                Zoom::Regular,
+            );
+            match from {
+                "more" => pick(cx, "files.more", opener),
+                "row" | "marked" => {
+                    if from == "marked" {
+                        click(cx, "files.mark.all");
+                        redraw(cx);
+                    }
+                    right_click(cx, "files.row.1");
+                    redraw(cx);
+                    click(cx, opener);
+                }
+                _ => {
+                    click(cx, "files.row.1");
+                    click(cx, opener);
+                }
+            }
+            for locale in [Locale::English, Locale::Chinese] {
+                for density in [
+                    UiDensity::Compact,
+                    UiDensity::Regular,
+                    UiDensity::Comfortable,
+                ] {
+                    for zoom in Zoom::ALL {
+                        settle(cx, size(px(720.0), px(480.0)), locale, density, zoom);
+                        let what = format!(
+                            "{from} {opener}, drawer {drawer}, {locale:?} {density:?} {zoom:?}"
+                        );
+                        let answers = |cx: &mut VisualTestContext| {
+                            let panel = bounds_of(cx, "files.panel");
+                            for button in ["files.question.cancel", "files.question.confirm"] {
+                                let at = bounds_of(cx, button);
+                                assert_inside_bounds(at, panel, &format!("{what}: {button}"));
+                            }
+                        };
+                        answers(cx);
+                        let rows = bounds_of(cx, "files.question.rows");
+                        assert!(
+                            rows.size.height >= px(48.0)
+                                && rows.bottom() <= bounds_of(cx, "files.question.confirm").top(),
+                            "{what}: {rows:?}"
+                        );
+                        let at = point(rows.left() + px(6.0), rows.center().y);
+                        for (by, edge) in [(-2000.0, last), (2000.0, first)] {
+                            turn(cx, at, by);
+                            let edge_at = bounds_of(cx, edge);
+                            assert_inside_bounds(edge_at, rows, &format!("{what}: {edge}"));
+                            answers(cx);
+                        }
+                        // Back to the first control of the form, and on to its answer.
+                        for (key, steps) in [("shift-tab", 7), ("tab", 8)] {
+                            for _ in 0..steps {
+                                press_key(cx, key);
+                                redraw(cx);
+                                let selector = match files_stop(cx, view).map(|(_, stop)| stop) {
+                                    Some(FilesStop::QuestionLocal) => "files.question.input",
+                                    Some(FilesStop::QuestionRemote) => "files.question.remote",
+                                    Some(FilesStop::QuestionSftp) => "files.question.protocol.sftp",
+                                    Some(FilesStop::QuestionScp) => "files.question.protocol.scp",
+                                    Some(FilesStop::QuestionRecursive) => {
+                                        "files.question.recursive"
+                                    }
+                                    Some(FilesStop::QuestionCancel) => continue,
+                                    _ => break,
+                                };
+                                let held = bounds_of(cx, selector);
+                                assert_inside_bounds(held, rows, &format!("{what}: {selector}"));
+                                if selector.ends_with("input") || selector.ends_with("remote") {
+                                    let label = bounds_of(cx, &format!("{selector}.label"));
+                                    assert_inside_bounds(
+                                        label,
+                                        rows,
+                                        &format!("{what}: its label"),
+                                    );
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            files_stop(cx, view).map(|(_, stop)| stop),
+                            Some(FilesStop::QuestionConfirm),
+                            "{what}"
+                        );
+                    }
+                }
+            }
+            if opener == "files.menu.new_file" {
+                // A refused name says why, in view, however little room there is.
+                click(cx, "files.question.confirm");
+                redraw(cx);
+                assert_inside_bounds(
+                    bounds_of(cx, "files.question.problem"),
+                    bounds_of(cx, "files.question.rows"),
+                    &format!("{opener}, drawer {drawer}: the reason"),
+                );
+            }
+            click(cx, "files.question.cancel");
+            if from == "marked" {
+                settle(
+                    cx,
+                    design_window(),
+                    Locale::English,
+                    UiDensity::Auto,
+                    Zoom::Regular,
+                );
+                click(cx, "files.mark.all");
+            }
+            redraw(cx);
+        }
+    }
 }
 
 #[gpui::test]

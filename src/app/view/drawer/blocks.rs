@@ -32,13 +32,13 @@ const FILTERS: [BlockFilter; 5] = [
     BlockFilter::Unknown,
 ];
 
-/// The width the status words keep, so the commands beside them line up, before zoom.
 /// How much of the drawer the list of commands takes.
 const LIST_SHARE: f32 = 0.41;
 /// The same in a drawer whose details have no room for all their words.
 const NARROW_LIST_SHARE: f32 = 0.35;
 /// What the status and the time of a command take at the head of its details.
 const HEADER_STATUS_WIDTH: f32 = 100.0;
+/// The width the status words keep, so the commands beside them line up, before zoom.
 const STATUS_WIDTH: f32 = 80.0;
 
 type Source = (EntityId, EventTag);

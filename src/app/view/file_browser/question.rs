@@ -1,5 +1,8 @@
 //! Inline file operations. The rows used to draw the form also tell keyboard
-//! navigation which part of a scrollable pane needs to be revealed.
+//! navigation which part of the form needs to be revealed.
+//!
+//! The two buttons stay under the rows. Where the form does not fit in its column, the
+//! rows scroll and the buttons keep their place, so an answer is never out of reach.
 use super::*;
 
 type QuestionRows = Vec<(Vec<FilesStop>, Div)>;
@@ -108,64 +111,102 @@ impl ShelluneView {
                     .child(SharedString::from(problem)),
             ));
         }
-        rows.push((
-            vec![FilesStop::QuestionCancel, FilesStop::QuestionConfirm],
-            div()
-                .flex()
-                .items_center()
-                .w_full()
-                .justify_end()
-                .gap(metrics.space(spacing::TIGHT))
-                .child(
-                    self.text_button(
-                        SharedString::from("files.question.cancel"),
-                        strings.files_cancel,
-                        Variant::Secondary,
-                        cx,
-                        |view, cx| view.files_cancel_change(cx),
-                    )
-                    .track_focus(&self.files_question_cancel_focus)
-                    .focus(files_focus_ring),
+        let answers = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .justify_end()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(
+                self.text_button(
+                    SharedString::from("files.question.cancel"),
+                    strings.files_cancel,
+                    Variant::Secondary,
+                    cx,
+                    |view, cx| view.files_cancel_change(cx),
                 )
-                .child(
-                    self.text_button(
-                        SharedString::from("files.question.confirm"),
-                        confirm,
-                        if danger {
-                            Variant::Danger
-                        } else {
-                            Variant::Primary
-                        },
-                        cx,
-                        |view, cx| view.submit_files_change(cx),
-                    )
-                    .track_focus(&self.files_question_confirm_focus)
-                    .focus(files_focus_ring),
-                ),
-        ));
+                .track_focus(&self.files_question_cancel_focus)
+                .focus(files_focus_ring),
+            )
+            .child(
+                self.text_button(
+                    SharedString::from("files.question.confirm"),
+                    confirm,
+                    if danger {
+                        Variant::Danger
+                    } else {
+                        Variant::Primary
+                    },
+                    cx,
+                    |view, cx| view.submit_files_change(cx),
+                )
+                .track_focus(&self.files_question_confirm_focus)
+                .focus(files_focus_ring),
+            );
         let stored = self.files_rows.clone();
         let (stops, children): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let rows = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .gap(metrics.space(spacing::TIGHT))
+            .children(children)
+            .on_children_prepainted(move |bounds, window, _cx| {
+                let offset = window.element_offset();
+                let mut rows = stored.borrow_mut();
+                rows.retain(|(at, _, _)| *at != source);
+                for (row, stops) in bounds.iter().zip(&stops) {
+                    for stop in stops {
+                        rows.push((
+                            source,
+                            *stop,
+                            gpui::Bounds {
+                                origin: row.origin - offset,
+                                size: row.size,
+                            },
+                        ));
+                    }
+                }
+            });
+        let scroll = &self.files_question_scroll;
+        // The form takes no more height than its column has, and what it lacks is taken
+        // from the rows alone.
         Some(
             components::inline_form(tone, metrics)
+                .flex_shrink()
+                .min_h_0()
                 .debug_selector(|| "files.question".to_owned())
-                .children(children)
-                .on_children_prepainted(move |bounds, window, _cx| {
-                    let offset = window.element_offset();
-                    let mut rows = stored.borrow_mut();
-                    rows.retain(|(at, _, _)| *at != source);
-                    for (row, stops) in bounds.iter().zip(&stops) {
-                        for stop in stops {
-                            rows.push((
-                                source,
-                                *stop,
-                                gpui::Bounds {
-                                    origin: row.origin - offset,
-                                    size: row.size,
-                                },
-                            ));
-                        }
-                    }
-                }),
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink()
+                        .min_h_0()
+                        // As wide as the form with its padding, so the scrollbar stands
+                        // beside the rows and a field's glow is not cut.
+                        .mx(-metrics.space(spacing::SNUG))
+                        .child(
+                            div()
+                                .id("files.question.rows")
+                                .debug_selector(|| "files.question.rows".to_owned())
+                                .flex()
+                                .flex_col()
+                                .flex_shrink()
+                                .min_h_0()
+                                .px(metrics.space(spacing::SNUG))
+                                .overflow_y_scroll()
+                                .track_scroll(scroll)
+                                .child(rows),
+                        )
+                        .child(crate::app::scrollbar::bar(
+                            "files.question.scrollbar",
+                            scroll.clone(),
+                        )),
+                )
+                .child(answers),
         )
     }
 

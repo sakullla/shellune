@@ -22,7 +22,6 @@ impl ShelluneView {
             .child(components::form_section(label, self.metrics()))
     }
 
-    /// Short choices share the heading line, leaving room for the full risk note.
     /// What a row of a host form has at least, inside the dialog's margins.
     pub(super) fn host_form_width(&self) -> gpui::Pixels {
         let metrics = self.metrics();
@@ -30,6 +29,7 @@ impl ShelluneView {
             - metrics.space(spacing::LOOSE) * 4.0
     }
 
+    /// Short choices share the heading line, leaving room for the full risk note.
     pub(super) fn host_switch_section(&self, label: &'static str, row: Div) -> Div {
         let metrics = self.metrics();
         self.host_basic_fields()

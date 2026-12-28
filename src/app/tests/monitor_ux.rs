@@ -1053,6 +1053,14 @@ fn the_filters_stay_in_their_track_above_the_table(
                     bounds_of(vcx, "monitor.header"),
                     &format!("{place} {zoom:?} {locale:?} {density:?}: the last sample"),
                 );
+                let row = bounds_of(vcx, "monitor.tab_row");
+                let first = bounds_of(vcx, "monitor.tab.resources");
+                for tab in ["resources", "processes", "ports", "containers", "services"] {
+                    let at = bounds_of(vcx, &format!("monitor.tab.{tab}"));
+                    let what = format!("{place} {zoom:?} {locale:?} {density:?}: {tab}");
+                    assert_inside_bounds(at, row, &what);
+                    assert!(docked || at.top() == first.top(), "{what}: {at:?}");
+                }
                 click(vcx, "monitor.interval");
                 redraw(vcx);
                 let menu = bounds_of(vcx, "monitor.interval.menu");

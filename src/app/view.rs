@@ -1729,6 +1729,8 @@ pub struct ShelluneView {
     files_local_list_scroll: UniformListScrollHandle,
     files_remote_list_scroll: UniformListScrollHandle,
     files_delete_scroll: UniformListScrollHandle,
+    /// The rows of the open question, above its two buttons.
+    files_question_scroll: gpui::ScrollHandle,
     files_search_scroll: UniformListScrollHandle,
     /// Focus of the file view's keyboard stops (R4), in the order [`files_stops`] gives.
     ///
@@ -4895,6 +4897,7 @@ impl ShelluneView {
             files_local_list_scroll: UniformListScrollHandle::new(),
             files_remote_list_scroll: UniformListScrollHandle::new(),
             files_delete_scroll: UniformListScrollHandle::new(),
+            files_question_scroll: gpui::ScrollHandle::new(),
             files_search_scroll: UniformListScrollHandle::new(),
             files_bar: file_browser::toolbar::BarState::new(cx),
             side_panel_held: None,
@@ -26292,6 +26295,7 @@ impl ShelluneView {
         };
         self.files.cancel_bookmark(id, source);
         self.files_delete_scroll = UniformListScrollHandle::new();
+        self.files_question_scroll = gpui::ScrollHandle::new();
         self.files_dialog = Some(FilesDialog::Delete {
             session: id,
             source,
@@ -26340,6 +26344,7 @@ impl ShelluneView {
             .retain(|(at, _, _)| *at != dialog.source());
         self.files
             .cancel_bookmark(dialog.session(), dialog.source());
+        self.files_question_scroll = gpui::ScrollHandle::new();
         self.files_dialog = Some(dialog);
         for (remote_path, input) in [(false, Some(&field)), (true, remote.as_ref())] {
             let Some(input) = input else {
@@ -26459,6 +26464,18 @@ impl ShelluneView {
     /// open - keeps the question on screen with the reason beside it, because a
     /// confirmation button that does nothing cannot be told apart from a broken one.
     fn submit_files_change(&mut self, cx: &mut Context<Self>) {
+        self.send_files_change(cx);
+        // The reason a form was refused is its last row, which may be out of view.
+        if self
+            .files_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.problem().is_some() || dialog.path_problem().is_some())
+        {
+            self.files_question_scroll.scroll_to_bottom();
+        }
+    }
+
+    fn send_files_change(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.files_dialog.clone() else {
             return;
         };
@@ -27249,6 +27266,18 @@ impl ShelluneView {
         }
     }
 
+    /// The scroll of the box one control stands in: the rows of a question, or the column.
+    fn files_scroll_of(&self, source: FileSource, stop: FilesStop) -> &gpui::ScrollHandle {
+        match stop {
+            FilesStop::QuestionLocal
+            | FilesStop::QuestionRemote
+            | FilesStop::QuestionSftp
+            | FilesStop::QuestionScp
+            | FilesStop::QuestionRecursive => &self.files_question_scroll,
+            _ => self.files_panel_scroll(source),
+        }
+    }
+
     /// The scroll of one column's listing, which turns the entries in it.
     fn files_list_scroll(&self, source: FileSource) -> &UniformListScrollHandle {
         match source {
@@ -27522,6 +27551,8 @@ impl ShelluneView {
             | FilesStop::RowAction(_)
             | FilesStop::ToolbarUpload
             | FilesStop::ToolbarDownload => None,
+            // The two buttons of a question stay under its rows.
+            FilesStop::QuestionCancel | FilesStop::QuestionConfirm => None,
             // The follow switch sits in the path row beside the refresh (R15).
             FilesStop::Follow => self.files_panel_scroll(source).bounds_for_item(0),
             _ => self
@@ -27533,22 +27564,22 @@ impl ShelluneView {
         }
     }
 
-    /// Turns one column the least amount that shows the whole of a control's row (R4).
+    /// Turns a box the least amount that shows the whole of a control's row (R4).
     ///
-    /// The row is in the column's own content, so the turn is the distance between that
-    /// content and the column's viewport. A control already inside the slice does not move
-    /// the page under the user's eyes; a row taller than the slice is read from its top.
-    fn files_turn_to(&self, source: FileSource, row: gpui::Bounds<gpui::Pixels>) {
-        let scroll = self.files_panel_scroll(source);
+    /// The row is in the box's own content, so the turn is the distance between that
+    /// content and the box's viewport. A control already inside the slice does not move
+    /// the page under the user's eyes; a row taller than the slice shows its end, where
+    /// the control stands under its label.
+    fn files_turn_to(&self, scroll: &gpui::ScrollHandle, row: gpui::Bounds<gpui::Pixels>) {
         let viewport = scroll.bounds();
         let offset = scroll.offset();
         let floor = viewport.origin.y + viewport.size.height;
         let top = row.origin.y + offset.y;
         let mut y = offset.y;
-        if row.size.height >= viewport.size.height || top < viewport.origin.y {
-            y = viewport.origin.y - row.origin.y;
-        } else if top + row.size.height > floor {
+        if row.size.height >= viewport.size.height || top + row.size.height > floor {
             y = floor - row.origin.y - row.size.height;
+        } else if top < viewport.origin.y {
+            y = viewport.origin.y - row.origin.y;
         }
         // The offset is zero at the top and minus what does not fit at the bottom.
         let y = y.min(px(0.0)).max(-scroll.max_offset().height);
@@ -27582,13 +27613,15 @@ impl ShelluneView {
                 | FilesStop::More
                 | FilesStop::RowAction(_)
                 | FilesStop::ToolbarUpload
-                | FilesStop::ToolbarDownload,
+                | FilesStop::ToolbarDownload
+                | FilesStop::QuestionCancel
+                | FilesStop::QuestionConfirm,
                 _,
             ) => {}
             (FilesStop::CardUpload | FilesStop::CardDownload, _) => {
                 self.files_panel_scroll(source).scroll_to_bottom();
             }
-            (_, Some(row)) => self.files_turn_to(source, row),
+            (_, Some(row)) => self.files_turn_to(self.files_scroll_of(source, stop), row),
             (_, None) => {
                 // The control's row is not known yet, so the turn waits for the frame that
                 // draws it. A stop that left the screen in the meantime - a question that
@@ -27599,7 +27632,7 @@ impl ShelluneView {
                         && view.files_stops(id).contains(&(source, stop))
                         && let Some(row) = view.files_row_of(source, stop)
                     {
-                        view.files_turn_to(source, row);
+                        view.files_turn_to(view.files_scroll_of(source, stop), row);
                         cx.notify();
                     }
                 });
@@ -27734,8 +27767,9 @@ impl ShelluneView {
 
     /// Turns the pane that holds the keyboard (R4).
     ///
-    /// Scroll the listing first, then the column containing the dialog or
-    /// error details. Home and End move to the corresponding edge.
+    /// Scroll the rows of an open question first where they do not all fit, then the
+    /// listing, then the column with its error details. Home and End move to the
+    /// corresponding edge.
     fn files_turn(&mut self, source: FileSource, key: &str, cx: &mut Context<Self>) {
         let listing = self
             .files_list_scroll(source)
@@ -27743,7 +27777,13 @@ impl ShelluneView {
             .borrow()
             .base_handle
             .clone();
-        let target = if listing.max_offset().height > px(0.0) {
+        let asking = self
+            .files_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.source() == source);
+        let target = if asking && self.files_question_scroll.max_offset().height > px(0.0) {
+            self.files_question_scroll.clone()
+        } else if listing.max_offset().height > px(0.0) {
             listing
         } else {
             self.files_panel_scroll(source).clone()

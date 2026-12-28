@@ -1858,6 +1858,10 @@ pub fn menu_entry_selected(
             div()
                 .flex_1()
                 .min_w_0()
+                // A known height, so that the words are not measured once more at their own
+                // rounded width and cut there while the row has room for them.
+                .h(metrics.compact_control_height())
+                .line_height(metrics.compact_control_height())
                 .truncate()
                 .debug_selector(move || format!("{selector}.label"))
                 .child(label.into()),
