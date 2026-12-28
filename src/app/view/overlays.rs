@@ -5212,7 +5212,7 @@ impl ShelluneView {
                     button(
                         "highlights.close",
                         copy::ux().tool_close,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         cx,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -5231,7 +5231,7 @@ impl ShelluneView {
             let back = button(
                 "highlights.cancel",
                 ops.highlights_cancel,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
             )
             .on_click(cx.listener(|this, _event, _window, cx| this.show_highlight_list(cx)));

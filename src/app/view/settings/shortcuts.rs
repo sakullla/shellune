@@ -9,20 +9,12 @@ impl ShelluneView {
         let metrics = self.metrics();
         let words = workbench_ux_for(self.workspace.locale());
         let active = self.settings_nav.changed_only;
-        let matches = self
-            .key_rows_indexed_for(self.keys_search.read(cx).text())
-            .len();
         let changed = components::segment(words.shortcuts_changed, active, metrics)
             .id("settings.keys.changed")
             .debug_selector(|| "settings.keys.changed".to_owned())
-            .border_1()
-            .border_color(theme::swatch(if active {
-                palette::ACCENT
-            } else {
-                palette::BORDER
-            }))
             .when(active, |button| {
                 button
+                    .border_color(theme::clear())
                     .bg(theme::swatch(palette::ACCENT_TINT))
                     .text_color(theme::swatch(palette::ACCENT_ON_TINT))
             })
@@ -40,8 +32,7 @@ impl ShelluneView {
             .flex_none()
             .min_w_0()
             .w_full()
-            .pt(metrics.space(spacing::BASE))
-            .pr(metrics.space(spacing::BASE))
+            .pb(metrics.space(spacing::TIGHT))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "settings.keys.toolbar".to_owned())
             .child(
@@ -49,7 +40,7 @@ impl ShelluneView {
                     .flex()
                     .min_w_0()
                     .items_center()
-                    .gap(metrics.space(spacing::SNUG))
+                    .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
                             .flex()
@@ -58,79 +49,48 @@ impl ShelluneView {
                             .debug_selector(|| "settings.keys.search".to_owned())
                             .child(self.keys_search.clone()),
                     )
-                    .child(changed),
+                    .child(changed)
+                    .child(self.settings_keys_reset_all(cx)),
             )
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap(metrics.space(spacing::SNUG))
-                    .child(self.settings_keys_scope(cx).flex_1())
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .debug_selector(|| "settings.keys.matches".to_owned())
-                            .child(copy::fill_count(words.shortcuts_matches, matches)),
-                    ),
-            )
+            .child(self.settings_keys_scope(cx))
     }
 
-    pub(super) fn settings_keys_footer(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
-        let ux = copy::ux_for(self.workspace.locale());
-        let count = self.keymap.custom_count();
-        let state = if count > 0 {
-            components::ControlState::Resting
-        } else {
-            components::ControlState::Disabled
-        };
-        div()
-            .flex()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::SNUG))
-            .pr(metrics.space(spacing::BASE))
-            .py(metrics.space(spacing::SNUG))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(ux.settings_keys_hint),
+    /// How many actions a search, a scope or "Changed" left, beside the page's title. The
+    /// whole catalogue is not counted (R5).
+    pub(super) fn settings_keys_count(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let query = self.keys_search.read(cx).text();
+        let nav = &self.settings_nav;
+        if query.trim().is_empty() && nav.scope.is_none() && !nav.changed_only {
+            return None;
+        }
+        let words = workbench_ux_for(self.workspace.locale());
+        let matches = self.key_rows_indexed_for(query).len();
+        Some(
+            components::page_count(
+                copy::fill_count(words.shortcuts_matches, matches),
+                self.metrics(),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(|| "settings.keys.count".to_owned())
-                    .child(ux.keys_custom_summary.replace("{}", &count.to_string())),
-            )
-            .child(
-                components::compact_button_with_state(
-                    ux.keys_reset_all,
-                    Variant::Secondary,
-                    state,
-                    metrics,
-                )
-                .id("settings.keys.reset_all")
-                .debug_selector(|| "settings.keys.reset_all".to_owned())
-                .when(count > 0, |button| {
-                    button.on_click(cx.listener(|view, _, _, cx| {
-                        view.reset_keys_revision = Some(view.keymap_revision);
-                        cx.notify();
-                    }))
-                }),
-            )
+            .into_any_element(),
+        )
+    }
+
+    fn settings_keys_reset_all(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let changed = self.keymap.custom_count() > 0;
+        components::compact_button(
+            copy::ux_for(self.workspace.locale()).keys_reset_all,
+            Variant::Ghost,
+            self.metrics(),
+        )
+        .when(!changed, |button| button.opacity(0.45).cursor_default())
+        .flex_none()
+        .id("settings.keys.reset_all")
+        .debug_selector(|| "settings.keys.reset_all".to_owned())
+        .when(changed, |button| {
+            button.on_click(cx.listener(|view, _, _, cx| {
+                view.reset_keys_revision = Some(view.keymap_revision);
+                cx.notify();
+            }))
+        })
     }
 
     pub(super) fn settings_keys_empty(&self, cx: &mut Context<Self>) -> Div {
@@ -177,7 +137,7 @@ impl ShelluneView {
             };
             let id = format!("settings.keys.conflict.{action}");
             choices = choices.child(
-                components::compact_button(spec.name(locale), Variant::Secondary, metrics)
+                components::compact_button(spec.name(locale), Variant::Ghost, metrics)
                     .id(SharedString::from(id.clone()))
                     .debug_selector(move || id.clone())
                     .on_click(cx.listener(move |view, _, window, cx| {

@@ -12746,6 +12746,77 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// What can be done with the providers as a whole: the one way to add one, and the
+    /// switch that shows the destructive commands.
+    pub(super) fn ai_provider_commands(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let zh = locale == copy::Locale::Chinese;
+        let strings = copy::ai_for(locale);
+        let manage = self.ai_panel.manage_providers && self.chat_models.is_none();
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.scale(spacing::TIGHT));
+        row = row.child(
+            components::compact_button_with_state(
+                strings.add_provider,
+                Variant::Primary,
+                if self.ai_providers.can_write() {
+                    ControlState::Resting
+                } else {
+                    ControlState::Disabled
+                },
+                metrics,
+            )
+            .id("settings.ai.add")
+            .debug_selector(|| "settings.ai.add".to_owned())
+            .when_some(
+                self.settings_target_focus("settings.ai.add"),
+                |button, focus| button.track_focus(&focus).focus(super::files_focus_ring),
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                if this.ai_providers.can_write() {
+                    this.open_new_ai_provider(cx);
+                }
+            })),
+        );
+        if self.chat_models.is_none()
+            && (!self.ai_providers.providers().is_empty() || !self.ai_history.is_empty())
+        {
+            let label = match (zh, manage) {
+                (true, false) => "管理…",
+                (true, true) => "完成",
+                (false, false) => "Manage…",
+                (false, true) => "Done",
+            };
+            row = row.child(
+                components::compact_button(label, Variant::Ghost, metrics)
+                    .id("settings.ai.manage")
+                    .debug_selector(|| "settings.ai.manage".to_owned())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ai_panel.manage_providers = !this.ai_panel.manage_providers;
+                        this.ai_panel.pending_clear_all = false;
+                        this.ai_provider_delete = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        if manage && !self.ai_history.is_empty() {
+            row = row.child(
+                components::compact_button(strings.clear_all_history, Variant::Ghost, metrics)
+                    .id("settings.ai.clear_history")
+                    .debug_selector(|| "settings.ai.clear_history".to_owned())
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.ai_panel.pending_clear_all = true;
+                        cx.notify();
+                    })),
+            );
+        }
+        row
+    }
+
     /// Renders the `Settings -> Workspace -> AI providers` page (R5, R9, R13).
     pub(super) fn settings_ai_providers_page(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
@@ -12762,97 +12833,29 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG));
 
-        // The page's own actions stand at the right of its head: the one way to add a
-        // provider, and the switch that shows the destructive ones.
-        let actions = (!editing).then(|| {
-            let mut row = div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.scale(spacing::TIGHT));
-            row = row.child(
-                components::compact_button_with_state(
-                    strings.add_provider,
-                    Variant::Primary,
-                    if self.ai_providers.can_write() {
-                        ControlState::Resting
-                    } else {
-                        ControlState::Disabled
-                    },
-                    metrics,
-                )
-                .id("settings.ai.add")
-                .debug_selector(|| "settings.ai.add".to_owned())
-                .when_some(
-                    self.settings_target_focus("settings.ai.add"),
-                    |button, focus| button.track_focus(&focus).focus(super::files_focus_ring),
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if this.ai_providers.can_write() {
-                        this.open_new_ai_provider(cx);
-                    }
-                })),
+        // On the settings page the commands stand beside the title.
+        if !editing && self.chat_models.is_some() {
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(if zh {
+                                "编辑连接或选择默认提供商。"
+                            } else {
+                                "Edit a connection or choose the default provider."
+                            }),
+                    )
+                    .child(self.ai_provider_commands(cx)),
             );
-            if self.chat_models.is_none()
-                && (!self.ai_providers.providers().is_empty() || !self.ai_history.is_empty())
-            {
-                let label = match (zh, manage) {
-                    (true, false) => "管理…",
-                    (true, true) => "完成",
-                    (false, false) => "Manage…",
-                    (false, true) => "Done",
-                };
-                row = row.child(
-                    components::compact_button(label, Variant::Ghost, metrics)
-                        .id("settings.ai.manage")
-                        .debug_selector(|| "settings.ai.manage".to_owned())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ai_panel.manage_providers = !this.ai_panel.manage_providers;
-                            this.ai_panel.pending_clear_all = false;
-                            this.ai_provider_delete = None;
-                            cx.notify();
-                        })),
-                );
-            }
-            if manage && !self.ai_history.is_empty() {
-                row = row.child(
-                    components::compact_button(strings.clear_all_history, Variant::Ghost, metrics)
-                        .id("settings.ai.clear_history")
-                        .debug_selector(|| "settings.ai.clear_history".to_owned())
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.ai_panel.pending_clear_all = true;
-                            cx.notify();
-                        })),
-                );
-            }
-            row
-        });
-        if !editing {
-            if self.chat_models.is_some() {
-                page = page.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap(metrics.space(spacing::TIGHT))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
-                                .child(if zh {
-                                    "编辑连接或选择默认提供商。"
-                                } else {
-                                    "Edit a connection or choose the default provider."
-                                }),
-                        )
-                        .children(actions),
-                );
-            } else {
-                page = page.child(self.ai_page_header(super::settings::Item::AiProviders, actions));
-            }
         }
         if self.chat_models.is_none() && !editing {
             page = page.children(self.history_storage_banner(true, cx));
@@ -13028,17 +13031,6 @@ impl ShelluneView {
                 );
             }
 
-            let model_count = provider.models().len()
-                + usize::from(!provider.models().iter().any(|m| m == provider.model()));
-            let models_label = if zh {
-                format!("{model_count} 个模型")
-            } else {
-                if model_count == 1 {
-                    "1 model".to_owned()
-                } else {
-                    format!("{model_count} models")
-                }
-            };
             let base_url = SharedString::from(provider.base_url().to_owned());
 
             list = list.child(
@@ -13049,10 +13041,6 @@ impl ShelluneView {
                     .min_w_0()
                     .gap(metrics.scale(spacing::HALF))
                     .py(metrics.scale(spacing::SNUG))
-                    .when(idx > 0, |row| {
-                        row.border_t_1()
-                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                    })
                     .debug_selector(move || format!("settings.ai.provider.{idx}"))
                     .child(
                         div()
@@ -13108,7 +13096,7 @@ impl ShelluneView {
                                     .when(is_default, |row| {
                                         row.child(components::settings_pill_badge(
                                             strings.default_badge,
-                                            Tone::Accent,
+                                            Tone::Neutral,
                                             metrics,
                                         ))
                                     })
@@ -13149,7 +13137,7 @@ impl ShelluneView {
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
                             .child(SharedString::from(format!(
-                                "{} \u{b7} {models_label} \u{b7} {protocol_label}",
+                                "{} \u{b7} {protocol_label}",
                                 provider.model()
                             ))),
                     ),
@@ -13358,9 +13346,10 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::SNUG))
             .pb(metrics.scale(spacing::BASE))
             .debug_selector(|| "settings.ai.rules".to_owned())
-            .child(self.settings_section_header(
-                strings.rules_section_title,
-                Some(strings.rules_section_hint),
+            // The tab names the section; where the rules go is said here.
+            .child(self.settings_hint_line(
+                "settings.intro.ai-rules".to_owned(),
+                strings.rules_section_hint,
             ));
 
         // Global system rule editor or read summary.
@@ -13655,8 +13644,6 @@ impl ShelluneView {
                         .justify_between()
                         .gap(metrics.scale(spacing::TIGHT))
                         .py(metrics.scale(spacing::TIGHT))
-                        .border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
                         .debug_selector(move || format!("settings.ai.host_rule.{ridx}"))
                         .child(
                             div()
@@ -13761,8 +13748,6 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::SNUG))
             .py(metrics.scale(spacing::BASE))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "settings.ai.slash".to_owned())
             .child(
                 div()
@@ -13895,8 +13880,6 @@ impl ShelluneView {
                         .justify_between()
                         .gap(metrics.scale(spacing::TIGHT))
                         .py(metrics.scale(spacing::TIGHT))
-                        .border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
                         .debug_selector(move || format!("settings.ai.slash.{sidx}"))
                         .child(
                             div()
@@ -13914,7 +13897,7 @@ impl ShelluneView {
                                         .child(
                                             components::settings_pill_badge(
                                                 format!("/{}", tpl.command),
-                                                Tone::Accent,
+                                                Tone::Neutral,
                                                 metrics,
                                             )
                                             .font_family(crate::app::terminal::monospace_family()),

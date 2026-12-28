@@ -446,8 +446,6 @@ fn import_row(
         .justify_center()
         .gap(metrics.space(spacing::HAIRLINE))
         .pr(metrics.space(spacing::SNUG))
-        .border_t_1()
-        .border_color(theme::swatch(palette::BORDER_SUBTLE))
         .text_size(metrics.caption_size())
         .text_color(theme::swatch(palette::TEXT_SECONDARY))
         .debug_selector(move || format!("security.trust.import.row.{i}"));

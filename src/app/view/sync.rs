@@ -2433,9 +2433,11 @@ impl ShelluneView {
         let sync_busy = self.sync.running.is_some();
         // While the sync is stopped, the way out of that is the page's one solid button.
         let save_variant = if !sync_busy
-            && (self.sync_rollback_pending() || configured && self.sync.newer_format().is_some())
+            && (self.sync_rollback_pending()
+                || self.sync.has_conflict()
+                || configured && self.sync.newer_format().is_some())
         {
-            Variant::Secondary
+            Variant::Ghost
         } else {
             Variant::Primary
         };
@@ -2445,7 +2447,7 @@ impl ShelluneView {
             } else {
                 strings.test
             },
-            Variant::Secondary,
+            Variant::Ghost,
             if testing {
                 components::ControlState::Loading
             } else {
@@ -2469,7 +2471,7 @@ impl ShelluneView {
         };
         let upload_button = components::compact_button_with_state(
             strings.upload,
-            Variant::Secondary,
+            Variant::Ghost,
             upload_state,
             metrics,
         )
@@ -2489,7 +2491,7 @@ impl ShelluneView {
         };
         let pull_button = components::compact_button_with_state(
             strings.pull,
-            Variant::Secondary,
+            Variant::Ghost,
             pull_state,
             metrics,
         )
@@ -2833,7 +2835,7 @@ impl ShelluneView {
                 .child(self.text_button(
                     SharedString::from("sync.conflict.local"),
                     strings.use_local,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     cx,
                     |this, cx| this.resolve_sync_conflict(Resolution::UseLocal, cx),
                 ))
@@ -2951,8 +2953,6 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
             .pt(metrics.scale(spacing::SNUG))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || format!("sync.records.row.{index}"))
             .child(
                 div()
@@ -2977,6 +2977,8 @@ impl ShelluneView {
             .child(
                 div().flex().child(
                     components::segmented(metrics)
+                        .flex_nowrap()
+                        .flex_none()
                         .child(keep(
                             MergeSide::Local,
                             format!("sync.records.local.{index}"),
@@ -3207,8 +3209,6 @@ impl ShelluneView {
                 .min_w_0()
                 .gap(metrics.scale(spacing::HAIRLINE))
                 .pt(metrics.scale(spacing::SNUG))
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .debug_selector(move || format!("sync.vault.conflict.row.{index}"))
                 .child(
                     div()
@@ -3251,6 +3251,8 @@ impl ShelluneView {
             row = row.child(
                 div().flex().child(
                     components::segmented(metrics)
+                        .flex_nowrap()
+                        .flex_none()
                         .child(keep(
                             0,
                             chosen == Some(VaultChoiceSide::Local),

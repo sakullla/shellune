@@ -1738,7 +1738,7 @@ impl ShelluneView {
                 .child(
                     components::compact_button(
                         strings.master_change_action,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         metrics,
                     )
                     .id("security.master.change")
@@ -1752,7 +1752,7 @@ impl ShelluneView {
                 .child(
                     components::compact_button(
                         strings.master_disable_action,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         metrics,
                     )
                     .id("security.master.disable")

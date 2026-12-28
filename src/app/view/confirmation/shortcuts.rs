@@ -66,8 +66,6 @@ impl ShelluneView {
             table = table.child(
                 row()
                     .debug_selector(move || format!("settings.keys.reset.row.{}", spec.id))
-                    .border_t_1()
-                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
                     .child(
                         div()
                             .flex_1()

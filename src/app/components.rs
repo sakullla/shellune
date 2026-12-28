@@ -2793,7 +2793,6 @@ pub const PAGE_TITLE_GAP: f32 = spacing::BASE;
 
 /// The widest a full page's settings or form column grows, before zoom (R7). Tables and
 /// terminals take the whole page.
-#[allow(dead_code)]
 pub const PAGE_CONTENT_MAX_WIDTH: f32 = 960.0;
 
 /// The head of a full page: its title at one size and one place, so the title stays still

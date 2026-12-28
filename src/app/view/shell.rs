@@ -1959,17 +1959,13 @@ impl ShelluneView {
                 let other =
                     crate::app::keymap::action(action).map_or(action, |spec| spec.name(locale));
                 footer = footer.child(
-                    components::compact_button(
-                        words.shortcuts_find_owner,
-                        Variant::Secondary,
-                        metrics,
-                    )
-                    .id("keys.capture.owner")
-                    .debug_selector(|| "keys.capture.owner".to_owned())
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.keys_capture_cancel(cx);
-                        view.show_key_action(action, window, cx);
-                    })),
+                    components::compact_button(words.shortcuts_find_owner, Variant::Ghost, metrics)
+                        .id("keys.capture.owner")
+                        .debug_selector(|| "keys.capture.owner".to_owned())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.keys_capture_cancel(cx);
+                            view.show_key_action(action, window, cx);
+                        })),
                 );
                 copy::fill(
                     words.shortcuts_collision,
@@ -2057,8 +2053,12 @@ impl ShelluneView {
             + metrics.space(spacing::HALF) * options.len().saturating_sub(1) as f32
             + metrics.scale(SEGMENTED_FLOOR_PADDING) * 2.0
             + px(components::HAIRLINE_WIDTH * 2.0);
+        let cap = components::settings_row_content_cap(metrics);
         let mut control = components::segmented(metrics)
-            .min_w(floor.min(components::settings_row_content_cap(metrics)))
+            .min_w(floor.min(cap))
+            // A track sized to its content may be rounded narrower than its choices, and
+            // one that wraps would then draw the last of them below the others.
+            .when(floor <= cap, |track| track.flex_nowrap().flex_none())
             .debug_selector(move || id.to_owned());
         let count = options.len();
         for (index, (label, selected)) in options.into_iter().enumerate() {

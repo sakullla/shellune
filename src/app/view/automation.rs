@@ -1694,8 +1694,6 @@ impl ShelluneView {
             .flex_col()
             .gap(metrics.scale(spacing::TIGHT))
             .pt(metrics.scale(spacing::SNUG))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || format!("{prefix}.step.form"))
             .child(field(
                 format!("{prefix}.step.field.expect"),
@@ -1828,11 +1826,6 @@ impl ShelluneView {
                     .justify_between()
                     .gap(metrics.scale(spacing::SNUG))
                     .py(metrics.scale(spacing::HALF))
-                    .when(index > 0, |row| {
-                        row.pt(metrics.scale(spacing::TIGHT))
-                            .border_t_1()
-                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                    })
                     .debug_selector(move || format!("{prefix}.trigger.{index}"))
                     .child(
                         div()
@@ -1984,7 +1977,7 @@ impl ShelluneView {
                 element.border_color(theme::swatch(palette::ACCENT))
             })
         };
-        let mut actions = components::segmented(metrics);
+        let mut actions = components::segmented(metrics).flex_nowrap().flex_none();
         for action in ActionChoice::ALL {
             actions = actions.child(
                 ring(
@@ -2018,7 +2011,7 @@ impl ShelluneView {
             .child(components::form_label(strings.trigger_action, metrics))
             .child(div().flex().child(actions));
         if editor.action == ActionChoice::Highlight {
-            let mut colors = components::segmented(metrics);
+            let mut colors = components::segmented(metrics).flex_nowrap().flex_none();
             for color in TriggerColor::ALL {
                 colors = colors.child(
                     ring(
@@ -2081,8 +2074,6 @@ impl ShelluneView {
             .flex_col()
             .gap(metrics.scale(spacing::SNUG))
             .pt(metrics.scale(spacing::SNUG))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || format!("{prefix}.form"))
             .child(
                 components::form_row(metrics)

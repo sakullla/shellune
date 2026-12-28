@@ -39,11 +39,7 @@ fn row(metrics: theme::Metrics) -> Div {
 }
 
 fn section(metrics: theme::Metrics) -> Div {
-    stack(metrics)
-        .flex_none()
-        .py(metrics.space(spacing::SNUG))
-        .border_t_1()
-        .border_color(theme::swatch(palette::BORDER_SUBTLE))
+    stack(metrics).flex_none().py(metrics.space(spacing::SNUG))
 }
 
 fn title(text: impl Into<SharedString>, metrics: theme::Metrics) -> Div {
@@ -80,12 +76,9 @@ fn action(
 }
 
 fn tools_count(locale: copy::Locale, count: usize) -> String {
-    if count == 1 {
-        return mcp_redesign_ux_for(locale).external_one_tool.to_owned();
-    }
-    copy::fill(
+    copy::fill_count(
         copy::workbench_ux::workbench_ux_for(locale).ext_mcp_tools_count,
-        &[("count", &count.to_string())],
+        count,
     )
 }
 
@@ -100,13 +93,40 @@ fn grant_label(locale: copy::Locale, grant: Option<ExternalMcpGrant>) -> &'stati
 }
 
 impl ShelluneView {
+    /// "Add server" at the head of the page while its list is shown. The first of the
+    /// page's controls to be built, so it opens the keyboard's round.
+    pub(in crate::app::view) fn ext_mcp_add_command(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        self.ext_mcp.focus.borrow_mut().begin_frame();
+        let listed = self.ext_mcp.library.read_problem().is_none()
+            && self.ext_mcp.editor.is_none()
+            && !self.ext_mcp.library.servers().is_empty();
+        listed.then(|| self.ext_mcp_add_button(cx))
+    }
+
+    fn ext_mcp_add_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let words = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        self.ext_mcp_control(
+            "settings.ext_mcp.add",
+            action(
+                Icon::Plus,
+                words.ext_mcp_add,
+                Variant::Primary,
+                self.metrics(),
+            ),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.ext_mcp_open_add_editor(cx)))
+    }
+
     /// The list and the draft have distinct navigation states. A second Add
     /// or Edit button can never overwrite the user's active form.
     pub(in crate::app::view) fn settings_ext_mcp_clients_page(
         &self,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.ext_mcp.focus.borrow_mut().begin_frame();
         let locale = self.workspace.locale();
         let wb = copy::workbench_ux::workbench_ux_for(locale);
         let ux = mcp_redesign_ux_for(locale);
@@ -130,13 +150,6 @@ impl ShelluneView {
             return card.child(self.settings_ext_mcp_editor(editor, cx));
         }
         let servers = self.ext_mcp.library.servers();
-        let add = self
-            .ext_mcp_control(
-                "settings.ext_mcp.add",
-                action(Icon::Plus, wb.ext_mcp_add, Variant::Primary, metrics),
-                cx,
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.ext_mcp_open_add_editor(cx)));
         if servers.is_empty() {
             return card.child(
                 stack(metrics)
@@ -160,34 +173,10 @@ impl ShelluneView {
                                     .text_center(),
                             ),
                     )
-                    .child(add),
+                    .child(self.ext_mcp_add_button(cx)),
             );
         }
-        let connected = servers
-            .iter()
-            .filter(|server| {
-                server.enabled
-                    && self.ext_mcp.runtime(server.id).is_some_and(|rt| {
-                        matches!(rt.status, ExternalMcpServerStatus::Connected { .. })
-                    })
-            })
-            .count();
-        let summary = copy::fill(
-            ux.external_summary,
-            &[
-                ("active", &connected.to_string()),
-                ("total", &servers.len().to_string()),
-            ],
-        );
-        card.child(
-            row(metrics)
-                .debug_selector(|| "settings.ext_mcp.header".to_owned())
-                .justify_between()
-                .pb(metrics.space(spacing::SNUG))
-                .child(inline_title(summary, metrics))
-                .child(add),
-        )
-        .children(
+        card.children(
             servers
                 .iter()
                 .enumerate()
@@ -267,7 +256,7 @@ impl ShelluneView {
                                         format!("{prefix}.remove.cancel"),
                                         components::compact_button(
                                             self.strings().files_cancel,
-                                            Variant::Secondary,
+                                            Variant::Ghost,
                                             metrics,
                                         ),
                                         cx,
@@ -334,7 +323,7 @@ impl ShelluneView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(metrics.space(spacing::HALF))
+                        .gap(metrics.space(spacing::NARROW))
                         .flex_none()
                         .child(components::status_dot(tone, metrics))
                         .child(caption(label, metrics).whitespace_nowrap().debug_selector(
@@ -358,15 +347,7 @@ impl ShelluneView {
                 );
         server_row = server_row.child(top);
 
-        let tools = status
-            .map(ExternalMcpServerStatus::connected_tools)
-            .unwrap_or_default();
         let expanded = rt.is_some_and(|rt| rt.tools_expanded);
-        let permissions = if tools.is_empty() {
-            ux.external_permissions.to_owned()
-        } else {
-            tools_count(locale, tools.len())
-        };
         let mut actions = row(metrics)
             .gap(metrics.space(spacing::HALF))
             .child(
@@ -378,13 +359,12 @@ impl ShelluneView {
                         } else {
                             Icon::ChevronRight
                         },
-                        permissions,
+                        ux.external_permissions,
                         Variant::Ghost,
                         metrics,
                     ),
                     cx,
                 )
-                .tooltip(components::tooltip(ux.external_permissions))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.ext_mcp.runtime_mut(id).tools_expanded = !expanded;
                     cx.notify();
@@ -506,39 +486,44 @@ impl ShelluneView {
             .then_some(None)
             .into_iter()
             .chain(ExternalMcpGrant::ALL.into_iter().map(Some));
-        components::segmented(metrics).children(options.map(|grant| {
-            let suffix = grant.map_or("default", ExternalMcpGrant::as_str);
-            let item = self.ext_mcp_control(
-                format!("{base}.{suffix}"),
-                components::segment(grant_label(locale, grant), selected == grant, metrics),
-                cx,
-            );
-            match target {
-                GrantTarget::Draft => item.on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(editor) = this.ext_mcp.editor.as_mut()
-                        && let Some(grant) = grant
-                        && editor.default_grant != grant
-                    {
-                        editor.default_grant = grant;
-                        editor.changed();
-                        cx.notify();
-                    }
-                })),
-                GrantTarget::Default(id) => item.on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(grant) = grant {
-                        this.ext_mcp_set_server_grant(id, grant, cx);
-                    }
-                })),
-                GrantTarget::Tool(id, name) => {
-                    let name = name.to_owned();
-                    item.on_click(cx.listener(move |this, _, _, cx| {
-                        if selected != grant {
-                            this.ext_mcp_set_tool_grant(id, name.clone(), grant, cx);
+        components::segmented(metrics)
+            .flex_nowrap()
+            .flex_none()
+            .children(options.map(|grant| {
+                let suffix = grant.map_or("default", ExternalMcpGrant::as_str);
+                let item = self.ext_mcp_control(
+                    format!("{base}.{suffix}"),
+                    components::segment(grant_label(locale, grant), selected == grant, metrics),
+                    cx,
+                );
+                match target {
+                    GrantTarget::Draft => item.on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(editor) = this.ext_mcp.editor.as_mut()
+                            && let Some(grant) = grant
+                            && editor.default_grant != grant
+                        {
+                            editor.default_grant = grant;
+                            editor.changed();
+                            cx.notify();
                         }
-                    }))
+                    })),
+                    GrantTarget::Default(id) => {
+                        item.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(grant) = grant {
+                                this.ext_mcp_set_server_grant(id, grant, cx);
+                            }
+                        }))
+                    }
+                    GrantTarget::Tool(id, name) => {
+                        let name = name.to_owned();
+                        item.on_click(cx.listener(move |this, _, _, cx| {
+                            if selected != grant {
+                                this.ext_mcp_set_tool_grant(id, name.clone(), grant, cx);
+                            }
+                        }))
+                    }
                 }
-            }
-        }))
+            }))
     }
 
     fn ext_mcp_permissions(
@@ -556,8 +541,6 @@ impl ShelluneView {
         let prefix = format!("settings.ext_mcp.server.{index}");
         let mut permissions = stack(metrics)
             .debug_selector(move || format!("settings.ext_mcp.server.{index}.tools.list"))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .pt(metrics.space(spacing::TIGHT))
             .child(
                 row(metrics)
@@ -607,8 +590,6 @@ impl ShelluneView {
             let tool = row(metrics)
                 .justify_between()
                 .pt(metrics.space(spacing::TIGHT))
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .child(
                     stack(metrics)
                         .flex_grow()
@@ -718,6 +699,8 @@ impl ShelluneView {
                 .max_w_full(),
             );
         let transport = components::segmented(metrics)
+            .flex_nowrap()
+            .flex_none()
             .child(
                 self.ext_mcp_control(
                     "settings.ext_mcp.editor.transport.stdio",
@@ -952,7 +935,7 @@ impl ShelluneView {
                                     "settings.ext_mcp.editor.keep",
                                     components::compact_button(
                                         ux.external_keep_editing,
-                                        Variant::Secondary,
+                                        Variant::Ghost,
                                         metrics,
                                     ),
                                     cx,
@@ -1024,7 +1007,7 @@ impl ShelluneView {
             actions = actions.child(
                 components::compact_button_with_state(
                     ux.external_test_busy,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     ControlState::Loading,
                     metrics,
                 )
@@ -1034,7 +1017,7 @@ impl ShelluneView {
             actions = actions.child(
                 self.ext_mcp_control(
                     "settings.ext_mcp.editor.test",
-                    action(Icon::Plug, wb.ext_mcp_test, Variant::Secondary, metrics),
+                    action(Icon::Plug, wb.ext_mcp_test, Variant::Ghost, metrics),
                     cx,
                 )
                 .on_click(cx.listener(|this, event, _, cx| {

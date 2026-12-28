@@ -173,7 +173,7 @@ impl ShelluneView {
             .items_center()
             .w_full()
             .min_w_0()
-            .pb(metrics.space(spacing::NARROW))
+            .pb(metrics.space(spacing::TIGHT))
             .overflow_x_scroll()
             .gap(metrics.space(spacing::HALF))
             .debug_selector(|| "settings.picker.category".to_owned());
@@ -200,12 +200,6 @@ impl ShelluneView {
                     .h(metrics.compact_control_height())
                     .px(metrics.space(spacing::TIGHT))
                     .rounded(metrics.radius_medium())
-                    .border_1()
-                    .border_color(if selected {
-                        theme::swatch(palette::ACCENT)
-                    } else {
-                        theme::clear()
-                    })
                     .when(selected, |pill| {
                         pill.bg(theme::swatch(palette::ACCENT_TINT))
                             .font_weight(FontWeight::MEDIUM)
@@ -233,7 +227,7 @@ impl ShelluneView {
 
         let scroll_strip = div()
             .relative()
-            .flex_1()
+            .w_full()
             .min_w_0()
             .child(strip)
             .child(self.settings_reveal_category(active.index(), true))
@@ -248,26 +242,9 @@ impl ShelluneView {
             .flex_none()
             .w_full()
             .min_w_0()
-            .pt(metrics.space(spacing::SNUG))
-            .pb(metrics.space(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .pb(metrics.space(components::PAGE_TITLE_GAP) - metrics.space(spacing::TIGHT))
             .gap(metrics.space(spacing::TIGHT))
-            .child(
-                div()
-                    .flex()
-                    .flex_nowrap()
-                    .items_center()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(scroll_strip)
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(self.settings_search_button_compact(cx)),
-                    ),
-            )
+            .child(scroll_strip)
             .when(self.settings_nav.nav_focus, |column| {
                 column.child(self.settings_nav_hint())
             })

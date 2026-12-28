@@ -14,6 +14,8 @@ locale_table! {
     WorkbenchUxStrings, ENGLISH_WORKBENCH_UX, CHINESE_WORKBENCH_UX {
         shortcuts_changed: "Changed", "仅已修改";
         shortcuts_clear: "Clear filters", "清除筛选";
+        line_height_less: "Tighter lines", "减小行高";
+        line_height_more: "Looser lines", "增大行高";
         shortcuts_matches: "{count} action(s)", "{count} 个动作";
         shortcuts_reset_title: "Restore all shortcuts?", "恢复全部默认快捷键？";
         shortcuts_reset_body: "This will reset {count} action(s) across all scopes, including unbound actions and those hidden by the current filters.", "将恢复全部范围内的 {count} 个已修改动作，包括已解除绑定和被当前筛选条件隐藏的动作。";
@@ -184,7 +186,7 @@ locale_table! {
         ext_mcp_status_vault_locked: "Vault locked", "保险库已锁定";
         ext_mcp_status_error: "Error", "异常";
         ext_mcp_vault_locked_detail: "Unlock the Vault to load encrypted credentials and connect automatically.", "解锁保险库后将自动读取加密凭据并重新连接。";
-        ext_mcp_tools_count: "{count} tools", "{count} 个工具";
+        ext_mcp_tools_count: "{count} tool(s)", "{count} 个工具";
         ext_mcp_policy_label: "Approval policy", "审批策略";
         ext_mcp_policy_ask: "Ask every time", "每次询问";
         ext_mcp_policy_allow: "Allow automatically", "自动允许";

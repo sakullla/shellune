@@ -498,6 +498,8 @@ impl ShelluneView {
 
         // Generation options: max_output_limit, reasoning_effort (R2, R10).
         let mut effort_row = components::segmented(metrics)
+            .flex_nowrap()
+            .flex_none()
             .debug_selector(|| "settings.ai.editor.reasoning".to_owned());
         for (opt, label, sel) in [
             (
@@ -786,7 +788,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button(
                             strings.provider_keep_editing,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             metrics,
                         )
                         .id("settings.ai.editor.keep")
@@ -913,7 +915,7 @@ impl ShelluneView {
                     .items_center()
                     .gap(metrics.scale(spacing::HALF))
                     .child(if test_running {
-                        components::compact_button(strings.cancel_test, Variant::Secondary, metrics)
+                        components::compact_button(strings.cancel_test, Variant::Ghost, metrics)
                             .id("settings.ai.editor.test.cancel")
                             .track_focus(&editor.action_focus[0])
                             .focus(super::super::files_focus_ring)
@@ -925,7 +927,7 @@ impl ShelluneView {
                     } else {
                         components::compact_button_with_state(
                             strings.test_connection,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             if save_pending {
                                 ControlState::Disabled
                             } else {
@@ -1034,6 +1036,7 @@ impl ShelluneView {
     pub(in crate::app::view) fn ai_provider_heading(
         &self,
         editor: &AiProviderEditor,
+        search: Option<gpui::Stateful<Div>>,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -1044,61 +1047,48 @@ impl ShelluneView {
         } else {
             typed_name
         };
-        div()
-            .flex_none()
-            .debug_selector(|| "settings.crumb".to_owned())
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .w_full()
+        let title = match (editor.id.is_some(), zh) {
+            (true, true) => "编辑提供商",
+            (true, false) => "Edit provider",
+            (false, true) => "新增提供商",
+            (false, false) => "Add provider",
+        };
+        let name = div()
+            .flex_1()
             .min_w_0()
-            .child(
-                components::icon_label_button(
-                    Icon::ChevronLeft,
-                    if zh { "返回列表" } else { "Back to list" },
-                    Variant::Ghost,
-                    metrics,
-                )
-                .id("settings.ai.editor.back")
-                .debug_selector(|| "settings.ai.editor.back".to_owned())
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.remember_ai_provider_editor_focus(window, cx);
-                    if this.request_ai_provider_editor_leave(AiProviderLeaveIntent::Cancel, cx) {
-                        this.close_ai_provider_editor(cx);
-                        this.return_from_chat_models(cx);
-                    }
-                })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .min_w_0()
-                    .debug_selector(|| "header.title".to_owned())
-                    .text_size(metrics.heading_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(if editor.id.is_some() {
-                        if zh {
-                            "编辑提供商"
-                        } else {
-                            "Edit provider"
-                        }
-                    } else if zh {
-                        "新增提供商"
-                    } else {
-                        "Add provider"
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(SharedString::from(head_name)),
-            )
+            .truncate()
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .child(SharedString::from(head_name));
+        let back = components::icon_label_button(
+            Icon::ChevronLeft,
+            if zh { "返回列表" } else { "Back to list" },
+            Variant::Ghost,
+            metrics,
+        )
+        .id("settings.ai.editor.back")
+        .debug_selector(|| "settings.ai.editor.back".to_owned())
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.remember_ai_provider_editor_focus(window, cx);
+            if this.request_ai_provider_editor_leave(AiProviderLeaveIntent::Cancel, cx) {
+                this.close_ai_provider_editor(cx);
+                this.return_from_chat_models(cx);
+            }
+        }));
+        // The title keeps the place it has on every page; the way back is at the end.
+        let actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(back)
+            .children(search);
+        components::page_header(
+            title,
+            Some(name.into_any_element()),
+            Some(actions.into_any_element()),
+            metrics,
+        )
     }
 
     fn submit_provider_models(&mut self, cx: &mut Context<Self>) {

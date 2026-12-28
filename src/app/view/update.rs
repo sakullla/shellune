@@ -740,8 +740,6 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
             .pt(metrics.scale(spacing::TIGHT))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
             .debug_selector(|| "settings.update.notes".to_owned())
             .child(
                 div()
@@ -1071,7 +1069,7 @@ impl ShelluneView {
                         .child(self.text_button(
                             SharedString::from("settings.update.retry"),
                             strings.retry,
-                            Variant::Secondary,
+                            Variant::Primary,
                             cx,
                             |this, cx| this.retry_update(cx),
                         ));
@@ -1081,6 +1079,12 @@ impl ShelluneView {
                 status_block = status_block.child(actions);
             }
         }
+        // Where an update comes from and what it must pass before it is installed.
+        rows.push(
+            div().w_full().min_w_0().child(
+                self.settings_hint_line("settings.intro.update".to_owned(), strings.page_hint),
+            ),
+        );
         rows.push(status_block);
         self.settings_card("update", rows)
     }

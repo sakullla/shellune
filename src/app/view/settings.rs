@@ -19,8 +19,7 @@ use crate::app::nav::Destination;
 use crate::app::terminal::{self, FontPickerOption, TerminalFontKind};
 use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{
-    self, EffectiveDensity, Elevated, Elevation, Metrics, Motion, Tone, UiDensity, Zoom, palette,
-    spacing,
+    self, EffectiveDensity, Elevated, Elevation, Motion, Tone, UiDensity, Zoom, palette, spacing,
 };
 use crate::app::workspace::{AttentionKind, NotifyKind};
 
@@ -33,39 +32,6 @@ use search::SettingsSearch;
 
 /// Width below which the sidebar collapses into the compact top category bar (R13).
 const TWO_COLUMN_WIDTH: f32 = 780.0;
-
-/// Maximum reading width of the right-hand settings column on standard viewports, before scaling.
-const SECTIONS_MAX_WIDTH: f32 = 780.0;
-
-/// Maximum total width of the centered Settings workspace container on standard viewports, before scaling.
-const PAGE_MAX_WIDTH: f32 = 1080.0;
-
-/// Viewport width above which Settings containers begin expanding smoothly for wide monitors (R1).
-const WIDE_EXPAND_START_WIDTH: f32 = 1280.0;
-
-/// Share of extra viewport width beyond [`WIDE_EXPAND_START_WIDTH`] allocated to Settings content (R1).
-const WIDE_EXPAND_RATIO: f32 = 0.72;
-
-/// Upper cap on the right-hand Settings column on ultra-wide monitors so lines stay comfortable.
-const SECTIONS_WIDE_MAX_WIDTH: f32 = 1520.0;
-
-/// Upper cap on the total Settings workspace container on ultra-wide monitors.
-const PAGE_WIDE_MAX_WIDTH: f32 = 1840.0;
-
-/// Computes smooth, viewport-aware `(page_max_width, sections_max_width)` for Settings (R1).
-///
-/// Standard and narrow viewports (`<= 1280px`) keep the classic focused reading widths;
-/// wide viewports (`>= 1600px`, 1080p desktop, QHD/4K) expand smoothly to reclaim side
-/// gutters without letting prose columns grow unbounded.
-#[must_use]
-fn settings_container_widths(viewport_w: f32, metrics: Metrics) -> (gpui::Pixels, gpui::Pixels) {
-    let base_page = f32::from(metrics.scale(PAGE_MAX_WIDTH));
-    let base_sections = f32::from(metrics.scale(SECTIONS_MAX_WIDTH));
-    let extra = (viewport_w - WIDE_EXPAND_START_WIDTH).max(0.0) * WIDE_EXPAND_RATIO;
-    let page_max = (base_page + extra).min(PAGE_WIDE_MAX_WIDTH.max(base_page));
-    let sections_max = (base_sections + extra).min(SECTIONS_WIDE_MAX_WIDTH.max(base_sections));
-    (px(page_max), px(sections_max))
-}
 
 /// Minimum viewport height to pin the Terminal live preview above the scrolling controls.
 /// Scroll the preview with the page if pinning it would crowd the controls.
@@ -532,18 +498,6 @@ impl Item {
             _ => self.label(locale),
         }
     }
-
-    /// Icon for a page within a tabbed category.
-    fn subpage_icon(self) -> Icon {
-        match self {
-            Self::AiProviders => Icon::Plug,
-            Self::ToolPermissions | Self::Lock => Icon::Lock,
-            Self::HostTrust => Icon::Server,
-            Self::AiRules => Icon::Pencil,
-            Self::TerminalLinkage => Icon::Terminal,
-            _ => Icon::Layers,
-        }
-    }
 }
 const KEYS: [Item; 1] = [Item::Shortcuts];
 const NOTICES: [Item; 3] = [Item::BellNotice, Item::FinishedNotice, Item::DesktopNotify];
@@ -657,26 +611,6 @@ impl Category {
             Self::Data => ux.settings_data,
             Self::Sync => copy::sync_for(locale).settings_title,
             Self::About => copy::update_for(locale).settings_title,
-        }
-    }
-
-    /// Concise 1-line subtitle displayed under the category page header (R13).
-    pub(super) fn subtitle(self, locale: Locale) -> &'static str {
-        let ux = copy::ux_for(locale);
-        match self {
-            Self::Appearance => ux.settings_sub_appearance,
-            Self::Terminal => ux.settings_sub_terminal,
-            Self::Keys => ux.settings_sub_keys,
-            Self::Notices => ux.settings_sub_notices,
-            Self::Connection => ux.settings_sub_connection,
-            Self::Monitor => ux.settings_sub_monitor,
-            Self::Workspace => ux.settings_sub_workspace,
-            Self::McpServer => ux.settings_sub_mcp_server,
-            Self::ExternalMcp => ux.settings_sub_ext_mcp,
-            Self::Security => ux.settings_sub_security,
-            Self::Data => ux.settings_sub_data,
-            Self::Sync => ux.settings_sub_sync,
-            Self::About => ux.settings_sub_about,
         }
     }
 }
@@ -1055,12 +989,12 @@ impl SettingsNav {
         }
     }
 
-    /// Leaves category-column keyboard mode when focus enters an inner page control.
     /// The arrows walk the categories until Enter or Escape.
     pub(super) fn start_nav_focus(&mut self) {
         self.nav_focus = true;
     }
 
+    /// Leaves category-column keyboard mode when focus enters an inner page control.
     pub(super) fn clear_nav_focus(&mut self) {
         self.nav_focus = false;
     }
@@ -1320,6 +1254,14 @@ impl ShelluneView {
         });
         let pin_terminal_preview =
             active == Category::Terminal && self.settings_terminal_preview_pinned();
+        // Built before the page, so its commands come first in the keyboard's order.
+        let head = match editing_provider {
+            Some(editor) => {
+                let search = folded.then(|| self.settings_search_button_compact(cx));
+                self.ai_provider_heading(editor, search, cx)
+            }
+            None => self.settings_page_header(active, folded, cx),
+        };
 
         let sections = div()
             .id("settings.scroll")
@@ -1347,7 +1289,7 @@ impl ShelluneView {
             .min_h_0()
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .pt(metrics.space(spacing::BASE))
+            .px(metrics.space(components::PAGE_MARGIN))
             .pb(
                 metrics.space(if self.settings_nav.shows_item(Item::HostTrust) {
                     spacing::BASE
@@ -1355,9 +1297,10 @@ impl ShelluneView {
                     spacing::LOOSE + spacing::BASE
                 }),
             )
-            // Clear of the scrollbar's track, which lies over the edge of the rows.
-            .pr(metrics.space(spacing::BASE))
-            .child(self.settings_section(active, !pin_terminal_preview, cx));
+            .child(
+                self.settings_section(active, !pin_terminal_preview, cx)
+                    .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)),
+            );
 
         let scroll_area = div()
             .flex()
@@ -1371,80 +1314,35 @@ impl ShelluneView {
                 self.settings_scroll.clone(),
             ));
 
-        let (page_max_w, sections_max_w) =
-            settings_container_widths(f32::from(self.viewport_width), metrics);
-
-        let right_pane = div()
+        let body = div()
             .flex()
             .flex_col()
             .flex_1()
             .w_full()
             .min_w_0()
             .min_h_0()
-            .max_w(sections_max_w)
-            .mx_auto()
-            .pt(metrics.space(spacing::BASE))
-            .child(if let Some(editor) = editing_provider {
-                self.ai_provider_heading(editor, cx)
-            } else {
-                self.settings_page_header(active)
+            .child(head)
+            // The title stands where every page has it, so the categories follow it.
+            .when(folded, |column| {
+                column.child(self.settings_band(self.settings_narrow_bar(cx)))
             })
             .when(
                 active == Category::Security || active == Category::Workspace,
-                |column| {
-                    column.child(
-                        self.settings_subpages(active, cx)
-                            .pt(metrics.space(spacing::SNUG)),
-                    )
-                },
+                |column| column.child(self.settings_band(self.settings_subpages(active, cx))),
             )
             .when(pin_terminal_preview, |column| {
                 column.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .min_w_0()
-                        .pt(metrics.space(spacing::BASE))
-                        .pb(metrics.space(spacing::TIGHT))
-                        .pr(metrics.space(spacing::BASE))
-                        .child(self.settings_terminal_preview()),
+                    self.settings_band(self.settings_terminal_preview())
+                        .pb(metrics.space(spacing::TIGHT)),
                 )
             })
             .when(active == Category::Keys, |column| {
-                column.child(self.settings_shortcuts_toolbar(cx))
+                column.child(self.settings_band(self.settings_shortcuts_toolbar(cx)))
             })
             .child(scroll_area)
-            .when(active == Category::Keys, |column| {
-                column.child(self.settings_keys_footer(cx))
-            })
             .when_some(editing_provider, |column, editor| {
-                column.child(
-                    self.ai_provider_footer(editor, cx)
-                        .pr(metrics.space(spacing::BASE)),
-                )
+                column.child(self.settings_band(self.ai_provider_footer(editor, cx)))
             });
-
-        let body = if folded {
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .child(self.settings_narrow_bar(cx))
-                .child(right_pane)
-        } else {
-            // Settings categories live in the single unified left workbench sidebar (R2),
-            // eliminating double-sidebar stacking while preserving the full settings canvas.
-            div()
-                .flex()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .child(right_pane)
-        };
 
         let page = div()
             .relative()
@@ -1454,13 +1352,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .min_h_0()
-            .max_w(page_max_w)
-            .mx_auto()
-            .px(metrics.scale(if folded {
-                spacing::BASE
-            } else {
-                spacing::LOOSE
-            }))
             .debug_selector(|| "settings".to_owned())
             .child(body)
             .children(self.settings_search_results(cx));
@@ -1602,36 +1493,72 @@ impl ShelluneView {
         .into_any_element()
     }
 
-    /// Keep the heading aligned with the settings below it. The category icon
-    /// already appears in the navigation.
-    fn settings_page_header(&self, category: Category) -> Div {
+    /// One part of the page that does not scroll, in line with the title above it and with
+    /// the settings below it (R7).
+    fn settings_band(&self, content: impl IntoElement) -> Div {
         let metrics = self.metrics();
-        let locale = self.workspace.locale();
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .gap(metrics.space(spacing::HALF))
             .w_full()
             .min_w_0()
-            .debug_selector(|| "settings.crumb".to_owned())
+            .px(metrics.space(components::PAGE_MARGIN))
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .w_full()
                     .min_w_0()
-                    .text_size(metrics.heading_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .debug_selector(|| "header.title".to_owned())
-                    .child(category.label(locale)),
-            )
-            .child(
-                self.settings_hint_line("settings.subtitle".to_owned(), category.subtitle(locale)),
+                    .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH))
+                    .child(content),
             )
     }
 
-    /// Short tabs keep the assistant's four related tools together.
-    /// The full page name remains in the page heading, tooltip and search index.
+    /// The category's name where every full page has its title, with the commands of the
+    /// page at the far end. The search joins them while the sidebar that holds it is
+    /// folded.
+    fn settings_page_header(
+        &self,
+        category: Category,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let commands = match category {
+            Category::Workspace
+                if self.settings_nav.shows_item(Item::AiProviders)
+                    && !self.settings_item_hidden(Item::AiProviders) =>
+            {
+                Some(self.ai_provider_commands(cx))
+            }
+            Category::ExternalMcp => self
+                .ext_mcp_add_command(cx)
+                .map(|add| div().flex_none().child(add)),
+            _ => None,
+        };
+        let count = (category == Category::Keys)
+            .then(|| self.settings_keys_count(cx))
+            .flatten();
+        let actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .children(commands)
+            .when(folded, |row| {
+                row.child(self.settings_search_button_compact(cx))
+            });
+        components::page_header(
+            category.label(self.workspace.locale()),
+            count,
+            Some(actions.into_any_element()),
+            metrics,
+        )
+    }
+
+    /// Short tabs keep the assistant's four related tools together. The chosen one names
+    /// the page below it; the full name is in the tooltip and the search index.
     fn settings_subpages(&self, category: Category, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
@@ -1648,9 +1575,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
-            .pb(metrics.space(spacing::NARROW))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .pb(metrics.space(components::PAGE_TITLE_GAP))
             .flex_none()
             .debug_selector(move || format!("settings.{group}.navigation"));
         for &page in pages {
@@ -1664,11 +1589,6 @@ impl ShelluneView {
                 .expect("subpage belongs to category");
             let selected = active == page;
             let key = format!("settings.{group}.nav.{}", page.id());
-            let icon_color = if selected {
-                palette::ACCENT
-            } else {
-                palette::TEXT_MUTED
-            };
             track = track.child(
                 div()
                     .id(SharedString::from(key.clone()))
@@ -1696,11 +1616,6 @@ impl ShelluneView {
                                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             })
                     })
-                    .child(icons::icon(
-                        page.subpage_icon(),
-                        metrics.small_icon_size(),
-                        theme::swatch(icon_color),
-                    ))
                     .child(page.subpage_label(locale))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if category == Category::Workspace {
@@ -1713,67 +1628,6 @@ impl ShelluneView {
             );
         }
         track
-    }
-
-    /// The head of one AI & Workspace sub-page: its name, the one line that says what
-    /// it is for, and the page's own actions at the right (ADR-9).
-    pub(super) fn ai_page_header(&self, item: Item, actions: Option<Div>) -> Div {
-        let metrics = self.metrics();
-        let locale = self.workspace.locale();
-        // The empty state already explains how to add the first provider.
-        let hint = if item == Item::AiProviders
-            && self.ai_provider_editor.is_none()
-            && self.ai_providers.providers().is_empty()
-        {
-            ""
-        } else {
-            item.hint(locale)
-        };
-        const SETTINGS_INTRO_MIN_WIDTH: f32 = 220.0;
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(metrics.space(spacing::SNUG))
-            .w_full()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(SETTINGS_INTRO_MIN_WIDTH))
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(metrics.title_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(item.label(locale)),
-                    )
-                    .when(!hint.is_empty(), |column| {
-                        column.child(
-                            self.settings_hint_line(format!("settings.intro.{}", item.id()), hint),
-                        )
-                    }),
-            )
-            .children(actions)
-    }
-
-    /// An AI sub-page that brings no head of its own: its name and the one line that
-    /// says what it is for, above the page's own body.
-    fn ai_page_with_head(&self, item: Item, body: Div) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(self.metrics().scale(spacing::SNUG))
-            .child(self.ai_page_header(item, None))
-            .child(body)
     }
 
     /// Reusable section heading above a Settings group card for T10 and T11 sub-pages (R13).
@@ -1989,10 +1843,20 @@ impl ShelluneView {
             }
             let is_highlighted = highlighted == Some(item);
             let selector = format!("settings.page.{}", item.id());
-            // A heading is useful only when a page has several distinct groups.
-            // Policy owns two headings, and the assistant tabs own their own.
-            let named = matches!(item, Item::Triggers | Item::Update);
-            let hint = item.hint(locale);
+            // The page's title names its settings. Only the triggers are a group of their
+            // own beside the connection's, and what they may send is said with them.
+            let heading = (item == Item::Triggers).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .when(is_highlighted, |heading| {
+                        heading.child(components::accent_mark(true, metrics))
+                    })
+                    .child(
+                        self.settings_section_header(item.label(locale), Some(item.hint(locale))),
+                    )
+            });
             section = section.child(
                 div()
                     .relative()
@@ -2004,42 +1868,7 @@ impl ShelluneView {
                     .when(list_page, |el| el.flex_1().min_h_0())
                     .debug_selector(move || selector.clone())
                     .child(self.settings_item_anchor(item, cx))
-                    .when(named, |block| {
-                        block.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(metrics.space(spacing::TIGHT))
-                                .when(is_highlighted, |heading| {
-                                    heading.child(components::accent_mark(true, metrics))
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(metrics.space(spacing::HAIRLINE))
-                                        .child(
-                                            div()
-                                                .text_size(metrics.body_size())
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::swatch(if is_highlighted {
-                                                    palette::ACCENT_ON_TINT
-                                                } else {
-                                                    palette::TEXT_PRIMARY
-                                                }))
-                                                .child(item.label(locale)),
-                                        )
-                                        .when(!hint.is_empty(), |col| {
-                                            col.child(self.settings_hint_line(
-                                                format!("settings.intro.{}", item.id()),
-                                                hint,
-                                            ))
-                                        }),
-                                ),
-                        )
-                    })
+                    .children(heading)
                     .child(self.settings_item_body(item, cx)),
             );
         }
@@ -2059,13 +1888,9 @@ impl ShelluneView {
             Item::Sync => self.sync_settings_page(cx),
             Item::Modules => self.settings_modules_page(cx),
             Item::AiProviders => self.settings_ai_providers_page(cx),
-            Item::AiRules => self.ai_page_with_head(item, self.settings_ai_rules_page(cx)),
-            Item::ToolPermissions => {
-                self.ai_page_with_head(item, self.settings_tool_permissions_page(cx))
-            }
-            Item::TerminalLinkage => {
-                self.ai_page_with_head(item, self.settings_terminal_linkage_page(cx))
-            }
+            Item::AiRules => self.settings_ai_rules_page(cx),
+            Item::ToolPermissions => self.settings_tool_permissions_page(cx),
+            Item::TerminalLinkage => self.settings_terminal_linkage_page(cx),
             Item::McpServer => self.settings_mcp_server_page(cx),
             Item::ExternalMcp => self.settings_ext_mcp_clients_page(cx),
             Item::Update => self.update_settings_page(cx),
@@ -2239,12 +2064,6 @@ impl ShelluneView {
             ),
             Item::Highlight => {
                 let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-                let count = self.custom_highlight_rules.len();
-                let manage_label = if count > 0 {
-                    format!("{} ({count})", ops.highlights_menu_entry)
-                } else {
-                    ops.highlights_menu_entry.to_owned()
-                };
                 self.settings_row(
                     "highlight",
                     label,
@@ -2256,7 +2075,7 @@ impl ShelluneView {
                         .gap(self.metrics().scale(spacing::TIGHT))
                         .child(
                             components::compact_button(
-                                manage_label,
+                                ops.highlights_menu_entry,
                                 components::Variant::Secondary,
                                 self.metrics(),
                             )
@@ -2517,7 +2336,7 @@ impl ShelluneView {
                                         .child(
                                             components::compact_button(
                                                 log_strings.folder,
-                                                components::Variant::Secondary,
+                                                components::Variant::Ghost,
                                                 metrics,
                                             )
                                             .id("settings.session_logs.choose")
@@ -2852,7 +2671,7 @@ impl ShelluneView {
             _ => resolved.primary.clone(),
         };
         let meta = format!(
-            "{font_summary} · {font_size:.0} px · {:.2}×",
+            "{scheme_label} · {font_summary} · {font_size:.0} px · {:.2}×",
             self.terminal_line_height
         );
 
@@ -2968,8 +2787,6 @@ impl ShelluneView {
                     .px(metrics.space(spacing::BASE))
                     .py(metrics.space(spacing::TIGHT))
                     .bg(theme::swatch(palette::CHROME))
-                    .border_b_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .child(
                         div()
                             .flex()
@@ -2982,19 +2799,7 @@ impl ShelluneView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
                                     .child(ux.settings_terminal_preview_label),
-                            )
-                            .child(components::settings_pill_badge(
-                                scheme_label,
-                                Tone::Accent,
-                                metrics,
-                            ))
-                            .when(self.terminal_ligatures, |row| {
-                                row.child(components::settings_pill_badge(
-                                    ux.settings_font_ligatures_on_badge,
-                                    Tone::Positive,
-                                    metrics,
-                                ))
-                            }),
+                            ),
                     )
                     .child(
                         div()
@@ -3172,6 +2977,9 @@ impl ShelluneView {
             .id("settings.terminal.ligatures")
             .debug_selector(|| "settings.terminal.ligatures".to_owned())
             .px(metrics.space(spacing::HAIRLINE))
+            // The room for the ring stands outside the page's edge, where the other
+            // switches end.
+            .mr(-(metrics.space(spacing::HAIRLINE) + px(components::HAIRLINE_WIDTH * 2.0)))
             .rounded(metrics.radius_small())
             .border_2()
             .border_color(gpui::transparent_black())
@@ -3338,7 +3146,6 @@ impl ShelluneView {
         let current = self.terminal_scheme();
         let app_appearance = theme::appearance();
         let hover = theme::swatch(palette::SURFACE_HOVER);
-        let hover_border = theme::swatch(palette::BORDER_STRONG);
 
         let build_card = |index: usize,
                           candidate: crate::app::theme::TerminalScheme,
@@ -3500,11 +3307,17 @@ impl ShelluneView {
                         ),
                 )
                 .when(!compact_base, |row| {
-                    row.child(components::settings_pill_badge(
-                        polarity,
-                        if active { Tone::Accent } else { Tone::Neutral },
-                        metrics,
-                    ))
+                    row.child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(if active {
+                                palette::ACCENT_ON_TINT
+                            } else {
+                                palette::TEXT_MUTED
+                            }))
+                            .child(polarity),
+                    )
                 });
 
             div()
@@ -3555,22 +3368,9 @@ impl ShelluneView {
                 .gap(metrics.space(spacing::HALF))
                 .p(metrics.space(spacing::TIGHT))
                 .rounded(metrics.radius_medium())
-                .border_1()
-                .border_color(theme::swatch(if active {
-                    palette::ACCENT
-                } else {
-                    palette::BORDER
-                }))
-                .bg(theme::swatch(if active {
-                    palette::ACCENT_TINT
-                } else {
-                    palette::SURFACE
-                }))
+                .when(active, |tile| tile.bg(theme::swatch(palette::ACCENT_TINT)))
                 .cursor_pointer()
-                .when(!active, |tile| {
-                    tile.hover(move |style| style.bg(hover).border_color(hover_border))
-                })
-                .when(active, |tile| tile.elevation(Elevation::Raised))
+                .when(!active, |tile| tile.hover(move |style| style.bg(hover)))
                 .on_click(cx.listener(move |view, _event, _window, cx| {
                     view.set_terminal_scheme(candidate, cx);
                 }))
@@ -4044,10 +3844,7 @@ impl ShelluneView {
             TerminalFontPickerTarget::Primary => FONT_SAMPLE_PRIMARY,
             TerminalFontPickerTarget::Cjk => FONT_SAMPLE_CJK,
         };
-        let count_badge = copy::fill(
-            ux.settings_font_count,
-            &[("count", &self.installed_fonts.len().to_string())],
-        );
+        let narrowed = !query.trim().is_empty();
         let hover_bg = theme::swatch(palette::SURFACE_HOVER);
 
         let mut list = div()
@@ -4174,7 +3971,15 @@ impl ShelluneView {
                         .text_color(theme::swatch(palette::TEXT_MUTED))
                         .child(title),
                 )
-                .child(components::badge(count, Tone::Neutral, metrics))
+                .when(narrowed, |header| {
+                    header.child(
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(count.to_string()),
+                    )
+                })
         };
 
         let scroll = self.terminal_font_picker.scroll.clone();
@@ -4438,23 +4243,10 @@ impl ShelluneView {
                     .gap(metrics.space(spacing::TIGHT))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .child(
-                                div()
-                                    .text_size(metrics.caption_size())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(target_label),
-                            )
-                            .when(!self.installed_fonts.is_empty(), |row| {
-                                row.child(components::settings_pill_badge(
-                                    count_badge,
-                                    Tone::Neutral,
-                                    metrics,
-                                ))
-                            }),
+                            .text_size(metrics.caption_size())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(target_label),
                     )
                     .child(
                         div()
@@ -4478,6 +4270,7 @@ impl ShelluneView {
                                     .debug_selector(|| {
                                         "settings.terminal.font.picker.close".to_owned()
                                     })
+                                    .tooltip(components::tooltip(copy::ux().tool_close))
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.close_terminal_font_picker(Some(window), cx);
                                     })),
@@ -4502,15 +4295,6 @@ impl ShelluneView {
                         self.terminal_font_picker.scroll.clone(),
                     )),
             )
-            .child(
-                div()
-                    .pt(metrics.space(spacing::HAIRLINE))
-                    .border_t_1()
-                    .border_color(theme::swatch(palette::BORDER))
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(ux.settings_font_picker_keys),
-            )
     }
 
     /// Searchable system-installed font combobox pickers for Primary monospace and CJK
@@ -4520,7 +4304,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let hover = theme::swatch(palette::SURFACE_HOVER);
-        let hover_border = theme::swatch(palette::BORDER_STRONG);
         let (resolved, _) = self.settings_preview_font_cached();
         let current_primary = self.terminal_font_family.as_deref().unwrap_or("");
         let has_catalog = !self.installed_fonts.is_empty();
@@ -4548,17 +4331,7 @@ impl ShelluneView {
                     .px(metrics.space(spacing::SNUG))
                     .py(metrics.space(spacing::HALF))
                     .rounded(metrics.radius_medium())
-                    .border_1()
-                    .border_color(theme::swatch(if active {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
-                    .bg(theme::swatch(if active {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::SURFACE
-                    }))
+                    .when(active, |chip| chip.bg(theme::swatch(palette::ACCENT_TINT)))
                     .text_size(metrics.caption_size())
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -4573,24 +4346,21 @@ impl ShelluneView {
                         palette::TEXT_MUTED
                     }))
                     .cursor_pointer()
-                    .when(!active, |chip| {
-                        chip.hover(move |style| style.bg(hover).border_color(hover_border))
-                    })
+                    .when(!active, |chip| chip.hover(move |style| style.bg(hover)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.terminal_font_picker.close();
                         this.set_terminal_font_family(Some(name.clone()), cx);
                     }))
                     .when(has_catalog && installed, |chip| {
                         chip.tooltip(components::tooltip(ux.settings_font_installed_badge))
-                            .child(components::status_dot(Tone::Positive, metrics))
                     })
                     .child(*preset)
                     .when(has_catalog && !installed, |chip| {
-                        chip.child(components::settings_pill_badge(
-                            ux.settings_font_not_installed_badge,
-                            Tone::Neutral,
-                            metrics,
-                        ))
+                        chip.child(
+                            div()
+                                .font_weight(FontWeight::NORMAL)
+                                .child(ux.settings_font_not_installed_badge),
+                        )
                     }),
             );
         }
@@ -4777,6 +4547,7 @@ impl ShelluneView {
     /// Terminal line-height ratio unified stepper (`1.00..=1.80`, step `0.05`, default `1.25`).
     fn settings_line_height_control(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         let ratio = self.terminal_line_height;
         let changed = (ratio - shellune_terminal::LINE_HEIGHT_RATIO).abs() >= 0.005;
         let hover = theme::swatch(palette::SURFACE_HOVER);
@@ -4789,6 +4560,7 @@ impl ShelluneView {
                     .border_0()
                     .id("settings.line_height.less")
                     .debug_selector(|| "settings.line_height.less".to_owned())
+                    .tooltip(components::tooltip(wb.line_height_less))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.set_terminal_line_height(this.terminal_line_height - 0.05, cx);
                     })),
@@ -4803,9 +4575,6 @@ impl ShelluneView {
                     .min_w(metrics.scale(STEPPER_VALUE_WIDTH))
                     .h_full()
                     .px(metrics.space(spacing::TIGHT))
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .text_size(metrics.label_size())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -4855,6 +4624,7 @@ impl ShelluneView {
                         },
                     )
                     .debug_selector(|| "settings.line_height.more".to_owned())
+                    .tooltip(components::tooltip(wb.line_height_more))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.set_terminal_line_height(this.terminal_line_height + 0.05, cx);
                     })),
@@ -4940,7 +4710,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let hover = theme::swatch(palette::SURFACE_HOVER);
-        let hover_border = theme::swatch(palette::BORDER_STRONG);
         let presets: [(u32, &'static str); 5] = [
             (2_000, "2,000"),
             (10_000, "10,000"),
@@ -4950,7 +4719,7 @@ impl ShelluneView {
         ];
         let mut preset_row = div()
             .flex()
-            .flex_wrap()
+            .flex_none()
             .items_center()
             .gap(metrics.space(spacing::HALF));
         for (index, &(lines, label)) in presets.iter().enumerate() {
@@ -4965,17 +4734,7 @@ impl ShelluneView {
                     .px(metrics.space(spacing::TIGHT))
                     .py(metrics.space(spacing::HALF))
                     .rounded(metrics.radius_medium())
-                    .border_1()
-                    .border_color(theme::swatch(if active {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
-                    .bg(theme::swatch(if active {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::SURFACE
-                    }))
+                    .when(active, |chip| chip.bg(theme::swatch(palette::ACCENT_TINT)))
                     .text_size(metrics.caption_size())
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -4988,9 +4747,7 @@ impl ShelluneView {
                         palette::TEXT_PRIMARY
                     }))
                     .cursor_pointer()
-                    .when(!active, |chip| {
-                        chip.hover(move |style| style.bg(hover).border_color(hover_border))
-                    })
+                    .when(!active, |chip| chip.hover(move |style| style.bg(hover)))
                     .on_click(cx.listener(move |view, _event, _window, cx| {
                         view.set_terminal_scrollback(lines, cx);
                     }))
@@ -5090,6 +4847,7 @@ impl ShelluneView {
                     .border_0()
                     .id("settings.font.less")
                     .debug_selector(|| "settings.font.less".to_owned())
+                    .tooltip(components::tooltip(self.strings().terminal_smaller))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.set_terminal_font_size(this.workspace.local_font_size() - 1.0, cx);
                     })),
@@ -5104,9 +4862,6 @@ impl ShelluneView {
                     .min_w(metrics.scale(STEPPER_VALUE_WIDTH))
                     .h_full()
                     .px(metrics.space(spacing::TIGHT))
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(theme::swatch(palette::BORDER))
                     .text_size(metrics.label_size())
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -5157,6 +4912,7 @@ impl ShelluneView {
                         },
                     )
                     .debug_selector(|| "settings.font.more".to_owned())
+                    .tooltip(components::tooltip(self.strings().terminal_larger))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.set_terminal_font_size(this.workspace.local_font_size() + 1.0, cx);
                     })),
@@ -5240,6 +4996,8 @@ impl ShelluneView {
             )
         } else {
             let mut bar = components::segmented(metrics)
+                .flex_nowrap()
+                .flex_none()
                 .debug_selector(|| "settings.notify.threshold".to_owned())
                 .opacity(0.5);
             for (index, (label, selected)) in options.into_iter().enumerate() {
@@ -5446,29 +5204,12 @@ impl ShelluneView {
             misses_row,
             timeout_row,
             div()
-                .flex()
-                .flex_col()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.space(spacing::HALF))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .debug_selector(|| "settings.policy.window".to_owned())
-                        .child(SharedString::from(window)),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "settings.policy.note".to_owned())
-                        .child(ux.connection_defaults_note),
-                ),
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .debug_selector(|| "settings.policy.window".to_owned())
+                .child(SharedString::from(window)),
         ];
         if self
             .connection_choice
@@ -5599,17 +5340,11 @@ impl ShelluneView {
             div()
                 .min_w(reserved)
                 .flex_none()
-                .px(metrics.space(spacing::SNUG))
-                .py(metrics.space(spacing::HALF))
-                .rounded_full()
-                .bg(theme::swatch(palette::SURFACE_SELECTED))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
+                .rounded(metrics.radius_small())
+                .text_right()
                 .whitespace_nowrap()
-                .font_family(terminal::monospace_family())
-                .text_size(metrics.caption_size())
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .text_size(metrics.label_size())
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .debug_selector(|| "status.version".to_owned())
                 .id("settings.version.focus")
                 .when_some(
@@ -5622,7 +5357,7 @@ impl ShelluneView {
 }
 
 impl ShelluneView {
-    /// One item's controls as a list of rows, divided by hairlines and by nothing else.
+    /// One item's controls as a list of rows, set apart by space and by nothing else.
     pub(super) fn settings_card(&self, id: &'static str, rows: Vec<Div>) -> Div {
         components::plain_section(
             id,
@@ -5911,23 +5646,17 @@ impl ShelluneView {
         } else {
             let can_virtualize_rows =
                 self.settings_virtualization_enabled() && self.settings_nav.search.is_none();
-            let border = theme::swatch(palette::BORDER_SUBTLE);
             if !can_virtualize_rows {
                 let mut list = div().flex().flex_col().w_full().min_w_0();
                 for (index, &(action_index, spec)) in matches.iter().enumerate() {
-                    list = list.child(
-                        self.settings_keys_row(
-                            action_index,
-                            spec,
-                            index,
-                            selected,
-                            reserved_widths,
-                            cx,
-                        )
-                        .when(index + 1 < total, |row| {
-                            row.border_b_1().border_color(border)
-                        }),
-                    );
+                    list = list.child(self.settings_keys_row(
+                        action_index,
+                        spec,
+                        index,
+                        selected,
+                        reserved_widths,
+                        cx,
+                    ));
                 }
                 rows.push(list);
             } else {
@@ -6043,19 +5772,14 @@ impl ShelluneView {
                         .keymap
                         .terminal_conflict_warning_at(action_index)
                         .is_some();
-                    list = list.child(
-                        self.settings_keys_row(
-                            action_index,
-                            spec,
-                            row_idx,
-                            selected,
-                            reserved_widths,
-                            cx,
-                        )
-                        .when(row_idx + 1 < total, |row| {
-                            row.border_b_1().border_color(border)
-                        }),
-                    );
+                    list = list.child(self.settings_keys_row(
+                        action_index,
+                        spec,
+                        row_idx,
+                        selected,
+                        reserved_widths,
+                        cx,
+                    ));
                     hydrated_meta.push((child_pos, row_idx, has_warning));
                     child_pos += 1;
                 }
@@ -6234,8 +5958,10 @@ impl ShelluneView {
     /// One action: its name, where the shortcut applies, the keys in force and the three
     /// ways to change them.
     ///
-    /// The row the keyboard is on carries the focus ring, so the page can be worked without
-    /// a pointer: the arrow keys move between rows and Enter opens the one under the ring.
+    /// The keys stand at the end of every row. What changes them is quiet until the row is
+    /// pointed at or the keyboard is on it, and takes its room all the same, so no row
+    /// changes its height (R6, R8). The arrow keys move between rows and Enter opens the
+    /// one under the ring.
     fn settings_keys_row(
         &self,
         action_index: usize,
@@ -6251,12 +5977,12 @@ impl ShelluneView {
         let labels = self.keymap.labels_at(action_index);
         let bound = !self.keymap.is_unbound_at(action_index);
         let default = self.keymap.is_default_at(action_index);
-        let state = if !bound {
-            ux.keys_unbound
-        } else if default {
-            ux.keys_default
+        // A row at its default says only where it applies.
+        let place = spec.context.label(locale);
+        let place = if !default && bound {
+            format!("{place} · {}", ux.keys_changed)
         } else {
-            ux.keys_changed
+            place.to_owned()
         };
         let action = spec.id;
         let selector = format!("settings.keys.row.{action}");
@@ -6272,9 +5998,8 @@ impl ShelluneView {
         let keys = if bound {
             div()
                 .flex()
+                .flex_none()
                 .items_center()
-                .flex_wrap()
-                .min_w_0()
                 .gap(metrics.space(spacing::HAIRLINE))
                 .children(labels.into_iter().enumerate().map(|(position, label)| {
                     let selector = format!("settings.keys.keycap.{action}.{position}");
@@ -6320,9 +6045,15 @@ impl ShelluneView {
             .justify_between()
             .flex_wrap()
             .gap(metrics.space(spacing::SNUG))
+            .group(components::ROW_GROUP)
             .px(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::TIGHT))
+            .rounded(metrics.radius_medium())
             .when(ringed, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
+            .when(!ringed, |row| {
+                let hover = theme::swatch(palette::SURFACE_HOVER);
+                row.hover(move |style| style.bg(hover))
+            })
             .when(index == selected, |row| {
                 self.settings_reveal_key_row(row, index)
             })
@@ -6349,10 +6080,7 @@ impl ShelluneView {
                             .min_w_0()
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .child(SharedString::from(format!(
-                                "{} · {state}",
-                                spec.context.label(locale)
-                            ))),
+                            .child(SharedString::from(place)),
                     )
                     .when_some(shell_warning, |column, warning| {
                         column.child(
@@ -6367,23 +6095,18 @@ impl ShelluneView {
                     }),
             )
             .child({
-                // The keys and their controls wrap as a group of their own: when the name
-                // column leaves no room on the line, the group takes the next line instead
-                // of pushing its controls past the card's right edge (R8).
-                let mut group = div()
+                // The keys and their controls stay on one line together: when the name
+                // column leaves no room, the group takes the next line whole (R8).
+                let mut commands = div()
                     .flex()
                     .items_center()
-                    .flex_wrap()
-                    .min_w_0()
-                    .max_w_full()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(keys);
+                    .gap(metrics.space(spacing::TIGHT));
                 for (position, control) in controls.iter().copied().enumerate() {
                     let (name, label, variant, reserved) = match control {
                         super::KeyRowControl::Change => (
                             "change",
                             ux.keys_change,
-                            components::Variant::Secondary,
+                            components::Variant::Ghost,
                             reserved_widths[0],
                         ),
                         super::KeyRowControl::Unbind => (
@@ -6416,6 +6139,15 @@ impl ShelluneView {
                             move || selector.clone()
                         })
                         .when(focused, |button| button.border_color(focus).bg(focus_fill))
+                        .map(|button| match control {
+                            super::KeyRowControl::Change => {
+                                button.tooltip(components::tooltip(format!("{label} (Enter)")))
+                            }
+                            super::KeyRowControl::Unbind => {
+                                button.tooltip(components::tooltip(ux.keys_unbind_hint))
+                            }
+                            super::KeyRowControl::Reset => button,
+                        })
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.keys_selected = index;
                             this.keys_control = 0;
@@ -6427,9 +6159,24 @@ impl ShelluneView {
                                 super::KeyRowControl::Reset => this.keys_reset(action, cx),
                             }
                         }));
-                    group = group.child(button);
+                    commands = commands.child(button);
                 }
-                group
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .ml_auto()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .child(components::RevealedActions::new(
+                        format!("settings.keys.actions.{action}"),
+                        components::ROW_GROUP,
+                        components::Attention {
+                            cursor: ringed,
+                            ..Default::default()
+                        },
+                        commands,
+                    ))
+                    .child(keys)
             })
     }
 }

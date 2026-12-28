@@ -1291,7 +1291,7 @@ impl ShelluneView {
                 ),
                 RecoveryAction::Continue => (
                     "startup.continue",
-                    components::button(strings.continue_start, Variant::Secondary, metrics),
+                    components::button(strings.continue_start, Variant::Ghost, metrics),
                 ),
                 RecoveryAction::Retry => (
                     "startup.retry",

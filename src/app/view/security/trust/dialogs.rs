@@ -231,8 +231,6 @@ impl ShelluneView {
                         .gap(metrics.space(spacing::HAIRLINE))
                         .pr(metrics.space(spacing::SNUG))
                         .text_size(metrics.caption_size())
-                        .border_t_1()
-                        .border_color(theme::swatch(palette::BORDER_SUBTLE))
                         .debug_selector(move || format!("security.dialog.trust.row.{i}"))
                         .child(
                             div()

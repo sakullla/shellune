@@ -84,7 +84,7 @@ impl ShelluneView {
                             self.text_button(
                                 SharedString::from("backup.import.skip"),
                                 strings.import_skip_secrets,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 cx,
                                 |this, cx| this.skip_backup_secrets(cx),
                             )
@@ -295,9 +295,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .py(metrics.scale(spacing::HAIRLINE))
             .debug_selector(move || format!("backup.count.{id}"))
             .child(
                 div()

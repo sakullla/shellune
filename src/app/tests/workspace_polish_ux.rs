@@ -174,9 +174,10 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
             );
             if viewport.width >= px(2000.0) {
                 let appearance = bounds_of(cx, "settings.group.appearance");
+                let widest = crate::app::components::PAGE_CONTENT_MAX_WIDTH;
                 assert!(
-                    appearance.size.width > px(820.0),
-                    "{tag}: wide-screen Settings container expands smoothly ({appearance:?})"
+                    appearance.size.width > px(820.0) && appearance.size.width <= px(widest + 1.0),
+                    "{tag}: the settings stop at the page's content width ({appearance:?})"
                 );
             }
         }

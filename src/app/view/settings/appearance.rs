@@ -85,7 +85,6 @@ impl ShelluneView {
         let current = self.ui_theme_preset;
         let window_appearance = theme::appearance();
         let hover = theme::swatch(palette::SURFACE_HOVER);
-        let hover_border = theme::swatch(palette::BORDER_STRONG);
 
         let mut grid = div()
             .debug_selector(|| "settings.theme.presets".to_owned())
@@ -254,21 +253,9 @@ impl ShelluneView {
                     .gap(metrics.space(spacing::HALF))
                     .p(metrics.space(spacing::TIGHT))
                     .rounded(metrics.radius_medium())
-                    .border_1()
-                    .border_color(theme::swatch(if active {
-                        palette::ACCENT
-                    } else {
-                        palette::BORDER
-                    }))
-                    .bg(theme::swatch(if active {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::SURFACE
-                    }))
+                    .when(active, |tile| tile.bg(theme::swatch(palette::ACCENT_TINT)))
                     .cursor_pointer()
-                    .when(!active, |tile| {
-                        tile.hover(move |style| style.bg(hover).border_color(hover_border))
-                    })
+                    .when(!active, |tile| tile.hover(move |style| style.bg(hover)))
                     .on_click(cx.listener(move |view, _event, _window, cx| {
                         view.set_ui_theme_preset(preset, cx);
                     }))

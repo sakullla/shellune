@@ -143,9 +143,6 @@ impl ShelluneView {
             self.keymap.platform(),
         );
         components::icon_only_button(Icon::Search, metrics)
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
-            .bg(theme::swatch(palette::SURFACE))
             .id("settings.search.open")
             .debug_selector(|| "settings.search.open".to_owned())
             .tooltip(components::tooltip(format!("{label} ({shortcut})")))
@@ -486,11 +483,7 @@ impl ShelluneView {
             Locale::English if count == 1 => "1 result".to_owned(),
             Locale::English => format!("{count} results"),
         };
-        let keys = match locale {
-            Locale::Chinese => "↑ ↓ 选择     Enter 定位     Esc 返回",
-            Locale::English => "↑ ↓ Choose     Enter Open     Esc Return",
-        };
-        let (_, width) = settings_container_widths(f32::from(self.viewport_width), metrics);
+        let narrowed = !search.field.read(cx).text().trim().is_empty();
         let mut list = div()
             .id("settings.search.results")
             .debug_selector(|| "settings.search.results".to_owned())
@@ -653,16 +646,14 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CANVAS))
-                .px(metrics.space(spacing::LOOSE))
-                .py(metrics.space(spacing::BASE))
+                .p(metrics.space(components::PAGE_MARGIN))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .w_full()
-                        .max_w(width)
-                        .mx_auto()
+                        .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH))
                         .min_w_0()
                         .min_h_0()
                         .gap(metrics.space(spacing::TIGHT))
@@ -682,7 +673,7 @@ impl ShelluneView {
                                 .child(
                                     components::compact_button(
                                         self.strings().host_cancel,
-                                        components::Variant::Secondary,
+                                        components::Variant::Ghost,
                                         metrics,
                                     )
                                     .id("settings.search.cancel")
@@ -696,21 +687,15 @@ impl ShelluneView {
                                     )),
                                 ),
                         )
-                        .child(
+                        .children(narrowed.then(|| {
                             div()
-                                .flex()
                                 .flex_none()
-                                .items_center()
-                                .justify_between()
-                                .flex_wrap()
-                                .gap(metrics.space(spacing::TIGHT))
                                 .px(metrics.space(spacing::HAIRLINE))
                                 .text_size(metrics.caption_size())
                                 .text_color(theme::swatch(palette::TEXT_MUTED))
                                 .debug_selector(|| "settings.search.summary".to_owned())
                                 .child(summary)
-                                .child(keys),
-                        )
+                        }))
                         .child(div().flex().flex_1().min_h_0().min_w_0().child(list).child(
                             crate::app::scrollbar::bar(
                                 "settings.search.scrollbar",

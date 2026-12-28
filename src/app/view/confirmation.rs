@@ -289,7 +289,7 @@ impl ShelluneView {
         };
         let mut footer = components::modal_footer(metrics);
         for (i, (key, text, variant)) in [
-            ("cancel", cancel, Variant::Secondary),
+            ("cancel", cancel, Variant::Ghost),
             (positive, confirm, Variant::Danger),
         ]
         .into_iter()

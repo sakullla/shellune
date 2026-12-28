@@ -196,7 +196,7 @@ impl ShelluneView {
                 components::icon_label_button(
                     Icon::Import,
                     strings.trust_import_known_hosts,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     metrics,
                 )
                 .id("security.trust.import")
@@ -215,7 +215,7 @@ impl ShelluneView {
                 components::icon_label_button(
                     Icon::Download,
                     strings.trust_export_known_hosts,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     metrics,
                 )
                 .id("security.trust.export")
@@ -504,11 +504,7 @@ impl ShelluneView {
         };
         let hidden = selected.saturating_sub(active);
         let filtered = !state.query.is_empty();
-        let count = if filtered {
-            format!("{} / {total}", rows.len())
-        } else {
-            format!("{total}")
-        };
+        let count = filtered.then(|| format!("{} / {total}", rows.len()));
         let mut line = div()
             .flex()
             .flex_none()
@@ -529,13 +525,13 @@ impl ShelluneView {
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .debug_selector(|| "security.trust.title".to_owned())
                     .when(hidden == 0, |el| el.child(strings.trust_title))
-                    .child(
+                    .children(count.map(|count| {
                         div()
                             .flex_none()
                             .text_size(metrics.caption_size())
                             .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .child(count),
-                    ),
+                            .child(count)
+                    })),
             );
         if !rows.is_empty() {
             let all = active == rows.len();

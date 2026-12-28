@@ -261,10 +261,6 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::HALF))
-            .when(index > 0, |row| {
-                row.border_t_1()
-                    .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            })
             .debug_selector(move || format!("settings.mcp.clients.group.{index}"));
         let expanded = group.expanded(self);
         let size = group.len();
@@ -312,8 +308,11 @@ impl ShelluneView {
         )
         .when(size > 1, |row| {
             row.child(
-                components::settings_pill_badge(format!("×{size}"), Tone::Neutral, metrics)
+                div()
                     .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(format!("×{size}"))
                     .debug_selector(move || format!("settings.mcp.clients.group.{index}.count")),
             )
         })
@@ -376,8 +375,6 @@ impl ShelluneView {
             .pl(metrics.hit_target() + metrics.space(spacing::SNUG))
             .pr(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::HALF))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || format!("settings.mcp.clients.row.{index}"))
             .child(
                 div()
@@ -395,7 +392,6 @@ impl ShelluneView {
         let strings = copy::mcp_for(self.workspace.locale());
         let metrics = self.metrics();
         let sessions = self.mcp.active_sessions();
-        let count = sessions.len();
         let mut header = div()
             .flex()
             .items_center()
@@ -408,7 +404,7 @@ impl ShelluneView {
                     .child(strings.clients_label),
             );
         let part = Self::mcp_page_part("settings.mcp.clients", metrics);
-        if count == 0 {
+        if sessions.is_empty() {
             return part.child(
                 header.child(
                     div()
@@ -422,22 +418,16 @@ impl ShelluneView {
                 ),
             );
         }
-        header = header
-            .child(components::settings_pill_badge(
-                count.to_string(),
-                Tone::Positive,
-                metrics,
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .id("settings.mcp.clients.hint")
-                    .child(strings.clients_hint),
-            );
+        header = header.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .id("settings.mcp.clients.hint")
+                .child(strings.clients_hint),
+        );
         let reveal = self.mcp.reveal_settings_stop.get() == Some(McpStop::Clients);
         let mut list = div()
             .id("settings.mcp.clients.list")

@@ -5190,10 +5190,6 @@ impl ShelluneView {
         };
         let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
         if !active_clients.is_empty() {
-            let count_label = copy::fill(
-                strings.clients_count,
-                &[("count", &active_clients.len().to_string())],
-            );
             let groups = clients::groups(active_clients);
             let total_groups = groups.len();
             let mut clients_box = div()
@@ -5211,7 +5207,7 @@ impl ShelluneView {
                         .text_size(metrics.caption_size())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(SharedString::from(count_label)),
+                        .child(strings.clients_label),
                 );
             for (idx, group) in groups.into_iter().take(4).enumerate() {
                 let label = group.label();
@@ -7739,7 +7735,7 @@ impl ShelluneView {
         )
     }
 
-    /// The surrounding section already separates these rows with hairlines.
+    /// A part's heading that folds it: its words start with the page's, with no edge.
     fn mcp_disclosure(
         open: bool,
         title: &'static str,
@@ -7751,7 +7747,7 @@ impl ShelluneView {
             .px(px(0.))
     }
 
-    /// One part of the settings page, under a subtle hairline.
+    /// One part of the settings page, set apart by space.
     fn mcp_page_part(selector: &'static str, metrics: theme::Metrics) -> Div {
         div()
             .flex()
@@ -7760,8 +7756,6 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::SNUG))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(move || selector.to_owned())
     }
 
@@ -7999,7 +7993,7 @@ impl ShelluneView {
                         McpStop::Retry,
                         components::compact_button(
                             redesign.popover_retry,
-                            Variant::Secondary,
+                            Variant::Primary,
                             metrics,
                         )
                         .id("settings.mcp.retry")
@@ -8143,7 +8137,7 @@ impl ShelluneView {
                             McpStop::PortEphemeralFix,
                             components::compact_button(
                                 strings.port_ephemeral_fix,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 metrics,
                             )
                             .id("settings.mcp.port_ephemeral.fix")
@@ -8329,6 +8323,7 @@ impl ShelluneView {
         // Generic transport sub-switch (Streamable HTTP vs stdio bridge).
         let generic_switch = is_generic.then(|| {
             components::segmented(metrics)
+                .flex_nowrap()
                 .flex_none()
                 .debug_selector(|| "settings.mcp.preset.generic.transport".to_owned())
                 .child(
@@ -8369,6 +8364,7 @@ impl ShelluneView {
 
         // Token embed mode toggle (`EnvVar` default for project-local configs vs `Inline`).
         let token_mode_switch = components::segmented(metrics)
+            .flex_nowrap()
             .flex_none()
             .debug_selector(|| "settings.mcp.preset.token_mode".to_owned())
             .child(
@@ -8514,7 +8510,7 @@ impl ShelluneView {
         let test_button = if running && !testing {
             self.mcp_control(
                 McpStop::TestEndpoint,
-                components::compact_button(test_label, Variant::Secondary, metrics)
+                components::compact_button(test_label, Variant::Ghost, metrics)
                     .id("settings.mcp.test_endpoint")
                     .debug_selector(|| "settings.mcp.test_endpoint".to_owned()),
                 |view, _by_key, _window, cx| view.mcp_test_endpoint(cx),
@@ -8523,7 +8519,7 @@ impl ShelluneView {
         } else {
             let btn = components::compact_button_with_state(
                 test_label,
-                Variant::Secondary,
+                Variant::Ghost,
                 ControlState::Disabled,
                 metrics,
             )
@@ -8539,7 +8535,7 @@ impl ShelluneView {
         // Keep successful probes inline and let long error details wrap across the row.
         let probe_ok_badge = match &self.mcp.probe_state {
             McpProbeState::Ok { elapsed_ms } => Some(
-                components::chip(
+                components::status_words(
                     copy::fill(strings.test_endpoint_ok, &[("ms", &elapsed_ms.to_string())]),
                     Tone::Positive,
                     metrics,
@@ -8585,8 +8581,11 @@ impl ShelluneView {
                             .child(SharedString::from(path_hint)),
                     )
                     .child(
-                        components::settings_pill_badge(format_chip, Tone::Neutral, metrics)
-                            .flex_none(),
+                        div()
+                            .flex_none()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(format_chip),
                     ),
             )
             .children(token_notice)
@@ -8596,7 +8595,7 @@ impl ShelluneView {
             (running && active_token_mode == TokenEmbedMode::EnvVar).then(|| {
                 let copied = self.is_copied_feedback("settings.mcp.preset.copy_export");
                 let button = if copied {
-                    components::compact_button("", Variant::Secondary, metrics)
+                    components::compact_button("", Variant::Ghost, metrics)
                         .gap(metrics.space(spacing::HAIRLINE))
                         .text_color(theme::swatch(palette::POSITIVE))
                         .child(icons::icon(
@@ -8606,11 +8605,7 @@ impl ShelluneView {
                         ))
                         .child(copy::shared_for(locale).copied_short)
                 } else {
-                    components::compact_button(
-                        redesign.copy_export_cmd,
-                        Variant::Secondary,
-                        metrics,
-                    )
+                    components::compact_button(redesign.copy_export_cmd, Variant::Ghost, metrics)
                 };
                 self.mcp_control(
                     McpStop::CopyExport,
@@ -8767,7 +8762,11 @@ impl ShelluneView {
                     Self::mcp_disclosure(
                         shown,
                         redesign.local_advanced,
-                        redesign.local_advanced_hint,
+                        if shown {
+                            ""
+                        } else {
+                            redesign.local_advanced_hint
+                        },
                         metrics,
                     )
                     .id("settings.mcp.advanced")
@@ -8790,8 +8789,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(px(0.0))
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "settings.mcp.advanced.section".to_owned())
             .child(
                 div()
@@ -8810,7 +8807,7 @@ impl ShelluneView {
         let apply_button = if apply_enabled {
             self.mcp_control(
                 McpStop::PortApply,
-                components::compact_button(strings.port_apply, Variant::Secondary, metrics)
+                components::compact_button(strings.port_apply, Variant::Ghost, metrics)
                     .id("settings.mcp.port.apply")
                     .debug_selector(|| "settings.mcp.port.apply".to_owned()),
                 |view, _by_key, _window, cx| view.mcp_apply_port(cx),
@@ -8819,7 +8816,7 @@ impl ShelluneView {
         } else {
             components::compact_button_with_state(
                 strings.port_apply,
-                Variant::Secondary,
+                Variant::Ghost,
                 ControlState::Disabled,
                 metrics,
             )
@@ -8831,10 +8828,11 @@ impl ShelluneView {
             .flex_col()
             .gap(metrics.space(spacing::HAIRLINE))
             .min_w_0()
+            .when(port_valid, |control| control.flex_none())
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .when(!port_valid, |row| row.flex_wrap())
                     .items_center()
                     .gap(metrics.space(spacing::TIGHT))
                     .min_w_0()
@@ -8850,13 +8848,9 @@ impl ShelluneView {
                     .child(
                         self.mcp_control(
                             McpStop::PortAuto,
-                            components::compact_button(
-                                strings.port_auto,
-                                Variant::Secondary,
-                                metrics,
-                            )
-                            .id("settings.mcp.port.auto")
-                            .debug_selector(|| "settings.mcp.port.auto".to_owned()),
+                            components::compact_button(strings.port_auto, Variant::Ghost, metrics)
+                                .id("settings.mcp.port.auto")
+                                .debug_selector(|| "settings.mcp.port.auto".to_owned()),
                             |view, _by_key, _window, cx| view.mcp_use_auto_port(cx),
                             cx,
                         ),
@@ -8874,20 +8868,15 @@ impl ShelluneView {
                 )
             });
         section = section.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(
-                    self.settings_explained_row(
-                        "mcp-port",
-                        strings.port_label,
-                        redesign.local_port_hint,
-                        port_control,
-                    )
-                    .py(metrics.space(spacing::SNUG)),
-                ),
+            div().w_full().min_w_0().child(
+                self.settings_explained_row(
+                    "mcp-port",
+                    strings.port_label,
+                    redesign.local_port_hint,
+                    port_control,
+                )
+                .py(metrics.space(spacing::SNUG)),
+            ),
         );
 
         // Configurable approval wait timeout (15..=600s, default 120s, R8/R9).
@@ -8896,7 +8885,7 @@ impl ShelluneView {
         let timeout_apply_button = if timeout_apply_enabled {
             self.mcp_control(
                 McpStop::TimeoutApply,
-                components::compact_button(strings.timeout_apply, Variant::Secondary, metrics)
+                components::compact_button(strings.timeout_apply, Variant::Ghost, metrics)
                     .id("settings.mcp.timeout.apply")
                     .debug_selector(|| "settings.mcp.timeout.apply".to_owned()),
                 |view, _by_key, _window, cx| view.mcp_apply_timeout(cx),
@@ -8905,7 +8894,7 @@ impl ShelluneView {
         } else {
             components::compact_button_with_state(
                 strings.timeout_apply,
-                Variant::Secondary,
+                Variant::Ghost,
                 ControlState::Disabled,
                 metrics,
             )
@@ -8917,10 +8906,11 @@ impl ShelluneView {
             .flex_col()
             .gap(metrics.space(spacing::HAIRLINE))
             .min_w_0()
+            .when(timeout_valid, |control| control.flex_none())
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .when(!timeout_valid, |row| row.flex_wrap())
                     .items_center()
                     .gap(metrics.space(spacing::TIGHT))
                     .min_w_0()
@@ -8938,7 +8928,7 @@ impl ShelluneView {
                             McpStop::TimeoutDefault,
                             components::compact_button(
                                 strings.timeout_default,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 metrics,
                             )
                             .id("settings.mcp.timeout.default")
@@ -8960,20 +8950,15 @@ impl ShelluneView {
                 )
             });
         section = section.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(
-                    self.settings_explained_row(
-                        "mcp-timeout",
-                        strings.timeout_label,
-                        redesign.local_timeout_hint,
-                        timeout_control,
-                    )
-                    .py(metrics.space(spacing::SNUG)),
-                ),
+            div().w_full().min_w_0().child(
+                self.settings_explained_row(
+                    "mcp-timeout",
+                    strings.timeout_label,
+                    redesign.local_timeout_hint,
+                    timeout_control,
+                )
+                .py(metrics.space(spacing::SNUG)),
+            ),
         );
 
         // Bearer Token (masked by default) + Show/Hide + Copy + Rotate (confirmed inline).
@@ -8999,7 +8984,7 @@ impl ShelluneView {
                 .child(
                     self.mcp_control(
                         McpStop::TokenReveal,
-                        components::compact_button(reveal_label, Variant::Secondary, metrics)
+                        components::compact_button(reveal_label, Variant::Ghost, metrics)
                             .id("settings.mcp.token.reveal")
                             .debug_selector(|| "settings.mcp.token.reveal".to_owned()),
                         |view, _by_key, _window, cx| view.mcp_toggle_token_reveal(cx),
@@ -9009,7 +8994,7 @@ impl ShelluneView {
                 .child({
                     let copied = self.is_copied_feedback("settings.mcp.copy.token");
                     let button = if copied {
-                        components::compact_button("", Variant::Secondary, metrics)
+                        components::compact_button("", Variant::Ghost, metrics)
                             .gap(metrics.space(spacing::HAIRLINE))
                             .text_color(theme::swatch(palette::POSITIVE))
                             .child(icons::icon(
@@ -9019,7 +9004,7 @@ impl ShelluneView {
                             ))
                             .child(copy::shared_for(self.workspace.locale()).copied_short)
                     } else {
-                        components::compact_button(strings.token_copy, Variant::Secondary, metrics)
+                        components::compact_button(strings.token_copy, Variant::Ghost, metrics)
                     };
                     self.mcp_control(
                         McpStop::TokenCopy,
@@ -9034,7 +9019,7 @@ impl ShelluneView {
         token_buttons = token_buttons.child(
             self.mcp_control(
                 McpStop::TokenRotate,
-                components::compact_button(strings.token_rotate, Variant::Secondary, metrics)
+                components::compact_button(strings.token_rotate, Variant::Ghost, metrics)
                     .id("settings.mcp.token.rotate")
                     .debug_selector(|| "settings.mcp.token.rotate".to_owned()),
                 |view, _, window, cx| {
@@ -9066,20 +9051,15 @@ impl ShelluneView {
             )
             .child(token_buttons);
         section = section.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(
-                    self.settings_explained_row(
-                        "mcp-token",
-                        strings.token_label,
-                        redesign.local_token_hint,
-                        token_control,
-                    )
-                    .py(metrics.space(spacing::SNUG)),
-                ),
+            div().w_full().min_w_0().child(
+                self.settings_explained_row(
+                    "mcp-token",
+                    strings.token_label,
+                    redesign.local_token_hint,
+                    token_control,
+                )
+                .py(metrics.space(spacing::SNUG)),
+            ),
         );
         if let Some(warning) = self.mcp.token_warning() {
             section = section.child(
@@ -9184,10 +9164,6 @@ impl ShelluneView {
             .collect();
 
         let open = self.mcp.tools_open;
-        let count_pill = copy::fill(
-            redesign.tools_count_badge,
-            &[("count", &active_tools.len().to_string())],
-        );
         let part = Self::mcp_page_part("settings.mcp.tools", metrics).child(
             div()
                 .flex()
@@ -9199,7 +9175,7 @@ impl ShelluneView {
                     div().flex_1().min_w_0().child(
                         self.mcp_control(
                             McpStop::Tools,
-                            Self::mcp_disclosure(open, strings.tools_label, count_pill, metrics)
+                            Self::mcp_disclosure(open, strings.tools_label, "", metrics)
                                 .id("settings.mcp.tools.toggle")
                                 .debug_selector(|| "settings.mcp.tools.toggle".to_owned())
                                 .tooltip(components::tooltip(strings.tools_hint)),
@@ -9235,7 +9211,7 @@ impl ShelluneView {
             shellune_core::tool_policy::Capability::for_tool(name).map(|cap| policy.grant(cap))
         };
 
-        let tool_row = |name: &'static str, first: bool| {
+        let tool_row = |name: &'static str| {
             let desc = mcp_tool_description(locale, name);
             let grant = effective_grant(name);
             let badge = match grant {
@@ -9268,10 +9244,6 @@ impl ShelluneView {
                 .min_w_0()
                 .gap(metrics.space(spacing::TIGHT))
                 .py(metrics.space(spacing::HALF))
-                .when(!first, |row| {
-                    row.border_t_1()
-                        .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                })
                 .debug_selector(move || format!("settings.mcp.tool.{name}"))
                 .child(
                     div()
@@ -9293,7 +9265,7 @@ impl ShelluneView {
                 )
                 .when_some(badge, |row, (label, tone, selector)| {
                     row.child(
-                        components::settings_pill_badge(label, tone, metrics)
+                        components::status_words(label, tone, metrics)
                             .flex_none()
                             .debug_selector(move || selector.clone()),
                     )
@@ -9326,11 +9298,9 @@ impl ShelluneView {
                 "settings.mcp.tools.direct",
                 false,
             ));
-        let mut first_direct = true;
         for &name in &active_tools {
             if !APPROVAL_GATED_TOOL_NAMES.contains(&name) {
-                list = list.child(tool_row(name, first_direct));
-                first_direct = false;
+                list = list.child(tool_row(name));
             }
         }
         list = list.child(group_label(
@@ -9338,11 +9308,9 @@ impl ShelluneView {
             "settings.mcp.tools.gated",
             true,
         ));
-        let mut first_gated = true;
         for &name in &active_tools {
             if APPROVAL_GATED_TOOL_NAMES.contains(&name) {
-                list = list.child(tool_row(name, first_gated));
-                first_gated = false;
+                list = list.child(tool_row(name));
             }
         }
         list = list

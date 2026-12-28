@@ -196,12 +196,10 @@ impl ShelluneView {
                 monitor_strings.settings_interval_unit,
                 &[("secs", &interval_secs.to_string())],
             );
-            let interval_control = div()
-                .flex()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE))
+            let interval_control = self
+                .settings_stepper_frame()
                 .child(
-                    components::compact_button("−", components::Variant::Secondary, metrics)
+                    components::compact_button("−", components::Variant::Ghost, metrics)
                         .id("settings.module.monitor.interval.less")
                         .debug_selector(|| "settings.module.monitor.interval.less".to_owned())
                         .tooltip(components::tooltip(monitor_strings.settings_interval_less))
@@ -224,7 +222,7 @@ impl ShelluneView {
                         .child(interval_text),
                 )
                 .child(
-                    components::compact_button("+", components::Variant::Secondary, metrics)
+                    components::compact_button("+", components::Variant::Ghost, metrics)
                         .id("settings.module.monitor.interval.more")
                         .when_some(
                             self.settings_target_focus("settings.module.monitor.interval.more"),

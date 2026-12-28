@@ -144,7 +144,7 @@ impl ShelluneView {
                     .child(
                         self.mcp_control(
                             McpStop::AuditClearCancel,
-                            components::compact_button(strings.cancel, Variant::Secondary, metrics)
+                            components::compact_button(strings.cancel, Variant::Ghost, metrics)
                                 .id("settings.mcp.audit.clear.cancel")
                                 .debug_selector(|| "settings.mcp.audit.clear.cancel".to_owned()),
                             |view, _, window, cx| view.mcp_cancel_audit_clear(window, cx),
@@ -198,17 +198,7 @@ impl ShelluneView {
             )
             .id("settings.mcp.audit.toggle")
             .debug_selector(|| "settings.mcp.audit.toggle".to_owned())
-            .tooltip(components::tooltip(strings.audit_hint))
-            .when(!open && total_count > 0, |toggle| {
-                toggle.child(
-                    components::settings_pill_badge(
-                        total_count.to_string(),
-                        Tone::Neutral,
-                        metrics,
-                    )
-                    .flex_none(),
-                )
-            }),
+            .tooltip(components::tooltip(strings.audit_hint)),
             move |view, _, _, cx| {
                 view.mcp.audit_open = !open;
                 view.mcp.audit_clear_pending = None;
@@ -251,8 +241,19 @@ impl ShelluneView {
             .filter(|ev| filter.matches(ev))
             .collect();
 
+        // Only a search or a filter is answered with a count (R5).
+        let narrowed = self.mcp.audit_outcome_filter.is_some()
+            || self.mcp.audit_high_risk_only
+            || !self
+                .mcp
+                .audit_filter_field
+                .read(cx)
+                .text()
+                .trim()
+                .is_empty();
+        let shown = narrowed.then_some((filtered_events.len(), total_count));
         part.child(self.mcp_audit_filters(total_events, cx))
-            .child(self.mcp_audit_actions(filtered_events.len(), total_count, cx))
+            .child(self.mcp_audit_actions(shown, !filtered_events.is_empty(), cx))
             .when(self.mcp.audit_clear_pending.is_some(), |el| {
                 el.child(self.mcp_audit_confirm_row(total_count, cx))
             })
@@ -265,8 +266,8 @@ impl ShelluneView {
 
     fn mcp_audit_actions(
         &self,
-        filtered_count: usize,
-        total_count: usize,
+        shown: Option<(usize, usize)>,
+        exportable: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = self.workspace.locale();
@@ -287,16 +288,15 @@ impl ShelluneView {
                     .min_w_0()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .debug_selector(|| "settings.mcp.audit.count".to_owned())
-                    .child(copy::fill(
-                        ux.audit_count,
-                        &[
-                            ("shown", &filtered_count.to_string()),
-                            ("total", &total_count.to_string()),
-                        ],
-                    )),
+                    .when_some(shown, |line, (shown, total)| {
+                        line.debug_selector(|| "settings.mcp.audit.count".to_owned())
+                            .child(copy::fill(
+                                ux.audit_count,
+                                &[("shown", &shown.to_string()), ("total", &total.to_string())],
+                            ))
+                    }),
             );
-        if filtered_count > 0 {
+        if exportable {
             actions = actions
                 .child(
                     self.mcp_control(
@@ -555,11 +555,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
-            .py(metrics.space(spacing::HAIRLINE))
-            .when(idx > 0, |row| {
-                row.border_t_1()
-                    .border_color(theme::swatch(palette::BORDER))
-            })
+            .py(metrics.space(spacing::HALF))
             .debug_selector(move || format!("settings.mcp.audit.row.{idx}"))
             .child(
                 div()
@@ -577,7 +573,11 @@ impl ShelluneView {
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .child(SharedString::from(event.tool_name.clone())),
                     )
-                    .child(components::chip(outcome_label, outcome_tone, metrics))
+                    .child(components::status_words(
+                        outcome_label,
+                        outcome_tone,
+                        metrics,
+                    ))
                     .when(event.high_risk, |row| {
                         row.child(components::chip(
                             strings.approval_high_risk,

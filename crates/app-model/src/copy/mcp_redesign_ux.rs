@@ -5,7 +5,6 @@ use super::Locale;
 locale_table! {
     /// Strings of the redesigned MCP settings and approval card.
     McpRedesignUxStrings, ENGLISH_MCP_REDESIGN_UX, CHINESE_MCP_REDESIGN_UX {
-        external_summary: "{active} of {total} connected", "已连接 {active} / {total}";
         external_empty: "Connect a server you trust to give Assistant access to its tools. You’ll be asked before each call by default.",
             "接入你信任的服务，让助手使用它的工具。默认每次调用都会先询问你。";
         external_unreadable: "Couldn’t read mcp_clients.json. Fix the file and reopen Shellune to edit servers.",
@@ -24,7 +23,6 @@ locale_table! {
         external_risk: "High-risk calls still require approval.", "高风险操作仍须单独批准。";
         external_unknown_tools: "Connect to set permissions for individual tools.", "连接后可为每个工具单独设置权限。";
         external_no_tools: "This server reported no tools.", "此服务未提供工具。";
-        external_one_tool: "1 tool", "1 个工具";
         external_remove: "Remove “{name}”?", "移除「{name}」？";
         external_remove_detail: "This deletes its local configuration, permissions and saved credentials.",
             "将删除此服务在本机的配置、工具权限和已存凭据。";
@@ -171,7 +169,6 @@ locale_table! {
         tools_prompts_summary_no_notes: "Prompts: troubleshoot_session, diagnose_failed_command",
             "提示词：troubleshoot_session、diagnose_failed_command";
         /// Count pill beside the Capabilities / Exposed tools disclosure.
-        tools_count_badge: "{count} tools", "{count} 个工具";
         /// Overflow line in topbar popover when >4 client groups are connected.
         popover_more_clients: "+{count} more client(s)", "另有 {count} 个客户端";
         /// Retry button in topbar popover when server failed to start.

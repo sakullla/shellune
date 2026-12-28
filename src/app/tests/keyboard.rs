@@ -78,8 +78,42 @@ async fn changing_a_shortcut_applies_at_once_and_the_palette_shows_it(cx: &mut T
     cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
     cx.simulate_resize(tall_window());
     cx.run_until_parked();
+    let title = title_in_page(cx);
     click(cx, "nav.settings");
     click(cx, "settings.category.keys");
+    assert_eq!(
+        title_in_page(cx),
+        title,
+        "the title stands as the hosts' does"
+    );
+    // Nothing narrows the list, so nothing is counted; a search is.
+    assert!(cx.debug_bounds("header.count").is_none());
+    type_into(cx, "settings.keys.search", "ctrl");
+    assert!(cx.debug_bounds("header.count").is_some());
+    for _ in 0..4 {
+        press_key(cx, "backspace");
+    }
+    assert!(cx.debug_bounds("header.count").is_none());
+
+    // Only the keyboard's row shows its commands, in the place kept for them.
+    cx.simulate_mouse_move(point(px(1.0), px(1.0)), None, Modifiers::default());
+    cx.run_until_parked();
+    let row = bounds_of(cx, "settings.keys.row.nav.settings");
+    let hidden = bounds_of(cx, "settings.keys.actions.nav.settings.hidden");
+    for _ in 0..8 {
+        if cx
+            .debug_bounds("settings.keys.actions.nav.settings.shown")
+            .is_some()
+        {
+            break;
+        }
+        press_key(cx, "down");
+    }
+    assert_eq!(
+        bounds_of(cx, "settings.keys.actions.nav.settings.shown"),
+        hidden
+    );
+    assert_eq!(bounds_of(cx, "settings.keys.row.nav.settings"), row);
     click(cx, "settings.keys.change.nav.settings");
     assert!(
         cx.debug_bounds("keys.capture").is_some(),

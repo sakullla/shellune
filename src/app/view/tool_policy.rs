@@ -430,7 +430,7 @@ impl ShelluneView {
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .child(strings.mcp_link_title),
                     )
-                    .child(components::settings_pill_badge(
+                    .child(components::status_words(
                         if mcp_running {
                             strings.mcp_status_running
                         } else {
@@ -460,11 +460,16 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::LOOSE))
             .debug_selector(|| "settings.tool_policy".to_owned())
-            .child(mcp_link)
+            // What the grants cover, and what they never cover, before the first of them.
+            .child(self.settings_hint_line(
+                "settings.intro.tool-permissions".to_owned(),
+                strings.settings_hint,
+            ))
             .child(grants)
             .child(self.tool_policy_list_card(PolicyList::Allow, &policy.allow, cx))
             .child(self.tool_policy_list_card(PolicyList::Deny, &policy.deny, cx))
             .child(self.tool_policy_tester_card(&policy, cx))
+            .child(mcp_link)
             .children(reset)
     }
 
@@ -535,10 +540,12 @@ impl ShelluneView {
                     .child(self.tool_policy_fields.tester.clone()),
             )
             .when_some(verdict, |card, (tone, text)| {
-                card.child(
-                    components::chip(text, tone, metrics)
-                        .debug_selector(|| "settings.tool_policy.tester.result".to_owned()),
-                )
+                card.child(self.settings_tone_line(
+                    tone,
+                    "settings.tool_policy.tester.result",
+                    text,
+                    None,
+                ))
             })
     }
 
