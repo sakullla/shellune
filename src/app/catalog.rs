@@ -306,14 +306,12 @@ fn lists(metrics: Metrics) -> Div {
         .child(components::sidebar_item(
             Icon::Server,
             "All hosts",
-            Some(24),
             true,
             metrics,
         ))
         .child(components::sidebar_item(
             Icon::Star,
             "Favorites",
-            Some(3),
             false,
             metrics,
         ))

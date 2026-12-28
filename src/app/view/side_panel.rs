@@ -115,7 +115,7 @@ impl ShelluneView {
 
     /// Gives the keyboard, on the next frame, to what the notes panel is showing: the
     /// question it asks, the field last written in, the find bar, or the list.
-    fn notes_take_keyboard(&mut self) {
+    pub(super) fn notes_take_keyboard(&mut self) {
         if self.notes_question().is_some() {
             self.focus_notes_panel();
         } else if self.notes_panel.editor.is_some() {

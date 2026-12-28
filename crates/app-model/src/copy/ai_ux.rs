@@ -193,8 +193,6 @@ locale_table! {
         /// The line under the empty conversation list.
         sidebar_empty_hint: "Conversations appear here after you send a message.", "发送消息后，对话会显示在这里。";
         history_clear: "Clear search", "清空搜索";
-        history_reset: "Show all conversations", "查看全部对话";
-        history_in_scope: "No conversations in this group", "此范围内暂无对话";
         history_count: "{count} results", "{count} 个结果";
         history_one: "1 result", "1 个结果";
         history_keys: "↑ ↓ Select · Enter Open", "↑ ↓ 选择 · 回车打开";
@@ -209,17 +207,6 @@ locale_table! {
         history_regenerate_hint: "Regenerate from here…", "从这里重新生成…";
         history_stop_clear: "Stop and clear", "停止并清空";
         history_stop_clear_prompt: "Stop this reply and clear all messages in this chat? This cannot be undone.", "停止当前回复并清空这段对话中的所有消息？此操作无法撤销。";
-        /// Tooltip of the All filter.
-        scope_all_hint: "All: every saved conversation", "全部：所有已保存的对话";
-        /// Tooltip of the Global filter.
-        scope_global_hint: "Global: conversations started away from any terminal, such as on this page",
-            "全局：不在任何终端旁开始的对话，例如在本页面开始的";
-        /// Tooltip of the Hosts filter.
-        scope_hosts_hint: "Hosts: conversations started beside a saved host's session; they stay with that host",
-            "主机：在已保存主机的会话旁开始的对话，归属于该主机";
-        /// Tooltip of the Temp filter.
-        scope_sessions_hint: "Temp: conversations started beside a terminal that is not a saved host. They stay listed, but belong to no host once it closes",
-            "临时：在未保存为主机的终端旁开始的对话。终端关闭后仍保留在列表中，但不再归属任何主机";
     }
 }
 

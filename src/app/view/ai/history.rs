@@ -58,10 +58,7 @@ impl ShelluneView {
                 let _ = parent.update(app, |this, cx| {
                     let query = text.trim();
                     this.refresh_history_matches(&query.to_ascii_lowercase());
-                    let threads = this.ai_sidebar_threads(
-                        &this.ai_panel.sidebar_query,
-                        this.ai_panel.sidebar_scope,
-                    );
+                    let threads = this.ai_sidebar_threads(&this.ai_panel.sidebar_query);
                     let cursor = this.ai_panel.sidebar_cursor.as_deref();
                     let target = threads
                         .iter()
@@ -99,7 +96,7 @@ impl ShelluneView {
                 .messages
                 .iter()
                 .any(|message| ai_find_count(message, query) != 0);
-        self.ai_panel.sidebar_drawer_open = false;
+        self.workbench_left.close_overlay();
         self.ai_panel.sidebar_cursor = None;
         if self.ai_panel.in_chat_find_open {
             self.ai_close_in_chat_find(cx);
@@ -156,8 +153,7 @@ impl ShelluneView {
             _ => return,
         };
         cx.stop_propagation();
-        let threads =
-            self.ai_sidebar_threads(&self.ai_panel.sidebar_query, self.ai_panel.sidebar_scope);
+        let threads = self.ai_sidebar_threads(&self.ai_panel.sidebar_query);
         if threads.is_empty() {
             return;
         }
@@ -212,7 +208,7 @@ impl ShelluneView {
                     {
                         return;
                     }
-                    this.ai_panel.sidebar_drawer_open = false;
+                    this.workbench_left.close_overlay();
                     this.ai_select_thread(target.clone(), cx);
                     if choice == 0 {
                         this.ai_start_rename_thread(cx);
@@ -425,7 +421,9 @@ impl ShelluneView {
             .child(meta.child(actions))
     }
 
-    pub(super) fn ai_fullscreen_sidebar(&mut self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
+    /// The AI page's categories in the sidebar: a new conversation, the search and the saved
+    /// conversations, which scroll on their own (R1).
+    pub(in crate::app::view) fn ai_sidebar_body(&mut self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let strings = copy::ai_for(locale);
@@ -434,11 +432,11 @@ impl ShelluneView {
         let raw_query = SharedString::from(search_field.read(cx).text().trim().to_owned());
         let query = raw_query.to_ascii_lowercase();
         self.refresh_history_matches(&query);
-        let scope_filter = self.ai_panel.sidebar_scope;
-        let threads = self.ai_sidebar_threads(&query, scope_filter);
+        let threads = self.ai_sidebar_threads(&query);
         let count = threads.len();
         let searching = !query.is_empty();
 
+        let ux = copy::ai_ux::ai_ux_for(locale);
         let new_hover_border = theme::faded(theme::swatch(palette::ACCENT), 0.5);
         let new_chat_button = div()
             .id("ai.sidebar.new")
@@ -461,11 +459,9 @@ impl ShelluneView {
             .cursor_pointer()
             .hover(move |style| style.border_color(new_hover_border))
             .tooltip(components::tooltip(strings.new_conversation))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.close_left_overlay(window, cx);
                 let _ = this.ai_new_thread(cx);
-                if as_drawer {
-                    this.ai_panel.sidebar_drawer_open = false;
-                }
             }))
             .child(
                 icons::icon(
@@ -476,91 +472,6 @@ impl ShelluneView {
                 .flex_none(),
             )
             .child(div().min_w_0().truncate().child(strings.new_conversation));
-
-        let collapse_button = components::icon_only_button(Icon::Sidebar, metrics)
-            .flex_none()
-            .id("ai.fullscreen.sidebar.toggle")
-            .debug_selector(|| "ai.fullscreen.sidebar.toggle".to_owned())
-            .tooltip(components::tooltip(strings.sidebar_collapse))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                if as_drawer {
-                    this.ai_panel.sidebar_drawer_open = false;
-                } else {
-                    this.ai_panel.sidebar_open = false;
-                }
-                cx.notify();
-            }));
-
-        let hover_seg_text = theme::swatch(palette::TEXT_PRIMARY);
-        let mut scope_pills = components::segmented(metrics)
-            .w_full()
-            .flex_nowrap()
-            .debug_selector(|| "ai.sidebar.scopes".to_owned());
-        let ux = copy::ai_ux::ai_ux_for(locale);
-        // Each filter says what it holds, since "Temp" and "Global" are not
-        // self-explanatory (R12).
-        for (filter, label, hint, sel) in [
-            (
-                AiScopeFilter::All,
-                strings.scope_all,
-                ux.scope_all_hint,
-                "ai.sidebar.scope.all",
-            ),
-            (
-                AiScopeFilter::Global,
-                strings.scope_global,
-                ux.scope_global_hint,
-                "ai.sidebar.scope.global",
-            ),
-            (
-                AiScopeFilter::Hosts,
-                strings.scope_hosts,
-                ux.scope_hosts_hint,
-                "ai.sidebar.scope.hosts",
-            ),
-            (
-                AiScopeFilter::Sessions,
-                strings.scope_sessions_short,
-                ux.scope_sessions_hint,
-                "ai.sidebar.scope.sessions",
-            ),
-        ] {
-            let active = scope_filter == filter;
-            let seg = div()
-                .id(sel)
-                .debug_selector(move || sel.to_owned())
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .justify_center()
-                .h(metrics.compact_control_height())
-                .px(metrics.scale(spacing::HAIRLINE))
-                .rounded(px(radius::SMALL))
-                .text_size(metrics.caption_size())
-                .cursor_pointer()
-                .tooltip(components::tooltip(hint))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.ai_panel.sidebar_scope = filter;
-                    this.reset_history_position();
-                    cx.notify();
-                }))
-                .child(div().min_w_0().truncate().child(label));
-            let seg = if active {
-                seg.bg(theme::swatch(palette::SEGMENT_THUMB))
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .font_weight(metrics.medium_weight())
-                    .border_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .elevation(Elevation::Raised)
-            } else {
-                seg.text_color(theme::swatch(palette::TEXT_MUTED))
-                    .border_1()
-                    .border_color(theme::clear())
-                    .hover(move |style| style.text_color(hover_seg_text))
-            };
-            scope_pills = scope_pills.child(seg);
-        }
 
         let now = now_unix();
         let mut list = div()
@@ -577,11 +488,8 @@ impl ShelluneView {
             .gap(metrics.scale(spacing::HALF));
 
         if threads.is_empty() {
-            let scoped = scope_filter != AiScopeFilter::All;
             let message = if searching {
                 strings.sidebar_empty_search
-            } else if scoped {
-                ux.history_in_scope
             } else {
                 strings.sidebar_empty
             };
@@ -608,7 +516,7 @@ impl ShelluneView {
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
                             .child(message),
                     )
-                    .when(!searching && !scoped, |empty| {
+                    .when(!searching, |empty| {
                         empty.child(
                             div()
                                 .w_full()
@@ -617,26 +525,18 @@ impl ShelluneView {
                                 .child(ux.sidebar_empty_hint),
                         )
                     })
-                    .when(searching || scoped, |empty| {
+                    .when(searching, |empty| {
                         empty.child(
                             components::compact_button(
-                                if searching {
-                                    ux.history_clear
-                                } else {
-                                    ux.history_reset
-                                },
+                                ux.history_clear,
                                 Variant::Secondary,
                                 metrics,
                             )
                             .id("ai.sidebar.reset")
                             .debug_selector(|| "ai.sidebar.reset".to_owned())
                             .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if !searching {
-                                        this.ai_panel.sidebar_scope = AiScopeFilter::All;
-                                    } else if let Some(field) =
-                                        this.ai_panel.sidebar_search.as_ref()
-                                    {
+                                |this, _, window, cx| {
+                                    if let Some(field) = this.ai_panel.sidebar_search.as_ref() {
                                         field.update(cx, |field, cx| field.set_text("", cx));
                                         window.focus(field.read(cx).focus_handle());
                                     }
@@ -713,24 +613,11 @@ impl ShelluneView {
         div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(metrics.scale(AI_SIDEBAR_WIDTH))
-            .h_full()
+            .flex_1()
+            .w_full()
             .min_h_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(if as_drawer {
-                spacing::SNUG
-            } else {
-                spacing::TIGHT
-            }))
-            .when(as_drawer, |bar| {
-                bar.bg(theme::swatch(palette::OVERLAY))
-                    .border_r_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .rounded_r(px(radius::XLARGE))
-                    .elevation(Elevation::Overlay)
-            })
-            .when(!as_drawer, |bar| bar.bg(theme::swatch(palette::CHROME)))
+            .gap(metrics.space(spacing::TIGHT))
+            .px(metrics.space(spacing::TIGHT))
             .debug_selector(|| "ai.sidebar".to_owned())
             .child(
                 div()
@@ -740,8 +627,7 @@ impl ShelluneView {
                     .gap(metrics.scale(spacing::HAIRLINE))
                     .w_full()
                     .min_w_0()
-                    .child(new_chat_button)
-                    .child(collapse_button),
+                    .child(new_chat_button),
             )
             .child(
                 div()
@@ -753,7 +639,6 @@ impl ShelluneView {
                     .on_key_down(cx.listener(Self::history_search_key))
                     .child(search_field),
             )
-            .child(scope_pills)
             .children(results)
             .child(
                 div()

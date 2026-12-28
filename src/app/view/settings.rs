@@ -1041,6 +1041,11 @@ impl SettingsNav {
     }
 
     /// Leaves category-column keyboard mode when focus enters an inner page control.
+    /// The arrows walk the categories until Enter or Escape.
+    pub(super) fn start_nav_focus(&mut self) {
+        self.nav_focus = true;
+    }
+
     pub(super) fn clear_nav_focus(&mut self) {
         self.nav_focus = false;
     }
@@ -6762,7 +6767,10 @@ impl ShelluneView {
                 "down" => self.settings_step_category(1, cx),
                 "left" => self.settings_step_item(-1, cx),
                 "right" => self.settings_step_item(1, cx),
-                "enter" | "escape" => self.settings_nav.nav_focus = false,
+                "enter" | "escape" => {
+                    self.settings_nav.nav_focus = false;
+                    self.workbench_left.close_overlay();
+                }
                 _ => return,
             }
             window.focus(self.destination_focus(Destination::Settings));

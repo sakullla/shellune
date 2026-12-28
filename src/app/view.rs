@@ -1102,10 +1102,6 @@ pub struct ShelluneView {
     toast_cards_hovered: std::collections::HashSet<u64>,
     /// Where the header's "▾" was last drawn, so its menu can hang from it.
     shell_menu_anchor: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
-    /// Whether the open shell menu is the home page's "Local terminal" menu rather than
-    /// the header's (R1). The two list the same shells; the home one hangs from its own
-    /// button and lists the serial connections where the header lists the servers.
-    shell_menu_home: bool,
     /// Where the next item picked in the header's launcher opens (R9).
     launcher_target: LauncherTarget,
     /// The launcher row the arrows are on, an index of its items (ADR-7); `None`
@@ -1122,8 +1118,6 @@ pub struct ShelluneView {
     quick_split_axis: Option<SplitAxis>,
     /// Pending split axis carried into the custom-shell dialog when opened from the launcher (R9).
     custom_shell_split_axis: Option<SplitAxis>,
-    /// Where the home page's "Local terminal" entry was last drawn.
-    home_local_anchor: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     home_filter_focus: FocusHandle,
     home_filter_row: home::FilterRow,
     /// Where the home toolbar's filter button was last drawn, for its menu.
@@ -1305,8 +1299,8 @@ pub struct ShelluneView {
     host_draft_dirty: bool,
     /// Whether the open host/connection dialog is showing its discard-unsaved-changes confirmation.
     host_confirm_discard: bool,
-    /// Keyboard stops for the Home sidebar's fixed places: All, Favorites, Recent, Vault, Local.
-    sidebar_place_focus: [FocusHandle; 5],
+    /// Keyboard stops for the Home sidebar's fixed places: All, Favorites, Recent, Vault.
+    sidebar_place_focus: [FocusHandle; 4],
     /// Keyboard stop for the folded Home sidebar's Groups button.
     sidebar_groups_focus: FocusHandle,
     /// Whether the Home sidebar focus ring should be visible (keyboard navigation only,
@@ -1490,10 +1484,14 @@ pub struct ShelluneView {
     workbench_quick_list: gpui::UniformListScrollHandle,
     /// Collapsed group keys in the Terminal Quick Host Tree (R3).
     workbench_quick_collapsed_groups: std::collections::HashSet<String>,
-    /// Whether the Quick Host Tree search box should take keyboard focus on the next frame (R2).
-    focus_quick_hosts_pending: bool,
-    /// What had the keyboard before the quick hosts took it.
-    quick_hosts_return: Option<gpui::WeakFocusHandle>,
+    /// Whether the sidebar that was just opened takes the keyboard on the next frame (R1).
+    focus_left_sidebar_pending: bool,
+    /// Whether the sidebar that was just closed gives the keyboard back on the next frame.
+    leave_left_sidebar_pending: bool,
+    /// What had the keyboard before the sidebar took it.
+    left_sidebar_return: Option<gpui::WeakFocusHandle>,
+    /// The page the sidebar was opened over; on any other the overlay is closed.
+    left_overlay_page: Destination,
     /// The open context menu of a monitor row.
     monitor_row_menu: Option<monitor::RowMenu>,
     /// Highlighted row index for keyboard Up/Down/Enter navigation in Quick Host Tree (R2, R3).
@@ -3536,7 +3534,6 @@ impl ShelluneView {
     /// Opens the menu of the header's shell control, for a capture (R6).
     #[cfg(feature = "ui-capture")]
     pub fn capture_open_shell_menu(&mut self, cx: &mut Context<Self>) {
-        self.shell_menu_home = false;
         self.shell_menu_open = true;
         cx.notify();
     }
@@ -4569,7 +4566,6 @@ impl ShelluneView {
             toasts_hovered: false,
             toast_cards_hovered: std::collections::HashSet::new(),
             shell_menu_anchor: std::rc::Rc::default(),
-            shell_menu_home: false,
             launcher_target: LauncherTarget::NewTab,
             launcher_cursor: None,
             launcher_scroll: gpui::ScrollHandle::new(),
@@ -4577,7 +4573,6 @@ impl ShelluneView {
             launcher_more_open: false,
             quick_split_axis: None,
             custom_shell_split_axis: None,
-            home_local_anchor: std::rc::Rc::default(),
             home_filter_focus: cx.focus_handle(),
             home_filter_row: home::FilterRow::Protocol,
             home_filter_anchor: std::rc::Rc::default(),
@@ -4649,7 +4644,6 @@ impl ShelluneView {
             host_draft_dirty: false,
             host_confirm_discard: false,
             sidebar_place_focus: [
-                cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_stop(true),
@@ -4769,8 +4763,10 @@ impl ShelluneView {
             },
             workbench_quick_list: gpui::UniformListScrollHandle::new(),
             workbench_quick_collapsed_groups: std::collections::HashSet::new(),
-            focus_quick_hosts_pending: false,
-            quick_hosts_return: None,
+            focus_left_sidebar_pending: false,
+            leave_left_sidebar_pending: false,
+            left_sidebar_return: None,
+            left_overlay_page: Destination::Hosts,
             monitor_row_menu: None,
             workbench_quick_selected: 0,
             right_dock: RightDockState::new(),
@@ -12396,20 +12392,7 @@ impl ShelluneView {
         self.book.contains_connection(id).then_some(id)
     }
 
-    /// Opens or closes the home page's "Local terminal" menu.
-    pub(super) fn toggle_home_local_menu(&mut self, cx: &mut Context<Self>) {
-        let open = !(self.shell_menu_open && self.shell_menu_home);
-        if self.shell_menu_open && !self.shell_menu_home {
-            self.launcher_target = LauncherTarget::NewTab;
-            self.launcher_field = None;
-            self.workspace.disarm();
-        }
-        self.shell_menu_open = open;
-        self.shell_menu_home = open;
-        cx.notify();
-    }
-
-    /// Opens the form of a new serial connection, from the "Local terminal" menu.
+    /// Opens the form of a new serial connection, from the new-terminal menu.
     fn create_serial_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_open_launcher();
         self.select(Destination::Hosts, window, cx);
@@ -19746,11 +19729,6 @@ impl ShelluneView {
         }
         // A question asked before a close stops running work is the topmost dialog.
         // Escape is its way out: everything keeps running (R5, R9).
-        if self.workbench_left.close_overlay() {
-            self.leave_quick_hosts(window, cx);
-            cx.notify();
-            return true;
-        }
         if self.command_history_modal_blocking() {
             self.step_back_command_history(cx);
             return true;
@@ -20090,11 +20068,8 @@ impl ShelluneView {
             return true;
         }
         // Left-sidebar overlay sits above full-screen workspace destinations (T2-A2 review).
-        if self.workbench_left.close_overlay() {
-            if self.shows_terminal(self.workspace.destination()) {
-                self.pane_focus_pending = self.active;
-            }
-            cx.notify();
+        // A conversation's menu is drawn over it and closes first.
+        if self.open_picker.is_none() && self.close_left_overlay(window, cx) {
             return true;
         }
         // Full-screen AI / Notes / Monitor / Logs / Batch workspace Escape layers.
@@ -20142,7 +20117,7 @@ impl ShelluneView {
                 .is_focused(window)
         {
             self.toggle_workbench_left(cx);
-            self.leave_quick_hosts(window, cx);
+            self.leave_left_sidebar(window, cx);
             return true;
         }
         // Docked AI/Notes side-panel layers sit below floating session/tab menus:
@@ -20251,13 +20226,7 @@ impl ShelluneView {
         let strings = self.strings();
         let ux = copy::ux();
         let viewport = window.viewport_size();
-        // The home page's "Local terminal" button opens the same shells from its own
-        // place, so the menu hangs from whichever control opened it.
-        let anchor = if self.shell_menu_home {
-            self.home_local_anchor.get()
-        } else {
-            self.shell_menu_anchor.get()
-        };
+        let anchor = self.shell_menu_anchor.get();
 
         // The shared menu card, headings and dividers: the picker is the same object as
         // every other menu (R6). Its entries are richer than a command - a shell's program
@@ -20265,26 +20234,17 @@ impl ShelluneView {
         let section = |label: &'static str| components::menu_section(label, metrics);
         let divider = || components::menu_divider(metrics);
 
-        let launcher = !self.shell_menu_home;
-        let items = if launcher {
-            self.launcher_items()
-        } else {
-            Vec::new()
-        };
-        let searching = launcher && !self.launcher_query.trim().is_empty();
+        let items = self.launcher_items();
+        let searching = !self.launcher_query.trim().is_empty();
         let mut menu = components::menu_card("shell.picker", metrics)
             .id("shell.picker.scroll")
-            .w(metrics.scale(if launcher {
-                LAUNCHER_WIDTH
-            } else {
-                SHELL_PICKER_WIDTH
-            }))
+            .w(metrics.scale(LAUNCHER_WIDTH))
             .max_h(
                 (viewport.height - metrics.header_height() - metrics.space(spacing::LOOSE))
                     .max(metrics.scale(components::MENU_MIN_WIDTH)),
             )
             .overflow_y_scroll()
-            .when(launcher, |menu| menu.track_scroll(&self.launcher_scroll));
+            .track_scroll(&self.launcher_scroll);
         // Each launcher row's place among the list's children, for the arrows to
         // scroll to; `children` counts what has been added so far.
         let mut rows: Vec<usize> = Vec::new();
@@ -20292,12 +20252,12 @@ impl ShelluneView {
         // Where a launched row opens is said by the row itself (ADR-7): its split
         // icons, Cmd/Ctrl or Alt with the click or Enter. A launcher opened for a split
         // says so in a chip beside its search, which clears back to a new tab.
-        let can_split = launcher && self.workspace.layout().active_pane().is_some();
+        let can_split = self.workspace.layout().active_pane().is_some();
         let mut item_index = 0usize;
         let marked_fill = theme::swatch_over(palette::SURFACE_SELECTED, palette::RAISED);
         // The launcher's search stands over everything it narrows; an address typed in
         // full is the first thing offered under it.
-        if launcher && let Some(field) = self.launcher_field.clone() {
+        if let Some(field) = self.launcher_field.clone() {
             menu = menu.child(
                 div()
                     .flex()
@@ -20353,17 +20313,13 @@ impl ShelluneView {
                 }
             }
         }
-        let shown_shells: Vec<usize> = if launcher {
-            items
-                .iter()
-                .filter_map(|item| match item {
-                    LaunchItem::Shell(index) => Some(*index),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            (0..self.workspace.shells().len()).collect()
-        };
+        let shown_shells: Vec<usize> = items
+            .iter()
+            .filter_map(|item| match item {
+                LaunchItem::Shell(index) => Some(*index),
+                _ => None,
+            })
+            .collect();
         if !searching || !shown_shells.is_empty() {
             menu = menu.child(section(ux.home_local_section));
             children += 1;
@@ -20385,11 +20341,9 @@ impl ShelluneView {
                 continue;
             }
             let selected = index == self.workspace.shell_choice();
-            let marked = launcher && self.launcher_cursor == Some(item_index);
-            if launcher {
-                item_index += 1;
-                rows.push(children);
-            }
+            let marked = self.launcher_cursor == Some(item_index);
+            item_index += 1;
+            rows.push(children);
             children += 1;
             let base = SharedString::from(format!("shell.choice.{index}"));
             menu = menu.child(
@@ -20414,159 +20368,77 @@ impl ShelluneView {
                 .debug_selector(move || format!("shell.choice.{index}"))
                 .on_click(cx.listener(
                     move |this, event: &gpui::ClickEvent, window, cx| {
-                        if launcher {
-                            let split = launch_split_for(event.modifiers());
-                            this.launch_item_split(LaunchItem::Shell(index), split, window, cx);
-                        } else {
-                            this.workspace.disarm();
-                            this.launch_choice(index, window, cx);
-                        }
+                        let split = launch_split_for(event.modifiers());
+                        this.launch_item_split(LaunchItem::Shell(index), split, window, cx);
                     },
                 )),
             );
         }
         // The saved hosts, the ones reached most recently first: a new tab is as often
         // a server as it is this computer.
-        if launcher {
-            let hosts: Vec<HostId> = items
-                .iter()
-                .filter_map(|item| match item {
-                    LaunchItem::Host(id) => Some(*id),
-                    _ => None,
-                })
-                .collect();
-            if !hosts.is_empty() {
-                menu = menu.child(divider()).child(section(ux.home_hosts_section));
-                children += 2;
-            }
-            for (index, id) in hosts.into_iter().enumerate() {
-                let Some(record) = self.book.connection(id) else {
-                    continue;
-                };
-                let target = self.record_target(&record);
-                let (icon, detail) = match record.protocol() {
-                    ProtocolKind::Ssh => (Icon::Server, target.clone()),
-                    ProtocolKind::Serial | ProtocolKind::Telnet => (
-                        Icon::Terminal,
-                        format!("{} · {target}", record.protocol().label()),
-                    ),
-                    ProtocolKind::Rdp | ProtocolKind::Vnc => (
-                        Icon::Monitor,
-                        format!("{} · {target}", record.protocol().label()),
-                    ),
-                };
-                let marked = self.launcher_cursor == Some(item_index);
-                item_index += 1;
-                rows.push(children);
-                children += 1;
-                let base = SharedString::from(format!("launcher.host.{index}"));
-                menu = menu.child(
-                    self.menu_item(icon, false, record.name().to_owned(), Some(detail), false)
-                        .when(marked, |row| row.bg(marked_fill))
-                        .when(can_split, |row| {
-                            row.group(SharedString::from(format!("{base}.group")))
-                                .child(self.launcher_split_icons(
-                                    base,
-                                    LaunchItem::Host(id),
-                                    marked,
-                                    cx,
-                                ))
-                        })
-                        .id(("launcher.host", index))
-                        .tooltip(components::tooltip(target))
-                        .debug_selector(move || format!("launcher.host.{index}"))
-                        .on_click(cx.listener(
-                            move |this, event: &gpui::ClickEvent, window, cx| {
-                                let split = launch_split_for(event.modifiers());
-                                this.launch_item_split(LaunchItem::Host(id), split, window, cx);
-                            },
-                        )),
-                );
-            }
-            *self.launcher_rows.borrow_mut() = rows;
-            if searching {
-                // A search keeps to what it found; the other ways to open a tab come
-                // back with an empty search.
-                return Some(self.shell_menu_layer(menu, anchor, viewport, cx));
-            }
-            menu = menu.child(divider());
+        let hosts: Vec<HostId> = items
+            .iter()
+            .filter_map(|item| match item {
+                LaunchItem::Host(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if !hosts.is_empty() {
+            menu = menu.child(divider()).child(section(ux.home_hosts_section));
+            children += 2;
         }
-        if launcher {
-            menu = menu.child(self.launcher_footer(can_split, cx));
-        } else {
-            menu = menu
-                .child(
-                    self.menu_item(
-                        Icon::FolderOpen,
-                        false,
-                        format!("{}{ELLIPSIS}", strings.shell_custom_button),
-                        None,
-                        false,
-                    )
-                    .id("shell.custom")
-                    .debug_selector(|| "shell.custom".to_owned())
-                    .tooltip(components::tooltip(strings.shell_custom_hint))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        let split = launcher
-                            .then(|| this.launcher_target.split_axis())
-                            .flatten()
-                            .filter(|_| this.workspace.layout().active_pane().is_some());
-                        this.shell_menu_open = false;
-                        this.launcher_field = None;
-                        this.launcher_target = LauncherTarget::NewTab;
-                        this.custom_shell_split_axis = split;
-                        if let Some(axis) = split {
-                            this.workspace.arm_split(axis);
-                        } else {
-                            this.workspace.disarm();
-                        }
-                        this.open_custom_shell(window, cx);
-                    })),
-                )
-                .child(divider());
-            // The home page's menu is the terminals of this computer: the shells above,
-            // then the serial ports it has saved connections for. The servers are the
-            // page itself, so they are not repeated here (R1).
-            menu = menu.child(section(ux.home_serial_section));
-            let serials = self
-                .book
-                .connections()
-                .iter()
-                .filter(|record| record.protocol() == ProtocolKind::Serial);
-            for (index, record) in serials.enumerate() {
-                let id = record.id();
-                menu = menu.child(
-                    self.menu_item(
-                        Icon::Plug,
-                        false,
-                        record.name().to_owned(),
-                        Some(record.target()),
-                        false,
-                    )
-                    .id(("home.local.serial", index))
-                    .debug_selector(move || format!("home.local.serial.{index}"))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.dismiss_open_launcher();
-                        this.open_serial_connection(id, cx);
-                    })),
-                );
-            }
+        for (index, id) in hosts.into_iter().enumerate() {
+            let Some(record) = self.book.connection(id) else {
+                continue;
+            };
+            let target = self.record_target(&record);
+            let (icon, detail) = match record.protocol() {
+                ProtocolKind::Ssh => (Icon::Server, target.clone()),
+                ProtocolKind::Serial | ProtocolKind::Telnet => (
+                    Icon::Terminal,
+                    format!("{} · {target}", record.protocol().label()),
+                ),
+                ProtocolKind::Rdp | ProtocolKind::Vnc => (
+                    Icon::Monitor,
+                    format!("{} · {target}", record.protocol().label()),
+                ),
+            };
+            let marked = self.launcher_cursor == Some(item_index);
+            item_index += 1;
+            rows.push(children);
+            children += 1;
+            let base = SharedString::from(format!("launcher.host.{index}"));
             menu = menu.child(
-                self.menu_item(
-                    Icon::Plus,
-                    false,
-                    format!("{}{ELLIPSIS}", ux.home_serial_new),
-                    None,
-                    false,
-                )
-                .id("home.local.serial.new")
-                .debug_selector(|| "home.local.serial.new".to_owned())
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.create_serial_connection(window, cx);
-                })),
+                self.menu_item(icon, false, record.name().to_owned(), Some(detail), false)
+                    .when(marked, |row| row.bg(marked_fill))
+                    .when(can_split, |row| {
+                        row.group(SharedString::from(format!("{base}.group")))
+                            .child(self.launcher_split_icons(
+                                base,
+                                LaunchItem::Host(id),
+                                marked,
+                                cx,
+                            ))
+                    })
+                    .id(("launcher.host", index))
+                    .tooltip(components::tooltip(target))
+                    .debug_selector(move || format!("launcher.host.{index}"))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            let split = launch_split_for(event.modifiers());
+                            this.launch_item_split(LaunchItem::Host(id), split, window, cx);
+                        }),
+                    ),
             );
         }
-
+        *self.launcher_rows.borrow_mut() = rows;
+        if searching {
+            // A search keeps to what it found; the other ways to open a tab come
+            // back with an empty search.
+            return Some(self.shell_menu_layer(menu, anchor, viewport, cx));
+        }
+        menu = menu.child(divider());
+        menu = menu.child(self.launcher_footer(can_split, cx));
         Some(self.shell_menu_layer(menu, anchor, viewport, cx))
     }
 
@@ -20595,26 +20467,12 @@ impl ShelluneView {
                         })),
                 )
                 .child(
-                    // The home page's entry sits at the sidebar's foot, so its
-                    // menu opens beside it and grows upwards; the header's hangs
-                    // under its control.
                     gpui::anchored()
-                        .anchor(if self.shell_menu_home {
-                            gpui::Corner::BottomLeft
-                        } else {
-                            gpui::Corner::TopLeft
-                        })
-                        .position(if self.shell_menu_home {
-                            gpui::point(
-                                anchor.right() + metrics.space(spacing::HAIRLINE),
-                                anchor.bottom(),
-                            )
-                        } else {
-                            gpui::point(
-                                anchor.left(),
-                                anchor.bottom() + metrics.space(spacing::NARROW),
-                            )
-                        })
+                        .anchor(gpui::Corner::TopLeft)
+                        .position(gpui::point(
+                            anchor.left(),
+                            anchor.bottom() + metrics.space(spacing::NARROW),
+                        ))
                         .snap_to_window_with_margin(metrics.space(spacing::TIGHT))
                         .child(
                             div()
@@ -20726,7 +20584,6 @@ impl ShelluneView {
         self.session_more = None;
         self.session_menu = None;
         self.host_menu = None;
-        self.shell_menu_home = false;
         self.shell_menu_open = true;
         self.launcher_target = if self.workspace.layout().active_pane().is_some() {
             target
@@ -20921,6 +20778,20 @@ impl ShelluneView {
             );
         }
         foot = foot.child(
+            self.menu_item(
+                Icon::Plug,
+                false,
+                format!("{}{ELLIPSIS}", copy::ux().home_serial_new),
+                None,
+                false,
+            )
+            .id("launcher.serial")
+            .debug_selector(|| "launcher.serial".to_owned())
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.create_serial_connection(window, cx);
+            })),
+        );
+        foot = foot.child(
             div()
                 .debug_selector(|| "launcher.actions".to_owned())
                 .flex()
@@ -21047,7 +20918,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.shell_menu_open || self.shell_menu_home {
+        if !self.shell_menu_open {
             return false;
         }
         let keystroke = &event.keystroke;
@@ -21184,7 +21055,7 @@ impl ShelluneView {
     /// Enter in the launcher: the default shell when nothing is typed, otherwise the
     /// first thing the search offers.
     fn launch_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shell_menu_open || self.shell_menu_home {
+        if !self.shell_menu_open {
             return;
         }
         let item = if self.launcher_query.trim().is_empty() {
@@ -21529,12 +21400,7 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CHROME))
-                .child(workspace_inset_sheet(
-                    self.settings_page(cx),
-                    true,
-                    None,
-                    metrics,
-                ));
+                .child(workspace_inset_sheet(self.settings_page(cx), None, metrics));
         }
         if destination == Destination::Ai && self.ai_enabled {
             return div()
@@ -23025,6 +22891,26 @@ impl ShelluneView {
     #[cfg(test)]
     pub fn workbench_left_mode_for_test(&self) -> crate::app::workbench::WorkbenchLeftMode {
         self.workbench_left_effective_mode()
+    }
+
+    /// Whether the left sidebar covers the page, for tests.
+    #[cfg(test)]
+    pub fn workbench_left_overlay_for_test(&self) -> bool {
+        self.workbench_left_overlay_drawn()
+    }
+
+    /// The mode of the left sidebar the user chose, for tests.
+    #[cfg(test)]
+    pub fn workbench_left_saved_for_test(
+        &self,
+    ) -> Option<crate::app::workbench::WorkbenchLeftMode> {
+        self.workbench_left.mode
+    }
+
+    /// The focus the left sidebar's controls sit in, for tests.
+    #[cfg(test)]
+    pub fn workbench_left_focus_for_test(&self) -> FocusHandle {
+        self.workbench_left_focus.clone()
     }
 
     /// Currently open tools in the concurrent right dock, for tests (R3).
@@ -28890,7 +28776,7 @@ impl ShelluneView {
     /// Every part R7 asks for is here: the name, the kind and the connection state are
     /// read from the session record, so a tab cannot describe a session the domain
     /// model does not have. The tab is the browser shape every tab of the strip shares
-    /// (R2): a state dot (breathing while it connects), the kind's icon, the title cut
+    /// (R2): a state dot (breathing while it connects), a saved host's tile, the title cut
     /// with an ellipsis, and the close button. The state is the dot's tone and shape;
     /// its word, the kind and the target are in the tab's tooltip, so no word can push
     /// the tab wider than the strip gave it.
@@ -28908,7 +28794,14 @@ impl ShelluneView {
             return div().id(("session.tab", index));
         };
         let selected = self.tab_is_current(index);
-        let kind = PaneKind::of(session.kind());
+        // A tab of a saved record wears that record's tile from the hosts list - its colour,
+        // its letters or its system's mark - so a tab and its row are recognised as one
+        // thing. Any other tab is its state dot and its name; the kind is in the tooltip.
+        // The one tab of a compact row gives the tile up to its title (R2, R9).
+        let avatar = (!self.header_compact())
+            .then(|| self.tab_avatar(session.kind(), monograms, metrics))
+            .flatten()
+            .map(|avatar| avatar.debug_selector(move || format!("session.tab.avatar.{index}")));
         // The projection decides the state, its word and its tone; the tab only draws
         // them, so a tab and the bar under it cannot disagree (R17).
         let status = SessionStatus::of(session);
@@ -28972,7 +28865,10 @@ impl ShelluneView {
         // minimum when the strip is crowded.
         .max_w(metrics.tab_max_width())
         .flex_shrink()
-        .min_w((self.tab_min_width(title_width) + extra).min(metrics.tab_max_width()))
+        .min_w(
+            (self.tab_min_width(title_width, avatar.is_some()) + extra)
+                .min(metrics.tab_max_width()),
+        )
         .when_some(focus, |tab, focus| tab.track_focus(&focus))
         // The tab the keyboard is on wears the focus ring, the current tab too: the
         // close button alone does not say where the keys are, since the current tab
@@ -29065,32 +28961,7 @@ impl ShelluneView {
                 ("session.tab.pulse", index),
                 format!("session.tab.dot.{index}"),
             ))
-            // The one tab of a compact row gives the kind's icon up to its title: the
-            // kind is in the tooltip, and the name is what tells the tab apart (R2, R9).
-            // A tab of a saved record wears that record's tile from the hosts list - its
-            // colour, its letters or its system's mark - so a tab and its row are
-            // recognised as one thing; a local shell keeps the terminal icon.
-            .when(!self.header_compact(), |body| {
-                body.child(match self.tab_avatar(session.kind(), monograms, metrics) {
-                    Some(avatar) => avatar
-                        .debug_selector(move || format!("session.tab.avatar.{index}"))
-                        .into_any_element(),
-                    None => {
-                        let icon = match kind {
-                            PaneKind::Remote | PaneKind::Telnet => Icon::Server,
-                            PaneKind::Desktop => Icon::Monitor,
-                            PaneKind::Local | PaneKind::Serial => Icon::Terminal,
-                        };
-                        // A coloured tab's icon is drawn in its colour, so the colour
-                        // reads on the tab's own mark and not only on its wash.
-                        match accent {
-                            Some(accent) => tab_icon_in(icon, accent, metrics),
-                            None => tab_icon(icon, selected, metrics),
-                        }
-                        .into_any_element()
-                    }
-                })
-            })
+            .children(avatar)
             .child(tab_title_label(
                 title,
                 number,
@@ -30665,6 +30536,10 @@ impl Render for ShelluneView {
         // A banner control that went away under the keyboard hands it back before
         // this frame is laid out, so no key is spent on a control nobody sees.
         self.mcp_settle_banner_focus(window, cx);
+        // The popover hangs from the mark, and goes with it.
+        if !self.mcp_topbar_visible() {
+            self.mcp.status_popover_open = false;
+        }
         self.sync_preferences_on_render(cx);
         self.notes_settle_editor(cx);
         self.monitor_settle_fullscreen(cx);
@@ -30877,6 +30752,7 @@ impl Render for ShelluneView {
         // A field's focus is noted before a click can blur it. Opening an overlay then
         // still knows which field to restore, even when the click already moved focus.
         self.note_content_focus(window, cx);
+        self.settle_left_sidebar_focus(window, cx);
         // A closed overlay asked to put the keyboard back where it was opened from.
         // Otherwise a panel that closed while one of its fields had the keyboard leaves
         // nothing focused, and every shortcut would go nowhere; the page takes it back.
@@ -31054,25 +30930,6 @@ impl Render for ShelluneView {
             && !focus.is_focused(window)
         {
             window.focus(focus);
-        }
-        if std::mem::take(&mut self.focus_quick_hosts_pending)
-            && self.palette.is_none()
-            && self.shows_terminal(self.workspace.destination())
-            && (self.workbench_left_effective_mode()
-                == crate::app::workbench::WorkbenchLeftMode::Expanded
-                || self.workbench_left_overlay_drawn())
-        {
-            let handle = self.workbench_quick_search.read(cx).focus_handle().clone();
-            if !handle.is_focused(window) {
-                // Pressing the switch leaves the bare window focused; what had the
-                // keyboard before it is the content noted last.
-                self.quick_hosts_return = window
-                    .focused(cx)
-                    .filter(|focused| !self.is_page_focus(focused))
-                    .map(|focused| focused.downgrade())
-                    .or_else(|| self.focus_return.clone());
-                window.focus(&handle);
-            }
         }
         // Auto-focus the Note title field when starting a note editor (R1, R2).
         if std::mem::take(&mut self.focus_note_title_pending)
@@ -31385,6 +31242,10 @@ impl Render for ShelluneView {
                     && event.keystroke.modifiers.number_of_modifiers() == 0
                     && this.dismiss_escape_layers(window, cx)
                 {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.left_overlay_key(event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
@@ -32115,29 +31976,6 @@ fn tab_body(metrics: Metrics) -> Div {
 /// The gap between the parts of a tab's body, in logical pixels before zoom.
 const TAB_BODY_GAP: f32 = spacing::TIGHT - 2.0;
 
-/// The icon of a tab: accent while the tab is current, muted otherwise.
-fn tab_icon(icon: Icon, selected: bool, metrics: Metrics) -> gpui::Svg {
-    icons::icon(
-        icon,
-        metrics.scale(TAB_ICON_SIZE),
-        theme::swatch(if selected {
-            palette::ACCENT
-        } else {
-            palette::TEXT_MUTED
-        }),
-    )
-}
-
-/// The icon of a tab that has a colour, drawn in that colour whether or not it is
-/// current.
-fn tab_icon_in(icon: Icon, accent: TabAccent, metrics: Metrics) -> gpui::Svg {
-    icons::icon(
-        icon,
-        metrics.scale(TAB_ICON_SIZE),
-        theme::tab_accent_color(accent),
-    )
-}
-
 /// The title of a tab on one line, cut with an ellipsis where the tab ends (R2).
 ///
 /// The slot asks for `width` - the whole name's measured width, from
@@ -32315,10 +32153,6 @@ const STRIP_ROUNDING_SLACK: gpui::Pixels = px(1.5);
 /// How far a fade reaches into the strip from an end that tabs run on past, in
 /// logical pixels before zoom.
 const STRIP_FADE_WIDTH: f32 = 48.0;
-
-/// The edge of a tab's icon, in logical pixels before zoom: a step under a row icon,
-/// so the icon stands level with the title's capitals.
-const TAB_ICON_SIZE: f32 = 13.0;
 const TAB_BROADCAST_ICON: f32 = 10.0;
 
 /// The line box a tab's title is laid out in, in logical pixels before zoom.
@@ -32390,13 +32224,12 @@ pub(super) fn sheet_corners(metrics: Metrics) -> Div {
 
 /// Wraps a workspace's main content inside the unified Chrome-framed inset sheet (R3).
 ///
-/// Hosts, AI Assistant, Runbook Notes, and Settings share this exact outer paper grammar:
-/// a raised `XLARGE`-rounded `PAGE_FLOOR` sheet with a hairline `BORDER` and `sheet_corners`
-/// overlay, inset from the right and bottom chrome by `SESSION_SHEET_GUTTER` (plus the left
-/// when no Chrome secondary sidebar sits immediately beside the sheet).
+/// Every full page shares this exact outer paper grammar: a raised `XLARGE`-rounded
+/// `PAGE_FLOOR` sheet with a hairline `BORDER` and `sheet_corners` overlay, inset from the
+/// right and bottom chrome by `SESSION_SHEET_GUTTER`. On its left it meets the sidebar, so
+/// switching pages never moves the sheet (R7).
 pub(super) fn workspace_inset_sheet(
     content: impl IntoElement,
-    left_gutter: bool,
     selector: Option<&'static str>,
     metrics: Metrics,
 ) -> Div {
@@ -32408,7 +32241,6 @@ pub(super) fn workspace_inset_sheet(
         .size_full()
         .min_w_0()
         .min_h_0()
-        .when(left_gutter, |frame| frame.pl(gutter))
         .pr(gutter)
         .pb(gutter)
         .child(
@@ -32434,7 +32266,7 @@ pub(super) fn workspace_inset_sheet(
         )
 }
 
-/// The band of chrome around the session sheet, on its left, right and bottom.
+/// The band of chrome around the session sheet, on its right and bottom.
 const SESSION_SHEET_GUTTER: f32 = 8.0;
 
 /// How much of its own hue a host tile is washed with on light paper.
@@ -32449,9 +32281,6 @@ const SCROLL_SLACK: f32 = 0.5;
 
 /// The gap between the lines of one import message, before zoom.
 const IMPORT_LINE_GAP: f32 = 1.0;
-
-/// The width of the local shell picker, before zoom.
-const SHELL_PICKER_WIDTH: f32 = 320.0;
 
 /// The width of the header's launcher, which names hosts with their addresses.
 const LAUNCHER_WIDTH: f32 = 440.0;

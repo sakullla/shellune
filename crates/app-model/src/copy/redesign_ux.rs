@@ -7,7 +7,6 @@ locale_table! {
     /// Strings of the shared redesign primitives.
     RedesignUxStrings, ENGLISH_REDESIGN_UX, CHINESE_REDESIGN_UX {
         /// Compact host list hints and the session picker.
-        command_palette: "Command palette", "命令面板";
         host_ask_when_connecting: "Asks for a password on connect", "连接时需要输入密码";
         host_press_switches: "Click to return to the open session", "单击切回已打开的会话";
         host_press_selects: "Click to select or deselect", "单击选择或取消选择";

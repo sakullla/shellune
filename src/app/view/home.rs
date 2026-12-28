@@ -52,12 +52,6 @@ use crate::app::view::ShelluneView;
 use crate::app::workspace::SectionState;
 use shellune_storage::HostBook;
 
-/// How wide the sidebar is when it shows its words, before zoom.
-pub(crate) const SIDEBAR_WIDTH: f32 = 220.0;
-
-/// How wide the sidebar is when it is folded to its icons, before zoom.
-pub(crate) const SIDEBAR_FOLDED_WIDTH: f32 = 56.0;
-
 /// How many groups the sidebar needs before it offers to filter them.
 const GROUP_LOCATOR_FROM: usize = 8;
 
@@ -1102,10 +1096,11 @@ impl ShelluneView {
     // The places, the search and the menus
     // -----------------------------------------------------------------------
 
-    /// Whether the unified left sidebar is folded to its icon rail or hidden (R2).
+    /// Whether the unified left sidebar is folded to its icon rail or hidden, with no
+    /// overlay standing in for it (R1).
     #[must_use]
     pub fn home_sidebar_folded(&self) -> bool {
-        self.workbench_left_effective_mode() != crate::app::workbench::WorkbenchLeftMode::Expanded
+        !self.workbench_left_expanded_drawn()
     }
 
     /// The widest the page's column is drawn: the grid of cards takes a wider one than
@@ -1126,8 +1121,7 @@ impl ShelluneView {
         let metrics = self.metrics();
         let left_width = self.workbench_left_inline_width();
         let gutter = metrics.space(super::SESSION_SHEET_GUTTER);
-        let sheet_edges =
-            gutter + if left_width <= px(0.) { gutter } else { px(0.) } + px(SHEET_EDGES);
+        let sheet_edges = gutter + px(SHEET_EDGES);
         (self.viewport_width - left_width - sheet_edges)
             .min(metrics.scale(self.content_max_width()))
             - metrics.space(spacing::WIDE * 2.0)
@@ -1547,22 +1541,12 @@ impl ShelluneView {
     /// One continuous inset sheet from the search field to the last row, matching
     /// AI, Runbooks, Monitor, and Settings framing (R1).
     fn home_card(&self, main: Stateful<Div>) -> Div {
-        super::workspace_inset_sheet(
-            main,
-            self.workbench_left_inline_width() <= px(0.0),
-            Some("home.card"),
-            self.metrics(),
-        )
+        super::workspace_inset_sheet(main, Some("home.card"), self.metrics())
     }
 
-    /// Contextual Home sidebar content (All, Favorites, Recent, Vault, Groups tree, and
-    /// Local Shell launcher) hosted inside the unified left workbench sidebar (R2).
-    pub(super) fn home_sidebar_body(
-        &self,
-        list: &HostList,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// The hosts page's categories in the sidebar: All, Favorites, Recent, the vault and the
+    /// tree of groups (R1).
+    pub(super) fn home_sidebar_body(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = self.strings();
         let ux = copy::ux();
@@ -1575,46 +1559,31 @@ impl ShelluneView {
             .w_full()
             .min_h_0()
             .gap(metrics.space(spacing::HALF))
-            .p(metrics.space(spacing::TIGHT))
-            .bg(theme::swatch(palette::CHROME));
+            .px(metrics.space(spacing::TIGHT));
 
         let ring = theme::swatch(palette::FOCUS_RING);
         let keyboard_ring = self.sidebar_keyboard_focus;
         let places = [
-            (
-                0usize,
-                HomeSection::All,
-                Icon::Grid,
-                strings.hosts_view_all,
-                list.total(),
-            ),
+            (0usize, HomeSection::All, Icon::Grid, strings.hosts_view_all),
             (
                 1usize,
                 HomeSection::Favorites,
                 Icon::Star,
                 ux.home_favorites_section,
-                self.book.favorite_hosts().len(),
             ),
             (
                 2usize,
                 HomeSection::Recent,
                 Icon::Clock,
                 strings.hosts_view_recent,
-                self.book.recent_records().len(),
             ),
         ];
-        for (slot, place, icon, label, count) in places {
+        for (slot, place, icon, label) in places {
             let chosen = section == place;
             let selector = place.debug_selector();
             let focus = self.sidebar_place_focus[slot].clone();
             let focus_click = focus.clone();
-            let item = components::sidebar_item(
-                icon,
-                label,
-                (count > 0).then_some(count),
-                chosen,
-                metrics,
-            );
+            let item = components::sidebar_item(icon, label, chosen, metrics);
             bar = bar.child(
                 item.id(selector)
                     .debug_selector(move || selector.to_owned())
@@ -1636,7 +1605,6 @@ impl ShelluneView {
         let security = copy::security_for(self.workspace.locale());
         let vault_chosen = section == HomeSection::Vault;
         let vault_locked = self.vault_locked();
-        let vault_count = self.security_record_count();
         let vault_focus = self.sidebar_place_focus[3].clone();
         let vault_focus_click = vault_focus.clone();
         let vault_icon = if vault_locked { Icon::Lock } else { Icon::Key };
@@ -1649,13 +1617,7 @@ impl ShelluneView {
                 metrics,
             )
         } else {
-            components::sidebar_item(
-                vault_icon,
-                security.vault_nav_title,
-                (vault_count > 0).then_some(vault_count),
-                vault_chosen,
-                metrics,
-            )
+            components::sidebar_item(vault_icon, security.vault_nav_title, vault_chosen, metrics)
         };
         bar = bar.child(
             vault_item
@@ -1674,76 +1636,16 @@ impl ShelluneView {
                 })),
         );
 
-        bar = bar.child(
-            div()
-                .flex_none()
-                .w_full()
-                .my(metrics.space(spacing::HAIRLINE))
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE)),
-        );
-
         // The empty stand-in used after a read failure says nothing about
-        // the saved groups. Keep the recovery actions and local shell usable.
-        bar = if self.hosts_load_blocked() {
-            bar.child(div().flex_1())
+        // the saved groups.
+        if self.hosts_load_blocked() {
+            bar
         } else {
-            bar.child(self.home_group_tree(&section, window, cx))
-        };
-
-        // The local terminal sits at the sidebar's foot: it is this computer, not a
-        // place of the list (ADR-3).
-        let local_open = self.shell_menu_open && self.shell_menu_home;
-        let anchor = self.home_local_anchor.clone();
-        let local = components::sidebar_item(
-            Icon::Terminal,
-            ux.home_local_button,
-            None,
-            local_open,
-            metrics,
-        );
-        let local_focus = self.sidebar_place_focus[4].clone();
-        let local_focus_click = local_focus.clone();
-        bar.child(
-            div()
-                .relative()
-                .flex()
-                .flex_none()
-                .w_full()
-                .pt(metrics.space(spacing::TIGHT))
-                .mt(metrics.space(spacing::HALF))
-                .border_t_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                .child(
-                    local
-                        .id("home.local")
-                        .debug_selector(|| "home.local".to_owned())
-                        .track_focus(&local_focus)
-                        .border_1()
-                        .border_color(theme::clear())
-                        .when(keyboard_ring, |item| {
-                            item.focus(move |style| style.border_color(ring))
-                        })
-                        .when(!local_open, |item| {
-                            item.tooltip(components::tooltip(ux.home_local_hint))
-                        })
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.sidebar_keyboard_focus = false;
-                            window.focus(&local_focus_click);
-                            this.home_menu = None;
-                            this.toggle_home_local_menu(cx);
-                        })),
-                )
-                // Records where the entry is drawn, for the menu that opens beside it.
-                .child(
-                    gpui::canvas(
-                        move |bounds, _window, _cx| anchor.set(bounds),
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                ),
-        )
+            bar.child(
+                self.home_group_tree(&section, window, cx)
+                    .pt(metrics.space(spacing::TIGHT)),
+            )
+        }
     }
 
     /// The groups of the sidebar: heading with "+", independent group locator, and a
@@ -2107,7 +2009,7 @@ impl ShelluneView {
     }
 
     /// The keys of the sidebar's places and group rows while one holds the keyboard (ADR-3):
-    /// ↑↓ walk All, Favorites, Recent, Groups and Local terminal; Left/Right collapse and
+    /// ↑↓ walk All, Favorites, Recent, the vault and the groups; Left/Right collapse and
     /// expand a group branch; F2 renames a group; Delete asks to delete a group; Enter/Space
     /// activates the focused entry; Tab goes back to the search and Escape to the list.
     pub(super) fn home_group_key(
@@ -2121,7 +2023,6 @@ impl ShelluneView {
             Place(usize, HomeSection),
             Groups,
             Group(GroupPath),
-            Local,
         }
 
         let group_search_focused = self.group_search.read(cx).focus_handle().is_focused(window);
@@ -2200,9 +2101,6 @@ impl ShelluneView {
                     self.sidebar_keyboard_focus = true;
                     if let Some(first) = drawn.first().cloned() {
                         self.focus_group_row(&first, window, cx);
-                    } else {
-                        window.focus(&self.sidebar_place_focus[4].clone());
-                        cx.notify();
                     }
                     return true;
                 }
@@ -2232,7 +2130,6 @@ impl ShelluneView {
             (Some(1), _, _) => SidebarStop::Place(1, HomeSection::Favorites),
             (Some(2), _, _) => SidebarStop::Place(2, HomeSection::Recent),
             (Some(3), _, _) => SidebarStop::Place(3, HomeSection::Vault),
-            (Some(4), _, _) => SidebarStop::Local,
             (_, true, _) => SidebarStop::Groups,
             (_, _, Some(path)) => SidebarStop::Group(path),
             _ => return false,
@@ -2263,7 +2160,6 @@ impl ShelluneView {
                 stops.push(SidebarStop::Group(path.clone()));
             }
         }
-        stops.push(SidebarStop::Local);
 
         match (&current, key) {
             (SidebarStop::Group(path), "f2") => {
@@ -2320,11 +2216,6 @@ impl ShelluneView {
                 }
                 true
             }
-            (SidebarStop::Local, "enter" | "space") => {
-                self.home_menu = None;
-                self.toggle_home_local_menu(cx);
-                true
-            }
             (_, "up" | "down") => {
                 self.sidebar_keyboard_focus = true;
                 if let Some(here) = stops.iter().position(|stop| *stop == current) {
@@ -2344,10 +2235,6 @@ impl ShelluneView {
                         }
                         SidebarStop::Group(path) => {
                             self.focus_group_row(path, window, cx);
-                        }
-                        SidebarStop::Local => {
-                            window.focus(&self.sidebar_place_focus[4].clone());
-                            cx.notify();
                         }
                     }
                 }
@@ -4756,8 +4643,10 @@ fn group_tree_row_element(
     let menu_weak = weak.clone();
     let ring = theme::swatch(palette::FOCUS_RING);
     let more = components::icon_only_button(Icon::More, metrics)
-        .invisible()
-        .group_hover(GROUP_ROW, |style| style.visible())
+        .when(!is_focused, |more| {
+            more.invisible()
+                .group_hover(GROUP_ROW, |style| style.visible())
+        })
         .id(SharedString::from(format!("hosts.tree.{number}.more")))
         .debug_selector(move || format!("hosts.tree.{number}.more"))
         .tooltip(components::tooltip(copy::ux().home_card_more))
@@ -4804,14 +4693,9 @@ fn group_tree_row_element(
         home_highlights::record(&label, &group_marks);
         components::highlighted_text(label, group_marks)
     };
-    let item = components::sidebar_item_with(
-        Icon::Folder,
-        words,
-        Some(group.hosts),
-        chosen,
-        Some(GROUP_ROW),
-        metrics,
-    );
+    let item = components::sidebar_item_with(Icon::Folder, words, chosen, metrics)
+        // The action keeps its room at the row's end, so showing it never moves the name.
+        .pr(metrics.hit_target() + metrics.space(spacing::HALF));
     div()
         .id(SharedString::from(format!("hosts.tree.{number}")))
         .debug_selector(move || format!("hosts.tree.{number}"))
@@ -4830,8 +4714,6 @@ fn group_tree_row_element(
         .rounded(metrics.radius_medium())
         .children(toggle)
         .child(item.flex_1())
-        // The action takes the count's place while the row is pointed at, so the
-        // counts share the edge the entries above them use.
         .child(
             div()
                 .absolute()

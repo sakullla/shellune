@@ -2816,7 +2816,7 @@ impl ShelluneView {
         // As wide as its title, within the strip's bounds, as a session tab (R2).
         .max_w(metrics.tab_max_width())
         .flex_shrink()
-        .min_w((self.tab_min_width(title_width) + panes_room).min(metrics.tab_max_width()))
+        .min_w((self.tab_min_width(title_width, false) + panes_room).min(metrics.tab_max_width()))
         .when_some(focus, |frame, focus| frame.track_focus(&focus))
         // A waiting tab the keyboard is on wears the same focus ring as a live one:
         // the current tab shows its close button anyway (R2).
@@ -2868,14 +2868,6 @@ impl ShelluneView {
                 ("session.tab.pulse", index),
                 format!("session.tab.dot.{index}"),
             ))
-            // As a session tab: a compact row's one tab gives its icon to the title,
-            // and a coloured tab draws it in its colour.
-            .when(!self.header_compact(), |body| {
-                body.child(match accent {
-                    Some(accent) => super::tab_icon_in(Icon::Terminal, accent, metrics),
-                    None => super::tab_icon(Icon::Terminal, selected, metrics),
-                })
-            })
             .child(super::tab_title_label(
                 title,
                 None,

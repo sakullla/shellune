@@ -36,6 +36,7 @@ use crate::app::terminal;
 use crate::app::terminal::SnippetOffer;
 use crate::app::text_field::{TabStop, TextField};
 use crate::app::theme::{self, ThemeChoice, Tone, palette, spacing};
+use crate::app::workbench::WorkbenchLeftState;
 use crate::app::workspace::{AttentionKind, NotifyKind, SectionState};
 
 /// The ring of the bar's colour around a notice badge, so the dot stands off the
@@ -131,8 +132,6 @@ pub(super) struct SessionBarParts {
 /// a caption gap and the trailing tools. A narrower window draws the compact row
 /// ([`ShelluneView::header_compact`]).
 const HEADER_FULL_ROW: f32 = 380.0;
-/// Budget for the localized command search and its key cap.
-const PALETTE_TRIGGER_ROOM: f32 = 320.0;
 
 /// The logical blank lead of a compact top row before its first control, on platforms
 /// whose window buttons do not sit there (R2, R9).
@@ -339,323 +338,347 @@ impl ShelluneView {
         self.workbench_left_effective_mode() != crate::app::workbench::WorkbenchLeftMode::Hidden
     }
 
-    /// Workspace buttons keep the same order and positions when the detail column opens.
-    /// Folded Home also exposes the host groups, vault and local shell below the divider.
-    pub(super) fn activity_rail(&self, expanded: bool, cx: &mut Context<Self>) -> Div {
+    /// The name of a page with the shortcut that opens it, for the tooltip of its icon.
+    fn page_tip(&self, name: &str, page: Destination) -> String {
+        match crate::app::keymap::page_action(page).and_then(|spec| self.keymap.label(spec.id)) {
+            Some(shortcut) => format!("{name} \u{b7} {shortcut}"),
+            None => name.to_owned(),
+        }
+    }
+
+    /// The page icons both forms of the sidebar draw, in one order (R1).
+    ///
+    /// The current page wears the selected fill. The accent bar is the current category's
+    /// alone, so one thing in the sidebar carries it.
+    fn sidebar_page_buttons(
+        &self,
+        size: Pixels,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
         let metrics = self.metrics();
         let strings = self.strings();
         let locale = self.workspace.locale();
         let ux = copy::ux();
         let wb = copy::workbench_ux::workbench_ux_for(locale);
         let destination = self.workspace.destination();
-
-        let folded_home = self.home_is_shown() && !expanded;
-        let overlay = self.workbench_left_overlay_drawn();
-        let tight_rail = self.viewport_height < metrics.scale(560.0);
-        let tight_size = metrics.scale(26.0).max(metrics.hit_target());
-        let rail_gap = metrics.space(if tight_rail {
-            spacing::HALF
-        } else {
-            spacing::HAIRLINE
-        });
-        let rail_btn = |icon: Icon, selected: bool| {
+        let page = |icon: Icon, selected: bool, id: &'static str, tip: String| {
             components::activity_rail_button(icon, selected, metrics)
-                .when(tight_rail, |btn| btn.size(tight_size))
+                .size(size)
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .tooltip(components::tooltip(SharedString::from(tip)))
         };
+        let mut buttons = Vec::with_capacity(6);
 
-        let home_sub_active = folded_home
-            && matches!(
-                self.hosts.section(),
-                crate::app::hosts::HomeSection::Vault | crate::app::hosts::HomeSection::Group(_)
-            );
-        let hosts_selected = self.home_is_shown() && !home_sub_active;
-        let hosts_count = self.book.hosts().len() + self.book.connections().len();
-        let hosts_name = if hosts_count > 0 {
-            format!("{} ({hosts_count})", strings.nav_hosts)
-        } else {
-            strings.nav_hosts.to_owned()
-        };
-        let hosts_tip = match crate::app::keymap::page_action(Destination::Hosts)
-            .and_then(|spec| self.keymap.label(spec.id))
-        {
-            Some(shortcut) => format!("{hosts_name} \u{b7} {shortcut}"),
-            None => hosts_name,
-        };
-        let hosts_slot = components::activity_rail_slot(
-            hosts_selected,
-            rail_btn(Icon::Server, hosts_selected)
-                .id("nav.hosts")
-                .debug_selector(|| "nav.hosts".to_owned())
-                .tooltip(components::tooltip(SharedString::from(hosts_tip)))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.workbench_left.close_overlay();
-                    if folded_home
-                        && matches!(
-                            this.hosts.section(),
-                            crate::app::hosts::HomeSection::Vault
-                                | crate::app::hosts::HomeSection::Group(_)
-                        )
-                    {
-                        this.show_home_section(crate::app::hosts::HomeSection::All, cx);
-                    }
-                    this.select(Destination::Hosts, window, cx);
-                })),
-            metrics,
+        let folded_home = folded && self.home_is_shown();
+        buttons.push(
+            page(
+                Icon::Server,
+                self.home_is_shown(),
+                "nav.hosts",
+                self.page_tip(strings.nav_hosts, Destination::Hosts),
+            )
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.close_left_overlay(window, cx);
+                if folded_home
+                    && matches!(
+                        this.hosts.section(),
+                        crate::app::hosts::HomeSection::Vault
+                            | crate::app::hosts::HomeSection::Group(_)
+                    )
+                {
+                    this.show_home_section(crate::app::hosts::HomeSection::All, cx);
+                }
+                this.select(Destination::Hosts, window, cx);
+            })),
         );
+        if !self.workspace.layout().tabs().is_empty() {
+            buttons.push(
+                page(
+                    Icon::Terminal,
+                    self.shows_terminal(destination),
+                    "nav.local",
+                    self.page_tip(wb.nav_workspace_label, Destination::LocalShells),
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_left_overlay(window, cx);
+                    this.select(Destination::LocalShells, window, cx);
+                })),
+            );
+        }
+        if self.ai_enabled {
+            buttons.push(
+                page(
+                    Icon::Sparkle,
+                    destination == Destination::Ai,
+                    "nav.ai",
+                    self.page_tip(copy::ai_for(locale).panel_title, Destination::Ai),
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_left_overlay(window, cx);
+                    this.select(Destination::Ai, window, cx);
+                })),
+            );
+        }
+        if self.notes_enabled {
+            buttons.push(
+                page(
+                    Icon::File,
+                    destination == Destination::Notes,
+                    "nav.notes",
+                    self.page_tip(copy::notes_for(locale).title, Destination::Notes),
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_left_overlay(window, cx);
+                    this.select(Destination::Notes, window, cx);
+                })),
+            );
+        }
 
-        let workspace_slot = (!self.workspace.layout().tabs().is_empty()).then(|| {
-            let selected = self.shows_terminal(destination);
-            let tip = match crate::app::keymap::page_action(Destination::LocalShells)
-                .and_then(|spec| self.keymap.label(spec.id))
-            {
-                Some(shortcut) => format!("{} \u{b7} {shortcut}", wb.nav_workspace_label),
-                None => wb.nav_workspace_label.to_owned(),
-            };
-            components::activity_rail_slot(
-                selected,
-                rail_btn(Icon::Terminal, selected)
-                    .id("nav.local")
-                    .debug_selector(|| "nav.local".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(tip)))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.workbench_left.close_overlay();
-                        this.select(Destination::LocalShells, window, cx);
-                    })),
-                metrics,
-            )
-        });
-
-        let ai_slot = self.ai_enabled.then(|| {
-            let ai_strings = copy::ai_for(locale);
-            let selected = destination == Destination::Ai;
-            let tip = match crate::app::keymap::page_action(Destination::Ai)
-                .and_then(|spec| self.keymap.label(spec.id))
-            {
-                Some(shortcut) => format!("{} \u{b7} {shortcut}", ai_strings.panel_title),
-                None => ai_strings.panel_title.to_owned(),
-            };
-            components::activity_rail_slot(
-                selected,
-                rail_btn(Icon::Sparkle, selected)
-                    .id("nav.ai")
-                    .debug_selector(|| "nav.ai".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(tip)))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.workbench_left.close_overlay();
-                        this.select(Destination::Ai, window, cx);
-                    })),
-                metrics,
-            )
-        });
-
-        let notes_slot = self.notes_enabled.then(|| {
-            let notes_strings = copy::notes_for(locale);
-            let selected = destination == Destination::Notes;
-            let count = self.notes.notes().len();
-            let name = if count > 0 {
-                format!("{} ({count})", notes_strings.title)
-            } else {
-                notes_strings.title.to_owned()
-            };
-            let tip = match crate::app::keymap::page_action(Destination::Notes)
-                .and_then(|spec| self.keymap.label(spec.id))
-            {
-                Some(shortcut) => format!("{name} \u{b7} {shortcut}"),
-                None => name,
-            };
-            components::activity_rail_slot(
-                selected,
-                rail_btn(Icon::File, selected)
-                    .id("nav.notes")
-                    .debug_selector(|| "nav.notes".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(tip)))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.workbench_left.close_overlay();
-                        this.select(Destination::Notes, window, cx);
-                    })),
-                metrics,
-            )
-        });
-
-        let batch_selected = destination == Destination::Batch;
         let batch_folded = self
             .batch_notice()
             .filter(|_| self.topbar_notice_form() == NoticeForm::Folded);
         let batch_tip = match &batch_folded {
             Some((label, _)) => format!("{label} \u{b7} {}", ux.batch_run_background_hint),
-            None => format!(
-                "{} \u{b7} {}",
-                ux.batch_center_open, ux.batch_center_open_hint
-            ),
+            None => self.page_tip(ux.batch_center_open, Destination::Batch),
         };
-        let batch_slot = components::activity_rail_slot(
-            batch_selected,
-            rail_btn(Icon::Layers, batch_selected)
-                .id("topbar.batch")
-                .debug_selector(|| "topbar.batch".to_owned())
-                .tooltip(components::tooltip(SharedString::from(batch_tip)))
-                .when_some(batch_folded.clone(), |btn, (_, tone)| {
-                    btn.child(notice_badge(tone, "topbar.batch.active", metrics))
-                })
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.workbench_left.close_overlay();
-                    if batch_folded.is_some() && this.batch.show_active_run() {
-                        this.enter_batch_destination(cx);
-                    } else {
-                        this.open_batch_library(cx);
-                    }
-                })),
-            metrics,
+        buttons.push(
+            page(
+                Icon::Layers,
+                destination == Destination::Batch,
+                "topbar.batch",
+                batch_tip,
+            )
+            .when_some(batch_folded.clone(), |btn, (_, tone)| {
+                btn.child(notice_badge(tone, "topbar.batch.active", metrics))
+            })
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.close_left_overlay(window, cx);
+                if batch_folded.is_some() && this.batch.show_active_run() {
+                    this.enter_batch_destination(cx);
+                } else {
+                    this.open_batch_library(cx);
+                }
+            })),
         );
-
-        let logs_selected = destination == Destination::Logs;
-        let logs_slot = components::activity_rail_slot(
-            logs_selected,
-            rail_btn(Icon::TabList, logs_selected)
-                .id("nav.logs")
-                .debug_selector(|| "nav.logs".to_owned())
-                .tooltip(components::tooltip(SharedString::from(wb.nav_logs_label)))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.workbench_left.close_overlay();
-                    this.open_session_logs(None, cx);
-                })),
-            metrics,
+        buttons.push(
+            page(
+                Icon::TabList,
+                destination == Destination::Logs,
+                "nav.logs",
+                self.page_tip(wb.nav_logs_label, Destination::Logs),
+            )
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.close_left_overlay(window, cx);
+                this.open_session_logs(None, cx);
+            })),
         );
+        buttons
+    }
 
-        let vault_slot = self.security_topbar_lock_shown().then(|| {
+    /// The controls at the foot of both forms of the sidebar: the vault's lock while it has
+    /// one, the settings, and the fold where the page has categories to unfold.
+    fn sidebar_foot_buttons(
+        &self,
+        size: Pixels,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let metrics = self.metrics();
+        let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
+        let destination = self.workspace.destination();
+        let control = |icon: Icon, selected: bool, id: &'static str, tip: String| {
+            components::activity_rail_button(icon, selected, metrics)
+                .size(size)
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .tooltip(components::tooltip(SharedString::from(tip)))
+        };
+        let mut buttons = Vec::with_capacity(3);
+        if self.security_topbar_lock_shown() {
             let (icon, tip, locked) = self.vault_control_parts();
-            components::activity_rail_slot(
-                false,
-                rail_btn(icon, locked)
-                    .id("topbar.vault")
-                    .debug_selector(|| "topbar.vault".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(tip)))
+            buttons.push(
+                control(icon, locked, "topbar.vault", tip)
                     .when(locked, |btn| {
                         btn.child(notice_badge(Tone::Warning, "topbar.vault.locked", metrics))
                     })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.workbench_left.close_overlay();
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_left_overlay(window, cx);
                         this.toggle_vault_lock_control(cx);
                     })),
-                metrics,
-            )
-        });
-
-        let settings_selected = destination == Destination::Settings;
+            );
+        }
         let (settings_tip, sync, leads_to_update) = self.settings_control_parts();
         let leads_to_sync = sync.is_some();
-        let settings_slot = components::activity_rail_slot(
-            settings_selected,
-            rail_btn(Icon::Settings, settings_selected)
-                .id("nav.settings")
-                .debug_selector(|| "nav.settings".to_owned())
-                .tooltip(components::tooltip(SharedString::from(settings_tip)))
-                .when_some(sync, |btn, (_, tone)| {
-                    btn.child(notice_badge(tone, "topbar.sync", metrics))
-                })
-                .when(leads_to_update, |btn| {
-                    let tone = sync.map_or(Tone::Accent, |(_, tone)| tone);
-                    btn.child(notice_badge(tone, "topbar.update", metrics))
-                })
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.workbench_left.close_overlay();
-                    this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
-                })),
-            metrics,
+        buttons.push(
+            control(
+                Icon::Settings,
+                destination == Destination::Settings,
+                "nav.settings",
+                settings_tip,
+            )
+            .when_some(sync, |btn, (_, tone)| {
+                btn.child(notice_badge(tone, "topbar.sync", metrics))
+            })
+            .when(leads_to_update, |btn| {
+                let tone = sync.map_or(Tone::Accent, |(_, tone)| tone);
+                btn.child(notice_badge(tone, "topbar.update", metrics))
+            })
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.close_left_overlay(window, cx);
+                this.activate_settings_control(leads_to_sync, leads_to_update, window, cx);
+            })),
         );
-
-        let sidebar_slot = (!self.is_fullscreen_tool_destination()).then(|| {
-            let (icon, label) = if expanded {
-                (
-                    Icon::ChevronLeft,
-                    if overlay || self.shows_terminal(destination) {
-                        wb.sidebar_hide
-                    } else {
-                        wb.sidebar_collapse_rail
-                    },
-                )
-            } else {
+        if self.workbench_left_has_categories() {
+            let (icon, label) = if !expanded {
                 (Icon::ChevronRight, wb.sidebar_expand)
+            } else if self.workbench_left_overlay_drawn() || self.shows_terminal(destination) {
+                (Icon::ChevronLeft, wb.sidebar_hide)
+            } else {
+                (Icon::ChevronLeft, wb.sidebar_collapse_rail)
             };
             let tip = match self.keymap.label("sidebar.toggle") {
                 Some(shortcut) => format!("{label} ({shortcut})"),
                 None => label.to_owned(),
             };
-            components::activity_rail_slot(
-                false,
-                rail_btn(icon, false)
-                    .id("workbench.sidebar.collapse")
-                    .debug_selector(|| "workbench.sidebar.collapse".to_owned())
-                    .tooltip(components::tooltip(SharedString::from(tip)))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
+            buttons.push(
+                control(icon, false, "workbench.sidebar.collapse", tip).on_click(cx.listener(
+                    |this, _event, _window, cx| {
                         this.toggle_workbench_left(cx);
-                    })),
-                metrics,
-            )
-        });
+                    },
+                )),
+            );
+        }
+        buttons
+    }
 
-        let home_divider = folded_home.then(|| {
+    /// The edge of one icon in the row and the foot of the full sidebar: six of them fit
+    /// its width at every density.
+    fn sidebar_row_icon_size(&self) -> Pixels {
+        let metrics = self.metrics();
+        metrics
+            .scale(components::SIDEBAR_ROW_ITEM_SIZE)
+            .max(metrics.hit_target())
+    }
+
+    /// The pages, as the first row of the full sidebar.
+    pub(super) fn sidebar_page_row(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        div()
+            .debug_selector(|| "workbench.sidebar.pages".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .gap(metrics.space(spacing::HALF))
+            .p(metrics.space(spacing::TIGHT))
+            .children(self.sidebar_page_buttons(self.sidebar_row_icon_size(), false, cx))
+    }
+
+    /// The last row of the full sidebar, with the fold at its far end.
+    pub(super) fn sidebar_foot(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let mut buttons = self.sidebar_foot_buttons(self.sidebar_row_icon_size(), true, cx);
+        let fold = self
+            .workbench_left_has_categories()
+            .then(|| buttons.pop())
+            .flatten();
+        div()
+            .debug_selector(|| "workbench.sidebar.foot".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .gap(metrics.space(spacing::HALF))
+            .p(metrics.space(spacing::TIGHT))
+            .children(buttons)
+            .child(div().flex_1())
+            .children(fold)
+    }
+
+    /// The folded sidebar: the same pages in a column of icons. On the hosts page the vault
+    /// and the groups stand below a rule, being that page's categories.
+    pub(super) fn activity_rail(&self, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
+        let ux = copy::ux();
+        let on_home = self.home_is_shown();
+        let tight_rail = self.viewport_height < metrics.scale(560.0);
+        let size = metrics
+            .scale(if tight_rail {
+                26.0
+            } else {
+                components::RAIL_ITEM_SIZE
+            })
+            .max(metrics.hit_target());
+        let rail_gap = metrics.space(if tight_rail {
+            spacing::HALF
+        } else {
+            spacing::HAIRLINE
+        });
+        let rule = || {
             div()
                 .flex_none()
                 .w(metrics.scale(components::RAIL_DIVIDER_WIDTH))
                 .h(px(components::HAIRLINE_WIDTH))
                 .my(metrics.space(spacing::HALF))
                 .bg(theme::swatch(palette::BORDER))
-                .debug_selector(|| "nav.rail.home_divider".to_owned())
-        });
+        };
 
-        let home_vault_slot = folded_home.then(|| {
+        let home_vault_slot = on_home.then(|| {
             let security = copy::security_for(locale);
-            let vault_chosen = self.hosts.section() == crate::app::hosts::HomeSection::Vault;
-            let vault_locked = self.vault_locked();
-            let vault_icon = if vault_locked { Icon::Lock } else { Icon::Key };
-            let vault_focus = self.sidebar_place_focus[3].clone();
-            let vault_focus_click = vault_focus.clone();
-            let vault_tip = if vault_locked {
+            let chosen = self.hosts.section() == crate::app::hosts::HomeSection::Vault;
+            let locked = self.vault_locked();
+            let focus = self.sidebar_place_focus[3].clone();
+            let focus_click = focus.clone();
+            let tip = if locked {
                 format!(
                     "{} · {}",
                     security.vault_nav_title, security.vault_locked_badge
                 )
             } else {
-                format!(
-                    "{} ({})",
-                    security.vault_nav_title,
-                    self.security_record_count()
-                )
+                security.vault_nav_title.to_owned()
             };
             components::activity_rail_slot(
-                vault_chosen,
-                rail_btn(vault_icon, vault_chosen)
-                    .id("hosts.view.vault")
-                    .debug_selector(|| "hosts.view.vault".to_owned())
-                    .track_focus(&vault_focus)
-                    .tooltip(components::tooltip(SharedString::from(vault_tip)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.sidebar_keyboard_focus = false;
-                        window.focus(&vault_focus_click);
-                        this.show_home_section(crate::app::hosts::HomeSection::Vault, cx);
-                    })),
+                chosen,
+                components::activity_rail_button(
+                    if locked { Icon::Lock } else { Icon::Key },
+                    chosen,
+                    metrics,
+                )
+                .size(size)
+                .id("hosts.view.vault")
+                .debug_selector(|| "hosts.view.vault".to_owned())
+                .track_focus(&focus)
+                .tooltip(components::tooltip(SharedString::from(tip)))
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.sidebar_keyboard_focus = false;
+                    window.focus(&focus_click);
+                    this.show_home_section(crate::app::hosts::HomeSection::Vault, cx);
+                })),
                 metrics,
             )
         });
 
-        let home_groups_slot = folded_home.then(|| {
+        let home_groups_slot = on_home.then(|| {
             let chosen = matches!(
                 self.hosts.section(),
                 crate::app::hosts::HomeSection::Group(_)
             );
-            let groups_focus = self.sidebar_groups_focus.clone();
-            let groups_focus_click = groups_focus.clone();
+            let focus = self.sidebar_groups_focus.clone();
+            let focus_click = focus.clone();
             components::activity_rail_slot(
                 chosen,
-                rail_btn(Icon::Folder, chosen)
+                components::activity_rail_button(Icon::Folder, chosen, metrics)
+                    .size(size)
                     .id("home.sidebar.groups")
                     .debug_selector(|| "home.sidebar.groups".to_owned())
-                    .track_focus(&groups_focus)
+                    .track_focus(&focus)
                     .tooltip(components::tooltip(ux.hosts_groups_title))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.sidebar_keyboard_focus = false;
-                        window.focus(&groups_focus_click);
+                        window.focus(&focus_click);
                         this.set_workbench_left_mode(
                             crate::app::workbench::WorkbenchLeftMode::Expanded,
                             cx,
@@ -665,54 +688,19 @@ impl ShelluneView {
             )
         });
 
-        let home_local_slot = folded_home.then(|| {
-            let local_open = self.shell_menu_open && self.shell_menu_home;
-            let anchor = self.home_local_anchor.clone();
-            let local_focus = self.sidebar_place_focus[4].clone();
-            let local_focus_click = local_focus.clone();
-            components::activity_rail_slot(
-                local_open,
-                rail_btn(Icon::Terminal, local_open)
-                    .id("home.local")
-                    .debug_selector(|| "home.local".to_owned())
-                    .track_focus(&local_focus)
-                    .when(!local_open, |btn| {
-                        btn.tooltip(components::tooltip(ux.home_local_button))
-                    })
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.sidebar_keyboard_focus = false;
-                        window.focus(&local_focus_click);
-                        this.home_menu = None;
-                        this.toggle_home_local_menu(cx);
-                    }))
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _window, _cx| anchor.set(bounds),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    ),
-                metrics,
-            )
-        });
-
+        let pages = self.sidebar_page_buttons(size, true, cx);
+        let foot = self.sidebar_foot_buttons(size, false, cx);
+        let slot = |button: Stateful<Div>| components::activity_rail_slot(false, button, metrics);
         let top_group = div()
             .flex()
             .flex_col()
             .items_center()
             .w_full()
             .gap(rail_gap)
-            .child(hosts_slot)
-            .children(workspace_slot)
-            .children(ai_slot)
-            .children(notes_slot)
-            .child(batch_slot)
-            .child(logs_slot)
-            .children(home_divider)
+            .children(pages.into_iter().map(slot))
+            .children(on_home.then(rule))
             .children(home_vault_slot)
-            .children(home_groups_slot)
-            .children(home_local_slot);
+            .children(home_groups_slot);
 
         let bottom_group = div()
             .mt_auto()
@@ -721,23 +709,13 @@ impl ShelluneView {
             .items_center()
             .w_full()
             .gap(rail_gap)
-            .child(
-                div()
-                    .flex_none()
-                    .w(metrics.scale(components::RAIL_DIVIDER_WIDTH))
-                    .h(px(components::HAIRLINE_WIDTH))
-                    .mb(metrics.space(spacing::HALF))
-                    .bg(theme::swatch(palette::BORDER)),
-            )
-            .children(vault_slot)
-            .child(settings_slot)
-            .children(sidebar_slot);
+            .children(foot.into_iter().map(slot));
 
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(metrics.scale(components::ACTIVITY_RAIL_WIDTH))
+            .w(metrics.scale(WorkbenchLeftState::RAIL_WIDTH))
             .h_full()
             .min_h_0()
             .py(metrics.space(if tight_rail {
@@ -785,7 +763,7 @@ impl ShelluneView {
                 .items_center()
                 .justify_center()
                 .h(height)
-                .w(metrics.scale(components::ACTIVITY_RAIL_WIDTH))
+                .w(metrics.scale(WorkbenchLeftState::RAIL_WIDTH))
                 .when(!compact, |row| {
                     row.child(brand_mark(metrics.scale(BRAND_MARK_SIZE), metrics))
                 })
@@ -1727,8 +1705,9 @@ impl ShelluneView {
         }))
     }
 
-    /// The narrowest a session tab becomes in the row as it is drawn now (R2).
-    pub(super) fn tab_min_width(&self, title: Pixels) -> Pixels {
+    /// The narrowest a session tab becomes in the row as it is drawn now (R2). `avatar` is
+    /// whether it wears the tile of a saved host.
+    pub(super) fn tab_min_width(&self, title: Pixels, avatar: bool) -> Pixels {
         if self.header_compact() {
             self.metrics().tab_compact_min_width()
         } else {
@@ -1736,12 +1715,13 @@ impl ShelluneView {
             // host tile, two body gaps and the outside edges. Short shell
             // labels keep their number. Long names still share the strip.
             let metrics = self.metrics();
+            let tile = if avatar {
+                super::TAB_AVATAR_SIZE + super::TAB_BODY_GAP
+            } else {
+                0.0
+            };
             let fixed = metrics.hit_target()
-                + metrics.scale(
-                    super::TAB_AVATAR_SIZE
-                        + components::STATUS_DOT_SIZE
-                        + 2.0 * super::TAB_BODY_GAP,
-                )
+                + metrics.scale(tile + components::STATUS_DOT_SIZE + super::TAB_BODY_GAP)
                 + metrics.space(spacing::SNUG)
                 + metrics.space(spacing::HAIRLINE)
                 + px(components::HAIRLINE_WIDTH) * 2.0;
@@ -1776,80 +1756,18 @@ impl ShelluneView {
             .tooltip(components::tooltip(SharedString::from(tooltip)))
     }
 
-    /// The top bar's command palette trigger.
-    ///
-    /// Keeps one clean, consistent search icon button across every workspace view (the
-    /// shortcut is shown in its tooltip) so the header never shifts or cramps a nested
-    /// keycap pill next to the window controls.
+    /// The top bar's command palette trigger: the same icon on every page, with its shortcut
+    /// in the tooltip.
     fn palette_control(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let ux = copy::ux();
-        let shortcut = self.keymap.label("palette.open");
-        let tooltip = match &shortcut {
+        let tooltip = match self.keymap.label("palette.open") {
             Some(shortcut) => format!("{} ({shortcut})", ux.search),
             None => ux.search.to_owned(),
         };
-        let metrics = self.metrics();
-        let tabs = self.workspace.layout().tabs().len();
-        let notices = self.topbar_notice_count() + usize::from(self.mcp_topbar_visible());
-        // Keep a discoverable command shortcut on the home screen. Never crowd a tab
-        // strip or displace a live status control when the session list grows.
-        let show_label = !self.header_compact()
-            && !self.shows_terminal(self.workspace.destination())
-            && tabs <= 2
-            && self.viewport_width
-                >= metrics.scale(
-                    HEADER_FULL_ROW
-                        + PALETTE_TRIGGER_ROOM
-                        + (tabs + notices) as f32 * NOTICE_WORDS_ROOM,
-                ) + platform_header_room(Platform::current(), metrics);
-        let trigger = if show_label {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(metrics.compact_control_height())
-                .pl(metrics.space(spacing::SNUG))
-                .pr(metrics.space(spacing::TIGHT))
-                .gap(metrics.space(spacing::TIGHT))
-                .bg(theme::swatch(palette::SURFACE_SUNKEN))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .rounded(metrics.radius_medium())
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .cursor_pointer()
-                .hover(|style| {
-                    style
-                        .bg(theme::swatch(palette::CARD))
-                        .border_color(theme::swatch(palette::BORDER_STRONG))
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                })
-                .child(icons::icon(
-                    Icon::Search,
-                    metrics.small_icon_size(),
-                    theme::swatch(palette::TEXT_MUTED),
-                ))
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .child(
-                            copy::redesign_ux::redesign_ux_for(self.workspace.locale())
-                                .command_palette,
-                        )
-                        .debug_selector(|| "palette.open.label".to_owned()),
-                )
-                .when_some(shortcut, |row, key| {
-                    row.child(components::kbd(key, metrics))
-                })
-                .id("palette.open")
-                .debug_selector(|| "palette.open".to_owned())
-                .tooltip(components::tooltip(tooltip))
-        } else {
-            self.bar_icon("palette.open", Icon::Search, tooltip, false)
-        };
-        trigger.on_click(cx.listener(|this, _event, window, cx| {
-            this.toggle_palette(window, cx);
-        }))
+        self.bar_icon("palette.open", Icon::Search, tooltip, false)
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
     }
 
     /// Opens the new-terminal launcher (local shells, quick connect, and saved hosts).
@@ -1860,7 +1778,7 @@ impl ShelluneView {
         let ux = copy::ux();
         let compact = self.header_compact();
         let has_tabs = !self.workspace.layout().tabs().is_empty();
-        let open = self.shell_menu_open && !self.shell_menu_home;
+        let open = self.shell_menu_open;
         let size = if compact {
             metrics.hit_target()
         } else {
@@ -1872,7 +1790,7 @@ impl ShelluneView {
             None => ux.new_tab_menu.to_owned(),
         };
         let on_click = cx.listener(|this, _event, window, cx| {
-            if this.shell_menu_open && !this.shell_menu_home {
+            if this.shell_menu_open {
                 this.close_shell_menu(cx);
             } else {
                 this.open_launcher(window, cx);

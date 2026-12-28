@@ -18,7 +18,7 @@ use crate::app::theme::Metrics;
 /// Display mode of the unified left workbench sidebar (R2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkbenchLeftMode {
-    /// Full navigation + contextual Quick Host Tree / Settings categories (~240px).
+    /// Page icons over the current page's categories, in one column.
     Expanded,
     /// Compact icon-only rail (~48px).
     Rail,
@@ -55,23 +55,37 @@ impl WorkbenchLeftMode {
     }
 }
 
-/// Unified left workbench sidebar state (R2).
+/// What the window around the sidebar allows in the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SidebarPlace {
+    /// Focus mode or a full-screen remote desktop keeps the whole window.
+    pub chrome_hidden: bool,
+    /// A terminal is on screen: the sidebar is off until it is asked for.
+    pub terminal: bool,
+    /// The page has categories to list. Without them there is nothing to expand.
+    pub categories: bool,
+    /// The page has no room for the full column beside its content.
+    pub narrow: bool,
+}
+
+/// Unified left workbench sidebar state (R1): one column that switches pages and lists the
+/// categories of the current one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchLeftState {
-    /// Explicit user mode override for non-terminal workspaces (Home / Settings).
+    /// Explicit user mode override for the pages outside the terminal.
     pub mode: Option<WorkbenchLeftMode>,
     /// Independent opt-in toggle for the Terminal Quick Host Tree sidebar.
     ///
     /// Always defaults to `false` so opening a terminal shows a clean full-width
-    /// terminal with nothing on the left, unaffected by Home's sidebar state.
+    /// terminal with nothing on the left, unaffected by the other pages' sidebar state.
     pub terminal_open: bool,
     /// Transient overlay drawer flag when the user expands the sidebar on a narrow window.
     pub overlay_open: bool,
 }
 
 impl WorkbenchLeftState {
-    /// The activity rail keeps its position as the page-specific column opens beside it.
-    pub const EXPANDED_WIDTH: f32 = Self::RAIL_WIDTH + 216.0;
+    /// The full column: a row of page icons over the current page's categories.
+    pub const EXPANDED_WIDTH: f32 = 232.0;
     /// Width of the compact icon rail before scaling.
     pub const RAIL_WIDTH: f32 = 48.0;
     /// Viewport width below which the left sidebar auto-collapses to protect content width.
@@ -109,47 +123,22 @@ impl WorkbenchLeftState {
 
     /// Resolves the inline display mode for the current frame.
     ///
-    /// - Focus Mode and Desktop Fullscreen always hide all workbench chrome (`Hidden`).
-    /// - Full-screen AI / Notes / Monitor workspaces default to `Rail` so their own
-    ///   list + detail panes keep maximum horizontal room.
-    /// - Terminal views default to `Hidden` unless the user explicitly opened the sidebar;
-    ///   on narrow viewports (`< 900px` scaled) the inline sidebar stays `Hidden` and
-    ///   expanding opens the non-crushing overlay drawer instead.
-    /// - Home and Settings default to `Expanded` on wide screens and `Rail` on narrow screens.
+    /// A terminal shows nothing until the sidebar is opened. A page without categories, or
+    /// without room for the column, keeps the icon rail whatever is saved, so page switching
+    /// never goes away. Every other page follows the saved mode, expanded by default.
     #[must_use]
-    pub fn effective_inline_mode(
-        &self,
-        viewport_w: Pixels,
-        metrics: Metrics,
-        is_terminal: bool,
-        is_fullscreen_tool: bool,
-        focus_mode: bool,
-        desktop_fullscreen: bool,
-    ) -> WorkbenchLeftMode {
-        if focus_mode || desktop_fullscreen {
+    pub fn effective_inline_mode(&self, place: SidebarPlace) -> WorkbenchLeftMode {
+        if place.chrome_hidden {
             return WorkbenchLeftMode::Hidden;
         }
-        let narrow = Self::is_narrow(viewport_w, metrics);
-        if is_terminal {
-            if narrow {
-                return WorkbenchLeftMode::Hidden;
-            }
-            return if self.terminal_open {
+        if place.terminal {
+            return if self.terminal_open && !place.narrow {
                 WorkbenchLeftMode::Expanded
             } else {
                 WorkbenchLeftMode::Hidden
             };
         }
-        if is_fullscreen_tool {
-            // Non-terminal fullscreen workspaces (AI, Notes, Monitor) always keep the
-            // 48px navigation rail visible so a persisted terminal `Hidden` mode never
-            // strands the user without workspace navigation (R2).
-            return WorkbenchLeftMode::Rail;
-        }
-        if narrow {
-            // Home and Settings always auto-collapse to the 48px rail below 900px
-            // regardless of a persisted `Expanded` preference; toggling opens the
-            // non-crushing floating overlay drawer instead (R2).
+        if place.narrow || !place.categories {
             return WorkbenchLeftMode::Rail;
         }
         match self.mode {
@@ -160,19 +149,8 @@ impl WorkbenchLeftState {
 
     /// Whether the left sidebar should render as a floating overlay drawer in the current frame.
     #[must_use]
-    pub fn overlay_drawn(
-        &self,
-        viewport_w: Pixels,
-        metrics: Metrics,
-        is_fullscreen_tool: bool,
-        focus_mode: bool,
-        desktop_fullscreen: bool,
-    ) -> bool {
-        !focus_mode
-            && !desktop_fullscreen
-            && !is_fullscreen_tool
-            && Self::is_narrow(viewport_w, metrics)
-            && self.overlay_open
+    pub const fn overlay_drawn(&self, place: SidebarPlace) -> bool {
+        self.overlay_open && !place.chrome_hidden && place.categories && place.narrow
     }
 
     /// Inline logical width reserved by the left sidebar (before scaling).
@@ -186,33 +164,23 @@ impl WorkbenchLeftState {
     }
 
     /// Toggles the left sidebar from a keyboard shortcut or toolbar button.
-    pub fn toggle(
-        &mut self,
-        viewport_w: Pixels,
-        metrics: Metrics,
-        is_terminal: bool,
-        is_fullscreen_tool: bool,
-    ) {
-        let narrow = Self::is_narrow(viewport_w, metrics);
-        if narrow && !is_fullscreen_tool {
+    ///
+    /// Where there is nothing to expand it changes nothing, so the saved mode survives a
+    /// press on such a page. Only a page outside the terminal with room changes that mode.
+    pub fn toggle(&mut self, place: SidebarPlace) {
+        if place.chrome_hidden || !place.categories {
+            return;
+        }
+        if place.narrow {
             self.overlay_open = !self.overlay_open;
             return;
         }
-        if is_terminal {
-            self.overlay_open = false;
+        self.overlay_open = false;
+        if place.terminal {
             self.terminal_open = !self.terminal_open;
             return;
         }
-        self.overlay_open = false;
-        let current = self.effective_inline_mode(
-            viewport_w,
-            metrics,
-            false,
-            is_fullscreen_tool,
-            false,
-            false,
-        );
-        self.mode = Some(match current {
+        self.mode = Some(match self.effective_inline_mode(place) {
             WorkbenchLeftMode::Expanded => WorkbenchLeftMode::Rail,
             WorkbenchLeftMode::Rail | WorkbenchLeftMode::Hidden => WorkbenchLeftMode::Expanded,
         });
@@ -236,12 +204,7 @@ impl WorkbenchLeftState {
 
     /// Closes the transient narrow-window overlay drawer.
     pub fn close_overlay(&mut self) -> bool {
-        if self.overlay_open {
-            self.overlay_open = false;
-            true
-        } else {
-            false
-        }
+        std::mem::take(&mut self.overlay_open)
     }
 }
 

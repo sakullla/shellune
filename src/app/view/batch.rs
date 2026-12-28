@@ -1362,7 +1362,7 @@ impl ShelluneView {
     fn batch_sheet_width(&self) -> gpui::Pixels {
         self.viewport_width
             - self.workbench_left_inline_width()
-            - self.metrics().space(super::SESSION_SHEET_GUTTER) * 2.
+            - self.metrics().space(super::SESSION_SHEET_GUTTER)
     }
 
     fn batch_has_columns(&self) -> bool {
@@ -1387,7 +1387,7 @@ impl ShelluneView {
         };
         let scope = self.batch.ui.scope.get_or_init(|| cx.focus_handle());
         let surface = surface.id("batch.workspace.scope").track_focus(scope);
-        super::workspace_inset_sheet(surface, true, Some("batch.workspace.sheet"), self.metrics())
+        super::workspace_inset_sheet(surface, Some("batch.workspace.sheet"), self.metrics())
     }
 
     /// Non-blocking workspace card for Batch surfaces preserving all header/body/footer

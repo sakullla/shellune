@@ -39,11 +39,11 @@ use crate::app::markdown::{
 use crate::app::nav::Destination;
 use crate::app::notes::{
     EditorSnapshot, LeaveEditor, NoteAnswer, NoteEditor, NoteEditorMode, NoteQuestion,
-    NoteSaveError, NoteTemplateFill, NoteTemplateManagerState, NotesEntry, NotesFilter,
-    NotesFilterDrawer, NotesSort, PendingMismatchRun, PendingRunbookStep, RunbookStepRecord,
-    RunbookStepStatus, clamp_captured_command_block, clamp_captured_terminal_selection,
-    clamp_note_body, default_note_export_name, format_tags_input, is_builtin_template_var,
-    now_unix, parse_tags_input, unique_export_filename, visible_nav_groups,
+    NoteSaveError, NoteTemplateFill, NoteTemplateManagerState, NotesEntry, NotesFilter, NotesSort,
+    PendingMismatchRun, PendingRunbookStep, RunbookStepRecord, RunbookStepStatus,
+    clamp_captured_command_block, clamp_captured_terminal_selection, clamp_note_body,
+    default_note_export_name, format_tags_input, is_builtin_template_var, now_unix,
+    parse_tags_input, unique_export_filename, visible_nav_groups,
 };
 use crate::app::terminal::{SnippetOffer, TerminalPane, monospace_family};
 use crate::app::text_area::{MarkdownFormat, TextArea};
@@ -149,7 +149,6 @@ const EDITOR_SCOPE_SIDE_MAX_WIDTH: f32 = 104.0;
 const NOTE_TAG_REMOVE_SIZE: f32 = 18.0;
 
 /// Widths before zoom. The detail pane always gets the space left after chrome.
-const NOTES_NAV_RAIL_WIDTH: f32 = 192.0;
 const NOTES_DOC_INSET: f32 = 16.0;
 const NOTES_READER_MIN_WIDTH: f32 = 404.0;
 const NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH: f32 = 540.0;
@@ -1672,16 +1671,11 @@ impl ShelluneView {
 
     /// Layered Escape handler for Notes (full-screen workspace, legacy modal, and side panel) (R1, R5, R10).
     ///
-    /// Dismisses in order: overlay nav rail drawer -> mismatch confirmation -> the
+    /// Dismisses in order: mismatch confirmation -> the
     /// note editor's question -> in-note find bar ->
     /// outline -> delete confirmation -> note editor (with unsaved-draft guard) -> bulk select ->
     /// side-panel focus reading.
     pub(super) fn notes_handle_escape_layer(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.notes_nav_drawer_open(self.viewport_width) {
-            self.notes_close_nav_drawer();
-            cx.notify();
-            return true;
-        }
         if self.notes_panel.pending_mismatch_run.take().is_some() {
             cx.notify();
             return true;
@@ -4776,42 +4770,32 @@ impl ShelluneView {
         })
     }
 
-    /// Width inside the sheet after the workbench and both sheet margins.
-    fn notes_sheet_width(&self, viewport: Pixels, inline_rail: bool) -> Pixels {
-        let metrics = self.metrics();
-        let gutter = metrics.space(super::SESSION_SHEET_GUTTER);
-        let leading = if inline_rail {
-            metrics.scale(NOTES_NAV_RAIL_WIDTH)
-        } else {
-            gutter
-        };
+    /// Width inside the page's sheet with a sidebar of `sidebar` beside it.
+    fn notes_sheet_width(&self, sidebar: Pixels) -> Pixels {
+        let gutter = self.metrics().space(super::SESSION_SHEET_GUTTER);
         let borders = px(components::HAIRLINE_WIDTH * 2.);
-        (viewport - self.workbench_left_inline_width() - leading - gutter - borders).max(px(0.))
+        (self.viewport_width - sidebar - gutter - borders).max(px(0.))
     }
 
-    fn notes_wide_three_pane(&self, viewport: Pixels) -> bool {
+    /// Whether the list and the current document fit beside the full sidebar. Where they
+    /// do not, the sidebar folds to its icons and opens over the page.
+    pub(super) fn notes_fit_beside_sidebar(&self) -> bool {
         let detail = if self.notes_panel.editor.is_some() {
             NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * NOTES_DOC_INSET
         } else {
             NOTES_READER_MIN_WIDTH
         };
-        !self.notes.notes().is_empty()
-            && self.notes_sheet_width(viewport, true)
-                >= self.metrics().scale(NOTES_LIST_WIDTH + detail)
-    }
-
-    fn notes_nav_drawer_open(&self, viewport_width: Pixels) -> bool {
-        self.workspace.destination() == Destination::Notes
-            && self.tool.is_none()
-            && self.notes_panel.nav_drawer.is_some()
-            && !self.notes_wide_three_pane(viewport_width)
+        let metrics = self.metrics();
+        self.notes_sheet_width(
+            metrics.scale(crate::app::workbench::WorkbenchLeftState::EXPANDED_WIDTH),
+        ) >= metrics.scale(NOTES_LIST_WIDTH + detail)
     }
 
     fn notes_editor_split_available(&self, window: &Window) -> bool {
         let metrics = self.metrics();
         let width = window.viewport_size().width;
         if self.workspace.destination() == Destination::Notes && self.tool.is_none() {
-            let sheet_width = self.notes_sheet_width(width, self.notes_wide_three_pane(width));
+            let sheet_width = self.notes_sheet_width(self.workbench_left_inline_width());
             let list_width = if self.notes.notes().is_empty() {
                 px(0.)
             } else {
@@ -4865,73 +4849,23 @@ impl ShelluneView {
         }))
     }
 
-    /// The full-screen workspace's filter button, which opens the navigation rail as a
-    /// drawer where the window has no room for it beside the list.
+    /// The full-screen workspace's filter button, which opens the sidebar while it is folded.
+    /// Its tint is what says there that a filter narrows the list.
     fn notes_fullscreen_nav_toggle_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         self.notes_filter_button(
             "notes.fullscreen.nav_toggle",
-            self.notes_panel.nav_drawer.is_some(),
-            |this, window, cx| {
-                let drawer = NotesFilterDrawer {
-                    first: cx.focus_handle().tab_stop(true),
-                    done: cx.focus_handle().tab_stop(true),
-                };
-                this.notes_panel
-                    .nav_scroll
-                    .set_offset(gpui::Point::default());
-                window.focus(&drawer.first);
-                this.notes_panel.nav_drawer = Some(drawer);
-            },
+            self.workbench_left_overlay_drawn(),
+            |this, _window, cx| this.toggle_workbench_left(cx),
             cx,
         )
     }
 
-    fn notes_close_nav_drawer(&mut self) {
-        self.notes_panel.nav_drawer = None;
-        if self.notes_panel.find_open {
-            self.notes_panel.find_focus_pending = true;
-        } else if self.notes_panel.editor.is_some() {
-            self.note_mode_focus_pending = true;
-        } else {
-            self.notes_panel.list_focus_pending = true;
+    /// A chosen filter closes the sidebar where it covers the page, and the page has the
+    /// keyboard again.
+    fn notes_close_sidebar(&mut self) {
+        if self.workbench_left.close_overlay() {
+            self.notes_take_keyboard();
         }
-    }
-
-    /// Keep the keyboard on the visible filters while the workspace is covered.
-    fn notes_drawer_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(drawer) = self.notes_panel.nav_drawer.as_ref() else {
-            return;
-        };
-        let key = event.keystroke.key.as_str();
-        let modifiers = &event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
-            return;
-        }
-        let backwards = match key {
-            "tab" => modifiers.shift,
-            "up" => true,
-            "down" => false,
-            _ => return,
-        };
-        cx.stop_propagation();
-        if backwards && drawer.first.is_focused(window) {
-            window.focus(&drawer.done);
-        } else if !backwards && drawer.done.is_focused(window) {
-            window.focus(&drawer.first);
-            self.notes_panel
-                .nav_scroll
-                .set_offset(gpui::Point::default());
-        } else if backwards {
-            window.focus_prev();
-        } else {
-            window.focus_next();
-        }
-        cx.notify();
     }
 
     /// Dock-back button shown inside the full-screen Notes workspace only when a terminal is open.
@@ -4950,13 +4884,11 @@ impl ShelluneView {
         }))
     }
 
-    /// Keep the filtered list beside the current document. The navigation rail
-    /// can move into a drawer to leave enough space for both columns.
+    /// Keep the filtered list beside the current document. The filters are in the sidebar.
     pub(super) fn notes_fullscreen_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let viewport = window.viewport_size();
-        let rail_inline = self.notes_wide_three_pane(viewport.width);
-        let rail_overlay = !rail_inline && self.notes_panel.nav_drawer.is_some();
+        let filters_beside = self.workbench_left_effective_mode()
+            == crate::app::workbench::WorkbenchLeftMode::Expanded;
         let can_dock = self.can_dock_to_side_panel();
 
         // Read/write error banners span cleanly at the top of the inset sheet.
@@ -4997,7 +4929,7 @@ impl ShelluneView {
         if !library_empty {
             workspace_body = workspace_body
                 .debug_selector(|| "notes.workspace.three_pane".to_owned())
-                .child(self.notes_workspace_list_pane(&visible, rail_inline, cx));
+                .child(self.notes_workspace_list_pane(&visible, filters_beside, cx));
         }
         let canvas = div()
             .flex()
@@ -5064,10 +4996,9 @@ impl ShelluneView {
             })
             .child(workspace_body);
 
-        let sheet =
-            super::workspace_inset_sheet(sheet_inner, !rail_inline, Some("notes.sheet"), metrics);
+        let sheet = super::workspace_inset_sheet(sheet_inner, Some("notes.sheet"), metrics);
 
-        let mut page = div()
+        div()
             .relative()
             .flex()
             .flex_row()
@@ -5076,109 +5007,63 @@ impl ShelluneView {
             .min_h_0()
             .overflow_hidden()
             .bg(theme::swatch(palette::CHROME))
-            .debug_selector(|| "notes.fullscreen".to_owned());
-        if rail_inline {
-            page = page.child(self.notes_navigation_rail(false, cx));
-        }
-        page = page.child(sheet);
-        if rail_overlay {
-            let drawer = self.notes_navigation_rail(true, cx);
-            page = page.child(
-                div()
-                    .id("notes.nav.drawer.scrim")
-                    .debug_selector(|| "notes.nav.drawer.scrim".to_owned())
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .flex()
-                    .bg(theme::scrim())
-                    .child(drawer)
-                    .child(div().flex_1().h_full().on_any_mouse_down(cx.listener(
-                        |this, _ev, _w, cx| {
-                            cx.stop_propagation();
-                            this.notes_close_nav_drawer();
-                            cx.notify();
-                        },
-                    ))),
-            );
-        }
-        page
+            .debug_selector(|| "notes.fullscreen".to_owned())
+            .child(sheet)
     }
 
-    /// Left knowledge-base navigation rail drawn directly on `CHROME` surface beside the
-    /// workspace inset sheet (when `as_drawer == false`) or as an elevated overlay drawer
-    /// over a backdrop scrim on narrower viewports (when `as_drawer == true`) (R3, R5).
-    fn notes_navigation_rail(&self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
+    /// The notes page's categories in the sidebar: scopes, hosts, groups and tags, which
+    /// scroll on their own (R1).
+    pub(super) fn notes_sidebar_body(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let drawer = self.notes_panel.nav_drawer.as_ref().filter(|_| as_drawer);
-        let rail = div()
-            .id("notes.nav.rail")
-            .debug_selector(|| "notes.nav.rail".to_owned())
+        div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .w_full()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.notes_panel.nav_scroll)
-            .p(metrics.scale(if as_drawer {
-                spacing::SNUG
-            } else {
-                spacing::TIGHT
-            }))
             .child(
-                self.notes_navigation_rail_contents(as_drawer, cx)
-                    .flex_none(),
-            );
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(metrics.scale(NOTES_NAV_RAIL_WIDTH))
-            .h_full()
-            .bg(theme::swatch(palette::CHROME))
-            .child(rail)
+                div()
+                    .id("notes.nav.rail")
+                    .debug_selector(|| "notes.nav.rail".to_owned())
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.notes_panel.nav_scroll)
+                    .px(metrics.space(spacing::TIGHT))
+                    .child(self.notes_sidebar_filters(cx).flex_none()),
+            )
             .child(crate::app::scrollbar::bar(
                 "notes.nav.scrollbar",
                 self.notes_panel.nav_scroll.clone(),
             ))
-            .when_some(drawer, |frame, drawer| {
-                let strings = copy::notes_for(self.workspace.locale());
-                frame
-                    .bg(theme::swatch(palette::OVERLAY))
-                    .border_r_1()
-                    .border_color(theme::swatch(palette::BORDER_STRONG))
-                    .rounded_r(px(radius::XLARGE))
-                    .elevation(Elevation::Overlay)
-                    .on_key_down(cx.listener(Self::notes_drawer_key))
-                    .child(
-                        self.panel_stop(
-                            components::button(
-                                strings.bulk_select_done,
-                                Variant::Secondary,
-                                metrics,
-                            )
-                            .id("notes.nav.done")
-                            .track_focus(&drawer.done),
-                        )
-                        .debug_selector(|| "notes.nav.done".to_owned())
-                        .flex_none()
-                        .m(metrics.space(spacing::SNUG))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notes_close_nav_drawer();
-                            cx.notify();
-                        })),
-                    )
+    }
+
+    /// [`Self::panel_stop`] for a row of the sidebar: the ring is the row's own edge, since a
+    /// chosen row's fill is translucent and would show a shadow through.
+    fn sidebar_stop(&self, control: Stateful<Div>) -> Stateful<Div> {
+        let ring = theme::swatch(palette::FOCUS_RING);
+        let keyboard = !self.pointer_input;
+        control
+            .tab_stop(true)
+            .focusable()
+            .border_1()
+            .border_color(theme::clear())
+            .when(keyboard, |row| {
+                row.focus(move |style| style.border_color(ring))
+            })
+            .on_mouse_down(gpui::MouseButton::Left, |_event, window, _cx| {
+                window.prevent_default();
             })
     }
 
-    fn notes_navigation_rail_contents(&self, as_drawer: bool, cx: &mut Context<Self>) -> Div {
+    fn notes_sidebar_filters(&self, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let strings = copy::notes_for(self.workspace.locale());
         let all_notes = self.notes.notes();
-        let total_count = all_notes.len();
-        let global_count = all_notes.iter().filter(|n| n.scope().is_global()).count();
         let dangling_count = all_notes
             .iter()
             .filter(|n| self.note_is_dangling(n))
@@ -5195,21 +5080,14 @@ impl ShelluneView {
                 components::sidebar_item(
                     Icon::Layers,
                     strings.nav_all_notes,
-                    Some(total_count),
                     *filter == NotesFilter::All,
                     metrics,
                 )
                 .id("notes.filter.all")
-                .when_some(
-                    self.notes_panel.nav_drawer.as_ref().filter(|_| as_drawer),
-                    |item, drawer| item.track_focus(&drawer.first),
-                )
-                .map(|item| self.panel_stop(item))
+                .map(|item| self.sidebar_stop(item))
                 .debug_selector(|| "notes.filter.all".to_owned())
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    if as_drawer {
-                        this.notes_close_nav_drawer();
-                    }
+                    this.notes_close_sidebar();
                     this.notes_set_filter(NotesFilter::All, cx);
                 })),
             )
@@ -5217,111 +5095,50 @@ impl ShelluneView {
                 components::sidebar_item(
                     Icon::Globe,
                     strings.nav_global_notes,
-                    Some(global_count),
                     *filter == NotesFilter::Global,
                     metrics,
                 )
                 .id("notes.filter.global")
-                .map(|item| self.panel_stop(item))
+                .map(|item| self.sidebar_stop(item))
                 .debug_selector(|| "notes.filter.global".to_owned())
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    if as_drawer {
-                        this.notes_close_nav_drawer();
-                    }
+                    this.notes_close_sidebar();
                     this.notes_set_filter(NotesFilter::Global, cx);
                 })),
             );
         if dangling_count > 0 || *filter == NotesFilter::Dangling {
-            let active = *filter == NotesFilter::Dangling;
-            let hover_fill = theme::swatch(palette::SURFACE_HOVER);
-            let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
             primary = primary.child(
-                div()
-                    .id("notes.filter.dangling")
-                    .map(|item| self.panel_stop(item))
-                    .debug_selector(|| "notes.filter.dangling".to_owned())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .w_full()
-                    .min_w_0()
-                    .h(metrics.control_height())
-                    .px(metrics.scale(spacing::TIGHT))
-                    .rounded(px(radius::MEDIUM))
-                    .cursor_pointer()
-                    .text_size(metrics.label_size())
-                    .map(|row| {
-                        if active {
-                            row.bg(theme::swatch(palette::ACCENT_TINT))
-                                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                                .font_weight(metrics.medium_weight())
-                        } else {
-                            row.text_color(theme::swatch(palette::TEXT_SECONDARY))
-                                .hover(move |s| s.bg(hover_fill).text_color(hover_ink))
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        if as_drawer {
-                            this.notes_close_nav_drawer();
-                        }
-                        this.notes_set_filter(NotesFilter::Dangling, cx);
-                    }))
-                    .child(
-                        icons::icon(
-                            Icon::AlertTriangle,
-                            metrics.icon_size(),
-                            if active {
-                                theme::swatch(palette::ACCENT)
-                            } else {
-                                theme::swatch(palette::WARNING)
-                            },
-                        )
-                        .flex_none(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(strings.scope_dangling),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(if active {
-                                palette::ACCENT_ON_TINT
-                            } else if dangling_count > 0 {
-                                palette::WARNING
-                            } else {
-                                palette::TEXT_MUTED
-                            }))
-                            .child(SharedString::from(dangling_count.to_string())),
-                    ),
+                components::sidebar_item_status(
+                    Icon::AlertTriangle,
+                    strings.scope_dangling,
+                    dangling_count.to_string(),
+                    *filter == NotesFilter::Dangling,
+                    metrics,
+                )
+                .id("notes.filter.dangling")
+                .map(|item| self.sidebar_stop(item))
+                .debug_selector(|| "notes.filter.dangling".to_owned())
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.notes_close_sidebar();
+                    this.notes_set_filter(NotesFilter::Dangling, cx);
+                })),
             );
         }
 
         // Hosts with bound notes (and active host filter if any).
-        let mut host_counts: HashMap<HostId, usize> = HashMap::new();
-        for note in all_notes {
-            if let Some(hid) = note.scope().host_id()
-                && self.book.connection(hid).is_some()
-            {
-                *host_counts.entry(hid).or_insert(0) += 1;
-            }
+        let mut host_ids: HashSet<HostId> = all_notes
+            .iter()
+            .filter_map(|note| note.scope().host_id())
+            .collect();
+        if let NotesFilter::Host(hid) = filter {
+            host_ids.insert(*hid);
         }
-        if let NotesFilter::Host(hid) = filter
-            && self.book.connection(*hid).is_some()
-        {
-            host_counts.entry(*hid).or_insert(0);
-        }
-        let mut noted_hosts: Vec<(HostId, String, usize)> = host_counts
+        let mut noted_hosts: Vec<(HostId, String)> = host_ids
             .into_iter()
-            .filter_map(|(hid, count)| {
+            .filter_map(|hid| {
                 self.book
                     .connection(hid)
-                    .map(|rec| (hid, rec.name().to_owned(), count))
+                    .map(|rec| (hid, rec.name().to_owned()))
             })
             .collect();
         noted_hosts.sort_by(|a, b| cmp_str_lowercase(&a.1, &b.1));
@@ -5372,7 +5189,7 @@ impl ShelluneView {
                 .child(
                     div()
                         .id("notes.nav.hosts.toggle")
-                        .map(|item| self.panel_stop(item))
+                        .map(|item| self.sidebar_stop(item))
                         .debug_selector(|| "notes.nav.hosts.toggle".to_owned())
                         .flex()
                         .items_center()
@@ -5402,17 +5219,15 @@ impl ShelluneView {
                         .child(strings.nav_hosts),
                 );
             if expanded {
-                for (idx, (hid, name, count)) in noted_hosts.into_iter().enumerate() {
+                for (idx, (hid, name)) in noted_hosts.into_iter().enumerate() {
                     let active = *filter == NotesFilter::Host(hid);
                     section = section.child(
-                        components::sidebar_item(Icon::Server, name, Some(count), active, metrics)
+                        components::sidebar_item(Icon::Server, name, active, metrics)
                             .id(("notes.nav.host", idx))
-                            .map(|item| self.panel_stop(item))
+                            .map(|item| self.sidebar_stop(item))
                             .debug_selector(move || format!("notes.nav.host.{idx}"))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
-                                if as_drawer {
-                                    this.notes_close_nav_drawer();
-                                }
+                                this.notes_close_sidebar();
                                 this.notes_set_filter(NotesFilter::Host(hid), cx);
                             })),
                     );
@@ -5433,7 +5248,7 @@ impl ShelluneView {
                 .child(
                     div()
                         .id("notes.nav.groups.toggle")
-                        .map(|item| self.panel_stop(item))
+                        .map(|item| self.sidebar_stop(item))
                         .debug_selector(|| "notes.nav.groups.toggle".to_owned())
                         .flex()
                         .items_center()
@@ -5463,18 +5278,16 @@ impl ShelluneView {
                         .child(strings.nav_groups),
                 );
             if expanded {
-                for (idx, (path, count)) in visible_groups.into_iter().enumerate() {
+                for (idx, (path, _)) in visible_groups.into_iter().enumerate() {
                     let active = *filter == NotesFilter::Group(path.clone());
                     let label = path.to_canonical();
                     section = section.child(
-                        components::sidebar_item(Icon::Folder, label, Some(count), active, metrics)
+                        components::sidebar_item(Icon::Folder, label, active, metrics)
                             .id(("notes.nav.group", idx))
-                            .map(|item| self.panel_stop(item))
+                            .map(|item| self.sidebar_stop(item))
                             .debug_selector(move || format!("notes.nav.group.{idx}"))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
-                                if as_drawer {
-                                    this.notes_close_nav_drawer();
-                                }
+                                this.notes_close_sidebar();
                                 this.notes_set_filter(NotesFilter::Group(path.clone()), cx);
                             })),
                     );
@@ -5483,7 +5296,7 @@ impl ShelluneView {
             rail = rail.child(section);
         }
 
-        // Multi-select Tags section with counts
+        // Multi-select Tags section
         if !tags_with_counts.is_empty() {
             let any_tags = self.notes_panel.has_any_tag_filter();
             let mut tags_wrap = div()
@@ -5493,11 +5306,11 @@ impl ShelluneView {
                 .min_w_0()
                 .gap(metrics.space(spacing::HALF))
                 .debug_selector(|| "notes.nav.tags".to_owned());
-            for (idx, (tag, count)) in tags_with_counts.into_iter().enumerate() {
+            for (idx, (tag, _)) in tags_with_counts.into_iter().enumerate() {
                 let active = self.notes_panel.has_tag_filter(&tag);
                 let tag_clone = tag.clone();
                 tags_wrap = tags_wrap.child(
-                    self.panel_stop(div().id(("notes.nav.tag", idx)))
+                    self.sidebar_stop(div().id(("notes.nav.tag", idx)))
                         .debug_selector(move || format!("notes.nav.tag.{idx}"))
                         .flex()
                         .flex_none()
@@ -5547,17 +5360,6 @@ impl ShelluneView {
                                 .truncate()
                                 .child(SharedString::from(tag)),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(if active {
-                                    palette::ACCENT_ON_TINT
-                                } else {
-                                    palette::TEXT_MUTED
-                                }))
-                                .child(SharedString::from(count.to_string())),
-                        )
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.notes_panel.toggle_tag_filter(tag_clone.clone());
                             this.ensure_selected_note();
@@ -5593,7 +5395,7 @@ impl ShelluneView {
                                         metrics,
                                     )
                                     .id("notes.nav.tags.clear")
-                                    .map(|item| self.panel_stop(item))
+                                    .map(|item| self.sidebar_stop(item))
                                     .debug_selector(|| "notes.nav.tags.clear".to_owned())
                                     .on_click(cx.listener(
                                         |this, _event, _window, cx| {
@@ -5616,7 +5418,7 @@ impl ShelluneView {
     fn notes_workspace_list_pane(
         &self,
         visible: &[&Note],
-        rail_inline: bool,
+        filters_beside: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let metrics = self.metrics();
@@ -5635,7 +5437,7 @@ impl ShelluneView {
             .py(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "notes.workspace.list_pane".to_owned())
-            .child(self.notes_workspace_list_toolbar(visible, !rail_inline, cx));
+            .child(self.notes_workspace_list_toolbar(visible, !filters_beside, cx));
         if self.notes_panel.editor.is_some() {
             pane = pane.on_key_down(cx.listener(|this, event, window, cx| {
                 this.notes_list_key(event, false, window, cx);
@@ -6336,7 +6138,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.notes_nav_drawer_open(self.viewport_width) {
+        if self.workbench_left_overlay_drawn() {
             return;
         }
         let modifiers = &event.keystroke.modifiers;
@@ -9332,7 +9134,7 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.notes_nav_drawer_open(self.viewport_width) {
+        if self.workbench_left_overlay_drawn() {
             return;
         }
         let modifiers = &event.keystroke.modifiers;

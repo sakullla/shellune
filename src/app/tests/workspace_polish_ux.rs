@@ -598,3 +598,252 @@ async fn r3_keyboard_f6_cycles_workbench_regions_without_closing_panels(cx: &mut
         "once no MCP approval is waiting, F6 resumes cycling workbench regions"
     );
 }
+
+/// R1: every page has one column on its left. It switches pages, lists the categories of
+/// the current one and folds; where the window has no room it opens over the page and gives
+/// the keyboard back.
+#[gpui::test]
+async fn one_sidebar_switches_pages_and_lists_the_categories_of_each(cx: &mut TestAppContext) {
+    use crate::app::actions::ToggleSidebar;
+    use crate::app::workbench::WorkbenchLeftMode::{Expanded, Hidden, Rail};
+
+    let (view, cx) = remote_view(cx);
+    cx.update(|_window, app| app.bind_keys(key_bindings(Platform::current())));
+    live_remote(cx, &view);
+    let host = cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            for index in 0..40 {
+                view.notes_create_for_test(
+                    &format!("Note {index}"),
+                    vec![format!("tag-{index}")],
+                    shellune_core::NoteScope::Global,
+                    "text",
+                    cx,
+                )
+                .expect("a note");
+            }
+            let host = view.book_for_test().records()[0].clone();
+            for (scope, words) in [
+                (format!("host:{}", host.id()), "first"),
+                ("global".to_owned(), "second"),
+            ] {
+                let message = shellune_storage::AiHistoryMessage::new(
+                    shellune_storage::AiMessageRole::User,
+                    words,
+                    1,
+                );
+                view.ai_push_message_for_test(&scope, message, cx);
+            }
+            host.name().to_owned()
+        })
+    });
+    let mode = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).workbench_left_mode_for_test())
+    };
+    let overlay = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).workbench_left_overlay_for_test())
+    };
+    let saved = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).workbench_left_saved_for_test())
+    };
+    let settle = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        redraw(cx);
+        redraw(cx);
+    };
+    // The page, its icon, the sheet beside the sidebar and one category of it.
+    let pages = [
+        (
+            Destination::Hosts,
+            "nav.hosts",
+            "home.card",
+            "hosts.view.all",
+        ),
+        (
+            Destination::Ai,
+            "nav.ai",
+            "ai.fullscreen.sheet",
+            "ai.sidebar.item.0",
+        ),
+        (
+            Destination::Notes,
+            "nav.notes",
+            "notes.sheet",
+            "notes.filter.all",
+        ),
+        (
+            Destination::Settings,
+            "nav.settings",
+            "settings",
+            "settings.category.appearance",
+        ),
+        (
+            Destination::LocalShells,
+            "nav.local",
+            "workspace.terminal_slot",
+            "workbench.quick_hosts.search",
+        ),
+    ];
+
+    for (window, zoom, wide) in [
+        (size(px(1120.0), px(720.0)), Zoom::Regular, true),
+        (size(px(720.0), px(480.0)), Zoom::Regular, false),
+        (size(px(720.0), px(480.0)), Zoom::Comfortable, false),
+    ] {
+        cx.simulate_resize(window);
+        cx.update(|_, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+        go(cx, GoToHosts);
+        settle(cx);
+        for (page, icon, sheet, category) in pages {
+            let tag = format!("{page:?} {window:?} {zoom:?}");
+            let metrics = cx.update(|_, app| view.read(app).metrics_for_test());
+            click(cx, icon);
+            settle(cx);
+            assert_eq!(destination_of(&view, cx), page, "{tag}: one press");
+            let terminal = page == Destination::LocalShells;
+            let folded = if terminal { Hidden } else { Rail };
+            assert_eq!(
+                mode(cx),
+                if wide && !terminal { Expanded } else { folded },
+                "{tag}"
+            );
+            if terminal || !wide {
+                go(cx, ToggleSidebar);
+                settle(cx);
+            }
+            assert_eq!(overlay(cx), !wide, "{tag}");
+            let column = bounds_of(
+                cx,
+                if page == Destination::Hosts {
+                    "home.sidebar"
+                } else {
+                    "workbench.sidebar"
+                },
+            );
+            assert!(column.left() <= px(0.5), "{tag}");
+            assert!(
+                (column.size.width - metrics.scale(232.0)).abs() < px(1.0),
+                "{tag}"
+            );
+            assert!(column.bottom() <= window.height + px(0.5), "{tag}");
+            if wide {
+                let content = bounds_of(cx, sheet);
+                assert!(
+                    content.left() >= column.right() - px(1.0),
+                    "{tag}: {content:?}"
+                );
+                assert!(
+                    content.left() - column.right() <= px(2.0),
+                    "{tag}: nothing stands between them, {content:?}"
+                );
+            }
+            // The switches stay in view whatever the categories take.
+            for switch in pages.map(|page| page.1).into_iter().chain([
+                "topbar.batch",
+                "nav.logs",
+                "workbench.sidebar.collapse",
+            ]) {
+                assert_inside_bounds(bounds_of(cx, switch), column, &format!("{tag} {switch}"));
+            }
+            let list = bounds_of(cx, "workbench.sidebar.categories");
+            assert!(list.top() >= bounds_of(cx, "nav.hosts").bottom(), "{tag}");
+            assert!(
+                list.bottom() <= bounds_of(cx, "nav.settings").top(),
+                "{tag}"
+            );
+            assert!(list.contains(&bounds_of(cx, category).center()), "{tag}");
+            let inside = |cx: &mut VisualTestContext| {
+                cx.update(|window, app| {
+                    view.read(app)
+                        .workbench_left_focus_for_test()
+                        .contains_focused(window, app)
+                })
+            };
+            if !wide {
+                // It holds the keyboard until Escape, a press beside it or another page.
+                assert_eq!(inside(cx), page != Destination::Settings, "{tag}");
+                if page == Destination::Notes {
+                    press_key(cx, "shift-tab");
+                    settle(cx);
+                    assert!(inside(cx), "{tag}: Tab goes round in it");
+                }
+                press_key(cx, "escape");
+                settle(cx);
+                assert!(!overlay(cx) && !inside(cx), "{tag}");
+                assert_eq!(destination_of(&view, cx), page, "{tag}");
+                go(cx, ToggleSidebar);
+                settle(cx);
+                assert!(overlay(cx), "{tag}");
+                cx.simulate_click(
+                    gpui::point(window.width - px(20.0), window.height - px(60.0)),
+                    gpui::Modifiers::default(),
+                );
+                settle(cx);
+                assert!(!overlay(cx) && !inside(cx), "{tag}: a press beside it");
+                go(cx, ToggleSidebar);
+                settle(cx);
+                click(cx, "nav.logs");
+                settle(cx);
+                assert!(!overlay(cx), "{tag}: another page");
+                assert_eq!(destination_of(&view, cx), Destination::Logs, "{tag}");
+            } else if terminal {
+                go(cx, ToggleSidebar);
+                settle(cx);
+                assert_eq!(mode(cx), Hidden);
+            }
+        }
+        assert_eq!(saved(cx), None, "an overlay is not a choice to keep");
+    }
+
+    // The conversations answer to the name of their host.
+    cx.simulate_resize(size(px(1120.0), px(720.0)));
+    cx.update(|_, app| view.update(app, |view, cx| view.set_zoom_for_test(Zoom::Regular, cx)));
+    go(cx, crate::app::keymap::GoToAi);
+    settle(cx);
+    let found = |cx: &mut VisualTestContext, text: &str| {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                let field = view.history_search_field(cx);
+                field.update(cx, |field, cx| field.set_text(text, cx));
+            })
+        });
+        settle(cx);
+        cx.update(|_, app| view.read(app).ai_sidebar_titles_for_test())
+    };
+    assert_eq!(found(cx, "").len(), 2);
+    assert_eq!(found(cx, &host), ["first"]);
+
+    // Folding is kept, and a page without categories leaves the choice alone.
+    go(cx, ToggleSidebar);
+    settle(cx);
+    assert_eq!((mode(cx), saved(cx)), (Rail, Some(Rail)));
+    for icon in ["topbar.batch", "nav.logs"] {
+        click(cx, icon);
+        settle(cx);
+        go(cx, ToggleSidebar);
+        settle(cx);
+        assert_eq!((mode(cx), saved(cx)), (Rail, Some(Rail)), "{icon}");
+    }
+    let kept = cx.update(|_, app| view.read(app).current_preferences_for_test());
+    assert_eq!(kept.workbench_left_mode(), "rail");
+    click(cx, "nav.hosts");
+    settle(cx);
+    assert_eq!(mode(cx), Rail);
+    go(cx, ToggleSidebar);
+    settle(cx);
+    assert_eq!((mode(cx), saved(cx)), (Expanded, Some(Expanded)));
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.use_saved_preferences_for_test(&kept, cx)
+        });
+    });
+    settle(cx);
+    assert_eq!(mode(cx), Rail, "the next start folds it again");
+
+    // The new-terminal menu makes a serial connection, which the sidebar used to.
+    click(cx, "header.primary");
+    settle(cx);
+    click(cx, "launcher.serial");
+    settle(cx);
+    assert!(cx.debug_bounds("connection.field.device").is_some());
+}

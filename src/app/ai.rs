@@ -1372,16 +1372,6 @@ impl AiStreamState {
     }
 }
 
-/// Scope filter for the full-screen Chat conversation sidebar (R4).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AiScopeFilter {
-    #[default]
-    All,
-    Global,
-    Hosts,
-    Sessions,
-}
-
 /// Inspectors that share one floating surface above the prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiInspectorKind {
@@ -1401,9 +1391,9 @@ pub struct AiInspector {
 pub enum AiSurfaceMode {
     /// Full-screen `Destination::Ai` workspace rendered inside `workspace_inset_sheet`.
     Fullscreen {
-        /// Whether the wide Chrome conversation sidebar is currently visible beside the sheet.
+        /// Whether the sidebar lists the conversations beside the sheet.
         sidebar_visible: bool,
-        /// Whether the viewport is below the sidebar breakpoint (uses an overlay drawer).
+        /// Whether the window is narrow enough for the sheet's tighter margins.
         narrow: bool,
     },
     /// Right-side docked panel beside an active terminal session.
@@ -1628,12 +1618,6 @@ pub struct AiPanelState {
     pub active_threads: HashMap<String, String>,
     /// Cross-scope thread explicitly selected from the full-screen sidebar (R4).
     pub fullscreen_thread_override: Option<String>,
-    /// Whether the full-screen conversation sidebar is open on wide viewports (R4).
-    pub sidebar_open: bool,
-    /// Whether the narrow-viewport overlay sidebar drawer is open (decoupled from wide `sidebar_open`, R4, R10).
-    pub sidebar_drawer_open: bool,
-    /// Active scope filter in the full-screen conversation sidebar (R4).
-    pub sidebar_scope: AiScopeFilter,
     /// Global thread search field in the full-screen sidebar (R4).
     pub sidebar_search: Option<Entity<TextField>>,
     /// Scroll handle for the full-screen sidebar thread list.
@@ -1795,9 +1779,6 @@ impl AiPanelState {
             draft_threads: HashSet::new(),
             active_threads: HashMap::new(),
             fullscreen_thread_override: None,
-            sidebar_open: true,
-            sidebar_drawer_open: false,
-            sidebar_scope: AiScopeFilter::All,
             sidebar_search: None,
             sidebar_scroll: ScrollHandle::new(),
             sidebar_cursor: None,

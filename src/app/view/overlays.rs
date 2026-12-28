@@ -1353,20 +1353,22 @@ impl ShelluneView {
                 current: false,
             });
         }
-        entries.push(Entry {
-            command: Command::ToggleSidebar,
-            group: Group::Actions,
-            title: if self.home_sidebar_folded() {
-                ux.home_sidebar_expand
-            } else {
-                ux.home_sidebar_collapse
-            }
-            .to_owned(),
-            detail: String::new(),
-            shortcut: self.keymap.label("sidebar.toggle"),
-            icon: Icon::Sidebar,
-            current: false,
-        });
+        if self.workbench_left_has_categories() {
+            entries.push(Entry {
+                command: Command::ToggleSidebar,
+                group: Group::Actions,
+                title: if self.home_sidebar_folded() {
+                    ux.home_sidebar_expand
+                } else {
+                    ux.home_sidebar_collapse
+                }
+                .to_owned(),
+                detail: String::new(),
+                shortcut: self.keymap.label("sidebar.toggle"),
+                icon: Icon::Sidebar,
+                current: false,
+            });
+        }
         let wb = copy::workbench_ux::workbench_ux_for(self.workspace.locale());
         entries.push(Entry {
             command: Command::ToggleBottomDrawer,

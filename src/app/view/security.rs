@@ -1525,12 +1525,9 @@ impl ShelluneView {
     /// Whether the Home vault area is wide enough for the two-column master-detail split.
     fn home_vault_wide_split(&self) -> bool {
         let metrics = self.metrics();
-        let sidebar_room = if self.home_sidebar_folded() {
-            super::home::SIDEBAR_FOLDED_WIDTH
-        } else {
-            super::home::SIDEBAR_WIDTH
-        };
-        (self.viewport_width - metrics.scale(sidebar_room + spacing::TIGHT))
+        (self.viewport_width
+            - self.workbench_left_inline_width()
+            - metrics.space(super::SESSION_SHEET_GUTTER))
             >= metrics.scale(VAULT_SPLIT_MIN_WIDTH)
     }
 

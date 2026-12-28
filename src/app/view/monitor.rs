@@ -2058,8 +2058,8 @@ impl ShelluneView {
     fn monitor_surface_width(&self, metrics: Metrics) -> Pixels {
         if self.workspace.destination() == Destination::Monitor {
             self.viewport_width
-                - metrics.scale(components::ACTIVITY_RAIL_WIDTH)
-                - metrics.scale(super::SESSION_SHEET_GUTTER) * 2.0
+                - self.workbench_left_inline_width()
+                - metrics.space(super::SESSION_SHEET_GUTTER)
         } else {
             self.right_dock_tool_width(DockTool::Monitor)
         }
@@ -2270,7 +2270,6 @@ impl ShelluneView {
             .debug_selector(|| "monitor.fullscreen".to_owned())
             .child(super::workspace_inset_sheet(
                 surface,
-                true,
                 Some("monitor.fullscreen.sheet"),
                 metrics,
             ))

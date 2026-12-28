@@ -3884,8 +3884,6 @@ pub struct UxStrings {
     pub home_layout_list: &'static str,
     /// The home page's menu of local terminals
     pub home_local_button: &'static str,
-    /// Heading of the serial connections in that menu
-    pub home_serial_section: &'static str,
     /// Menu entry: a new serial connection
     pub home_serial_new: &'static str,
     /// The sidebar entry of the favourite records
@@ -4680,7 +4678,6 @@ impl UxStrings {
             self.home_layout_grid,
             self.home_layout_list,
             self.home_local_button,
-            self.home_serial_section,
             self.home_serial_new,
             self.home_favorites_section,
             self.home_card_more,
@@ -5353,7 +5350,6 @@ included",
     home_layout_grid: "Show as cards",
     home_layout_list: "Show as list",
     home_local_button: "Local terminal",
-    home_serial_section: "Serial",
     home_serial_new: "New serial connection",
     home_favorites_section: "Favorites",
     home_card_more: "More actions",
@@ -6021,7 +6017,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     home_layout_grid: "卡片视图",
     home_layout_list: "列表视图",
     home_local_button: "本地终端",
-    home_serial_section: "串口",
     home_serial_new: "新建串口连接",
     home_favorites_section: "收藏",
     home_card_more: "更多操作",
@@ -10393,14 +10388,10 @@ ai_strings! {
     sidebar_toggle: "Toggle conversation sidebar", "展开/收起对话侧栏";
     /// Global thread search placeholder (R4)
     sidebar_search_placeholder: "Search all conversations…", "全局搜索对话标题与内容…";
-    /// Scope filter: all
-    scope_all: "All", "全部";
     /// Scope filter: global
     scope_global: "Global", "全局";
     /// Scope filter: hosts
     scope_hosts: "Hosts", "主机";
-    /// Scope filter: sessions
-    scope_sessions: "Sessions", "临时会话";
     /// Scope badge for global threads
     scope_badge_global: "Global", "全局";
     /// Scope badge for local session threads
@@ -10435,14 +10426,10 @@ ai_strings! {
     model_default_badge: "Default", "默认";
     /// Prominent sidebar primary/tonal action to start a new AI conversation
     new_conversation: "New conversation", "新建对话";
-    /// Tooltip when collapsing the open AI conversation sidebar
-    sidebar_collapse: "Collapse sidebar", "收起侧栏";
     /// Tooltip when expanding the collapsed AI conversation sidebar
     sidebar_expand: "Show conversations", "展开对话列表";
     /// Compact search placeholder inside the AI conversation sidebar
     sidebar_search_short: "Search conversations…", "搜索对话…";
-    /// Compact segmented scope label for temporary/session AI threads
-    scope_sessions_short: "Temp", "临时";
     /// Tooltip hint on the fullscreen conversation title indicating double-click rename
     rename_thread_hint: "Double-click to rename", "双击重命名对话";
 }
@@ -10809,15 +10796,10 @@ mcp_strings! {
     /// Approval banner dynamic keyboard hint with configured keybinding
     approval_keyboard_hint_key: "Press {key} to focus Reject here, and again to return.",
         "按 {key} 将键盘移到此处的“拒绝”，再按返回。";
-    /// Ambient topbar pill label while running
-    topbar_status_running: "MCP", "MCP 运行中";
     /// Ambient topbar pill label when errored
     topbar_status_error: "MCP error", "MCP 异常";
     /// Ambient topbar pill label when approvals are pending
     topbar_status_pending: "MCP ({count})", "MCP 待审批 ({count})";
-    /// Topbar pill tooltip while running
-    topbar_tooltip_running: "Local MCP Server is running · click for quick actions",
-        "本地 MCP Server 运行中 · 点击查看快捷操作";
     /// Topbar pill tooltip on error
     topbar_tooltip_error: "Local MCP Server reported an error · click to inspect",
         "本地 MCP Server 出现异常 · 点击查看详情";

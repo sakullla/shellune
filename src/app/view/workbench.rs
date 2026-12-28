@@ -13,13 +13,13 @@ use super::{SessionSidePanel, ShelluneView};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
 use crate::app::copy::workbench_ux::workbench_ux_for;
-use crate::app::hosts::{QuickTarget, parse_quick_target};
+use crate::app::hosts::{HomeSection, QuickTarget, parse_quick_target};
 use crate::app::icons::{self, Icon};
 use crate::app::nav::Destination;
 use crate::app::terminal::SHELL_BAR_HEIGHT;
 use crate::app::theme::{self, Elevated as _, Tone, palette, spacing};
 use crate::app::workbench::{
-    BottomDrawerTab, DockTool, RightDockLayout, RightDockState, WorkbenchLeftMode,
+    BottomDrawerTab, DockTool, RightDockLayout, RightDockState, SidebarPlace, WorkbenchLeftMode,
     WorkbenchLeftState, WorkbenchRegion, step_workbench_region,
 };
 
@@ -66,7 +66,6 @@ enum QuickTreeRow {
         group_index: usize,
         key: String,
         label: String,
-        count: usize,
         collapsed: bool,
         nav_index: usize,
     },
@@ -111,127 +110,283 @@ impl ShelluneView {
     // Unified Left Workbench Sidebar (R2)
     // -----------------------------------------------------------------------
 
-    /// Whether the current destination is a full-screen tool workspace (AI, Notes, Monitor, Batch, Logs).
-    pub(super) fn is_fullscreen_tool_destination(&self) -> bool {
-        matches!(
-            self.workspace.destination(),
-            Destination::Ai
-                | Destination::Notes
-                | Destination::Monitor
-                | Destination::Batch
-                | Destination::Logs
-        )
+    /// Whether the page on screen has categories for the sidebar to list. Monitor, batch
+    /// tasks and session logs have none, and neither has a notes page without a note.
+    pub(super) fn workbench_left_has_categories(&self) -> bool {
+        match self.workspace.destination() {
+            Destination::Monitor | Destination::Batch | Destination::Logs => false,
+            Destination::Notes => !self.notes.notes().is_empty(),
+            _ => true,
+        }
     }
 
-    /// Resolves the active inline display mode of the unified left workbench sidebar (R2).
+    /// What the page on screen allows the sidebar to be.
+    fn workbench_left_place(&self) -> SidebarPlace {
+        let destination = self.workspace.destination();
+        SidebarPlace {
+            chrome_hidden: self.focus_mode || self.desktop_fullscreen.is_some(),
+            terminal: self.shows_terminal(destination),
+            categories: self.workbench_left_has_categories(),
+            narrow: WorkbenchLeftState::is_narrow(self.viewport_width, self.metrics())
+                // The notes page needs its list and the document beside the sidebar.
+                || (destination == Destination::Notes && !self.notes_fit_beside_sidebar()),
+        }
+    }
+
+    /// Resolves the active inline display mode of the unified left workbench sidebar (R1).
     pub(super) fn workbench_left_effective_mode(&self) -> WorkbenchLeftMode {
-        let dest = self.workspace.destination();
-        let is_terminal = self.shows_terminal(dest);
-        self.workbench_left.effective_inline_mode(
-            self.viewport_width,
-            self.metrics(),
-            is_terminal,
-            self.is_fullscreen_tool_destination(),
-            self.focus_mode,
-            self.desktop_fullscreen.is_some(),
-        )
+        self.workbench_left
+            .effective_inline_mode(self.workbench_left_place())
     }
 
     /// Whether the unified left sidebar is currently drawn as a narrow-window overlay drawer.
     pub(super) fn workbench_left_overlay_drawn(&self) -> bool {
-        self.workbench_left.overlay_drawn(
-            self.viewport_width,
-            self.metrics(),
-            self.is_fullscreen_tool_destination(),
-            self.focus_mode,
-            self.desktop_fullscreen.is_some(),
-        )
+        self.workbench_left
+            .overlay_drawn(self.workbench_left_place())
     }
 
-    /// Horizontal logical width currently consumed inline by the unified left sidebar.
+    /// Whether the full column is on screen, beside the page or over it.
+    pub(super) fn workbench_left_expanded_drawn(&self) -> bool {
+        self.workbench_left_effective_mode() == WorkbenchLeftMode::Expanded
+            || self.workbench_left_overlay_drawn()
+    }
+
+    /// Horizontal logical width currently consumed inline by the unified left sidebar: the
+    /// one source every page lays itself out from.
     pub(super) fn workbench_left_inline_width(&self) -> Pixels {
         let mode = self.workbench_left_effective_mode();
         self.metrics()
             .scale(WorkbenchLeftState::width_for_mode(mode))
     }
 
-    /// Toggles the unified left workbench sidebar (`Ctrl/Cmd+B` or topbar button, R2).
+    /// Toggles the unified left workbench sidebar (`Ctrl/Cmd+B` or its buttons, R1).
     pub(super) fn toggle_workbench_left(&mut self, cx: &mut Context<Self>) {
-        if self.focus_mode || self.desktop_fullscreen.is_some() {
+        let place = self.workbench_left_place();
+        if place.chrome_hidden || !place.categories {
             return;
         }
-        let dest = self.workspace.destination();
-        let is_terminal = self.shows_terminal(dest);
-        self.workbench_left.toggle(
-            self.viewport_width,
-            self.metrics(),
-            is_terminal,
-            self.is_fullscreen_tool_destination(),
-        );
-        if is_terminal {
-            let quick_tree_open = self.workbench_left_effective_mode()
-                == WorkbenchLeftMode::Expanded
-                || self.workbench_left_overlay_drawn();
-            if quick_tree_open {
-                self.focus_quick_hosts_pending = true;
-                self.workbench_quick_selected = 0;
-            } else {
-                self.focus_quick_hosts_pending = false;
-                self.pane_focus_pending = self.active;
-            }
-        }
-        self.sync_left_sidebar_prefs();
-        self.persist_preferences();
-        cx.notify();
+        self.workbench_left.toggle(place);
+        self.workbench_left_follow_toggle(place, cx);
     }
 
-    /// Gives the keyboard back to what had it before the quick hosts took it, or to the
-    /// terminal when that is no longer on screen.
-    pub(super) fn leave_quick_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self
-            .quick_hosts_return
-            .take()
-            .and_then(|handle| handle.upgrade());
-        if !self.shows_terminal(self.workspace.destination()) {
-            return;
-        }
-        match before.filter(|handle| self.root_focus.contains(handle, window)) {
-            Some(handle) => {
-                self.pane_focus_pending = None;
-                window.focus(&handle);
-            }
-            None => self.pane_focus_pending = self.active,
-        }
-        cx.notify();
-    }
-
-    /// Explicitly sets the unified left workbench sidebar mode (`Expanded` / `Rail` / `Hidden`).
+    /// Explicitly expands or folds the unified left workbench sidebar. In a window without
+    /// room for the column, expanding it opens the overlay and leaves the saved mode alone.
     pub(super) fn set_workbench_left_mode(
         &mut self,
         mode: WorkbenchLeftMode,
         cx: &mut Context<Self>,
     ) {
-        self.workbench_left.set_mode(mode);
-        if mode == WorkbenchLeftMode::Expanded
-            && !self.focus_mode
-            && self.desktop_fullscreen.is_none()
-            && !self.is_fullscreen_tool_destination()
-        {
-            if self.shows_terminal(self.workspace.destination()) {
-                if WorkbenchLeftState::is_narrow(self.viewport_width, self.metrics()) {
-                    self.workbench_left.overlay_open = true;
-                } else {
-                    self.workbench_left.terminal_open = true;
-                }
-                self.focus_quick_hosts_pending = true;
-                self.workbench_quick_selected = 0;
-            } else if WorkbenchLeftState::is_narrow(self.viewport_width, self.metrics()) {
+        let place = self.workbench_left_place();
+        if mode != WorkbenchLeftMode::Expanded {
+            self.workbench_left.set_mode(mode);
+        } else if !place.chrome_hidden && place.categories {
+            if place.narrow {
                 self.workbench_left.overlay_open = true;
+            } else if place.terminal {
+                self.workbench_left.terminal_open = true;
+            } else {
+                self.workbench_left.set_mode(mode);
             }
+        }
+        self.workbench_left_follow_toggle(place, cx);
+    }
+
+    /// The keyboard goes into a sidebar that covers the page or belongs to the terminal,
+    /// and back when it closes. A column beside a page leaves it where it was.
+    fn workbench_left_follow_toggle(&mut self, place: SidebarPlace, cx: &mut Context<Self>) {
+        self.left_overlay_page = self.workspace.destination();
+        let open = self.workbench_left_expanded_drawn();
+        self.focus_left_sidebar_pending = open && (place.terminal || place.narrow);
+        self.leave_left_sidebar_pending = !open && (place.terminal || place.narrow);
+        if place.terminal && open {
+            self.workbench_quick_selected = 0;
         }
         self.sync_left_sidebar_prefs();
         self.persist_preferences();
         cx.notify();
+    }
+
+    /// Settles what the last toggle asked of the keyboard, once a window is at hand.
+    pub(super) fn settle_left_sidebar_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A window that grew or another page leaves no overlay behind, neither on screen nor
+        // to swallow a later Escape.
+        if self.workbench_left.overlay_open
+            && (!self.workbench_left_overlay_drawn()
+                || self.left_overlay_page != self.workspace.destination())
+        {
+            self.workbench_left.close_overlay();
+        }
+        if std::mem::take(&mut self.leave_left_sidebar_pending) {
+            let elsewhere = window.focused(cx).is_some_and(|focused| {
+                !self.is_page_focus(&focused)
+                    && !self.workbench_left_focus.contains(&focused, window)
+            });
+            if elsewhere {
+                self.left_sidebar_return = None;
+            } else {
+                self.leave_left_sidebar(window, cx);
+            }
+        }
+        if !std::mem::take(&mut self.focus_left_sidebar_pending)
+            || self.palette.is_some()
+            || self.has_blocking_modal(cx)
+            || !self.workbench_left_expanded_drawn()
+        {
+            return;
+        }
+        if self.workbench_left_focus.is_focused(window) {
+            // The column was drawn in the last frame, so its first filter can be stepped to.
+            self.step_left_sidebar_focus(false, window);
+            return;
+        }
+        if self.workbench_left_focus.contains_focused(window, cx) {
+            return;
+        }
+        // Pressing the switch leaves the bare window focused; what had the keyboard before
+        // it is the content noted last.
+        self.left_sidebar_return = window
+            .focused(cx)
+            .filter(|focused| !self.is_page_focus(focused))
+            .map(|focused| focused.downgrade())
+            .or_else(|| self.focus_return.clone());
+        let destination = self.workspace.destination();
+        if self.shows_terminal(destination) {
+            let handle = self.workbench_quick_search.read(cx).focus_handle().clone();
+            window.focus(&handle);
+        } else if self.home_is_shown() {
+            // The place shown, or the group: the arrows go on from there.
+            let place = match self.hosts.section() {
+                HomeSection::All => Some(0),
+                HomeSection::Favorites => Some(1),
+                HomeSection::Recent => Some(2),
+                HomeSection::Vault => Some(3),
+                HomeSection::Group(_) => None,
+            };
+            match place {
+                Some(slot) => window.focus(&self.sidebar_place_focus[slot].clone()),
+                None => {
+                    self.focus_sidebar_groups(window, cx);
+                }
+            }
+            self.sidebar_keyboard_focus = !self.pointer_input;
+        } else {
+            match destination {
+                // The settings page walks its own categories with the arrows.
+                Destination::Settings => {
+                    if !self.pointer_input {
+                        self.settings_nav.start_nav_focus();
+                    }
+                    window.focus(&self.destination_focus(destination).clone());
+                }
+                Destination::Ai => {
+                    let field = self.history_search_field(cx);
+                    window.focus(field.read(cx).focus_handle());
+                }
+                _ => {
+                    window.focus(&self.workbench_left_focus);
+                    self.focus_left_sidebar_pending = true;
+                    let view = cx.entity_id();
+                    cx.defer(move |cx| cx.notify(view));
+                }
+            }
+        }
+    }
+
+    /// Closes the overlay sidebar and gives the keyboard back, and says whether it was open.
+    pub(super) fn close_left_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.workbench_left.close_overlay() {
+            return false;
+        }
+        self.leave_left_sidebar(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Gives the keyboard back to what had it before the sidebar took it, or to the page
+    /// or terminal when that is no longer on screen.
+    pub(super) fn leave_left_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_left_sidebar_pending = false;
+        self.settings_nav.clear_nav_focus();
+        let before = self
+            .left_sidebar_return
+            .take()
+            .and_then(|handle| handle.upgrade())
+            .filter(|handle| {
+                self.root_focus.contains(handle, window)
+                    && !self.workbench_left_focus.contains(handle, window)
+            });
+        let destination = self.workspace.destination();
+        if let Some(handle) = before {
+            self.pane_focus_pending = None;
+            window.focus(&handle);
+        } else if self.shows_terminal(destination) {
+            self.pane_focus_pending = self.active;
+        } else if destination == Destination::Notes {
+            self.notes_take_keyboard();
+        } else {
+            window.focus(&self.destination_focus(destination).clone());
+        }
+        cx.notify();
+    }
+
+    /// Tab stays inside a sidebar that covers the page, and the arrows walk the filters of
+    /// the notes page as they do its list. Says whether the key was the sidebar's.
+    pub(super) fn left_overlay_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control
+            || modifiers.alt
+            || modifiers.platform
+            || self.palette.is_some()
+            || self.open_picker.is_some()
+            || !self.workbench_left_overlay_drawn()
+            || self.has_blocking_modal(cx)
+            || !self.workbench_left_focus.contains_focused(window, cx)
+        {
+            return false;
+        }
+        let notes = self.workspace.destination() == Destination::Notes;
+        let backwards = match event.keystroke.key.as_str() {
+            "tab" => modifiers.shift,
+            "up" if notes => true,
+            "down" if notes => false,
+            _ => return false,
+        };
+        self.sidebar_keyboard_focus = true;
+        self.step_left_sidebar_focus(backwards, window);
+        cx.notify();
+        true
+    }
+
+    /// Moves the keyboard to the next control of the sidebar and scrolls the filters of the
+    /// notes page to it.
+    fn step_left_sidebar_focus(&mut self, backwards: bool, window: &mut Window) {
+        let bounds = window.cycle_focus_within(&self.workbench_left_focus, backwards);
+        if self.workspace.destination() != Destination::Notes {
+            return;
+        }
+        let Some(bounds) = bounds else { return };
+        let scroll = &self.notes_panel.nav_scroll;
+        let view = scroll.bounds();
+        let mut offset = scroll.offset();
+        if bounds.top() < view.top() {
+            offset.y = (offset.y + view.top() - bounds.top()).min(px(0.0));
+        } else if bounds.bottom() > view.bottom() {
+            offset.y -= bounds.bottom() - view.bottom();
+        }
+        scroll.set_offset(offset);
     }
 
     /// Keeps legacy `home_sidebar_fold` and `workbench_left_mode_pref` synchronized with
@@ -249,20 +404,17 @@ impl ShelluneView {
         }
     }
 
-    /// Renders the unified collapsible left workbench sidebar inline (R2).
-    ///
-    /// Eliminates double-sidebar stacking on Home and Settings by combining primary
-    /// navigation with the page's contextual tree (Home sections/groups, Settings
-    /// categories, or Terminal Quick Host Tree) inside one sidebar container.
+    /// Renders the unified collapsible left workbench sidebar inline (R1): the one column on
+    /// the left of every page.
     pub(super) fn workbench_left_sidebar(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.workbench_left_overlay_drawn() {
-            // While the narrow floating overlay drawer is open over Home/Settings,
-            // keep the inline rail width reserved as a passive spacer so the underlying
-            // page does not shift and no duplicate `nav.*`/`home.local` selectors or
+            // While the narrow floating overlay drawer is open over a page, keep the
+            // inline rail width reserved as a passive spacer so the underlying
+            // page does not shift and no duplicate `nav.*` selectors or
             // `sidebar_place_focus` handles are mounted underneath.
             let width = self.workbench_left_inline_width();
             return (width > px(0.0)).then(|| {
@@ -300,7 +452,7 @@ impl ShelluneView {
 
     /// Renders the narrow-window floating overlay drawer for the unified left sidebar (R2).
     pub(super) fn workbench_left_overlay(
-        &self,
+        &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
@@ -316,7 +468,11 @@ impl ShelluneView {
         Some(
             div()
                 .absolute()
-                .inset_0()
+                // Under the title bar, which holds the system's window buttons on macOS.
+                .top(self.metrics().header_height())
+                .left_0()
+                .right_0()
+                .bottom_0()
                 .debug_selector(|| "workbench.sidebar.overlay".to_owned())
                 .flex()
                 .flex_row()
@@ -329,22 +485,22 @@ impl ShelluneView {
                         })
                         .child(panel),
                 )
+                .occlude()
                 .child(div().flex_1().h_full().bg(theme::scrim()).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
-                        if this.workbench_left.close_overlay() {
-                            this.leave_quick_hosts(window, cx);
-                            cx.notify();
-                        }
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.close_left_overlay(window, cx);
                     }),
                 )),
         )
     }
 
-    /// Compact 48px icon rail mode of the unified left workbench sidebar (R2).
+    /// The folded sidebar: one column of icons.
     fn workbench_left_rail(&self, cx: &mut Context<Self>) -> Div {
         let on_home = self.home_is_shown();
-        let rail = self.activity_rail(false, cx);
+        let rail = self.activity_rail(cx);
         div()
             .flex()
             .flex_col()
@@ -360,29 +516,34 @@ impl ShelluneView {
             .child(rail)
     }
 
-    /// Place the current page's detail column next to the shared workspace rail.
-    fn workbench_left_expanded(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// The full sidebar: the pages in a row, the current page's categories under them in the
+    /// part that scrolls, and the vault, the settings and the fold at the foot. The row and
+    /// the foot keep their height whatever the categories take.
+    fn workbench_left_expanded(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let metrics = self.metrics();
         let dest = self.workspace.destination();
         let on_home = self.home_is_shown();
-        let on_settings = dest == Destination::Settings;
         let width = metrics.scale(WorkbenchLeftState::EXPANDED_WIDTH);
 
         let body: AnyElement = if on_home {
-            let list = self
-                .hosts
-                .list(&self.book, &self.groups, &|id| self.record_is_open(id));
-            self.home_sidebar_body(&list, window, cx).into_any_element()
-        } else if on_settings {
-            self.settings_navigation(self.settings_active_category(), cx)
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .px(metrics.space(spacing::TIGHT))
-                .py(metrics.space(spacing::TIGHT))
-                .into_any_element()
+            self.home_sidebar_body(window, cx).into_any_element()
         } else {
-            self.workbench_quick_host_tree(cx).into_any_element()
+            match dest {
+                Destination::Settings => self
+                    .settings_navigation(self.settings_active_category(), cx)
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .px(metrics.space(spacing::TIGHT))
+                    .into_any_element(),
+                Destination::Ai => self.ai_sidebar_body(cx).into_any_element(),
+                Destination::Notes => self.notes_sidebar_body(cx).into_any_element(),
+                _ => self.workbench_quick_host_tree(cx).into_any_element(),
+            }
         };
 
         div()
@@ -396,6 +557,7 @@ impl ShelluneView {
             })
             .track_focus(&self.workbench_left_focus)
             .flex()
+            .flex_col()
             .flex_none()
             .w(width)
             .h_full()
@@ -406,9 +568,10 @@ impl ShelluneView {
                 theme::swatch(palette::BORDER),
                 SIDEBAR_BORDER_ALPHA,
             ))
-            .child(self.activity_rail(true, cx))
+            .child(self.sidebar_page_row(cx))
             .child(
                 div()
+                    .debug_selector(|| "workbench.sidebar.categories".to_owned())
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -417,6 +580,7 @@ impl ShelluneView {
                     .overflow_hidden()
                     .child(body),
             )
+            .child(self.sidebar_foot(cx))
     }
 
     /// Quick Host Tree rendered inside the unified left sidebar while in terminal views (R2, R3).
@@ -652,7 +816,6 @@ impl ShelluneView {
                         group_index,
                         key,
                         label: group_label.to_owned(),
-                        count: records.len(),
                         collapsed: is_collapsed,
                         nav_index,
                     });
@@ -669,7 +832,6 @@ impl ShelluneView {
                         group_index,
                         key,
                         label: wb.sidebar_ungrouped_group.to_owned(),
-                        count: records.len(),
                         collapsed: is_collapsed,
                         nav_index,
                     });
@@ -851,10 +1013,8 @@ impl ShelluneView {
                         cx.stop_propagation();
                     }
                     "escape" if this.workbench_quick_search.read(cx).text().is_empty() => {
-                        if this.workbench_left.close_overlay() {
-                            this.pane_focus_pending = this.active;
+                        if this.close_left_overlay(window, cx) {
                             cx.stop_propagation();
-                            cx.notify();
                         } else if this.shows_terminal(this.workspace.destination())
                             && this.workbench_left_effective_mode() == WorkbenchLeftMode::Expanded
                         {
@@ -1991,8 +2151,7 @@ impl ShelluneView {
     /// Topbar button for toggling the unified left workbench sidebar in terminal views (R2).
     pub(super) fn workbench_sidebar_topbar_button(&self, cx: &mut Context<Self>) -> Div {
         let wb = workbench_ux_for(self.workspace.locale());
-        let active = self.workbench_left_effective_mode() == WorkbenchLeftMode::Expanded
-            || self.workbench_left_overlay_drawn();
+        let active = self.workbench_left_expanded_drawn();
         let tip = match self.keymap.label("sidebar.toggle") {
             Some(shortcut) => format!("{} ({shortcut})", wb.sidebar_toggle_tooltip),
             None => wb.sidebar_toggle_tooltip.to_owned(),
@@ -2019,9 +2178,7 @@ impl ShelluneView {
             return Vec::new();
         }
         let mut regions = Vec::with_capacity(5);
-        if self.workbench_left_effective_mode() == WorkbenchLeftMode::Expanded
-            || self.workbench_left_overlay_drawn()
-        {
+        if self.workbench_left_expanded_drawn() {
             regions.push(WorkbenchRegion::LeftSidebar);
         }
         let dock_layout = self.right_dock_layout();
@@ -2266,7 +2423,7 @@ impl ShelluneView {
             self.sync_session_side_panel_from_dock();
         }
         self.pane_focus_pending = None;
-        self.focus_quick_hosts_pending = false;
+        self.focus_left_sidebar_pending = false;
         self.focus_ai_prompt_pending = false;
         self.notes_panel.list_focus_pending = false;
         let handle = self.workbench_region_focus_target(target_region, cx);
@@ -2345,6 +2502,7 @@ fn quick_tree_row_element(
                 .flex_none()
                 .items_center()
                 .justify_between()
+                .w_full()
                 .h(row_height)
                 .gap(metrics.space(spacing::HAIRLINE))
                 .px(metrics.space(spacing::TIGHT))
@@ -2455,7 +2613,6 @@ fn quick_tree_row_element(
             group_index,
             key,
             label,
-            count,
             collapsed,
             nav_index,
         } => {
@@ -2477,6 +2634,7 @@ fn quick_tree_row_element(
                 .flex_none()
                 .items_center()
                 .justify_between()
+                .w_full()
                 .h(row_height)
                 .gap(metrics.space(spacing::HAIRLINE))
                 .px(metrics.space(spacing::TIGHT))
@@ -2518,13 +2676,6 @@ fn quick_tree_row_element(
                                 .child(SharedString::from(label.clone())),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(SharedString::from(count.to_string())),
-                )
                 .into_any_element()
         }
         QuickTreeRow::Shell {
@@ -2544,6 +2695,7 @@ fn quick_tree_row_element(
                 .flex_none()
                 .items_center()
                 .justify_between()
+                .w_full()
                 .h(row_height)
                 .gap(metrics.space(spacing::HAIRLINE))
                 .px(metrics.space(spacing::TIGHT))
@@ -2647,6 +2799,7 @@ fn quick_tree_row_element(
                 .flex_none()
                 .items_center()
                 .justify_between()
+                .w_full()
                 .h(row_height)
                 .gap(metrics.space(spacing::HAIRLINE))
                 .px(metrics.space(spacing::TIGHT))

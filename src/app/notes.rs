@@ -1165,14 +1165,6 @@ pub enum NotesCaptureState {
     SideLongEdit,
 }
 
-/// Keyboard boundaries for the filter drawer covering a compact workspace.
-pub struct NotesFilterDrawer {
-    /// Initial focus and reverse traversal boundary in the drawer.
-    pub first: FocusHandle,
-    /// Last stop before Tab wraps to the first filter.
-    pub done: FocusHandle,
-}
-
 /// Interactive UI state for both the full-screen Notes workspace and session side panel.
 pub struct NotesPanelState {
     /// Search input field (lazily created with GPUI context).
@@ -1187,8 +1179,6 @@ pub struct NotesPanelState {
     pub scope_filter: NotesFilter,
     /// Device-local sort order (pinned notes always come first).
     pub sort: NotesSort,
-    /// Present while the navigation rail is open over a narrow workspace.
-    pub nav_drawer: Option<NotesFilterDrawer>,
     /// Whether the Hosts section in the left navigation rail is expanded.
     pub nav_hosts_expanded: bool,
     /// Whether the Groups section in the left navigation rail is expanded.
@@ -1267,7 +1257,6 @@ impl Default for NotesPanelState {
             extra_tag_filters: Vec::new(),
             scope_filter: NotesFilter::default(),
             sort: NotesSort::default(),
-            nav_drawer: None,
             nav_hosts_expanded: true,
             nav_groups_expanded: true,
             focus_reading: false,
@@ -1460,7 +1449,6 @@ impl NotesPanelState {
         self.on_note_switched();
         self.list_focus_pending = false;
         self.templates_open = false;
-        self.nav_drawer = None;
         self.bulk_select_mode = false;
         self.bulk_selected.clear();
     }

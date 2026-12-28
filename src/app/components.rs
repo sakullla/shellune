@@ -1264,14 +1264,14 @@ const NARROW_LAYOUT_WIDTH: f32 = 720.0;
 
 /// Inner width of a settings row in a narrow window at this zoom.
 ///
-/// The window reserves the left activity rail (`ACTIVITY_RAIL_WIDTH`), the page keeps
+/// The window reserves the left activity rail (`WorkbenchLeftState::RAIL_WIDTH`), the page keeps
 /// `scale(32)` on each side and the row keeps `scale(16)`. A control floor wider than
 /// what remains cannot sit inside the card. The width is a layout cap, not a window
 /// minimum: the product is validated at the default size, and nothing wider than this
 /// is reserved so a narrowed window still fits its rows.
 pub(crate) fn settings_row_content_cap(metrics: Metrics) -> Pixels {
     let window = px(NARROW_LAYOUT_WIDTH);
-    let rail = metrics.scale(ACTIVITY_RAIL_WIDTH);
+    let rail = metrics.scale(crate::app::workbench::WorkbenchLeftState::RAIL_WIDTH);
     let page_pad = metrics.space(spacing::LOOSE + 8.0) * 2.0;
     let row_pad = metrics.space(spacing::BASE) * 2.0;
     window - rail - page_pad - row_pad
@@ -3808,36 +3808,22 @@ pub fn leading_icon(icon: Icon, tone: Tone, metrics: Metrics) -> Div {
         .child(icons::icon(icon, metrics.icon_size(), tone.text()))
 }
 
-/// One entry of a sidebar: an icon, a label, an optional count, and the chosen state
-/// (ADR-2).
+/// One entry of a sidebar: an icon, a label and the chosen state (ADR-2).
 ///
 /// The chosen entry takes the selected fill, the accent bar and the primary ink; the
-/// others are secondary until pointed at. The count is quiet and right-aligned, and the label gives
-/// way to it with an ellipsis.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+/// others are secondary until pointed at. Nothing is counted here: an entry that needs
+/// attention says so with [`sidebar_item_status`].
 pub fn sidebar_item(
     icon: Icon,
     label: impl Into<SharedString>,
-    count: Option<usize>,
     selected: bool,
     metrics: Metrics,
 ) -> Div {
-    sidebar_item_in(icon, label, count, selected, None, metrics)
+    sidebar_item_with(icon, line_text(label), selected, metrics)
 }
 
-/// The ink of what trails a sidebar entry's label: its count or its status word.
-///
-/// On the chosen entry it is the primary ink. The secondary one would read worse there
-/// than the accent pair it replaced in Tokyo Night and Catppuccin Latte.
-fn sidebar_trailing_ink(selected: bool) -> Token {
-    if selected {
-        palette::TEXT_PRIMARY
-    } else {
-        palette::TEXT_MUTED
-    }
-}
-
-/// A sidebar entry with a short trailing status word (such as "Locked") instead of a numeric count.
+/// A sidebar entry with what needs attention after its label: a word such as "Locked", or
+/// how many notes lost their host.
 pub fn sidebar_item_status(
     icon: Icon,
     label: impl Into<SharedString>,
@@ -3845,41 +3831,25 @@ pub fn sidebar_item_status(
     selected: bool,
     metrics: Metrics,
 ) -> Div {
-    sidebar_item_in(icon, label, None, selected, None, metrics).child(
+    // On the chosen entry it is the primary ink. The secondary one would read worse there
+    // than the accent pair it replaced in Tokyo Night and Catppuccin Latte.
+    let ink = if selected {
+        palette::TEXT_PRIMARY
+    } else {
+        palette::TEXT_MUTED
+    };
+    sidebar_item(icon, label, selected, metrics).child(
         div()
             .flex_none()
             .text_size(metrics.caption_size())
-            .text_color(theme::swatch(sidebar_trailing_ink(selected)))
+            .text_color(theme::swatch(ink))
             .child(line_text(status)),
     )
 }
 
-/// A sidebar entry whose count gives way while the named group is pointed at.
-///
-/// A row with an action of its own (a group's "more") floats that action over the
-/// count instead of reserving a column for it, so every count in the sidebar stays on
-/// one edge whether or not its row has an action.
-pub fn sidebar_item_in(
-    icon: Icon,
-    label: impl Into<SharedString>,
-    count: Option<usize>,
-    selected: bool,
-    yields_to: Option<&'static str>,
-    metrics: Metrics,
-) -> Div {
-    sidebar_item_with(icon, line_text(label), count, selected, yields_to, metrics)
-}
-
-/// [`sidebar_item_in`] with words the caller has shaped, such as a label whose search
+/// [`sidebar_item`] with words the caller has shaped, such as a label whose search
 /// matches are marked ([`highlighted_text`]).
-pub fn sidebar_item_with(
-    icon: Icon,
-    words: StyledText,
-    count: Option<usize>,
-    selected: bool,
-    yields_to: Option<&'static str>,
-    metrics: Metrics,
-) -> Div {
+pub fn sidebar_item_with(icon: Icon, words: StyledText, selected: bool, metrics: Metrics) -> Div {
     let hover_ink = theme::swatch(palette::TEXT_PRIMARY);
     let icon_ink = if selected {
         hover_ink
@@ -3905,23 +3875,13 @@ pub fn sidebar_item_with(
             }),
         )
         .child(div().flex_1().min_w_0().truncate().child(words))
-        .children(count.map(|count| {
-            div()
-                .flex_none()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(sidebar_trailing_ink(selected)))
-                .when_some(yields_to, |count, group| {
-                    count.group_hover(group, |style| style.invisible())
-                })
-                .child(SharedString::from(count.to_string()))
-        }))
 }
-
-/// The width of the left global activity rail in non-terminal workspaces, before zoom.
-pub const ACTIVITY_RAIL_WIDTH: f32 = 48.0;
 
 /// The edge of one icon target inside the left global activity rail, before zoom.
 pub const RAIL_ITEM_SIZE: f32 = 34.0;
+
+/// The edge of one icon in the page row and the foot of the full sidebar, before zoom.
+pub const SIDEBAR_ROW_ITEM_SIZE: f32 = 32.0;
 
 /// The width of the subtle rule separating primary workspaces from utility entries in the rail.
 pub const RAIL_DIVIDER_WIDTH: f32 = 20.0;
@@ -3929,9 +3889,9 @@ pub const RAIL_DIVIDER_WIDTH: f32 = 20.0;
 /// One icon target inside the left global activity rail (R1).
 ///
 /// Selected entries receive the selected fill and the primary ink; resting entries sit
-/// quietly on the chrome surface and brighten under the pointer. The fill alone also says
-/// "switched on" (a locked vault); the current page adds the bar of its slot. The caller attaches id, selector,
-/// tooltip, badges, and click handler, then wraps it in [`activity_rail_slot`].
+/// quietly on the chrome surface and brighten under the pointer. The fill alone says
+/// the current page and a locked vault. The caller attaches id, selector, tooltip, badges
+/// and click handler, and in the rail wraps it in [`activity_rail_slot`].
 pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div {
     let size = metrics.scale(RAIL_ITEM_SIZE).max(metrics.hit_target());
     let hover_fill = theme::swatch(palette::SURFACE_HOVER);
@@ -3966,7 +3926,7 @@ pub fn activity_rail_button(icon: Icon, selected: bool, metrics: Metrics) -> Div
 }
 
 /// Full-width slot in the left activity rail that centres one [`activity_rail_button`] and
-/// marks its tile with the accent bar of every chosen entry when `active` is true (R1).
+/// marks its tile with the accent bar of a chosen category when `active` is true (R1).
 pub fn activity_rail_slot(active: bool, button: impl IntoElement, metrics: Metrics) -> Div {
     div()
         .relative()

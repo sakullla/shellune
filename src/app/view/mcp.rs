@@ -5041,11 +5041,11 @@ impl ShelluneView {
     // Ambient Topbar Status Indicator & Quick Popover (R7)
     // -----------------------------------------------------------------------
 
-    /// Whether the ambient topbar MCP status indicator should be rendered: ONLY when
-    /// running, reporting an error, or holding pending approvals (hidden when stopped & healthy).
+    /// Whether the topbar MCP status indicator should be rendered: only while it reports an
+    /// error or holds pending approvals. A server that simply runs says nothing here (R5).
     #[must_use]
     pub(super) fn mcp_topbar_visible(&self) -> bool {
-        self.mcp_running() || self.mcp_visible_error().is_some() || self.mcp.has_pending_approvals()
+        self.mcp_visible_error().is_some() || self.mcp.has_pending_approvals()
     }
 
     /// Closes the ambient topbar MCP status popover if open; returns whether it was open.
@@ -5059,7 +5059,7 @@ impl ShelluneView {
     }
 
     /// Compact ambient MCP status indicator in the topbar (`mcp.status_pill`).
-    /// Hidden completely when MCP is stopped and healthy with zero pending approvals (R7).
+    /// Hidden while MCP is healthy with zero pending approvals (R7).
     pub(super) fn mcp_topbar_indicator(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         if !self.mcp_topbar_visible() {
             return None;
@@ -5067,7 +5067,6 @@ impl ShelluneView {
         let strings = copy::mcp_for(self.workspace.locale());
         let metrics = self.metrics();
         let pending = self.mcp.pending_approval_count();
-        let has_error = self.mcp_visible_error().is_some();
 
         let (tone, label, tooltip) = if pending > 0 {
             let count = pending.to_string();
@@ -5076,17 +5075,11 @@ impl ShelluneView {
                 copy::fill(strings.topbar_status_pending, &[("count", &count)]),
                 copy::fill(strings.topbar_tooltip_pending, &[("count", &count)]),
             )
-        } else if has_error {
+        } else {
             (
                 Tone::Danger,
                 strings.topbar_status_error.to_owned(),
                 strings.topbar_tooltip_error.to_owned(),
-            )
-        } else {
-            (
-                Tone::Positive,
-                strings.topbar_status_running.to_owned(),
-                strings.topbar_tooltip_running.to_owned(),
             )
         };
 

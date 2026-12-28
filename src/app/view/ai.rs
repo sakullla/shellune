@@ -80,8 +80,8 @@ use crate::app::ai::{
     AiContextBudget, AiFailureKind, AiHistoryAction, AiHistoryQuestion, AiInspector,
     AiInspectorKind, AiLastRequest, AiModelsFetchState, AiMultiFileApprovalBatch,
     AiMultiFileApprovalItem, AiPendingOperation, AiPendingToolApproval, AiProviderEditor,
-    AiProviderOriginal, AiProviderPreset, AiProviderSaveError, AiScopeFilter, AiStreamState,
-    AiSurfaceMode, AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
+    AiProviderOriginal, AiProviderPreset, AiProviderSaveError, AiStreamState, AiSurfaceMode,
+    AiVaultKeyError, OPENAI_DEFAULT_BASE_URL, ai_approval_requires_explicit_gate,
     ai_context_budget_estimate, ai_error_looks_like_unsupported_tools, ai_tool_is_read_only,
     compact_wire_messages_for_window, default_base_url_for_protocol, estimate_tokens,
     estimate_wire_context_tokens, format_compact_tokens, format_conversation_markdown,
@@ -117,8 +117,8 @@ const AI_COMPOSER_FULL_MIN_HEIGHT: f32 = 56.0;
 /// drawn compact so Send stays in view (R4).
 pub(crate) const AI_COMPOSER_COMPACT_WIDTH: f32 = 340.0;
 const AI_THINKING_MAX_HEIGHT: f32 = 140.0;
-const AI_SIDEBAR_WIDTH: f32 = 252.0;
-const AI_SIDEBAR_BREAKPOINT: f32 = 760.0;
+/// Window width, before zoom, under which the page's sheet takes tighter margins.
+const AI_NARROW_WIDTH: f32 = 760.0;
 const AI_FULLSCREEN_CONTENT_MAX_WIDTH: f32 = 760.0;
 /// Border drawn by the composer and the user message, independent of zoom.
 const AI_FRAME_BORDER: f32 = components::HAIRLINE_WIDTH;
@@ -1152,7 +1152,7 @@ impl ShelluneView {
     }
 
     /// Handles one Escape step inside the AI panel (fullscreen, modal, or side panel)
-    /// in strict priority order: narrow sidebar drawer -> slash menu -> in-chat find
+    /// in strict priority order: slash menu -> in-chat find
     /// -> chip preview -> rename bar -> edit turn (restoring snapshot) -> delete/clear
     /// confirm bars (R2, R4, R10).
     pub(super) fn ai_handle_escape_layer(
@@ -1167,13 +1167,7 @@ impl ShelluneView {
             })
         {
             self.ai_panel.sidebar_cursor = None;
-            self.ai_panel.sidebar_drawer_open = false;
             self.focus_ai_prompt_pending = true;
-            cx.notify();
-            return true;
-        }
-        if self.workspace.destination() == Destination::Ai && self.ai_panel.sidebar_drawer_open {
-            self.ai_panel.sidebar_drawer_open = false;
             cx.notify();
             return true;
         }
@@ -7483,17 +7477,14 @@ impl ShelluneView {
         )
     }
 
-    /// Renders the full-screen Built-in AI workspace (`Destination::Ai`) with a
-    /// collapsible Chrome conversation sidebar (prominent new-chat action, global
-    /// search, segmented scope filter) beside a single `workspace_inset_sheet` chat
-    /// canvas and narrow-viewport overlay drawer fallback (R3, R4).
+    /// Renders the full-screen Built-in AI workspace (`Destination::Ai`): one
+    /// `workspace_inset_sheet` chat canvas. The conversations are in the sidebar (R1).
     pub(super) fn ai_fullscreen_page(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
-        let narrow = window.viewport_size().width < metrics.scale(AI_SIDEBAR_BREAKPOINT);
-        let sidebar_visible = !narrow && self.ai_panel.sidebar_open;
         let mode = AiSurfaceMode::Fullscreen {
-            sidebar_visible,
-            narrow,
+            sidebar_visible: self.workbench_left_effective_mode()
+                == crate::app::workbench::WorkbenchLeftMode::Expanded,
+            narrow: window.viewport_size().width < metrics.scale(AI_NARROW_WIDTH),
         };
         let canvas = div()
             .flex()
@@ -7504,64 +7495,19 @@ impl ShelluneView {
             .min_h_0()
             .overflow_hidden()
             .child(self.ai_panel_body(mode, px(0.0), Some(window), cx));
-        let sheet = super::workspace_inset_sheet(
-            canvas,
-            !sidebar_visible,
-            Some("ai.fullscreen.sheet"),
-            metrics,
-        );
+        let sheet = super::workspace_inset_sheet(canvas, Some("ai.fullscreen.sheet"), metrics);
 
-        let workspace_row = if narrow {
-            let overlay_sidebar = self
-                .ai_panel
-                .sidebar_drawer_open
-                .then(|| self.ai_fullscreen_sidebar(true, cx));
-            div()
-                .relative()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(theme::swatch(palette::CHROME))
-                .child(sheet)
-                .when_some(overlay_sidebar, |row, drawer| {
-                    row.child(
-                        div()
-                            .id("ai.sidebar.drawer.scrim")
-                            .debug_selector(|| "ai.sidebar.drawer.scrim".to_owned())
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .flex()
-                            .bg(theme::scrim())
-                            .child(drawer)
-                            .child(div().flex_1().h_full().on_any_mouse_down(cx.listener(
-                                |this, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.ai_panel.sidebar_drawer_open = false;
-                                    cx.notify();
-                                },
-                            ))),
-                    )
-                })
-        } else {
-            let sidebar = sidebar_visible.then(|| self.ai_fullscreen_sidebar(false, cx));
-            div()
-                .relative()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .bg(theme::swatch(palette::CHROME))
-                .children(sidebar)
-                .child(sheet)
-        };
+        let workspace_row = div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(theme::swatch(palette::CHROME))
+            .child(sheet);
 
         div()
             .flex()
@@ -7581,28 +7527,15 @@ impl ShelluneView {
             .child(workspace_row)
     }
 
-    /// The conversations the list shows for `query` under `scope_filter`, newest
-    /// first: a title or any message containing the query, ASCII case aside.
-    fn ai_sidebar_threads(
-        &self,
-        query: &str,
-        scope_filter: AiScopeFilter,
-    ) -> Vec<&shellune_storage::AiConversation> {
+    /// The conversations the list shows for `query`, newest first: a title, the name of the
+    /// host it belongs to, or any message containing the query, ASCII case aside.
+    fn ai_sidebar_threads(&self, query: &str) -> Vec<&shellune_storage::AiConversation> {
         let mut threads: Vec<&shellune_storage::AiConversation> = self
             .ai_history
             .conversations()
             .iter()
             .filter(|conv| {
                 let scope = conv.effective_scope();
-                let scope_ok = match scope_filter {
-                    AiScopeFilter::All => true,
-                    AiScopeFilter::Global => scope == "global",
-                    AiScopeFilter::Hosts => scope.starts_with("host:"),
-                    AiScopeFilter::Sessions => scope.starts_with("session:"),
-                };
-                if !scope_ok {
-                    return false;
-                }
                 if query.is_empty() {
                     return true;
                 }
@@ -7614,6 +7547,15 @@ impl ShelluneView {
             .collect();
         threads.sort_by_key(|a| std::cmp::Reverse(a.updated_unix));
         threads
+    }
+
+    /// The titles of the conversations the sidebar lists, for tests.
+    #[cfg(test)]
+    pub(crate) fn ai_sidebar_titles_for_test(&self) -> Vec<String> {
+        self.ai_sidebar_threads(&self.ai_panel.sidebar_query)
+            .iter()
+            .filter_map(|thread| thread.display_title().map(|title| title.to_string()))
+            .collect()
     }
 
     /// Human-readable scope label for sidebar rows (resolving host names when saved).
@@ -8933,11 +8875,9 @@ impl ShelluneView {
                 sidebar_visible,
                 narrow,
             } => {
-                let show_expand =
-                    !sidebar_visible && !(narrow && self.ai_panel.sidebar_drawer_open);
-                let expand_button = show_expand.then(|| {
-                    // Pressed, it takes the keyboard from the composer: the narrow drawer
-                    // covers it.
+                let expand_button = (!sidebar_visible).then(|| {
+                    // Pressed, it takes the keyboard from the composer: in a narrow window
+                    // the sidebar covers it.
                     self.monitor_stop(
                         components::icon_only_button(Icon::Sidebar, metrics)
                             .flex_none()
@@ -8945,13 +8885,8 @@ impl ShelluneView {
                     )
                     .debug_selector(|| "ai.fullscreen.sidebar.toggle".to_owned())
                     .tooltip(components::tooltip(strings.sidebar_expand))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        if narrow {
-                            this.ai_panel.sidebar_drawer_open = true;
-                        } else {
-                            this.ai_panel.sidebar_open = true;
-                        }
-                        cx.notify();
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_workbench_left(cx);
                     }))
                 });
 
