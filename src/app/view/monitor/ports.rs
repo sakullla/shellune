@@ -51,7 +51,8 @@ impl ShelluneView {
         if let Some(st) = state
             && st.ports.data().is_some()
         {
-            let mut scopes = monitor_choices(metrics);
+            let mut scopes =
+                monitor_choices(metrics).debug_selector(|| "monitor.ports.scope".to_owned());
             for (scope, name, key) in [
                 (PortScope::All, ux.process_filter_all, "all"),
                 (PortScope::Tcp, "TCP", "tcp"),

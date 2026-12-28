@@ -974,9 +974,6 @@ async fn a_plain_log_keeps_what_the_terminal_showed_and_never_the_unechoed_keys(
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A password a device echoes back is masked in the log; a step whose text never
-/// comes fails at its timeout, says which step and why above the grid, and nothing of
-/// the later steps is sent; a session that ends stops the script (R3).
 /// The page of recorded sessions has the title of every page, names only what is not
 /// whole, and counts only what a search found.
 #[gpui::test]
@@ -1030,6 +1027,9 @@ async fn the_session_logs_name_only_a_recording_that_went_wrong(cx: &mut TestApp
     }
 }
 
+/// A password a device echoes back is masked in the log; a step whose text never
+/// comes fails at its timeout, says which step and why above the grid, and nothing of
+/// the later steps is sent; a session that ends stops the script (R3).
 #[gpui::test]
 async fn a_login_script_masks_an_echoed_password_and_stops_at_a_step_that_never_matches(
     cx: &mut TestAppContext,

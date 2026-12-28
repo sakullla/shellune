@@ -950,4 +950,130 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
         toggle_monitor_from_bar(vcx);
     }
     the_monitor_keeps_the_keyboard_when_the_control_that_had_it_goes(vcx, &view, id);
+    go(vcx);
+    the_filters_stay_in_their_track_above_the_table(vcx, &view, id, "full screen");
+    vcx.simulate_resize(design_window());
+    vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
+    vcx.run_until_parked();
+    redraw(vcx);
+    if !monitor_open(vcx, &view) {
+        toggle_monitor_from_bar(vcx);
+    }
+    the_filters_stay_in_their_track_above_the_table(vcx, &view, id, "docked");
+}
+
+/// No choice of a filter is drawn outside its track or over the table below it, in either
+/// language and at every text size, in the smallest window and in the narrowest panel.
+fn the_filters_stay_in_their_track_above_the_table(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    place: &str,
+) {
+    use shellune_core::monitor::{
+        ContainerEngine, ContainerOverview, ContainerPrivilege, ContainerRuntimeDetails,
+        MonitorModuleStatus, NetworkPortEntry, SocketProtocol,
+    };
+    let docked = place == "docked";
+    for zoom in crate::app::theme::Zoom::ALL {
+        for locale in [Locale::English, Locale::Chinese] {
+            let window = if docked {
+                design_window()
+            } else {
+                size(px(720.0), px(480.0))
+            };
+            vcx.simulate_resize(window);
+            vcx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.workspace_mut_for_test().set_locale(locale);
+                    v.set_zoom_for_test(zoom, cx);
+                    let st = v.monitor_state_mut_for_test(id);
+                    st.apply_processes(vec![process(1, "worker", Some(1.0))]);
+                    st.apply_ports(MonitorModuleStatus::Available(vec![NetworkPortEntry {
+                        protocol: SocketProtocol::Tcp,
+                        local_address: "127.0.0.1".into(),
+                        local_port: 80,
+                        peer_address: None,
+                        peer_port: None,
+                        state: "LISTEN".into(),
+                        pid: Some(7),
+                        process_name: None,
+                    }]));
+                    st.apply_containers_with_runtime((
+                        ContainerOverview {
+                            engine: ContainerEngine::Docker,
+                            privilege: ContainerPrivilege::CurrentUser,
+                            containers: vec![],
+                            images: vec![],
+                            networks: vec![],
+                            volumes: vec![],
+                        },
+                        ContainerRuntimeDetails {
+                            stats: MonitorModuleStatus::Available(vec![]),
+                            ..Default::default()
+                        },
+                    ));
+                })
+            });
+            redraw(vcx);
+            if docked {
+                // As narrow as the panel goes.
+                let from = bounds_of(vcx, "side_panel.divider").center();
+                let to = point(from.x + px(600.0), from.y);
+                vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+                vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+                vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+                redraw(vcx);
+            }
+            for (tab, track, choices, below) in [
+                (
+                    MonitorTab::Processes,
+                    "monitor.processes.preset",
+                    &["all", "running", "high_cpu"][..],
+                    "monitor.processes.header",
+                ),
+                (
+                    MonitorTab::Ports,
+                    "monitor.ports.scope",
+                    &["all", "tcp", "udp"],
+                    "monitor.ports.header",
+                ),
+                (
+                    MonitorTab::Containers,
+                    "monitor.containers.engine",
+                    &["auto", "docker", "podman"],
+                    "monitor.containers.sub",
+                ),
+                (
+                    MonitorTab::Containers,
+                    "monitor.containers.sub",
+                    &["containers", "images", "networks", "volumes"],
+                    "monitor.containers.columns",
+                ),
+                (
+                    MonitorTab::Services,
+                    "monitor.services.filters",
+                    &["all", "active", "failed"],
+                    "monitor.services.header",
+                ),
+            ] {
+                vcx.update(|_, app| {
+                    view.update(app, |v, cx| {
+                        v.monitor_state_mut_for_test(id).select_tab(tab);
+                        cx.notify();
+                    })
+                });
+                redraw(vcx);
+                let what = format!("{place} {zoom:?} {locale:?}");
+                let prefix = track.trim_end_matches('s');
+                assert_choices_in_track(vcx, track, prefix, choices, below, &what);
+                let page: &'static str = format!("monitor.{}", tab.id()).leak();
+                let (page, track_at) = (bounds_of(vcx, page), bounds_of(vcx, track));
+                assert!(
+                    track_at.left() >= page.left() && track_at.right() <= page.right(),
+                    "{what}: {track} {track_at:?} in {page:?}"
+                );
+            }
+        }
+    }
 }

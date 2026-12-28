@@ -100,12 +100,13 @@ impl ShelluneView {
         let mut preset_row = div()
             .flex()
             .flex_none()
-            .flex_wrap()
+            .when(!wide, |row| row.flex_wrap())
             .items_center()
             .justify_between()
             .gap(metrics.scale(spacing::HAIRLINE))
             .debug_selector(|| "monitor.processes.presets".to_owned());
-        let mut preset_chips = monitor_choices(metrics);
+        let mut preset_chips =
+            monitor_choices(metrics).debug_selector(|| "monitor.processes.preset".to_owned());
         for preset in ProcessFilterPreset::ALL {
             let label = match preset {
                 ProcessFilterPreset::All => ux.process_filter_all,

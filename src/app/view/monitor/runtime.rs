@@ -186,6 +186,7 @@ impl ShelluneView {
         root = root.child(
             table::margin(metrics)
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(metrics.space(spacing::HAIRLINE))

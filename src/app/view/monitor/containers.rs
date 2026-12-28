@@ -68,6 +68,9 @@ pub(super) fn container_lifecycle(
     }
 }
 
+/// The narrowest panel in which the four container lists are named on one line.
+const SUB_TABS_WIDTH: f32 = 320.0;
+
 impl ShelluneView {
     // -----------------------------------------------------------------------
     // Containers Tab (R2, R9, R10)
@@ -356,7 +359,8 @@ impl ShelluneView {
             ux.privilege_sudo
         };
 
-        let mut engines = monitor_choices(metrics);
+        let mut engines =
+            monitor_choices(metrics).debug_selector(|| "monitor.containers.engine".to_owned());
         for (pref, label, tag) in [
             (ContainerEnginePreference::Auto, ux.engine_auto, "auto"),
             (ContainerEnginePreference::Docker, docker_label, "docker"),
@@ -428,7 +432,12 @@ impl ShelluneView {
             engine_bar = engine_bar.child(privileges);
         }
 
-        let mut sub_tabs = monitor_choices(metrics);
+        let cramped = self.monitor_surface_width(metrics) < metrics.scale(SUB_TABS_WIDTH);
+        // The four names are wider than the narrowest panel. There the track takes a line of
+        // its own, and wraps inside that known width.
+        let mut sub_tabs = monitor_choices(metrics)
+            .when(cramped, |track| track.w_full().flex_wrap())
+            .debug_selector(|| "monitor.containers.sub".to_owned());
         for tab in ContainerSubTab::ALL {
             let active = tab == sub_tab;
             let label = match tab {

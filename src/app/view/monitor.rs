@@ -3782,8 +3782,12 @@ fn monitor_dropdown_trigger(
 }
 
 /// The track a group of [`monitor_choice`]s sits in.
+///
+/// The group stays on one line and the row around it wraps instead. A track sized to its
+/// content may be rounded narrower than its choices, and one that wraps would then draw
+/// the last of them below itself, over the table's heading.
 fn monitor_choices(metrics: Metrics) -> Div {
-    components::segmented(metrics)
+    components::segmented(metrics).flex_nowrap().flex_none()
 }
 
 /// A single short option in an inline group, using one shared selection style.

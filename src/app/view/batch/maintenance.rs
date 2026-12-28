@@ -158,7 +158,7 @@ impl ShelluneView {
         let reboot = reboots.next();
         let multiple = reboots.next().is_some();
         if operations.contains(&Op::Upgrade) || multiple {
-            let mut choices = components::segmented(metrics).flex_wrap();
+            let mut choices = components::segmented(metrics).flex_nowrap().flex_none();
             for (id, label, kind) in [
                 (
                     "batch.reboot.none",

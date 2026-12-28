@@ -107,6 +107,28 @@ fn bounds_of(cx: &mut VisualTestContext, selector: &str) -> gpui::Bounds<Pixels>
         .unwrap_or_else(|| panic!("{selector} was never rendered"))
 }
 
+/// The choices of a filter stand inside its track, and the track ends above what follows.
+fn assert_choices_in_track(
+    cx: &mut VisualTestContext,
+    track: &str,
+    prefix: &str,
+    choices: &[&str],
+    below: &str,
+    what: &str,
+) {
+    let around = bounds_of(cx, track);
+    for choice in choices {
+        let choice = format!("{prefix}.{choice}");
+        assert_inside_bounds(bounds_of(cx, &choice), around, &format!("{what}: {choice}"));
+    }
+    let next = bounds_of(cx, below).top();
+    assert!(
+        around.bottom() <= next + px(0.5),
+        "{what}: {track} ends at {:?}, over {below} at {next:?}",
+        around.bottom()
+    );
+}
+
 /// Where the title of a full page stands: from the left of its head, and in the window
 /// from the top, so that a wider sidebar does not count.
 fn title_in_page(cx: &mut VisualTestContext) -> gpui::Point<Pixels> {

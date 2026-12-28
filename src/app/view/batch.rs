@@ -2241,7 +2241,24 @@ impl ShelluneView {
     fn batch_history_list(&self, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let mut filters = components::segmented(metrics);
+        let offered = self.batch_history_filters();
+        // One line when every state fits. Otherwise the track takes the whole width: sized
+        // to its content, rounding could wrap its last state below it, over the list.
+        let reserved = offered
+            .iter()
+            .map(|&state| run_state_text(state, ux))
+            .chain([ux.batch_history_filter_any, ux.batch_history_filter])
+            .map(|label| {
+                components::segment_reserved_width(label, metrics) + metrics.space(spacing::TIGHT)
+            })
+            .fold(px(0.0), |sum, width| sum + width);
+        let room = self.batch_sheet_width() - metrics.space(components::PAGE_MARGIN) * 2.0;
+        let mut filters = if reserved <= room {
+            components::segmented(metrics).flex_nowrap().flex_none()
+        } else {
+            components::segmented(metrics).w_full()
+        }
+        .debug_selector(|| "batch.history.filter".to_owned());
         let any_selected = self.batch.history_filter().is_none();
         filters = filters.child(
             components::segment(ux.batch_history_filter_any, any_selected, metrics)
@@ -2262,7 +2279,6 @@ impl ShelluneView {
                         }))
                 }),
         );
-        let offered = self.batch_history_filters();
         for state in offered.iter().copied() {
             let selected = self.batch.history_filter() == Some(state);
             let id = history_filter_selector(state);
@@ -3324,7 +3340,7 @@ impl ShelluneView {
     fn batch_limits_section(&self, cx: &mut Context<Self>) -> Div {
         let ux = copy::ux();
         let metrics = self.metrics();
-        let mut policies = components::segmented(metrics).flex_wrap();
+        let mut policies = components::segmented(metrics).flex_nowrap().flex_none();
         for policy in FailurePolicy::ALL {
             let selected = self.batch.on_failure() == policy;
             let label = match policy {

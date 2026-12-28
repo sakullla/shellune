@@ -381,6 +381,34 @@ async fn a_restart_marks_the_run_interrupted_and_the_history_shows_what_it_finis
     assert!(cx.debug_bounds(quiet).is_none(), "a good end needs no mark");
     assert!(cx.debug_bounds("batch.history.filter.failed").is_none());
     assert!(cx.debug_bounds("header.count").is_none());
+    for zoom in crate::app::theme::Zoom::ALL {
+        for locale in [Locale::English, Locale::Chinese] {
+            cx.simulate_resize(size(px(720.0), px(480.0)));
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_zoom_for_test(zoom, cx);
+                });
+            });
+            redraw(cx);
+            assert_choices_in_track(
+                cx,
+                "batch.history.filter",
+                "batch.history.filter",
+                &["any", "completed", "interrupted"],
+                "batch.history.row.0",
+                &format!("{zoom:?} {locale:?}"),
+            );
+        }
+    }
+    cx.simulate_resize(design_window());
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_locale(Locale::English);
+            view.set_zoom_for_test(crate::app::theme::Zoom::Regular, cx);
+        });
+    });
+    redraw(cx);
     click(cx, "batch.history.filter.interrupted");
     assert!(cx.debug_bounds("header.count").is_some());
     click(cx, "batch.history.row.0");

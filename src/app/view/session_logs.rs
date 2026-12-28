@@ -1306,6 +1306,8 @@ impl ShelluneView {
                     .child(
                         div().flex().child(
                             components::segmented(metrics)
+                                .flex_nowrap()
+                                .flex_none()
                                 .child(button(Action::Format(false)))
                                 .child(button(Action::Format(true))),
                         ),
