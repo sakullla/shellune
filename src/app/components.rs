@@ -2168,9 +2168,9 @@ pub fn settings_section_heading(
         })
 }
 
-/// A section told by space alone: a quiet heading over rows divided by the subtle
-/// hairline, with no fill, no edge and no side padding, so its words line up with the
-/// page's and it never draws a box inside a box (R1, ADR-1).
+/// A section told by space alone: a quiet heading over rows set apart by a gap, with no
+/// line, no fill, no edge and no side padding, so its words line up with the page's and
+/// it never draws a box inside a box (R1, R4).
 ///
 /// Row `i` is `<selector>.row.<i>`.
 pub fn plain_section(
@@ -2180,11 +2180,11 @@ pub fn plain_section(
     rows: impl IntoIterator<Item = AnyElement>,
     metrics: Metrics,
 ) -> Div {
-    let subtle = theme::swatch(palette::BORDER_SUBTLE);
     div()
         .debug_selector(move || selector.to_owned())
         .flex()
         .flex_col()
+        .gap(metrics.space(spacing::HAIRLINE))
         .w_full()
         .min_w_0()
         .children(title.map(|title| {
@@ -2196,7 +2196,6 @@ pub fn plain_section(
                 .w_full()
                 .min_w_0()
                 .py(metrics.space(spacing::TIGHT))
-                .when(index > 0, |row| row.border_t_1().border_color(subtle))
                 .child(row)
         }))
 }
@@ -2724,7 +2723,7 @@ pub const MODAL_WIDTH_LG: f32 = 880.0;
 ///
 /// The subtitle is its own piece and is drawn at the top of the scrolling body.
 pub struct ModalContent {
-    /// The fixed header: icon tile, title, close button.
+    /// The fixed header: title, close button.
     pub header: Div,
     /// The sentence under the title, scrolled with the body.
     pub subtitle: Option<Div>,
@@ -2770,28 +2769,64 @@ pub fn modal_footer(metrics: Metrics) -> Div {
         .border_color(theme::swatch(palette::BORDER))
 }
 
-/// The edge of a [`modal_icon`] tile, in logical pixels before zoom.
-const MODAL_ICON_TILE: f32 = 32.0;
+/// The space between a full page's title or content and the page's edges, before density
+/// and zoom (R7).
+pub const PAGE_MARGIN: f32 = spacing::LOOSE;
 
-/// The icon tile at the head of a [`modal`]: the accent tint for an ordinary dialog,
-/// the tone's tint for a question about something that cannot be undone.
-pub fn modal_icon(icon: Icon, tone: Option<Tone>, metrics: Metrics) -> Div {
-    let (fill, ink) = match tone {
-        Some(tone) => (theme::swatch(tone.tint()), tone.text()),
-        None => (
-            theme::swatch(palette::ACCENT_TINT),
-            theme::swatch(palette::ACCENT_ON_TINT),
-        ),
-    };
+/// The space between a full page's title and its content, before density and zoom (R7).
+pub const PAGE_TITLE_GAP: f32 = spacing::BASE;
+
+/// The widest a full page's settings or form column grows, before zoom (R7). Tables and
+/// terminals take the whole page.
+#[allow(dead_code)]
+pub const PAGE_CONTENT_MAX_WIDTH: f32 = 960.0;
+
+/// The head of a full page: its title at one size and one place, so the title stays still
+/// when the page changes (R7).
+///
+/// `beside` follows the title - the number of results while a search or a filter is on -
+/// and `actions` sit at the far end. Neither moves the title as long as it is no taller
+/// than a control. The title is found as `header.title` and the whole as `page.header`;
+/// the content below starts [`PAGE_MARGIN`] from the same edge.
+#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+pub fn page_header(
+    title: impl Into<SharedString>,
+    beside: Option<AnyElement>,
+    actions: Option<AnyElement>,
+    metrics: Metrics,
+) -> Div {
     div()
+        .debug_selector(|| "page.header".to_owned())
         .flex()
         .flex_none()
         .items_center()
-        .justify_center()
-        .size(metrics.scale(MODAL_ICON_TILE))
-        .rounded(metrics.radius_medium())
-        .bg(fill)
-        .child(icons::icon(icon, metrics.icon_size(), ink))
+        .w_full()
+        .min_w_0()
+        .gap(metrics.space(spacing::SNUG))
+        .px(metrics.space(PAGE_MARGIN))
+        .pt(metrics.space(PAGE_MARGIN))
+        .pb(metrics.space(PAGE_TITLE_GAP))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .min_w_0()
+                .min_h(metrics.control_height())
+                .gap(metrics.space(spacing::TIGHT))
+                .child(
+                    div()
+                        .debug_selector(|| "header.title".to_owned())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(metrics.heading_size())
+                        .font_weight(metrics.title_weight())
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .child(line_text(title)),
+                )
+                .children(beside),
+        )
+        .children(actions)
 }
 
 /// A centred dialog over the shared window scrim.
@@ -3250,8 +3285,8 @@ fn row_frame(
 /// lifting off the page, so it reads as "answer this here" rather than as a dialog.
 ///
 /// The caller adds the [`form_heading`], the labelled fields and the buttons as its
-/// children, in reading order. A dangerous question keeps a danger edge, so it is not
-/// told by the colour of its icon alone.
+/// children, in reading order. A dangerous question keeps a danger edge beside the plain
+/// words of its heading and its button.
 pub fn inline_form(tone: Tone, metrics: Metrics) -> Div {
     let edge = match tone {
         Tone::Danger | Tone::Warning => theme::faded(tone.text(), 0.45),
@@ -3273,30 +3308,14 @@ pub fn inline_form(tone: Tone, metrics: Metrics) -> Div {
         .text_size(metrics.label_size())
 }
 
-/// The heading of an [`inline_form`]: the action's icon on its tone's tint and the
-/// plain words of the question.
-pub fn form_heading(
-    tone: Tone,
-    icon: Icon,
-    title: impl Into<SharedString>,
-    metrics: Metrics,
-) -> Div {
+/// The heading of an [`inline_form`]: the plain words of the question.
+pub fn form_heading(title: impl Into<SharedString>, metrics: Metrics) -> Div {
     div()
         .flex()
         .items_center()
         .gap(metrics.space(spacing::TIGHT))
         .min_w_0()
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(metrics.hit_target())
-                .rounded(metrics.radius_medium())
-                .bg(tone.chip_background())
-                .child(icons::icon(icon, metrics.small_icon_size(), tone.text())),
-        )
+        .min_h(metrics.hit_target())
         .child(
             div()
                 .flex_1()
@@ -4190,15 +4209,23 @@ pub fn checkbox_target(checked: bool, metrics: Metrics) -> Div {
         .child(checkbox_box(checked, metrics))
 }
 
-/// The narrowest a [`labelled_switch`]'s state word becomes, so the switch does not
-/// shift sideways when the word changes between "On" and "Off".
-const SWITCH_WORD_MIN_WIDTH: f32 = 24.0;
-
-/// A [`switch`] with its state word before it, for a setting that is on or off.
+/// A [`switch`] as one pointer target, for a setting that is on or off.
 ///
-/// The word says the state in text as well, so it is not told by the knob's side and
-/// colour alone. The caller gives the whole of it an id, a selector and the click; the
-/// word carries `<selector>.state`.
+/// No word repeats the state: the knob's side tells it as well as the colour (R6). The
+/// caller gives the whole of it an id, a selector and the click.
+pub fn switch_target(on: bool, metrics: Metrics) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(metrics.space(spacing::TIGHT))
+        .min_h(metrics.hit_target())
+        .cursor_pointer()
+        .child(switch(on, metrics))
+}
+
+/// A [`switch_target`] after a word of its own that says what it turns on, such as
+/// "Enabled". The word carries `<selector>.state`.
 pub fn labelled_switch(
     on: bool,
     word: impl Into<SharedString>,
@@ -4210,11 +4237,9 @@ pub fn labelled_switch(
         .flex_none()
         .items_center()
         .gap(metrics.space(spacing::TIGHT))
-        .min_h(metrics.hit_target())
         .cursor_pointer()
         .child(
             div()
-                .min_w(metrics.scale(SWITCH_WORD_MIN_WIDTH))
                 .text_size(metrics.label_size())
                 .text_color(theme::swatch(if on {
                     palette::TEXT_PRIMARY
@@ -4224,7 +4249,7 @@ pub fn labelled_switch(
                 .debug_selector(move || format!("{selector}.state"))
                 .child(word.into()),
         )
-        .child(switch(on, metrics))
+        .child(switch_target(on, metrics))
 }
 
 // The redesign primitives live in their own module.

@@ -396,7 +396,6 @@ impl ShelluneView {
                 .into_any_element()
         });
         let (header, _) = self.modal_header_with_trailing(
-            Some(Icon::Layers),
             strings.tab_list_title.to_owned(),
             None,
             tally,
@@ -512,19 +511,6 @@ impl ShelluneView {
                     .debug_selector(|| "tabs.list".to_owned())
                     .child(results),
             );
-        let hint = |keys: &'static str, label: &'static str| key_hint(keys, label, metrics);
-        let footer = picker_footer(metrics)
-            .debug_selector(|| "tabs.list.footer".to_owned())
-            .when(count > 0, |row| {
-                row.child(hint("↑↓", strings.palette_key_move))
-                    .child(hint("↵", labels.switch))
-                    .child(hint("F2", labels.rename))
-                    .when(!filtering, |row| {
-                        row.child(hint("Del", strings.tab_menu_close))
-                    })
-            })
-            .child(div().flex_1())
-            .child(hint("Esc", strings.palette_key_close));
         let dismiss: components::ModalDismiss =
             Box::new(cx.listener(|view, _: &gpui::MouseDownEvent, window, cx| {
                 view.close_tab_list(window, cx)
@@ -538,7 +524,7 @@ impl ShelluneView {
                     header,
                     subtitle: None,
                     body: body.into_any_element(),
-                    footer: Some(footer),
+                    footer: None,
                 },
                 super::super::shell::ModalBehaviour {
                     top: Some(top),
@@ -726,6 +712,12 @@ impl ShelluneView {
                     .debug_selector(move || format!("tabs.list.jump.{index}"))
                     .child(components::kbd(key, metrics))
             }));
+        // Delete edits the search while there is one, so it closes a tab only without.
+        let close_tip = if query.is_empty() {
+            format!("{} (Del)", strings.tab_menu_close)
+        } else {
+            strings.tab_menu_close.to_owned()
+        };
         let actions = div()
             .flex()
             .items_center()
@@ -735,7 +727,10 @@ impl ShelluneView {
                 components::icon_only_button(Icon::Pencil, metrics)
                     .id(("tabs.list.rename", index))
                     .debug_selector(move || format!("tabs.list.rename.{index}"))
-                    .tooltip(components::tooltip(strings.tab_menu_rename))
+                    .tooltip(components::tooltip(format!(
+                        "{} (F2)",
+                        strings.tab_menu_rename
+                    )))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
                         view.rename_listed_tab(tab, window, cx);
@@ -745,7 +740,7 @@ impl ShelluneView {
                 components::icon_only_button(Icon::Close, metrics)
                     .id(("tabs.list.close", index))
                     .debug_selector(move || format!("tabs.list.close.{index}"))
-                    .tooltip(components::tooltip(strings.tab_menu_close))
+                    .tooltip(components::tooltip(close_tip))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
                         view.remove_listed_tab(tab, window, cx);
@@ -754,6 +749,7 @@ impl ShelluneView {
         let item =
             div()
                 .id(SharedString::from(selector.clone()))
+                .group(components::ROW_GROUP)
                 .debug_selector(move || selector.clone())
                 .relative()
                 .flex()
@@ -787,7 +783,15 @@ impl ShelluneView {
                 .child(identity)
                 .child(status)
                 .child(shortcut)
-                .child(actions)
+                .child(components::RevealedActions::new(
+                    format!("tabs.list.actions.{index}"),
+                    components::ROW_GROUP,
+                    components::Attention {
+                        cursor: selected,
+                        ..Default::default()
+                    },
+                    actions,
+                ))
                 .when_some(row.accent, |item, accent| {
                     item.child(div().absolute().left_0().child(tab_accent_mark(
                         accent,

@@ -532,7 +532,6 @@ impl ShelluneView {
             None => None,
         };
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Plug),
             strings.quick_connect_title.to_owned(),
             None,
             destination.map(|destination| {

@@ -40,7 +40,6 @@ mod export;
 mod import;
 use crate::app::components::{self, Variant};
 use crate::app::copy::{self, BackupStrings};
-use crate::app::icons::Icon;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, spacing};
 use controls::{Contents, Controls};

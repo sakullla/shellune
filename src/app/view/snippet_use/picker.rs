@@ -248,15 +248,25 @@ impl ShelluneView {
                 self.command_unavailable(target.as_ref(), cx).is_some(),
             ),
         };
-        let (header, _) = self.modal_header_with(
-            Some(if step { Icon::Layers } else { Icon::Play }),
+        let (header, _) = self.modal_header(
             labels.picker_title.to_owned(),
-            None,
             None,
             "snippet.picker.close",
             cx,
             Self::close_snippet_picker,
         );
+        let platform = crate::app::nav::Platform::current();
+        let run_key = crate::app::keymap::keystroke_label(
+            &format!("{}-enter", platform.keystroke_modifier()),
+            platform,
+        );
+        // A press fills in; the row's tooltip is where the key that runs it is named.
+        let keys = (!step && !unavailable).then(|| {
+            format!(
+                "Enter {} · {run_key} {}",
+                labels.fill_insert, labels.fill_run
+            )
+        });
         let focused = picker.search.read(cx).focus_handle().is_focused(window);
         let search = div()
             .flex_none()
@@ -297,15 +307,24 @@ impl ShelluneView {
                             let id = snippet.id();
                             let source = results.clone();
                             Some(
-                                view.command_result(snippet, index, index == cursor, true, &query)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                view.command_result(
+                                    snippet,
+                                    index,
+                                    index == cursor,
+                                    true,
+                                    &query,
+                                    keys.as_deref(),
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
                                         if let Some(current) = &view.snippet_picker
                                             && std::rc::Rc::ptr_eq(&current.results, &source)
                                             && !current.search.read(cx).is_composing()
                                         {
                                             view.pick_snippet(id, false, cx);
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                         })
                         .collect()
@@ -354,36 +373,8 @@ impl ShelluneView {
             .child(search)
             .child(list)
             .into_any_element();
-        let platform = crate::app::nav::Platform::current();
-        let run_key = crate::app::keymap::keystroke_label(
-            &format!("{}-enter", platform.keystroke_modifier()),
-            platform,
-        );
-        let hint = |keys: SharedString, label: &'static str| {
-            super::super::overlays::key_hint(keys, label, metrics)
-        };
-        let footer = super::super::overlays::picker_footer(metrics)
+        let footer = components::modal_footer(metrics)
             .debug_selector(|| "snippet.picker.footer".to_owned())
-            .when(count > 0, |bar| {
-                bar.child(hint("↑↓".into(), self.strings().palette_key_move))
-                    .when(!unavailable, |bar| {
-                        bar.child(hint(
-                            "↵".into(),
-                            if step {
-                                labels.fill_to_step
-                            } else {
-                                labels.fill_insert
-                            },
-                        ))
-                        .when(!step, |bar| {
-                            bar.child(hint(run_key.into(), labels.fill_run))
-                        })
-                    })
-            })
-            .when(count == 0 || unavailable, |bar| {
-                bar.child(hint("Esc".into(), self.strings().palette_key_close))
-            })
-            .child(div().flex_1())
             .child(if step || (total == 0 && self.snippets.can_write()) {
                 self.text_button(
                     "snippet.picker.cancel".into(),

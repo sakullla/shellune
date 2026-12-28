@@ -1226,12 +1226,12 @@ impl ShelluneView {
             }
         };
         // The question is an inline form above the rows it is about (ADR-7).
-        let (tone, icon) = match question {
-            ForwardConfirm::Delete => (Tone::Danger, Icon::Trash),
+        let tone = match question {
+            ForwardConfirm::Delete => Tone::Danger,
         };
         components::inline_form(tone, metrics)
             .debug_selector(|| "forwards.confirm".to_owned())
-            .child(components::form_heading(tone, icon, title, metrics))
+            .child(components::form_heading(title, metrics))
             .child(
                 div()
                     .whitespace_normal()
@@ -1301,8 +1301,6 @@ impl ShelluneView {
                 )
             })
             .child(components::form_heading(
-                Tone::Warning,
-                Icon::Globe,
                 strings.forward_exposure_title,
                 metrics,
             ))

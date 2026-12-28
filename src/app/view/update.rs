@@ -1152,7 +1152,6 @@ impl ShelluneView {
             ConfirmPurpose::Restart => strings.confirm_restart_title,
         };
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Refresh),
             title.to_owned(),
             None,
             "update.confirm.close",

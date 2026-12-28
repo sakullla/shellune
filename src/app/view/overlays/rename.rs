@@ -168,7 +168,6 @@ impl ShelluneView {
         let count = dialog.field.read(cx).text().trim().chars().count();
         let over = count > MAX_TAB_NAME_CHARS;
         let (header, hint) = self.modal_header(
-            Some(Icon::Pencil),
             strings.tab_rename_title.to_owned(),
             Some(subtitle),
             "tab.rename.close",

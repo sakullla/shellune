@@ -402,19 +402,7 @@ impl ShelluneView {
                 )
             })
             .children(none)
-            .when(!empty, |card| card.child(list))
-            .when(searchable, |card| {
-                card.child(
-                    div()
-                        .px(metrics.space(spacing::TIGHT))
-                        .py(metrics.space(spacing::HAIRLINE))
-                        .border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(strings.picker_keys),
-                )
-            });
+            .when(!empty, |card| card.child(list));
         let viewport = gpui::size(self.viewport_width, self.viewport_height);
         let backdrop = gpui::deferred(
             gpui::anchored().position(gpui::Point::default()).child(

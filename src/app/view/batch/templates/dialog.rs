@@ -196,7 +196,6 @@ impl ShelluneView {
             l("New task", "新建任务")
         };
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Layers),
             title.to_owned(),
             None,
             "batch.templates.close",

@@ -8,12 +8,7 @@ impl ShelluneView {
         if self.forward_host_picker.is_some() {
             return components::inline_form(Tone::Accent, metrics)
                 .debug_selector(|| "forwards.form".to_owned())
-                .child(components::form_heading(
-                    Tone::Accent,
-                    Icon::Server,
-                    ux.fwd_through,
-                    metrics,
-                ))
+                .child(components::form_heading(ux.fwd_through, metrics))
                 .child(self.forward_host_control(editor, cx));
         }
         let kinds = [
@@ -86,8 +81,6 @@ impl ShelluneView {
             .p(metrics.space(spacing::SNUG))
             .debug_selector(|| "forwards.form".to_owned())
             .child(components::form_heading(
-                Tone::Accent,
-                Icon::Forward,
                 if editor.id.is_some() {
                     ux.fwd_edit
                 } else {

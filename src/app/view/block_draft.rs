@@ -139,7 +139,6 @@ impl ShelluneView {
                 .can_insert_draft(crate::app::snippets::body_for_terminal(current))
         });
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Pencil),
             labels.block_edit.to_owned(),
             None,
             "block.draft.close",

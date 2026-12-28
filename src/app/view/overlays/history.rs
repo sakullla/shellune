@@ -1033,7 +1033,6 @@ impl ShelluneView {
         }
         let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Clock),
             ops.history_title.to_owned(),
             Some(ops.history_subtitle.to_owned()),
             "history.close",

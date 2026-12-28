@@ -11,7 +11,6 @@ impl ShelluneView {
         let strings = self.backup_strings();
         let done = dialog.report.is_some();
         let (header, subtitle) = self.modal_header(
-            Some(if done { Icon::Check } else { Icon::Transfer }),
             strings.export_title.to_owned(),
             (!done).then(|| strings.export_intro.to_owned()),
             "backup.export.close",

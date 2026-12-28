@@ -283,7 +283,6 @@ impl ShelluneView {
     pub(super) fn review_maintenance(&self, task: &BatchTask, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Server),
             self.batch_label("Review maintenance", "核对维护任务")
                 .to_owned(),
             None,

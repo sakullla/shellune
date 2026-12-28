@@ -1960,7 +1960,6 @@ impl ShelluneView {
         let current = self.keymap.keystrokes(spec.id);
         let defaults = spec.default_keystrokes(platform);
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Key),
             ux.keys_capture_title.to_owned(),
             None,
             "keys.capture.close",
@@ -2186,11 +2185,11 @@ impl ShelluneView {
         control
     }
 
-    /// A setting that is on or off, as a switch with its state word beside it (R5).
+    /// A setting that is on or off, as a switch.
     ///
     /// The whole of it is the pointer target - at least a finger high - and a press
-    /// flips the state and calls `set` with the new one. The word says the state in
-    /// text as well, so it is not told by the knob's side and colour alone.
+    /// flips the state and calls `set` with the new one. The knob's side tells the state
+    /// as well as its colour, so no word repeats it (R6).
     pub(super) fn switch_control(
         &self,
         id: &'static str,
@@ -2199,21 +2198,15 @@ impl ShelluneView {
         set: impl Fn(&mut Self, bool, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
-        let ux = copy::ux();
-        components::labelled_switch(
-            on,
-            if on { ux.notice_on } else { ux.notice_off },
-            id,
-            metrics,
-        )
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .when_some(self.settings_target_focus(id), |button, focus| {
-            button.track_focus(&focus).focus(files_focus_ring)
-        })
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            set(this, !on, cx);
-        }))
+        components::switch_target(on, metrics)
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .when_some(self.settings_target_focus(id), |button, focus| {
+                button.track_focus(&focus).focus(files_focus_ring)
+            })
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                set(this, !on, cx);
+            }))
     }
 
     /// Sets the theme and repaints the terminals in it.
@@ -2330,90 +2323,32 @@ impl ShelluneView {
         ))
     }
 
-    /// The header of a dialog: an optional icon tile, a title, a subtitle and a
-    /// close button.
+    /// The header of a dialog: a title, a subtitle and a close button.
     pub(super) fn modal_header(
         &self,
-        icon: Option<Icon>,
         title: String,
         subtitle: Option<String>,
         close_id: &'static str,
         cx: &mut Context<Self>,
         close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> (Div, Option<Div>) {
-        self.modal_header_with(icon, title, subtitle, None, close_id, cx, close)
+        self.modal_header_with_trailing(title, subtitle, None, close_id, cx, close)
     }
 
     /// [`Self::modal_header`] with an optional trailing action placed before Close.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn modal_header_with_trailing(
-        &self,
-        icon: Option<Icon>,
-        title: String,
-        subtitle: Option<String>,
-        trailing: Option<AnyElement>,
-        close_id: &'static str,
-        cx: &mut Context<Self>,
-        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> (Div, Option<Div>) {
-        let metrics = self.metrics();
-        let lead = icon.map(|icon| components::modal_icon(icon, None, metrics));
-        self.modal_header_lead_with_trailing(
-            lead, title, subtitle, None, trailing, close_id, cx, close,
-        )
-    }
-
-    /// [`Self::modal_header`] with a badge under the title.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn modal_header_with(
-        &self,
-        icon: Option<Icon>,
-        title: String,
-        subtitle: Option<String>,
-        badge: Option<Div>,
-        close_id: &'static str,
-        cx: &mut Context<Self>,
-        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> (Div, Option<Div>) {
-        let metrics = self.metrics();
-        let lead = icon.map(|icon| components::modal_icon(icon, None, metrics));
-        self.modal_header_lead(lead, title, subtitle, badge, close_id, cx, close)
-    }
-
-    /// The header of a dialog with any leading tile: a host's avatar, or an icon.
     ///
     /// Keep the subtitle in the scrolling body so a long description cannot
-    /// push the editor out of view. The title wraps alongside its badge.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn modal_header_lead(
+    /// push the editor out of view.
+    pub(super) fn modal_header_with_trailing(
         &self,
-        lead: Option<Div>,
         title: String,
         subtitle: Option<String>,
-        badge: Option<Div>,
-        close_id: &'static str,
-        cx: &mut Context<Self>,
-        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> (Div, Option<Div>) {
-        self.modal_header_lead_with_trailing(
-            lead, title, subtitle, badge, None, close_id, cx, close,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn modal_header_lead_with_trailing(
-        &self,
-        lead: Option<Div>,
-        title: String,
-        subtitle: Option<String>,
-        badge: Option<Div>,
         trailing: Option<AnyElement>,
         close_id: &'static str,
         cx: &mut Context<Self>,
         close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> (Div, Option<Div>) {
         let metrics = self.metrics();
-        let wrapping = badge.is_some();
         // A dialog's title is the title size (16), not a page heading: the dialog is
         // a question over the page, and its words are what matter (ADR-1, ADR-7).
         let title = div()
@@ -2426,22 +2361,14 @@ impl ShelluneView {
             .w_full()
             .whitespace_normal()
             .child(SharedString::from(title));
-        let column = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .child(title)
-            .children(badge.map(|badge| div().flex().min_w_0().child(badge)));
+        let column = div().flex().flex_col().flex_1().min_w_0().child(title);
         let has_subtitle = subtitle.is_some();
         let bar = div()
             .flex()
             .flex_none()
             .w_full()
             .min_w_0()
-            .when(wrapping, |bar| bar.items_start())
-            .when(!wrapping, |bar| bar.items_center())
+            .items_center()
             .gap(metrics.space(spacing::SNUG))
             .pl(metrics.space(spacing::LOOSE))
             .pr(metrics.space(spacing::BASE))
@@ -2451,7 +2378,6 @@ impl ShelluneView {
             } else {
                 spacing::TIGHT
             }))
-            .children(lead)
             .child(column)
             .children(trailing)
             .child(
@@ -2815,7 +2741,6 @@ impl ShelluneView {
             }
         };
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Import),
             title,
             Some(read_only),
             "hosts.import.dialog.close",
@@ -2866,7 +2791,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let ux = copy::ux();
         let (header, subtitle) = self.modal_header(
-            Some(Icon::FolderOpen),
             ux.custom_shell_title.to_owned(),
             None,
             "shell.custom.close",
@@ -2971,7 +2895,6 @@ impl ShelluneView {
                     ),
                 };
                 let (header, hint) = self.modal_header(
-                    Some(Icon::Forward),
                     ux.tool_forwards_title.to_owned(),
                     Some(subtitle),
                     "forwards.dialog.close",
@@ -3003,7 +2926,6 @@ impl ShelluneView {
             }
             Tool::Transfers => {
                 let (header, subtitle) = self.modal_header(
-                    Some(Icon::Transfer),
                     ux.tool_transfers_title.to_owned(),
                     Some(ux.tool_transfers_subtitle.to_owned()),
                     "transfers.dialog.close",
@@ -3766,11 +3688,6 @@ impl ShelluneView {
                 .into_any_element()
         });
         let (header, hint) = self.modal_header_with_trailing(
-            Some(if editing {
-                Icon::Pencil
-            } else {
-                Icon::Terminal
-            }),
             match self.snippet_panel.editor() {
                 Some(editor) if editor.is_new() => ux.snippet_new,
                 Some(_) => ux.snippet_edit_title,
@@ -3926,39 +3843,7 @@ impl ShelluneView {
                 ux.snippet_new,
                 key("n")
             )));
-            let hint_text = if self.snippet_panel.pending_delete().is_some() {
-                labels.confirm_keys
-            } else if self.snippet_panel.expanded_filter.is_some() {
-                labels.choose_keys
-            } else if results == 0 {
-                labels.keyboard_new
-            } else if self
-                .command_unavailable(self.snippet_panel.target.as_ref(), cx)
-                .is_some()
-            {
-                labels.keyboard_manage
-            } else {
-                ux.snippet_keys_hint
-            };
-            let mut hint = copy::fill(
-                hint_text,
-                &[("run_key", &key("enter")), ("new_key", &key("n"))],
-            );
-            if self.snippet_panel.expanded_filter.is_none()
-                && self.snippet_panel.pending_delete().is_none()
-                && self.snippet_list_tab_stops().len() > 1
-            {
-                hint.push_str(" · ");
-                hint.push_str(copy::snippet_vars_for(self.workspace.locale()).filter_keys);
-            }
-            components::modal_footer(metrics)
-                .justify_between()
-                .child(
-                    super::overlays::key_hints(&hint, metrics)
-                        .flex_1()
-                        .debug_selector(|| "snippets.keys.hint".to_owned()),
-                )
-                .child(new_button)
+            components::modal_footer(metrics).child(new_button)
         });
         let footer = footer.or_else(|| {
             self.snippet_panel

@@ -22,43 +22,26 @@ impl ShelluneView {
         let ux = copy::ux();
         let danger = matches!(dialog, FilesDialog::Delete { .. });
         let tone = if danger { Tone::Danger } else { Tone::Accent };
-        let (heading, icon, confirm) = match dialog {
-            FilesDialog::NewDirectory { .. } => {
-                (strings.files_new, Icon::FolderPlus, strings.files_create)
+        let (heading, confirm) = match dialog {
+            FilesDialog::NewDirectory { .. } => (strings.files_new, strings.files_create),
+            FilesDialog::NewFile { .. } => (words.new_file, strings.files_create),
+            FilesDialog::Rename { .. } => (strings.files_rename, strings.files_rename_confirm),
+            FilesDialog::Delete { .. } => (strings.files_delete, strings.files_delete_confirm),
+            FilesDialog::Upload { .. } => {
+                (strings.transfers_upload, strings.transfers_upload_confirm)
             }
-            FilesDialog::NewFile { .. } => (words.new_file, Icon::File, strings.files_create),
-            FilesDialog::Rename { .. } => (
-                strings.files_rename,
-                Icon::Pencil,
-                strings.files_rename_confirm,
-            ),
-            FilesDialog::Delete { .. } => (
-                strings.files_delete,
-                Icon::Trash,
-                strings.files_delete_confirm,
-            ),
-            FilesDialog::Upload { .. } => (
-                strings.transfers_upload,
-                Icon::Upload,
-                strings.transfers_upload_confirm,
-            ),
             FilesDialog::Download { .. } => (
                 strings.transfers_download,
-                Icon::Download,
                 strings.transfers_download_confirm,
             ),
-            FilesDialog::GoTo { .. } => (
-                ux.files_go_to_title,
-                Icon::FolderOpen,
-                ux.files_go_to_action,
-            ),
+            FilesDialog::GoTo { .. } => (ux.files_go_to_title, ux.files_go_to_action),
             FilesDialog::SetPermissions { .. } => {
-                (strings.files_chmod, Icon::Lock, strings.files_chmod_confirm)
+                (strings.files_chmod, strings.files_chmod_confirm)
             }
         };
         let mut rows = vec![(
             Vec::new(),
-            components::form_heading(tone, icon, heading, metrics)
+            components::form_heading(heading, metrics)
                 .debug_selector(|| "files.question.heading".to_owned()),
         )];
         match dialog {

@@ -3164,58 +3164,52 @@ impl ShelluneView {
     /// Decoupled sibling Font Ligatures switch control (R9, R12).
     fn settings_terminal_ligatures_switch(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let metrics = self.metrics();
-        let ux = copy::ux();
         let on = self.terminal_ligatures;
         let ring = theme::swatch(palette::FOCUS_RING);
-        components::labelled_switch(
-            on,
-            if on { ux.notice_on } else { ux.notice_off },
-            "settings.terminal.ligatures",
-            metrics,
-        )
-        .id("settings.terminal.ligatures")
-        .debug_selector(|| "settings.terminal.ligatures".to_owned())
-        .px(metrics.space(spacing::HAIRLINE))
-        .rounded(metrics.radius_small())
-        .border_2()
-        .border_color(gpui::transparent_black())
-        .track_focus(&self.terminal_ligatures_focus)
-        .focus(move |style| style.border_color(ring))
-        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-            window.prevent_default();
-        })
-        .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-            let keystroke = &event.keystroke;
-            let modifiers = &keystroke.modifiers;
-            let bare = !modifiers.control && !modifiers.alt && !modifiers.platform;
-            match keystroke.key.as_str() {
-                "enter" | "space" if bare && !modifiers.shift => {
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    if !event.is_held {
-                        view.set_terminal_ligatures(!view.terminal_ligatures, cx);
+        components::switch_target(on, metrics)
+            .id("settings.terminal.ligatures")
+            .debug_selector(|| "settings.terminal.ligatures".to_owned())
+            .px(metrics.space(spacing::HAIRLINE))
+            .rounded(metrics.radius_small())
+            .border_2()
+            .border_color(gpui::transparent_black())
+            .track_focus(&self.terminal_ligatures_focus)
+            .focus(move |style| style.border_color(ring))
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default();
+            })
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                let keystroke = &event.keystroke;
+                let modifiers = &keystroke.modifiers;
+                let bare = !modifiers.control && !modifiers.alt && !modifiers.platform;
+                match keystroke.key.as_str() {
+                    "enter" | "space" if bare && !modifiers.shift => {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        if !event.is_held {
+                            view.set_terminal_ligatures(!view.terminal_ligatures, cx);
+                        }
                     }
-                }
-                "tab" if bare => {
-                    cx.stop_propagation();
-                    let stops = view.terminal_typography_tab_stops();
-                    if let Some(index) = stops
-                        .iter()
-                        .position(|stop| stop.is_control(&view.terminal_ligatures_focus))
-                    {
-                        TabStop::step(&stops, index, modifiers.shift, window, cx);
+                    "tab" if bare => {
+                        cx.stop_propagation();
+                        let stops = view.terminal_typography_tab_stops();
+                        if let Some(index) = stops
+                            .iter()
+                            .position(|stop| stop.is_control(&view.terminal_ligatures_focus))
+                        {
+                            TabStop::step(&stops, index, modifiers.shift, window, cx);
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
+                    _ => {}
                 }
-                _ => {}
-            }
-        }))
-        .on_click(cx.listener(|view, event: &gpui::ClickEvent, _window, cx| {
-            if matches!(event, gpui::ClickEvent::Keyboard(_)) {
-                return;
-            }
-            view.set_terminal_ligatures(!view.terminal_ligatures, cx);
-        }))
+            }))
+            .on_click(cx.listener(|view, event: &gpui::ClickEvent, _window, cx| {
+                if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                    return;
+                }
+                view.set_terminal_ligatures(!view.terminal_ligatures, cx);
+            }))
     }
 
     /// Renders the Terminal category as five clearly titled, hairline-divided setting cards

@@ -1613,7 +1613,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let wide = self.batch_has_columns();
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Layers),
             ux.batch_library_title.to_owned(),
             None,
             self.batch_inline_tabs()
@@ -2015,7 +2014,6 @@ impl ShelluneView {
         let ux = copy::ux();
         let metrics = self.metrics();
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Layers),
             ux.batch_history_title.to_owned(),
             None,
             self.batch_inline_tabs()
@@ -2794,7 +2792,6 @@ impl ShelluneView {
         let wide = self.batch_has_columns();
         let inline_tabs = self.batch_inline_tabs();
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Layers),
             ux.batch_title.to_owned(),
             None,
             inline_tabs.then(|| self.batch_surface_switch(cx).into_any_element()),
@@ -3312,7 +3309,6 @@ impl ShelluneView {
             .map_or_else(|| ux.batch_title.to_owned(), str::to_owned);
         let wide = self.batch_has_columns();
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Layers),
             title,
             None,
             self.batch_inline_tabs()

@@ -1028,7 +1028,6 @@ impl ShelluneView {
         let ux = copy::ux_for(self.workspace.locale());
         let strings = copy::session_logs_for(self.workspace.locale());
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Clock),
             ux.terminal_log_history.trim_end_matches('…').to_owned(),
             None,
             "logs.close",

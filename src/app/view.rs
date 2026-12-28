@@ -18509,13 +18509,14 @@ impl ShelluneView {
         &self,
         id: SharedString,
         icon: Icon,
-        label: &'static str,
+        label: impl Into<SharedString>,
         danger: bool,
         cx: &mut Context<Self>,
         click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let selector = id.to_string();
+        let label: SharedString = label.into();
         let button = if danger {
             components::danger_icon_button(icon, metrics)
         } else {
@@ -29141,6 +29142,7 @@ impl ShelluneView {
             tab_close_shown(selected, compact, keyboard_on),
             metrics,
         )
+        .tooltip(components::tooltip(self.strings().tab_menu_close))
         .on_click(cx.listener(move |this, _event, _window, cx| {
             cx.stop_propagation();
             this.request_close_tab_anchor(id, cx);
@@ -30307,6 +30309,7 @@ impl ShelluneView {
                         components::icon_only_button(Icon::Close, metrics)
                             .id("session.security.popover.close")
                             .debug_selector(|| "session.security.popover.close".to_owned())
+                            .tooltip(components::tooltip(copy::ux().tool_close))
                             .on_click(cx.listener(|view, _event, _window, cx| {
                                 view.security_popover_open = false;
                                 cx.notify();

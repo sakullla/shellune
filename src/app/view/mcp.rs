@@ -8031,7 +8031,6 @@ impl ShelluneView {
         let strings = copy::mcp_for(self.workspace.locale());
         let redesign = copy::mcp_redesign_ux::mcp_redesign_ux_for(self.workspace.locale());
         let can_retry = self.mcp_can_retry();
-        let ux = copy::ux();
         let metrics = self.metrics();
         let (status_tone, status_label) = if running {
             (Tone::Positive, strings.status_running)
@@ -8043,14 +8042,9 @@ impl ShelluneView {
         let enabled = self.mcp_enabled();
         let switch = self.mcp_control(
             McpStop::Enabled,
-            components::labelled_switch(
-                enabled,
-                if enabled { ux.notice_on } else { ux.notice_off },
-                "settings.mcp.enabled",
-                metrics,
-            )
-            .id("settings.mcp.enabled")
-            .debug_selector(|| "settings.mcp.enabled".to_owned()),
+            components::switch_target(enabled, metrics)
+                .id("settings.mcp.enabled")
+                .debug_selector(|| "settings.mcp.enabled".to_owned()),
             move |view, _by_key, _window, cx| view.set_mcp_enabled(!enabled, cx),
             cx,
         );

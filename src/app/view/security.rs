@@ -5879,7 +5879,7 @@ impl ShelluneView {
         let dialog = self.security.dialog.as_ref()?;
         let strings = self.security_strings();
         let metrics = self.metrics();
-        let (title, intro, icon, body, footer) = match dialog {
+        let (title, intro, body, footer) = match dialog {
             SecurityDialog::ImportKey {
                 pem,
                 passphrase,
@@ -5967,7 +5967,6 @@ impl ShelluneView {
                 (
                     strings.import_title.to_owned(),
                     Some(strings.import_intro.to_owned()),
-                    Icon::Import,
                     body,
                     footer,
                 )
@@ -6021,13 +6020,7 @@ impl ShelluneView {
                 );
                 let footer =
                     self.security_dialog_footer(strings.generate_submit, Variant::Primary, cx);
-                (
-                    strings.generate_title.to_owned(),
-                    None,
-                    Icon::Plus,
-                    body,
-                    footer,
-                )
+                (strings.generate_title.to_owned(), None, body, footer)
             }
             SecurityDialog::EditKey { key, refusal, .. } => {
                 let body = self
@@ -6043,7 +6036,6 @@ impl ShelluneView {
                 (
                     strings.edit_key_title.to_owned(),
                     Some(strings.edit_key_note.to_owned()),
-                    Icon::Pencil,
                     body,
                     footer,
                 )
@@ -6189,7 +6181,6 @@ impl ShelluneView {
                 (
                     strings.export_title.to_owned(),
                     (!*plain).then(|| strings.export_intro.to_owned()),
-                    Icon::Transfer,
                     body,
                     footer,
                 )
@@ -6239,7 +6230,6 @@ impl ShelluneView {
                 (
                     strings.rotate_title.to_owned(),
                     Some(copy::fill(strings.rotate_intro, &[("name", source)])),
-                    Icon::Refresh,
                     body,
                     footer,
                 )
@@ -6251,17 +6241,17 @@ impl ShelluneView {
             } => {
                 let (title, body) = self.security_delete_body(impact, scroll, refusal.as_ref(), cx);
                 let footer = self.security_dialog_footer(strings.delete, Variant::Danger, cx);
-                (title.to_owned(), None, Icon::Trash, body, footer)
+                (title.to_owned(), None, body, footer)
             }
             SecurityDialog::Credential(form) => {
-                let (title, icon) = if form.existing.is_some() {
-                    (strings.edit_credential_title, Icon::Pencil)
+                let title = if form.existing.is_some() {
+                    strings.edit_credential_title
                 } else {
-                    (strings.new_credential_title, Icon::Lock)
+                    strings.new_credential_title
                 };
                 let body = self.password_form_body(form, cx);
                 let footer = self.security_dialog_footer(strings.save, Variant::Primary, cx);
-                (title.to_owned(), None, icon, body, footer)
+                (title.to_owned(), None, body, footer)
             }
             SecurityDialog::DeleteTrust {
                 review,
@@ -6297,7 +6287,6 @@ impl ShelluneView {
                 (
                     strings.master_setup_title.to_owned(),
                     Some(strings.master_setup_intro.to_owned()),
-                    Icon::Lock,
                     body,
                     footer,
                 )
@@ -6322,7 +6311,6 @@ impl ShelluneView {
                 (
                     strings.master_unlock_title.to_owned(),
                     Some(strings.master_unlock_intro.to_owned()),
-                    Icon::Lock,
                     body,
                     footer,
                 )
@@ -6357,13 +6345,7 @@ impl ShelluneView {
                             .map(|reason| security_refusal_banner(reason, metrics)),
                     );
                 let footer = self.security_dialog_footer(strings.save, Variant::Primary, cx);
-                (
-                    strings.master_change_title.to_owned(),
-                    None,
-                    Icon::Lock,
-                    body,
-                    footer,
-                )
+                (strings.master_change_title.to_owned(), None, body, footer)
             }
             SecurityDialog::DisableLocalMaster { current, refusal } => {
                 let body = self
@@ -6383,7 +6365,6 @@ impl ShelluneView {
                 (
                     strings.master_disable_title.to_owned(),
                     Some(strings.master_disable_intro.to_owned()),
-                    Icon::Lock,
                     body,
                     footer,
                 )
@@ -6419,13 +6400,7 @@ impl ShelluneView {
                             .map(|reason| security_refusal_banner(reason, metrics)),
                     );
                 let footer = self.security_dialog_footer(strings.delete, Variant::Danger, cx);
-                (
-                    strings.master_reset_title.to_owned(),
-                    None,
-                    Icon::Trash,
-                    body,
-                    footer,
-                )
+                (strings.master_reset_title.to_owned(), None, body, footer)
             }
             SecurityDialog::BiometricRisk => {
                 let metrics = self.metrics();
@@ -6446,24 +6421,14 @@ impl ShelluneView {
                     Variant::Primary,
                     cx,
                 );
-                (
-                    strings.biometric_risk_title.to_owned(),
-                    None,
-                    Icon::Lock,
-                    body,
-                    footer,
-                )
+                (strings.biometric_risk_title.to_owned(), None, body, footer)
             }
         };
 
-        let (header, subtitle) = self.modal_header(
-            Some(icon),
-            title,
-            intro,
-            "security.dialog.close",
-            cx,
-            |this, cx| this.security_close_dialog(cx),
-        );
+        let (header, subtitle) =
+            self.modal_header(title, intro, "security.dialog.close", cx, |this, cx| {
+                this.security_close_dialog(cx)
+            });
         Some(self.modal_with(
             window,
             "security.dialog",

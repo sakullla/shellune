@@ -61,19 +61,9 @@ impl ShelluneView {
         };
 
         let prefix = subject.prefix();
-        let (header, subtitle) = self.modal_header_lead(
-            Some(components::modal_icon(
-                Icon::Trash,
-                Some(Tone::Danger),
-                metrics,
-            )),
-            title,
-            None,
-            None,
-            close,
-            cx,
-            move |view, cx| view.cancel_question(subject, cx),
-        );
+        let (header, subtitle) = self.modal_header(title, None, close, cx, move |view, cx| {
+            view.cancel_question(subject, cx)
+        });
         let body = div()
             .flex()
             .flex_col()

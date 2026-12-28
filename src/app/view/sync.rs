@@ -2732,7 +2732,6 @@ impl ShelluneView {
         let strings = self.sync_strings();
         let metrics = self.metrics();
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Refresh),
             strings.conflict_title.to_owned(),
             None,
             "sync.conflict.close",
@@ -3072,7 +3071,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let only_document = report.vault.is_empty();
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Refresh),
             if only_document {
                 strings.conflict_title
             } else {

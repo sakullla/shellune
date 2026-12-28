@@ -144,12 +144,7 @@ impl ShelluneView {
             .p(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(move || failure_id.to_string())
-            .child(components::form_heading(
-                Tone::Warning,
-                Icon::FolderOpen,
-                title,
-                metrics,
-            ))
+            .child(components::form_heading(title, metrics))
             .child(
                 div()
                     .whitespace_normal()

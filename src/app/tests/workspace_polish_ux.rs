@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// The design catalogue as a page of its own.
+struct CataloguePage(theme::Metrics);
+
+impl gpui::Render for CataloguePage {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        crate::app::catalog::design_catalog(self.0)
+    }
+}
+
 /// T8 multi-density viewport layout verification (R1-R10): verifies `1920x1080`, `1536x864`,
 /// `2560x1440`, and `1680x940` across EN/ZH and Dark/Light themes on Home, Settings, and
 /// Terminal + concurrent Right Dock + Bottom Drawer with zero overlap or overflow.
@@ -65,6 +78,36 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
         compact_metrics.hit_target() >= px(theme::HIT_TARGET),
         "Compact density preserves minimum hit target floor"
     );
+    // A full page's title keeps its size, margin and distance in step with the density,
+    // whatever sits beside it, and a switch draws only a word of its own.
+    for density in [
+        theme::EffectiveDensity::Compact,
+        theme::EffectiveDensity::Regular,
+        theme::EffectiveDensity::Comfortable,
+    ] {
+        let metrics = theme::Metrics::with_density(Zoom::Regular, density);
+        let (_, page) = cx
+            .cx
+            .add_window_view(move |_window, _cx| CataloguePage(metrics));
+        page.simulate_resize(size(px(1440.0), px(1000.0)));
+        page.run_until_parked();
+        let margin = px(24.0) * density.spacing_factor();
+        let head = bounds_of(page, "page.header");
+        let title = bounds_of(page, "header.title");
+        // Bounds are snapped to whole pixels.
+        assert!(
+            (title.left() - head.left() - margin).abs() < px(1.0),
+            "{density:?}"
+        );
+        assert!(title.top() > head.top() + margin - px(1.0), "{density:?}");
+        assert!(title.top() < head.top() + margin + px(8.0), "{density:?}");
+        assert_eq!(
+            bounds_of(page, "catalog.column.0").left(),
+            title.left(),
+            "{density:?}: the content starts under the title"
+        );
+        assert!(page.debug_bounds("catalog.switch.state").is_some());
+    }
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
             view.set_ui_density_for_test(UiDensity::Auto, cx);

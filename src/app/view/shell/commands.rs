@@ -138,6 +138,7 @@ impl ShelluneView {
                             Some(index) == selected,
                             false,
                             this.snippet_panel.query(),
+                            None,
                         )
                         .on_click(cx.listener(
                             move |view, _event, _, cx| {
@@ -447,6 +448,7 @@ impl ShelluneView {
             )
     }
 
+    /// One command of a list. `keys` ends its tooltip with what the keys do to it.
     pub(in crate::app::view) fn command_result(
         &self,
         snippet: &Snippet,
@@ -454,6 +456,7 @@ impl ShelluneView {
         selected: bool,
         picker: bool,
         query: &str,
+        keys: Option<&str>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let selector = if picker {
@@ -514,19 +517,21 @@ impl ShelluneView {
         } else {
             components::ControlState::Resting
         };
+        let mut tip = snippet.name().to_owned();
+        if let Some(folder) = snippet.folder() {
+            tip.push_str("  ");
+            tip.push_str(&folder.to_canonical());
+        }
+        if let Some(keys) = keys {
+            tip.push('\n');
+            tip.push_str(keys);
+        }
         components::list_row_frame(state, metrics)
             .h(metrics.scale(COMMAND_ROW_HEIGHT))
             .cursor_pointer()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
-            .tooltip(components::tooltip(SharedString::from(format!(
-                "{}  {}",
-                snippet.name(),
-                snippet
-                    .folder()
-                    .map(|f| f.to_canonical())
-                    .unwrap_or_default()
-            ))))
+            .tooltip(components::tooltip(tip))
             .child(
                 div()
                     .flex()
@@ -614,7 +619,7 @@ impl ShelluneView {
             .child(self.row_icon_button(
                 format!("snippet.edit.{index}").into(),
                 Icon::Pencil,
-                ux.snippet_edit,
+                format!("{} (F2)", ux.snippet_edit),
                 false,
                 cx,
                 move |this, cx| this.open_snippet_editor(Some(id), cx),
@@ -630,7 +635,7 @@ impl ShelluneView {
             .child(self.row_icon_button(
                 format!("snippet.delete.{index}").into(),
                 Icon::Trash,
-                ux.snippet_delete,
+                format!("{} (Del)", ux.snippet_delete),
                 true,
                 cx,
                 move |this, cx| {
@@ -912,6 +917,11 @@ impl ShelluneView {
             .flex_none()
             .items_center()
             .gap(metrics.space(spacing::TIGHT));
+        let platform = crate::app::nav::Platform::current();
+        let run_key = crate::app::keymap::keystroke_label(
+            &format!("{}-enter", platform.keystroke_modifier()),
+            platform,
+        );
         let actions = [false, true]
             .into_iter()
             .fold(actions, |actions, run| {
@@ -929,9 +939,17 @@ impl ShelluneView {
                     _ => ux.snippet_insert,
                 };
                 let (key, variant, hint) = if run {
-                    ("run", Variant::Secondary, ux.snippet_run_hint)
+                    (
+                        "run",
+                        Variant::Secondary,
+                        format!("{} ({run_key})", ux.snippet_run_hint),
+                    )
                 } else {
-                    ("insert", Variant::Primary, ux.snippet_fill_hint)
+                    (
+                        "insert",
+                        Variant::Primary,
+                        format!("{} (Enter)", ux.snippet_fill_hint),
+                    )
                 };
                 let button_id = format!("snippet.{key}.{index}");
                 let button = if let Some(reason) = unavailable {

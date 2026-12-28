@@ -245,7 +245,6 @@ impl ShelluneView {
             markdown::table_size(rows.len(), headers.len(), locale)
         );
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Grid),
             title,
             None,
             Some(copy.into_any_element()),

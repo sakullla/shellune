@@ -16,7 +16,6 @@ use super::security::SecurityPending;
 use super::{ShelluneView, shell};
 use crate::app::components::{self, Variant};
 use crate::app::copy;
-use crate::app::icons::Icon;
 use crate::app::remote::{self, ChainDraft};
 use crate::app::telnet::{AttemptOutcome, LinkEvent, TelnetAttempt, encrypted_route, jump_chain};
 use crate::app::terminal::{SourceEvent, TerminalPane};
@@ -708,14 +707,8 @@ impl ShelluneView {
         };
         let metrics = self.metrics();
         let strings = copy::telnet_for(self.workspace.locale());
-        let (header, subtitle) = self.modal_header_lead(
-            Some(components::modal_icon(
-                Icon::Lock,
-                Some(Tone::Warning),
-                metrics,
-            )),
+        let (header, subtitle) = self.modal_header(
             strings.confirm_title.to_owned(),
-            None,
             None,
             "telnet.confirm.close",
             cx,

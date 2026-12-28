@@ -469,7 +469,6 @@ impl ShelluneView {
         let tip = self.paste_tip(&summary, terminal, broadcast, has_input);
         let byte_size = bytes_text(text.len() as u64);
         let (header, _) = self.modal_header_with_trailing(
-            Some(Icon::Terminal),
             if runs {
                 words.paste_execute
             } else {

@@ -305,7 +305,7 @@ impl ShelluneView {
         &self,
         import: &Import,
         cx: &mut Context<Self>,
-    ) -> (String, Option<String>, Icon, Div, Div) {
+    ) -> (String, Option<String>, Div, Div) {
         let strings = self.security_strings();
         let metrics = self.metrics();
         let data = import.preview.clone();
@@ -424,13 +424,7 @@ impl ShelluneView {
                 cx,
             )
         };
-        (
-            strings.trust_review_import.to_owned(),
-            None,
-            Icon::Import,
-            body,
-            footer,
-        )
+        (strings.trust_review_import.to_owned(), None, body, footer)
     }
 }
 

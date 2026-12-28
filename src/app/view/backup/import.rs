@@ -16,7 +16,6 @@ impl ShelluneView {
             |name| name.to_string_lossy().into_owned(),
         );
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Import),
             strings.import_title.to_owned(),
             Some(file),
             "backup.import.close",

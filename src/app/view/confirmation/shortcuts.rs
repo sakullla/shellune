@@ -16,7 +16,6 @@ impl ShelluneView {
         let words = copy::ux_for(locale);
         let ux = copy::workbench_ux::workbench_ux_for(locale);
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Refresh),
             ux.shortcuts_reset_title.to_owned(),
             Some(copy::fill_count(
                 ux.shortcuts_reset_body,

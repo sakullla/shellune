@@ -259,7 +259,6 @@ impl ShelluneView {
             title.to_owned()
         };
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(if ssh { Icon::Server } else { Icon::Plug }),
             title,
             None,
             (!editing).then(|| {

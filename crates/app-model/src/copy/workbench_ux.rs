@@ -294,9 +294,7 @@ locale_table! {
         palette_limited: "Showing {shown} of {total}", "显示 {shown} / {total} 项";
         palette_scope_reset: "Search all categories", "在全部分类中搜索";
         palette_clear_query: "Clear search", "清空搜索";
-        palette_switch: "Switch", "切换";
         palette_quick_ssh: "Temporary SSH", "临时 SSH";
-        palette_confirm_action: "Apply", "应用";
         paste_source: "Broadcast from", "发起会话";
         paste_execute: "Review command", "确认执行命令";
         paste_to_group: "Paste to group", "粘贴到广播组";

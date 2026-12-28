@@ -3838,7 +3838,6 @@ impl ShelluneView {
             cx.notify();
         };
         let (header, subtitle) = self.modal_header(
-            Some(Icon::File),
             strings.template_manager_title.to_owned(),
             Some(strings.template_manager_subtitle.to_owned()),
             "notes.template_manager.close",
@@ -4194,7 +4193,6 @@ impl ShelluneView {
             cx.notify();
         };
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Terminal),
             title.to_owned(),
             Some(strings.template_subtitle.to_owned()),
             "notes.template_fill.close",
@@ -4689,7 +4687,6 @@ impl ShelluneView {
             None => strings.title.to_owned(),
         };
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::File),
             modal_title,
             editing.is_none().then(|| strings.subtitle.to_owned()),
             None,

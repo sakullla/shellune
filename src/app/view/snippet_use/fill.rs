@@ -474,7 +474,6 @@ impl ShelluneView {
             ),
         };
         let (header, subtitle) = self.modal_header(
-            Some(indicator),
             title,
             None,
             "snippet.fill.close",
@@ -556,6 +555,11 @@ impl ShelluneView {
             }
         };
         let available = complete && issue.is_none();
+        let platform = crate::app::nav::Platform::current();
+        let shortcut = crate::app::keymap::keystroke_label(
+            &format!("{}-enter", platform.keystroke_modifier()),
+            platform,
+        );
         let confirm = components::compact_button_with_state(
             action,
             Variant::Primary,
@@ -571,7 +575,9 @@ impl ShelluneView {
             button.tooltip(components::tooltip(issue))
         })
         .when(issue.is_none(), |button| {
-            button.on_click(cx.listener(|view, _, _, cx| view.confirm_snippet_fill(cx)))
+            button
+                .tooltip(components::tooltip(format!("{action} ({shortcut})")))
+                .on_click(cx.listener(|view, _, _, cx| view.confirm_snippet_fill(cx)))
         });
         let batch = fill.offers_batch().then(|| {
             components::compact_button_with_state(
@@ -588,30 +594,26 @@ impl ShelluneView {
             .on_key_down(cx.listener(Self::fill_key))
             .on_click(cx.listener(|view, _, _, cx| view.snippet_fill_to_batch(cx)))
         });
-        let platform = crate::app::nav::Platform::current();
-        let shortcut = crate::app::keymap::keystroke_label(
-            &format!("{}-enter", platform.keystroke_modifier()),
-            platform,
-        );
         let note = if let Some(var) = fill.missing.and_then(|i| fill.variables.get(i)) {
-            components::form_hint(
-                copy::fill(strings.fill_missing, &[("name", &var.name)]),
-                metrics,
+            Some(
+                components::form_hint(
+                    copy::fill(strings.fill_missing, &[("name", &var.name)]),
+                    metrics,
+                )
+                .text_color(Tone::Danger.text())
+                .debug_selector(|| "snippet.fill.missing".into()),
             )
-            .text_color(Tone::Danger.text())
-            .debug_selector(|| "snippet.fill.missing".into())
         } else if empty {
-            components::form_hint(strings.fill_empty, metrics).text_color(Tone::Warning.text())
-        } else if let Some(reason) = issue {
-            components::form_hint(reason, metrics).text_color(Tone::Warning.text())
-        } else {
-            components::form_hint(
-                copy::fill(strings.fill_next, &[("key", &shortcut)]),
-                metrics,
+            Some(
+                components::form_hint(strings.fill_empty, metrics).text_color(Tone::Warning.text()),
             )
+        } else {
+            issue.map(|reason| {
+                components::form_hint(reason, metrics).text_color(Tone::Warning.text())
+            })
         };
         let footer = components::modal_footer(metrics)
-            .child(div().flex_1().min_w_0().truncate().child(note))
+            .child(div().flex_1().min_w_0().truncate().children(note))
             .child(self.text_button(
                 "snippet.fill.cancel".into(),
                 strings.fill_cancel,

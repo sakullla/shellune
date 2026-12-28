@@ -8,8 +8,6 @@ locale_table! {
     TabsPanesUxStrings, ENGLISH_TABS_PANES_UX, CHINESE_TABS_PANES_UX {
         clear_filter: "Clear search", "清空搜索";
         no_tabs: "No open tabs", "暂无打开的标签";
-        switch: "Switch", "切换";
-        rename: "Rename", "重命名";
         /// What hovering a background tab's bell dot says.
         tab_mark_bell_tip:
             "A bell rang in this tab. Open the tab to clear the mark.",

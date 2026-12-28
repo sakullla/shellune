@@ -39,59 +39,6 @@ mod history;
 mod rename;
 pub(super) mod tabs;
 
-/// The bottom line of a searchable list - the palette, the shortcut commands and their
-/// chooser: what the keys do here, over the same rule (R9).
-pub(super) fn picker_footer(metrics: Metrics) -> Div {
-    components::modal_footer(metrics)
-        .justify_start()
-        .gap(metrics.space(spacing::BASE))
-        .text_size(metrics.caption_size())
-        .text_color(theme::swatch(colors::TEXT_SECONDARY))
-}
-
-/// One key of a [`picker_footer`] and what it does.
-pub(super) fn key_hint(
-    keys: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    metrics: Metrics,
-) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::NARROW))
-        .child(components::kbd(keys, metrics))
-        .child(label.into())
-}
-
-/// A sentence of keys, "↑↓ select · Enter fill in", drawn as [`key_hint`]s. What does
-/// not fit is left out whole.
-pub(super) fn key_hints(text: &str, metrics: Metrics) -> Div {
-    let named = |word: &str| {
-        matches!(word, "Tab" | "Esc" | "F2")
-            || word.ends_with("Enter")
-            || word.contains('+')
-            || !word.chars().any(|c| c.is_alphanumeric())
-            || word.starts_with('⌘')
-    };
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .min_w_0()
-        .h(metrics.compact_control_height())
-        .overflow_hidden()
-        .gap(metrics.space(spacing::SNUG))
-        .text_size(metrics.caption_size())
-        .text_color(theme::swatch(colors::TEXT_SECONDARY))
-        .children(text.split('·').map(|part| {
-            let words: Vec<&str> = part.split_whitespace().collect();
-            let keys = words.iter().take_while(|word| named(word)).count();
-            key_hint(words[..keys].join(" "), words[keys..].join(" "), metrics)
-                .h(metrics.compact_control_height())
-        }))
-}
-
 /// A template preview temporarily covers the palette. Keep its actual field so
 /// the query, selection and caret survive while the result catalogue is refreshed.
 pub(super) struct PaletteReturn {
@@ -4649,6 +4596,7 @@ impl ShelluneView {
         index: usize,
         rule: shellune_core::CustomHighlightRule,
         ring: &DialogRing,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
@@ -4666,6 +4614,14 @@ impl ShelluneView {
             ),
             cx,
         );
+        // The keyboard on the row or on its switch chooses it.
+        let attention = components::Attention {
+            cursor: ["row", "toggle"].into_iter().any(|part| {
+                ring.handle(format!("highlights.{part}.{index}"), cx)
+                    .is_focused(window)
+            }),
+            ..Default::default()
+        };
         let toggle = ring
             .control(
                 format!("highlights.toggle.{index}"),
@@ -4754,7 +4710,12 @@ impl ShelluneView {
                     .text_color(theme::swatch(colors::TEXT_MUTED))
                     .child(color),
             )
-            .child(delete)
+            .child(components::RevealedActions::new(
+                format!("highlights.actions.{index}"),
+                components::ROW_GROUP,
+                attention,
+                div().flex().child(delete),
+            ))
     }
 
     /// The editor of one rule: what to match, its colour, and the rest folded away.
@@ -5137,7 +5098,6 @@ impl ShelluneView {
             HighlightView::Import => (ops.highlights_import_title, None),
         };
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Pencil),
             title.to_owned(),
             desc.map(str::to_owned),
             menu_button,
@@ -5173,7 +5133,7 @@ impl ShelluneView {
                     .track_scroll(&modal.scroll)
                     .overflow_y_scroll();
                 for (index, rule) in rules.into_iter().enumerate() {
-                    list = list.child(self.highlight_rule_row(index, rule, &ring, cx));
+                    list = list.child(self.highlight_rule_row(index, rule, &ring, window, cx));
                 }
                 list.into_any_element()
             }

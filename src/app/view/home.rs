@@ -4579,16 +4579,10 @@ impl ShelluneView {
                 format!("{} “{}”", ux.hosts_group_delete, path.to_canonical())
             }
         };
-        let (header, subtitle) = self.modal_header(
-            Some(Icon::Folder),
-            title,
-            None,
-            "hosts.group.close",
-            cx,
-            |this, cx| {
+        let (header, subtitle) =
+            self.modal_header(title, None, "hosts.group.close", cx, |this, cx| {
                 this.close_group_dialog(cx);
-            },
-        );
+            });
 
         // Moving and deleting ask one thing: where the hosts go. The dialog is a picker
         // for that - a search over the groups that also takes a new path - and nothing

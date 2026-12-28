@@ -954,11 +954,7 @@ pub struct Strings {
     pub palette_clear_tab_accent: &'static str,
     /// Marks the session already on screen.
     pub palette_current: &'static str,
-    /// Footer hint: arrow keys.
-    pub palette_key_move: &'static str,
-    /// Footer hint: Enter.
-    pub palette_key_run: &'static str,
-    /// Footer hint: Escape.
+    /// Closes a panel or a dialog.
     pub palette_key_close: &'static str,
     /// Tab menu: open another session like this one.
     pub tab_menu_duplicate: &'static str,
@@ -1865,8 +1861,6 @@ pub static ENGLISH: Strings = Strings {
     palette_restore_tab_title: "Use the automatic tab title",
     palette_clear_tab_accent: "Clear the tab colour",
     palette_current: "Current",
-    palette_key_move: "Select",
-    palette_key_run: "Open",
     palette_key_close: "Close",
     tab_menu_duplicate: "Duplicate tab",
     tab_menu_close: "Close tab",
@@ -2532,8 +2526,6 @@ pub static CHINESE: Strings = Strings {
     palette_restore_tab_title: "恢复标签自动标题",
     palette_clear_tab_accent: "不设标签辨识色",
     palette_current: "当前",
-    palette_key_move: "选择",
-    palette_key_run: "打开",
     palette_key_close: "关闭",
     tab_menu_duplicate: "复制标签",
     tab_menu_close: "关闭标签",
@@ -3001,10 +2993,6 @@ pub struct UxStrings {
     pub settings_finished_notice: &'static str,
     /// Marks the tab only when the shell reports the end
     pub settings_finished_notice_hint: &'static str,
-    /// A reminder that is on
-    pub notice_on: &'static str,
-    /// A reminder that is off
-    pub notice_off: &'static str,
     /// Terminal
     pub settings_terminal: &'static str,
     /// Font size
@@ -3373,8 +3361,6 @@ pub struct UxStrings {
     pub snippet_name_placeholder: &'static str,
     /// Placeholder of the command field; names the key that adds a line
     pub snippet_body_placeholder: &'static str,
-    /// Editor key hint under the fields
-    pub snippet_editor_keys: &'static str,
     /// Button: save the command
     pub snippet_save: &'static str,
     /// Row button: write the command into the terminal without running it
@@ -4053,8 +4039,6 @@ pub struct UxStrings {
     pub snippet_search_placeholder: &'static str,
     /// Empty state when shortcut command search matches nothing
     pub snippet_search_empty: &'static str,
-    /// Keyboard hint in shortcut command dialog footer
-    pub snippet_keys_hint: &'static str,
     /// Placeholder for Quick Connect address field
     pub quick_address_placeholder: &'static str,
     /// Reset button for modified settings
@@ -4195,8 +4179,6 @@ impl UxStrings {
             self.settings_bell_notice_hint,
             self.settings_finished_notice,
             self.settings_finished_notice_hint,
-            self.notice_on,
-            self.notice_off,
             self.settings_terminal,
             self.settings_font_size,
             self.settings_font_size_hint,
@@ -4437,7 +4419,6 @@ impl UxStrings {
             self.snippet_field_body,
             self.snippet_name_placeholder,
             self.snippet_body_placeholder,
-            self.snippet_editor_keys,
             self.snippet_save,
             self.snippet_insert,
             self.snippet_run,
@@ -4776,7 +4757,6 @@ impl UxStrings {
             self.batch_step_from_snippet,
             self.snippet_search_placeholder,
             self.snippet_search_empty,
-            self.snippet_keys_hint,
             self.quick_address_placeholder,
             self.settings_reset_default,
             self.sync_unsaved_changes,
@@ -4869,8 +4849,6 @@ pub static ENGLISH_UX: UxStrings = UxStrings {
     settings_bell_notice_hint: "Marks the tab of a shell that rang while you were elsewhere; the bell byte still reaches the program",
     settings_finished_notice: "Command ended",
     settings_finished_notice_hint: "Marks the tab only when the shell itself reports the end; a shell without integration never marks one",
-    notice_on: "On",
-    notice_off: "Off",
     settings_terminal: "Terminal",
     settings_font_size: "Font size",
     settings_font_size_hint: "Used by new terminals and the open ones",
@@ -5114,7 +5092,6 @@ included",
     snippet_field_body: "Command",
     snippet_name_placeholder: "Deploy the service",
     snippet_body_placeholder: "make deploy && obsctl status",
-    snippet_editor_keys: "Enter for a new line  ·  {save_key} to save",
     snippet_save: "Save command",
     snippet_insert: "Fill in",
     snippet_run: "Run",
@@ -5453,7 +5430,6 @@ included",
     batch_step_from_snippet: "Insert command",
     snippet_search_placeholder: "Filter shortcut commands\u{2026}",
     snippet_search_empty: "No matching shortcut commands.",
-    snippet_keys_hint: "↑↓ select · Enter fill in · {run_key} run · F2 edit · Esc close",
     quick_address_placeholder: "host.example.com or deploy@host:2222",
     settings_reset_default: "Reset",
     sync_unsaved_changes: "Unsaved changes — click Save before syncing",
@@ -5544,8 +5520,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     settings_bell_notice_hint: "你在别处时响铃的 Shell，其标签会被标记；响铃字节仍照常送到程序",
     settings_finished_notice: "命令结束",
     settings_finished_notice_hint: "只有 Shell 自己报告命令结束时才标记标签；没有 Shell 集成不会产生该标记",
-    notice_on: "开",
-    notice_off: "关",
     settings_terminal: "终端",
     settings_font_size: "字号",
     settings_font_size_hint: "新终端和已打开的终端都会使用",
@@ -5786,7 +5760,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     snippet_field_body: "命令正文",
     snippet_name_placeholder: "部署服务",
     snippet_body_placeholder: "例如 make deploy && obsctl status",
-    snippet_editor_keys: "Enter 换行  ·  {save_key} 保存",
     snippet_save: "保存命令",
     snippet_insert: "填入",
     snippet_run: "执行",
@@ -6125,7 +6098,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_step_from_snippet: "插入快捷命令",
     snippet_search_placeholder: "搜索快捷命令\u{2026}",
     snippet_search_empty: "没有匹配的快捷命令。",
-    snippet_keys_hint: "↑↓ 选择 · Enter 填入 · {run_key} 执行 · F2 编辑 · Esc 关闭",
     quick_address_placeholder: "host.example.com 或 deploy@host:2222",
     settings_reset_default: "重置",
     sync_unsaved_changes: "有未保存的修改——请先点击保存再同步",
@@ -7563,10 +7535,6 @@ snippet_var_strings! {
     template_copy: "Copy template", "复制模板";
     template_copy_hint: "Copy the original text with placeholders", "复制原文，保留变量占位符";
     delivery_lines: "Line by line · {ms} ms", "逐行发送 · 间隔 {ms} 毫秒";
-    keyboard_manage: "↑↓ select  ·  F2 edit  ·  {new_key} new  ·  Esc close", "↑↓ 选择  ·  F2 编辑  ·  {new_key} 新建  ·  Esc 关闭";
-    keyboard_new: "{new_key} new  ·  Esc close", "{new_key} 新建  ·  Esc 关闭";
-    confirm_keys: "← → choose  ·  Enter confirm  ·  Esc cancel", "← → 选择  ·  Enter 确认  ·  Esc 取消";
-    choose_keys: "↑↓ select  ·  Enter apply  ·  Esc close menu", "↑↓ 选择  ·  Enter 应用  ·  Esc 收起菜单";
     retry_read: "Try again", "重新读取";
     retry_done: "Commands reloaded", "快捷命令已重新载入";
     show_path: "Copy file path", "复制文件路径";
@@ -7620,8 +7588,6 @@ snippet_var_strings! {
     filter_all_folders: "All folders", "全部目录";
     /// List filter label: folders
     filter_folders: "Folders", "目录";
-    /// Added to the manager's key hint when it has filters
-    filter_keys: "Tab ←→ filter", "Tab ←→ 筛选";
     /// Title of the form that fills in a command's variables, before inserting it
     fill_title_insert: "Fill in {name}", "填写 {name}";
     /// Title of the form when the command will run
@@ -7659,7 +7625,6 @@ snippet_var_strings! {
     fill_left: "{count} required fields left", "还需填写 {count} 项";
     fill_left_one: "1 required field left", "还需填写 1 项";
     fill_ready: "All set", "已填完";
-    fill_next: "Enter next  ·  {key} continue", "Enter 下一项  ·  {key} 继续";
     /// A batch task is already running, so no new one is opened
     batch_busy: "A batch task is running. Open it when it is done to run this command on more hosts.",
         "已有批量任务在运行，请在其结束后再在多台主机上执行此命令。";
@@ -11177,8 +11142,6 @@ shared_strings! {
     picker_no_match: "No matches", "没有匹配项";
     /// A picker has nothing to offer
     picker_empty: "Nothing to choose from", "暂无可选项";
-    /// The keys a picker answers
-    picker_keys: "↑↓ move · Enter choose · Esc close", "↑↓ 移动 · Enter 选择 · Esc 关闭";
     /// Action button on a toast about a saved note
     toast_open_note: "Open note", "打开笔记";
     /// Transient copied label on copy buttons

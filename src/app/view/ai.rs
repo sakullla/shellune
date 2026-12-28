@@ -7448,7 +7448,6 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = copy::ai_for(self.workspace.locale());
         let (header, subtitle) = self.modal_header_with_trailing(
-            Some(Icon::Sparkle),
             strings.panel_title.to_owned(),
             None,
             None,
@@ -11866,7 +11865,6 @@ impl ShelluneView {
             (false, None) => "Providers and models",
         };
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Sparkle),
             title.to_owned(),
             None,
             "ai.models.close",

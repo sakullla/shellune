@@ -142,6 +142,12 @@ fn inputs(metrics: Metrics) -> Div {
             samples(metrics)
                 .child(components::switch(true, metrics))
                 .child(components::switch(false, metrics))
+                .child(components::labelled_switch(
+                    true,
+                    "Enabled",
+                    "catalog.switch",
+                    metrics,
+                ))
                 .child(components::checkbox(
                     "catalog.check.on",
                     "On",
@@ -473,18 +479,26 @@ pub fn design_catalog(metrics: Metrics) -> gpui::Stateful<Div> {
         .bg(theme::swatch(palette::CANVAS))
         .text_color(theme::swatch(palette::TEXT_PRIMARY))
         .text_size(metrics.body_size())
-        .p(metrics.scale(spacing::LOOSE))
+        // The catalogue is a full page itself, so its own head is the sample.
+        .child(components::page_header(
+            "Design catalogue · token v2",
+            Some(
+                div()
+                    .text_size(metrics.body_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child("3 / 24")
+                    .into_any_element(),
+            ),
+            Some(
+                components::compact_button("New host", Variant::Primary, metrics)
+                    .into_any_element(),
+            ),
+            metrics,
+        ))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(metrics.scale(spacing::BASE))
-                .child(
-                    div()
-                        .text_size(metrics.heading_size())
-                        .font_weight(metrics.title_weight())
-                        .child("Design catalogue · token v2"),
-                )
+                .px(metrics.space(components::PAGE_MARGIN))
+                .pb(metrics.space(components::PAGE_MARGIN))
                 .child(grid),
         )
 }

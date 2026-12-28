@@ -388,7 +388,6 @@ impl ShelluneView {
         let name = editor.name.read(cx).text().trim().to_owned();
         let destructive = self.snippet_panel.destructive;
         let (header, subtitle) = self.modal_header(
-            Some(Icon::Pencil),
             labels.discard_title.to_owned(),
             None,
             "snippet.discard.close",
@@ -411,7 +410,6 @@ impl ShelluneView {
                 },
                 metrics,
             ))
-            .child(components::form_hint(labels.confirm_keys, metrics))
             .into_any_element();
         let footer = components::modal_footer(metrics)
             .child(
@@ -689,28 +687,26 @@ impl ShelluneView {
                     )
                 })
                 .map(|e| copy::snippet_problem_text(&e, locale));
-        let hint = match editor.problem.as_ref().or(limit.as_ref()) {
-            Some(reason) => components::form_hint(reason.clone(), metrics)
+        let problem = editor.problem.as_ref().or(limit.as_ref()).map(|reason| {
+            components::form_hint(reason.clone(), metrics)
                 .text_color(theme::swatch(palette::DANGER))
-                .debug_selector(|| "snippet.editor.limit".into()),
-            None => components::form_hint(
-                copy::fill(ux.snippet_editor_keys, &[("save_key", &save_key)]),
-                metrics,
-            ),
-        };
+                .debug_selector(|| "snippet.editor.limit".into())
+        });
         let writable = self.snippets.can_write();
         let save = if writable {
+            let label = if copy {
+                labels.save_copy
+            } else {
+                ux.snippet_save
+            };
             self.text_button(
                 "snippet.editor.save".into(),
-                if copy {
-                    labels.save_copy
-                } else {
-                    ux.snippet_save
-                },
+                label,
                 Variant::Primary,
                 cx,
                 move |this, cx| this.save_snippet_editor(copy, cx),
             )
+            .tooltip(components::tooltip(format!("{label} ({save_key})")))
         } else {
             components::compact_button_with_state(
                 ux.snippet_save,
@@ -722,7 +718,7 @@ impl ShelluneView {
             .debug_selector(|| "snippet.editor.save".to_owned())
         };
         components::modal_footer(metrics)
-            .child(div().flex_1().min_w_0().child(hint))
+            .child(div().flex_1().min_w_0().children(problem))
             .child(self.text_button(
                 "snippet.editor.cancel".into(),
                 ux.fwd_cancel,

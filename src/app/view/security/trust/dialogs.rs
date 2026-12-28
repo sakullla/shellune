@@ -7,7 +7,7 @@ const REVIEW_ROW: f32 = 64.;
 const REVIEW_CONFLICT_ROW: f32 = 88.;
 const VISIBLE_ENTRIES: usize = 5;
 
-type DialogParts = (String, Option<String>, Icon, Div, Div);
+type DialogParts = (String, Option<String>, Div, Div);
 
 impl ShelluneView {
     pub(in super::super) fn trust_details_dialog(
@@ -118,13 +118,7 @@ impl ShelluneView {
             )
             .h(metrics.control_height()),
         );
-        (
-            strings.trust_details_title.to_owned(),
-            None,
-            Icon::Lock,
-            body,
-            footer,
-        )
+        (strings.trust_details_title.to_owned(), None, body, footer)
     }
 
     pub(in super::super) fn trust_review_dialog(
@@ -293,6 +287,6 @@ impl ShelluneView {
                 )),
         );
         let footer = self.security_dialog_footer(strings.trust_delete_action, Variant::Danger, cx);
-        (title, None, Icon::Trash, body, footer)
+        (title, None, body, footer)
     }
 }

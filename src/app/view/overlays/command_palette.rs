@@ -41,8 +41,6 @@ impl ShelluneView {
         let width =
             px(components::PALETTE_WIDTH).min(viewport.width - metrics.space(spacing::LOOSE) * 2.0);
         let (mode, query) = palette::parse_query(&self.palette_query);
-        let results = &self.palette_matches.entries;
-        let selected = results.get(self.palette_selected);
         let search_state =
             components::field_state(field.read(cx).focus_handle().is_focused(window), false);
         let panel = components::popover_surface()
@@ -82,7 +80,7 @@ impl ShelluneView {
                 "palette.scrollbar",
                 self.palette_scroll.clone(),
             ))
-            .child(self.palette_footer(selected));
+            .children(self.palette_count());
 
         Some(
             super::super::overlay_layer().child(
@@ -283,62 +281,24 @@ impl ShelluneView {
             )
     }
 
-    fn palette_footer(&self, selected: Option<&Entry>) -> Div {
+    /// How many results there are, said only when some are left out.
+    fn palette_count(&self) -> Option<Div> {
         let metrics = self.metrics();
-        let strings = self.strings();
-        let wb = workbench_ux_for(self.workspace.locale());
-        let ux = copy::ux();
-        let hint = |keys: &'static str, label: &'static str| key_hint(keys, label, metrics);
         let total = self.palette_matches.total;
         let shown = self.palette_matches.entries.len();
-        // How many there are is said only when some are left out.
-        let count = (total > shown).then(|| {
-            copy::fill(
-                wb.palette_limited,
-                &[("shown", &shown.to_string()), ("total", &total.to_string())],
-            )
-        });
-        picker_footer(metrics)
-            .when(shown > 1, |bar| {
-                bar.child(hint("↑↓", strings.palette_key_move))
-            })
-            .when_some(selected, |bar, entry| {
-                let verb = match entry.command {
-                    Command::Switch(_) => wb.palette_switch,
-                    Command::Shell(_) => ux.new_terminal,
-                    Command::Connect(_) | Command::QuickConnectDirect => strings.remote_connect,
-                    Command::InsertSnippet(_) => ux.snippet_insert,
-                    Command::PreviewBatchTemplate(_) => strings.import_preview,
-                    Command::CycleTheme
-                    | Command::ToggleSidebar
-                    | Command::ToggleLanguage
-                    | Command::ToggleFocusMode
-                    | Command::ToggleMcpServer
-                    | Command::TogglePaneZoom
-                    | Command::ToggleBroadcast => wb.palette_switch,
-                    Command::CycleTextSize
-                    | Command::CycleMotion
-                    | Command::ToggleFavorite(_)
-                    | Command::StepTerminalFont(_, _)
-                    | Command::ResetTerminalFont(_)
-                    | Command::CycleTabAccent(_)
-                    | Command::ClearTabAccent(_)
-                    | Command::RestoreTabTitle(_) => wb.palette_confirm_action,
-                    Command::CloseTab(_) => strings.palette_key_close,
-                    _ => strings.palette_key_run,
-                };
-                bar.child(hint("↵", verb))
-                    .when(matches!(entry.command, Command::InsertSnippet(_)), |bar| {
-                        bar.child(hint("Shift ↵", ux.snippet_run))
-                    })
-            })
-            .child(hint("Esc", strings.palette_key_close))
-            .child(div().flex_1())
-            .children(count.map(|count| {
-                div()
-                    .debug_selector(|| "palette.count".to_owned())
-                    .child(count)
-            }))
+        (total > shown).then(|| {
+            div()
+                .debug_selector(|| "palette.count".to_owned())
+                .flex_none()
+                .px(metrics.space(spacing::LOOSE))
+                .pb(metrics.space(spacing::SNUG))
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(colors::TEXT_SECONDARY))
+                .child(copy::fill(
+                    workbench_ux_for(self.workspace.locale()).palette_limited,
+                    &[("shown", &shown.to_string()), ("total", &total.to_string())],
+                ))
+        })
     }
 
     fn palette_row(
