@@ -7,7 +7,6 @@ use crate::app::components::{ButtonSize, ControlState};
 const INPUT_BASIS: f32 = 176.;
 const TIMEOUT_WIDTH: f32 = 124.;
 const DIAGNOSTIC_HEIGHT: f32 = 128.;
-const EMPTY_DESCRIPTION_WIDTH: f32 = 430.;
 const ARGUMENTS_BASIS: f32 = 258.;
 const SECRETS_HEADING_BASIS: f32 = 242.;
 const KEY_BASIS: f32 = 150.;
@@ -38,8 +37,9 @@ fn row(metrics: theme::Metrics) -> Div {
         .gap(metrics.space(spacing::TIGHT))
 }
 
+/// One row of a card, which keeps the room around it.
 fn section(metrics: theme::Metrics) -> Div {
-    stack(metrics).flex_none().py(metrics.space(spacing::SNUG))
+    stack(metrics).flex_none()
 }
 
 fn title(text: impl Into<SharedString>, metrics: theme::Metrics) -> Div {
@@ -147,40 +147,33 @@ impl ShelluneView {
             );
         }
         if let Some(editor) = self.ext_mcp.editor.as_ref() {
-            return card.child(self.settings_ext_mcp_editor(editor, cx));
+            return self.settings_ext_mcp_editor(editor, cx);
         }
         let servers = self.ext_mcp.library.servers();
         if servers.is_empty() {
             return card.child(
-                stack(metrics)
-                    .items_center()
-                    .py(metrics.space(spacing::LOOSE + spacing::BASE))
-                    .gap(metrics.space(spacing::SNUG))
+                components::card(metrics)
+                    .w_full()
                     .debug_selector(|| "settings.ext_mcp.empty".to_owned())
-                    .child(icons::icon(
+                    .child(components::empty_state(
                         Icon::Plug,
-                        metrics.control_height(),
-                        theme::swatch(palette::ACCENT),
-                    ))
-                    .child(
-                        stack(metrics)
-                            .items_center()
-                            .debug_selector(|| "settings.ext_mcp.header".to_owned())
-                            .child(title(wb.ext_mcp_empty, metrics))
-                            .child(
-                                caption(ux.external_empty, metrics)
-                                    .max_w(metrics.scale(EMPTY_DESCRIPTION_WIDTH))
-                                    .text_center(),
-                            ),
-                    )
-                    .child(self.ext_mcp_add_button(cx)),
+                        wb.ext_mcp_empty,
+                        Some(ux.external_empty.into()),
+                        Some(self.ext_mcp_add_button(cx).into_any_element()),
+                        metrics,
+                    )),
             );
         }
-        card.children(
-            servers
-                .iter()
-                .enumerate()
-                .map(|(index, server)| self.settings_ext_mcp_server_row(index, server, cx)),
+        let rows = servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| self.settings_ext_mcp_server_row(index, server, cx))
+            .collect();
+        self.settings_group(
+            "ext-mcp-clients",
+            super::super::settings::words(locale, "Servers", "已添加的服务"),
+            None,
+            rows,
         )
     }
 
@@ -630,27 +623,48 @@ impl ShelluneView {
         let wb = copy::workbench_ux::workbench_ux_for(locale);
         let ux = mcp_redesign_ux_for(locale);
         let stdio = editor.transport_kind == ExternalMcpTransportKind::Stdio;
-        let mut form = stack(metrics)
-            .gap(px(0.))
-            .debug_selector(|| "settings.ext_mcp.editor".to_owned());
+        let heading = if editor.id.is_some() {
+            ux.external_edit
+        } else {
+            wb.ext_mcp_add
+        };
+        // One card from the first field to Save, which closes it.
+        let form = |rows: Vec<Div>| {
+            self.settings_group("ext-mcp-clients", heading, None, rows)
+                .debug_selector(|| "settings.ext_mcp.editor".to_owned())
+        };
         if editor.saving {
-            return form.child(
+            return form(vec![
                 row(metrics)
                     .child(components::loading_indicator(metrics))
                     .child(inline_title(ux.external_save_busy, metrics)),
-            );
+            ]);
         }
+        let transport = components::segmented(metrics)
+            .child(
+                self.ext_mcp_control(
+                    "settings.ext_mcp.editor.transport.stdio",
+                    components::segment(ux.external_stdio, stdio, metrics),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ext_mcp_switch_transport(ExternalMcpTransportKind::Stdio, cx)
+                })),
+            )
+            .child(
+                self.ext_mcp_control(
+                    "settings.ext_mcp.editor.transport.http",
+                    components::segment(ux.external_http, !stdio, metrics),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ext_mcp_switch_transport(ExternalMcpTransportKind::StreamableHttp, cx)
+                })),
+            );
         let header = row(metrics)
             .debug_selector(|| "settings.ext_mcp.editor.header".to_owned())
             .justify_between()
-            .child(inline_title(
-                if editor.id.is_some() {
-                    ux.external_edit
-                } else {
-                    wb.ext_mcp_add
-                },
-                metrics,
-            ))
+            .child(transport)
             .child(
                 self.ext_mcp_control(
                     "settings.ext_mcp.editor.enabled",
@@ -693,33 +707,10 @@ impl ShelluneView {
                 .w(metrics.scale(TIMEOUT_WIDTH))
                 .max_w_full(),
             );
-        let transport = components::segmented(metrics)
-            .child(
-                self.ext_mcp_control(
-                    "settings.ext_mcp.editor.transport.stdio",
-                    components::segment(ux.external_stdio, stdio, metrics),
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ext_mcp_switch_transport(ExternalMcpTransportKind::Stdio, cx)
-                })),
-            )
-            .child(
-                self.ext_mcp_control(
-                    "settings.ext_mcp.editor.transport.http",
-                    components::segment(ux.external_http, !stdio, metrics),
-                    cx,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ext_mcp_switch_transport(ExternalMcpTransportKind::StreamableHttp, cx)
-                })),
-            );
         let mut fields = stack(metrics)
             .gap(metrics.space(spacing::SNUG))
-            .pb(metrics.space(spacing::BASE))
             .child(header)
-            .child(common)
-            .child(row(metrics).child(transport));
+            .child(common);
         if stdio {
             fields = fields
                 .child(
@@ -794,9 +785,6 @@ impl ShelluneView {
                 );
             }
         }
-        form = form
-            .child(fields)
-            .child(self.ext_mcp_secret_fields(editor, cx));
         let mut policy = section(metrics).child(
             row(metrics)
                 .justify_between()
@@ -811,8 +799,12 @@ impl ShelluneView {
         if editor.default_grant == ExternalMcpGrant::Always {
             policy = policy.child(caption(ux.external_risk, metrics));
         }
-        form.child(policy)
-            .child(self.ext_mcp_editor_actions(editor, cx))
+        form(vec![
+            fields,
+            self.ext_mcp_secret_fields(editor, cx),
+            policy,
+            self.ext_mcp_editor_actions(editor, cx),
+        ])
     }
 
     fn ext_mcp_secret_fields(&self, editor: &ExternalMcpEditor, cx: &mut Context<Self>) -> Div {

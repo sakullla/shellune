@@ -372,22 +372,12 @@ impl ShelluneView {
                         .w_full()
                         .min_w_0()
                         .pt(metrics.space(spacing::TIGHT))
-                        .child(
-                            components::callout_frame(
-                                Tone::Info,
-                                "settings.tool_policy.read_ask_note",
-                                metrics,
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .whitespace_normal()
-                                    .text_size(metrics.caption_size())
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                    .child(strings.read_ask_note),
-                            ),
-                        ),
+                        .child(self.settings_tone_line(
+                            Tone::Info,
+                            "settings.tool_policy.read_ask_note",
+                            strings.read_ask_note,
+                            None,
+                        )),
                 );
             }
             grants.push(row);
@@ -396,7 +386,16 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .debug_selector(|| "settings.tool_policy.grants".to_owned())
-            .child(self.settings_card("tool-policy", grants));
+            .child(self.settings_group(
+                "tool-policy",
+                super::settings::words(
+                    self.workspace.locale(),
+                    "What tools may do",
+                    "工具可以做什么",
+                ),
+                Some(strings.settings_hint),
+                grants,
+            ));
 
         let reset = (!policy.is_default()).then(|| {
             div().flex().w_full().min_w_0().justify_end().child(
@@ -410,48 +409,51 @@ impl ShelluneView {
         });
 
         let mcp_running = self.mcp_running();
+        let mcp_status = components::status_words(
+            if mcp_running {
+                strings.mcp_status_running
+            } else {
+                strings.mcp_status_stopped
+            },
+            if mcp_running {
+                Tone::Positive
+            } else {
+                Tone::Neutral
+            },
+            metrics,
+        );
         let mcp_link = self
-            .settings_block("tool-policy-mcp-link")
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(metrics.scale(spacing::TIGHT))
-            .debug_selector(|| "settings.tool_policy.mcp_link".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.scale(spacing::TIGHT))
-                    .child(
-                        div()
-                            .text_size(metrics.body_size())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.mcp_link_title),
-                    )
-                    .child(components::status_words(
-                        if mcp_running {
-                            strings.mcp_status_running
-                        } else {
-                            strings.mcp_status_stopped
-                        },
-                        if mcp_running {
-                            Tone::Positive
-                        } else {
-                            Tone::Neutral
-                        },
-                        metrics,
-                    )),
+            .settings_group(
+                "tool-policy-mcp-link",
+                strings.mcp_link_title,
+                None,
+                vec![
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .min_w_0()
+                        .gap(metrics.space(spacing::SNUG))
+                        .child(mcp_status)
+                        .child(
+                            components::compact_button(
+                                strings.open_mcp_settings,
+                                Variant::Ghost,
+                                metrics,
+                            )
+                            .id("settings.tool_policy.open_mcp")
+                            .debug_selector(|| "settings.tool_policy.open_mcp".to_owned())
+                            .on_click(cx.listener(
+                                |view, _event, window, cx| {
+                                    view.open_mcp_settings(window, cx);
+                                },
+                            )),
+                        ),
+                ],
             )
-            .child(
-                components::compact_button(strings.open_mcp_settings, Variant::Ghost, metrics)
-                    .id("settings.tool_policy.open_mcp")
-                    .debug_selector(|| "settings.tool_policy.open_mcp".to_owned())
-                    .on_click(cx.listener(|view, _event, window, cx| {
-                        view.open_mcp_settings(window, cx);
-                    })),
-            );
+            .debug_selector(|| "settings.tool_policy.mcp_link".to_owned());
 
         div()
             .flex()
@@ -460,11 +462,6 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::LOOSE))
             .debug_selector(|| "settings.tool_policy".to_owned())
-            // What the grants cover, and what they never cover, before the first of them.
-            .child(self.settings_hint_line(
-                "settings.intro.tool-permissions".to_owned(),
-                strings.settings_hint,
-            ))
             .child(grants)
             .child(self.tool_policy_list_card(PolicyList::Allow, &policy.allow, cx))
             .child(self.tool_policy_list_card(PolicyList::Deny, &policy.deny, cx))
@@ -475,7 +472,6 @@ impl ShelluneView {
 
     /// Live dry-run command evaluator against the current policy and high-risk scanner.
     fn tool_policy_tester_card(&self, policy: &ToolPolicy, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
         let strings = copy::tool_policy_ux::tool_policy_for(self.workspace.locale());
         let sample = self
             .tool_policy_fields
@@ -511,42 +507,27 @@ impl ShelluneView {
             }
         });
 
-        self.settings_block("tool-policy-tester")
-            .debug_selector(|| "settings.tool_policy.tester".to_owned())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::HALF))
-                    .child(
-                        div()
-                            .text_size(metrics.body_size())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(strings.tester_title),
-                    )
-                    .child(self.settings_hint_line(
-                        "settings.tool_policy.tester.hint".to_owned(),
-                        strings.tester_hint,
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(|| "settings.tool_policy.tester.input".to_owned())
-                    .child(self.tool_policy_fields.tester.clone()),
-            )
-            .when_some(verdict, |card, (tone, text)| {
-                card.child(self.settings_tone_line(
-                    tone,
-                    "settings.tool_policy.tester.result",
-                    text,
-                    None,
-                ))
-            })
+        let input = div()
+            .w_full()
+            .min_w_0()
+            .debug_selector(|| "settings.tool_policy.tester.input".to_owned())
+            .child(self.tool_policy_fields.tester.clone());
+        let mut rows = vec![input];
+        if let Some((tone, text)) = verdict {
+            rows.push(self.settings_tone_line(
+                tone,
+                "settings.tool_policy.tester.result",
+                text,
+                None,
+            ));
+        }
+        self.settings_group(
+            "tool-policy-tester",
+            strings.tester_title,
+            Some(strings.tester_hint),
+            rows,
+        )
+        .debug_selector(|| "settings.tool_policy.tester".to_owned())
     }
 
     /// One command list: its title and sentence, an entry per row with a remove
@@ -691,39 +672,30 @@ impl ShelluneView {
             PolicyList::Allow => "tool-policy-allow",
             PolicyList::Deny => "tool-policy-deny",
         };
-        self.settings_block(card_id)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .gap(metrics.scale(spacing::HALF))
-                    .child(
+        let mut lines = vec![rows];
+        lines.extend(presets_row);
+        // The way to add an entry closes the card, with what came of the last one.
+        lines.push(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::TIGHT))
+                .child(add_row)
+                .when_some(feedback, |column, (tone, msg)| {
+                    column.child(
                         div()
-                            .text_size(metrics.body_size())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(title),
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(tone.text())
+                            .debug_selector(move || format!("settings.tool_policy.{slug}.feedback"))
+                            .child(SharedString::from(msg)),
                     )
-                    .child(
-                        self.settings_hint_line(format!("settings.tool_policy.{slug}.hint"), hint),
-                    ),
-            )
-            .child(rows)
-            .child(add_row)
-            .when_some(feedback, |card, (tone, msg)| {
-                card.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_size(metrics.caption_size())
-                        .text_color(tone.text())
-                        .debug_selector(move || format!("settings.tool_policy.{slug}.feedback"))
-                        .child(SharedString::from(msg)),
-                )
-            })
-            .children(presets_row)
+                }),
+        );
+        self.settings_group(card_id, title, Some(hint), lines)
     }
 }

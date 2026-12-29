@@ -392,23 +392,14 @@ impl ShelluneView {
         let strings = copy::mcp_for(self.workspace.locale());
         let metrics = self.metrics();
         let sessions = self.mcp.active_sessions();
-        let mut header = div()
-            .flex()
-            .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .child(strings.clients_label),
-            );
         let part = Self::mcp_page_part("settings.mcp.clients", metrics);
         if sessions.is_empty() {
-            return part.child(
-                header.child(
+            return self.mcp_titled_part(
+                strings.clients_label,
+                None,
+                part.child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
                         .whitespace_normal()
                         .text_size(metrics.caption_size())
@@ -418,16 +409,6 @@ impl ShelluneView {
                 ),
             );
         }
-        header = header.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .id("settings.mcp.clients.hint")
-                .child(strings.clients_hint),
-        );
         let reveal = self.mcp.reveal_settings_stop.get() == Some(McpStop::Clients);
         let mut list = div()
             .id("settings.mcp.clients.list")
@@ -449,7 +430,7 @@ impl ShelluneView {
                 }
             }
         }
-        part.child(header).child(
+        let part = part.child(
             div()
                 .relative()
                 .w_full()
@@ -462,7 +443,8 @@ impl ShelluneView {
                     "settings.mcp.clients.scroll",
                     self.mcp.clients_scroll.clone(),
                 )),
-        )
+        );
+        self.mcp_titled_part(strings.clients_label, Some(strings.clients_hint), part)
     }
 }
 

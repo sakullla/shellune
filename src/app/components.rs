@@ -5511,6 +5511,14 @@ mod cards {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
+            // An auto margin would leave the gap free a second time at the end of the line.
+            .map(|bar| {
+                if search.is_some() {
+                    bar.justify_between()
+                } else {
+                    bar.justify_end()
+                }
+            })
             .children(search.map(|search| {
                 div()
                     .flex()
@@ -5526,7 +5534,6 @@ mod cards {
                     .flex_wrap()
                     .items_center()
                     .min_w_0()
-                    .ml_auto()
                     .gap(metrics.space(spacing::TIGHT))
                     .children(choices),
             )

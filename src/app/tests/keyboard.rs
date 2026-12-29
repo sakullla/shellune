@@ -172,6 +172,124 @@ async fn changing_a_shortcut_applies_at_once_and_the_palette_shows_it(cx: &mut T
     cx.simulate_keystrokes("ctrl-alt-s");
     cx.run_until_parked();
     assert_eq!(destination_of(&view, cx), Destination::Settings);
+
+    only_the_shortcuts_in_sight_are_built(cx, &view);
+    a_found_setting_is_marked_inside_its_card(cx);
+    the_controls_of_a_card_stay_in_it_in_the_smallest_window(cx, &view);
+}
+
+/// The card holds every action, and the frame only the rows near the window.
+fn only_the_shortcuts_in_sight_are_built(cx: &mut VisualTestContext, view: &Entity<ShelluneView>) {
+    let mut built = 0;
+    for _ in 0..4 {
+        built = cx.update(|_window, app| {
+            view.update(app, |view, cx| view.settings_key_rows_built_for_test(cx))
+        });
+        cx.run_until_parked();
+    }
+    let all = cx.update(|_window, app| view.read(app).settings_key_rows(app).len());
+    assert!(built > 0 && built < all, "{built} of {all} rows are built");
+    let last = cx.update(|_window, app| view.read(app).settings_key_rows(app)[all - 1]);
+    press_key(cx, "end");
+    cx.run_until_parked();
+    let row = bounds_of(cx, &format!("settings.keys.row.{last}"));
+    assert_inside_bounds(row, bounds_of(cx, "settings.scroll"), "the last action");
+    assert_clear_of_the_corners(row, bounds_of(cx, "settings.keys"), "the last action");
+}
+
+/// A fill in a card keeps clear of its edge, where the card's corners are round.
+fn assert_clear_of_the_corners(fill: gpui::Bounds<Pixels>, card: gpui::Bounds<Pixels>, what: &str) {
+    let clear = px(3.0);
+    assert!(
+        fill.left() >= card.left() + clear
+            && fill.right() <= card.right() - clear
+            && fill.top() >= card.top() + clear
+            && fill.bottom() <= card.bottom() - clear,
+        "{what} {fill:?} reaches the edge of {card:?}"
+    );
+}
+
+fn a_found_setting_is_marked_inside_its_card(cx: &mut VisualTestContext) {
+    for (query, item, card) in [
+        ("desktop notifications", "desktop-notify", "notices"),
+        ("version", "version", "about"),
+    ] {
+        click(cx, "settings.search.open");
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        click(cx, &format!("settings.search.result.{item}"));
+        cx.run_until_parked();
+        assert_clear_of_the_corners(
+            bounds_of(cx, "settings.highlight.found"),
+            bounds_of(cx, card),
+            query,
+        );
+    }
+}
+
+fn the_controls_of_a_card_stay_in_it_in_the_smallest_window(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) {
+    for (category, card, controls) in [
+        (
+            "appearance",
+            "appearance",
+            &["settings.density", "settings.zoom", "settings.os_icons"][..],
+        ),
+        (
+            "notices",
+            "notices",
+            &["settings.notify.threshold", "settings.notify.long"],
+        ),
+        (
+            "connection",
+            "policy.security",
+            &[
+                "settings.policy.ssh_profile",
+                "settings.policy.auto_reconnect.delay",
+            ],
+        ),
+        ("connection", "triggers", &["settings.triggers.list"]),
+        (
+            "monitor",
+            "monitor",
+            &["settings.module.monitor.interval.more"],
+        ),
+        ("sync", "sync-server", &["settings.sync.url"]),
+        (
+            "sync",
+            "sync-data",
+            &["settings.sync.actions", "settings.sync.passphrase"],
+        ),
+        ("about", "update", &["settings.update.check"]),
+    ] {
+        cx.simulate_resize(tall_window());
+        cx.run_until_parked();
+        click(cx, &format!("settings.category.{category}"));
+        cx.simulate_resize(size(px(720.0), px(480.0)));
+        for locale in [Locale::English, Locale::Chinese] {
+            cx.update(|_window, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_zoom_for_test(Zoom::Comfortable, cx);
+                });
+            });
+            cx.run_until_parked();
+            let card = bounds_of(cx, card);
+            let page = bounds_of(cx, "settings.scroll");
+            assert!(card.left() >= page.left() && card.right() <= page.right());
+            for control in controls {
+                let at = bounds_of(cx, control);
+                assert!(
+                    at.size.width > px(0.0)
+                        && at.left() >= card.left() + px(3.0)
+                        && at.right() <= card.right() - px(3.0),
+                    "{locale:?}: {control} {at:?} leaves {card:?}"
+                );
+            }
+        }
+    }
 }
 
 #[gpui::test]

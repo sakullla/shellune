@@ -777,11 +777,6 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
-            .bg(theme::swatch(palette::SURFACE))
-            .border_1()
-            .border_color(theme::swatch(palette::BORDER))
             .child(head)
             .child(notes_block)
     }
@@ -865,8 +860,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::SNUG))
-            .py(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.scale(spacing::SNUG));
 
         let status_header = |lead: Div, check: Div| {
             div()
@@ -914,9 +908,9 @@ impl ShelluneView {
                 ));
             }
             UpdateStage::Available(release) => {
-                status_block = status_block
-                    .child(check_row)
-                    .child(self.update_release_block(release));
+                status_block = status_block.child(
+                    status_header(self.update_release_block(release), check_row).items_start(),
+                );
                 let mut actions = self.update_actions("settings.update.actions");
                 if let Some(reason) = release.unavailable {
                     status_block = status_block.child(self.update_line(
@@ -1086,7 +1080,7 @@ impl ShelluneView {
             ),
         );
         rows.push(status_block);
-        self.settings_card("update", rows)
+        self.settings_group("update", strings.page_title, None, rows)
     }
 
     /// "Open release page", the main action when it is the only way to update.

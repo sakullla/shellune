@@ -1778,22 +1778,10 @@ impl ShelluneView {
         let triggers = self.scope_triggers(scope);
         let pointed = self.pointed_list_action(scope, ListKind::Triggers);
         let focus = self.list_focus(scope, ListKind::Triggers);
-        let mut list = div()
-            .id(SharedString::from(format!("{prefix}.list")))
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .debug_selector(move || format!("{prefix}.list"))
-            .track_focus(&focus)
-            .focus(super::files_focus_ring)
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                this.automation_list_key(scope, ListKind::Triggers, event, window, cx);
-            }));
+        let global = scope == Scope::Global;
+        let mut rows: Vec<Div> = Vec::with_capacity(triggers.len() + 1);
         if triggers.is_empty() {
-            list = list.child(
+            rows.push(
                 div()
                     .py(metrics.scale(spacing::HALF))
                     .text_size(metrics.caption_size())
@@ -1817,14 +1805,14 @@ impl ShelluneView {
             };
             let fired = self.trigger_count(trigger.id());
             let on = trigger.enabled();
-            list = list.child(
+            rows.push(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(metrics.scale(spacing::SNUG))
-                    .py(metrics.scale(spacing::HALF))
+                    .when(!global, |row| row.py(metrics.scale(spacing::HALF)))
                     .debug_selector(move || format!("{prefix}.trigger.{index}"))
                     .child(
                         div()
@@ -1904,45 +1892,135 @@ impl ShelluneView {
             .trigger
             .as_ref()
             .is_some_and(|editor| editor.scope == scope);
-        if !editing_here {
-            list = list.child(div().flex().pt(metrics.scale(spacing::HAIRLINE)).child(
-                self.list_button(
-                    scope,
-                    ListKind::Triggers,
-                    ListAction::Add,
-                    strings.triggers_add,
-                    Variant::Ghost,
-                    format!("{prefix}.add"),
-                    pointed,
-                    cx,
-                ),
-            ));
-        }
-        // The settings page puts the item's own title and hint above the list (R13).
-        let mut group = if scope == Scope::Global {
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .gap(metrics.space(spacing::SNUG))
-                .debug_selector(move || prefix.to_owned())
-                .child(list)
-        } else {
-            self.automation_group(strings.triggers_title)
-                .debug_selector(move || format!("{prefix}.triggers"))
-                .child(components::form_hint(strings.triggers_hint_host, metrics))
-                .child(list)
+        let add = (!editing_here).then(|| {
+            self.list_button(
+                scope,
+                ListKind::Triggers,
+                ListAction::Add,
+                strings.triggers_add,
+                if global {
+                    Variant::Soft
+                } else {
+                    Variant::Ghost
+                },
+                format!("{prefix}.add"),
+                pointed,
+                cx,
+            )
+        });
+        let list = |list: Div, cx: &mut Context<Self>| {
+            list.id(SharedString::from(format!("{prefix}.list")))
+                .debug_selector(move || format!("{prefix}.list"))
+                .track_focus(&focus)
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    this.automation_list_key(scope, ListKind::Triggers, event, window, cx);
+                }))
         };
-        if scope == Scope::Global
-            && let Some(error) = self.automation_ui.global_error.clone()
-        {
-            group = group.child(self.form_error(prefix, error));
+        if global {
+            return self.global_triggers(rows, add, list, cx);
         }
+        let column = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.scale(spacing::TIGHT))
+            .rounded(px(radius::MEDIUM))
+            .children(rows)
+            .children(add.map(|add| div().flex().pt(metrics.scale(spacing::HAIRLINE)).child(add)));
+        let group = self
+            .automation_group(strings.triggers_title)
+            .debug_selector(move || format!("{prefix}.triggers"))
+            .child(components::form_hint(strings.triggers_hint_host, metrics))
+            .child(list(column, cx).focus(super::files_focus_ring));
         if editing_here {
-            group = group.child(self.trigger_form(cx));
+            group.child(self.trigger_form(cx))
+        } else {
+            group
         }
-        group
+    }
+
+    /// The triggers of every terminal, a group of the connection settings: the way to add
+    /// one beside the heading, one row per trigger, and the open form at the end of the
+    /// same card.
+    fn global_triggers(
+        &self,
+        rows: Vec<Div>,
+        add: Option<gpui::Stateful<Div>>,
+        list: impl FnOnce(Div, &mut Context<Self>) -> gpui::Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let metrics = self.metrics();
+        let strings = copy::automation_for(self.workspace.locale());
+        let prefix = Scope::Global.prefix();
+        // The list is one keyboard stop and its form is made of others, so the ring is the
+        // rows' own. It lies in the card's padding and is there, undrawn, at rest.
+        let line = px(components::HAIRLINE_WIDTH);
+        let rows = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .mx(-metrics.space(spacing::TIGHT))
+            .child(
+                list(
+                    self.settings_row_stack(rows)
+                        .px(metrics.space(spacing::TIGHT) - line)
+                        .rounded(metrics.radius_medium())
+                        .border_1()
+                        .border_color(theme::clear()),
+                    cx,
+                )
+                .focus(super::files_focus_ring),
+            );
+        let card = components::card_rows(
+            "triggers",
+            [rows.into_any_element()]
+                .into_iter()
+                .chain(
+                    self.automation_ui
+                        .global_error
+                        .clone()
+                        .map(|error| self.form_error(prefix, error).into_any_element()),
+                )
+                .chain(
+                    self.automation_ui
+                        .trigger
+                        .as_ref()
+                        .is_some_and(|editor| editor.scope == Scope::Global)
+                        .then(|| self.trigger_form(cx).into_any_element()),
+                ),
+            metrics,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT))
+            .debug_selector(move || prefix.to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::SNUG))
+                    .px(metrics.space(spacing::HAIRLINE))
+                    .when(
+                        self.settings_item_found(super::settings::Item::Triggers),
+                        |heading| heading.child(components::accent_mark(true, metrics)),
+                    )
+                    .child(
+                        self.settings_section_header(
+                            strings.triggers_title,
+                            Some(strings.triggers_hint_global),
+                        )
+                        .flex_1(),
+                    )
+                    .children(add.map(gpui::Stateful::flex_none)),
+            )
+            .child(card)
     }
 
     /// The open trigger form.

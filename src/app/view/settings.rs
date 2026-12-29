@@ -373,6 +373,14 @@ pub(super) enum Category {
     About,
 }
 
+/// The heading of a settings card, in the language of the window.
+pub(super) fn words(locale: Locale, english: &'static str, chinese: &'static str) -> &'static str {
+    match locale {
+        Locale::English => english,
+        Locale::Chinese => chinese,
+    }
+}
+
 /// One settings item reachable by cross-category search and deep links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Item {
@@ -591,6 +599,33 @@ impl Category {
             Self::Data => &DATA,
             Self::Sync => &SYNC,
             Self::About => &ABOUT,
+        }
+    }
+
+    /// The titled cards of a category whose items are one row each, in the order of
+    /// [`Self::items`]. The terminal lays out its own, and the other categories have pages.
+    fn groups(self, locale: Locale) -> Vec<(&'static str, &'static [Item])> {
+        match self {
+            Self::Appearance => vec![
+                (words(locale, "Colors", "配色"), &APPEARANCE[..1]),
+                (
+                    words(locale, "Language and display", "语言与显示"),
+                    &APPEARANCE[1..],
+                ),
+            ],
+            Self::Notices => vec![
+                (words(locale, "Tab marks", "标签页标记"), &NOTICES[..2]),
+                (
+                    words(locale, "System notifications", "系统通知"),
+                    &NOTICES[2..],
+                ),
+            ],
+            Self::Data => vec![
+                (words(locale, "Hosts", "主机"), &DATA[..2]),
+                (words(locale, "Backup", "备份"), &DATA[2..]),
+            ],
+            Self::About => vec![(words(locale, "About", "关于"), &ABOUT[..1])],
+            _ => Vec::new(),
         }
     }
 
@@ -1227,6 +1262,16 @@ fn hint_is_kept(id: &str) -> bool {
     KEPT_HINTS.contains(&id)
 }
 
+/// The column of the shortcut rows. Their fill reaches into the card's padding, so their
+/// words line up with the words of every other card.
+fn keys_list(metrics: theme::Metrics) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .mx(-metrics.space(spacing::TIGHT))
+}
+
 impl ShelluneView {
     /// Whether Settings shows the single-row top category bar because the unified left
     /// workbench sidebar is collapsed (`Rail`/`Hidden`) or the viewport is narrow (R2, R13).
@@ -1567,16 +1612,7 @@ impl ShelluneView {
         } else {
             ("ai", &AI_PAGES[..], self.settings_nav.ai_page())
         };
-        let hover = theme::swatch(palette::SURFACE_HOVER);
-        let mut track = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .pb(components::page_title_gap(metrics))
-            .flex_none()
+        let mut track = components::page_tabs(metrics)
             .debug_selector(move || format!("settings.{group}.navigation"));
         for &page in pages {
             if self.settings_item_hidden(page) {
@@ -1590,33 +1626,10 @@ impl ShelluneView {
             let selected = active == page;
             let key = format!("settings.{group}.nav.{}", page.id());
             track = track.child(
-                div()
+                components::page_tab(page.subpage_label(locale), selected, metrics)
                     .id(SharedString::from(key.clone()))
                     .debug_selector(move || key.clone())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .min_h(metrics.compact_control_height())
-                    .px(metrics.space(spacing::TIGHT))
-                    .rounded(metrics.radius_medium())
-                    .cursor_pointer()
                     .tooltip(components::tooltip(page.label(locale)))
-                    .text_size(metrics.label_size())
-                    .when(selected, |tab| {
-                        tab.bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!selected, |tab| {
-                        tab.text_color(theme::swatch(palette::TEXT_SECONDARY))
-                            .hover(move |style| {
-                                style
-                                    .bg(hover)
-                                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            })
-                    })
-                    .child(page.subpage_label(locale))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if category == Category::Workspace {
                             this.remember_ai_provider_editor_focus(window, cx);
@@ -1627,7 +1640,12 @@ impl ShelluneView {
                     })),
             );
         }
-        track
+        div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .pb(components::page_title_gap(metrics))
+            .child(track)
     }
 
     /// Reusable section heading above a Settings group card for T10 and T11 sub-pages (R13).
@@ -1639,17 +1657,18 @@ impl ShelluneView {
         components::settings_section_heading(title, subtitle, self.metrics())
     }
 
-    /// A titled group of rows, told by its heading and the space around it (R10).
-    fn settings_group(
+    /// A titled group of settings: its heading on the page and its rows in one card under
+    /// it (R10).
+    pub(super) fn settings_group(
         &self,
         id: &'static str,
         title: &'static str,
         note: Option<&str>,
         rows: Vec<Div>,
     ) -> Div {
-        components::plain_section(
+        components::card_section(
             id,
-            Some(title.into()),
+            title,
             note,
             rows.into_iter().map(IntoElement::into_any_element),
             self.metrics(),
@@ -1657,8 +1676,8 @@ impl ShelluneView {
         .debug_selector(move || format!("settings.card.{id}"))
     }
 
-    /// One block of a settings page that is not a list of rows: no fill, no edge and no
-    /// side padding, in line with the [`Self::settings_card`]s around it (R10).
+    /// The column of a settings page that holds more than one group: no fill, no edge and
+    /// no side padding, so the cards in it are the page's only containers (R10).
     pub(super) fn settings_block(&self, id: &'static str) -> Div {
         div()
             .flex()
@@ -1669,14 +1688,22 @@ impl ShelluneView {
             .debug_selector(move || format!("settings.card.{id}"))
     }
 
+    /// Whether `item` is the one the settings search last led to.
+    pub(super) fn settings_item_found(&self, item: Item) -> bool {
+        self.settings_nav.highlighted_item == Some(item)
+    }
+
     /// Wraps a simple item row with its scroll anchor and search highlight. The highlight
-    /// lies in the margin beside the row, so the row never moves when it is the one found.
+    /// lies in the padding the card keeps around the row, so the row never moves when it is
+    /// the one found and the whole of the highlight shows inside the card.
     fn settings_item_row_slot(&self, item: Item, highlighted: bool, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let page = format!("settings.page.{}", item.id());
         let card_id = format!("settings.card.{}", item.id());
         let highlight_wash = theme::faded(theme::swatch(palette::ACCENT_TINT), 0.55);
+        // Less than the padding of `components::card_rows` on every side.
         let margin = metrics.space(spacing::TIGHT);
+        let reach = metrics.space(spacing::NARROW);
         div()
             .relative()
             .w_full()
@@ -1685,9 +1712,10 @@ impl ShelluneView {
             .when(highlighted, |row| {
                 row.child(
                     div()
+                        .debug_selector(|| "settings.highlight.found".to_owned())
                         .absolute()
-                        .top_0()
-                        .bottom_0()
+                        .top(-reach)
+                        .bottom(-reach)
                         .left(-margin)
                         .right(-margin)
                         .flex()
@@ -1725,7 +1753,7 @@ impl ShelluneView {
             .when(!list_page, |el| el.flex_none())
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::BASE))
+            .gap(metrics.space(spacing::LOOSE))
             .debug_selector({
                 let selector = format!("settings.section.{}", category.id());
                 move || selector.clone()
@@ -1812,24 +1840,27 @@ impl ShelluneView {
             return section;
         }
 
-        let simple: Vec<Item> = category
-            .items()
-            .iter()
-            .copied()
-            .filter(|item| !item.own_page())
-            .collect();
         let editing_provider = category == Category::Workspace && self.ai_provider_editor.is_some();
-        if !simple.is_empty() {
-            let rows: Vec<_> = simple
-                .into_iter()
-                .map(|item| {
-                    self.settings_item_row_slot(item, highlighted == Some(item), cx)
-                        .into_any_element()
-                })
-                .collect();
+        let groups = category.groups(locale);
+        if !groups.is_empty() {
             section = section.child(
-                components::plain_section(category.id(), None, None, rows, metrics)
-                    .debug_selector(move || format!("settings.group.{}", category.id())),
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::LOOSE))
+                    .debug_selector(move || format!("settings.group.{}", category.id()))
+                    .children(groups.into_iter().map(|(title, items)| {
+                        let rows: Vec<_> = items
+                            .iter()
+                            .map(|&item| {
+                                self.settings_item_row_slot(item, highlighted == Some(item), cx)
+                                    .into_any_element()
+                            })
+                            .collect();
+                        components::card_section(category.id(), title, None, rows, metrics)
+                    })),
             );
         }
 
@@ -1841,22 +1872,7 @@ impl ShelluneView {
             {
                 continue;
             }
-            let is_highlighted = highlighted == Some(item);
             let selector = format!("settings.page.{}", item.id());
-            // The page's title names its settings. Only the triggers are a group of their
-            // own beside the connection's, and what they may send is said with them.
-            let heading = (item == Item::Triggers).then(|| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .when(is_highlighted, |heading| {
-                        heading.child(components::accent_mark(true, metrics))
-                    })
-                    .child(
-                        self.settings_section_header(item.label(locale), Some(item.hint(locale))),
-                    )
-            });
             section = section.child(
                 div()
                     .relative()
@@ -1868,7 +1884,6 @@ impl ShelluneView {
                     .when(list_page, |el| el.flex_1().min_h_0())
                     .debug_selector(move || selector.clone())
                     .child(self.settings_item_anchor(item, cx))
-                    .children(heading)
                     .child(self.settings_item_body(item, cx)),
             );
         }
@@ -2039,18 +2054,15 @@ impl ShelluneView {
             ),
             // The default shell, and under it the shells configured on this device
             // that it can be (R6).
-            Item::DefaultShell => div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .min_w_0()
-                .child(self.settings_row(
+            Item::DefaultShell => self.settings_row_stack([
+                self.settings_row(
                     "default-shell",
                     label,
                     ux.settings_default_shell_hint,
                     self.settings_shell_control(cx),
-                ))
-                .child(self.shell_profiles_block(cx)),
+                ),
+                self.shell_profiles_block(cx),
+            ]),
             Item::OsIcons => self.settings_row(
                 "os-icons",
                 label,
@@ -2138,107 +2150,97 @@ impl ShelluneView {
             Item::InlineHistorySuggestions => {
                 let metrics = self.metrics();
                 let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .child(self.settings_row(
-                        "inline-history-suggestions",
-                        ops.settings_inline_history_suggestions_title,
-                        ops.settings_inline_history_suggestions_desc,
-                        div().child(self.switch_control(
-                            "settings.inline_history_suggestions",
-                            self.inline_history_suggestions_enabled(),
-                            cx,
-                            |view, on, cx| view.set_inline_history_suggestions_enabled(on, cx),
-                        )),
-                    ))
-                    .children(self.inline_history_suggestions_enabled().then(|| {
-                        self.settings_stacked_row(
-                            "history-bounds",
-                            ops.settings_history_bounds_title,
-                            ops.settings_history_bounds_desc,
-                            div()
-                                .flex()
-                                .flex_col()
-                                .w_full()
-                                .gap(metrics.space(spacing::HALF))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_end()
-                                        .flex_wrap()
-                                        .gap(metrics.space(spacing::TIGHT))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .w(metrics.scale(HISTORY_BOUNDS_FIELD_WIDTH))
-                                                .gap(metrics.space(spacing::HAIRLINE))
-                                                .child(components::form_label(
-                                                    ops.settings_history_min_label,
-                                                    metrics,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .debug_selector(|| {
-                                                            "settings.history_bounds.min".to_owned()
-                                                        })
-                                                        .child(
-                                                            self.history_bounds_min_field.clone(),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .w(metrics.scale(HISTORY_BOUNDS_FIELD_WIDTH))
-                                                .gap(metrics.space(spacing::HAIRLINE))
-                                                .child(components::form_label(
-                                                    ops.settings_history_max_label,
-                                                    metrics,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .debug_selector(|| {
-                                                            "settings.history_bounds.max".to_owned()
-                                                        })
-                                                        .child(
-                                                            self.history_bounds_max_field.clone(),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            components::compact_button(
-                                                self.strings().forward_save,
-                                                components::Variant::Ghost,
+                let switch = self.settings_row(
+                    "inline-history-suggestions",
+                    ops.settings_inline_history_suggestions_title,
+                    ops.settings_inline_history_suggestions_desc,
+                    div().child(self.switch_control(
+                        "settings.inline_history_suggestions",
+                        self.inline_history_suggestions_enabled(),
+                        cx,
+                        |view, on, cx| view.set_inline_history_suggestions_enabled(on, cx),
+                    )),
+                );
+                let bounds = self.inline_history_suggestions_enabled().then(|| {
+                    self.settings_stacked_row(
+                        "history-bounds",
+                        ops.settings_history_bounds_title,
+                        ops.settings_history_bounds_desc,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .gap(metrics.space(spacing::HALF))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .flex_wrap()
+                                    .gap(metrics.space(spacing::TIGHT))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .w(metrics.scale(HISTORY_BOUNDS_FIELD_WIDTH))
+                                            .gap(metrics.space(spacing::HAIRLINE))
+                                            .child(components::form_label(
+                                                ops.settings_history_min_label,
                                                 metrics,
-                                            )
-                                            .id("settings.history_bounds.save")
-                                            .debug_selector(|| {
-                                                "settings.history_bounds.save".to_owned()
-                                            })
-                                            .h(metrics.control_height())
-                                            .on_click(
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    this.commit_history_bounds_fields(cx);
-                                                }),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .debug_selector(|| {
+                                                        "settings.history_bounds.min".to_owned()
+                                                    })
+                                                    .child(self.history_bounds_min_field.clone()),
                                             ),
-                                        ),
-                                )
-                                .children(self.history_bounds_error.as_ref().map(|err| {
-                                    div()
-                                        .text_size(metrics.caption_size())
-                                        .text_color(Tone::Danger.text())
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .w(metrics.scale(HISTORY_BOUNDS_FIELD_WIDTH))
+                                            .gap(metrics.space(spacing::HAIRLINE))
+                                            .child(components::form_label(
+                                                ops.settings_history_max_label,
+                                                metrics,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .debug_selector(|| {
+                                                        "settings.history_bounds.max".to_owned()
+                                                    })
+                                                    .child(self.history_bounds_max_field.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        components::compact_button(
+                                            self.strings().forward_save,
+                                            components::Variant::Ghost,
+                                            metrics,
+                                        )
+                                        .id("settings.history_bounds.save")
                                         .debug_selector(|| {
-                                            "settings.history_bounds.error".to_owned()
+                                            "settings.history_bounds.save".to_owned()
                                         })
-                                        .child(SharedString::from(err.clone()))
-                                })),
-                        )
-                    }))
+                                        .h(metrics.control_height())
+                                        .on_click(
+                                            cx.listener(|this, _event, _window, cx| {
+                                                this.commit_history_bounds_fields(cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .children(self.history_bounds_error.as_ref().map(|err| {
+                                div()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(Tone::Danger.text())
+                                    .debug_selector(|| "settings.history_bounds.error".to_owned())
+                                    .child(SharedString::from(err.clone()))
+                            })),
+                    )
+                });
+                self.settings_row_stack([switch].into_iter().chain(bounds))
             }
             Item::PathCompletion => {
                 let ops = copy::terminal_ops_ux::terminal_ops_ux_for(self.workspace.locale());
@@ -2522,7 +2524,12 @@ impl ShelluneView {
                 )),
             ),
         ];
-        self.settings_card("terminal-linkage", rows)
+        self.settings_group(
+            "terminal-linkage",
+            Item::TerminalLinkage.label(self.workspace.locale()),
+            None,
+            rows,
+        )
     }
 
     /// The interface language.
@@ -3109,12 +3116,8 @@ impl ShelluneView {
                         .into_any_element()
                 })
                 .collect();
-            stack = stack.child(components::plain_section(
-                "terminal",
-                Some(heading.into()),
-                None,
-                rows,
-                metrics,
+            stack = stack.child(components::card_section(
+                "terminal", heading, None, rows, metrics,
             ));
         }
 
@@ -5196,31 +5199,31 @@ impl ShelluneView {
             auto_delay_row,
         ];
 
-        let mut keepalive_rows = vec![
-            keepalive_row,
-            interval_row,
-            misses_row,
-            timeout_row,
+        let mut keepalive_rows = vec![keepalive_row, interval_row, misses_row, timeout_row];
+        // What the numbers above come to, and the way back from them.
+        let changed = self
+            .connection_choice
+            .is_some_and(|choice| choice != shellune_core::ConnectionDefaults::default());
+        keepalive_rows.push(
             div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
                 .w_full()
                 .min_w_0()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                .debug_selector(|| "settings.policy.window".to_owned())
-                .child(SharedString::from(window)),
-        ];
-        if self
-            .connection_choice
-            .is_some_and(|choice| choice != shellune_core::ConnectionDefaults::default())
-        {
-            keepalive_rows.push(
-                div()
-                    .flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_end()
-                    .child(
+                .gap(metrics.space(spacing::SNUG))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(metrics.scale(ROW_LABEL_MIN_WIDTH))
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                        .debug_selector(|| "settings.policy.window".to_owned())
+                        .child(SharedString::from(window)),
+                )
+                .when(changed, |row| {
+                    row.child(
                         components::compact_button(
                             ux.settings_reset_default,
                             components::Variant::Ghost,
@@ -5233,9 +5236,9 @@ impl ShelluneView {
                                 this.reset_connection_defaults(cx);
                             },
                         )),
-                    ),
-            );
-        }
+                    )
+                }),
+        );
 
         div()
             .flex()
@@ -5355,12 +5358,11 @@ impl ShelluneView {
 }
 
 impl ShelluneView {
-    /// One item's controls as a list of rows, set apart by space and by nothing else.
+    /// One item's controls as the rows of one card, for a page whose title already names
+    /// them. It must not stand inside another card.
     pub(super) fn settings_card(&self, id: &'static str, rows: Vec<Div>) -> Div {
-        components::plain_section(
+        components::card_rows(
             id,
-            None,
-            None,
             rows.into_iter().map(IntoElement::into_any_element),
             self.metrics(),
         )
@@ -5454,11 +5456,9 @@ impl ShelluneView {
         text: impl Into<SharedString>,
         next: Option<&'static str>,
     ) -> Div {
-        let metrics = self.metrics();
         div()
             .w_full()
             .min_w_0()
-            .py(metrics.space(spacing::HAIRLINE))
             .child(self.settings_tone_line(tone, selector, text, next))
     }
 
@@ -5478,11 +5478,27 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HAIRLINE))
             .debug_selector(move || format!("settings.row.{id}"))
             .map(|row| self.settings_search_row(row, id))
             .child(self.settings_row_words(id, label, hint, hint_is_kept(id)))
             .child(div().flex().flex_col().w_full().min_w_0().child(control))
+    }
+
+    /// The rows of one item that are settings of their own, set apart as the rows of the
+    /// card are.
+    pub(super) fn settings_row_stack(&self, rows: impl IntoIterator<Item = Div>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(self.metrics().space(spacing::SNUG))
+            .children(rows.into_iter().enumerate().flat_map(|(index, row)| {
+                (index > 0)
+                    .then(components::card_divider)
+                    .into_iter()
+                    .chain([row])
+            }))
     }
 
     /// The words of a row: its name and, when `drawn`, the sentence under it. A sentence
@@ -5568,7 +5584,7 @@ impl ShelluneView {
             .justify_between()
             .flex_wrap()
             .gap(metrics.space(spacing::SNUG))
-            .min_h(metrics.control_height())
+            .min_h(metrics.compact_control_height())
             .debug_selector(move || format!("settings.row.{id}"))
             .map(|row| self.settings_search_row(row, id))
             .child(
@@ -5642,10 +5658,25 @@ impl ShelluneView {
         if total == 0 {
             rows.push(self.settings_keys_empty(cx));
         } else {
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .min_w_0()
+                    .gap(metrics.space(spacing::SNUG))
+                    .text_size(metrics.caption_size())
+                    .font_weight(metrics.medium_weight())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(|| "settings.keys.head".to_owned())
+                    .child(words(locale, "Action", "动作"))
+                    .child(words(locale, "Shortcut", "快捷键")),
+            );
             let can_virtualize_rows =
                 self.settings_virtualization_enabled() && self.settings_nav.search.is_none();
             if !can_virtualize_rows {
-                let mut list = div().flex().flex_col().w_full().min_w_0();
+                let mut list = keys_list(metrics);
                 for (index, &(action_index, spec)) in matches.iter().enumerate() {
                     list = list.child(self.settings_keys_row(
                         action_index,
@@ -5752,7 +5783,7 @@ impl ShelluneView {
                     (hydrated, spacers)
                 };
 
-                let mut list = div().flex().flex_col().w_full().min_w_0();
+                let mut list = keys_list(metrics);
                 let mut hydrated_meta: Vec<(usize, usize, bool)> =
                     Vec::with_capacity(hydrated.len());
                 let mut child_pos = 0usize;
@@ -5853,19 +5884,8 @@ impl ShelluneView {
         for scope in keymap::Context::ALL {
             options.push((scope.label(locale).to_owned(), chosen == Some(scope)));
         }
-        let mut track = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "settings.keys.scope".to_owned())
-            .child(
-                div()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(ux.keys_scope_label),
-            );
+        let mut track =
+            components::segmented(metrics).debug_selector(|| "settings.keys.scope".to_owned());
         for (index, (label, selected)) in options.into_iter().enumerate() {
             let selector = if index == 0 {
                 "settings.keys.scope.all".to_owned()
@@ -5896,7 +5916,19 @@ impl ShelluneView {
                     })),
             );
         }
-        track
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(
+                div()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(ux.keys_scope_label),
+            )
+            .child(track)
     }
 
     /// A tone-carrying line inside the shortcut card: why the saved keys were not applied,
@@ -6034,7 +6066,7 @@ impl ShelluneView {
                 });
         let warning_selector = format!("settings.keys.warning.{action}");
 
-        div()
+        let row = div()
             .debug_selector(move || selector.clone())
             .flex()
             .w_full()
@@ -6175,7 +6207,23 @@ impl ShelluneView {
                         commands,
                     ))
                     .child(keys)
-            })
+            });
+        // Every row is as high as the others, the first with a line that is not drawn: the
+        // list reckons the rows it leaves out from the height of one.
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::HALF))
+            .pb(metrics.space(spacing::HALF))
+            .child(
+                div()
+                    .px(metrics.space(spacing::TIGHT))
+                    .child(components::card_divider().when(index == 0, |line| line.invisible())),
+            )
+            .child(row)
     }
 }
 
@@ -6592,6 +6640,15 @@ impl ShelluneView {
             category.id(),
             category.items()[self.settings_nav.item_of(category)].id(),
         )
+    }
+
+    /// Leaves out the rows that are out of sight, as the window does, and says how many of
+    /// the shortcut rows the last frame built.
+    #[cfg(test)]
+    pub fn settings_key_rows_built_for_test(&mut self, cx: &mut Context<Self>) -> usize {
+        self.settings_virtualize_in_test = true;
+        cx.notify();
+        self.settings_keys_virtual.borrow().last_hydrated_rows
     }
 
     /// Opens one settings page, for a capture (R2).

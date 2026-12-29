@@ -5121,12 +5121,7 @@ impl ShelluneView {
             card = card.child(progress);
         }
         if let Some(err) = error {
-            card = card.child(Self::mcp_notice(
-                Tone::Danger,
-                err,
-                "mcp.popover.error",
-                metrics,
-            ));
+            card = card.child(self.mcp_notice(Tone::Danger, err, "mcp.popover.error"));
         }
 
         if let Some(url) = self.mcp_endpoint_url() {
@@ -6932,12 +6927,7 @@ impl ShelluneView {
                 .map(|reason| mcp_risk_reason_label(strings, *reason))
                 .collect::<Vec<_>>()
                 .join(" · ");
-            Self::mcp_notice(
-                Tone::Danger,
-                reason_text,
-                "mcp.approval.high_risk.reasons",
-                metrics,
-            )
+            self.mcp_notice(Tone::Danger, reason_text, "mcp.approval.high_risk.reasons")
         });
 
         // 2. The exact content in a read-only, selectable well; Edit, Reset (when
@@ -7230,11 +7220,10 @@ impl ShelluneView {
             .child(full_target)
             .children(note_preview)
             .when(reviewed, |body| {
-                body.child(Self::mcp_notice(
+                body.child(self.mcp_notice(
                     Tone::Danger,
                     words.approval_changed.to_owned(),
                     "mcp.approval.recheck",
-                    metrics,
                 ))
             })
             .when(!risk.is_high(), |body| {
@@ -7703,47 +7692,61 @@ impl ShelluneView {
         Some(preset.build_snippet_with_mode(current_binary_path(), &endpoint, &masked, mode))
     }
 
-    /// One notice on the settings page: a [`components::callout_frame`] in `tone` - a
-    /// calm card whose tone is said by its bar and icon - with `text` wrapping beside it.
-    fn mcp_notice(
-        tone: Tone,
-        text: String,
-        selector: &'static str,
-        metrics: theme::Metrics,
-    ) -> Div {
-        components::callout_frame(tone, selector, metrics).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .whitespace_normal()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(SharedString::from(text)),
-        )
+    /// One notice on the settings page: the icon of its tone and the words beside it, with
+    /// no box of its own inside the part's card.
+    fn mcp_notice(&self, tone: Tone, text: String, selector: &'static str) -> Div {
+        self.settings_tone_line(tone, selector, text, None)
     }
 
-    /// A part's heading that folds it: its words start with the page's, with no edge.
+    /// A part's heading that folds it. Its chevron starts where the card's words do; the
+    /// fill under the pointer reaches into the card's padding.
     fn mcp_disclosure(
         open: bool,
         title: &'static str,
         hint: impl Into<SharedString>,
         metrics: theme::Metrics,
     ) -> Div {
-        components::disclosure(open, title, hint, metrics)
-            .border_color(theme::clear())
-            .px(px(0.))
+        components::disclosure(open, title, hint, metrics).border_color(theme::clear())
     }
 
-    /// One part of the settings page, set apart by space.
-    fn mcp_page_part(selector: &'static str, metrics: theme::Metrics) -> Div {
+    /// The room a [`Self::mcp_disclosure`] takes in its card.
+    fn mcp_disclosure_slot(metrics: theme::Metrics) -> Div {
         div()
             .flex()
             .flex_col()
+            .min_w_0()
+            .mx(-metrics.space(spacing::TIGHT))
+    }
+
+    /// One part of the settings page: a card of its own.
+    fn mcp_page_part(selector: &'static str, metrics: theme::Metrics) -> Div {
+        components::card(metrics)
+            .flex_none()
+            .w_full()
+            .gap(metrics.space(spacing::TIGHT))
+            .debug_selector(move || selector.to_owned())
+    }
+
+    /// A part that folds: closed, it is as high as one row of the settings.
+    fn mcp_folding_part(selector: &'static str, metrics: theme::Metrics) -> Div {
+        Self::mcp_page_part(selector, metrics).py(metrics.space(spacing::TIGHT))
+    }
+
+    /// A part under a heading of its own.
+    fn mcp_titled_part(&self, title: &'static str, note: Option<&str>, part: Div) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::SNUG))
-            .debug_selector(move || selector.to_owned())
+            .child(
+                self.settings_section_header(title, note)
+                    .px(metrics.space(spacing::HAIRLINE)),
+            )
+            .child(part)
     }
 
     fn mcp_can_retry(&self) -> bool {
@@ -7826,26 +7829,50 @@ impl ShelluneView {
     pub(super) fn settings_mcp_server_page(&self, cx: &mut Context<Self>) -> Div {
         self.mcp_wire_settings_inputs(cx);
         let running = self.mcp_settings_endpoint().is_some();
+        let metrics = self.metrics();
+        let locale = self.workspace.locale();
         let mut card = self
             .settings_block("mcp-server")
-            .gap(px(0.))
+            .gap(metrics.space(spacing::LOOSE))
             .flex_none()
-            .child(self.mcp_status_section(running, cx));
+            .child(self.mcp_titled_part(
+                super::settings::words(locale, "Server", "服务状态"),
+                None,
+                self.mcp_status_section(running, cx),
+            ));
+        // The parts that fold follow each other closely: they are read as one list.
+        let folding = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT));
 
         // While off, the page is the status card and its note; only the folded
         // Advanced (port, timeout, token) and Recent activity stay below it, so
         // nothing that can be set or read while off goes out of reach (R2, R3).
         if !self.mcp_enabled() {
-            card = card.child(self.mcp_advanced_section(cx));
-            return card.child(self.mcp_audit_section(cx));
+            return card.child(
+                folding
+                    .child(self.mcp_advanced_section(cx))
+                    .child(self.mcp_audit_section(cx)),
+            );
         }
-        card = card.child(self.mcp_client_section(running, cx));
+        card = card.child(self.mcp_titled_part(
+            super::settings::words(locale, "Connect a client", "接入客户端"),
+            None,
+            self.mcp_client_section(running, cx),
+        ));
         if running {
             card = card.child(self.mcp_clients_section(cx));
         }
-        card = card.child(self.mcp_advanced_section(cx));
-        card = card.child(self.mcp_tools_section(cx));
-        card.child(self.mcp_audit_section(cx))
+        card.child(
+            folding
+                .child(self.mcp_advanced_section(cx))
+                .child(self.mcp_tools_section(cx))
+                .child(self.mcp_audit_section(cx)),
+        )
     }
 
     /// The first part of the page: the state, its switch and, while running, the
@@ -8044,14 +8071,7 @@ impl ShelluneView {
                         ))),
                 )
         });
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::HALF))
-            .pb(metrics.space(spacing::SNUG))
-            .debug_selector(|| "settings.mcp.header".to_owned())
+        Self::mcp_page_part("settings.mcp.header", metrics)
             .child(state_line)
             .children(endpoint_line)
             .children(port_fixed)
@@ -8088,7 +8108,6 @@ impl ShelluneView {
             .min_w_0()
             .items_center()
             .gap(metrics.space(spacing::TIGHT))
-            .pt(metrics.space(spacing::HALF))
             .debug_selector(|| "settings.mcp.port_ephemeral_warning".to_owned())
             .child(
                 div()
@@ -8436,11 +8455,10 @@ impl ShelluneView {
 
         let appimage_warning =
             (active_preset.uses_stdio_bridge() && is_ephemeral_appimage).then(|| {
-                Self::mcp_notice(
+                self.mcp_notice(
                     Tone::Warning,
                     strings.preset_appimage_warning.to_owned(),
                     "settings.mcp.preset.appimage_warning",
-                    metrics,
                 )
             });
 
@@ -8528,11 +8546,10 @@ impl ShelluneView {
             _ => None,
         };
         let probe_err_notice = match &self.mcp.probe_state {
-            McpProbeState::Err { message } => Some(Self::mcp_notice(
+            McpProbeState::Err { message } => Some(self.mcp_notice(
                 Tone::Danger,
                 message.clone(),
                 "settings.mcp.test_endpoint.result",
-                metrics,
             )),
             _ => None,
         };
@@ -8739,7 +8756,7 @@ impl ShelluneView {
                         .child(SharedString::from(redesign.local_advanced_held)),
                 )
         } else {
-            div().w_full().min_w_0().child(
+            Self::mcp_disclosure_slot(metrics).child(
                 self.mcp_control(
                     McpStop::Advanced,
                     Self::mcp_disclosure(
@@ -8766,20 +8783,9 @@ impl ShelluneView {
                 ),
             )
         };
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
+        let mut section = Self::mcp_folding_part("settings.mcp.advanced.section", metrics)
             .gap(px(0.0))
-            .debug_selector(|| "settings.mcp.advanced.section".to_owned())
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .py(metrics.space(spacing::SNUG))
-                    .child(heading),
-            );
+            .child(heading);
         if !shown {
             return section;
         }
@@ -8851,15 +8857,19 @@ impl ShelluneView {
                 )
             });
         section = section.child(
-            div().w_full().min_w_0().child(
-                self.settings_explained_row(
-                    "mcp-port",
-                    strings.port_label,
-                    redesign.local_port_hint,
-                    port_control,
-                )
-                .py(metrics.space(spacing::SNUG)),
-            ),
+            div()
+                .w_full()
+                .min_w_0()
+                .child(components::card_divider())
+                .child(
+                    self.settings_explained_row(
+                        "mcp-port",
+                        strings.port_label,
+                        redesign.local_port_hint,
+                        port_control,
+                    )
+                    .py(metrics.space(spacing::SNUG)),
+                ),
         );
 
         // Configurable approval wait timeout (15..=600s, default 120s, R8/R9).
@@ -8933,15 +8943,19 @@ impl ShelluneView {
                 )
             });
         section = section.child(
-            div().w_full().min_w_0().child(
-                self.settings_explained_row(
-                    "mcp-timeout",
-                    strings.timeout_label,
-                    redesign.local_timeout_hint,
-                    timeout_control,
-                )
-                .py(metrics.space(spacing::SNUG)),
-            ),
+            div()
+                .w_full()
+                .min_w_0()
+                .child(components::card_divider())
+                .child(
+                    self.settings_explained_row(
+                        "mcp-timeout",
+                        strings.timeout_label,
+                        redesign.local_timeout_hint,
+                        timeout_control,
+                    )
+                    .py(metrics.space(spacing::SNUG)),
+                ),
         );
 
         // Bearer Token (masked by default) + Show/Hide + Copy + Rotate (confirmed inline).
@@ -9022,6 +9036,7 @@ impl ShelluneView {
                 div()
                     .min_w_0()
                     .truncate()
+                    .text_right()
                     .font_family(crate::app::terminal::monospace_family())
                     .text_size(metrics.caption_size())
                     .text_color(if has_token {
@@ -9034,15 +9049,19 @@ impl ShelluneView {
             )
             .child(token_buttons);
         section = section.child(
-            div().w_full().min_w_0().child(
-                self.settings_explained_row(
-                    "mcp-token",
-                    strings.token_label,
-                    redesign.local_token_hint,
-                    token_control,
-                )
-                .py(metrics.space(spacing::SNUG)),
-            ),
+            div()
+                .w_full()
+                .min_w_0()
+                .child(components::card_divider())
+                .child(
+                    self.settings_explained_row(
+                        "mcp-token",
+                        strings.token_label,
+                        redesign.local_token_hint,
+                        token_control,
+                    )
+                    .py(metrics.space(spacing::SNUG)),
+                ),
         );
         if let Some(warning) = self.mcp.token_warning() {
             section = section.child(
@@ -9050,12 +9069,7 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .pb(metrics.space(spacing::SNUG))
-                    .child(Self::mcp_notice(
-                        Tone::Warning,
-                        warning,
-                        "settings.mcp.token_warning",
-                        metrics,
-                    )),
+                    .child(self.mcp_notice(Tone::Warning, warning, "settings.mcp.token_warning")),
             );
         }
         if self.mcp.token_rotate_confirm {
@@ -9066,6 +9080,8 @@ impl ShelluneView {
                     .pb(metrics.space(spacing::SNUG))
                     .child(
                         components::banner(Tone::Warning, metrics)
+                            .border_color(theme::clear())
+                            .rounded(metrics.radius_medium())
                             .debug_selector(|| "settings.mcp.token.rotate.prompt".to_owned())
                             .flex_row()
                             .flex_wrap()
@@ -9147,7 +9163,7 @@ impl ShelluneView {
             .collect();
 
         let open = self.mcp.tools_open;
-        let part = Self::mcp_page_part("settings.mcp.tools", metrics).child(
+        let part = Self::mcp_folding_part("settings.mcp.tools", metrics).child(
             div()
                 .flex()
                 .items_center()
@@ -9155,20 +9171,23 @@ impl ShelluneView {
                 .min_w_0()
                 .gap(metrics.space(spacing::TIGHT))
                 .child(
-                    div().flex_1().min_w_0().child(
-                        self.mcp_control(
-                            McpStop::Tools,
-                            Self::mcp_disclosure(open, strings.tools_label, "", metrics)
-                                .id("settings.mcp.tools.toggle")
-                                .debug_selector(|| "settings.mcp.tools.toggle".to_owned())
-                                .tooltip(components::tooltip(strings.tools_hint)),
-                            move |view, _by_key, _window, cx| {
-                                view.mcp.tools_open = !open;
-                                cx.notify();
-                            },
-                            cx,
+                    Self::mcp_disclosure_slot(metrics)
+                        .flex_1()
+                        .mr(px(0.))
+                        .child(
+                            self.mcp_control(
+                                McpStop::Tools,
+                                Self::mcp_disclosure(open, strings.tools_label, "", metrics)
+                                    .id("settings.mcp.tools.toggle")
+                                    .debug_selector(|| "settings.mcp.tools.toggle".to_owned())
+                                    .tooltip(components::tooltip(strings.tools_hint)),
+                                move |view, _by_key, _window, cx| {
+                                    view.mcp.tools_open = !open;
+                                    cx.notify();
+                                },
+                                cx,
+                            ),
                         ),
-                    ),
                 )
                 .child(
                     self.mcp_control(

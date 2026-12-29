@@ -2357,6 +2357,14 @@ impl ShelluneView {
                 strings.remote_dir_hint,
                 &self.sync.remote_dir,
             ),
+        ]);
+        let server = self.settings_group(
+            "sync-server",
+            super::settings::words(self.workspace.locale(), "WebDAV server", "WebDAV 服务器"),
+            None,
+            rows,
+        );
+        let mut rows = vec![
             self.settings_row(
                 "sync-auto",
                 strings.auto,
@@ -2387,7 +2395,7 @@ impl ShelluneView {
                 strings.passphrase_hint,
                 &self.sync.passphrase,
             ),
-        ]);
+        ];
         let unsaved = {
             let draft = self.sync_draft(cx);
             let typed_password = !self.sync.password.read(cx).text().is_empty();
@@ -2417,8 +2425,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .py(metrics.scale(spacing::HAIRLINE));
+            .gap(metrics.scale(spacing::TIGHT));
         if unsaved {
             footer = footer.child(self.sync_line(
                 copy::ux().sync_unsaved_changes,
@@ -2644,7 +2651,24 @@ impl ShelluneView {
             ));
         }
         rows.push(footer.child(status_stack));
-        self.settings_card("sync", rows)
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::LOOSE))
+            .debug_selector(|| "settings.card.sync".to_owned())
+            .child(server)
+            .child(self.settings_group(
+                "sync-data",
+                super::settings::words(
+                    self.workspace.locale(),
+                    "Sync and encryption",
+                    "同步与加密",
+                ),
+                None,
+                rows,
+            ))
     }
 
     /// Whether the last sync stopped at a cloud vault older than this

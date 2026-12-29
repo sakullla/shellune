@@ -32,7 +32,7 @@ impl ShelluneView {
             .flex_none()
             .min_w_0()
             .w_full()
-            .pb(metrics.space(spacing::TIGHT))
+            .pb(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "settings.keys.toolbar".to_owned())
             .child(

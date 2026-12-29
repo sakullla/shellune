@@ -32,48 +32,41 @@ impl ShelluneView {
         let metrics = self.metrics();
         let locale = self.workspace.locale();
         let wb = copy::workbench_ux::workbench_ux_for(locale);
-        let mut block = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .child(self.settings_row(
+        let mut rows = vec![
+            self.settings_row(
                 "theme",
                 Item::Theme.label(locale),
                 Item::Theme.hint(locale),
                 self.settings_theme_control(cx),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .pt(metrics.space(spacing::TIGHT))
-                    .pb(metrics.space(spacing::HAIRLINE))
-                    .gap(metrics.space(spacing::TIGHT))
-                    .map(|row| self.settings_search_row(row, "theme-presets"))
-                    .child(
-                        div()
-                            .id("settings.theme.presets.label")
-                            .text_size(metrics.label_size())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .tooltip(components::tooltip(wb.theme_preset_hint))
-                            .child(wb.theme_preset_label),
-                    )
-                    .child(self.settings_theme_preset_control(cx)),
-            );
+            ),
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::TIGHT))
+                .map(|row| self.settings_search_row(row, "theme-presets"))
+                .child(
+                    div()
+                        .id("settings.theme.presets.label")
+                        .text_size(metrics.body_size())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                        .tooltip(components::tooltip(wb.theme_preset_hint))
+                        .child(wb.theme_preset_label),
+                )
+                .child(self.settings_theme_preset_control(cx)),
+        ];
         if let Some(unknown_id) = &self.theme_preset_fallback_notice {
             let detail = wb.theme_preset_fallback_detail.replace("{id}", unknown_id);
-            block = block.child(self.settings_tone_row(
+            rows.push(self.settings_tone_row(
                 Tone::Warning,
                 "settings.theme.preset.fallback",
                 format!("{} — {detail}", wb.theme_preset_fallback_title),
                 None,
             ));
         }
-        block
+        self.settings_row_stack(rows)
     }
 
     /// Six curated linked shell+terminal theme preset tiles (R1).

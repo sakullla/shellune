@@ -186,7 +186,7 @@ impl ShelluneView {
                     .audit_write_warning()
                     .map(|reason| copy::fill(strings.audit_write_warning, &[("reason", &reason)]))
             })
-            .map(|msg| Self::mcp_notice(Tone::Warning, msg, "settings.mcp.audit.warning", metrics));
+            .map(|msg| self.mcp_notice(Tone::Warning, msg, "settings.mcp.audit.warning"));
 
         let toggle = self.mcp_control(
             McpStop::Audit,
@@ -206,8 +206,8 @@ impl ShelluneView {
             },
             cx,
         );
-        let part = Self::mcp_page_part("settings.mcp.audit", metrics)
-            .child(toggle)
+        let part = Self::mcp_folding_part("settings.mcp.audit", metrics)
+            .child(Self::mcp_disclosure_slot(metrics).child(toggle))
             .children(audit_warning_notice);
         if !open {
             return part;
@@ -445,7 +445,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::HALF))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "settings.mcp.audit.filters".to_owned())
             .child(
                 div()
