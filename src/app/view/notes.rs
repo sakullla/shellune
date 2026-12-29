@@ -154,8 +154,8 @@ const TAG_CHIPS_MIN_WIDTH: f32 = 64.0;
 /// Maximum width of the inline Scope selector pill inside the editor metadata band, before zoom.
 const EDITOR_SCOPE_MAX_WIDTH: f32 = 160.0;
 
-/// The same in the side panel, whose least width also holds the chips and the input.
-const EDITOR_SCOPE_SIDE_MAX_WIDTH: f32 = 104.0;
+/// What the Scope selector gives way to before the tag input takes a line of its own.
+const EDITOR_SCOPE_NARROW_WIDTH: f32 = 104.0;
 
 /// Width of the remove button within a tag chip.
 const NOTE_TAG_REMOVE_SIZE: f32 = 18.0;
@@ -4812,6 +4812,35 @@ impl ShelluneView {
         sheet - list - metrics.scale(2.0 * components::PAGE_MARGIN)
     }
 
+    /// The width the editor's row of scope and tags is sure to have, before it is laid out:
+    /// the whole editor where the title stands over it, else its share beside the title.
+    fn notes_editor_meta_width(&self, in_side_panel: bool, full_page: bool) -> Pixels {
+        let metrics = self.metrics();
+        let editor = if in_side_panel {
+            self.right_dock_tool_width(crate::app::workbench::DockTool::Notes)
+                - metrics.scale(2.0 * spacing::SNUG)
+        } else if full_page {
+            // The page's margins follow the density as well as the zoom.
+            let margins = 2.0 * components::PAGE_MARGIN;
+            (self.notes_document_width() + metrics.scale(margins) - metrics.space(margins))
+                .min(metrics.scale(NOTES_DOC_MAX_WIDTH))
+        } else {
+            let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
+            metrics
+                .scale(NOTES_MODAL_WIDTH)
+                .min(self.viewport_width - margin * 2.0)
+                - metrics.scale(2.0 * spacing::LOOSE)
+        };
+        let beside_title = editor
+            - metrics.scale(EDITOR_TITLE_WIDTH + EDITOR_META_WIDTH)
+            - metrics.space(spacing::TIGHT);
+        if beside_title >= px(0.) {
+            metrics.scale(EDITOR_META_WIDTH) + beside_title / 2.0
+        } else {
+            editor
+        }
+    }
+
     fn notes_editor_split_available(&self, window: &Window) -> bool {
         let metrics = self.metrics();
         let width = window.viewport_size().width;
@@ -8403,12 +8432,15 @@ impl ShelluneView {
             Some(&editor.scope),
         );
         let scope_label = self.scope_badge_label(&editor.scope).0;
-        let scope_control = self.select_control(
+        let scope_control = self.select_control_styled(
             PickerKind::NotesEditorScope,
             "notes.editor.scope.trigger",
-            scope_label,
+            scope_label.clone(),
             None,
             true,
+            components::TriggerShape::default(),
+            // The row may cut a long name.
+            Some(scope_label.into()),
             items,
             move |this, index, _window, cx| {
                 if let Some(scope) = scopes.get(index).cloned()
@@ -8444,6 +8476,24 @@ impl ShelluneView {
 
         // One row (R6): the scope, the tags and where the next one is typed. Many tags
         // scroll sideways in it; suggestions come under it while a tag is being written.
+        // In a narrow editor the scope gives way first, then the input goes under the tags.
+        let gap = metrics.space(spacing::HAIRLINE);
+        let beside_scope = if editor.tag_chips.is_empty() {
+            px(0.)
+        } else {
+            metrics.scale(TAG_CHIPS_MIN_WIDTH) + gap
+        };
+        let scope_room =
+            self.notes_editor_meta_width(in_side_panel, frameless_workspace) - beside_scope;
+        let scope_room_in_row = scope_room - metrics.scale(TAG_INPUT_MIN_WIDTH) - gap;
+        let input_below = !editor.tag_chips.is_empty()
+            && scope_room_in_row < metrics.scale(EDITOR_SCOPE_NARROW_WIDTH);
+        let scope_width = if input_below {
+            scope_room
+        } else {
+            scope_room_in_row
+        }
+        .min(metrics.scale(EDITOR_SCOPE_MAX_WIDTH));
         let tag_query = editor.tags.read(cx).text().trim().to_lowercase();
         let suggest = !tag_query.is_empty()
             || editor.last_field.as_ref() == Some(editor.tags.read(cx).focus_handle());
@@ -8465,18 +8515,16 @@ impl ShelluneView {
         let mut meta_inline = div()
             .flex()
             .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(gap)
             .w_full()
             .min_w_0()
-            .debug_selector(|| "notes.editor.meta".to_owned())
+            .when(!input_below, |row| {
+                row.debug_selector(|| "notes.editor.meta".to_owned())
+            })
             .child(
                 div()
                     .flex_none()
-                    .max_w(metrics.scale(if in_side_panel {
-                        EDITOR_SCOPE_SIDE_MAX_WIDTH
-                    } else {
-                        EDITOR_SCOPE_MAX_WIDTH
-                    }))
+                    .max_w(scope_width)
                     .min_w_0()
                     .child(scope_control),
             );
@@ -8549,7 +8597,19 @@ impl ShelluneView {
             .min_w(metrics.scale(TAG_INPUT_MIN_WIDTH))
             .tooltip(components::tooltip(strings.tags_format_hint))
             .child(editor.tags.clone());
-        meta_inline = meta_inline.child(tag_input);
+        let meta_inline = if input_below {
+            div()
+                .flex()
+                .flex_col()
+                .gap(gap)
+                .w_full()
+                .min_w_0()
+                .debug_selector(|| "notes.editor.meta".to_owned())
+                .child(meta_inline)
+                .child(div().flex().w_full().min_w_0().child(tag_input))
+        } else {
+            meta_inline.child(tag_input)
+        };
         let mut meta_cell = div()
             .flex()
             .flex_col()
@@ -9582,6 +9642,13 @@ impl ShelluneView {
         self.ensure_notes_search_field(cx);
         self.ensure_selected_note();
         self.open_tool(Tool::Notes, cx);
+    }
+
+    /// Opens a note's editor whatever the list's filter shows, for a test.
+    #[cfg(test)]
+    pub(crate) fn notes_edit_for_test(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        self.notes_panel.selected = Some(id);
+        self.open_edit_note(id, cx);
     }
 
     /// Whether the find bar is open, for a test.

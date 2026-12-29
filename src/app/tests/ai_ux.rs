@@ -376,6 +376,11 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
     }
     let secrets = Arc::new(shellune_storage::MemorySecrets::new());
     seed_ai_providers_and_vault(&dir, secrets.as_ref(), &book, &[]);
+    let group = "production-eu-west";
+    seed(
+        &dir.store(),
+        vec![stored_host("web", "10.0.0.5", 22, "deploy", Some(group))],
+    );
     let (view, cx) = sync_window(cx, &dir, &secrets, Destination::Hosts);
     cx.update(|_, app| {
         view.update(app, |view, cx| {
@@ -605,4 +610,139 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
     click(cx, "ai.provider.pick.2");
     redraw(cx);
     assert!(cx.debug_bounds("ai.provider.trigger.detail").is_none());
+
+    narrow_note_editors_hold_the_scope_the_tags_and_the_input(cx, &view, group);
+}
+
+/// A note on a host or on a group with a long name, with tags: in a small window the row
+/// that holds them stays in the editor, on the full page and in the side panel, and leaves
+/// the text and Save their room (R7, R13).
+fn narrow_note_editors_hold_the_scope_the_tags_and_the_input(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    group: &str,
+) {
+    use crate::app::theme::UiDensity;
+    use shellune_core::{GroupPath, NoteScope};
+
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_locale(Locale::English);
+            let host_id = view.book_for_test().hosts()[0].id();
+            let group_path = GroupPath::parse(group).expect("a group");
+            for (title, tags, scope) in [
+                ("On web", vec!["nginx"], NoteScope::Host { host_id }),
+                (
+                    "On the group",
+                    vec!["deploy", "rollback"],
+                    NoteScope::Group { group_path },
+                ),
+            ] {
+                let tags = tags.into_iter().map(str::to_owned).collect();
+                view.notes_create_for_test(title, tags, scope, "Run `uptime`.", cx)
+                    .expect("a note");
+            }
+        })
+    });
+    cx.run_until_parked();
+    let notes: Vec<_> = cx.update(|_, app| {
+        let book = view.read(app).notes_book_for_test();
+        let notes = book.notes().iter();
+        notes
+            .map(|note| (note.id(), note.title().to_owned()))
+            .collect()
+    });
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    let small = size(px(720.), px(480.));
+    for (surface, window) in [
+        ("notes.fullscreen.canvas", small),
+        ("notes.side_panel", small),
+        // Beside a terminal, in each text size, with the panel dragged to its least width.
+        ("notes.side_panel", size(px(764.), px(480.))),
+        ("notes.side_panel", size(px(880.), px(480.))),
+    ] {
+        cx.simulate_resize(window);
+        if surface == "notes.side_panel" {
+            let session = cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    view.attach_local_session_for_test(b"$ ", Some(window), cx)
+                })
+            });
+            show_remote_terminal(cx, view, session);
+            redraw(cx);
+            if cx.debug_bounds(surface).is_none() {
+                cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+                redraw(cx);
+            }
+            if let Some(divider) = cx.debug_bounds("side_panel.divider") {
+                let from = divider.center();
+                let to = point(from.x + px(600.), from.y);
+                cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            }
+        } else {
+            click(cx, "nav.notes");
+        }
+        redraw(cx);
+        for (id, title) in &notes {
+            cx.update(|_, app| view.update(app, |view, cx| view.notes_edit_for_test(*id, cx)));
+            for density in [UiDensity::Regular, UiDensity::Comfortable] {
+                for zoom in [Zoom::Regular, Zoom::Comfortable] {
+                    cx.update(|_, app| {
+                        view.update(app, |view, cx| {
+                            view.set_ui_density_for_test(density, cx);
+                            view.set_zoom_for_test(zoom, cx);
+                        })
+                    });
+                    redraw(cx);
+                    redraw(cx);
+                    let tag = format!("{surface} {window:?} {title} {density:?} {zoom:?}");
+                    let sheet = bounds_of(cx, surface);
+                    let editor = bounds_of(cx, "notes.editor");
+                    assert_inside_bounds(editor, sheet, &tag);
+                    let fields = bounds_of(cx, "notes.editor.fields");
+                    for part in [
+                        "notes.editor.title",
+                        "notes.editor.scope.trigger",
+                        "notes.editor.tag_chips",
+                        "notes.editor.tags_input",
+                    ] {
+                        let bounds = bounds_of(cx, part);
+                        assert_inside_bounds(bounds, fields, &format!("{tag}: {part}"));
+                    }
+                    let input = bounds_of(cx, "notes.editor.tags_input").size.width;
+                    assert!(
+                        input >= px(95.5) * zoom.factor(),
+                        "{tag}: the input is {input:?}"
+                    );
+                    let body = bounds_of(cx, "notes.editor.body");
+                    assert_inside_bounds(body, editor, &format!("{tag}: the text"));
+                    assert!(
+                        body.size.height >= px(95.5) * zoom.factor(),
+                        "{tag}: the text has {body:?}"
+                    );
+                    assert!(body.top() >= fields.bottom(), "{tag}: {body:?} {fields:?}");
+                    for part in ["notes.editor.saved", "notes.editor.save"] {
+                        let bounds = bounds_of(cx, part);
+                        assert_inside_bounds(bounds, editor, &format!("{tag}: {part}"));
+                        assert!(bounds.top() >= body.bottom(), "{tag}: {part} {bounds:?}");
+                    }
+                }
+            }
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.set_ui_density_for_test(UiDensity::Auto, cx);
+                    view.set_zoom_for_test(Zoom::Regular, cx);
+                })
+            });
+            redraw(cx);
+            click(cx, "notes.editor.cancel");
+            redraw(cx);
+        }
+        if surface == "notes.side_panel" {
+            cx.dispatch_action(crate::app::keymap::NotesTogglePanel);
+            redraw(cx);
+        }
+    }
 }
