@@ -353,6 +353,15 @@ impl MonitorScroll {
     }
 }
 
+/// The height the folded resource cards take on from `measured`, or `None` where they keep the
+/// one they have. Layout rounds an edge to the pixels of the screen by where it stands, so the
+/// height of a card moves what is under it by up to a pixel and with it the next measure.
+/// Taking that on would draw the window again for ever.
+#[must_use]
+pub fn changed_card_height(kept: Pixels, measured: Pixels, scale_factor: f32) -> Option<Pixels> {
+    (f32::from(measured - kept).abs() * scale_factor > 1.0).then_some(measured)
+}
+
 /// Sort column for the remote process table (R2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProcessSortKey {

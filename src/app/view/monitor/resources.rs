@@ -5,6 +5,7 @@
 //! of the details.
 
 use super::*;
+use crate::app::monitor::changed_card_height;
 
 use shellune_ssh::monitor::ResourceSnapshot;
 
@@ -247,9 +248,12 @@ impl ShelluneView {
                     .filter(|(index, _)| *index != area_index)
                     .fold(padding, |sum, (_, child)| sum + child.size.height + gap);
                 let height = limits.clamp((view.bounds().size.height - others - gap) / 2.0);
-                let changed = folded_height.replace(height) != height;
-                if changed && stacked {
-                    window.defer(cx, |window, _| window.refresh());
+                let kept = folded_height.get();
+                if let Some(height) = changed_card_height(kept, height, window.scale_factor()) {
+                    folded_height.set(height);
+                    if stacked {
+                        window.defer(cx, |window, _| window.refresh());
+                    }
                 }
             });
         }

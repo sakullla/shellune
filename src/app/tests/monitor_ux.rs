@@ -1,7 +1,7 @@
 //! The monitor: the bottom bar and the actions that need the same target twice.
 
 use super::*;
-use crate::app::monitor::MonitorTab;
+use crate::app::monitor::{MonitorTab, changed_card_height};
 use shellune_core::monitor::{
     DiskMountUsage, HostSystemInfo, MemoryUsage, NetInterfaceRate, ProcessAction, ProcessEntry,
     ResourceSnapshot,
@@ -1178,6 +1178,7 @@ fn the_page_shows_every_trend_and_no_large_gap(
                     assert!((above - gap).abs() <= px(1.0), "{what}");
                 }
             }
+            the_folded_height_comes_to_rest(vcx, view, id, &format!("{what}, {open} open"));
             click(vcx, head);
             redraw(vcx);
             assert_eq!(cards(vcx), folded, "{what}: {open} folded again");
@@ -1249,6 +1250,50 @@ fn the_page_shows_every_trend_and_no_large_gap(
     click(vcx, "monitor.side.expand");
     redraw(vcx);
     assert!(fullscreen(vcx, view));
+}
+
+/// With a card open, a height within a pixel of the screen of the measured one stays, and
+/// drawing again asks for nothing more. One further off is measured again.
+fn the_folded_height_comes_to_rest(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    what: &str,
+) {
+    // At a scale of 1.0, 1120x720 with the processor's card open measures these in turn.
+    let (one, other) = (px(189.5), px(189.0));
+    assert_eq!(changed_card_height(one, other, 1.0), None);
+    assert_eq!(changed_card_height(other, one, 1.0), None);
+    assert_eq!(changed_card_height(one, px(191.0), 1.0), Some(px(191.0)));
+    assert_eq!(changed_card_height(px(0.0), one, 1.0), Some(one));
+
+    let kept = vcx.update(|_, app| {
+        let st = view.read(app).monitor_state_for_test(id).expect("state");
+        st.folded_card_height.clone()
+    });
+    let measured = kept.get();
+    let pixel = px(1.0 / vcx.update(|window, _| window.scale_factor()));
+    // Half a pixel, for the measure itself may move by the other half.
+    for (off, stays) in [
+        (px(0.0), true),
+        (pixel / 2.0, true),
+        (pixel / -2.0, true),
+        (pixel * 4.0, false),
+    ] {
+        kept.set(measured + off);
+        for _ in 0..3 {
+            redraw(vcx);
+            vcx.run_until_parked();
+        }
+        let expected = if stays { measured + off } else { measured };
+        assert!(
+            (kept.get() - expected).abs() <= if stays { px(0.0) } else { pixel },
+            "{what}: {off:?} off {measured:?} came to {:?}",
+            kept.get()
+        );
+    }
+    kept.set(measured);
+    redraw(vcx);
 }
 
 /// The disk card for the mount point `path`, short of space and not: the heading keeps the
