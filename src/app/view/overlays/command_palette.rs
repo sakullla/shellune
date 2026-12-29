@@ -130,54 +130,26 @@ impl ShelluneView {
                 wb.palette_mode_library,
             ),
         ];
-        let mut bar = div()
-            .flex()
+        let mut bar = components::segmented_lines(metrics);
+        for (scope, id, prefix, label) in scopes {
+            let label = format!("{prefix} {label}");
+            bar = bar.child(
+                components::page_tab(label.trim_start().to_owned(), scope == mode, metrics)
+                    .flex_grow()
+                    .id(id)
+                    .debug_selector(move || id.to_owned())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let query = scope.apply(&this.palette_query);
+                        this.set_palette_search(query, window, cx);
+                    })),
+            );
+        }
+        div()
             .flex_none()
-            .items_center()
+            .w_full()
             .px(metrics.space(spacing::SNUG))
             .pb(metrics.space(spacing::TIGHT))
-            .gap(metrics.space(spacing::HAIRLINE))
-            .text_size(metrics.caption_size());
-        for (scope, id, prefix, label) in scopes {
-            let active = scope == mode;
-            let chip = div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(metrics.compact_control_height())
-                .gap(metrics.space(spacing::HAIRLINE + 1.0))
-                .px(metrics.space(spacing::TIGHT + 2.0))
-                .rounded(metrics.radius_medium())
-                .cursor_pointer()
-                .when(active, |el| {
-                    el.text_color(theme::swatch(colors::ACCENT))
-                        .bg(theme::swatch(colors::ACCENT_TINT))
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!active, |el| {
-                    el.text_color(theme::swatch(colors::TEXT_SECONDARY))
-                        .hover(|s| s.bg(theme::swatch(colors::SURFACE_HOVER)))
-                })
-                .when(!prefix.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when(active, |el| {
-                                el.debug_selector(|| "palette.mode_chip".to_owned())
-                            })
-                            .child(prefix),
-                    )
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let query = scope.apply(&this.palette_query);
-                    this.set_palette_search(query, window, cx);
-                }));
-            bar = bar.child(chip);
-        }
-        bar
+            .child(bar)
     }
 
     fn palette_list(
@@ -259,12 +231,18 @@ impl ShelluneView {
             .debug_selector(|| "palette.empty".to_owned())
             .flex()
             .flex_col()
+            .flex_none()
             .items_center()
             .justify_center()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.space(spacing::SNUG))
             .h(metrics.scale(144.0))
             .text_size(metrics.label_size())
             .text_color(theme::swatch(colors::TEXT_SECONDARY))
+            .child(icons::icon(
+                Icon::Search,
+                metrics.title_size(),
+                theme::swatch(colors::TEXT_MUTED),
+            ))
             .child(self.strings().palette_empty)
             .child(
                 components::compact_button(label, Variant::Secondary, metrics)

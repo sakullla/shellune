@@ -54,7 +54,7 @@ use crate::app::components::{self, Variant};
 use crate::app::copy::{self, StartupStrings};
 use crate::app::icons;
 use crate::app::product;
-use crate::app::theme::{self, Metrics, Motion, Tone, palette, spacing};
+use crate::app::theme::{self, Elevated, Metrics, Motion, Tone, palette, spacing};
 use crate::app::workspace::Workspace;
 
 /// How long the start waits for the system's reduce-motion answer where it comes from
@@ -1045,7 +1045,12 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::swatch(palette::CANVAS))
+            // A stopped start is a card, and cards stand on the page's ground.
+            .bg(theme::swatch(if stopped {
+                palette::PAGE
+            } else {
+                palette::CANVAS
+            }))
             .text_size(metrics.body_size())
             .text_color(theme::swatch(palette::TEXT_PRIMARY))
             .key_context("Shellune")
@@ -1306,6 +1311,10 @@ impl ShelluneView {
             let focused = !self.pointer_input && self.startup_run.action == action;
             controls = controls.child(
                 div()
+                    .when(action == RecoveryAction::OpenFolder, |slot| {
+                        // Its word starts where the words above it start.
+                        slot.ml(-super::shell::dialog_ghost_inset(metrics))
+                    })
                     .flex_none()
                     .rounded(metrics.radius_medium())
                     .border_1()
@@ -1316,7 +1325,7 @@ impl ShelluneView {
                     })
                     .p(metrics.space(spacing::HALF))
                     .child(
-                        button
+                        components::dialog_action(button, metrics)
                             .id(id)
                             .debug_selector(move || id.to_owned())
                             .on_click(cx.listener(
@@ -1340,7 +1349,11 @@ impl ShelluneView {
             .w_full()
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .px(metrics.space(spacing::WIDE))
+            .bg(theme::swatch(match theme::appearance() {
+                theme::Appearance::Dark => palette::CHROME,
+                theme::Appearance::Light => palette::SURFACE_SUNKEN,
+            }))
+            .px(metrics.space(spacing::LOOSE))
             .py(metrics.space(spacing::SNUG))
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "startup.failure.actions".to_owned())
@@ -1554,8 +1567,9 @@ fn splash_body(
         .when(recovery, |card| {
             card.w(metrics.scale(FAILURE_WIDTH))
                 .max_w_full()
-                .rounded(metrics.radius_large())
+                .rounded(metrics.radius_xlarge())
                 .overflow_hidden()
+                .elevation(theme::Elevation::Raised)
                 .border_1()
                 .border_color(theme::swatch(palette::BORDER))
                 .bg(theme::swatch(palette::CARD))

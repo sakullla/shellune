@@ -268,14 +268,14 @@ impl ShelluneView {
             .child(self.tab_accent_choices(tab, AccentRow::Rename, None, cx));
         let restore = if count > 0 {
             components::tab_button(
-                components::compact_button(strings.tab_rename_auto, Variant::Ghost, metrics)
+                components::dialog_button(strings.tab_rename_auto, Variant::Ghost, metrics)
                     .id("tab.rename.auto")
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.replace_tab_draft(tab, false, window, cx)
                     })),
             )
         } else {
-            components::compact_button_with_state(
+            components::dialog_button_with_state(
                 strings.tab_rename_auto,
                 Variant::Ghost,
                 components::ControlState::Disabled,
@@ -301,7 +301,11 @@ impl ShelluneView {
             .id("tab.rename.save")
         };
         let footer = components::modal_footer(metrics)
-            .child(restore.debug_selector(|| "tab.rename.auto".to_owned()))
+            .child(
+                restore
+                    .ml(-crate::app::view::shell::dialog_ghost_inset(metrics))
+                    .debug_selector(|| "tab.rename.auto".to_owned()),
+            )
             .child(div().flex_1())
             .child(components::tab_button(
                 components::dialog_button(copy::ux().fwd_cancel, Variant::Soft, metrics)

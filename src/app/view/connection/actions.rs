@@ -40,10 +40,17 @@ impl ShelluneView {
         let status = panel.status();
         let mut row =
             components::modal_footer(metrics).debug_selector(|| "remote.actions".to_owned());
+        // The quiet way out at the start of the foot, its words under the body's.
+        let leading = || {
+            div()
+                .flex()
+                .flex_1()
+                .ml(-super::super::shell::dialog_ghost_inset(metrics))
+        };
         let mut button =
             |id, label, variant, run| self.connection_button(id, label, variant, cx, run);
         if self.form_session.is_some() && (status.is_asking() || status.is_busy()) {
-            row = row.child(div().flex().flex_1().child(button(
+            row = row.child(leading().child(button(
                 "remote.hide",
                 if status.is_asking() {
                     wb.remote_wait_background
@@ -165,7 +172,7 @@ impl ShelluneView {
                 Self::close_remote,
             )),
             RemoteStatus::Failed(failure) if !failure.sign_in() && !self.remote_edit_auth => row
-                .child(div().flex().flex_1().child(button(
+                .child(leading().child(button(
                     "remote.edit_auth",
                     wb.remote_retry_edit,
                     Variant::Ghost,
@@ -215,7 +222,7 @@ impl ShelluneView {
                     )
                 } else {
                     if self.vault_locked() && self.chain_reads_vault() {
-                        row = row.child(div().flex().flex_1().child(button(
+                        row = row.child(leading().child(button(
                             "remote.vault.unlock",
                             self.security_strings().lock_unlock,
                             Variant::Ghost,

@@ -252,6 +252,12 @@ pub(super) fn notice_badge(tone: Tone, selector: &'static str, metrics: theme::M
 /// [`components::modal`].
 pub(super) use crate::app::components::{ModalBehaviour, ModalContent};
 
+/// How far the word of a borderless [`components::dialog_button`] stands from its edge: a
+/// foot moves such a button out by this much to line its word up with the body.
+pub(super) fn dialog_ghost_inset(metrics: theme::Metrics) -> Pixels {
+    metrics.space(spacing::BASE) + px(components::HAIRLINE_WIDTH)
+}
+
 impl ShelluneView {
     // -----------------------------------------------------------------------
     // Top bar
@@ -2579,7 +2585,7 @@ impl ShelluneView {
             .gap(metrics.space(spacing::SNUG))
             .pl(metrics.space(spacing::LOOSE))
             .pr(metrics.space(spacing::BASE))
-            .pt(metrics.space(spacing::BASE))
+            .pt(metrics.roomy(spacing::BASE, spacing::WIDE))
             .pb(metrics.space(spacing::SNUG))
             .debug_selector(|| "remote.header".to_owned())
             .child(host_avatar(

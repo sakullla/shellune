@@ -14,6 +14,11 @@ const WORKSPACE_RESERVED_HEIGHT: f32 = 244.;
 /// Dialog chrome above and below the two columns.
 const LIBRARY_CHROME_HEIGHT: f32 = 124.;
 const CODE_LINE_HEIGHT: f32 = 22.0;
+/// Columns lower than this drop the command while they ask whether to delete it: the
+/// question and its answers must be seen whole, and the list still shows the command.
+const SHORT_LIBRARY_HEIGHT: f32 = 340.;
+/// A window narrower than this leaves the favourites filter its star alone.
+const NARROW_LIBRARY_WIDTH: f32 = 860.;
 
 impl ShelluneView {
     pub(super) fn clear_command_filters(&mut self, cx: &mut Context<Self>) {
@@ -185,7 +190,9 @@ impl ShelluneView {
             .child(self.command_filters(window, cx))
             .child(list);
         let detail = match selected {
-            Some(index) => self.command_detail(index, cx),
+            Some(index) => {
+                self.command_detail(index, height < metrics.scale(SHORT_LIBRARY_HEIGHT), cx)
+            }
             None => div()
                 .debug_selector(|| "snippets.search.empty".to_owned())
                 .flex_1()
@@ -232,21 +239,36 @@ impl ShelluneView {
         let metrics = self.metrics();
         let strings = copy::snippet_vars_for(self.workspace.locale());
         let only = self.snippet_panel.favorites_only;
-        let star = self
-            .icon_text_button(
-                "snippets.favorites".into(),
-                if only { Icon::StarFilled } else { Icon::Star },
-                strings.favorites_only,
-                Variant::Ghost,
-                cx,
-                |this, cx| {
-                    this.snippet_panel.favorites_only = !this.snippet_panel.favorites_only;
-                    this.snippet_panel.expanded_filter = None;
-                    this.snippet_panel.reset_selection();
-                    this.snippet_list_focus(cx);
-                    cx.notify();
-                },
-            )
+        let icon = if only { Icon::StarFilled } else { Icon::Star };
+        let labelled = self.snippets.tags().is_empty() && self.snippets.folders().is_empty();
+        let toggle = |this: &mut Self, cx: &mut Context<Self>| {
+            this.snippet_panel.favorites_only = !this.snippet_panel.favorites_only;
+            this.snippet_panel.expanded_filter = None;
+            this.snippet_panel.reset_selection();
+            this.snippet_list_focus(cx);
+            cx.notify();
+        };
+        let star =
+            if labelled || window.viewport_size().width >= metrics.scale(NARROW_LIBRARY_WIDTH) {
+                self.icon_text_button(
+                    "snippets.favorites".into(),
+                    icon,
+                    strings.favorites_only,
+                    Variant::Ghost,
+                    cx,
+                    toggle,
+                )
+            } else {
+                self.row_icon_button(
+                    "snippets.favorites".into(),
+                    icon,
+                    strings.favorites_only,
+                    false,
+                    cx,
+                    toggle,
+                )
+            };
+        let star = star
             .when(only, |b| {
                 b.bg(theme::swatch(palette::ACCENT_TINT))
                     .text_color(theme::swatch(palette::ACCENT_ON_TINT))
@@ -574,7 +596,8 @@ impl ShelluneView {
             )
     }
 
-    fn command_detail(&self, index: usize, cx: &mut Context<Self>) -> Div {
+    /// `short` says the columns have no room for a whole command beside a question about it.
+    fn command_detail(&self, index: usize, short: bool, cx: &mut Context<Self>) -> Div {
         let snippet = &self.snippets.snippets()[index];
         let id = snippet.id();
         let metrics = self.metrics();
@@ -718,7 +741,11 @@ impl ShelluneView {
                 div()
                     .id(SharedString::from(format!("snippet.labels.{id}")))
                     .debug_selector(move || format!("snippet.marks.{index}"))
-                    .max_h(label_height * 2. + metrics.space(spacing::HALF))
+                    .max_h(if short {
+                        label_height
+                    } else {
+                        label_height * 2. + metrics.space(spacing::HALF)
+                    })
                     .pr(metrics.space(spacing::TIGHT))
                     .overflow_y_scroll()
                     .track_scroll(labels)
@@ -990,7 +1017,9 @@ impl ShelluneView {
                 ))
                 .tooltip(components::tooltip(strings.fill_batch_hint)),
             );
-        let bottom = self.snippet_delete_question(id, cx).unwrap_or_else(|| {
+        let question = self.snippet_delete_question(id, cx);
+        let whole = !short || question.is_none();
+        let bottom = question.unwrap_or_else(|| {
             div()
                 .flex()
                 .flex_none()
@@ -1009,11 +1038,13 @@ impl ShelluneView {
             .debug_selector(|| "snippet.detail".to_owned())
             .child(title)
             .when(
-                snippet.folder().is_some() || !snippet.tags().is_empty(),
+                whole && (snippet.folder().is_some() || !snippet.tags().is_empty()),
                 |detail| detail.child(marks),
             )
-            .child(preview)
-            .children(args)
+            // The command marks its own variables; where it is short of room it takes theirs.
+            .when(whole, |detail| {
+                detail.child(preview).children(args.filter(|_| !short))
+            })
             .child(bottom)
     }
 }

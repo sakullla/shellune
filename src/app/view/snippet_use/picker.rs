@@ -391,6 +391,7 @@ impl ShelluneView {
                     cx,
                     Self::manage_picked_commands,
                 )
+                .mr(-crate::app::view::shell::dialog_ghost_inset(metrics))
             });
         let dismiss = cx.listener(|view, _, _, cx| view.close_snippet_picker(cx));
         Some(

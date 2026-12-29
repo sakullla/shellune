@@ -555,6 +555,8 @@ impl ShelluneView {
         } else {
             format!("{} {}", summary.lines, strings.terminal_paste_lines)
         };
+        // The last word of the line ends where the text under it ends.
+        let ghost_inset = components::button_inset(components::ButtonSize::Compact, metrics);
         let toolbar = div()
             .flex()
             .items_center()
@@ -570,22 +572,28 @@ impl ShelluneView {
                     .child(SharedString::from(format!("{lines}  ·  {byte_size}"))),
             )
             .when(changed, |row| {
-                row.child(self.paste_edit_button(
-                    "terminal.paste.restore",
-                    words.paste_restore,
-                    PasteEdit::Restore,
-                    offer,
-                    cx,
-                ))
+                row.child(
+                    self.paste_edit_button(
+                        "terminal.paste.restore",
+                        words.paste_restore,
+                        PasteEdit::Restore,
+                        offer,
+                        cx,
+                    )
+                    .when(!summary.trailing, |button| button.mr(-ghost_inset)),
+                )
             })
             .when(summary.trailing, |row| {
-                row.child(self.paste_edit_button(
-                    "terminal.paste.trim",
-                    ux.paste_trim_break,
-                    PasteEdit::Trim,
-                    offer,
-                    cx,
-                ))
+                row.child(
+                    self.paste_edit_button(
+                        "terminal.paste.trim",
+                        ux.paste_trim_break,
+                        PasteEdit::Trim,
+                        offer,
+                        cx,
+                    )
+                    .mr(-ghost_inset),
+                )
             });
         body = body.child(toolbar).child(
             div()

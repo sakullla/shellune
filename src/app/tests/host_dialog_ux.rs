@@ -89,6 +89,43 @@ async fn invalid_test_and_save_focus_the_problem_and_escape_keeps_a_draft_by_def
             }
         }
     }
+    // At the roomiest spacing the smallest window still has a body to scroll and every
+    // answer of the foot, and the columns of the form line up.
+    click(vcx, "hosts.editor.advanced");
+    for locale in [Locale::English, Locale::Chinese] {
+        for zoom in crate::app::theme::Zoom::ALL {
+            vcx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_zoom_for_test(zoom, cx);
+                    view.set_ui_density_for_test(crate::app::theme::UiDensity::Comfortable, cx);
+                })
+            });
+            redraw(vcx);
+            let what = format!("{locale:?} {zoom:?}");
+            let window = vcx.update(|window, _| window.viewport_size());
+            for button in [
+                "hosts.editor.test",
+                "hosts.cancel",
+                "hosts.save",
+                "hosts.save_connect",
+            ] {
+                assert_fits_inside(bounds_of(vcx, button), window, &format!("{what}: {button}"));
+            }
+            let body = bounds_of(vcx, "hosts.editor.body");
+            assert!(body.size.height >= px(200.0), "{what}: {body:?}");
+            let left = |vcx: &mut VisualTestContext, id: &str| bounds_of(vcx, id).left();
+            let columns = left(vcx, "hosts.field.address") - left(vcx, "hosts.auth");
+            assert!(columns.abs() <= px(1.0), "{what}: {columns:?}");
+            let columns = left(vcx, "hosts.field.port") - left(vcx, "hosts.field.secret");
+            assert!(columns.abs() <= px(1.0), "{what}: {columns:?}");
+        }
+    }
+    vcx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_ui_density_for_test(crate::app::theme::UiDensity::Auto, cx)
+        })
+    });
     click(vcx, "hosts.editor.tab.network");
     vcx.simulate_resize(window);
     vcx.update(|_, app| {

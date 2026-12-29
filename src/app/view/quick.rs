@@ -579,7 +579,7 @@ impl ShelluneView {
         self.modal_with(
             window,
             "quick.dialog",
-            644.0,
+            640.0,
             ModalContent {
                 header,
                 subtitle,
@@ -636,20 +636,18 @@ impl ShelluneView {
                         self.quick_address.clone(),
                     )),
             )
-            .child(
-                components::form_cell(0.3, short, metrics).child(self.remote_field(
+            .child(self.account_cell(
+                components::form_cell(0.36, short, metrics).child(self.remote_field(
                     "quick.port".into(),
                     strings.host_field_port,
                     self.quick_port.clone(),
                 )),
-            )
-            .child(
-                components::form_cell(0.6, short, metrics).child(self.remote_field(
+                components::form_cell(0.64, short, metrics).child(self.remote_field(
                     "quick.user".into(),
                     strings.host_field_user,
                     self.quick_user.clone(),
                 )),
-            );
+            ));
         let beside = if method.takes_password() {
             let label = if method == MethodChoice::Auto {
                 copy::ux().host_password_optional

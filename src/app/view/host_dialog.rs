@@ -1334,7 +1334,10 @@ impl ShelluneView {
         // the form's floor, so a narrow dialog stacks them instead of squeezing.
         let floor = if matches!(field, HostField::Port) {
             components::FORM_SHORT_FIELD_MIN_WIDTH
-        } else if matches!(field, HostField::Name | HostField::Group | HostField::Tags) {
+        } else if matches!(
+            field,
+            HostField::User | HostField::Name | HostField::Group | HostField::Tags
+        ) {
             TRIPLE_FIELD_MIN_WIDTH
         } else {
             components::FORM_FIELD_MIN_WIDTH
@@ -1960,6 +1963,10 @@ impl ShelluneView {
                 }
                 let create =
                     components::compact_button(security.new_password, Variant::Ghost, metrics)
+                        .mr(-components::button_inset(
+                            components::ButtonSize::Compact,
+                            metrics,
+                        ))
                         .id("hosts.auth.credential.new")
                         .debug_selector(|| "hosts.auth.credential.new".to_owned())
                         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -2103,6 +2110,10 @@ impl ShelluneView {
                                     Variant::Ghost,
                                     metrics,
                                 )
+                                .mr(-components::button_inset(
+                                    components::ButtonSize::Compact,
+                                    metrics,
+                                ))
                                 .id("hosts.key.generate")
                                 .debug_selector(|| "hosts.key.generate".to_owned())
                                 .on_click(cx.listener(
@@ -4666,9 +4677,10 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.roomy(spacing::SNUG, spacing::WIDE))
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
             .px(metrics.space(spacing::LOOSE))
-            .py(metrics.roomy(spacing::BASE, spacing::WIDE))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .pb(metrics.roomy(spacing::BASE, spacing::WIDE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.handle_tag_chip_backspace(true, event, window, cx) {
                     cx.stop_propagation();
@@ -4695,9 +4707,11 @@ impl ShelluneView {
                     .debug_selector(|| "hosts.group.basic".to_owned())
                     .child(
                         components::form_row(metrics)
-                            .child(self.dialog_field(fields, HostField::Address, None, 0.5))
-                            .child(self.dialog_field(fields, HostField::Port, None, 0.18))
-                            .child(self.dialog_field(fields, HostField::User, None, 0.32)),
+                            .child(self.dialog_field(fields, HostField::Address, None, 1.0))
+                            .child(self.account_cell(
+                                self.dialog_field(fields, HostField::Port, None, 0.36),
+                                self.dialog_field(fields, HostField::User, None, 0.64),
+                            )),
                     ),
             )
             .child(
@@ -4731,7 +4745,9 @@ impl ShelluneView {
                         .debug_selector(|| "hosts.group.security_profile".to_owned())
                         .child(self.ssh_security_profile_section(&draft, window, cx)),
                 )
+                .child(self.host_rule())
                 .child(self.agent_forward_section(&draft, window, strings, cx))
+                .child(self.host_rule())
                 .child(self.x11_section(&draft, window, strings, cx)),
             HostEditorTab::NetworkJump => page
                 .child(
@@ -4739,12 +4755,14 @@ impl ShelluneView {
                         .debug_selector(|| "hosts.group.route".to_owned())
                         .child(self.jump_section(fields, &draft, window, cx)),
                 )
+                .child(self.host_rule())
                 .child(
                     group(ux.host_connection_title)
                         .debug_selector(|| "hosts.group.keepalive".to_owned())
                         .child(self.connection_section(&draft, window, cx))
                         .child(self.ssh_auto_reconnect_section(&draft, window, cx)),
                 )
+                .child(self.host_rule())
                 .child(self.copy_protocol_section(&draft, window, strings, cx)),
             HostEditorTab::Automation => page
                 .child(
@@ -4763,9 +4781,20 @@ impl ShelluneView {
                         )
                         .child(components::form_hint(strings.host_startup_note, metrics)),
                 )
+                .child(self.host_rule())
                 .child(self.shell_integration_section(&draft, window, cx))
-                .child(self.login_script_section(super::automation::Scope::Host, cx))
-                .child(self.triggers_section(super::automation::Scope::Host, cx)),
+                .child(self.host_rule())
+                .child(
+                    self.login_script_section(super::automation::Scope::Host, cx)
+                        .relative()
+                        .child(self.host_reveal(&self.host_editor_controls.reveal_script)),
+                )
+                .child(self.host_rule())
+                .child(
+                    self.triggers_section(super::automation::Scope::Host, cx)
+                        .relative()
+                        .child(self.host_reveal(&self.host_editor_controls.reveal_triggers)),
+                ),
         };
         let advanced = self.host_advanced(
             "hosts",
@@ -4866,6 +4895,8 @@ impl ShelluneView {
             ConnectionFormField::Port | ConnectionFormField::Baud | ConnectionFormField::DataBits
         ) {
             components::FORM_SHORT_FIELD_MIN_WIDTH
+        } else if field == ConnectionFormField::User {
+            TRIPLE_FIELD_MIN_WIDTH
         } else {
             components::FORM_FIELD_MIN_WIDTH
         };
@@ -4977,9 +5008,10 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.roomy(spacing::SNUG, spacing::WIDE))
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
             .px(metrics.space(spacing::LOOSE))
-            .py(metrics.roomy(spacing::BASE, spacing::WIDE))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .pb(metrics.roomy(spacing::BASE, spacing::WIDE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.handle_tag_chip_backspace(false, event, window, cx) {
                     cx.stop_propagation();
@@ -5018,9 +5050,23 @@ impl ShelluneView {
         let mut organize = self.host_basic_fields();
         let mut has_options = false;
         let mut proxy_group: Option<Div> = None;
+        let has_domain = draft.fields().contains(&ConnectionFormField::Domain);
         for field in draft.fields() {
             let field = *field;
             match field {
+                ConnectionFormField::Address
+                    if draft.fields().contains(&ConnectionFormField::User) =>
+                {
+                    // Only some VNC servers ask for a user name.
+                    let label = (!has_domain).then_some(ux.host_user_optional);
+                    basic = basic.child(line(
+                        self.protocol_field_sized(ConnectionFormField::Address, 1.0, None),
+                        self.account_cell(
+                            self.protocol_field_sized(ConnectionFormField::Port, 0.36, None),
+                            self.protocol_field_sized(ConnectionFormField::User, 0.64, label),
+                        ),
+                    ));
+                }
                 ConnectionFormField::Address => {
                     basic = basic.child(line(
                         self.protocol_field_sized(ConnectionFormField::Address, 0.72, None),
@@ -5028,24 +5074,8 @@ impl ShelluneView {
                     ));
                 }
                 ConnectionFormField::Port => {}
-                // VNC asks for a user name only on some servers: it stands alone, since a
-                // domain has no place in it.
-                ConnectionFormField::User
-                    if !draft.fields().contains(&ConnectionFormField::Domain) =>
-                {
-                    basic = basic.child(self.protocol_field_sized(
-                        ConnectionFormField::User,
-                        1.0,
-                        Some(copy::ux().host_user_optional),
-                    ));
-                }
-                ConnectionFormField::User => {
-                    basic = basic.child(line(
-                        self.protocol_field(ConnectionFormField::User),
-                        self.protocol_field(ConnectionFormField::Domain),
-                    ));
-                }
-                ConnectionFormField::Domain => {}
+                // Beside the port, and beside the password.
+                ConnectionFormField::User | ConnectionFormField::Domain => {}
                 ConnectionFormField::Secret => {
                     // A desktop sign-in is a password. The user may type one, or name
                     // a shared credential of the vault the way the host form's
@@ -5326,6 +5356,10 @@ impl ShelluneView {
                             Variant::Ghost,
                             metrics,
                         )
+                        .mr(-components::button_inset(
+                            components::ButtonSize::Compact,
+                            metrics,
+                        ))
                         .id("connection.auth.credential.new")
                         .debug_selector(|| "connection.auth.credential.new".to_owned())
                         .on_click(cx.listener(
@@ -5368,7 +5402,27 @@ impl ShelluneView {
                     }
                     if let Some(remember) = remember {
                         basic = basic.child(
-                            self.protocol_field_sized(ConnectionFormField::Secret, 1.0, None)
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .min_w_0()
+                                .gap(metrics.space(spacing::TIGHT))
+                                .child(
+                                    components::form_row(metrics)
+                                        .when(has_domain, |row| {
+                                            row.child(self.protocol_field_sized(
+                                                ConnectionFormField::Domain,
+                                                1.0,
+                                                None,
+                                            ))
+                                        })
+                                        .child(self.protocol_field_sized(
+                                            ConnectionFormField::Secret,
+                                            1.0,
+                                            None,
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -5379,6 +5433,12 @@ impl ShelluneView {
                                         .children(new_password),
                                 ),
                         );
+                    } else if has_domain {
+                        basic = basic.child(self.protocol_field_sized(
+                            ConnectionFormField::Domain,
+                            1.0,
+                            None,
+                        ));
                     }
                     if show_picker {
                         basic = basic.child(picker);
@@ -5804,8 +5864,19 @@ impl ShelluneView {
             ConnectionEditorTab::Automation => {
                 if draft.has_automation() {
                     page = page
-                        .child(self.login_script_section(super::automation::Scope::Connection, cx))
-                        .child(self.triggers_section(super::automation::Scope::Connection, cx));
+                        .child(
+                            self.login_script_section(super::automation::Scope::Connection, cx)
+                                .relative()
+                                .child(self.host_reveal(&self.host_editor_controls.reveal_script)),
+                        )
+                        .child(self.host_rule())
+                        .child(
+                            self.triggers_section(super::automation::Scope::Connection, cx)
+                                .relative()
+                                .child(
+                                    self.host_reveal(&self.host_editor_controls.reveal_triggers),
+                                ),
+                        );
                 }
             }
         }

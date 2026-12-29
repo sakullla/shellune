@@ -329,7 +329,6 @@ impl ShelluneView {
                 .flex_col()
                 .min_w_0()
                 .gap(metrics.space(spacing::TIGHT))
-                .py(metrics.space(spacing::SNUG))
                 .debug_selector(|| "remote.challenge".to_owned())
                 .on_key_down(cx.listener(|view, event: &KeyDownEvent, _window, cx| {
                     if event.keystroke.key.as_str() == "escape" {

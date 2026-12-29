@@ -42,7 +42,10 @@ pub(in crate::app::view) struct HostEditorControls {
     pub(super) advanced: FocusHandle,
     pub(super) advanced_open: Cell<bool>,
     /// Whether the next frame scrolls the Advanced part to the top of the form.
-    reveal_advanced: Rc<Cell<bool>>,
+    pub(in crate::app::view) reveal_advanced: Rc<Cell<bool>>,
+    /// The same for the login script and the triggers, each far down its page.
+    pub(super) reveal_script: Rc<Cell<bool>>,
+    pub(super) reveal_triggers: Rc<Cell<bool>>,
     pub(in crate::app::view) methods: FocusHandle,
     pub(in crate::app::view) passphrase: FocusHandle,
     pub(in crate::app::view) remember: FocusHandle,
@@ -63,7 +66,9 @@ impl HostEditorControls {
             tabs: cx.focus_handle(),
             advanced: cx.focus_handle(),
             advanced_open: Cell::new(false),
-            reveal_advanced: Rc::new(Cell::new(false)),
+            reveal_advanced: Rc::default(),
+            reveal_script: Rc::default(),
+            reveal_triggers: Rc::default(),
             methods: cx.focus_handle(),
             passphrase: cx.focus_handle(),
             remember: cx.focus_handle(),
@@ -123,6 +128,8 @@ impl HostEditorControls {
     pub(in crate::app::view) fn fold_advanced(&self) {
         self.advanced_open.set(false);
         self.reveal_advanced.set(false);
+        self.reveal_script.set(false);
+        self.reveal_triggers.set(false);
     }
 }
 
@@ -299,7 +306,17 @@ impl ShelluneView {
             self.host_editor_controls.advanced_open.set(true);
             super::super::automation::Scope::Connection
         };
-        self.host_editor_controls.reveal_advanced.set(true);
+        use shellune_core::AutomationProblem as Problem;
+        let controls = &self.host_editor_controls;
+        match problem {
+            Problem::EmptyExpect { .. }
+            | Problem::ExpectTooLong { .. }
+            | Problem::TimeoutOutOfRange { .. }
+            | Problem::TooManySteps { .. }
+            | Problem::SendTooLong { .. } => &controls.reveal_script,
+            _ => &controls.reveal_triggers,
+        }
+        .set(true);
         let focus = self.reveal_automation_problem(scope, problem, reason, cx);
         self.field_focus_pending = Some(focus);
     }
@@ -627,10 +644,11 @@ impl ShelluneView {
         })
     }
 
-    /// Scrolls the form so its Advanced part starts at the top, once after it was
-    /// unfolded or turned to another page.
-    pub(super) fn host_advanced_reveal(&self) -> impl IntoElement + use<> {
-        let wanted = self.host_editor_controls.reveal_advanced.clone();
+    /// Scrolls the form so the part this stands in starts at the top, once after it was
+    /// `wanted`: Advanced when it is unfolded or turned to another page, a list when it
+    /// was refused.
+    pub(super) fn host_reveal(&self, wanted: &Rc<Cell<bool>>) -> impl IntoElement + use<> {
+        let wanted = wanted.clone();
         let open = self.host_editor_controls.advanced_open.get();
         let scroll = self.host_body_scroll.clone();
         canvas(
@@ -640,7 +658,10 @@ impl ShelluneView {
                 }
                 let mut offset = scroll.offset();
                 let lowest = -scroll.max_offset().height.max(px(0.));
-                let y = (offset.y + scroll.bounds().top() - bounds.top()).clamp(lowest, px(0.));
+                // The keyboard's field may have moved the form in this very frame, so the
+                // distance is taken from the offset these bounds were laid out at.
+                let drawn = window.element_offset().y;
+                let y = (drawn + scroll.bounds().top() - bounds.top()).clamp(lowest, px(0.));
                 if y != offset.y {
                     offset.y = y;
                     scroll.set_offset(offset);

@@ -4,6 +4,8 @@ use super::*;
 
 const HOST_DIALOG_WIDTH: f32 = 640.;
 const PROTOCOL_WIDTH: f32 = 320.;
+/// Room for a port and a user name beside each other at their own floors.
+const ACCOUNT_CELL_MIN_WIDTH: f32 = 252.;
 const DIAGNOSTICS_MAX_HEIGHT: f32 = 160.;
 
 impl ShelluneView {
@@ -14,12 +16,26 @@ impl ShelluneView {
             .flex_none()
             .w_full()
             .min_w_0()
-            .gap(self.metrics().space(spacing::SNUG))
+            .gap(self.metrics().roomy(spacing::SNUG, spacing::BASE))
+    }
+
+    /// The line between two groups of one page: a dialog is a card already, so its groups
+    /// are not. The dark dialog swallows the fainter line cards use.
+    pub(super) fn host_rule(&self) -> Div {
+        components::card_divider().bg(theme::swatch(palette::BORDER))
     }
 
     pub(super) fn host_section(&self, label: &'static str) -> Div {
         self.host_basic_fields()
             .child(components::form_section(label, self.metrics()))
+    }
+
+    /// The port and the user name as the right half of a form's first row, so the columns
+    /// of that row line up with the halves of the rows under it.
+    pub(in crate::app::view) fn account_cell(&self, port: Div, user: Div) -> Div {
+        let metrics = self.metrics();
+        components::form_cell(1.0, ACCOUNT_CELL_MIN_WIDTH, metrics)
+            .child(components::form_row(metrics).child(port).child(user))
     }
 
     /// What a row of a host form has at least, inside the dialog's margins.
@@ -108,7 +124,10 @@ impl ShelluneView {
             .child(self.host_control_anchor("advanced", &controls.advanced));
         self.host_basic_fields()
             .relative()
-            .child(self.host_advanced_reveal())
+            .pt(metrics.space(spacing::SNUG))
+            .border_t_1()
+            .border_color(theme::swatch(palette::BORDER))
+            .child(self.host_reveal(&controls.reveal_advanced))
             .child(head)
             .when(open, |part| {
                 part.child(self.editor_tab_bar(prefix, pages, active, on_select, window, cx))
@@ -128,16 +147,9 @@ impl ShelluneView {
         let metrics = self.metrics();
         let focus = &self.host_editor_controls.tabs;
         let keyed = focus.is_focused(window);
-        let mut bar = div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .w_full()
-            .min_w_0()
+        // The tabs share the line evenly and wrap in a narrow dialog.
+        let mut bar = components::segmented_lines(metrics)
             .relative()
-            .gap(metrics.space(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .track_focus(focus)
             .on_mouse_down(gpui::MouseButton::Left, self.hold_host_control("tabs"))
             .debug_selector(move || format!("{prefix}.editor.tabs"))
@@ -146,52 +158,23 @@ impl ShelluneView {
         for (tab, selector, label, count) in tabs {
             let selected = tab == active;
             bar = bar.child(
-                div()
+                components::page_tab(label, selected, metrics)
+                    .flex_grow()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .when(selected && keyed, |item| {
+                        item.border_color(theme::swatch(palette::ACCENT))
+                    })
                     .id(selector)
                     .debug_selector(move || selector.to_owned())
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(metrics.control_height())
-                    .gap(metrics.space(spacing::HAIRLINE))
-                    .px(metrics.space(spacing::NARROW))
-                    .text_size(metrics.label_size())
-                    .cursor_pointer()
-                    .text_color(theme::swatch(if selected {
-                        palette::ACCENT
-                    } else {
-                        palette::TEXT_SECONDARY
-                    }))
-                    .when(selected, |item| {
-                        item.font_weight(FontWeight::SEMIBOLD)
-                            .when(keyed, |item| item.bg(theme::swatch(palette::ACCENT_TINT)))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left_0()
-                                    .right_0()
-                                    .h(px(components::HAIRLINE_WIDTH * 2.))
-                                    .bg(theme::swatch(palette::ACCENT)),
-                            )
-                    })
-                    .when(!selected, |item| {
-                        item.hover(|s| {
-                            s.text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .bg(theme::swatch(palette::SURFACE_HOVER))
-                        })
-                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         window.focus(&this.host_editor_controls.tabs);
                         on_select(this, tab, cx);
                     }))
-                    .child(label)
                     .when(count > 0, |item| {
                         item.child(
                             div()
                                 .text_size(metrics.caption_size())
-                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                .text_color(theme::swatch(palette::ACCENT))
                                 .debug_selector(move || format!("{selector}.count"))
                                 .child(SharedString::from(count.to_string())),
                         )
