@@ -144,9 +144,18 @@ impl ShelluneView {
             .min_w_0()
             .gap(gap)
             .debug_selector(|| "monitor.sections".to_owned());
-        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
-            board = board.child(problem);
-        }
+        let problem = self.monitor_problem(session_id, kind, connected, metrics, cx);
+        let has_problem = problem.is_some();
+        board = board.children(problem);
+        let (above, below) = (
+            metrics.space(spacing::HAIRLINE),
+            if fullscreen {
+                metrics.roomy(spacing::SNUG, spacing::LOOSE)
+            } else {
+                metrics.space(spacing::SNUG)
+            },
+        );
+        let padding = above + below;
         let content = div()
             .id("monitor.resources.scroll")
             .flex()
@@ -159,12 +168,8 @@ impl ShelluneView {
                 content.track_scroll(state.resources_scroll.handle(fullscreen))
             })
             .px(metrics.space(spacing::SNUG))
-            .pt(metrics.space(spacing::HAIRLINE))
-            .pb(if fullscreen {
-                metrics.roomy(spacing::SNUG, spacing::LOOSE)
-            } else {
-                metrics.space(spacing::SNUG)
-            })
+            .pt(above)
+            .pb(below)
             .debug_selector(|| "monitor.resources".to_owned());
 
         let Some((st, snap)) = state.and_then(|st| Some((st, st.latest_resource.as_ref()?))) else {
@@ -185,7 +190,7 @@ impl ShelluneView {
                             .child(monitor_placeholders(2, metrics));
                         (card, false)
                     });
-                board.children(card_rows(cards.into(), two_columns, gap, None))
+                board.child(card_grid(cards.into(), two_columns, gap, None))
             }));
         };
 
@@ -201,6 +206,7 @@ impl ShelluneView {
             two_columns,
             trends: st.sampler.history().len() >= 2,
         };
+        let limits = CardLimits::new(fullscreen, metrics);
         let cards = vec![
             (
                 self.monitor_cpu_section(&data, cx),
@@ -222,23 +228,39 @@ impl ShelluneView {
         let load_not_applicable =
             kind == MonitorSourceKind::Local && !ProcessPlatform::current().has_load_average();
         let locale = self.workspace.locale();
-        content.child(
-            board
-                .children(card_rows(
-                    cards,
-                    two_columns,
-                    gap,
-                    Some(folded_card_max_height(fullscreen, metrics)),
-                ))
-                .child(monitor_host_card(
-                    &snap.host,
-                    load_not_applicable,
-                    fullscreen,
-                    two_columns,
-                    locale,
-                    metrics,
-                )),
-        )
+        let stacked = two_columns && cards.iter().any(|(_, open)| *open);
+        let folded_height = st.folded_card_height.clone();
+        let area = if stacked {
+            card_stacks(cards, gap, limits.clamp(folded_height.get()))
+        } else {
+            card_grid(cards, two_columns, gap, Some(limits.most))
+        };
+        if two_columns {
+            // How tall a folded card is when all of them are, which the stacks go by: half of
+            // what the problem above the cards and the host below them leave of the view.
+            let view = st.resources_scroll.handle(fullscreen).clone();
+            let area_index = usize::from(has_problem);
+            board = board.on_children_prepainted(move |children, window, cx| {
+                let others = children
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != area_index)
+                    .fold(padding, |sum, (_, child)| sum + child.size.height + gap);
+                let height = limits.clamp((view.bounds().size.height - others - gap) / 2.0);
+                let changed = folded_height.replace(height) != height;
+                if changed && stacked {
+                    window.defer(cx, |window, _| window.refresh());
+                }
+            });
+        }
+        content.child(board.child(area).child(monitor_host_card(
+            &snap.host,
+            load_not_applicable,
+            fullscreen,
+            two_columns,
+            locale,
+            metrics,
+        )))
     }
 
     /// One card: its name is the button that opens the details, `notes` stay in view either
@@ -289,13 +311,8 @@ impl ShelluneView {
         let out = metrics.space(spacing::NARROW);
         let head = self
             .monitor_stop(
-                components::card_heading(
-                    summary.title,
-                    summary.subject.map(SharedString::from),
-                    Some(end),
-                    metrics,
-                )
-                .id(SharedString::from(format!("monitor.section.{id}"))),
+                section_heading(id, summary.title, summary.subject, end, metrics)
+                    .id(SharedString::from(format!("monitor.section.{id}"))),
             )
             .debug_selector(move || format!("monitor.section.{id}"))
             .w_auto()
@@ -834,12 +851,19 @@ impl ShelluneView {
         }
         let mut notes = Vec::new();
         if let Some(others) = self.monitor_other_low_disks(data, &ranked, &disk.mount_point, cx) {
-            // A panel has room for one of the two beside the name.
-            if low && !data.two_columns {
-                notes.push(div().flex().child(others));
-            } else {
-                alerts.push(others.into_any_element());
-            }
+            alerts.push(others.into_any_element());
+        }
+        // In a panel the warnings have a line of their own, and the name of the mount point
+        // the room beside the title.
+        if !data.two_columns && !alerts.is_empty() {
+            notes.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(metrics.space(spacing::TIGHT))
+                    .children(std::mem::take(&mut alerts)),
+            );
         }
         let files = self.monitor_open_mount(data, &disk.mount_point, cx);
         let summary = Summary {
@@ -851,13 +875,18 @@ impl ShelluneView {
             // A long path is cut beside the name.
             hint: Some(disk.mount_point.clone()),
             trend: data.usage_trend(series.as_ref(), Some(disk.usage_percent), color),
-            // The warning about a full disk says what is left.
+            // The whole path, which is cut beside the name. The warning about a full disk says
+            // what is left.
             line: if low {
-                String::new()
+                disk.mount_point.clone()
             } else {
-                copy::fill(
-                    ux.disk_available,
-                    &[("free", &format_bytes(disk.available_bytes))],
+                format!(
+                    "{} · {}",
+                    disk.mount_point,
+                    copy::fill(
+                        ux.disk_available,
+                        &[("free", &format_bytes(disk.available_bytes))],
+                    )
                 )
             },
             alerts,
@@ -1395,33 +1424,123 @@ const fn trend_heights(fullscreen: bool) -> (f32, f32) {
     }
 }
 
-/// How tall a folded card grows: its name, its value and the tallest trend.
-fn folded_card_max_height(fullscreen: bool, metrics: Metrics) -> Pixels {
-    card_padding(fullscreen, metrics) * 2.0
-        + px(components::HAIRLINE_WIDTH) * 2.0
-        + metrics.scale(theme::HIT_TARGET + READING_HEIGHT + trend_heights(fullscreen).1)
-        + card_gap(metrics) * 2.0
+/// The first line of a card that opens: its title, what the value is of, and `end`. Where a
+/// path has no room, its last part stays and what leads to it is cut.
+fn section_heading(
+    id: &'static str,
+    title: &'static str,
+    subject: Option<String>,
+    end: AnyElement,
+    metrics: Metrics,
+) -> Div {
+    let subject = subject.map(|subject| {
+        // A drive such as `C:\` ends in its separator and is one part.
+        let split = subject
+            .rfind(['/', '\\'])
+            .filter(|&at| at + 1 < subject.len())
+            .unwrap_or(0);
+        let (lead, last) = subject.split_at(split);
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .text_size(metrics.label_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .debug_selector(move || format!("monitor.section.{id}.subject"))
+            .when(!lead.is_empty(), |line| {
+                line.child(
+                    div()
+                        .flex_initial()
+                        .min_w_0()
+                        .truncate()
+                        .child(lead.to_owned()),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .max_w_full()
+                    .truncate()
+                    .debug_selector(move || format!("monitor.section.{id}.subject.last"))
+                    .child(last.to_owned()),
+            )
+    });
+    let title = components::card_heading(title, None, None, metrics);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .min_w_0()
+        .child(match subject {
+            Some(_) => title.w_auto(),
+            None => title.w_auto().flex_1(),
+        })
+        .children(subject)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .pl(metrics.space(spacing::TIGHT))
+                .child(end),
+        )
+}
+
+/// How tall a folded card is at least and at most: its name, its value and the trend.
+#[derive(Clone, Copy)]
+struct CardLimits {
+    least: Pixels,
+    most: Pixels,
+}
+
+impl CardLimits {
+    fn new(fullscreen: bool, metrics: Metrics) -> Self {
+        let (least, most) = trend_heights(fullscreen);
+        let height = |trend: f32| {
+            card_padding(fullscreen, metrics) * 2.0
+                + px(components::HAIRLINE_WIDTH) * 2.0
+                + metrics.scale(theme::HIT_TARGET + READING_HEIGHT + trend)
+                + card_gap(metrics) * 2.0
+        };
+        Self {
+            least: height(least),
+            most: height(most),
+        }
+    }
+
+    fn clamp(self, height: Pixels) -> Pixels {
+        height.max(self.least).min(self.most)
+    }
+}
+
+/// The place of a card among the stops of Tab. It goes by the order of the cards, CPU, memory,
+/// disk, network, whichever way they are laid out, so that opening one does not change it.
+fn card_place(index: usize) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .tab_index(index as isize)
+        .tab_group()
 }
 
 /// `cards`, each with whether it is open, one under another, or two to a row when there is
 /// room (R1). The rows share the height that is left, and one without an open card stops at
-/// `max`. Folded cards of a row are even; beside an open one, a card keeps its own height, so
-/// that no trend is stretched to the length of another card's details.
-fn card_rows(
-    cards: Vec<(Div, bool)>,
-    two_columns: bool,
-    gap: Pixels,
-    max: Option<Pixels>,
-) -> Vec<Div> {
-    let mut rows = Vec::with_capacity(cards.len());
-    let mut cards = cards.into_iter().peekable();
+/// `most`.
+fn card_grid(cards: Vec<(Div, bool)>, two_columns: bool, gap: Pixels, most: Option<Pixels>) -> Div {
+    let columns = if two_columns { 2 } else { 1 };
+    let rows = cards.len().div_ceil(columns);
+    let all_folded = cards.iter().all(|(_, open)| !open);
+    let mut area = card_column(gap)
+        .flex_grow()
+        .flex_shrink_0()
+        .when_some(most.filter(|_| all_folded), |area, most| {
+            area.max_h(most * rows as f32 + gap * (rows - 1) as f32)
+        });
+    let mut cards = cards.into_iter().enumerate().peekable();
     while cards.peek().is_some() {
-        let row: Vec<_> = cards
-            .by_ref()
-            .take(if two_columns { 2 } else { 1 })
-            .collect();
-        let opened = row.iter().filter(|(_, open)| *open).count();
-        rows.push(
+        let row: Vec<_> = cards.by_ref().take(columns).collect();
+        let folded = row.iter().all(|(_, (_, open))| !open);
+        area = area.child(
             div()
                 .flex()
                 .flex_grow()
@@ -1429,19 +1548,41 @@ fn card_rows(
                 .w_full()
                 .min_w_0()
                 .gap(gap)
-                .when_some(max.filter(|_| opened == 0), |row, max| row.max_h(max))
-                .children(row.into_iter().map(|(card, open)| {
-                    let fills = opened == 0 || (open && opened == 1);
-                    // The same box around either, so that the columns stay equally wide.
-                    div().flex().flex_col().flex_1().min_w_0().child(if fills {
-                        card.flex_grow().flex_shrink_0()
-                    } else {
-                        card.flex_none()
-                    })
+                .when_some(most.filter(|_| folded), |row, most| row.max_h(most))
+                .children(row.into_iter().map(|(index, (card, _))| {
+                    card_place(index)
+                        .flex_1()
+                        .child(card.flex_grow().flex_shrink_0())
                 })),
         );
     }
-    rows
+    area
+}
+
+/// The same places once a card is open: each column stacks its own cards, so that nothing is
+/// left empty beside the details of another. A folded card keeps the `folded` height it has in
+/// the grid.
+fn card_stacks(cards: Vec<(Div, bool)>, gap: Pixels, folded: Pixels) -> Div {
+    let mut columns = [card_column(gap).flex_1(), card_column(gap).flex_1()];
+    for (index, (card, _)) in cards.into_iter().enumerate() {
+        let column = &mut columns[index % 2];
+        column.extend([card_place(index)
+            .flex_none()
+            .child(card.flex_none().min_h(folded))
+            .into_any_element()]);
+    }
+    div()
+        .flex()
+        .flex_none()
+        .items_start()
+        .w_full()
+        .min_w_0()
+        .gap(gap)
+        .children(columns)
+}
+
+fn card_column(gap: Pixels) -> Div {
+    div().flex().flex_col().min_w_0().gap(gap)
 }
 
 fn used_of_total(used: u64, total: u64) -> String {

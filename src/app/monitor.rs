@@ -6,7 +6,9 @@
 //! layout or starts network I/O on its own; `src/app/view/monitor.rs` drives polling and
 //! rendering on top of this model.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{Pixels, Point, ScrollHandle};
@@ -607,6 +609,9 @@ pub struct SessionMonitorState {
     /// Selected block device for the disk I/O card/chart (R9).
     pub selected_disk_io_device: Option<String>,
     pub resources_scroll: MonitorScroll,
+    /// How tall a folded resource card was drawn in two columns, or would have been. Kept from
+    /// one frame to the next, for the cards beside and under an open one.
+    pub folded_card_height: Rc<Cell<Pixels>>,
     pub sampler: ResourceSampler,
     pub latest_resource: Option<ResourceSnapshot>,
     pub selected_disk_mount: Option<String>,

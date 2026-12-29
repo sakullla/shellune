@@ -3397,6 +3397,7 @@ impl ShelluneView {
         self.open_edit_host(host, cx);
         self.open_host_section(host_dialog::HostEditorTab::NetworkJump);
         self.set_host_connection_choice(choice, cx);
+        self.host_editor_controls.reveal_advanced.set(true);
     }
 
     /// Whether a paste confirmation is on screen, read the way the window reads it.

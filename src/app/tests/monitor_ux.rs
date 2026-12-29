@@ -393,6 +393,47 @@ async fn container_actions_follow_the_id_and_clear_when_the_target_changes(
         before,
         "switching engine respects pause"
     );
+
+    // A remote host has the most controls beside its tables.
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            st.engine_pref = ContainerEnginePreference::Auto;
+            st.privilege = ContainerPrivilege::Sudo;
+            overview.privilege = ContainerPrivilege::Sudo;
+            st.apply_containers_with_runtime((overview, runtime));
+            st.apply_processes(vec![process(1, "worker", Some(1.0))]);
+            st.apply_ports(MonitorModuleStatus::Available(vec![
+                shellune_core::monitor::NetworkPortEntry {
+                    protocol: shellune_core::monitor::SocketProtocol::Tcp,
+                    local_address: "127.0.0.1".into(),
+                    local_port: 80,
+                    peer_address: None,
+                    peer_port: None,
+                    state: "LISTEN".into(),
+                    pid: Some(7),
+                    process_name: None,
+                },
+            ]));
+            st.apply_services(MonitorModuleStatus::Available(
+                shellune_core::monitor::SystemServiceOverview {
+                    manager: shellune_core::monitor::ServiceManagerKind::Systemd,
+                    services: vec![shellune_core::monitor::SystemServiceEntry {
+                        name: "a.service".into(),
+                        state: shellune_core::monitor::ServiceState::Failed,
+                        sub_state: String::new(),
+                        load_state: None,
+                        description: String::new(),
+                        pid: None,
+                    }],
+                },
+            ));
+            v.open_fullscreen_destination(Destination::Monitor, cx);
+        });
+    });
+    redraw(vcx);
+    assert!(fullscreen(vcx, &view));
+    the_toolbars_stand_on_one_line(vcx, &view, id, true);
 }
 
 /// The bar is silent until the processor or the memory of the current sample reaches the
@@ -1038,7 +1079,12 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     the_monitor_keeps_the_keyboard_when_the_control_that_had_it_goes(vcx, &view, id);
     go(vcx);
     the_filters_stay_in_their_track_above_the_table(vcx, &view, id, "full screen");
-    vcx.simulate_resize(design_window());
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            v.set_zoom_for_test(crate::app::theme::Zoom::Regular, cx)
+        })
+    });
+    the_toolbars_stand_on_one_line(vcx, &view, id, false);
     vcx.dispatch_action(crate::app::keymap::MonitorTogglePanel);
     vcx.run_until_parked();
     redraw(vcx);
@@ -1104,29 +1150,83 @@ fn the_page_shows_every_trend_and_no_large_gap(
         assert_eq!(facts[0].top(), facts[1].top(), "{what}: side by side");
         assert!(vcx.debug_bounds("monitor.processes.list").is_none());
 
-        // Beside an open card a folded one keeps its own height, and no trend grows.
-        for (open, beside) in [("cpu", "memory"), ("network", "disk")] {
-            let folded = CARDS.map(|card| part(vcx, card, "trend").size.height);
+        // Once a card is open each column stacks its own cards, and the folded ones, beside
+        // it and under it, stay as tall as they were.
+        for open in CARDS {
+            let cards = |vcx: &mut VisualTestContext| {
+                CARDS.map(|card| bounds_of(vcx, &format!("monitor.card.{card}")))
+            };
+            let folded = cards(vcx);
+            let gap = folded[2].top() - folded[0].bottom();
             let head: &'static str = format!("monitor.section.{open}").leak();
             click(vcx, head);
             redraw(vcx);
-            let what = format!("{what}: {beside} beside {open}");
-            let cards = [open, beside].map(|card| bounds_of(vcx, &format!("monitor.card.{card}")));
-            assert_eq!(cards[0].top(), cards[1].top(), "{what}");
-            assert!(cards[1].bottom() < cards[0].bottom(), "{what}: {cards:?}");
-            assert_eq!(cards[0].size.width, cards[1].size.width, "{what}");
-            for (card, before) in CARDS.into_iter().zip(folded) {
-                if card != open {
-                    assert!(
-                        part(vcx, card, "trend").size.height <= before,
-                        "{what}: {card}"
-                    );
+            let stacked = cards(vcx);
+            for (index, card) in CARDS.into_iter().enumerate() {
+                let what = format!("{what}: {card} with {open} open: {stacked:?}");
+                let (at, before) = (stacked[index], folded[index]);
+                assert_eq!(at.left(), before.left(), "{what}");
+                assert_eq!(at.size.width, before.size.width, "{what}");
+                if card == open {
+                    assert!(at.size.height >= before.size.height - px(1.0), "{what}");
+                } else {
+                    let grown = at.size.height - before.size.height;
+                    assert!(grown.abs() <= px(1.0), "{what}, was {before:?}");
+                }
+                if index >= 2 {
+                    let above = at.top() - stacked[index - 2].bottom();
+                    assert!((above - gap).abs() <= px(1.0), "{what}");
                 }
             }
             click(vcx, head);
             redraw(vcx);
+            assert_eq!(cards(vcx), folded, "{what}: {open} folded again");
         }
     }
+    // Tab goes from card to card in the same order in the stacks as in the grid, and the
+    // press that turns one into the other leaves the keyboard on the card.
+    let open_cards = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, app| {
+            let st = view.read(app).monitor_state_for_test(id).expect("state");
+            use crate::app::monitor::MonitorChartKind::{Cpu, Disk, Memory, Network};
+            [Cpu, Memory, Disk, Network].map(|card| st.section_open(card))
+        })
+    };
+    let press = |vcx: &mut VisualTestContext, key: &str| {
+        press_key(vcx, key);
+        let keystroke = gpui::Keystroke::parse(key).expect("a key");
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+        redraw(vcx);
+    };
+    for other in [None, Some(3)] {
+        if other.is_some() {
+            click(vcx, "monitor.section.network");
+            redraw(vcx);
+        }
+        click(vcx, "monitor.section.cpu");
+        redraw(vcx);
+        press(vcx, "enter");
+        for card in 0..3 {
+            let mut expected = [false; 4];
+            if let Some(other) = other {
+                expected[other] = true;
+            }
+            assert_eq!(open_cards(vcx), expected, "before {card}, {other:?}");
+            press(vcx, "enter");
+            expected[card] = true;
+            assert_eq!(open_cards(vcx), expected, "{card}, {other:?}");
+            press(vcx, "enter");
+            press(vcx, "tab");
+        }
+        if other.is_some() {
+            press(vcx, "enter");
+        }
+        assert_eq!(open_cards(vcx), [false; 4], "the network is the last");
+    }
+
+    // The mount point is named in full once the card is open, and by its last part before.
+    let long = "/var/lib/kubelet/pods/0b6e4c52-7f1d-4a8e/volumes/Backup";
+    the_whole_mount_point_is_named(vcx, view, id, long, "page");
     vcx.simulate_resize(design_window());
     redraw(vcx);
     click(vcx, "monitor.fullscreen.dock");
@@ -1145,9 +1245,137 @@ fn the_page_shows_every_trend_and_no_large_gap(
         assert_inside_bounds(at, header, control);
         assert!(at.bottom() <= bounds_of(vcx, "monitor.tab_row").top());
     }
+    the_whole_mount_point_is_named(vcx, view, id, long, "panel");
     click(vcx, "monitor.side.expand");
     redraw(vcx);
     assert!(fullscreen(vcx, view));
+}
+
+/// The disk card for the mount point `path`, short of space and not: the heading keeps the
+/// last part of a path it has no room for, and the details wrap all of it.
+fn the_whole_mount_point_is_named(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    path: &str,
+    place: &str,
+) {
+    let show = |vcx: &mut VisualTestContext, mounts: &[&str], usage: f32| {
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let mut sample = snapshot(shellune_core::monitor::now_unix_ms());
+                sample.disks = mounts
+                    .iter()
+                    .map(|mount| DiskMountUsage {
+                        filesystem: "/dev/sdb1".to_owned(),
+                        mount_point: (*mount).to_owned(),
+                        total_bytes: 1000 << 30,
+                        used_bytes: 900 << 30,
+                        available_bytes: 100 << 30,
+                        usage_percent: usage,
+                    })
+                    .collect();
+                let st = v.monitor_state_mut_for_test(id);
+                st.selected_disk_mount = Some(mounts[0].to_owned());
+                st.apply_resource_snapshot(sample);
+                cx.notify();
+            });
+        });
+        redraw(vcx);
+    };
+    let last_part = &path[path.rfind('/').expect("a path")..];
+    // A path so long that it wraps wherever it is drawn.
+    let longer = path.repeat(4);
+    for usage in [40.0, 96.0] {
+        let what = format!("{place} at {usage}%");
+        show(vcx, &[last_part, "/data"], usage);
+        let whole = bounds_of(vcx, "monitor.section.disk.subject.last");
+        show(vcx, &[path, "/data"], usage);
+        let card = bounds_of(vcx, "monitor.card.disk");
+        let subject = bounds_of(vcx, "monitor.section.disk.subject");
+        let last = bounds_of(vcx, "monitor.section.disk.subject.last");
+        assert_inside_bounds(subject, card, &what);
+        assert_inside_bounds(last, subject, &what);
+        assert_eq!(last.size.width, whole.size.width, "{what}: not cut");
+        assert_eq!(vcx.debug_bounds("monitor.disk.low").is_some(), usage > 90.0);
+        for warning in ["monitor.disk.low", "monitor.disk.other_high"] {
+            if let Some(at) = vcx.debug_bounds(warning) {
+                assert_inside_bounds(at, card, &format!("{what}: {warning}"));
+            }
+        }
+
+        click(vcx, "monitor.section.disk");
+        show(vcx, &["/"], usage);
+        let line = bounds_of(vcx, "monitor.disk.detail").size.height;
+        show(vcx, &[&longer], usage);
+        let detail = bounds_of(vcx, "monitor.disk.detail");
+        assert_inside_bounds(detail, bounds_of(vcx, "monitor.card.disk"), &what);
+        assert!(detail.size.height >= line * 2.0, "{what}: {detail:?}");
+        let details = bounds_of(vcx, "monitor.section.disk.details");
+        assert_eq!(detail.top(), details.top(), "{what}: the first line");
+        click(vcx, "monitor.section.disk");
+        redraw(vcx);
+    }
+    vcx.update(|_, app| {
+        view.update(app, |v, cx| {
+            let st = v.monitor_state_mut_for_test(id);
+            st.selected_disk_mount = None;
+            st.sampler = Default::default();
+            let now = shellune_core::monitor::now_unix_ms();
+            st.apply_resource_snapshot(snapshot(now - 3_000));
+            st.apply_resource_snapshot(snapshot(now));
+            cx.notify();
+        });
+    });
+    redraw(vcx);
+}
+
+/// In the design window each table has one line of controls, as wide as the table. A host
+/// reached over SSH also has the choice of the privilege, and names it with the engine.
+fn the_toolbars_stand_on_one_line(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    id: SessionId,
+    ssh: bool,
+) {
+    vcx.simulate_resize(design_window());
+    for locale in [Locale::English, Locale::Chinese] {
+        for (tab, last) in [
+            (MonitorTab::Processes, "monitor.processes.view_mode"),
+            (MonitorTab::Ports, "monitor.ports.scope"),
+            (MonitorTab::Containers, "monitor.containers.target"),
+            (
+                MonitorTab::Services,
+                if ssh {
+                    "monitor.services.priv.group"
+                } else {
+                    "monitor.services.filters"
+                },
+            ),
+        ] {
+            vcx.update(|_, app| {
+                view.update(app, |v, cx| {
+                    v.workspace_mut_for_test().set_locale(locale);
+                    v.monitor_state_mut_for_test(id).select_tab(tab);
+                    cx.notify();
+                })
+            });
+            redraw(vcx);
+            let search = bounds_of(vcx, &format!("monitor.{}.filter", tab.id()));
+            let (last, table) = (bounds_of(vcx, last), bounds_of(vcx, "monitor.table"));
+            let what = format!("{locale:?} {tab:?}, ssh {ssh}: {search:?} {last:?} {table:?}");
+            assert!(
+                (search.center().y - last.center().y).abs() < px(2.0),
+                "{what}"
+            );
+            assert!((last.right() - table.right()).abs() <= px(1.0), "{what}");
+            assert!((search.left() - table.left()).abs() <= px(1.0), "{what}");
+        }
+        assert_eq!(
+            vcx.debug_bounds("monitor.services.priv.group").is_some(),
+            ssh
+        );
+    }
 }
 
 /// No choice of a filter is drawn outside its track or over the table below it, in either
@@ -1163,7 +1391,6 @@ fn the_filters_stay_in_their_track_above_the_table(
         MonitorModuleStatus, NetworkPortEntry, SocketProtocol,
     };
     let docked = place == "docked";
-    let mut on_one_line = false;
     for zoom in crate::app::theme::Zoom::ALL {
         for locale in [Locale::English, Locale::Chinese] {
             let window = if docked {
@@ -1307,36 +1534,6 @@ fn the_filters_stay_in_their_track_above_the_table(
                     "{what}: {track} {track_at:?} in {page:?}"
                 );
             }
-            if docked || zoom != crate::app::theme::Zoom::Regular {
-                continue;
-            }
-            // In the design window each tab has one line of controls, as wide as its table.
-            vcx.simulate_resize(design_window());
-            for (tab, last) in [
-                (MonitorTab::Processes, "monitor.processes.view_mode"),
-                (MonitorTab::Ports, "monitor.ports.scope"),
-                (MonitorTab::Containers, "monitor.containers.target"),
-                (MonitorTab::Services, "monitor.services.filters"),
-            ] {
-                vcx.update(|_, app| {
-                    view.update(app, |v, cx| {
-                        v.monitor_state_mut_for_test(id).select_tab(tab);
-                        cx.notify();
-                    })
-                });
-                redraw(vcx);
-                let search = bounds_of(vcx, &format!("monitor.{}.filter", tab.id()));
-                let (last, table) = (bounds_of(vcx, last), bounds_of(vcx, "monitor.table"));
-                let what = format!("{locale:?} {tab:?}: {search:?} {last:?} {table:?}");
-                assert!(
-                    (search.center().y - last.center().y).abs() < px(2.0),
-                    "{what}"
-                );
-                assert!((last.right() - table.right()).abs() <= px(1.0), "{what}");
-                assert!((search.left() - table.left()).abs() <= px(1.0), "{what}");
-                on_one_line = true;
-            }
         }
     }
-    assert!(docked || on_one_line);
 }
