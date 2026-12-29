@@ -51,6 +51,8 @@ pub(super) enum Stop {
     List,
     Search,
     Unlock,
+    /// Any control in the card of this record.
+    Detail(SecurityRecord),
 }
 
 /// The buttons at the end of a row, in the order Tab walks them. Beside an open detail
@@ -119,13 +121,16 @@ impl ShelluneView {
         }
     }
 
-    /// A row's buttons under the one rule for hiding them. A press in the gap between two
-    /// of them is spent here rather than opening the record.
+    /// The end of a row: when the record was made and, in the same place while the row has
+    /// the pointer or the keyboard, its buttons. They are under the one rule for hiding
+    /// them. A press in the gap between two of them is spent here rather than opening the
+    /// record.
     pub(super) fn vault_row_actions(
         &self,
         entry: &Entry,
         number: usize,
         inspector: bool,
+        created: String,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let metrics = self.metrics();
@@ -143,13 +148,38 @@ impl ShelluneView {
             let stop = cursor.then(|| self.security.row_focus[index].clone());
             buttons = buttons.child(self.vault_row_button(record, kind, number, command, stop, cx));
         }
+        let attention = components::Attention {
+            selected: self.security.detail == Some(record),
+            cursor,
+            menu_open: self.vault_menu_target() == Some(record),
+        };
+        // Beside the open card the row is narrow, and its end has room for the menu alone.
+        let made = (!inspector && !attention.holds()).then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .group_hover(components::ROW_GROUP, |style| style.opacity(0.0))
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(metrics.caption_size())
+                        .text_color(theme::swatch(palette::TEXT_MUTED))
+                        .child(created),
+                )
+        });
         div()
             .id(SharedString::from(format!(
                 "security.{kind}.commands.{number}"
             )))
+            .relative()
             .flex()
             .flex_none()
             .justify_end()
+            .children(made)
             .when(!inspector, |slot| {
                 let gaps = metrics.space(spacing::HALF) * (ROW_COMMANDS - 1) as f32;
                 slot.w(metrics.hit_target() * ROW_COMMANDS as f32 + gaps)
@@ -158,11 +188,7 @@ impl ShelluneView {
             .child(components::RevealedActions::new(
                 format!("security.{kind}.actions.{number}"),
                 components::ROW_GROUP,
-                components::Attention {
-                    selected: self.security.detail == Some(record),
-                    cursor,
-                    menu_open: self.vault_menu_target() == Some(record),
-                },
+                attention,
                 buttons,
             ))
     }
@@ -356,14 +382,7 @@ impl ShelluneView {
         else {
             return false;
         };
-        let height = self.vault_row_height();
-        let list = self.security.list_scroll.0.borrow().base_handle.clone();
-        let (area, offset) = (list.bounds(), list.offset());
-        let below = area.top() + offset.y + height * (index + 1) as f32;
-        let position = gpui::point(
-            area.left() + self.metrics().space(spacing::LOOSE),
-            below.clamp(area.top(), area.bottom().max(area.top())),
-        );
+        let position = self.vault_menu_position(index, cx);
         self.open_vault_menu(visible[index], position, window, cx);
         true
     }
@@ -420,10 +439,7 @@ impl ShelluneView {
             return Vec::new();
         }
         let visible = self.security_visible_records(cx);
-        let inspector = self
-            .security
-            .detail
-            .is_some_and(|record| visible.contains(&record));
+        let inspector = self.vault_detail_drawn(cx);
         let row = self
             .security
             .cursor
@@ -542,6 +558,24 @@ impl ShelluneView {
             return;
         }
         let focused = window.focused(cx).filter(|_| shown);
+        if let Some(on) = &focused
+            && self.security.detail_focus.card.contains(on, window)
+        {
+            // The card of the last frame. The keyboard stays in it only while the coming
+            // frame draws the same record.
+            let held = self.security.held_stop.take().map(|(_, stop)| stop);
+            let record = self.security.detail.filter(|_| self.vault_detail_drawn(cx));
+            match (record, held) {
+                (Some(record), Some(Stop::Detail(was))) if was != record => {
+                    self.vault_take_keyboard(window, cx);
+                }
+                (Some(record), _) => {
+                    self.security.held_stop = Some((on.clone(), Stop::Detail(record)));
+                }
+                (None, _) => self.vault_take_keyboard(window, cx),
+            }
+            return;
+        }
         if uncovered
             && self.security.held_stop.is_some()
             && focused.as_ref().is_some_and(|on| self.is_page_focus(on))
@@ -581,11 +615,18 @@ impl ShelluneView {
         {
             return false;
         }
-        let held = self.security.held_stop.take().is_some();
-        if held {
+        let Some((_, stop)) = self.security.held_stop.take() else {
+            return false;
+        };
+        if matches!(stop, Stop::Detail(record) if self.security.detail == Some(record))
+            && self.vault_detail_drawn(cx)
+        {
+            // One button of the card gave way to another, such as "unbind" to its question.
+            self.focus_vault_detail(window, cx);
+        } else {
             self.vault_take_keyboard(window, cx);
         }
-        held
+        true
     }
 
     /// Gives the keyboard to the list, to the search when nothing is listed, or to the
@@ -620,7 +661,7 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> bool {
         let visible = self.security_visible_records(cx);
-        self.reveal_vault_row(self.security.cursor, &visible);
+        self.reveal_vault_row(self.security.cursor, &visible, cx);
         let stops = self.vault_stops(cx);
         if let Some((first, _)) = stops.first() {
             window.focus(first);
@@ -638,6 +679,9 @@ impl ShelluneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
+        if self.security.detail_focus.card.contains_focused(window, cx) {
+            return self.vault_detail_key(event, window, cx);
+        }
         let focused = |stop: &FocusHandle| stop.is_focused(window);
         if !self.security.row_focus.iter().any(focused)
             && !self.security.tool_focus.iter().any(focused)
@@ -660,6 +704,10 @@ impl ShelluneView {
             ("enter" | "space", Some(_)) if bare => return Some(false),
             ("tab", Some(here)) if bare => {
                 let next = stops.get(here + 1).map(|(stop, _)| stop.clone());
+                if next.is_none() && self.vault_detail_drawn(cx) {
+                    self.focus_vault_detail(window, cx);
+                    return Some(true);
+                }
                 (next.unwrap_or(search), true)
             }
             ("tab", Some(here)) if back && here > 0 => (stops[here - 1].0.clone(), true),
@@ -670,6 +718,45 @@ impl ShelluneView {
         window.focus(&next);
         cx.notify();
         spent.then_some(true)
+    }
+
+    /// The keys while a button of the open record's card holds the keyboard, as
+    /// [`Self::vault_stop_key`]. Tab goes through the card and on to the search.
+    fn vault_detail_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let modifiers = event.keystroke.modifiers;
+        let bare = modifiers.number_of_modifiers() == 0;
+        let back = modifiers.shift && modifiers.number_of_modifiers() == 1;
+        match event.keystroke.key.as_str() {
+            // The focused button runs when the key comes up, and Escape closes the card.
+            "enter" | "space" | "escape" if bare => return Some(false),
+            "tab" if bare || back => {
+                if back {
+                    window.focus_prev();
+                } else {
+                    window.focus_next();
+                }
+                if self.security.detail_focus.card.contains_focused(window, cx) {
+                    self.reveal_vault_detail_focus(window, cx);
+                } else if back {
+                    let stops = self.vault_stops(cx);
+                    let last = stops.last().map(|(stop, _)| stop.clone());
+                    window.focus(&last.unwrap_or_else(|| self.security.list_focus.clone()));
+                } else {
+                    window.focus(&self.security_search_focus(cx));
+                }
+                cx.notify();
+                return Some(true);
+            }
+            _ => {}
+        }
+        window.focus(&self.security.list_focus);
+        cx.notify();
+        None
     }
 
     /// Shift+F10 on the list. Answers whether the key was spent.

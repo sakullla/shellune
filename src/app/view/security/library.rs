@@ -3,18 +3,15 @@ use super::catalog::{Entry, Matches, Visible};
 use super::commands::Tool;
 use super::*;
 use crate::app::icons;
+use crate::app::view::home::{entry_columns, entry_line, entry_list_frame, entry_menu_position};
 use crate::app::view::shell::{PickerItem, PickerKind};
-use gpui::{Pixels, ScrollStrategy};
+use gpui::{Pixels, Point, ScrollStrategy};
 
 const MIN_LIST_HEIGHT: f32 = 260.0;
 /// The same with a record's details beside the list. Both scroll on their own, and the
 /// commands under the details stay in view in the shortest window.
 const MIN_DETAIL_HEIGHT: f32 = 200.0;
 const SEARCH_MIN_WIDTH: f32 = 196.0;
-const USAGE_WIDTH: f32 = 157.0;
-const DATE_WIDTH: f32 = 88.0;
-/// The narrowest page whose rows still have columns beside the name.
-const COLUMNS_MIN_WIDTH: f32 = 560.0;
 /// The line height of a record's name and facts, relative to their text.
 const ROW_LINE_HEIGHT: f32 = 1.3;
 
@@ -24,7 +21,28 @@ impl ShelluneView {
         let metrics = self.metrics();
         metrics
             .two_line_row_height()
-            .max(metrics.control_height() + metrics.space(spacing::NARROW))
+            .max(metrics.scale(crate::app::view::HOST_AVATAR_SIZE) + metrics.space(spacing::NARROW))
+    }
+
+    /// How many records stand side by side: as many hosts as would, and one beside the card
+    /// of an open record.
+    pub(super) fn vault_columns(&self, cx: &gpui::App) -> usize {
+        if self.vault_detail_drawn(cx) {
+            1
+        } else {
+            entry_columns(self.home_records_width(), self.metrics())
+        }
+    }
+
+    /// Where the keyboard opens the menu of the record at `place`.
+    pub(super) fn vault_menu_position(&self, place: usize, cx: &gpui::App) -> Point<Pixels> {
+        entry_menu_position(
+            &self.security.list_scroll,
+            place,
+            self.vault_columns(cx),
+            self.vault_row_height(),
+            self.metrics(),
+        )
     }
 
     /// Opens the menu of the button for a new record, for a capture.
@@ -295,15 +313,20 @@ impl ShelluneView {
             .filter(|detail| matches.rows.iter().any(|row| row.record == *detail))
     }
 
+    /// The width of the card of the open record.
+    fn vault_detail_width(&self) -> Pixels {
+        let metrics = self.metrics();
+        let page = self.home_records_width();
+        (page * VAULT_DETAIL_SHARE)
+            .max(metrics.scale(VAULT_DETAIL_WIDTH))
+            .min(metrics.scale(VAULT_DETAIL_MAX_WIDTH))
+            .min(page * VAULT_DETAIL_MAX_SHARE)
+    }
+
     pub(super) fn vault_library(&self, mut page: Div, cx: &mut Context<Self>) -> Div {
         let metrics = self.metrics();
         let matches = self.vault_matches();
         let is_empty = self.security.catalog().is_empty();
-        // The list alone stops where a row can still be read across; with a record's
-        // details beside it, the two share the page.
-        if !is_empty && self.vault_open_detail(&matches).is_none() {
-            page = page.max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH));
-        }
         if !self.vault_search_drawn() {
             page = page.track_focus(&self.security.list_focus);
         }
@@ -326,7 +349,8 @@ impl ShelluneView {
             .flex()
             .min_w_0()
             .w_full()
-            .gap(metrics.roomy(spacing::BASE, spacing::LOOSE))
+            // Room for the list's scrollbar between the two.
+            .gap(metrics.space(spacing::WIDE))
             .debug_selector(|| "security.split".to_owned())
             .flex_1()
             .min_h(metrics.scale(if inspector {
@@ -334,7 +358,7 @@ impl ShelluneView {
             } else {
                 MIN_LIST_HEIGHT
             }))
-            .when(independent, |el| el.min_h_0().overflow_hidden())
+            .when(independent, |el| el.min_h_0())
             .child(list);
         if let Some(card) = detail {
             split = split.child(
@@ -343,11 +367,11 @@ impl ShelluneView {
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .w(metrics.scale(VAULT_DETAIL_WIDTH))
-                    .max_w(gpui::relative(0.46))
+                    .w(self.vault_detail_width())
                     .h_full()
                     .min_h_0()
                     .min_w_0()
+                    .when(independent, |el| el.pb(metrics.space(spacing::BASE)))
                     .child(card),
             );
         }
@@ -355,19 +379,30 @@ impl ShelluneView {
     }
 
     fn vault_list(&self, rows: Vec<Visible>, inspector: bool, cx: &mut Context<Self>) -> Div {
+        let metrics = self.metrics();
         let weak = cx.entity().downgrade();
         let scroll = self.security.list_scroll.clone();
-        let list = gpui::uniform_list("security.entries", rows.len(), move |range, _, app| {
+        let columns = if inspector { 1 } else { self.vault_columns(cx) };
+        let height = self.vault_row_height();
+        let lines = rows.len().div_ceil(columns);
+        let list = gpui::uniform_list("security.entries", lines, move |range, _, app| {
             weak.update(app, |view, cx| {
-                range
-                    .filter_map(|i| {
-                        let row = rows.get(i)?;
-                        let entry = view
-                            .security
-                            .catalog()
-                            .get(row.index)
-                            .filter(|entry| entry.record == row.record)?;
-                        Some(view.vault_row(entry, row, inspector, cx))
+                rows.chunks(columns)
+                    .skip(range.start)
+                    .take(range.len())
+                    .map(|line| {
+                        let cards: Vec<_> = line
+                            .iter()
+                            .filter_map(|row| {
+                                let entry = view
+                                    .security
+                                    .catalog()
+                                    .get(row.index)
+                                    .filter(|entry| entry.record == row.record)?;
+                                Some(view.vault_row(entry, row, inspector, cx).into_any_element())
+                            })
+                            .collect();
+                        entry_line(cards, columns, height, metrics)
                     })
                     .collect::<Vec<_>>()
             })
@@ -383,18 +418,12 @@ impl ShelluneView {
             .h_full()
             .min_w_0()
             .min_h_0()
-            .overflow_hidden()
             .track_focus(&self.security.list_focus)
             .debug_selector(|| "security.list".to_owned())
             .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
+                entry_list_frame(metrics)
                     .flex_1()
-                    .min_w_0()
                     .min_h_0()
-                    .overflow_hidden()
                     .debug_selector(|| "security.list.scroll".to_owned())
                     .child(list)
                     .child(crate::app::scrollbar::for_list(
@@ -468,13 +497,11 @@ impl ShelluneView {
             };
             line = line.child(components::chip_within(label, Tone::Warning, metrics));
         }
-        // Without room for columns the name comes first: what uses the record joins the second
-        // line, and when it was made is in the tooltip.
-        let narrow = self.home_records_width() < metrics.scale(COLUMNS_MIN_WIDTH);
-        let sub = if (inspector || narrow) && row.hosts > 0 {
-            format!("{usage}  ·  {meta}")
-        } else {
+        // What uses the record follows what it is; how many more do is in the tooltip too.
+        let sub = if usage.is_empty() {
             meta.clone()
+        } else {
+            format!("{meta}  ·  {usage}")
         };
         text = text.child(line).child(
             div()
@@ -500,9 +527,18 @@ impl ShelluneView {
         } else {
             ControlState::Resting
         };
-        let columns = !inspector && !narrow;
-        components::list_row_frame(state, metrics)
-            .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
+        // The open record is told from the cursor's by its tint.
+        let frame = if selected && !cursor {
+            components::entry_card(ControlState::Hovered, metrics)
+        } else {
+            components::entry_card(state, metrics)
+        };
+        frame
+            .when(selected, |row| {
+                row.bg(theme::swatch_over(palette::ACCENT_TINT, palette::CARD))
+            })
+            .group(components::ROW_GROUP)
+            .w_full()
             .h(self.vault_row_height())
             .id(SharedString::from(format!("security.record.{record:?}")))
             .debug_selector(move || format!("security.{kind}.{number}"))
@@ -513,28 +549,7 @@ impl ShelluneView {
                     .id("vault-facts")
                     .tooltip(components::tooltip(hint)),
             )
-            .when(columns, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .w(metrics.scale(USAGE_WIDTH))
-                        .truncate()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(security_highlighted(&usage, query)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(metrics.scale(DATE_WIDTH))
-                        .truncate()
-                        .text_right()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .child(created),
-                )
-            })
-            .child(self.vault_row_actions(entry, number, inspector, cx))
+            .child(self.vault_row_actions(entry, number, inspector, created, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.settings_nav.clear_nav_focus();
                 window.focus(&this.security.list_focus);
@@ -553,11 +568,12 @@ impl ShelluneView {
         &self,
         cursor: Option<SecurityRecord>,
         visible: &[SecurityRecord],
+        cx: &gpui::App,
     ) {
         if let Some(index) = cursor.and_then(|record| visible.iter().position(|r| *r == record)) {
             self.security
                 .list_scroll
-                .scroll_to_item(index, ScrollStrategy::Center);
+                .scroll_to_item(index / self.vault_columns(cx), ScrollStrategy::Center);
         }
     }
 }

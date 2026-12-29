@@ -280,7 +280,8 @@ async fn enter_opens_the_cursors_row_once_and_tab_reaches_its_commands(cx: &mut 
     assert!(cx.debug_bounds("hosts.actions.1.hidden").is_some());
 
     click(cx, "hosts.search");
-    cx.simulate_keystrokes("down down");
+    press_key(cx, "tab");
+    press_key(cx, "right");
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("hosts.actions.1.shown").is_some(),
@@ -324,7 +325,7 @@ async fn enter_opens_the_cursors_row_once_and_tab_reaches_its_commands(cx: &mut 
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     // An arrow leaves the commands for the next row.
-    press_key(cx, "down");
+    press_key(cx, "right");
     assert_eq!(
         cx.update(|_, app| view.read(app).hosts_cursor()),
         Some(ids[2])
@@ -340,6 +341,152 @@ async fn enter_opens_the_cursors_row_once_and_tab_reaches_its_commands(cx: &mut 
     assert!(!dialled(&view, cx));
     press_key(cx, "enter");
     assert!(dialled(&view, cx));
+}
+
+/// How many hosts share the first line of the list, and that the lines fill the page: the
+/// first card starts under the title and the last one ends with the search.
+fn columns(cx: &mut VisualTestContext, label: &str) -> usize {
+    let first = bounds_of(cx, "hosts.row.0");
+    let mut count = 1;
+    let mut last = first;
+    while let Some(next) = cx
+        .debug_bounds(Box::leak(format!("hosts.row.{count}").into_boxed_str()))
+        .filter(|next| next.top() == first.top())
+    {
+        assert!(next.left() > last.right(), "{label}: a gap between hosts");
+        assert!(
+            (next.size.width - first.size.width).abs() <= px(1.0),
+            "{label}: one width"
+        );
+        last = next;
+        count += 1;
+    }
+    let title = bounds_of(cx, "header.title");
+    let end = bounds_of(cx, "hosts.filter");
+    assert!((first.left() - title.left()).abs() <= px(1.0), "{label}");
+    assert!((last.right() - end.right()).abs() <= px(1.0), "{label}");
+    count
+}
+
+#[gpui::test]
+async fn hosts_fill_the_page_in_columns_the_arrows_walk_and_only_visible_lines_are_built(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = listed(cx, "home-columns", 5000);
+    for (window, wanted) in [
+        ((720.0, 480.0), 1),
+        ((1120.0, 720.0), 2),
+        ((1536.0, 864.0), 3),
+        ((2560.0, 1440.0), 4),
+    ] {
+        cx.simulate_resize(size(px(window.0), px(window.1)));
+        redraw(cx);
+        assert_eq!(columns(cx, &format!("{window:?}")), wanted, "{window:?}");
+    }
+    // Twenty lines fill the tallest of these windows.
+    let drawn = cx.update(|_, app| view.read(app).hosts_rows_drawn_for_test());
+    assert!((5..=30).contains(&drawn), "{drawn} lines of 5000 hosts");
+
+    cx.simulate_resize(size(px(1536.0), px(864.0)));
+    let ids: Vec<HostId> = cx.update(|_, app| {
+        let rows = view.read(app).connectable_host_rows();
+        rows.into_iter().map(|(_, id)| id).collect()
+    });
+    let point_at = |cx: &mut VisualTestContext, place: usize| {
+        cx.update(|window, app| {
+            view.update(app, |view, cx| {
+                window.focus(&view.destination_focus(Destination::Hosts).clone());
+                view.point_at_host(ids[place], cx);
+            })
+        });
+        cx.run_until_parked();
+    };
+    let place = |cx: &mut VisualTestContext| {
+        let cursor = cx.update(|_, app| view.read(app).hosts_cursor())?;
+        ids.iter().position(|id| *id == cursor)
+    };
+    // 5000 hosts in lines of three: the last line holds 4998 and 4999.
+    for (from, key, to) in [
+        (0, "right", 1),
+        (2, "right", 3),
+        (3, "left", 2),
+        (0, "left", 0),
+        (1, "down", 4),
+        (4, "up", 1),
+        (1, "up", 1),
+        (4997, "down", 4999),
+        (4999, "down", 4999),
+        (4999, "right", 4999),
+        (4999, "up", 4996),
+    ] {
+        point_at(cx, from);
+        press_key(cx, key);
+        assert_eq!(place(cx), Some(to), "{key} from {from}");
+        let row = Box::leak(format!("hosts.row.{to}").into_boxed_str());
+        assert_inside_bounds(bounds_of(cx, row), bounds_of(cx, "hosts.panel"), row);
+    }
+
+    // The keyboard's menu opens at its host, in whichever column that is.
+    for to in [4996, 1] {
+        point_at(cx, to);
+        press_key(cx, "left");
+        press_key(cx, "right");
+        let row = bounds_of(cx, Box::leak(format!("hosts.row.{to}").into_boxed_str()));
+        press_key(cx, "shift-f10");
+        let menu = bounds_of(cx, "host.menu.connect");
+        assert!(
+            menu.left() >= row.left() && menu.left() < row.right(),
+            "{to}: {menu:?} for {row:?}"
+        );
+        press_key(cx, "escape");
+    }
+
+    // Shift takes the hosts between the two in reading order, not a rectangle.
+    point_at(cx, 1);
+    press_as(cx, "hosts.row.6", 1, shift());
+    assert_eq!(picked(&view, cx), 6);
+    let chosen = cx.update(|_, app| view.read(app).hosts_state().selected().ids());
+    assert!(ids[1..=6].iter().all(|id| chosen.contains(id)));
+    click(cx, "hosts.select.none");
+
+    // A typed address has a line of its own above the hosts, and Up goes back to it from
+    // any column of the first line.
+    let same = cx.update(|_, app| {
+        let host = &view.read(app).book().hosts()[0];
+        format!("{}@{}", host.user(), host.address())
+    });
+    cx.update(|_, app| view.update(app, |view, cx| view.search_hosts(&same, cx)));
+    cx.run_until_parked();
+    let direct = bounds_of(cx, "hosts.direct");
+    let (first, second) = (bounds_of(cx, "hosts.row.0"), bounds_of(cx, "hosts.row.1"));
+    assert_eq!(first.top(), second.top());
+    assert!(direct.right() > second.right() && direct.bottom() < first.top());
+    click(cx, "hosts.search");
+    press_key(cx, "tab");
+    press_key(cx, "right");
+    let cursor = cx.update(|_, app| view.read(app).hosts_cursor());
+    assert!(cursor.is_some());
+    press_key(cx, "up");
+    assert_eq!(place(cx), None, "the address is what Enter means again");
+    assert!(!dialled(&view, cx));
+
+    // From the search the arrows reach every host of a single line: Left and Right are the
+    // caret's there.
+    cx.update(|_, app| view.update(app, |view, cx| view.search_hosts("node-000", cx)));
+    cx.run_until_parked();
+    let found: Vec<HostId> = cx.update(|_, app| {
+        let rows = view.read(app).connectable_host_rows();
+        rows.into_iter().map(|(_, id)| id).collect()
+    });
+    click(cx, "hosts.search");
+    press_key(cx, "end");
+    let cursor = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).hosts_cursor());
+    press_key(cx, "left");
+    assert_eq!(cursor(cx), None);
+    for _ in 0..found.len() {
+        press_key(cx, "down");
+    }
+    assert_eq!(cursor(cx), found.last().copied());
 }
 
 /// A preferences file that asks for the removed card view opens as the list with every
@@ -390,7 +537,7 @@ async fn an_old_card_view_file_opens_a_quiet_list_that_says_why_a_search_found_a
     hover(cx, "header.title");
     assert!(cx.debug_bounds("hosts.layout").is_none());
     let (first, second) = (bounds_of(cx, "hosts.row.0"), bounds_of(cx, "hosts.row.1"));
-    assert_eq!(first.left(), second.left(), "one host on a line");
+    assert_eq!(first.top(), second.top(), "hosts stand side by side");
     assert!(cx.debug_bounds("hosts.actions.0.hidden").is_some());
     assert!(cx.debug_bounds("header.count").is_none(), "nothing narrows");
 

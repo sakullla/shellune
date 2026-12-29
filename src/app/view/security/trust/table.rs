@@ -311,15 +311,16 @@ impl ShelluneView {
         if total > 0 || !self.security.trust.selected.is_empty() {
             page = page.child(self.trust_scope(&rows, total, cx));
         }
-        let card = div()
-            .flex()
-            .flex_col()
+        // The card is as tall as its rows, and scrolls them where the page has less room.
+        #[allow(clippy::cast_precision_loss)]
+        let content = self.vault_row_height() * rows.len() as f32
+            + metrics.space(spacing::HAIRLINE) * 2.0
+            + px(components::HAIRLINE_WIDTH) * 2.0;
+        let card = components::table_card(metrics)
             .w_full()
-            .min_w_0()
-            .flex_1()
             .min_h_0()
-            .debug_selector(|| "security.trust.list".to_owned())
-            .overflow_hidden();
+            .when(!rows.is_empty(), |card| card.flex_shrink().h(content))
+            .debug_selector(|| "security.trust.list".to_owned());
         if rows.is_empty() {
             let filtered = !self.security.trust.query.is_empty();
             let reset = filtered.then(|| {
@@ -344,7 +345,7 @@ impl ShelluneView {
                 strings.trust_empty
             };
             return page.child(
-                card.justify_center().child(
+                card.child(
                     div()
                         .w_full()
                         .min_w_0()

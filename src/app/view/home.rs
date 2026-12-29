@@ -5,7 +5,8 @@
 //! other connections the place, the search and the filters keep, flattened into rows that
 //! name a HostId. The rows are drawn through gpui's uniform_list, which asks for the slice
 //! it is about to show instead of the whole list, so five thousand saved hosts cost the
-//! elements of the visible screen and nothing more (R18, ADR-8).
+//! elements of the visible screen and nothing more (R18, ADR-8). One item of that list is
+//! a line of one to four hosts, as many as the page has room for.
 //!
 //! Three properties hold at every window width:
 //!
@@ -17,8 +18,13 @@
 //!   status filter narrows by are read from the sessions this window already has and the
 //!   recent-connection log the host file carries.
 
+mod entries;
 mod record;
 mod recovery;
+
+pub(super) use entries::{
+    EntryStep, entry_columns, entry_line, entry_line_height, entry_list_frame, entry_menu_position,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -68,12 +74,9 @@ pub(super) const SHORT_HEIGHT: f32 = 320.0;
 /// it is a drag that ended where it began, and nobody asked to connect.
 const PRESS_SLIP: f32 = 6.0;
 
-/// Below this width a row leaves out its time, before zoom.
-const ROW_TIME_MIN_WIDTH: f32 = 440.0;
-
-/// The width of a row's last-connected column, before zoom: room for the longest
+/// The width of a row's last-connected time, before zoom: room for the longest
 /// relative time ("59 min ago", "29 days ago") in either language.
-const ROW_TIME_WIDTH: f32 = 88.0;
+const ROW_TIME_WIDTH: f32 = 72.0;
 
 /// The least room a row keeps for its name and address before its tools give way.
 const ROW_TEXT_MIN_WIDTH: f32 = 96.0;
@@ -157,7 +160,7 @@ struct SnapshotRow {
     /// Whether this window already has a session to it.
     open: bool,
     /// When the book last recorded a connection to it, said relatively ("3 hours ago"),
-    /// when it ever did and the row has room for it.
+    /// when it ever did.
     last: Option<SharedString>,
     /// The exact stamp of that connection and how many there were, for the hover.
     last_exact: Option<SharedString>,
@@ -171,9 +174,6 @@ struct SnapshotRow {
     menu_open: bool,
     /// Whether Enter in the search opens this row.
     enter: bool,
-    /// Whether the list draws the last-connected column. It is drawn in every row or in
-    /// none, so the times line up, and left out when no row has one.
-    show_time: bool,
     /// Whether any host is picked, which keeps every checkbox in view: once a
     /// selection has started, picking the next host must not need a hover first.
     selecting: bool,
@@ -1022,9 +1022,39 @@ impl ShelluneView {
 
     /// The keyboard counts the direct preview first. It wraps independently
     /// above the uniform list, so only saved records contribute to its index.
+    ///
+    /// An item of the uniform list is a line of [`Self::hosts_columns`] records.
     pub(crate) fn hosts_scroll_index(&self, row_index: usize) -> usize {
         let direct = usize::from(self.home_direct_target().is_some());
-        row_index.saturating_sub(direct)
+        row_index.saturating_sub(direct) / self.hosts_columns()
+    }
+
+    /// How many records stand side by side on the page.
+    pub(super) fn hosts_columns(&self) -> usize {
+        entry_columns(self.home_records_width(), self.metrics())
+    }
+
+    /// Where the keyboard opens the menu of a record: under its name, or at the edge of the
+    /// list when the record was scrolled away.
+    pub(super) fn host_menu_position(&self, id: HostId) -> Point<Pixels> {
+        let place = self
+            .connectable_host_rows()
+            .iter()
+            .position(|(_, row)| *row == id)
+            .unwrap_or(0);
+        entry_menu_position(
+            &self.hosts_scroll,
+            place,
+            self.hosts_columns(),
+            self.host_row_height(),
+            self.metrics(),
+        )
+    }
+
+    /// The most lines of records one frame was asked to build.
+    #[cfg(test)]
+    pub(crate) fn hosts_rows_drawn_for_test(&self) -> usize {
+        self.hosts_rows_drawn.get()
     }
 
     /// Enter opens the first match after a search. Do not leave that target
@@ -2125,21 +2155,17 @@ impl ShelluneView {
         let ux = copy::ux();
         let short = self.viewport_height < metrics.scale(SHORT_HEIGHT);
 
-        // The welcome is centred on the page; everything else is a list of names.
-        let widest = metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)
-            + metrics.space(components::PAGE_MARGIN) * 2.0;
         let mut body = div()
             .flex()
             .flex_col()
             .flex_1()
             .w_full()
             .min_w_0()
-            .when(!self.home_welcome_shown(), |body| body.max_w(widest))
             .when(!short, |body| body.min_h_0())
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.space(spacing::SNUG))
             .px(metrics.space(components::PAGE_MARGIN))
+            // The list goes on to the foot of the window, and each line ends with a gap.
             .pt(metrics.roomy(spacing::SNUG, spacing::BASE))
-            .pb(metrics.space(spacing::SNUG))
             .children(
                 self.local_error
                     .as_ref()
@@ -2315,7 +2341,7 @@ impl ShelluneView {
             })
             .when(!short, |column| column.min_h_0().overflow_hidden())
             .child(self.home_head(list, cx))
-            .child(self.home_search_row(window, cx).max_w(widest))
+            .child(self.home_search_row(window, cx))
             .child(body)
     }
 
@@ -3218,7 +3244,7 @@ impl ShelluneView {
             ..target.clone()
         }
         .label();
-        components::list_row_frame(
+        components::entry_card(
             if enter {
                 ControlState::Selected
             } else {
@@ -3226,7 +3252,8 @@ impl ShelluneView {
             },
             metrics,
         )
-        .flex_none()
+        .w_full()
+        .mb(metrics.space(spacing::SNUG))
         .id("hosts.direct")
         .debug_selector(|| "hosts.direct".to_owned())
         .gap(metrics.space(spacing::TIGHT))
@@ -3349,23 +3376,18 @@ impl ShelluneView {
         if rows.is_empty() {
             return body.child(self.hosts_empty_list(cx));
         }
-        // The rows lie on the page itself, with neither a card nor rules around them.
+        // Every record is a card of its own on the page.
         #[allow(clippy::cast_precision_loss)]
-        let content = self.host_row_height() * rows.len() as f32;
-        let panel = div()
-            .relative()
-            .flex()
-            .flex_col()
+        let content = entry_line_height(self.host_row_height(), metrics)
+            * rows.len().div_ceil(self.hosts_columns()) as f32;
+        let panel = entry_list_frame(metrics)
             .flex_shrink()
-            .w_full()
-            .min_w_0()
             .when(!short, |panel| panel.min_h_0())
             .h(content)
-            .overflow_hidden()
             .debug_selector(|| "hosts.panel".to_owned())
             .child(self.hosts_virtual_list(rows, cx))
             // The bar comes after the list, so it reads the offsets the list wrote
-            // this frame; it draws over the list's right edge and takes no room.
+            // this frame; it draws in the margin beside the cards and takes no room.
             .child(crate::app::scrollbar::for_list(
                 "hosts.rows.scrollbar",
                 &self.hosts_scroll,
@@ -3698,15 +3720,16 @@ impl ShelluneView {
             .max(metrics.scale(super::HOST_AVATAR_SIZE) + metrics.space(spacing::NARROW))
     }
 
-    /// Only build elements for visible rows. The callback holds a snapshot of
+    /// Only build elements for visible lines. The callback holds a snapshot of
     /// the display values and a weak handle for actions.
     fn hosts_virtual_list(&self, rows: Rc<Vec<SnapshotRow>>, cx: &mut Context<Self>) -> AnyElement {
         let metrics = self.metrics();
         let ux = copy::ux();
         let weak = cx.entity().downgrade();
         let row_height = self.host_row_height();
-        // How many rows one frame is asked to build is recorded, not asserted: the list
-        // is the thing that decides which rows are visible, and this is what it decided.
+        let columns = self.hosts_columns();
+        // How many lines one frame is asked to build is recorded, not asserted: the list
+        // is the thing that decides which are visible, and this is what it decided.
         let drawn = self.hosts_rows_drawn.clone();
         // The recent view names its rows after the connection that put them there, and
         // every other view names them after the host; both are the host's number in the
@@ -3717,26 +3740,31 @@ impl ShelluneView {
             "hosts.row"
         };
         let min_list_height = if self.viewport_height < metrics.scale(SHORT_HEIGHT) {
-            row_height * 2.0
+            entry_line_height(row_height, metrics) * 2.0
         } else {
             px(0.0)
         };
         let search_query = SharedString::from(self.hosts.search().trim().to_owned());
-        uniform_list("hosts.rows", rows.len(), move |range, _window, _cx| {
+        let lines = rows.len().div_ceil(columns);
+        uniform_list("hosts.rows", lines, move |range, _window, _cx| {
             drawn.set(drawn.get().max(range.len()));
-            rows[range]
-                .iter()
-                .map(|row| {
-                    record::saved_record(
-                        row,
-                        &weak,
-                        row_height,
-                        prefix,
-                        search_query.as_ref(),
-                        metrics,
-                        ux,
-                    )
-                    .into_any_element()
+            rows.chunks(columns)
+                .skip(range.start)
+                .take(range.len())
+                .map(|line| {
+                    let cells = line.iter().map(|row| {
+                        record::saved_record(
+                            row,
+                            &weak,
+                            row_height,
+                            prefix,
+                            search_query.as_ref(),
+                            metrics,
+                            ux,
+                        )
+                        .into_any_element()
+                    });
+                    entry_line(cells, columns, row_height, metrics)
                 })
                 .collect::<Vec<_>>()
         })
@@ -3750,15 +3778,11 @@ impl ShelluneView {
 
     /// Reads every row of the list once, for the frame about to be drawn.
     fn host_rows_snapshot(&self, list: &HostList) -> Rc<Vec<SnapshotRow>> {
-        let metrics = self.metrics();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());
         let cursor = self.active_hosts_cursor();
         let enter = self.home_enter_target(list);
-        // Break on the space the list actually has after navigation. A manually
-        // expanded sidebar can take most of a narrow window.
-        let show_time = self.home_records_width() >= metrics.scale(ROW_TIME_MIN_WIDTH);
         let phrase = Some(self.hosts.search().trim().to_lowercase()).filter(|p| !p.is_empty());
         let menu = self.host_menu.map(|(id, _)| id);
         let mut rows = Vec::with_capacity(list.len());
@@ -3812,7 +3836,7 @@ impl ShelluneView {
                             found_by(phrase, &shown, saved.group_text(), saved.tags())
                         }),
                         open: self.host_is_open(host.id),
-                        last: recent.filter(|_| show_time).map(|recent| {
+                        last: recent.map(|recent| {
                             SharedString::from(copy::relative_time(
                                 recent.last_connected_unix(),
                                 now,
@@ -3834,7 +3858,6 @@ impl ShelluneView {
                             .then(|| self.host_action_focus.clone()),
                         menu_open: menu == Some(host.id),
                         enter: enter == Some(host.id),
-                        show_time: false,
                         selecting: !self.hosts.selected().is_empty(),
                         favorite: favorites.contains(&host.id),
                         key_missing: saved
@@ -3900,7 +3923,7 @@ impl ShelluneView {
                             found_by(phrase, &shown, saved.group_text(), saved.tags())
                         }),
                         open: self.record_is_open(row.id),
-                        last: recent.filter(|_| show_time).map(|recent| {
+                        last: recent.map(|recent| {
                             SharedString::from(copy::relative_time(
                                 recent.last_connected_unix(),
                                 now,
@@ -3922,7 +3945,6 @@ impl ShelluneView {
                         menu_open: menu == Some(row.id),
                         enter: enter == Some(row.id),
                         favorite: favorites.contains(&row.id),
-                        show_time: false,
                         selected: self.hosts.selected().contains(row.id),
                         selecting: !self.hosts.selected().is_empty(),
                         vault_missing: saved
@@ -3940,10 +3962,6 @@ impl ShelluneView {
                     connections += 1;
                 }
             }
-        }
-        let show_time = rows.iter().any(|row| row.last.is_some());
-        for row in &mut rows {
-            row.show_time = show_time;
         }
         Rc::new(rows)
     }

@@ -52,6 +52,7 @@ use shellune_storage::{
 };
 
 use super::ShelluneView;
+use super::home::EntryStep;
 use super::shell::{ModalBehaviour, ModalContent};
 use crate::app::components::{self, ControlState, Variant, checkbox};
 use crate::app::copy::{self, Locale, SecurityStrings};
@@ -65,8 +66,16 @@ use crate::app::workspace::SectionStatus;
 /// side-by-side master-detail layout instead of a single column.
 const VAULT_SPLIT_MIN_WIDTH: f32 = 760.0;
 
-/// Width of the master-detail right column, before zoom.
+/// Width of the card of the open record, before zoom, and how far it grows on a wide page.
 const VAULT_DETAIL_WIDTH: f32 = 360.0;
+const VAULT_DETAIL_MAX_WIDTH: f32 = 800.0;
+
+/// The share of the page that card takes between the two, and the most it ever takes.
+const VAULT_DETAIL_SHARE: f32 = 0.4;
+const VAULT_DETAIL_MAX_SHARE: f32 = 0.46;
+
+/// The widest the card of a locked vault grows, before zoom: a sentence and a button.
+const LOCKED_CARD_WIDTH: f32 = 560.0;
 
 /// Maximum height of the multi-line PEM key editor before scrolling, before zoom.
 const PEM_AREA_MAX_HEIGHT: f32 = 128.0;
@@ -225,6 +234,8 @@ pub(crate) struct SecurityPage {
     tool_focus: [gpui::FocusHandle; commands::TOOLS],
     /// The unlock button of the locked vault on the hosts page.
     unlock_focus: gpui::FocusHandle,
+    /// What Tab walks in the card of the open record.
+    detail_focus: inspector::DetailFocus,
     /// The control of the vault that has the keyboard, as of the last frame.
     held_stop: Option<(gpui::FocusHandle, commands::Stop)>,
     /// Whether a dialog covered the vault in the last frame.
@@ -1056,6 +1067,7 @@ impl SecurityPage {
             row_focus: std::array::from_fn(|_| cx.focus_handle()),
             tool_focus: std::array::from_fn(|_| cx.focus_handle()),
             unlock_focus: cx.focus_handle(),
+            detail_focus: inspector::DetailFocus::new(cx),
             held_stop: None,
             held_covered: false,
             row_menu: None,
@@ -1484,7 +1496,11 @@ impl ShelluneView {
                         col.overflow_y_scroll().overflow_x_hidden()
                     })
                     .px(metrics.space(components::PAGE_MARGIN))
-                    .pb(metrics.space(spacing::BASE))
+                    // Beside each other the list goes on to the foot of the window, and
+                    // the card of the open record keeps its own margin.
+                    .when(!independent_split, |col| {
+                        col.pb(metrics.space(spacing::BASE))
+                    })
                     .child(self.security_workbench(cx)),
             )
     }
@@ -1564,12 +1580,10 @@ impl ShelluneView {
         if self.security.lock.locked {
             // A locked vault shows only banners and the unlock card — never active
             // creation controls or misleading "no keys / no passwords" empty lists (R2).
-            let locked = div()
-                .flex()
-                .flex_col()
+            let locked = components::card(metrics)
                 .w_full()
-                .min_w_0()
-                .gap(metrics.scale(spacing::TIGHT))
+                .max_w(metrics.scale(LOCKED_CARD_WIDTH))
+                .gap(metrics.space(spacing::TIGHT))
                 .debug_selector(|| "security.locked".to_owned())
                 .child(
                     div()
@@ -2362,7 +2376,7 @@ impl ShelluneView {
         {
             self.security.cursor = visible.first().copied();
         }
-        self.reveal_vault_row(self.security.cursor, &visible);
+        self.reveal_vault_row(self.security.cursor, &visible, cx);
         cx.notify();
     }
 
@@ -2383,14 +2397,29 @@ impl ShelluneView {
                 .filter(|d| visible.contains(d))
                 .or_else(|| visible.first().copied());
         }
-        self.reveal_vault_row(self.security.cursor, &visible);
+        self.reveal_vault_row(self.security.cursor, &visible, cx);
         window.focus(&self.security.list_focus);
         cx.notify();
         true
     }
 
-    /// Steps the keyboard cursor up or down across visible vault records.
-    pub(crate) fn security_step_cursor(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+    /// Moves the keyboard cursor by one press of an arrow key.
+    pub(super) fn security_step_entry(&mut self, step: EntryStep, cx: &mut Context<Self>) -> bool {
+        let columns = self.vault_columns(cx);
+        self.security_move_cursor(cx, |place, count| match place {
+            Some(place) => step.from(place, count, columns).unwrap_or(place),
+            None if step.is_back() => count - 1,
+            None => 0,
+        })
+    }
+
+    /// Moves the keyboard cursor to the place `to` names from its present one and the number
+    /// of records shown, and scrolls to it.
+    fn security_move_cursor(
+        &mut self,
+        cx: &mut Context<Self>,
+        to: impl FnOnce(Option<usize>, usize) -> usize,
+    ) -> bool {
         let visible = self.security_visible_records(cx);
         if visible.is_empty() {
             return false;
@@ -2400,16 +2429,9 @@ impl ShelluneView {
             .cursor
             .or(self.security.detail)
             .and_then(|record| visible.iter().position(|candidate| *candidate == record));
-        let last = visible.len() - 1;
-        let next = match current {
-            Some(index) => index.saturating_add_signed(delta).min(last),
-            None if delta == isize::MAX || delta < 0 && delta != isize::MIN => last,
-            None => 0,
-        };
+        let next = to(current, visible.len()).min(visible.len() - 1);
         self.security.cursor = Some(visible[next]);
-        self.security
-            .list_scroll
-            .scroll_to_item(next, gpui::ScrollStrategy::Center);
+        self.reveal_vault_row(self.security.cursor, &visible, cx);
         cx.notify();
         true
     }
@@ -2428,7 +2450,7 @@ impl ShelluneView {
         let Some(record) = target else {
             return false;
         };
-        self.reveal_vault_row(Some(record), &visible);
+        self.reveal_vault_row(Some(record), &visible, cx);
         self.security_pick(record, cx);
         true
     }
@@ -2476,14 +2498,27 @@ impl ShelluneView {
                     .bounds()
                     .size
                     .height;
-                let page = (height / self.vault_row_height()).floor().max(1.0) as isize;
-                let step = match key {
-                    "home" => isize::MIN,
-                    "end" => isize::MAX,
-                    "pageup" => -page,
-                    _ => page,
-                };
-                self.security_step_cursor(step, cx)
+                let line = super::home::entry_line_height(self.vault_row_height(), self.metrics());
+                let columns = self.vault_columns(cx);
+                let lines = (height / line).floor().max(1.0) as usize;
+                self.security_move_cursor(cx, |place, count| {
+                    let place = place.unwrap_or(0);
+                    let mut next = place;
+                    match key {
+                        "home" => return 0,
+                        "end" => return count - 1,
+                        _ => {}
+                    }
+                    let step = if key == "pageup" {
+                        EntryStep::Up
+                    } else {
+                        EntryStep::Down
+                    };
+                    for _ in 0..lines {
+                        next = step.from(next, count, columns).unwrap_or(next);
+                    }
+                    next
+                })
             }
             "tab" if list_focused => self.focus_vault_stops(window, cx),
             "down" => {
@@ -2491,9 +2526,11 @@ impl ShelluneView {
                     self.settings_nav.clear_nav_focus();
                     window.focus(&self.security.list_focus);
                 }
-                self.security_step_cursor(1, cx) || list_focused
+                self.security_step_entry(EntryStep::Down, cx) || list_focused
             }
-            "up" if !search_focused => self.security_step_cursor(-1, cx) || list_focused,
+            "up" if !search_focused => self.security_step_entry(EntryStep::Up, cx) || list_focused,
+            "left" if list_focused => self.security_step_entry(EntryStep::Left, cx),
+            "right" if list_focused => self.security_step_entry(EntryStep::Right, cx),
             "enter" => {
                 let activated = self.security_activate_cursor(cx);
                 if activated && search_focused {

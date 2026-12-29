@@ -1,7 +1,82 @@
 //! Stable header and actions while record facts and bindings scroll.
 use super::*;
+use gpui::FocusHandle;
+
+/// The places of the card the keyboard is found by.
+pub(super) struct DetailFocus {
+    /// The whole card. It names a place in the focus tree and never holds the keyboard.
+    pub(super) card: FocusHandle,
+    /// The part of the card that scrolls, in the same way.
+    scrolled: FocusHandle,
+    /// The first button, which closes the card.
+    close: FocusHandle,
+    /// The way out of the question about one connection.
+    keep: FocusHandle,
+}
+
+impl DetailFocus {
+    pub(super) fn new(cx: &App) -> Self {
+        Self {
+            card: cx.focus_handle(),
+            scrolled: cx.focus_handle(),
+            close: cx.focus_handle(),
+            keep: cx.focus_handle(),
+        }
+    }
+}
+
+/// Names `element` as `handle` in the focus tree. `track_focus` would also give it the
+/// keyboard when it is pressed.
+fn named(element: Div, handle: &FocusHandle) -> Div {
+    let handle = handle.clone();
+    element.on_children_prepainted(move |_, window, cx| window.set_focus_handle(&handle, cx))
+}
 
 impl ShelluneView {
+    /// Whether the card of the open record is on the page.
+    pub(super) fn vault_detail_drawn(&self, cx: &App) -> bool {
+        !self.vault_locked()
+            && self
+                .security
+                .detail
+                .is_some_and(|record| self.security_visible_records(cx).contains(&record))
+    }
+
+    /// Gives the keyboard to the card: to the question it asks, or to its first button.
+    pub(super) fn focus_vault_detail(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let stops = &self.security.detail_focus;
+        window.focus(if self.security.pending_unbind.is_some() {
+            &stops.keep
+        } else {
+            &stops.close
+        });
+        cx.notify();
+    }
+
+    /// Scrolls the card so that the button the keyboard went to is in view.
+    pub(super) fn reveal_vault_detail_focus(&self, window: &Window, cx: &App) {
+        if !self
+            .security
+            .detail_focus
+            .scrolled
+            .contains_focused(window, cx)
+        {
+            return;
+        }
+        let Some(button) = window.focused_bounds(cx) else {
+            return;
+        };
+        let scroll = &self.security.detail_scroll;
+        let (clip, room) = (scroll.bounds(), self.metrics().space(spacing::TIGHT));
+        let by = if button.top() < clip.top() + room {
+            clip.top() + room - button.top()
+        } else {
+            (clip.bottom() - room - button.bottom()).min(px(0.0))
+        };
+        let offset = scroll.offset();
+        scroll.set_offset(gpui::point(offset.x, (offset.y + by).min(px(0.0))));
+    }
+
     pub(super) fn security_detail(
         &self,
         record: SecurityRecord,
@@ -175,7 +250,7 @@ impl ShelluneView {
                     ),
             )
             .child(
-                self.row_icon_button(
+                components::tab_button(self.row_icon_button(
                     "security.detail.close".into(),
                     Icon::Close,
                     strings.close,
@@ -184,7 +259,8 @@ impl ShelluneView {
                     |view, cx| {
                         view.security_close_detail(cx);
                     },
-                )
+                ))
+                .track_focus(&self.security.detail_focus.close)
                 .mr(-components::icon_button_inset(metrics)),
             );
         let references = self.security_references(&referencing, record, cx);
@@ -193,12 +269,12 @@ impl ShelluneView {
             .relative()
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_initial()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
             .child(
-                div()
+                named(div(), &self.security.detail_focus.scrolled)
                     .id("security.detail.scroll")
                     .track_scroll(&scroll)
                     .debug_selector(|| "security.detail.scroll".to_owned())
@@ -206,7 +282,8 @@ impl ShelluneView {
                     .flex_col()
                     .min_w_0()
                     .min_h_0()
-                    .size_full()
+                    .w_full()
+                    .flex_initial()
                     .overflow_y_scroll()
                     .overflow_x_hidden()
                     .child(body)
@@ -217,17 +294,13 @@ impl ShelluneView {
                 scroll,
             ));
         Some(
-            div()
-                .flex()
-                .flex_col()
+            named(components::card(metrics), &self.security.detail_focus.card)
+                .gap(px(0.0))
+                .p(px(0.0))
                 .w_full()
-                .min_w_0()
-                .h_full()
+                // As tall as what it says, up to the room there is; then its middle scrolls.
+                .flex_initial()
                 .min_h_0()
-                .overflow_hidden()
-                // One line parts it from the list; it is not a card on the page.
-                .border_l_1()
-                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .debug_selector(|| "security.detail".to_owned())
                 .child(header)
                 .child(content)
@@ -262,7 +335,7 @@ impl ShelluneView {
             );
         if expandable {
             let expanded = self.security.public_expanded;
-            heading = heading.child(self.text_button(
+            heading = heading.child(components::tab_button(self.text_button(
                 "security.detail.expand".into(),
                 if expanded {
                     strings.collapse
@@ -275,7 +348,7 @@ impl ShelluneView {
                     view.security.public_expanded = !view.security.public_expanded;
                     cx.notify();
                 },
-            ));
+            )));
         }
         let mut line = div()
             .min_w_0()
@@ -295,7 +368,7 @@ impl ShelluneView {
         if let Some((button, tip)) = copy_control {
             let text = value.to_owned();
             heading = heading.child(
-                self.row_icon_button(
+                components::tab_button(self.row_icon_button(
                     button.into(),
                     Icon::Copy,
                     tip,
@@ -304,7 +377,7 @@ impl ShelluneView {
                     move |view, cx| {
                         view.copy_text(text.clone(), cx);
                     },
-                )
+                ))
                 .mr(-components::icon_button_inset(metrics)),
             );
             line = components::copy_on_click(line, value);
@@ -344,12 +417,14 @@ impl ShelluneView {
         if secret.is_some() {
             heading = heading
                 .child(
-                    components::compact_button(
-                        if shown { strings.hide } else { strings.show },
-                        Variant::Ghost,
-                        metrics,
+                    components::tab_button(
+                        components::compact_button(
+                            if shown { strings.hide } else { strings.show },
+                            Variant::Ghost,
+                            metrics,
+                        )
+                        .id("security.detail.reveal"),
                     )
-                    .id("security.detail.reveal")
                     .debug_selector(|| "security.detail.reveal".to_owned())
                     .tooltip(components::tooltip(copy::fill(
                         strings.reveal_hides_after,
@@ -364,14 +439,14 @@ impl ShelluneView {
                         }
                     })),
                 )
-                .child(self.row_icon_button(
+                .child(components::tab_button(self.row_icon_button(
                     "security.detail.copy.password".into(),
                     Icon::Copy,
                     strings.copy_password,
                     false,
                     cx,
                     move |view, cx| view.security_copy_password(id, cx),
-                ));
+                )));
         }
         let value = match (secret, shown) {
             (Some(text), true) => text.expose().to_owned(),
@@ -471,17 +546,20 @@ impl ShelluneView {
                 );
             if pending {
                 row = row
-                    .child(self.text_button(
-                        "security.unbind.cancel".into(),
-                        strings.cancel,
-                        Variant::Soft,
-                        cx,
-                        |view, cx| {
-                            view.security.pending_unbind = None;
-                            cx.notify();
-                        },
-                    ))
-                    .child(self.text_button(
+                    .child(
+                        components::tab_button(self.text_button(
+                            "security.unbind.cancel".into(),
+                            strings.cancel,
+                            Variant::Soft,
+                            cx,
+                            |view, cx| {
+                                view.security.pending_unbind = None;
+                                cx.notify();
+                            },
+                        ))
+                        .track_focus(&self.security.detail_focus.keep),
+                    )
+                    .child(components::tab_button(self.text_button(
                         "security.unbind.confirm".into(),
                         strings.confirm_unbind,
                         Variant::Danger,
@@ -492,11 +570,11 @@ impl ShelluneView {
                                 cx.notify();
                             }
                         },
-                    ));
+                    )));
             } else {
                 row = row
                     .child(
-                        self.text_button(
+                        components::tab_button(self.text_button(
                             format!("security.detail.edit-host.{i}").into(),
                             strings.edit,
                             Variant::Ghost,
@@ -506,12 +584,12 @@ impl ShelluneView {
                                     view.edit_saved_connection(id, cx);
                                 }
                             },
-                        )
+                        ))
                         .when(busy, |el| el.opacity(0.45)),
                     )
                     .when(usage.sign_in, |el| {
                         el.child(
-                            self.text_button(
+                            components::tab_button(self.text_button(
                                 format!("security.detail.unbind.{i}").into(),
                                 strings.unbind,
                                 Variant::Ghost,
@@ -523,7 +601,7 @@ impl ShelluneView {
                                         cx.notify();
                                     }
                                 },
-                            )
+                            ))
                             .mr(-components::button_inset(
                                 components::ButtonSize::Compact,
                                 metrics,
@@ -595,9 +673,11 @@ impl ShelluneView {
             row = row.child(if busy || disabled_reason.is_some() {
                 button
             } else {
-                button.on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.security_start(action, cx);
-                }))
+                components::tab_button(button).on_click(cx.listener(
+                    move |this, _event, _window, cx| {
+                        this.security_start(action, cx);
+                    },
+                ))
             });
         }
         row

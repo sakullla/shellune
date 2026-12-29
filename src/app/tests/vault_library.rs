@@ -224,7 +224,15 @@ async fn the_vault_is_filtered_and_its_rows_commanded_from_the_keyboard(cx: &mut
     click(cx, "security.search");
     press_key(cx, "tab");
     assert!(cx.debug_bounds("security.key.actions.0.shown").is_some());
-    press_key(cx, "down");
+    let (key, password) = (
+        bounds_of(cx, "security.key.0"),
+        bounds_of(cx, "security.credential.0"),
+    );
+    assert!(
+        key.top() == password.top() && key.right() < password.left(),
+        "records stand side by side as hosts do"
+    );
+    press_key(cx, "right");
     assert!(cx.debug_bounds("security.key.actions.0.hidden").is_some());
     assert!(
         cx.debug_bounds("security.credential.actions.0.shown")
@@ -278,7 +286,7 @@ async fn the_vault_is_filtered_and_its_rows_commanded_from_the_keyboard(cx: &mut
     press_key(cx, "shift-tab");
     assert!(cx.update(|window, app| view.read(app).security_list_focused(window)));
     press_key(cx, "tab");
-    press_key(cx, "down");
+    press_key(cx, "right");
     assert!(cx.update(|window, app| view.read(app).security_list_focused(window)));
     assert!(
         cx.debug_bounds("security.credential.actions.0.shown")
@@ -450,9 +458,72 @@ async fn a_vault_rows_menu_does_everything_the_row_hides_and_keeps_its_keys(
     assert!(cx.debug_bounds("security.filter.all").is_some());
     press_key(cx, "escape");
     security(cx);
+    the_open_records_card_is_walked_from_the_keyboard(cx, &view);
 
     the_settings_search_leads_to_the_vault(cx, &view);
     the_vault_keeps_the_keyboard_when_the_control_that_had_it_goes(cx, &view, &dir, &secrets);
+}
+
+/// The card of the open record stands beside a list of one column, and Tab reaches each of
+/// its buttons after the list and the filter.
+fn the_open_records_card_is_walked_from_the_keyboard(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) {
+    let card = bounds_of(cx, "security.detail");
+    let (key, password) = (
+        bounds_of(cx, "security.key.0"),
+        bounds_of(cx, "security.credential.0"),
+    );
+    assert_eq!(key.left(), password.left(), "one column beside the card");
+    assert!(password.right() < card.left());
+
+    cx.update(|window, app| {
+        view.update(app, |view, _| view.security_focus_list_handle(window));
+    });
+    // The row's menu, the filter, then the card: close, copy the user name.
+    cx.simulate_keystrokes("tab tab tab tab");
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    tap(cx, "enter");
+    assert_eq!(copied(cx).as_deref(), Some("deploy"));
+    // Show the password; what is shown hides on the same button.
+    press_key(cx, "tab");
+    tap(cx, "enter");
+    assert!(cx.update(|_, app| view.read(app).security_password_shown_for_test()));
+    tap(cx, "enter");
+    assert!(!cx.update(|_, app| view.read(app).security_password_shown_for_test()));
+    // Copy it, edit, duplicate, delete.
+    cx.simulate_keystrokes("tab tab");
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("security.dialog.secret").is_some());
+    click(cx, "security.dialog.cancel");
+    // From the search on backwards nothing is skipped, and after the last comes the search.
+    cx.update(|window, app| {
+        view.update(app, |view, _| view.security_focus_list_handle(window));
+    });
+    cx.simulate_keystrokes("tab tab tab");
+    press_key(cx, "shift-tab");
+    tap(cx, "enter");
+    assert!(
+        cx.debug_bounds("security.filter.all").is_some(),
+        "before the card comes the filter"
+    );
+    press_key(cx, "escape");
+    // The filter has the keyboard again; the seven buttons of the card follow it.
+    for _ in 0..8 {
+        press_key(cx, "tab");
+    }
+    let search = cx.update(|_, app| view.read(app).security_search_focus(app));
+    assert!(cx.update(|window, _| search.is_focused(window)));
+
+    // Closing it from its own button leaves the keyboard with the list.
+    cx.update(|window, app| {
+        view.update(app, |view, _| view.security_focus_list_handle(window));
+    });
+    cx.simulate_keystrokes("tab tab tab");
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("security.detail").is_none());
+    assert!(cx.update(|window, app| view.read(app).security_list_focused(window)));
 }
 
 /// The settings draw no vault, and their search still finds it: Enter opens its page with

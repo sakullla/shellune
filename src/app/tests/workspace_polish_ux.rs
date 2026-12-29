@@ -187,10 +187,9 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
             assert_within_width(sidebar, viewport, &format!("{tag} home.sidebar"));
             let search = bounds_of(cx, "hosts.toolbar");
             let title = bounds_of(cx, "header.title");
-            let widest = crate::app::components::PAGE_CONTENT_MAX_WIDTH + 2.0 * 24.0 * 1.25;
             assert!(
-                search.size.width <= px(widest) && search.left() <= title.left(),
-                "{tag}: the list starts under the title and can be read across ({search:?})"
+                search.left() <= title.left() && search.right() >= viewport.width - px(2.0),
+                "{tag}: the search starts at the title and takes the page ({search:?})"
             );
 
             // Settings Appearance at every viewport.

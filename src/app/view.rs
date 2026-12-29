@@ -855,9 +855,6 @@ const SIDE_PANEL_DIVIDER_HIT_WIDTH: f32 = RightDockState::DIVIDER_WIDTH;
 /// Duration transient "Copied" micro-feedback stays visible on copy controls (R1).
 const COPY_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_millis(1500);
 
-/// Vertical offset below the header when opening a row's context menu via keyboard.
-const KEYBOARD_HOST_MENU_TOP: f32 = 140.0;
-
 /// The widest one breadcrumb of a long path is drawn.
 ///
 /// A folder name is data, not a label: it can be longer than the column. Bounding one
@@ -6421,12 +6418,23 @@ impl ShelluneView {
         }
     }
 
-    /// Moves the host-list keyboard cursor up (`-1`) or down (`+1`) and scrolls to it.
+    /// Moves the host-list keyboard cursor by a line or by a record and scrolls to it.
     ///
-    /// While the search reads as an address, the "connect to …" row is row 0 and is
-    /// what "no cursor" means: Up from the first saved row goes back to it, so Enter
-    /// dials the typed address again without retyping (ADR-3).
-    pub(super) fn step_hosts_cursor(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+    /// The records are read from left to right and then down. Up and Down keep the column;
+    /// where the next line is too short for it, the cursor takes its last record.
+    ///
+    /// While the search reads as an address, the "connect to …" row has a line of its own
+    /// on top and is what "no cursor" means: Up from the first line of saved records goes
+    /// back to it, so Enter dials the typed address again without retyping (ADR-3).
+    ///
+    /// `typing` is whether the search has the keyboard. Left and Right move its caret then,
+    /// so Up and Down go on by one record where there is no further line.
+    fn step_hosts_cursor(
+        &mut self,
+        step: home::EntryStep,
+        typing: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let rows = self.connectable_host_rows();
         if rows.is_empty() {
             return false;
@@ -6434,29 +6442,36 @@ impl ShelluneView {
         let current = self
             .hosts_cursor
             .and_then(|current| rows.iter().position(|(_, id)| *id == current));
+        let columns = self.hosts_columns();
         // A non-empty list always draws the direct row when there is an address.
         let direct = self.home_direct_target().is_some();
-        let target_pos = if direct {
-            let here = current.map_or(0, |pos| pos as isize + 1);
-            let next = (here + delta).clamp(0, rows.len() as isize) as usize;
-            if next == 0 {
-                self.hosts_cursor = None;
-                self.hosts_scroll
-                    .scroll_to_item(0, gpui::ScrollStrategy::Top);
-                cx.notify();
-                return true;
+        let next_from = |pos| {
+            step.from(pos, rows.len(), columns).or_else(|| {
+                let on = typing && !(direct && step.is_back());
+                on.then(|| step.by_one().from(pos, rows.len(), columns))
+                    .flatten()
+            })
+        };
+        let target_pos = match current {
+            Some(pos) => match next_from(pos) {
+                Some(next) => next,
+                None if direct && step.is_back() => {
+                    self.hosts_cursor = None;
+                    self.hosts_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    cx.notify();
+                    return true;
+                }
+                None => pos,
+            },
+            None if direct && step.is_back() => return true,
+            // The search's first match already carries Enter, so the first step moves on
+            // from it rather than choosing the record that is already marked.
+            None if !direct && !step.is_back() && self.first_searched_host().is_some() => {
+                next_from(0).unwrap_or(0)
             }
-            next - 1
-        } else {
-            // The search's first match already carries Enter, so the first Down moves
-            // on from it rather than choosing the row that is already marked.
-            let marked_first = current.is_none() && self.first_searched_host().is_some();
-            match current {
-                Some(pos) => (pos as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
-                None if delta >= 0 && marked_first => 1.min(rows.len() - 1),
-                None if delta >= 0 => 0,
-                None => rows.len() - 1,
-            }
+            None if step.is_back() => rows.len() - 1,
+            None => 0,
         };
         let (row_index, target_id) = rows[target_pos];
         self.hosts_cursor = Some(target_id);
@@ -6658,13 +6673,10 @@ impl ShelluneView {
                 return true;
             }
             return match event.keystroke.key.as_str() {
-                "down" if page_focused => {
+                key if page_focused && home::EntryStep::of_key(key).is_some() => {
                     self.security_focus_list_handle(window);
-                    self.security_step_cursor(1, cx)
-                }
-                "up" if page_focused => {
-                    self.security_focus_list_handle(window);
-                    self.security_step_cursor(-1, cx)
+                    home::EntryStep::of_key(key)
+                        .is_some_and(|step| self.security_step_entry(step, cx))
                 }
                 "/" if page_focused || vault_list_focused => {
                     self.focus_hosts_search(window, cx);
@@ -6727,14 +6739,7 @@ impl ShelluneView {
             if event.keystroke.key.eq_ignore_ascii_case("f10")
                 && let Some(id) = self.active_hosts_cursor()
             {
-                let metrics = self.metrics();
-                let pos = gpui::point(
-                    (self.viewport_width
-                        - metrics.scale(overlays::HOST_MENU_WIDTH + spacing::WIDE))
-                    .max(metrics.space(spacing::WIDE)),
-                    metrics.header_height() + metrics.scale(KEYBOARD_HOST_MENU_TOP),
-                );
-                self.open_host_menu_at(id, pos, window, cx);
+                self.open_host_menu_at(id, self.host_menu_position(id), window, cx);
                 return true;
             }
             if page_focused
@@ -6750,8 +6755,10 @@ impl ShelluneView {
             return false;
         }
         match event.keystroke.key.to_ascii_lowercase().as_str() {
-            "down" => self.step_hosts_cursor(1, cx),
-            "up" => self.step_hosts_cursor(-1, cx),
+            "down" => self.step_hosts_cursor(home::EntryStep::Down, !page_focused, cx),
+            "up" => self.step_hosts_cursor(home::EntryStep::Up, !page_focused, cx),
+            "right" if page_focused => self.step_hosts_cursor(home::EntryStep::Right, false, cx),
+            "left" if page_focused => self.step_hosts_cursor(home::EntryStep::Left, false, cx),
             // "/" types itself into the search; from the page it goes there first.
             "/" if page_focused => {
                 self.focus_hosts_search(window, cx);
@@ -6812,14 +6819,7 @@ impl ShelluneView {
             }
             "contextmenu" | "apps" | "menu" => {
                 if let Some(id) = self.active_hosts_cursor() {
-                    let metrics = self.metrics();
-                    let pos = gpui::point(
-                        (self.viewport_width
-                            - metrics.scale(overlays::HOST_MENU_WIDTH + spacing::WIDE))
-                        .max(metrics.space(spacing::WIDE)),
-                        metrics.header_height() + metrics.scale(KEYBOARD_HOST_MENU_TOP),
-                    );
-                    self.open_host_menu_at(id, pos, window, cx);
+                    self.open_host_menu_at(id, self.host_menu_position(id), window, cx);
                     true
                 } else {
                     false

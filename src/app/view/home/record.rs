@@ -7,12 +7,15 @@ const ROW_LINE_HEIGHT: f32 = 1.3;
 /// The most of a row's second line that the group or tag a search found may take.
 const FOUND_BY_SHARE: f32 = 0.6;
 
+/// The most of a row's first line that its warnings may take beside the name.
+const WARNING_SHARE: f32 = 0.75;
+
 /// The two lines of a row: the name and the address with what is said beside each, both
 /// ending in an ellipsis where the row is too narrow.
 fn row_text(
     title: SharedString,
     subtitle: SharedString,
-    beside_title: Option<AnyElement>,
+    beside_title: Vec<AnyElement>,
     beside_subtitle: Option<Stateful<Div>>,
     query: &str,
     metrics: Metrics,
@@ -89,64 +92,25 @@ fn found_by_mark(
     )
 }
 
-/// The quiet facts at a row's right end: when it was last reached and the state dot.
-///
-/// The time stands in a column of a fixed width, and a row without one leaves it empty
-/// rather than letting the rest slide (ADR-3). In a window too narrow for it the column
-/// is left out of every row alike.
-///
-/// The dot is drawn only while this window holds a running session to the record: a
-/// record that was only saved has no state to show, and an "offline" it never had would
-/// be a guess (R2). Its place is kept either way, so the columns line up.
-#[allow(clippy::too_many_arguments)]
-fn row_meta(
-    number: usize,
+/// The mark beside the name of a record this window holds a running session to. A record
+/// that was only saved has no state to show, and an "offline" it never had would be a
+/// guess (R2).
+fn open_mark(
+    host: &SnapshotRow,
     prefix: &'static str,
-    show_time: bool,
-    last: Option<(SharedString, SharedString)>,
-    open: bool,
     metrics: Metrics,
     ux: &'static UxStrings,
-) -> Div {
-    let dot = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(metrics.small_icon_size());
-    let time_column = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_end()
-        .w(metrics.scale(ROW_TIME_WIDTH))
-        .min_w_0()
-        .children(last.map(|(last, exact)| {
-            div()
-                .id(SharedString::from(format!("{prefix}.last.{number}")))
-                .debug_selector(move || format!("{prefix}.last.{number}"))
-                .min_w_0()
-                .truncate()
-                .text_size(metrics.caption_size())
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .tooltip(components::tooltip(exact))
-                .child(components::line_text(last))
-        }));
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(metrics.space(spacing::TIGHT))
-        .when(show_time, |meta| meta.child(time_column))
-        .child(if open {
-            dot.id(SharedString::from(format!("{prefix}.state.{number}")))
-                .debug_selector(move || format!("{prefix}.state.{number}"))
-                .tooltip(components::tooltip(ux.hosts_status_connected))
-                .child(components::status_dot(Tone::Positive, metrics))
-                .into_any_element()
-        } else {
-            dot.into_any_element()
-        })
+) -> Option<AnyElement> {
+    let number = host.number;
+    host.open.then(|| {
+        div()
+            .id(SharedString::from(format!("{prefix}.state.{number}")))
+            .debug_selector(move || format!("{prefix}.state.{number}"))
+            .flex_none()
+            .tooltip(components::tooltip(ux.hosts_status_connected))
+            .child(components::status_dot(Tone::Positive, metrics))
+            .into_any_element()
+    })
 }
 
 /// A row's commands, in the order Tab walks them.
@@ -218,14 +182,15 @@ fn row_command(
         })
 }
 
-/// A row's commands under the one rule for hiding them. A favourite's star is a state as
-/// well as a command, so it stays in view, in the place the hidden star would take.
+/// The end of a row: when the record was last reached with the star of a favourite and, in
+/// the same place while the row has the pointer or the keyboard, its commands. The row's
+/// tooltip keeps the time. The end has one width in every row, so nothing else moves.
 ///
 /// While records are being picked the row offers its checkbox alone, and only the
-/// keyboard's row keeps its commands; the others keep their place empty.
+/// keyboard's row keeps its commands.
 ///
 /// A press in the gap between two of them is spent here rather than opening the host.
-fn row_actions(
+fn row_end(
     host: &SnapshotRow,
     prefix: &'static str,
     weak: &WeakEntity<ShelluneView>,
@@ -233,60 +198,80 @@ fn row_actions(
 ) -> Stateful<Div> {
     let number = host.number;
     let gap = metrics.space(spacing::HALF);
-    let command = |action| row_command(host, action, prefix, weak, metrics);
-    let hidden = if host.favorite { 2 } else { 3 };
-    if host.selecting && !host.cursor && !host.menu_open {
-        #[allow(clippy::cast_precision_loss)]
-        let room = metrics.hit_target() * hidden as f32 + gap * (hidden - 1) as f32;
-        return div()
-            .id(SharedString::from(format!("{prefix}.commands.{number}")))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(gap)
-            .when(host.favorite, |row| {
-                row.child(
-                    favorite_star(true, metrics)
-                        .size(metrics.hit_target())
-                        .debug_selector(move || format!("{prefix}.favorite.{number}")),
-                )
-            })
-            .child(div().flex_none().w(room));
-    }
-    let quiet = div()
+    let hit = metrics.hit_target();
+    let width = (hit * 3.0 + gap * 2.0).max(
+        metrics.scale(ROW_TIME_WIDTH) + metrics.space(spacing::NARROW) + metrics.small_icon_size(),
+    );
+    let attention = components::Attention {
+        selected: false,
+        cursor: host.cursor || host.enter,
+        menu_open: host.menu_open,
+    };
+    let offered = !host.selecting || host.cursor || host.menu_open;
+    let facts = div()
+        .absolute()
+        .inset_0()
         .flex()
         .items_center()
-        .gap(gap)
-        .when(!host.favorite, |quiet| {
-            quiet.child(command(RowAction::Favorite))
+        .justify_end()
+        .gap(metrics.space(spacing::NARROW))
+        .when(offered && attention.holds(), |facts| facts.opacity(0.0))
+        .when(offered && !attention.holds(), |facts| {
+            facts.group_hover(components::ROW_GROUP, |style| style.opacity(0.0))
         })
-        .child(command(RowAction::Edit))
-        .child(command(RowAction::More));
-    div()
+        .children(host.last.clone().map(|last| {
+            div()
+                .debug_selector(move || format!("{prefix}.last.{number}"))
+                .min_w_0()
+                .truncate()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(components::line_text(last))
+        }))
+        .when(host.favorite, |facts| {
+            facts.child(
+                div()
+                    .debug_selector(move || format!("{prefix}.starred.{number}"))
+                    .flex_none()
+                    .child(star_icon(true, metrics)),
+            )
+        });
+    let end = div()
         .id(SharedString::from(format!("{prefix}.commands.{number}")))
+        .relative()
         .flex()
         .flex_none()
         .items_center()
+        .justify_end()
+        .w(width)
+        .h(hit)
+        .child(facts);
+    if !offered {
+        return end;
+    }
+    let command = |action| row_command(host, action, prefix, weak, metrics);
+    let commands = div()
+        .flex()
+        .items_center()
         .gap(gap)
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .when(host.favorite, |row| row.child(command(RowAction::Favorite)))
+        .child(command(RowAction::Favorite))
+        .child(command(RowAction::Edit))
+        .child(command(RowAction::More));
+    end.on_click(|_, _, cx| cx.stop_propagation())
         .child(components::RevealedActions::new(
             format!("{prefix}.actions.{number}"),
             components::ROW_GROUP,
-            components::Attention {
-                selected: false,
-                cursor: host.cursor || host.enter,
-                menu_open: host.menu_open,
-            },
-            quiet,
+            attention,
+            commands,
         ))
 }
 
-/// What pointing at a row says: who it is in full, whether it will ask for a password,
-/// and what a press does.
+/// What pointing at a row says: who it is in full, when it was reached, whether it will ask
+/// for a password, and what a press does.
 fn row_tooltip(host: &SnapshotRow) -> String {
     let labels = copy::redesign_ux::redesign_ux_for(copy::Locale::current());
     let mut lines = vec![host.name.to_string(), host.target.to_string()];
+    lines.extend(host.last_exact.as_ref().map(ToString::to_string));
     if host.ask_on_connect {
         lines.push(labels.host_ask_when_connecting.to_owned());
     }
@@ -379,47 +364,47 @@ pub(super) fn saved_record(
         );
     // Beside the name stands only what changes what a press does: the protocol when it is
     // not SSH, and a reference that is broken.
-    let marks = [
-        protocol_mark(host, prefix, query, metrics),
-        authentication_warnings(host, prefix, metrics),
-    ];
-    let beside = marks.iter().any(Option::is_some).then(|| {
-        div()
-            .flex()
-            .items_center()
-            .min_w_0()
-            .gap(metrics.space(spacing::NARROW))
-            .children(marks.into_iter().flatten())
-            .into_any_element()
-    });
-    let last = host
-        .last
-        .clone()
-        .map(|last| (last, host.last_exact.clone().unwrap_or_default()));
-
-    let frame = components::list_row_frame(state, metrics)
-        // A picked row is a soft tint: picked rows sit next to each other, and an outline
-        // on each of them would stack into a grid of borders.
-        .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
-        .h(row_height)
-        .id(SharedString::from(format!("host-record-{id}")))
-        .debug_selector(move || format!("{row_selector}.{number}"))
-        // A press opens the record or, while picking, picks it; a right press offers
-        // every action on it.
-        .on_click(move |event, window, cx| {
-            if let gpui::ClickEvent::Mouse(click) = event {
-                let _ = open_row.update(cx, |view, cx| {
-                    view.press_home_record(id, click, window, cx);
-                });
-            }
-        })
-        .on_mouse_down(
-            gpui::MouseButton::Right,
-            move |event: &gpui::MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
-            },
-        );
+    let beside = [
+        open_mark(host, prefix, metrics, ux),
+        protocol_mark(host, prefix, query, metrics).map(IntoElement::into_any_element),
+        authentication_warnings(host, prefix, metrics).map(IntoElement::into_any_element),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    // A picked row is a soft tint, also under the pointer: picked rows sit next to each
+    // other, and an outline on each of them would stack into a grid of borders.
+    let frame = if selected && state == ControlState::Resting {
+        components::entry_card(ControlState::Hovered, metrics)
+            .border_color(theme::swatch(palette::BORDER))
+    } else {
+        components::entry_card(state, metrics)
+    }
+    .when(selected, |row| {
+        row.bg(theme::swatch_over(palette::ACCENT_TINT, palette::CARD))
+    })
+    .group(components::ROW_GROUP)
+    .cursor_pointer()
+    .w_full()
+    .h(row_height)
+    .id(SharedString::from(format!("host-record-{id}")))
+    .debug_selector(move || format!("{row_selector}.{number}"))
+    // A press opens the record or, while picking, picks it; a right press offers
+    // every action on it.
+    .on_click(move |event, window, cx| {
+        if let gpui::ClickEvent::Mouse(click) = event {
+            let _ = open_row.update(cx, |view, cx| {
+                view.press_home_record(id, click, window, cx);
+            });
+        }
+    })
+    .on_mouse_down(
+        gpui::MouseButton::Right,
+        move |event: &gpui::MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            let _ = menu_row.update(cx, |view, cx| view.open_host_menu(id, event, window, cx));
+        },
+    );
     let text = row_text(
         host.name.clone(),
         host.target.clone(),
@@ -431,7 +416,7 @@ pub(super) fn saved_record(
     let hint = host
         .enter
         .then(|| enter_keycap(format!("{prefix}.enter.{number}"), metrics, ux));
-    let actions = row_actions(host, prefix, weak, metrics);
+    let end = row_end(host, prefix, weak, metrics);
     frame
         .child(leading)
         .child(
@@ -440,16 +425,7 @@ pub(super) fn saved_record(
                 .tooltip(components::tooltip(row_tooltip(host))),
         )
         .children(hint)
-        .child(row_meta(
-            number,
-            prefix,
-            host.show_time,
-            last,
-            host.open,
-            metrics,
-            ux,
-        ))
-        .child(actions)
+        .child(end)
 }
 
 /// The protocol of a record that is not SSH. SSH is what a saved host is unless it says
@@ -483,9 +459,11 @@ fn authentication_warnings(
     if record.key_missing.is_none() && record.vault_missing.is_none() {
         return None;
     }
+    // The name gives way first: a broken reference is what changes a press.
     let mut badges = div()
         .flex()
         .flex_none()
+        .max_w(gpui::relative(WARNING_SHARE))
         .items_center()
         .gap(metrics.space(spacing::HALF));
     for (kind, issue) in [
@@ -533,17 +511,21 @@ fn favorite_star(favorite: bool, metrics: Metrics) -> Div {
         .rounded(metrics.radius_small())
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(icons::icon(
-            if favorite {
-                Icon::StarFilled
-            } else {
-                Icon::Star
-            },
-            metrics.small_icon_size(),
-            theme::swatch(if favorite {
-                palette::ACCENT
-            } else {
-                palette::TEXT_SECONDARY
-            }),
-        ))
+        .child(star_icon(favorite, metrics))
+}
+
+fn star_icon(favorite: bool, metrics: Metrics) -> impl IntoElement {
+    icons::icon(
+        if favorite {
+            Icon::StarFilled
+        } else {
+            Icon::Star
+        },
+        metrics.small_icon_size(),
+        theme::swatch(if favorite {
+            palette::ACCENT
+        } else {
+            palette::TEXT_SECONDARY
+        }),
+    )
 }
