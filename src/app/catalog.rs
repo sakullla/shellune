@@ -372,13 +372,6 @@ fn surfaces(metrics: Metrics) -> Div {
             ),
             metrics,
         ))
-        .child(components::plain_section(
-            "catalog.plain",
-            Some(SharedString::from("Plain section")),
-            None,
-            ["Language", "Density"].map(|words| placeholder(words, metrics)),
-            metrics,
-        ))
 }
 
 /// The colour tokens as swatches: the layers, the text and the accent.

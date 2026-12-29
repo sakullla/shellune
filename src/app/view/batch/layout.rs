@@ -80,8 +80,21 @@ impl ShelluneView {
         })
     }
 
-    /// The state of a run in the one line a low window keeps above the scroll.
-    pub(super) fn batch_state_line(&self, state: Div, facts: Vec<Div>) -> Div {
+    /// How many hosts failed, where the command that shows them scrolls away.
+    pub(super) fn batch_failed_mark(&self, failed: usize) -> Option<Div> {
+        (failed > 0).then(|| {
+            components::status_words(
+                self.batch_failed_label(failed),
+                Tone::Danger,
+                self.metrics(),
+            )
+            .debug_selector(|| "batch.run.failed_count".to_owned())
+        })
+    }
+
+    /// The state of a run in the one line a low window keeps above the scroll. The facts
+    /// give way before the state and the hosts that failed do.
+    pub(super) fn batch_state_line(&self, state: Div, failed: Option<Div>, facts: Vec<Div>) -> Div {
         let metrics = self.metrics();
         div()
             .flex()
@@ -91,6 +104,7 @@ impl ShelluneView {
             .min_w_0()
             .gap(metrics.space(spacing::SNUG))
             .child(state)
+            .children(failed)
             .children(facts.into_iter().map(|fact| {
                 fact.min_w_0()
                     .truncate()

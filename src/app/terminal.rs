@@ -13144,11 +13144,13 @@ impl TerminalPane {
         )
     }
 
-    /// How wide the bar under the grid was at its last layout - the pane's own width -
-    /// when it has been laid out.
+    /// How wide the pane was at its last layout, when it has been laid out. The window may
+    /// draw the bar for the pane, so the grid is asked first.
     #[must_use]
-    pub fn bar_width(&self) -> Option<Pixels> {
-        self.bar_room.get().width
+    pub fn pane_width(&self) -> Option<Pixels> {
+        self.viewport
+            .map(|viewport| viewport.size.width)
+            .or(self.bar_room.get().width)
     }
 
     /// Updates the count of trailing controls hidden by the enclosing workbench bottom bar.
@@ -15940,9 +15942,12 @@ impl TerminalPane {
                     .update(cx, |pane, cx| {
                         let measured = pane.viewport.map(|viewport| viewport.size);
                         let changed = pane.apply_viewport(*bounds, cx);
-                        // The open details were laid out in the size measured before.
+                        // The commands and the banner of an ended session were laid out in
+                        // the size measured before.
                         let resized = measured != Some(bounds.size);
-                        (changed && pane.search_open) || (resized && pane.block_details.is_some())
+                        let measures =
+                            pane.core.shows_command_blocks() || !pane.state.accepts_input();
+                        (changed && pane.search_open) || (resized && measures)
                     })
                     .unwrap_or(false)
             {

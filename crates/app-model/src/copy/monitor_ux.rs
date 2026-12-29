@@ -54,7 +54,6 @@ locale_table! {
         reason_engine_missing: "no container engine", "未检测到容器引擎";
         reason_daemon: "engine not running", "容器服务未运行";
         reason_permission: "permission denied", "权限不足";
-        updated_ago: "Updated {age}", "{age}更新";
         never_updated: "Not updated yet", "尚未更新";
         stale_badge: "Stale", "已过期";
         transient_error_title: "Last refresh failed · retrying ({count}/{max})", "最近一次刷新失败 · 正在重试（{count}/{max}）";
@@ -213,8 +212,6 @@ locale_table! {
         engine_label: "Engine", "容器引擎";
         privilege_label: "Run as", "运行权限";
         engine_auto: "Auto", "自动";
-        engine_docker: "Docker", "Docker 引擎";
-        engine_podman: "Podman", "Podman 引擎";
         privilege_user: "Current user", "当前用户";
         privilege_user_short: "User", "用户";
         privilege_sudo: "sudo", "sudo 授权";

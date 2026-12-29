@@ -404,23 +404,8 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
-            .pt(metrics.scale(spacing::TIGHT))
-            .debug_selector(|| "settings.shell_profiles".to_owned())
-            .child(
-                div()
-                    .text_size(metrics.body_size())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .child(strings.shells_title),
-            )
-            .child(
-                div()
-                    .whitespace_normal()
-                    .text_size(metrics.caption_size())
-                    .text_color(theme::swatch(palette::TEXT_MUTED))
-                    .child(strings.shells_hint),
-            );
+            .gap(metrics.space(spacing::SNUG))
+            .debug_selector(|| "settings.shell_profiles".to_owned());
         // The list's buttons are one keyboard stop: the arrows point at Edit, Remove
         // or Add, and Enter or Space presses the one pointed at (R6).
         let pointed = self.pointed_profile_action();
@@ -435,7 +420,6 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.scale(spacing::TIGHT))
             .rounded(px(radius::MEDIUM))
             .debug_selector(|| "settings.shell_profiles.list".to_owned())
             .track_focus(&self.shell_profiles_focus)
@@ -443,9 +427,29 @@ impl ShelluneView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.shell_profiles_key(event, window, cx);
             }));
+        // The button that adds one stands beside the name of the list, as in every other list
+        // of the settings, and gives way to the open form.
+        let add = self.shell_profile.is_none().then(|| {
+            ring(
+                components::compact_button(strings.shells_add, Variant::Ghost, metrics),
+                ProfileAction::Add,
+            )
+            .id("settings.shell_profile.add")
+            .debug_selector(|| "settings.shell_profile.add".to_owned())
+            .on_click(cx.listener(|view, _event, window, cx| {
+                view.shell_profiles_cursor = None;
+                view.open_shell_profile(None, window, cx);
+            }))
+        });
+        let mut rows = vec![self.settings_explained_row(
+            "shell-profiles",
+            strings.shells_title,
+            strings.shells_hint,
+            div().flex().children(add),
+        )];
         let custom = self.workspace.custom_shells();
         if custom.is_empty() {
-            list = list.child(
+            rows.push(
                 div()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
@@ -459,7 +463,7 @@ impl ShelluneView {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            list = list.child(
+            rows.push(
                 div()
                     .flex()
                     .flex_wrap()
@@ -539,6 +543,8 @@ impl ShelluneView {
                     ),
             );
         }
+        list = list.child(self.settings_row_stack(rows));
+        column = column.child(list);
         if let Some(editor) = self.shell_profile.as_ref() {
             let field =
                 |selector: &'static str, label: &'static str, entity: &Entity<TextField>| {
@@ -667,23 +673,7 @@ impl ShelluneView {
                         }),
                     ),
             );
-            column = column.child(list).child(form);
-        } else {
-            list = list.child(
-                div().flex().child(
-                    ring(
-                        components::compact_button(strings.shells_add, Variant::Ghost, metrics),
-                        ProfileAction::Add,
-                    )
-                    .id("settings.shell_profile.add")
-                    .debug_selector(|| "settings.shell_profile.add".to_owned())
-                    .on_click(cx.listener(|view, _event, window, cx| {
-                        view.shell_profiles_cursor = None;
-                        view.open_shell_profile(None, window, cx);
-                    })),
-                ),
-            );
-            column = column.child(list);
+            column = column.child(components::card_divider()).child(form);
         }
         column
     }

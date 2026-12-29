@@ -1685,10 +1685,15 @@ impl Render for TextField {
             .flex_1()
             .min_w_0()
             .when(bare, |field| field.h_full())
-            // One surface for every input: the one `components::search_field` and the
-            // multi-line `TextArea` draw.
+            // One surface for every input: the one the multi-line `TextArea` draws, or
+            // `components::search_field` for a search.
             .when(!bare, |field| {
-                components::field_surface(
+                let surface = if self.leading == Some(Icon::Search) {
+                    components::search_surface
+                } else {
+                    components::field_surface
+                };
+                surface(
                     field
                         .h(metrics.control_height())
                         .pl(components::field_inset(state, metrics.scale(inset))),

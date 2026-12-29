@@ -916,7 +916,6 @@ pub struct Strings {
     pub transfers_close_app_confirm: &'static str,
     /// Label before the host a transfer belongs to.
     pub transfers_host: &'static str,
-    pub transfer_details: &'static str,
     pub transfer_source: &'static str,
     pub transfer_destination: &'static str,
     pub transfer_checkpoint: &'static str,
@@ -1834,7 +1833,6 @@ pub static ENGLISH: Strings = Strings {
     transfers_close_app_cancel: "Keep working",
     transfers_close_app_confirm: "Stop and close",
     transfers_host: "Host",
-    transfer_details: "Transfer details",
     transfer_source: "From",
     transfer_destination: "To",
     transfer_checkpoint: "Confirmed offset",
@@ -2496,7 +2494,6 @@ pub static CHINESE: Strings = Strings {
     transfers_close_app_cancel: "继续工作",
     transfers_close_app_confirm: "停止并关闭",
     transfers_host: "主机",
-    transfer_details: "传输详情",
     transfer_source: "来源",
     transfer_destination: "目标",
     transfer_checkpoint: "已确认的断点位置",
@@ -3652,8 +3649,6 @@ pub struct UxStrings {
     pub batch_run_cancel: &'static str,
     /// Button: retry the hosts that did not succeed
     pub batch_run_retry: &'static str,
-    /// Section label above a host's output
-    pub batch_run_output: &'static str,
     /// What the output pane says before a host printed anything
     pub batch_run_output_empty: &'static str,
     /// Note above a bounded output log, with the number of dropped lines filled in
@@ -4523,7 +4518,6 @@ impl UxStrings {
             self.batch_run_resume,
             self.batch_run_cancel,
             self.batch_run_retry,
-            self.batch_run_output,
             self.batch_run_output_empty,
             self.batch_run_output_dropped,
             self.batch_run_timeline,
@@ -5174,7 +5168,6 @@ included",
     batch_run_resume: "Resume",
     batch_run_cancel: "Cancel run",
     batch_run_retry: "Retry failed hosts",
-    batch_run_output: "Output",
     batch_run_output_empty: "This host has printed nothing yet.",
     batch_run_output_dropped: "{count} earlier lines are not kept on screen",
     batch_run_timeline: "Timeline",
@@ -5820,7 +5813,6 @@ pub static CHINESE_UX: UxStrings = UxStrings {
     batch_run_resume: "继续",
     batch_run_cancel: "取消任务",
     batch_run_retry: "重试失败项",
-    batch_run_output: "输出",
     batch_run_output_empty: "该主机暂无输出。",
     batch_run_output_dropped: "较早的 {count} 行未保留在界面上",
     batch_run_timeline: "时间线",

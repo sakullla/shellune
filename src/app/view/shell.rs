@@ -158,7 +158,7 @@ pub(super) fn platform_header_room(platform: Platform, metrics: theme::Metrics) 
 }
 
 /// Subtle right hairline opacity separating the left global activity rail from the
-/// workspace secondary Chrome sidebar or inset sheet.
+/// workspace secondary Chrome sidebar or the page.
 const RAIL_BORDER_ALPHA: f32 = 0.55;
 
 /// The logical room one notice of the top row takes as an icon: a newer release, a
@@ -3069,7 +3069,7 @@ impl ShelluneView {
 // ---------------------------------------------------------------------------
 
 impl ShelluneView {
-    #[cfg(feature = "ui-capture")]
+    #[cfg(any(test, feature = "ui-capture"))]
     pub(crate) fn capture_edit_command(
         &mut self,
         delete: bool,

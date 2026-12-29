@@ -171,7 +171,7 @@ impl ShelluneView {
             .collect();
         self.settings_group(
             "ext-mcp-clients",
-            super::super::settings::words(locale, "Servers", "已添加的服务"),
+            copy::workbench_ux::workbench_ux_for(locale).settings_ext_mcp_servers,
             None,
             rows,
         )

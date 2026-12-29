@@ -870,6 +870,12 @@ impl ShelluneView {
         self.preview_session_log(0, cx);
     }
 
+    /// Opens the options of the recordings, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_session_log_options(&mut self, cx: &mut Context<Self>) {
+        self.session_log_action(Action::Options, cx);
+    }
+
     fn preview_session_log(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(browser) = self.log_browser.as_mut() else {
             return;

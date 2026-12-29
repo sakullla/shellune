@@ -2761,6 +2761,7 @@ pub(crate) enum ChatOverlay {
     Regenerate,
     Question,
     Command,
+    Danger,
     File,
     Files,
     Sessions,

@@ -13650,7 +13650,11 @@ impl ShelluneView {
                     .iter()
                     .find(|(id, _)| *id == hid)
                     .map(|(_, label)| label.clone())
-                    .unwrap_or_else(|| hid.to_string());
+                    .unwrap_or_else(|| {
+                        copy::notes_for(self.workspace.locale())
+                            .dangling_host
+                            .to_owned()
+                    });
                 hosts.push(
                     div()
                         .flex()

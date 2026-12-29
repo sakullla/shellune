@@ -7692,8 +7692,8 @@ impl ShelluneView {
         Some(preset.build_snippet_with_mode(current_binary_path(), &endpoint, &masked, mode))
     }
 
-    /// One notice on the settings page: the icon of its tone and the words beside it, with
-    /// no box of its own inside the part's card.
+    /// One notice of the settings page, of the server's popover or of an approval: the icon
+    /// of its tone and the words beside it, with no box of its own inside the part's card.
     fn mcp_notice(&self, tone: Tone, text: String, selector: &'static str) -> Div {
         self.settings_tone_line(tone, selector, text, None)
     }
@@ -7836,7 +7836,7 @@ impl ShelluneView {
             .gap(metrics.space(spacing::LOOSE))
             .flex_none()
             .child(self.mcp_titled_part(
-                super::settings::words(locale, "Server", "服务状态"),
+                copy::workbench_ux::workbench_ux_for(locale).settings_mcp_server,
                 None,
                 self.mcp_status_section(running, cx),
             ));
@@ -7860,7 +7860,7 @@ impl ShelluneView {
             );
         }
         card = card.child(self.mcp_titled_part(
-            super::settings::words(locale, "Connect a client", "接入客户端"),
+            copy::workbench_ux::workbench_ux_for(locale).settings_mcp_client,
             None,
             self.mcp_client_section(running, cx),
         ));

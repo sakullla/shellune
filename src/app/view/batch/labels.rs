@@ -58,6 +58,15 @@ impl ShelluneView {
         }
     }
 
+    pub(super) fn batch_failed_label(&self, failed: usize) -> String {
+        let text = if failed == 1 {
+            self.batch_label("{count} host failed", "{count} 台失败")
+        } else {
+            self.batch_label("{count} hosts failed", "{count} 台失败")
+        };
+        copy::fill_count(text, failed)
+    }
+
     pub(super) fn batch_run_progress_label(&self, page: &BatchRunPage) -> String {
         let ux = copy::ux();
         let hosts = if page.is_finished() {

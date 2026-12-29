@@ -660,6 +660,7 @@ fn narrow_note_editors_hold_the_scope_the_tags_and_the_input(
         // Beside a terminal, in each text size, with the panel dragged to its least width.
         ("notes.side_panel", size(px(764.), px(480.))),
         ("notes.side_panel", size(px(880.), px(480.))),
+        ("tool.notes", small),
     ] {
         cx.simulate_resize(window);
         if surface == "notes.side_panel" {
@@ -681,6 +682,11 @@ fn narrow_note_editors_hold_the_scope_the_tags_and_the_input(
                 cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
                 cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
             }
+        } else if surface == "tool.notes" {
+            click(cx, "nav.hosts");
+            cx.update(|_, app| {
+                view.update(app, |view, cx| view.open_notes_dialog_for_test(cx));
+            });
         } else {
             click(cx, "nav.notes");
         }
@@ -725,7 +731,13 @@ fn narrow_note_editors_hold_the_scope_the_tags_and_the_input(
                     assert!(body.top() >= fields.bottom(), "{tag}: {body:?} {fields:?}");
                     for part in ["notes.editor.saved", "notes.editor.save"] {
                         let bounds = bounds_of(cx, part);
-                        assert_inside_bounds(bounds, editor, &format!("{tag}: {part}"));
+                        // The dialog keeps them in its own footer.
+                        let holder = if surface == "tool.notes" {
+                            sheet
+                        } else {
+                            editor
+                        };
+                        assert_inside_bounds(bounds, holder, &format!("{tag}: {part}"));
                         assert!(bounds.top() >= body.bottom(), "{tag}: {part} {bounds:?}");
                     }
                 }

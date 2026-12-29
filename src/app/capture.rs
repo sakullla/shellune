@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 pub mod scenarios;
 
-use scenarios::{SCENARIOS, Scenario, Variant};
+use scenarios::{Scenario, Variant};
 
 // Only the capture runner needs the native window and timer APIs.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -401,7 +401,7 @@ fn matches_pattern(pattern: &str, id: &str) -> bool {
 /// the same list in the same order.
 fn plan(options: &Options) -> Result<Vec<Shot>, String> {
     let mut shots = Vec::new();
-    for scenario in SCENARIOS {
+    for scenario in scenarios::all() {
         let selected = if options.only.is_empty() {
             scenario.preview()
         } else {
@@ -414,6 +414,16 @@ fn plan(options: &Options) -> Result<Vec<Shot>, String> {
             continue;
         }
         for palette in [Variant::dark(), Variant::light()] {
+            // A preset is light or dark, whatever the palette asked for.
+            let fixed = scenarios::preset_of(scenario.id).and_then(|preset| {
+                Some(match preset.fixed_appearance()? {
+                    crate::app::theme::Appearance::Dark => Variant::dark(),
+                    crate::app::theme::Appearance::Light => Variant::light(),
+                })
+            });
+            if fixed.is_some_and(|fixed| fixed.theme != palette.theme) {
+                continue;
+            }
             let mut variant = scenario.variant(palette);
             variant.locale = options.language;
             if options.theme.keeps(variant.theme) && kept_size(options, variant) {
@@ -456,7 +466,7 @@ fn kept_size(options: &Options, variant: Variant) -> bool {
 /// Writes the scenario registry as JSON. This is the `--list` answer, and what the
 /// gallery script prints when a person asks what can be captured.
 fn print_scenarios() {
-    let scenarios: Vec<Value> = SCENARIOS
+    let scenarios: Vec<Value> = scenarios::all()
         .iter()
         .map(|scenario| {
             let shots: Vec<Value> = [scenario.variant(Variant::dark())]

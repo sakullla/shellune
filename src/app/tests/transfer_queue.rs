@@ -568,6 +568,23 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
             assert_inside_bounds(detail, bounds_of(cx, "terminal.blocks"), &case);
             let failed = block == 2;
             let always = ["status", "duration", "rerun", "more", "close", "command"];
+            if ended {
+                // The banner says the session ended and has every command whole.
+                let banner = bounds_of(cx, "terminal.failure");
+                let grid = bounds_of(cx, "terminal.viewport");
+                assert!(
+                    banner.right() <= grid.right() + px(24.0),
+                    "{case}: {banner:?}"
+                );
+                let mut left = bounds_of(cx, "terminal.failure.headline");
+                assert!(left.size.width >= px(84.0), "{case}: {left:?}");
+                for name in ["next", "details", "dismiss"] {
+                    let button = bounds_of(cx, &format!("terminal.failure.{name}"));
+                    assert_inside_bounds(button, banner, &format!("{case}: {name}"));
+                    assert!(left.right() <= button.left(), "{case}: {name} {left:?}");
+                    left = button;
+                }
+            }
             let reason = (ended || !failed).then_some("rerun_reason");
             for name in always.into_iter().chain(reason) {
                 let bounds = part(cx, name).unwrap_or_else(|| panic!("{case}: {name}"));

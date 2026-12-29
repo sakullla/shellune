@@ -9183,6 +9183,11 @@ impl ShelluneView {
             .unwrap_or(0)
     }
 
+    /// Draws the vault as a locked one, for a capture. No store is read or written.
+    pub fn capture_vault_locked(&mut self) {
+        self.security.lock.locked = true;
+    }
+
     /// Turns the device's biometric protection on for a capture of the lock
     /// page, without a vault to lock: the shot shows the switch, the policy
     /// and the idle setting, and no system prompt is ever raised (R3).

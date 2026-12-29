@@ -2557,8 +2557,12 @@ impl ShelluneView {
         let failure = self.batch_failure_line("batch.history", run, self.batch.stored_host());
         if self.batch_is_low() {
             let line = self.batch_overview_line(Some(title), None, Vec::new(), actions);
+            let hosts = run.hosts().iter();
+            let failed = hosts
+                .filter(|host| host.state() == HostState::Failed)
+                .count();
             return (
-                self.batch_state_line(state, facts)
+                self.batch_state_line(state, self.batch_failed_mark(failed), facts)
                     .debug_selector(|| "batch.history.overview".to_owned()),
                 Some(card.child(line).children(failure)),
             );
@@ -3554,7 +3558,7 @@ impl ShelluneView {
                 .flex_none()
                 .gap(metrics.space(spacing::HALF))
                 .debug_selector(|| "batch.run.status".to_owned())
-                .child(self.batch_state_line(state, facts))
+                .child(self.batch_state_line(state, self.batch_failed_mark(failed), facts))
                 .child(bar);
             // Without a name, the words that say why stand beside the commands.
             let (beside, failure, explanation) = match (&name, failure, explanation) {
@@ -4692,7 +4696,7 @@ impl ShelluneView {
 
     /// Writes maintenance steps into the preview and asks to run them, which opens their
     /// review. With `start` the review is confirmed on a scripted transport by the caller.
-    #[cfg(feature = "ui-capture")]
+    #[cfg(any(test, feature = "ui-capture"))]
     pub fn capture_batch_maintenance(
         &mut self,
         steps: &[shellune_core::MaintenanceStep],
@@ -4727,6 +4731,16 @@ impl ShelluneView {
             }
             None => false,
         }
+    }
+
+    /// Queues the task that is running once more, for a capture. It is never started.
+    pub fn capture_batch_queue(&mut self) -> Result<(), String> {
+        let run = self.batch.run().ok_or("no run is on screen")?;
+        let task = run.confirmed().task().clone();
+        self.batch
+            .enqueue_task(task, false)
+            .map(|_| ())
+            .map_err(|refusal| format!("the task was not queued: {refusal:?}"))
     }
 
     /// Leaves the run page with the run still going.

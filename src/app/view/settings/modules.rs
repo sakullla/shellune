@@ -69,7 +69,7 @@ impl ShelluneView {
             tabs = Some(
                 self.settings_group(
                     "monitor-tabs",
-                    words(locale, "Tabs", "显示的标签页"),
+                    copy::workbench_ux::workbench_ux_for(locale).settings_monitor_tabs,
                     None,
                     vec![
                         self.settings_row(
@@ -226,7 +226,12 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::LOOSE))
-            .child(self.settings_group("monitor", words(locale, "Panel", "监控面板"), None, rows))
+            .child(self.settings_group(
+                "monitor",
+                copy::workbench_ux::workbench_ux_for(locale).settings_monitor_panel,
+                None,
+                rows,
+            ))
             .children(tabs)
     }
 }

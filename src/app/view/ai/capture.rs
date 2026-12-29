@@ -352,7 +352,7 @@ impl ShelluneView {
             Slash | Mention | MonitorSamples | Preview | PreviewFile | Loading
         );
         match scene {
-            Command | File | Files | Sessions => {
+            Command | Danger | File | Files | Sessions => {
                 let target = self.active.ok_or("expected a display-only session")?;
                 self.capture_chat_review(scene, target, cx);
             }
@@ -550,7 +550,7 @@ impl ShelluneView {
             Code => self.picker_is_open(PickerKind::AiCodeMore(1, 0)),
             Delete => question == Some(AiHistoryAction::Delete),
             Regenerate => question == Some(AiHistoryAction::Regenerate(1)),
-            Command | File => stream
+            Command | Danger | File => stream
                 .and_then(|s| s.current_approval.as_ref())
                 .is_some_and(|pending| pending.sftp_write_diff.is_some() == (scene == File)),
             Files | Sessions => stream
@@ -622,9 +622,12 @@ impl ShelluneView {
         let after = "keepalive 32;\nkeepalive_timeout 65;\nkeepalive_requests 1000;\n";
         let preview = SftpWritePreview::modified(before.to_owned(), after);
         match scene {
-            ChatOverlay::Command => {
-                let command =
-                    "journalctl --unit gateway --since '15 minutes ago' --no-pager | tail -n 60";
+            ChatOverlay::Command | ChatOverlay::Danger => {
+                let command = if scene == ChatOverlay::Danger {
+                    crate::app::capture::scenarios::DANGEROUS_COMMAND
+                } else {
+                    "journalctl --unit gateway --since '15 minutes ago' --no-pager | tail -n 60"
+                };
                 let operation = ApprovalOperation::ExecuteTerminalCommand {
                     session_id: session_id.to_string(),
                     session_label: self.tab_trusted_title(session_id),

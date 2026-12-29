@@ -184,7 +184,7 @@ impl ShelluneView {
             .w(gpui::relative(0.39))
             .flex_none()
             .border_r_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .border_color(theme::swatch(components::dialog_line()))
             .pr(metrics.roomy(spacing::BASE, spacing::WIDE))
             .child(search)
             .child(self.command_filters(window, cx))

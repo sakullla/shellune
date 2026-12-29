@@ -527,6 +527,21 @@ impl ShelluneView {
         cx.notify();
     }
 
+    /// Opens the form of another protocol on the page only it has, for a capture. Nothing
+    /// is saved.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_protocol_page(&mut self, protocol: ProtocolKind, cx: &mut Context<Self>) {
+        self.open_create_host(cx);
+        self.host_editor_controls.advanced_open.set(true);
+        self.choose_host_protocol(protocol, cx);
+        self.connection_editor_tab = if protocol == ProtocolKind::Telnet {
+            ConnectionEditorTab::Network
+        } else {
+            ConnectionEditorTab::Options
+        };
+        self.host_editor_controls.reveal_advanced.set(true);
+    }
+
     /// Shows the authentication fields of an empty host in an off-screen capture.
     #[cfg(feature = "ui-capture")]
     pub fn capture_host_auth_editor(&mut self, method: AuthMethodKind, cx: &mut Context<Self>) {
@@ -2147,6 +2162,8 @@ impl ShelluneView {
                         .w_full()
                         .child(
                             checkbox("hosts.remember", remember_label, draft.remember(), metrics)
+                                .relative()
+                                .child(self.host_control_anchor("remember", &keyboard.remember))
                                 .track_focus(&keyboard.remember)
                                 .when(keyboard.remember.is_focused(window), |control| {
                                     control.text_color(theme::swatch(palette::ACCENT))
@@ -5105,6 +5122,11 @@ impl ShelluneView {
                                 remembered,
                                 metrics,
                             )
+                            .relative()
+                            .child(self.host_control_anchor(
+                                "remember",
+                                &self.host_editor_controls.remember,
+                            ))
                             .track_focus(&self.host_editor_controls.remember)
                             .when(
                                 self.host_editor_controls.remember.is_focused(window),
@@ -5449,7 +5471,7 @@ impl ShelluneView {
                     for policy in RdpCertificatePolicy::ALL {
                         choices = choices.child(
                             components::segment(
-                                policy.label(),
+                                certificate_words(policy, self.workspace.locale()),
                                 draft.certificate() == policy,
                                 metrics,
                             )
@@ -5495,7 +5517,7 @@ impl ShelluneView {
                     for security in VncSecurity::ALL {
                         choices = choices.child(
                             components::segment(
-                                security.label(),
+                                security_words(security, self.workspace.locale()),
                                 draft.security() == security,
                                 metrics,
                             )
@@ -5612,12 +5634,17 @@ impl ShelluneView {
                     let mut choices = components::segmented_lines(metrics);
                     for parity in SerialParity::ALL {
                         choices = choices.child(
-                            components::segment(parity.label(), draft.parity() == parity, metrics)
-                                .id(SharedString::from(format!(
-                                    "connection.parity.{}",
-                                    parity_id(parity)
-                                )))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                            components::segment(
+                                parity_words(parity, self.workspace.locale()),
+                                draft.parity() == parity,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!(
+                                "connection.parity.{}",
+                                parity_id(parity)
+                            )))
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
                                     if let Some(draft) = this.hosts.protocol_draft_mut()
                                         && draft.parity() != parity
                                     {
@@ -5625,7 +5652,8 @@ impl ShelluneView {
                                         this.mark_host_draft_dirty();
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         );
                     }
                     has_options = true;
@@ -5692,12 +5720,17 @@ impl ShelluneView {
                     let mut choices = components::segmented_lines(metrics);
                     for flow in SerialFlow::ALL {
                         choices = choices.child(
-                            components::segment(flow.label(), draft.flow() == flow, metrics)
-                                .id(SharedString::from(format!(
-                                    "connection.flow.{}",
-                                    flow_id(flow)
-                                )))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                            components::segment(
+                                flow_words(flow, self.workspace.locale()),
+                                draft.flow() == flow,
+                                metrics,
+                            )
+                            .id(SharedString::from(format!(
+                                "connection.flow.{}",
+                                flow_id(flow)
+                            )))
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
                                     if let Some(draft) = this.hosts.protocol_draft_mut()
                                         && draft.flow() != flow
                                     {
@@ -5705,7 +5738,8 @@ impl ShelluneView {
                                         this.mark_host_draft_dirty();
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         );
                     }
                     has_options = true;
@@ -5892,6 +5926,45 @@ impl ShelluneView {
         let body = body.child(basic).child(advanced);
 
         Some(self.host_form_dialog(window, protocol, editing, body, cx))
+    }
+}
+
+/// What a certificate policy is called in the form.
+fn certificate_words(policy: RdpCertificatePolicy, locale: copy::Locale) -> &'static str {
+    let words = copy::workbench_ux::workbench_ux_for(locale);
+    match policy {
+        RdpCertificatePolicy::Ask => words.rdp_certificate_ask,
+        RdpCertificatePolicy::Reject => words.rdp_certificate_reject,
+    }
+}
+
+/// What a choice of VNC security is called in the form.
+fn security_words(security: VncSecurity, locale: copy::Locale) -> &'static str {
+    let words = copy::workbench_ux::workbench_ux_for(locale);
+    match security {
+        VncSecurity::Automatic => words.vnc_security_automatic,
+        VncSecurity::EncryptedOnly => words.vnc_security_encrypted,
+    }
+}
+
+/// What a parity is called in the form.
+fn parity_words(parity: SerialParity, locale: copy::Locale) -> &'static str {
+    let words = copy::workbench_ux::workbench_ux_for(locale);
+    match parity {
+        SerialParity::None => words.serial_parity_none,
+        SerialParity::Even => words.serial_parity_even,
+        SerialParity::Odd => words.serial_parity_odd,
+        SerialParity::Mark => words.serial_parity_mark,
+        SerialParity::Space => words.serial_parity_space,
+    }
+}
+
+/// What a flow control is called in the form. The two that name lines or characters of the
+/// protocol read the same in every language.
+fn flow_words(flow: SerialFlow, locale: copy::Locale) -> &'static str {
+    match flow {
+        SerialFlow::None => copy::workbench_ux::workbench_ux_for(locale).serial_flow_none,
+        SerialFlow::Software | SerialFlow::Hardware => flow.label(),
     }
 }
 

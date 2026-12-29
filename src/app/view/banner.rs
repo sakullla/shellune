@@ -526,7 +526,7 @@ impl ShelluneView {
             .pane_for(id)
             .or_else(|| self.reconnect_screen(id))
             .filter(|_| !files_cover)
-            .and_then(|pane| pane.read(cx).bar_width());
+            .and_then(|pane| pane.read(cx).pane_width());
         pane_width.unwrap_or(self.viewport_width) < limit
     }
 
@@ -936,18 +936,31 @@ impl ShelluneView {
         } else {
             "Cancel auto-reconnect"
         };
-        let retry_btn = components::compact_button(retry_label, Variant::Primary, metrics)
+        let narrow = self.banner_is_narrow(id, cx);
+        let retry_btn = if narrow {
+            components::primary_icon_button(Icon::Refresh, metrics)
+        } else {
+            components::compact_button(retry_label, Variant::Primary, metrics)
+        };
+        let retry_btn = retry_btn
             .flex_none()
             .id(SharedString::from(format!(
                 "terminal.auto_reconnect.retry_now.{id:?}"
             )))
-            .debug_selector(|| "terminal.auto_reconnect.retry_now".to_owned());
-        let cancel_btn = components::compact_button(cancel_label, Variant::Ghost, metrics)
+            .debug_selector(|| "terminal.auto_reconnect.retry_now".to_owned())
+            .tooltip(components::tooltip(retry_label));
+        let cancel_btn = if narrow {
+            components::icon_only_button(Icon::Stop, metrics).size(metrics.hit_target())
+        } else {
+            components::compact_button(cancel_label, Variant::Ghost, metrics)
+        };
+        let cancel_btn = cancel_btn
             .flex_none()
             .id(SharedString::from(format!(
                 "terminal.auto_reconnect.cancel.{id:?}"
             )))
-            .debug_selector(|| "terminal.auto_reconnect.cancel".to_owned());
+            .debug_selector(|| "terminal.auto_reconnect.cancel".to_owned())
+            .tooltip(components::tooltip(cancel_label));
         let row = Self::banner_line(notice_frame(Tone::Warning, Icon::Refresh, metrics), metrics)
             .debug_selector(|| "terminal.banner".to_owned())
             .child(self.banner_sentence(id, "terminal.auto_reconnect.headline", sentence))

@@ -2360,7 +2360,7 @@ impl ShelluneView {
         ]);
         let server = self.settings_group(
             "sync-server",
-            super::settings::words(self.workspace.locale(), "WebDAV server", "WebDAV 服务器"),
+            copy::workbench_ux::workbench_ux_for(self.workspace.locale()).settings_sync_server,
             None,
             rows,
         );
@@ -2516,17 +2516,8 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
-            .debug_selector(|| "settings.sync.actions".to_owned())
-            .child(self.text_button(
-                SharedString::from("settings.sync.save"),
-                strings.save,
-                save_variant,
-                cx,
-                |this, cx| this.save_sync_settings(cx),
-            ))
-            .child(test_button)
-            .child(upload_button)
-            .child(pull_button);
+            .justify_end()
+            .debug_selector(|| "settings.sync.actions".to_owned());
         if self.sync.has_conflict() {
             actions = actions.child(self.text_button(
                 SharedString::from("settings.sync.conflict"),
@@ -2536,6 +2527,17 @@ impl ShelluneView {
                 |this, cx| this.reopen_sync_conflict(cx),
             ));
         }
+        actions = actions
+            .child(test_button)
+            .child(upload_button)
+            .child(pull_button)
+            .child(self.text_button(
+                SharedString::from("settings.sync.save"),
+                strings.save,
+                save_variant,
+                cx,
+                |this, cx| this.save_sync_settings(cx),
+            ));
         footer = footer.child(actions);
 
         let mut status_stack = div()
@@ -2661,11 +2663,7 @@ impl ShelluneView {
             .child(server)
             .child(self.settings_group(
                 "sync-data",
-                super::settings::words(
-                    self.workspace.locale(),
-                    "Sync and encryption",
-                    "同步与加密",
-                ),
+                copy::workbench_ux::workbench_ux_for(self.workspace.locale()).settings_sync_options,
                 None,
                 rows,
             ))

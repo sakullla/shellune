@@ -22,7 +22,7 @@ impl ShelluneView {
     /// The line between two groups of one page: a dialog is a card already, so its groups
     /// are not. The dark dialog swallows the fainter line cards use.
     pub(super) fn host_rule(&self) -> Div {
-        components::card_divider().bg(theme::swatch(palette::BORDER))
+        components::card_divider().bg(theme::swatch(components::dialog_line()))
     }
 
     pub(super) fn host_section(&self, label: &'static str) -> Div {
@@ -126,7 +126,7 @@ impl ShelluneView {
             .relative()
             .pt(metrics.space(spacing::SNUG))
             .border_t_1()
-            .border_color(theme::swatch(palette::BORDER))
+            .border_color(theme::swatch(components::dialog_line()))
             .child(self.host_reveal(&controls.reveal_advanced))
             .child(head)
             .when(open, |part| {

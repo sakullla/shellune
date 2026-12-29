@@ -596,19 +596,14 @@ pub mod palette {
         /// The processor's line in a chart. Like every chart colour it keeps the graphic
         /// floor on [`CARD`] and names a resource, never a state: a value that has gone
         /// too high is drawn in [`DANGER`] instead.
-        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
         CHART_CPU => ChartCpu;
         /// The memory's line in a chart.
-        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
         CHART_MEMORY => ChartMemory;
         /// The disk's line in a chart.
-        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
         CHART_DISK => ChartDisk;
         /// What the network receives, in a chart.
-        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
         CHART_DOWN => ChartDown;
         /// What the network sends, in a chart.
-        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
         CHART_UP => ChartUp;
     }
 
@@ -761,7 +756,6 @@ pub mod spacing {
     /// 24px — between panels.
     pub const LOOSE: f32 = 24.0;
     /// 32px — around a page's content and an empty state.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const SPACIOUS: f32 = 32.0;
 }
 
@@ -792,7 +786,6 @@ pub mod type_scale {
     /// Body copy, list rows and every control's label.
     pub const BODY: f32 = 14.0;
     /// Emphasised body: a card's or a banner's headline.
-    #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
     pub const EMPHASIS: f32 = 15.0;
     /// A small heading: a panel or a dialog title.
     pub const TITLE: f32 = 17.0;
@@ -2262,11 +2255,9 @@ pub enum Enter {
     /// Fast confirmation surfaces keep their controls at the final hit positions.
     Fade,
     /// Rises a few pixels into place: cards, menus.
-    #[cfg_attr(not(test), allow(dead_code))]
     Rise,
     /// Settles from slightly above: dialogs and the command palette. GPUI
     /// cannot scale a box, so the settle stands in for the slight zoom.
-    #[cfg_attr(not(test), allow(dead_code))]
     Settle,
 }
 
@@ -2597,7 +2588,6 @@ pub enum Tone {
     Planned,
     /// Neutral information that still wants attention: an inline banner that states a
     /// fact rather than a problem.
-    #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
     Info,
 }
 
@@ -3006,7 +2996,6 @@ impl Metrics {
 
     /// Active text scale preference.
     #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn zoom(self) -> Zoom {
         self.zoom
     }
@@ -3181,7 +3170,6 @@ impl Metrics {
     }
 
     /// Emphasised body size: a banner's or a card's headline.
-    #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
     pub fn emphasis_size(self) -> Pixels {
         self.text_scale(type_scale::EMPHASIS)
     }

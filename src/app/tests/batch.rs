@@ -169,6 +169,30 @@ fn assert_run_fits(
                 "{case}: {body:?} {foot:?}"
             );
             assert!(body.size.height >= px(225.0), "{case}: {body:?}");
+            // Failures are said where the page does not scroll, whatever the run does next.
+            let failed = cx.update(|_, app| {
+                let run = view.read(app).batch_panel().run();
+                run.map_or(0, crate::app::batch::BatchRunPage::failed_hosts)
+            });
+            if page == "batch.run" && failed > 0 {
+                let pinned = bounds_of(cx, "batch.run.status");
+                let said = cx
+                    .debug_bounds("batch.run.failed_count")
+                    .or_else(|| cx.debug_bounds("batch.run.failed"))
+                    .unwrap_or_else(|| panic!("{case}: the failures are said"));
+                assert_inside_bounds(said, pinned, &format!("{case} failures"));
+                assert!(pinned.right() <= px(width), "{case}: {pinned:?}");
+                assert!(
+                    pinned.bottom() <= body.top() + px(1.0),
+                    "{case}: {pinned:?}"
+                );
+                if height <= 480.0 {
+                    let count = bounds_of(cx, "batch.run.failed_count");
+                    let progress = bounds_of(cx, "batch.run.progress");
+                    assert!(count.right() <= progress.left(), "{case}: {count:?}");
+                    assert!(progress.right() <= pinned.right(), "{case}: {progress:?}");
+                }
+            }
             for action in actions {
                 assert_inside_bounds(at(cx, action), foot, &format!("{case} {action}"));
             }

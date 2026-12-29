@@ -12,6 +12,24 @@ use super::Locale;
 locale_table! {
     /// Bilingual UI copy for the R1–R10 workbench redesign.
     WorkbenchUxStrings, ENGLISH_WORKBENCH_UX, CHINESE_WORKBENCH_UX {
+        // The headings of the settings cards
+        settings_colors: "Colors", "配色";
+        settings_display: "Language and display", "语言与显示";
+        settings_tab_marks: "Tab marks", "标签页标记";
+        settings_system_notices: "System notifications", "系统通知";
+        settings_hosts: "Hosts", "主机";
+        settings_backup: "Backup", "备份";
+        settings_about: "About", "关于";
+        settings_monitor_panel: "Panel", "监控面板";
+        settings_monitor_tabs: "Tabs", "显示的标签页";
+        settings_sync_server: "WebDAV server", "WebDAV 服务器";
+        settings_sync_options: "Sync and encryption", "同步与加密";
+        settings_tool_policy: "What tools may do", "工具可以做什么";
+        settings_mcp_server: "Server", "服务状态";
+        settings_mcp_client: "Connect a client", "接入客户端";
+        settings_ext_mcp_servers: "Servers", "已添加的服务";
+        shortcuts_action: "Action", "动作";
+        shortcuts_key: "Shortcut", "快捷键";
         shortcuts_changed: "Changed", "仅已修改";
         shortcuts_clear: "Clear filters", "清除筛选";
         line_height_less: "Tighter lines", "减小行高";
@@ -198,7 +216,6 @@ locale_table! {
         monitor_window_1m: "1m", "1 分钟";
         monitor_window_5m: "5m", "5 分钟";
         monitor_window_15m: "15m", "15 分钟";
-        monitor_stat_now: "Now", "当前";
         monitor_stat_peak: "Peak", "峰值";
         monitor_stat_avg: "Avg", "均值";
         monitor_hover_time: "Sample at {time}", "采样时间 {time}";
@@ -262,6 +279,17 @@ locale_table! {
         host_test_passed: "Connection test passed", "连接测试通过";
         host_test_failed: "Connection test failed", "连接测试失败";
         host_test_cancelled: "Connection test cancelled", "已取消连接测试";
+        // The choices of the RDP, VNC and serial forms
+        rdp_certificate_ask: "Ask every time", "每次询问";
+        rdp_certificate_reject: "Reject untrusted", "拒绝不受信任的证书";
+        vnc_security_automatic: "Server default", "由服务器决定";
+        vnc_security_encrypted: "Encrypted only", "仅加密连接";
+        serial_parity_none: "None", "无";
+        serial_parity_even: "Even", "偶校验";
+        serial_parity_odd: "Odd", "奇校验";
+        serial_parity_mark: "Mark", "固定为 1";
+        serial_parity_space: "Space", "固定为 0";
+        serial_flow_none: "None", "无";
         host_test_stage_network: "Network / Proxy", "网络与代理";
         host_test_stage_handshake: "Handshake / Security", "握手与安全校验";
         host_test_stage_auth: "Authentication", "身份认证";

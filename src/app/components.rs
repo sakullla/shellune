@@ -918,7 +918,6 @@ fn lifted(base: Div, variant: Variant) -> Div {
 /// The caller knows whether the keyboard is on the control and whether the work it
 /// started is still running, so it passes the state in instead of the component
 /// guessing from a colour.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn button_with_state(
     label: impl Into<SharedString>,
     variant: Variant,
@@ -1505,14 +1504,33 @@ pub fn search_face(state: ControlState) -> ControlFace {
     }
 }
 
-/// Draws the one surface of every search box on `base`: the [`search_face`] fill, edge
+/// Draws the one surface of every field of a form on `base`: the [`search_face`] fill, edge
 /// and focus ring, the medium corner, and the stronger edge under the pointer.
 pub fn field_surface<E: InteractiveElement + Styled>(
     base: E,
     state: ControlState,
     metrics: Metrics,
 ) -> E {
-    let base = painted(base.rounded(metrics.radius_medium()), search_face(state));
+    field_box(base, search_face(state), state, metrics)
+}
+
+/// [`field_surface`] for a box that searches: on the card's fill, so it is seen on a page as
+/// well as over one. A form's fields keep the sunken fill, for they stand in cards.
+pub fn search_surface<E: InteractiveElement + Styled>(
+    base: E,
+    state: ControlState,
+    metrics: Metrics,
+) -> E {
+    field_box(base, field_face(state), state, metrics)
+}
+
+fn field_box<E: InteractiveElement + Styled>(
+    base: E,
+    face: ControlFace,
+    state: ControlState,
+    metrics: Metrics,
+) -> E {
+    let base = painted(base.rounded(metrics.radius_medium()), face);
     if state == ControlState::Resting {
         let hover = theme::swatch(palette::BORDER_STRONG);
         base.hover(move |style| style.border_color(hover))
@@ -1533,7 +1551,6 @@ pub fn field_inset(state: ControlState, inset: Pixels) -> Pixels {
 ///
 /// The caller keeps its own [`crate::app::text_field::TextField`] and puts it in here, so
 /// the frame and the editing behaviour can be reviewed apart.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn field_frame(state: ControlState, metrics: Metrics) -> Div {
     let face = field_face(state);
     let base = painted(
@@ -2083,7 +2100,6 @@ const LOADING_BAR_THICKNESS: f32 = 2.0;
 ///
 /// The bar never carries the meaning on its own - a loading button also says what it is
 /// doing - and with motion reduced it is drawn still instead of moving.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn loading_indicator(metrics: Metrics) -> AnyElement {
     let bar = div()
         .flex_none()
@@ -2266,38 +2282,6 @@ pub fn settings_section_heading(
         })
 }
 
-/// A section told by space alone: a quiet heading over rows set apart by a gap, with no
-/// line, no fill, no edge and no side padding, so its words line up with the page's and
-/// it never draws a box inside a box (R1, R4).
-///
-/// Row `i` is `<selector>.row.<i>`.
-pub fn plain_section(
-    selector: &'static str,
-    title: Option<SharedString>,
-    note: Option<&str>,
-    rows: impl IntoIterator<Item = AnyElement>,
-    metrics: Metrics,
-) -> Div {
-    div()
-        .debug_selector(move || selector.to_owned())
-        .flex()
-        .flex_col()
-        .gap(metrics.space(spacing::HAIRLINE))
-        .w_full()
-        .min_w_0()
-        .children(title.map(|title| {
-            settings_section_heading(title, note, metrics).pb(metrics.space(spacing::HAIRLINE))
-        }))
-        .children(rows.into_iter().enumerate().map(|(index, row)| {
-            div()
-                .debug_selector(move || format!("{selector}.row.{index}"))
-                .w_full()
-                .min_w_0()
-                .py(metrics.space(spacing::TIGHT))
-                .child(row)
-        }))
-}
-
 /// Compact quiet pill badge for Settings metadata (polarity tags, installed state, counts) (R12, R13).
 pub fn settings_pill_badge(label: impl Into<SharedString>, tone: Tone, metrics: Metrics) -> Div {
     let (bg, fg) = match tone {
@@ -2416,7 +2400,6 @@ const SWITCH_INSET: f32 = 3.0;
 /// track, on sits right on the accent-hued track. The knob keeps the graphic floor on
 /// both tracks, hovered or not, in both palettes. The caller gives it an id and a click;
 /// the switch only draws.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn switch(on: bool, metrics: Metrics) -> Div {
     let width = metrics.scale(SWITCH_WIDTH);
     let height = metrics.scale(SWITCH_HEIGHT);
@@ -2805,16 +2788,7 @@ pub fn empty_state_with_cta(
     empty_state(icon, title, body, Some(cta), metrics)
 }
 
-/// Standard modal width for narrow confirmations and short prompts, in logical pixels.
-#[allow(dead_code)]
-pub const MODAL_WIDTH_SM: f32 = 480.0;
-
-/// Standard modal width for form dialogs (host, security, sync, backup), in logical pixels.
-#[allow(dead_code)]
-pub const MODAL_WIDTH_MD: f32 = 560.0;
-
 /// Standard modal width for wide tool workspaces (batch, forwards, snippets), in logical pixels.
-#[allow(dead_code)]
 pub const MODAL_WIDTH_LG: f32 = 880.0;
 
 /// The pieces of one centred dialog.
@@ -3190,9 +3164,8 @@ impl gpui::RenderOnce for ModalPanel {
 ///
 /// The field is the caller's own [`crate::app::text_field::TextField`]; the clear
 /// button is the caller's too, so it can carry its id and its click. The frame is the
-/// [`field_surface`] a [`crate::app::text_field::TextField`] with a leading icon draws
+/// [`search_surface`] a [`crate::app::text_field::TextField`] with a search icon draws
 /// for itself, so the two kinds of search box cannot be told apart.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn search_field(
     field: AnyElement,
     clear: Option<AnyElement>,
@@ -3200,7 +3173,7 @@ pub fn search_field(
     state: ControlState,
     metrics: Metrics,
 ) -> Div {
-    field_surface(
+    search_surface(
         div()
             .flex()
             .flex_none()
@@ -3914,7 +3887,6 @@ pub struct Attention {
     pub menu_open: bool,
 }
 
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 impl Attention {
     /// Whether any of the reasons holds.
     #[must_use]
@@ -3936,7 +3908,6 @@ impl Attention {
 /// row, [`ROW_GROUP`] for the shared frames. The drawn state can be read in a test as
 /// `<name>.shown` or `<name>.hidden`.
 #[derive(IntoElement)]
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub struct RevealedActions {
     name: SharedString,
     group: SharedString,
@@ -3944,7 +3915,6 @@ pub struct RevealedActions {
     actions: Div,
 }
 
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 impl RevealedActions {
     /// Puts `actions` under the rule.
     pub fn new(
@@ -4191,7 +4161,6 @@ pub fn inline_banner_frame(tone: Tone, icon: Icon, metrics: Metrics) -> Div {
 }
 
 /// How far a piece of work has come, for a [`progress_bar`].
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Progress {
     /// A known fraction, from 0 to 1.
@@ -4201,7 +4170,6 @@ pub enum Progress {
 }
 
 /// How long the travelling segment of an indeterminate [`progress_bar`] takes to cross.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub const PROGRESS_SWEEP: Duration = Duration::from_millis(1200);
 
 /// A thin progress bar: the groove and the part that is done (ADR-2).
@@ -4209,7 +4177,6 @@ pub const PROGRESS_SWEEP: Duration = Duration::from_millis(1200);
 /// A determinate bar fills to its fraction. An indeterminate one sends a segment along
 /// the groove while motion is allowed, and holds it still in the middle when motion is
 /// reduced, so the bar still says "working" without moving. `id` keys the sweep.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn progress_bar(id: impl Into<ElementId>, progress: Progress, metrics: Metrics) -> AnyElement {
     let track = div()
         .relative()
@@ -4304,7 +4271,6 @@ const SKELETON_LINE_HEIGHT: f32 = 10.0;
 
 /// A placeholder line of text while the words load: a rounded block at `fraction` of
 /// the width it is given (ADR-2).
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn skeleton_text(fraction: f32, metrics: Metrics) -> Div {
     div()
         .flex_none()
@@ -4318,7 +4284,6 @@ pub fn skeleton_text(fraction: f32, metrics: Metrics) -> Div {
 ///
 /// While motion is allowed it breathes once per pulse; reduced motion draws it still.
 /// `id` keys the breath.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 pub fn skeleton_row(id: impl Into<ElementId>, metrics: Metrics) -> AnyElement {
     let row = list_row_frame(ControlState::Resting, metrics)
         .debug_selector(|| "skeleton.row".to_owned())
@@ -5222,7 +5187,6 @@ pub use cards::*;
 /// because nothing filled reaches its edge: the rows of a [`table_card`] and everything in
 /// a [`card`] are inset from it. Keep it that way when adding to one: no `overflow_hidden`
 /// on the card, and a scrolled list goes inside its padding.
-#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
 mod cards {
     use super::*;
     use gpui::FontFeatures;
@@ -5330,6 +5294,16 @@ mod cards {
         }))
     }
 
+    /// The line between two groups of one dialog. A dark dialog is lighter than a card and
+    /// swallows the lines a card uses.
+    #[must_use]
+    pub fn dialog_line() -> theme::Token {
+        match theme::appearance() {
+            theme::Appearance::Dark => palette::BORDER_STRONG,
+            theme::Appearance::Light => palette::BORDER,
+        }
+    }
+
     /// The faint line between two rows of one card.
     pub fn card_divider() -> Div {
         div()
@@ -5341,7 +5315,7 @@ mod cards {
 
     /// A card that holds rows, set apart by a [`card_divider`].
     ///
-    /// Row `i` is `<selector>.row.<i>` and the card `<selector>`, as in [`plain_section`].
+    /// Row `i` is `<selector>.row.<i>` and the card `<selector>`.
     /// The room beside a row is the card's padding: a highlight may reach
     /// [`spacing::TIGHT`] into it on either side.
     pub fn card_rows(

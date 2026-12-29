@@ -3339,6 +3339,46 @@ impl ShelluneView {
         self.toggle_jump_picker(host_dialog::JumpTarget::Host, window, cx);
     }
 
+    /// Opens the form for a new host on one page of its Advanced part, for a capture.
+    /// Nothing is saved.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_host_page(&mut self, tab: &str, cx: &mut Context<Self>) {
+        self.open_create_host(cx);
+        self.open_host_section(if tab == "security" {
+            host_dialog::HostEditorTab::AuthSecurity
+        } else {
+            host_dialog::HostEditorTab::Automation
+        });
+        self.host_editor_controls.reveal_advanced.set(true);
+    }
+
+    /// Whether a form of any protocol is open, for a capture.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_host_form_open(&self) -> bool {
+        self.host_fields.is_some() || self.protocol_fields.is_some()
+    }
+
+    /// Goes to a page with the sessions left as they are, for a capture.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_page(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(destination, window, cx);
+    }
+
+    /// Draws a capture in one of the linked theme presets. Nothing is written.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_theme_preset(&mut self, preset: theme::UiThemePreset, cx: &mut Context<Self>) {
+        self.ui_theme_preset = preset;
+        theme::set_ui_theme_preset(preset);
+        self.repaint_terminals(cx);
+        cx.notify();
+    }
+
     /// How many hops the new host's chain holds while its jump picker is open, for a
     /// capture.
     #[cfg(feature = "ui-capture")]
@@ -3921,6 +3961,15 @@ impl ShelluneView {
     #[must_use]
     pub fn capture_host_form_scrolled(&self) -> bool {
         self.host_body_scroll.offset().y < px(0.0)
+    }
+
+    /// Whether the end of the host editor is on screen, for a capture.
+    #[cfg(feature = "ui-capture")]
+    #[must_use]
+    pub fn capture_host_form_at_bottom(&self) -> bool {
+        let scroll = &self.host_body_scroll;
+        self.capture_host_form_scrolled()
+            && scroll.offset().y <= px(components::HAIRLINE_WIDTH) - scroll.max_offset().height
     }
 
     /// Whether the captured failed task names its partial file and its checkpoint (R2).

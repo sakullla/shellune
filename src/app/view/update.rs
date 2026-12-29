@@ -682,6 +682,7 @@ impl ShelluneView {
             .flex()
             .flex_wrap()
             .items_center()
+            .justify_end()
             .min_w_0()
             .gap(metrics.scale(spacing::TIGHT))
             .debug_selector(move || selector.to_owned())
@@ -911,7 +912,9 @@ impl ShelluneView {
                 status_block = status_block.child(
                     status_header(self.update_release_block(release), check_row).items_start(),
                 );
-                let mut actions = self.update_actions("settings.update.actions");
+                let mut actions = self
+                    .update_actions("settings.update.actions")
+                    .child(self.release_page_button(release.unavailable.is_some(), cx));
                 if let Some(reason) = release.unavailable {
                     status_block = status_block.child(self.update_line(
                         unavailable_text(reason, strings),
@@ -927,8 +930,6 @@ impl ShelluneView {
                         |this, cx| this.download_update(cx),
                     ));
                 }
-                actions =
-                    actions.child(self.release_page_button(release.unavailable.is_some(), cx));
                 status_block = status_block.child(actions);
             }
             UpdateStage::Downloading {
@@ -1058,18 +1059,20 @@ impl ShelluneView {
                             "settings.update.unchanged",
                         )),
                 );
-                let mut actions =
-                    self.update_actions("settings.update.actions")
-                        .child(self.text_button(
-                            SharedString::from("settings.update.retry"),
-                            strings.retry,
-                            Variant::Primary,
-                            cx,
-                            |this, cx| this.retry_update(cx),
-                        ));
-                if release.is_some() {
-                    actions = actions.child(self.release_page_button(false, cx));
-                }
+                let actions = self
+                    .update_actions("settings.update.actions")
+                    .children(
+                        release
+                            .is_some()
+                            .then(|| self.release_page_button(false, cx)),
+                    )
+                    .child(self.text_button(
+                        SharedString::from("settings.update.retry"),
+                        strings.retry,
+                        Variant::Primary,
+                        cx,
+                        |this, cx| this.retry_update(cx),
+                    ));
                 status_block = status_block.child(actions);
             }
         }

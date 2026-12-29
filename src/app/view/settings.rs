@@ -373,14 +373,6 @@ pub(super) enum Category {
     About,
 }
 
-/// The heading of a settings card, in the language of the window.
-pub(super) fn words(locale: Locale, english: &'static str, chinese: &'static str) -> &'static str {
-    match locale {
-        Locale::English => english,
-        Locale::Chinese => chinese,
-    }
-}
-
 /// One settings item reachable by cross-category search and deep links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Item {
@@ -607,24 +599,39 @@ impl Category {
     fn groups(self, locale: Locale) -> Vec<(&'static str, &'static [Item])> {
         match self {
             Self::Appearance => vec![
-                (words(locale, "Colors", "配色"), &APPEARANCE[..1]),
                 (
-                    words(locale, "Language and display", "语言与显示"),
+                    copy::workbench_ux::workbench_ux_for(locale).settings_colors,
+                    &APPEARANCE[..1],
+                ),
+                (
+                    copy::workbench_ux::workbench_ux_for(locale).settings_display,
                     &APPEARANCE[1..],
                 ),
             ],
             Self::Notices => vec![
-                (words(locale, "Tab marks", "标签页标记"), &NOTICES[..2]),
                 (
-                    words(locale, "System notifications", "系统通知"),
+                    copy::workbench_ux::workbench_ux_for(locale).settings_tab_marks,
+                    &NOTICES[..2],
+                ),
+                (
+                    copy::workbench_ux::workbench_ux_for(locale).settings_system_notices,
                     &NOTICES[2..],
                 ),
             ],
             Self::Data => vec![
-                (words(locale, "Hosts", "主机"), &DATA[..2]),
-                (words(locale, "Backup", "备份"), &DATA[2..]),
+                (
+                    copy::workbench_ux::workbench_ux_for(locale).settings_hosts,
+                    &DATA[..2],
+                ),
+                (
+                    copy::workbench_ux::workbench_ux_for(locale).settings_backup,
+                    &DATA[2..],
+                ),
             ],
-            Self::About => vec![(words(locale, "About", "关于"), &ABOUT[..1])],
+            Self::About => vec![(
+                copy::workbench_ux::workbench_ux_for(locale).settings_about,
+                &ABOUT[..1],
+            )],
             _ => Vec::new(),
         }
     }
@@ -4656,7 +4663,6 @@ impl ShelluneView {
 
     /// Terminal cursor shape and blink toggle with clean hairline-separated sub-rows.
     fn settings_cursor_control(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
         let ux = copy::ux();
         let shapes = [
             (
@@ -4690,14 +4696,9 @@ impl ShelluneView {
                 }
             },
         );
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(self.settings_sub_row(ux.settings_terminal_cursor_shape_label, shape_picker))
-            .child(self.settings_sub_row(
+        self.settings_row_stack([
+            self.settings_sub_row(ux.settings_terminal_cursor_shape_label, shape_picker),
+            self.settings_sub_row(
                 ux.settings_cursor_blink,
                 self.switch_control(
                     "settings.cursor.blink",
@@ -4705,7 +4706,8 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_terminal_cursor_blink(on, cx),
                 ),
-            ))
+            ),
+        ])
     }
 
     /// Terminal scrollback line limit field + clean preset pills (`1_000..=100_000`).
@@ -4789,7 +4791,6 @@ impl ShelluneView {
 
     /// Opt-in Copy-on-Select toggle and right-click selector with clean hairline sub-rows.
     fn settings_clipboard_control(&self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
         let ux = copy::ux();
         let right_click_picker = self.segments(
             "settings.clipboard.right_click",
@@ -4810,13 +4811,8 @@ impl ShelluneView {
                 }
             },
         );
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(self.settings_sub_row(
+        self.settings_row_stack([
+            self.settings_sub_row(
                 ux.settings_copy_on_select,
                 self.switch_control(
                     "settings.clipboard.copy_on_select",
@@ -4824,8 +4820,9 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_terminal_copy_on_select(on, cx),
                 ),
-            ))
-            .child(self.settings_sub_row(ux.settings_right_click_label, right_click_picker))
+            ),
+            self.settings_sub_row(ux.settings_right_click_label, right_click_picker),
+        ])
     }
 
     /// The terminal font size: unified equal-height stepper with click-to-reset center value.
@@ -5014,13 +5011,8 @@ impl ShelluneView {
             }
             bar
         };
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(self.settings_sub_row(
+        self.settings_row_stack([
+            self.settings_sub_row(
                 ux.settings_notify_program,
                 self.switch_control(
                     "settings.notify.program",
@@ -5028,25 +5020,33 @@ impl ShelluneView {
                     cx,
                     |view, on, cx| view.set_desktop_notify(NotifyKind::Program, on, cx),
                 ),
-            ))
-            .child(self.settings_sub_row(
-                ux.settings_notify_long,
-                self.switch_control(
-                    "settings.notify.long",
-                    settings.long_command,
-                    cx,
-                    |view, on, cx| view.set_desktop_notify(NotifyKind::LongCommand, on, cx),
+            ),
+            // The threshold belongs to the switch over it.
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::TIGHT))
+                .child(self.settings_sub_row(
+                    ux.settings_notify_long,
+                    self.switch_control(
+                        "settings.notify.long",
+                        settings.long_command,
+                        cx,
+                        |view, on, cx| view.set_desktop_notify(NotifyKind::LongCommand, on, cx),
+                    ),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .w_full()
+                        .min_w_0()
+                        .pt(metrics.space(spacing::HAIRLINE))
+                        .child(threshold_control),
                 ),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .w_full()
-                    .min_w_0()
-                    .pt(metrics.space(spacing::HAIRLINE))
-                    .child(threshold_control),
-            )
+        ])
     }
 
     /// The connection page: split cleanly into Security & reconnect and Keepalive & timeouts
@@ -5670,8 +5670,8 @@ impl ShelluneView {
                     .font_weight(metrics.medium_weight())
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .debug_selector(|| "settings.keys.head".to_owned())
-                    .child(words(locale, "Action", "动作"))
-                    .child(words(locale, "Shortcut", "快捷键")),
+                    .child(copy::workbench_ux::workbench_ux_for(locale).shortcuts_action)
+                    .child(copy::workbench_ux::workbench_ux_for(locale).shortcuts_key),
             );
             let can_virtualize_rows =
                 self.settings_virtualization_enabled() && self.settings_nav.search.is_none();

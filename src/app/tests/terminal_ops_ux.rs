@@ -259,6 +259,48 @@ async fn snippet_line_by_line_stops_immediately_on_session_switch_and_disconnect
         !sent_b_after_end.contains("echo two") && !sent_b_after_end.contains("echo three"),
         "disconnected session must not send remaining lines: {sent_b_after_end:?}"
     );
+    the_delete_question_of_a_command_fits_a_small_window(vcx, &view);
+}
+
+/// The question before a saved command is deleted, with both of its answers, is in view as
+/// soon as it is asked, in the smallest window and at the largest text.
+fn the_delete_question_of_a_command_fits_a_small_window(
+    vcx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+) {
+    use crate::app::theme::{UiDensity, Zoom};
+
+    vcx.simulate_resize(size(px(720.0), px(480.0)));
+    for locale in [Locale::English, Locale::Chinese] {
+        for (density, zoom) in [
+            (UiDensity::Regular, Zoom::Regular),
+            (UiDensity::Comfortable, Zoom::Comfortable),
+        ] {
+            vcx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.set_ui_density_for_test(density, cx);
+                    view.set_zoom_for_test(zoom, cx);
+                    view.open_snippets(false, cx);
+                    view.capture_edit_command(true, cx).expect("a command");
+                });
+            });
+            redraw(vcx);
+            redraw(vcx);
+            let tag = format!("{locale:?} {density:?} {zoom:?}");
+            let detail = bounds_of(vcx, "snippet.detail");
+            assert_inside_bounds(detail, bounds_of(vcx, "snippets.dialog"), &tag);
+            let question = bounds_of(vcx, "snippet.delete.question");
+            assert_inside_bounds(question, detail, &format!("{tag}: the question"));
+            for answer in ["snippet.delete.no", "snippet.delete.yes"] {
+                let bounds = bounds_of(vcx, answer);
+                assert_inside_bounds(bounds, question, &format!("{tag}: {answer}"));
+            }
+            click(vcx, "snippet.delete.no");
+            redraw(vcx);
+            assert!(vcx.debug_bounds("snippet.delete.question").is_none());
+        }
+    }
 }
 
 fn assert_command_history_write_protected_and_recovers(

@@ -19,6 +19,8 @@
 //! No scenario dials a host, starts a shell, opens a PTY or runs a command: sessions are
 //! display-only, and every secret store is in memory (R1, R2).
 
+mod more;
+
 use std::path::Path;
 
 use gpui::{App, Context, Window};
@@ -188,6 +190,7 @@ impl Variant {
 }
 
 /// One state the tool can capture.
+#[derive(Clone, Copy)]
 pub struct Scenario {
     /// Stable identifier, also the pattern `--only` matches and the file name prefix.
     pub id: &'static str,
@@ -218,6 +221,10 @@ impl Scenario {
 
     /// Choose a desktop layout for each fixture. Explicit CLI dimensions take precedence.
     pub fn variant(&self, mut variant: Variant) -> Variant {
+        if let Some(size) = more::sized(self.id, &mut variant) {
+            (variant.width, variant.height) = size;
+            return variant;
+        }
         (variant.width, variant.height) = match self.id {
             id if id.starts_with("ai-diagnostics") => (1120.0, 734.0),
             "terminal-overlay-busy-compact" => {
@@ -229,17 +236,11 @@ impl Scenario {
             // Every component of the catalogue in one shot.
             "design-catalog" => (1440.0, 1500.0),
             // Multi-density IDE workbench verification matrix (R1-R10):
-            // 1920x1080@100%, 1536x864 (1080p@125%), 2560x1440.
+            // 1920x1080@100%; the 1536 and 2560 shots are sized by the end of their id.
             "workbench-home-1080p" | "workbench-terminal-1080p" => (1920.0, 1080.0),
             "workbench-home-compact-1080p" => {
                 variant.density = theme::UiDensity::Compact;
                 (1920.0, 1080.0)
-            }
-            "workbench-home-1536" | "workbench-terminal-1536" | "workbench-settings-1536" => {
-                (1536.0, 864.0)
-            }
-            "workbench-home-2560" | "workbench-terminal-2560" | "workbench-settings-2560" => {
-                (2560.0, 1440.0)
             }
             _ => crate::app::DEFAULT_WINDOW_SIZE,
         };
@@ -4882,7 +4883,13 @@ fn host_connection_off_ready(view: &ShelluneView, _cx: &App) -> Result<(), Strin
 }
 
 fn host_connection_override_ready(view: &ShelluneView, _cx: &App) -> Result<(), String> {
-    host_connection_ready_for(view, "override")
+    host_connection_ready_for(view, "override")?;
+    // The three numbers end the page, under what Advanced is unfolded to show first.
+    if !view.capture_host_form_at_bottom() {
+        view.capture_scroll_host_form_to_bottom();
+        return Err("the numbers of the override are below the form's edge".to_owned());
+    }
+    Ok(())
 }
 
 /// The list holds five thousand saved hosts and the page shows them.
@@ -5377,16 +5384,18 @@ macro_rules! chat_overlay {
                             ),
                         ],
                     ),
-                    Overlay::Command | Overlay::File | Overlay::Files | Overlay::Sessions => {
-                        push_ai_turns(
-                            root,
-                            &[(
-                                AiMessageRole::User,
-                                "检查最近的错误，配置修改需要我确认。",
-                                1_794_816_070,
-                            )],
-                        )
-                    }
+                    Overlay::Command
+                    | Overlay::Danger
+                    | Overlay::File
+                    | Overlay::Files
+                    | Overlay::Sessions => push_ai_turns(
+                        root,
+                        &[(
+                            AiMessageRole::User,
+                            "检查最近的错误，配置修改需要我确认。",
+                            1_794_816_070,
+                        )],
+                    ),
                     _ => Ok(()),
                 }
             },
@@ -5522,11 +5531,14 @@ fn vault_key(
     }
 }
 
-/// Every scenario, in the order the gallery lists them.
+pub(in crate::app) use more::DANGEROUS_COMMAND;
+pub(super) use more::{all, preset_of};
+
+/// The scenarios of the regular window, in the order the gallery lists them.
 ///
 /// A later task adds its own entry here (the merged header, the host list, the batch
 /// panel); it does not edit the shots of the scenarios already listed.
-pub const SCENARIOS: &[Scenario] = &[
+const SCENARIOS: &[Scenario] = &[
     Scenario {
         id: "home-empty",
         title: "首页 · 没有保存的主机",
@@ -5548,8 +5560,8 @@ pub const SCENARIOS: &[Scenario] = &[
                   history stamped relative to the run and three marked as favourites, seeded on \
                   disk before the view starts",
         evidence: "shows the sidebar with its places and the group tree, the toolbar with \
-                   title, search, filter, more and new host, and the borderless rows with avatar, \
-                   name, address and time; the history was written, not earned, so \
+                   title, search, filter, more and new host, and the hosts as cards in columns \
+                   with avatar, name, address and time; the history was written, not earned, so \
                    no host was ever connected",
         start: || page(Destination::Hosts),
         prepare: seed_home,
@@ -5630,7 +5642,7 @@ pub const SCENARIOS: &[Scenario] = &[
         fixture: "the same five thousand hosts, grouped Prod/Web, Prod/DB, Prod/Edge and \
                   Staging, with the Prod group chosen in the sidebar",
         evidence: "shows the nested group tree in the sidebar with Prod chosen, the page titled \
-                   by the group and the flat list of its hosts; opening and \
+                   by the group and its hosts as cards in columns; opening and \
                    closing a group is not part of the shot, and no group was created or moved by it",
         start: || page(Destination::Hosts),
         prepare: seed_scaled_hosts,
@@ -7114,7 +7126,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "AI · 全屏空对话",
         category: Category::Overlay,
         fixture: "two static provider records and no conversation history in the full-screen Chat workspace (Destination::Ai); no model or network client is started",
-        evidence: "shows the full-screen Chat workspace with the conversations in the one sidebar beside the inset chat sheet, redesigned empty state, and centered composer card with attach, mode toggle, searchable model drop-down and send control; no API keys are stored and no request was sent",
+        evidence: "shows the full-screen Chat workspace with the conversations in the one sidebar beside the chat, the empty state with its cards of suggestions, and a composer in the same centered column with attach, mode toggle, searchable model drop-down and send control; no API keys are stored and no request was sent",
         start: || page(Destination::Hosts),
         prepare: seed_ai_providers,
         install: show_ai_empty,
@@ -7209,7 +7221,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "AI · 提供商列表",
         category: Category::Settings,
         fixture: "two static provider records, none contacted and no secret stored",
-        evidence: "shows the provider cards of the Models & connections tab; the endpoints were never resolved or contacted",
+        evidence: "shows the module switches and the providers, each group as the rows of one card; the endpoints were never resolved or contacted",
         start: || page(Destination::Settings),
         prepare: seed_ai_providers,
         install: show_ai_providers_list,
@@ -7320,7 +7332,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "Runbook · 全屏空笔记库",
         category: Category::Overlay,
         fixture: "an empty isolated notes.json in the full-screen 3-pane Runbook workspace (Destination::Notes)",
-        evidence: "shows the folded sidebar beside the inset sheet with a single centered empty-library canvas and new-note, template and Markdown import actions; no note was created",
+        evidence: "shows the folded sidebar beside the page with the empty library in its middle and the new-note, template and Markdown import actions; no note was created",
         start: || page(Destination::Hosts),
         prepare: nothing,
         install: show_notes_empty,
@@ -7362,7 +7374,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "Runbook · 全屏原地编辑",
         category: Category::Overlay,
         fixture: "the fixed note library with the first note open unchanged in the full-screen in-place editor",
-        evidence: "shows the frameless editing canvas, formatting toolbar and plaintext warning; no save was attempted",
+        evidence: "shows the views, the formatting commands and the search in one line, the title with its scope and tags in the next, and the text under them; no save was attempted",
         start: || page(Destination::Hosts),
         prepare: seed_notes,
         install: show_notes_edit,
@@ -7762,8 +7774,8 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "设置 · 工作区模块、AI 提供方与 MCP",
         category: Category::Settings,
         fixture: "default preferences; nothing is saved and no MCP listener runs",
-        evidence: "shows the module switches as one flat group under one-line subtitles, \
-                   then the AI providers and the MCP server sections",
+        evidence: "shows the module switches as the rows of one titled card, then the card of the \
+                   AI providers, which is empty",
         start: || page(Destination::Settings),
         prepare: nothing,
         install: show_settings_workspace,
@@ -9367,6 +9379,7 @@ pub const SCENARIOS: &[Scenario] = &[
     chat_overlay!("delete", "删除对话", Delete, false),
     chat_overlay!("regenerate", "重试较早回复", Regenerate, false),
     chat_overlay!("review-command", "终端命令审批", Command, true),
+    chat_overlay!("review-danger", "高危命令审批", Danger, true),
     chat_overlay!("review-file", "单个文件审批", File, true),
     chat_overlay!("review-files", "多文件审批", Files, true),
     chat_overlay!("review-sessions", "跨会话写入审批", Sessions, true),
@@ -9642,6 +9655,9 @@ pub fn install(
     view.set_capture_density(variant.density, cx);
     view.set_capture_zoom(variant.zoom, cx);
     view.set_capture_motion(Motion::Reduced, cx);
+    if let Some(preset) = more::preset_of(scenario.id) {
+        view.capture_theme_preset(preset, cx);
+    }
     (scenario.install)(view, window, cx)?;
     view.capture_session_metrics();
     Ok(())

@@ -388,11 +388,7 @@ impl ShelluneView {
             .debug_selector(|| "settings.tool_policy.grants".to_owned())
             .child(self.settings_group(
                 "tool-policy",
-                super::settings::words(
-                    self.workspace.locale(),
-                    "What tools may do",
-                    "工具可以做什么",
-                ),
+                copy::workbench_ux::workbench_ux_for(self.workspace.locale()).settings_tool_policy,
                 Some(strings.settings_hint),
                 grants,
             ));
