@@ -48,6 +48,10 @@ impl TerminalPane {
         let Some(panel) = layout.panel else {
             return false;
         };
+        // Beside the marks alone the header also says the keyboard's command.
+        if self.block_details.is_some() && px(panel.width) < metrics.scale(BLOCK_PANEL_MARKS) {
+            return true;
+        }
         let strings = self.locale.strings();
         let size = metrics.label_size();
         let tab_edges = f32::from(
@@ -322,7 +326,6 @@ impl TerminalPane {
         let height = px(frame.height - self.block_panel_reserved(metrics))
             .max(metrics.scale(BLOCK_ROW_HEIGHT))
             .max(px(fit.height));
-        panel = panel.child(self.block_header(metrics, strings, viewport, cx));
         let narrow = px(frame.width) < metrics.scale(BLOCK_PANEL_NARROW);
         let face = match self.block_details {
             None => BlockRowFace::Full,
@@ -330,6 +333,7 @@ impl TerminalPane {
             Some(_) if narrow => BlockRowFace::Short,
             Some(_) => BlockRowFace::Untimed,
         };
+        panel = panel.child(self.block_header(metrics, strings, viewport, face, cx));
         let rows = self.block_rows_region(metrics, strings, height, face, cx);
         let Some(id) = self.block_details else {
             return panel.child(rows);
@@ -1018,11 +1022,15 @@ impl TerminalPane {
     /// header itself rather than remembered;
     /// the keyboard's filter is ringed while the panel holds the keyboard. A panel too
     /// narrow for the five on one line folds them into one drop-down (R5).
+    ///
+    /// Where the rows are marks alone, the command of the row the keyboard is on stands
+    /// here, in place of the count, unless the open details already say it.
     fn block_header(
         &self,
         metrics: Metrics,
         strings: &'static crate::app::copy::Strings,
         viewport: gpui::Size<Pixels>,
+        face: BlockRowFace,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut header = div()
@@ -1076,8 +1084,33 @@ impl TerminalPane {
                 .text_color(theme::swatch(shell_palette::TEXT_MUTED))
                 .child(SharedString::from(count))
         });
+        let on_rows = self.blocks_focused && self.blocks_part == BlocksPart::Rows;
+        let marked = (on_rows && face == BlockRowFace::Mark)
+            .then(|| self.selected_block_id())
+            .flatten()
+            .filter(|id| self.block_details != Some(*id))
+            .map(|id| {
+                let command = self
+                    .core
+                    .command_block_command(id)
+                    .and_then(|command| {
+                        // The header is one line high.
+                        let line = command.lines().find(|line| !line.trim().is_empty())?;
+                        Some(line.to_owned())
+                    })
+                    .unwrap_or_else(|| strings.terminal_rerun_empty.to_owned());
+                div()
+                    .truncate()
+                    .text_left()
+                    .font_family(monospace_family())
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                    .debug_selector(move || format!("terminal.blocks.marked.{}", id.get()))
+                    .child(components::line_text(command))
+            });
+        let said = marked.or(count);
         header
-            .child(div().min_w_0().flex_1().text_right().children(count))
+            .child(div().min_w_0().flex_1().text_right().children(said))
             .child(
                 components::icon_only_button(Icon::Minimize, metrics)
                     .id("terminal.blocks.hide")

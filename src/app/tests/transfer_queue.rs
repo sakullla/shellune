@@ -180,7 +180,6 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
                 }
             })
         });
-        redraw(cx);
     };
     let height =
         |cx: &mut VisualTestContext, part: &str| f32::from(bounds_of(cx, part).size.height);
@@ -424,8 +423,6 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
             pane.set_presentation(TerminalMode::Integrated, cx)
         });
     });
-    redraw(cx);
-    redraw(cx);
     // By its start: a notification of the transfers is over its end.
     let row = bounds_of(cx, "terminal.block.1");
     let start = point(row.left() + px(20.0), row.center().y);
@@ -471,6 +468,79 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
             (false, false) => {}
         }
         cx.run_until_parked();
+        // A window restored, snapped or given a panel changes the pane's width in one step.
+        // Nothing draws the window after that but the window itself.
+        for (from, to) in [
+            ((2560.0, 1440.0), Some(small)),
+            ((1920.0, 1080.0), Some(small)),
+            ((1920.0, 1080.0), Some((1120.0, 720.0))),
+            // The assistant opens beside the terminal.
+            ((1000.0, 700.0), None),
+        ] {
+            if split && to.is_none() {
+                continue;
+            }
+            set(cx, Zoom::Regular, theme::UiDensity::Regular, from);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| view.clear_toasts_for_test(cx));
+                pane.update(app, |pane, cx| pane.open_block_details_for_test(2, cx));
+            });
+            let before = bounds_of(cx, "terminal.blocks").size.width;
+            match to {
+                Some(to) => cx.simulate_resize(size(px(to.0), px(to.1))),
+                None => cx.update(|_, app| {
+                    view.update(app, |view, cx| view.toggle_ai_side_panel(cx));
+                }),
+            }
+            cx.run_until_parked();
+            let case = format!("split {split}, ended {ended}, {from:?} to {to:?}");
+            let panel = bounds_of(cx, "terminal.blocks");
+            assert!(panel.size.width < before, "{case}: the pane is narrower");
+            let drawn = |cx: &mut VisualTestContext| {
+                let detail = bounds_of(cx, "terminal.block.detail.2");
+                assert_inside_bounds(detail, bounds_of(cx, "terminal.blocks"), &case);
+                let always = ["status", "duration", "rerun", "more", "close", "command"];
+                let mut parts = vec![detail];
+                for name in always.into_iter().chain(ended.then_some("rerun_reason")) {
+                    let bounds = part(cx, name).unwrap_or_else(|| panic!("{case}: {name}"));
+                    assert_inside_bounds(bounds, detail, &format!("{case}: {name}"));
+                    parts.push(bounds);
+                }
+                parts
+            };
+            let settled = drawn(cx);
+            redraw(cx);
+            assert_eq!(settled, drawn(cx), "{case}: another frame changes nothing");
+        }
+        if split {
+            // The list has room for the marks alone: the header says which command the
+            // keyboard is on, until the details do.
+            for zoom in [Zoom::Regular, Zoom::Comfortable] {
+                set(cx, zoom, theme::UiDensity::Comfortable, small);
+                cx.update(|window, app| {
+                    window.focus(pane.read(app).focus_handle());
+                    pane.update(app, |pane, cx| pane.open_block_details_for_test(2, cx));
+                });
+                cx.dispatch_action(crate::app::keymap::TerminalFocusBlocks);
+                tap(cx, "down");
+                assert!(cx.debug_bounds("terminal.block.command").is_none());
+                assert!(cx.debug_bounds("terminal.blocks.marked.2").is_none());
+                let detail = bounds_of(cx, "terminal.block.detail.2");
+                let header = bounds_of(cx, "terminal.blocks.header");
+                for (key, block) in [("home", 1), ("end", 3)] {
+                    tap(cx, key);
+                    let said = bounds_of(cx, &format!("terminal.blocks.marked.{block}"));
+                    assert_inside_bounds(said, header, "the keyboard's command");
+                    assert!(said.size.width >= px(130.0), "{zoom:?}: {said:?}");
+                    assert!(said.right() <= bounds_of(cx, "terminal.blocks.hide").left());
+                }
+                assert_eq!(detail, bounds_of(cx, "terminal.block.detail.2"));
+                assert_eq!(header, bounds_of(cx, "terminal.blocks.header"));
+                tap(cx, "enter");
+                bounds_of(cx, "terminal.block.detail.3");
+                assert!(cx.debug_bounds("terminal.blocks.marked.3").is_none());
+            }
+        }
         for (block, window, zoom, density, locale) in [2_u64, 3]
             .into_iter()
             .flat_map(|b| [small, (1120.0, 720.0), (1120.0, 480.0)].map(|w| (b, w)))
@@ -494,8 +564,6 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
                     pane.open_block_details_for_test(block, cx);
                 });
             });
-            redraw(cx);
-            redraw(cx);
             let detail = bounds_of(cx, &format!("terminal.block.detail.{block}"));
             assert_inside_bounds(detail, bounds_of(cx, "terminal.blocks"), &case);
             let failed = block == 2;

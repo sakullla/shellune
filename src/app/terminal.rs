@@ -15938,8 +15938,11 @@ impl TerminalPane {
             if let Some(bounds) = bounds.first()
                 && weak
                     .update(cx, |pane, cx| {
+                        let measured = pane.viewport.map(|viewport| viewport.size);
                         let changed = pane.apply_viewport(*bounds, cx);
-                        changed && pane.search_open
+                        // The open details were laid out in the size measured before.
+                        let resized = measured != Some(bounds.size);
+                        (changed && pane.search_open) || (resized && pane.block_details.is_some())
                     })
                     .unwrap_or(false)
             {
