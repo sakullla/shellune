@@ -226,7 +226,7 @@ impl ShelluneView {
                 } else {
                     words.md_table_copy
                 },
-                Variant::Secondary,
+                Variant::Ghost,
                 components::ButtonSize::Compact,
                 metrics,
             )

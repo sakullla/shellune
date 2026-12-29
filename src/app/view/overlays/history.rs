@@ -727,7 +727,7 @@ impl ShelluneView {
                     "history.run",
                     ops.history_run_confirm,
                     HistoryAction::Run,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     "Shift+Enter",
                 ),
             ] {

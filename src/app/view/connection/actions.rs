@@ -59,7 +59,7 @@ impl ShelluneView {
             RemoteStatus::Connecting => row.child(button(
                 "remote.cancel",
                 strings.remote_cancel_attempt,
-                Variant::Secondary,
+                Variant::Ghost,
                 Self::close_remote,
             )),
             RemoteStatus::VerifyingHost(_) => row
@@ -161,7 +161,7 @@ impl ShelluneView {
             RemoteStatus::Failed(failure) if !failure.retryable() => row.child(button(
                 "remote.dismiss",
                 strings.palette_key_close,
-                Variant::Secondary,
+                Variant::Ghost,
                 Self::close_remote,
             )),
             RemoteStatus::Failed(failure) if !failure.sign_in() && !self.remote_edit_auth => row
@@ -218,7 +218,7 @@ impl ShelluneView {
                         row = row.child(div().flex().flex_1().child(button(
                             "remote.vault.unlock",
                             self.security_strings().lock_unlock,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             |view, cx| {
                                 if let Some(panel) = view.remote.as_mut() {
                                     panel.clear_form_error();

@@ -1510,7 +1510,7 @@ impl ShelluneView {
                 ListKind::Script,
                 ListAction::Add,
                 strings.script_add,
-                Variant::Secondary,
+                Variant::Ghost,
                 format!("{prefix}.script.add"),
                 pointed,
                 cx,
@@ -1626,7 +1626,6 @@ impl ShelluneView {
                             ring(
                                 components::compact_button(
                                     copy::security_for(self.workspace.locale()).lock_unlock,
-                                    // Secondary, so the ring of the arrows shows on it.
                                     Variant::Secondary,
                                     metrics,
                                 ),
@@ -1912,7 +1911,7 @@ impl ShelluneView {
                     ListKind::Triggers,
                     ListAction::Add,
                     strings.triggers_add,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     format!("{prefix}.add"),
                     pointed,
                     cx,

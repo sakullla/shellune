@@ -242,7 +242,7 @@ impl ShelluneView {
             .flex_none()
             .w_full()
             .min_w_0()
-            .pb(metrics.space(components::PAGE_TITLE_GAP) - metrics.space(spacing::TIGHT))
+            .pb(components::page_title_gap(metrics) - metrics.space(spacing::TIGHT))
             .gap(metrics.space(spacing::TIGHT))
             .child(scroll_strip)
             .when(self.settings_nav.nav_focus, |column| {

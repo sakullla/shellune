@@ -346,7 +346,7 @@ impl ShelluneView {
             .text_button(
                 SharedString::from(format!("{prefix}.save")),
                 strings.host_save,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
                 move |this, cx| this.host_editor_action(ssh, controls::SAVE_ACTION, cx),
             )
@@ -375,7 +375,9 @@ impl ShelluneView {
             )));
         footer
             .children(self.host_feedback(ssh, prefix, cx))
-            .child(ring(self.host_test_footer_button(prefix, ssh, cx), 0))
+            .child(ring(self.host_test_footer_button(prefix, ssh, cx), 0).ml(
+                -components::button_inset(components::ButtonSize::Regular, metrics),
+            ))
             .child(div().flex_1().min_w_0())
             .child(ring(cancel, 1))
             .child(ring(save, controls::SAVE_ACTION))

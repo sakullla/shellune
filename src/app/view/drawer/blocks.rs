@@ -713,7 +713,7 @@ impl ShelluneView {
                 components::icon_label_button_sized(
                     Icon::Pencil,
                     linkage.block_edit,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     ButtonSize::Compact,
                     metrics,
                 ),

@@ -238,7 +238,7 @@ impl ShelluneView {
             .min_w_0()
             .w_full()
             .gap(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::HALF))
+            .py(metrics.roomy(spacing::HALF, spacing::HAIRLINE))
             .text_size(metrics.caption_size())
             .debug_selector(move || format!("{prefix}.timeline.{index}"))
             .child(
@@ -441,7 +441,11 @@ impl ShelluneView {
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(metrics.space(spacing::HALF));
+            .mr(-components::button_inset(
+                components::ButtonSize::Compact,
+                metrics,
+            ))
+            .gap(metrics.roomy(spacing::HALF, spacing::TIGHT));
         if stderr_only || (stderr_count > 0 && has_stdout) {
             let tip = if stderr_only {
                 self.batch_label("Show all output", "显示全部输出")
@@ -457,11 +461,7 @@ impl ShelluneView {
                         Icon::Filter
                     },
                     format!("stderr · {stderr_count}"),
-                    if stderr_only {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
+                    Variant::Ghost,
                     cx,
                     move |this, cx| {
                         if !pane.is_current(this, run, host) {

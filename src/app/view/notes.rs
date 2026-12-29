@@ -3852,7 +3852,7 @@ impl ShelluneView {
             .child(
                 components::compact_button_with_state(
                     strings.template_new,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     if can_write {
                         ControlState::Resting
                     } else {
@@ -4016,7 +4016,7 @@ impl ShelluneView {
             })
             .when(editor_open, |bar| {
                 bar.child(
-                    components::button(strings.template_insert_btn, Variant::Secondary, metrics)
+                    components::button(strings.template_insert_btn, Variant::Ghost, metrics)
                         .id("notes.template_manager.insert")
                         .debug_selector(|| "notes.template_manager.insert".to_owned())
                         .on_click(cx.listener(|this, _event, window, cx| {
@@ -5503,7 +5503,7 @@ impl ShelluneView {
         // The page has one solid button: Save while a note is written, and the empty
         // library's own New note (R1).
         let new_variant = if self.notes_panel.editor.is_some() || self.notes.notes().is_empty() {
-            Variant::Secondary
+            Variant::Ghost
         } else {
             Variant::Primary
         };
@@ -5928,7 +5928,7 @@ impl ShelluneView {
         }
         let library_empty = self.notes.notes().is_empty();
         let new_button_variant = if library_empty {
-            Variant::Secondary
+            Variant::Ghost
         } else {
             Variant::Primary
         };
@@ -7013,12 +7013,8 @@ impl ShelluneView {
                         .flex_none()
                         .child(
                             self.panel_menu_stop(
-                                components::button(
-                                    strings.from_template,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id("notes.empty.from_template"),
+                                components::button(strings.from_template, Variant::Ghost, metrics)
+                                    .id("notes.empty.from_template"),
                                 move |this, window, cx| {
                                     this.toggle_picker(
                                         PickerKind::NotesTemplates,
@@ -7046,17 +7042,14 @@ impl ShelluneView {
                             cx,
                         ));
 
-                    let import_btn = components::button(
-                        strings.import_markdown_action,
-                        Variant::Secondary,
-                        metrics,
-                    )
-                    .id("notes.empty.import")
-                    .map(|btn| self.panel_stop(btn))
-                    .debug_selector(|| "notes.empty.import".to_owned())
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.import_note_markdown(cx);
-                    }));
+                    let import_btn =
+                        components::button(strings.import_markdown_action, Variant::Ghost, metrics)
+                            .id("notes.empty.import")
+                            .map(|btn| self.panel_stop(btn))
+                            .debug_selector(|| "notes.empty.import".to_owned())
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.import_note_markdown(cx);
+                            }));
 
                     row = row.child(template_btn).child(import_btn);
                 }
@@ -7443,24 +7436,20 @@ impl ShelluneView {
                 None
             } else if matching_session.is_some() {
                 Some(
-                    components::compact_button(
-                        strings.jump_to_session,
-                        Variant::Secondary,
-                        metrics,
-                    )
-                    .flex_none()
-                    .id("notes.detail.jump_session")
-                    .debug_selector(|| "notes.detail.jump_session".to_owned())
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.notes_jump_or_connect_scope(&note_scope, window, cx);
-                    })),
+                    components::compact_button(strings.jump_to_session, Variant::Ghost, metrics)
+                        .flex_none()
+                        .id("notes.detail.jump_session")
+                        .debug_selector(|| "notes.detail.jump_session".to_owned())
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.notes_jump_or_connect_scope(&note_scope, window, cx);
+                        })),
                 )
             } else if let NoteScope::Host { host_id } = note.scope()
                 && let Some(rec) = self.book.connection(*host_id)
             {
                 let label = copy::fill(strings.connect_target_host, &[("name", rec.name())]);
                 Some(
-                    components::compact_button(label, Variant::Secondary, metrics)
+                    components::compact_button(label, Variant::Ghost, metrics)
                         .flex_none()
                         .id("notes.detail.connect_host")
                         .debug_selector(|| "notes.detail.connect_host".to_owned())
@@ -8228,7 +8217,7 @@ impl ShelluneView {
                         .child(
                             components::compact_button_with_state(
                                 strings.runbook_run_step,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 if live_terminal {
                                     ControlState::Resting
                                 } else {

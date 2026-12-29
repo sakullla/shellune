@@ -183,7 +183,7 @@ impl ShelluneView {
             .child(self.text_button(
                 SharedString::from("block.draft.copy"),
                 strings.terminal_copy,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
                 |view, cx| {
                     if let Some(draft) = &view.block_draft {
@@ -234,7 +234,7 @@ impl ShelluneView {
             footer = footer.child(self.text_button(
                 SharedString::from("block.draft.run"),
                 ux.snippet_run,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
                 |view, cx| view.apply_block_draft(true, false, cx),
             ));

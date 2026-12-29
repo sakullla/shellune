@@ -435,29 +435,23 @@ impl TerminalPane {
             );
 
         let include_output = inline.include_recent_output;
-        let output_toggle = components::compact_button(
-            strings.inline_include_output,
-            if include_output {
-                Variant::Secondary
-            } else {
-                Variant::Ghost
-            },
-            metrics,
-        )
-        .flex_none()
-        .id("terminal.inline_ai.include_output")
-        .debug_selector(|| "terminal.inline_ai.include_output".to_owned())
-        .tooltip(components::tooltip(strings.inline_include_output_hint))
-        .when(include_output, |btn| {
-            btn.bg(theme::swatch(shell_palette::ACCENT_TINT))
-                .text_color(theme::swatch(shell_palette::ACCENT_ON_TINT))
-        })
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            if let Some(inline) = &mut this.inline_ai {
-                inline.include_recent_output = !inline.include_recent_output;
-                cx.notify();
-            }
-        }));
+        let output_toggle =
+            components::compact_button(strings.inline_include_output, Variant::Ghost, metrics)
+                .map(|button| components::marked_choice(button, include_output, metrics))
+                .flex_none()
+                .id("terminal.inline_ai.include_output")
+                .debug_selector(|| "terminal.inline_ai.include_output".to_owned())
+                .tooltip(components::tooltip(strings.inline_include_output_hint))
+                .when(include_output, |btn| {
+                    btn.bg(theme::swatch(shell_palette::ACCENT_TINT))
+                        .text_color(theme::swatch(shell_palette::ACCENT_ON_TINT))
+                })
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    if let Some(inline) = &mut this.inline_ai {
+                        inline.include_recent_output = !inline.include_recent_output;
+                        cx.notify();
+                    }
+                }));
 
         let body: AnyElement = match &inline.phase {
             InlineAiPhase::Editing => div()
@@ -571,7 +565,7 @@ impl TerminalPane {
                     })),
             )
             .child(
-                components::compact_button(strings.inline_run, Variant::Secondary, metrics)
+                components::compact_button(strings.inline_run, Variant::Ghost, metrics)
                     .id("terminal.inline_ai.run")
                     .debug_selector(|| "terminal.inline_ai.run".to_owned())
                     .on_click(cx.listener(|this, _event, window, cx| {

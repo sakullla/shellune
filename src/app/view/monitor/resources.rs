@@ -11,6 +11,9 @@ use shellune_ssh::monitor::ResourceSnapshot;
 /// Room of the small trend beside a value, before scaling. It gives way first.
 const SPARK_WIDTH: f32 = 96.0;
 const SPARK_HEIGHT: f32 = 28.0;
+/// One height for the summaries of a page: that of the two rates of the network, so two
+/// summaries side by side stand on one line.
+const PAGE_SUMMARY_HEIGHT: f32 = 40.0;
 /// One edge for all four values, whatever their unit.
 const VALUE_WIDTH: f32 = 92.0;
 /// The least one processor core needs for its name and its figure.
@@ -23,11 +26,11 @@ struct ResourceData<'a> {
     session_id: SessionId,
     kind: MonitorSourceKind,
     connected: bool,
-    fullscreen: bool,
     state: &'a SessionMonitorState,
     snapshot: &'a ResourceSnapshot,
     ux: &'static MonitorUxStrings,
     metrics: Metrics,
+    fullscreen: bool,
     two_columns: bool,
     trends: bool,
 }
@@ -42,7 +45,7 @@ impl ResourceData<'_> {
     }
 
     fn open(&self, section: MonitorChartKind) -> bool {
-        self.state.section_open(section, self.fullscreen)
+        self.state.section_open(section)
     }
 }
 
@@ -116,11 +119,11 @@ impl ShelluneView {
             session_id,
             kind,
             connected,
-            fullscreen,
             state: st,
             snapshot: snap,
             ux,
             metrics,
+            fullscreen,
             two_columns,
             trends: st.sampler.history().len() >= 2,
         };
@@ -145,7 +148,11 @@ impl ShelluneView {
             .chain([host])
             .map(IntoElement::into_any_element);
         content.child(
-            components::plain_section("monitor.sections", None, None, rows, metrics).flex_none(),
+            components::plain_section("monitor.sections", None, None, rows, metrics)
+                .flex_none()
+                .when(fullscreen, |sections| {
+                    sections.gap(metrics.roomy(spacing::HAIRLINE, spacing::TIGHT))
+                }),
         )
     }
 
@@ -161,7 +168,6 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let (metrics, ux, session_id) = (data.metrics, data.ux, data.session_id);
-        let fullscreen = data.fullscreen;
         let open = data.open(section);
         let id = section.id();
         let high = summary
@@ -171,8 +177,16 @@ impl ShelluneView {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(metrics.space(spacing::TIGHT))
-            .min_h(metrics.scale(SPARK_HEIGHT))
+            .gap(if data.fullscreen {
+                metrics.roomy(spacing::TIGHT, spacing::BASE)
+            } else {
+                metrics.space(spacing::TIGHT)
+            })
+            .min_h(metrics.scale(if data.fullscreen {
+                PAGE_SUMMARY_HEIGHT
+            } else {
+                SPARK_HEIGHT
+            }))
             .child(
                 div()
                     .flex()
@@ -256,7 +270,7 @@ impl ShelluneView {
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.monitor
                     .ensure(session_id, &view.monitor_prefs)
-                    .toggle_section(section, fullscreen);
+                    .toggle_section(section);
                 cx.notify();
             }))
             .child(line);
@@ -611,8 +625,35 @@ impl ShelluneView {
             .debug_selector(|| "monitor.host".to_owned())
             .child(
                 self.monitor_stop(
-                    quiet_disclosure(expanded, ux.host_info, metrics)
+                    // Its name stands under the names of the sections and its arrow under
+                    // theirs, rather than an arrow in front of the name.
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .min_w_0()
+                        .min_h(metrics.hit_target())
                         .px(metrics.space(spacing::TIGHT))
+                        .rounded(metrics.radius_small())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
+                        .child(
+                            div()
+                                .text_size(metrics.label_size())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                .child(ux.host_info),
+                        )
+                        .child(icons::icon(
+                            if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            metrics.small_icon_size(),
+                            theme::swatch(palette::TEXT_MUTED),
+                        ))
                         .id("monitor.host.toggle"),
                 )
                 .debug_selector(|| "monitor.host.toggle".to_owned())
@@ -1251,7 +1292,7 @@ fn monitor_columns(sections: Vec<Div>, two_columns: bool, metrics: Metrics) -> V
                 .flex()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.space(spacing::WIDE))
+                .gap(metrics.roomy(spacing::WIDE, spacing::SPACIOUS))
                 .child(left.flex_1())
                 .child(right.flex_1()),
         );

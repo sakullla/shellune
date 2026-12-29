@@ -13183,7 +13183,7 @@ impl TerminalPane {
                     components::icon_label_button(
                         Icon::Refresh,
                         strings.serial_reconnect,
-                        components::Variant::Secondary,
+                        components::Variant::Ghost,
                         metrics,
                     )
                     .h(metrics.hit_target())
@@ -13218,27 +13218,26 @@ impl TerminalPane {
                     .child(SharedString::from(device_summary)),
             )
             .child(
-                components::compact_button(
-                    baud_label,
-                    if baud_picker_open || pending_baud.is_some() {
-                        components::Variant::Secondary
-                    } else {
-                        components::Variant::Ghost
-                    },
-                    metrics,
-                )
-                .h(metrics.hit_target())
-                .px(metrics.scale(spacing::TIGHT))
-                .font_family(monospace_family())
-                .id("serial.baud")
-                .debug_selector(|| "serial.baud".to_owned())
-                .tooltip(components::tooltip(baud_tooltip))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    if let Some(serial) = this.serial.as_mut() {
-                        serial.toggle_baud_picker();
-                        cx.notify();
-                    }
-                })),
+                components::compact_button(baud_label, components::Variant::Ghost, metrics)
+                    .map(|button| {
+                        components::marked_choice(
+                            button,
+                            baud_picker_open || pending_baud.is_some(),
+                            metrics,
+                        )
+                    })
+                    .h(metrics.hit_target())
+                    .px(metrics.scale(spacing::TIGHT))
+                    .font_family(monospace_family())
+                    .id("serial.baud")
+                    .debug_selector(|| "serial.baud".to_owned())
+                    .tooltip(components::tooltip(baud_tooltip))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        if let Some(serial) = this.serial.as_mut() {
+                            serial.toggle_baud_picker();
+                            cx.notify();
+                        }
+                    })),
             )
             .child(components::divider_vertical(metrics))
             // The two send habits and the refresh are the toolbar's own quiet buttons,
@@ -13246,13 +13245,10 @@ impl TerminalPane {
             .child(
                 components::compact_button(
                     format!("{} {echo}", strings.serial_echo),
-                    if echo_on {
-                        components::Variant::Secondary
-                    } else {
-                        components::Variant::Ghost
-                    },
+                    components::Variant::Ghost,
                     metrics,
                 )
+                .map(|button| components::marked_choice(button, echo_on, metrics))
                 .h(metrics.hit_target())
                 .px(metrics.scale(spacing::TIGHT))
                 .id("serial.echo")
@@ -13386,46 +13382,30 @@ impl TerminalPane {
 
                 row.child(components::divider_vertical(metrics))
                     .child(
-                        components::compact_button(
-                            "DTR",
-                            if dtr_on {
-                                components::Variant::Secondary
-                            } else {
-                                components::Variant::Ghost
-                            },
-                            metrics,
-                        )
-                        .h(metrics.hit_target())
-                        .px(metrics.scale(spacing::TIGHT))
-                        .id("serial.dtr")
-                        .debug_selector(|| "serial.dtr".to_owned())
-                        .tooltip(components::tooltip(SharedString::from(dtr_tooltip)))
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
+                        components::compact_button("DTR", components::Variant::Ghost, metrics)
+                            .map(|button| components::marked_choice(button, dtr_on, metrics))
+                            .h(metrics.hit_target())
+                            .px(metrics.scale(spacing::TIGHT))
+                            .id("serial.dtr")
+                            .debug_selector(|| "serial.dtr".to_owned())
+                            .tooltip(components::tooltip(SharedString::from(dtr_tooltip)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.toggle_serial_dtr(cx);
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        components::compact_button(
-                            "RTS",
-                            if !hw_flow && rts_on {
-                                components::Variant::Secondary
-                            } else {
-                                components::Variant::Ghost
-                            },
-                            metrics,
-                        )
-                        .h(metrics.hit_target())
-                        .px(metrics.scale(spacing::TIGHT))
-                        .id("serial.rts")
-                        .debug_selector(|| "serial.rts".to_owned())
-                        .tooltip(components::tooltip(SharedString::from(rts_tooltip)))
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
+                        components::compact_button("RTS", components::Variant::Ghost, metrics)
+                            .map(|button| {
+                                components::marked_choice(button, !hw_flow && rts_on, metrics)
+                            })
+                            .h(metrics.hit_target())
+                            .px(metrics.scale(spacing::TIGHT))
+                            .id("serial.rts")
+                            .debug_selector(|| "serial.rts".to_owned())
+                            .tooltip(components::tooltip(SharedString::from(rts_tooltip)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.toggle_serial_rts(cx);
-                            },
-                        )),
+                            })),
                     )
                     .child(modem_group)
                     .child(components::divider_vertical(metrics))
@@ -13563,7 +13543,7 @@ impl TerminalPane {
                         components::icon_label_button(
                             Icon::Plug,
                             label,
-                            components::Variant::Secondary,
+                            components::Variant::Ghost,
                             metrics,
                         )
                         .h(metrics.scale(SERIAL_PORT_CHIP_HEIGHT))
@@ -13666,13 +13646,10 @@ impl TerminalPane {
                     sub = sub.child(
                         components::compact_button(
                             rate.to_string(),
-                            if selected {
-                                components::Variant::Secondary
-                            } else {
-                                components::Variant::Ghost
-                            },
+                            components::Variant::Ghost,
                             metrics,
                         )
+                        .map(|button| components::marked_choice(button, selected, metrics))
                         .font_family(monospace_family())
                         .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector.clone())
@@ -15613,7 +15590,7 @@ impl TerminalPane {
                 .child(
                     components::compact_button(
                         linkage.failure_explain,
-                        components::Variant::Secondary,
+                        components::Variant::Ghost,
                         metrics,
                     )
                     .flex_none()

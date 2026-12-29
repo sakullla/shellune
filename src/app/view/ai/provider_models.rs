@@ -168,37 +168,30 @@ impl ShelluneView {
             .child(toggle)
             .when(open, |el| {
                 el.child(
-                    components::compact_button(
-                        enabled,
-                        if selected_only {
-                            Variant::Secondary
-                        } else {
-                            Variant::Ghost
-                        },
-                        metrics,
-                    )
-                    .id("settings.ai.models.enabled")
-                    .debug_selector(|| "settings.ai.models.enabled".into())
-                    .when(selected_only, |button| {
-                        button
-                            .bg(theme::swatch(palette::ACCENT_TINT))
-                            .text_color(theme::swatch(palette::ACCENT_ON_TINT))
-                    })
-                    .tooltip(components::tooltip(match (zh, selected_only) {
-                        (true, true) => "显示全部模型",
-                        (true, false) => "只看已选模型",
-                        (false, true) => "Show all models",
-                        (false, false) => "Show selected models only",
-                    }))
-                    .when(!locked, |button| {
-                        button.on_click(cx.listener(|view, _, window, cx| {
-                            if let Some(editor) = view.ai_provider_editor.as_mut() {
-                                editor.catalog.selected_only = !editor.catalog.selected_only;
-                                window.focus(editor.model_filter.read(cx).focus_handle());
-                                cx.notify();
-                            }
+                    components::compact_button(enabled, Variant::Ghost, metrics)
+                        .map(|button| components::marked_choice(button, selected_only, metrics))
+                        .id("settings.ai.models.enabled")
+                        .debug_selector(|| "settings.ai.models.enabled".into())
+                        .when(selected_only, |button| {
+                            button
+                                .bg(theme::swatch(palette::ACCENT_TINT))
+                                .text_color(theme::swatch(palette::ACCENT_ON_TINT))
+                        })
+                        .tooltip(components::tooltip(match (zh, selected_only) {
+                            (true, true) => "显示全部模型",
+                            (true, false) => "只看已选模型",
+                            (false, true) => "Show all models",
+                            (false, false) => "Show selected models only",
                         }))
-                    }),
+                        .when(!locked, |button| {
+                            button.on_click(cx.listener(|view, _, window, cx| {
+                                if let Some(editor) = view.ai_provider_editor.as_mut() {
+                                    editor.catalog.selected_only = !editor.catalog.selected_only;
+                                    window.focus(editor.model_filter.read(cx).focus_handle());
+                                    cx.notify();
+                                }
+                            }))
+                        }),
                 )
                 .child(div().flex_1())
                 .child(

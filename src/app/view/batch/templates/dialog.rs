@@ -1,7 +1,7 @@
 //! Template browser, ordered step editor, and final parameter preview.
 use super::*;
 use Action::*;
-use Variant::{Danger, Ghost, Primary, Secondary};
+use Variant::{Danger, Ghost, Primary};
 
 const TEMPLATE_CONCURRENCY_WIDTH: f32 = 80.0;
 
@@ -76,12 +76,39 @@ impl Browser {
         m: Metrics,
         cx: &mut Context<ShelluneView>,
     ) -> Stateful<Div> {
-        let id = id.into();
-        let button = if self.focused == Some(action) {
+        let button = self.face(label, action, variant, m);
+        self.command(button, id.into(), action, cx)
+    }
+
+    /// A choice that stays on, marked the way every other one is.
+    fn toggle(
+        &self,
+        id: impl Into<String>,
+        label: &'static str,
+        action: Action,
+        on: bool,
+        m: Metrics,
+        cx: &mut Context<ShelluneView>,
+    ) -> Stateful<Div> {
+        let button = components::marked_choice(self.face(label, action, Ghost, m), on, m);
+        self.command(button, id.into(), action, cx)
+    }
+
+    fn face(&self, label: &'static str, action: Action, variant: Variant, m: Metrics) -> Div {
+        if self.focused == Some(action) {
             components::compact_button_with_state(label, variant, ControlState::Focused, m)
         } else {
             components::compact_button(label, variant, m)
-        };
+        }
+    }
+
+    fn command(
+        &self,
+        button: Div,
+        id: String,
+        action: Action,
+        cx: &mut Context<ShelluneView>,
+    ) -> Stateful<Div> {
         button
             .id(SharedString::from(id.clone()))
             .debug_selector(move || id.clone())
@@ -255,7 +282,7 @@ impl ShelluneView {
                         "batch.templates.back",
                         l("Keep", "保留"),
                         Back,
-                        Secondary,
+                        Variant::Secondary,
                         m,
                         cx,
                     ))
@@ -300,7 +327,7 @@ impl ShelluneView {
                     "batch.templates.from_draft",
                     l("Save draft as template", "将草稿另存为模板"),
                     FromDraft,
-                    Secondary,
+                    Ghost,
                     m,
                     cx,
                 ));
@@ -360,7 +387,7 @@ impl ShelluneView {
                         "batch.templates.create",
                         l("New template", "新建模板"),
                         Create,
-                        Secondary,
+                        Ghost,
                         m,
                         cx,
                     ))
@@ -470,7 +497,7 @@ impl ShelluneView {
             "batch.templates.copy",
             l("Copy & edit", "复制并修改"),
             Copy,
-            Secondary,
+            Ghost,
             m,
             cx,
         ));
@@ -480,7 +507,7 @@ impl ShelluneView {
                     "batch.templates.edit",
                     l("Edit", "编辑"),
                     Edit,
-                    Secondary,
+                    Ghost,
                     m,
                     cx,
                 ))
@@ -676,7 +703,7 @@ impl ShelluneView {
                 if failure == ed.on_failure {
                     Primary
                 } else {
-                    Secondary
+                    Ghost
                 },
                 m,
                 cx,
@@ -728,7 +755,7 @@ impl ShelluneView {
             match line {
                 Line::Command(f, on) => {
                     body = body
-                        .child(controls.child(b.button(
+                        .child(controls.child(b.toggle(
                             format!("batch.templates.parameters.{i}"),
                             if *on {
                                 l("Parameters on", "参数已开启")
@@ -736,7 +763,7 @@ impl ShelluneView {
                                 l("Enable parameters", "启用参数")
                             },
                             ToggleParameters(i),
-                            if *on { Primary } else { Secondary },
+                            *on,
                             m,
                             cx,
                         )))
@@ -747,7 +774,7 @@ impl ShelluneView {
                         format!("batch.templates.convert.{i}"),
                         l("Convert to text", "转为普通命令"),
                         Convert(i),
-                        Secondary,
+                        Ghost,
                         m,
                         cx,
                     )));
@@ -790,7 +817,7 @@ impl ShelluneView {
             "batch.templates.add",
             l("Add command", "添加命令"),
             Add(None),
-            Secondary,
+            Ghost,
             m,
             cx,
         ));
@@ -809,7 +836,7 @@ impl ShelluneView {
                 format!("batch.templates.add.{i}"),
                 self.operation_name(op),
                 Add(Some(op)),
-                Secondary,
+                Ghost,
                 m,
                 cx,
             ));

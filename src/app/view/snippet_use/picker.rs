@@ -107,7 +107,7 @@ impl ShelluneView {
         {
             return;
         }
-        let row = self.metrics().scale(COMMAND_ROW_HEIGHT);
+        let row = command_row_height(self.metrics());
         let Some(picker) = self.snippet_picker.as_mut() else {
             return;
         };
@@ -211,7 +211,7 @@ impl ShelluneView {
             .items_center()
             .justify_center()
             .gap(metrics.space(spacing::SNUG))
-            .h(metrics.scale(COMMAND_ROW_HEIGHT * 2.5))
+            .h(command_row_height(metrics) * 2.5)
             .text_size(metrics.label_size())
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .child(message)
@@ -337,7 +337,7 @@ impl ShelluneView {
             div()
                 .relative()
                 .w_full()
-                .h(available.min(metrics.scale(COMMAND_ROW_HEIGHT) * count))
+                .h(available.min(command_row_height(metrics) * count))
                 .flex_none()
                 .child(list)
                 .child(crate::app::scrollbar::for_list(

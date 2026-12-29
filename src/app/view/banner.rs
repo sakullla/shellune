@@ -715,7 +715,7 @@ impl ShelluneView {
                 let button = if narrow {
                     components::danger_icon_button(Icon::Stop, metrics).size(metrics.hit_target())
                 } else {
-                    components::compact_button(strings.session_close, Variant::Secondary, metrics)
+                    components::compact_button(strings.session_close, Variant::Ghost, metrics)
                 }
                 .flex_none()
                 .id(SharedString::from(format!("terminal.failure.next.{id:?}")))
@@ -745,17 +745,8 @@ impl ShelluneView {
             let button = if narrow {
                 components::icon_only_button(chevron, metrics).size(metrics.hit_target())
             } else {
-                components::icon_label_button(
-                    chevron,
-                    label,
-                    if open {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .h(metrics.compact_control_height())
+                components::icon_label_button(chevron, label, Variant::Ghost, metrics)
+                    .h(metrics.compact_control_height())
             };
             let button = button
                 .flex_none()
@@ -789,7 +780,7 @@ impl ShelluneView {
             let copy_button = components::icon_label_button(
                 Icon::Copy,
                 ux.banner_copy_diagnostic,
-                Variant::Secondary,
+                Variant::Ghost,
                 metrics,
             )
             .h(metrics.scale(BANNER_COPY_HEIGHT))
@@ -890,7 +881,7 @@ impl ShelluneView {
         let cancel = if narrow {
             components::icon_only_button(Icon::Stop, metrics).size(metrics.hit_target())
         } else {
-            components::compact_button(ux.banner_cancel, Variant::Secondary, metrics)
+            components::compact_button(ux.banner_cancel, Variant::Ghost, metrics)
         }
         .flex_none()
         .id(SharedString::from(format!(
@@ -951,7 +942,7 @@ impl ShelluneView {
                 "terminal.auto_reconnect.retry_now.{id:?}"
             )))
             .debug_selector(|| "terminal.auto_reconnect.retry_now".to_owned());
-        let cancel_btn = components::compact_button(cancel_label, Variant::Secondary, metrics)
+        let cancel_btn = components::compact_button(cancel_label, Variant::Ghost, metrics)
             .flex_none()
             .id(SharedString::from(format!(
                 "terminal.auto_reconnect.cancel.{id:?}"

@@ -1742,7 +1742,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
             .px(metrics.space(components::PAGE_MARGIN))
             .pb(metrics.space(components::PAGE_MARGIN))
             .when(!self.batch_inline_tabs(), |el| {
@@ -1812,7 +1812,8 @@ impl ShelluneView {
                 let selected_index = self.batch.library_selected().min(count.saturating_sub(1));
                 let task = filtered[selected_index];
                 let preview = self.task_preview(selected_index, task, cx);
-                let row_height = metrics.scale(LIBRARY_ROW_HEIGHT);
+                let row_height =
+                    metrics.scale(LIBRARY_ROW_HEIGHT) + metrics.roomy(0.0, spacing::TIGHT);
                 let list_height = (row_height * count as f32).min(metrics.scale(if wide {
                     360.0
                 } else {
@@ -2001,13 +2002,9 @@ impl ShelluneView {
             row = row
                 .child(
                     self.library_button(
-                        components::compact_button(
-                            ux.batch_library_edit,
-                            Variant::Secondary,
-                            metrics,
-                        )
-                        .id(SharedString::from(format!("batch.library.edit.{id}")))
-                        .debug_selector(move || format!("batch.library.edit.{index}")),
+                        components::compact_button(ux.batch_library_edit, Variant::Ghost, metrics)
+                            .id(SharedString::from(format!("batch.library.edit.{id}")))
+                            .debug_selector(move || format!("batch.library.edit.{index}")),
                         LibraryAction::Edit,
                         Some(id),
                         cx,
@@ -2139,7 +2136,7 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
             .px(metrics.space(components::PAGE_MARGIN))
             .pb(metrics.space(spacing::SNUG))
             .when(!self.batch_inline_tabs(), |el| {
@@ -2193,7 +2190,7 @@ impl ShelluneView {
                             .map(|_| {
                                 components::compact_button(
                                     ux.batch_diagnostics_copy,
-                                    Variant::Secondary,
+                                    Variant::Ghost,
                                     metrics,
                                 )
                                 .id("batch.history.diagnostics")
@@ -2391,7 +2388,7 @@ impl ShelluneView {
             let selected_index = self.batch.history_selected().min(count.saturating_sub(1));
             let locale = self.workspace.locale();
             let now = crate::app::remote::now_unix();
-            let row_height = metrics.scale(HISTORY_ROW_HEIGHT);
+            let row_height = metrics.scale(HISTORY_ROW_HEIGHT) + metrics.roomy(0.0, spacing::TIGHT);
             let list_height = (row_height * count as f32).min(metrics.scale(LIST_MAX_HEIGHT));
             let weak: WeakEntity<Self> = cx.entity().downgrade();
             let vlist = uniform_list("batch.history.rows", count, move |range, _window, app| {
@@ -2572,7 +2569,7 @@ impl ShelluneView {
                                         .take(24)
                                         .collect::<String>()
                                 ),
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 metrics,
                             )
                             .id("batch.history.clear_host")
@@ -2592,14 +2589,16 @@ impl ShelluneView {
                     })
                     .when(any_failed, |bar| {
                         bar.child(
-                            components::compact_button_with_state(
-                                self.batch_label("Failed or interrupted hosts", "失败或中断的主机"),
-                                Variant::Secondary,
-                                if self.batch.history_failed_only {
-                                    ControlState::Selected
-                                } else {
-                                    ControlState::Resting
-                                },
+                            components::marked_choice(
+                                components::compact_button(
+                                    self.batch_label(
+                                        "Failed or interrupted hosts",
+                                        "失败或中断的主机",
+                                    ),
+                                    Variant::Ghost,
+                                    metrics,
+                                ),
+                                self.batch.history_failed_only,
                                 metrics,
                             )
                             .id("batch.history.failed_only")
@@ -2637,7 +2636,7 @@ impl ShelluneView {
                             } else {
                                 ux.batch_run_retry.to_owned()
                             },
-                            Variant::Secondary,
+                            Variant::Ghost,
                             if retry_count == 0 {
                                 ControlState::Disabled
                             } else {
@@ -2718,7 +2717,8 @@ impl ShelluneView {
                 .debug_selector(|| "batch.history.no_matching_hosts".into()),
             );
         }
-        let row_height = metrics.scale(HISTORY_HOST_ROW_HEIGHT);
+        let row_height =
+            metrics.scale(HISTORY_HOST_ROW_HEIGHT) + metrics.roomy(0.0, spacing::TIGHT);
         let list_height =
             (row_height * count as f32).min(metrics.scale(if self.batch.ui.history_expanded {
                 HOSTS_MAX_HEIGHT
@@ -2824,7 +2824,7 @@ impl ShelluneView {
             div()
                 .flex()
                 .flex_wrap()
-                .gap(metrics.space(spacing::SNUG))
+                .gap(metrics.space(spacing::LOOSE))
                 .child(list.flex_1().min_w(metrics.scale(RUN_HOSTS_MIN_WIDTH)))
                 .child(output.flex_1().min_w(metrics.scale(RUN_SIDE_MIN_WIDTH)))
         });
@@ -2937,7 +2937,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .min_w_0()
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::LOOSE))
             .when(wide, |pane| pane.flex_1())
             .debug_selector(|| "batch.editor".into());
         if let Some(note) = self.batch.note() {
@@ -2984,7 +2984,7 @@ impl ShelluneView {
             .flex_col()
             .px(metrics.space(components::PAGE_MARGIN))
             .pb(metrics.space(components::PAGE_MARGIN))
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
             .when(!inline_tabs, |el| el.child(self.batch_surface_switch(cx)))
             .child(
                 div()
@@ -3017,7 +3017,7 @@ impl ShelluneView {
                 .flex()
                 .items_center()
                 .flex_none()
-                .gap(metrics.space(spacing::TIGHT))
+                .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
                 .child(
                     // Saving is the other half of the editor: it writes the
                     // definition and starts nothing, which is what makes a task
@@ -3025,7 +3025,7 @@ impl ShelluneView {
                     self.editor_button(
                         components::compact_button(
                             ux.batch_save_draft,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             metrics,
                         )
                         .id("batch.preview.save")
@@ -3147,7 +3147,7 @@ impl ShelluneView {
         let mut fields = div()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
             .debug_selector(|| "batch.steps".to_owned());
         for (index, field) in self.batch.steps().iter().enumerate() {
             if let Some(op) = self.batch.operation(index) {
@@ -3265,7 +3265,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button_with_state(
                             ux.batch_step_add,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             if count < shellune_core::MAX_BATCH_STEPS {
                                 ControlState::Resting
                             } else {
@@ -3435,7 +3435,7 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
             .px(metrics.space(components::PAGE_MARGIN))
             .pb(metrics.space(spacing::SNUG))
             .when(!self.batch_inline_tabs(), |el| {
@@ -3479,7 +3479,7 @@ impl ShelluneView {
                 .flex_row()
                 .flex_wrap()
                 .items_start()
-                .gap(metrics.space(spacing::SNUG))
+                .gap(metrics.space(spacing::LOOSE))
                 .child(self.batch_run_hosts(page, cx))
                 .child(self.batch_run_side(page, cx))
         });
@@ -3533,7 +3533,7 @@ impl ShelluneView {
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
             .debug_selector(|| "batch.run.status".to_owned())
             .child(
                 div()
@@ -3572,7 +3572,7 @@ impl ShelluneView {
                             failed,
                         );
                         row.child(
-                            components::compact_button(label, Variant::Secondary, metrics)
+                            components::compact_button(label, Variant::Ghost, metrics)
                                 .id("batch.run.failed")
                                 .debug_selector(|| "batch.run.failed".into())
                                 .tooltip(components::tooltip(ux.batch_filter_failed))
@@ -3588,7 +3588,7 @@ impl ShelluneView {
                                     ux.batch_pending_trust_jump,
                                     &[("count", &pending_trust.to_string())],
                                 ),
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 metrics,
                             )
                             .id("batch.run.pending_trust")
@@ -3641,7 +3641,7 @@ impl ShelluneView {
         let mut controls = div()
             .flex()
             .items_center()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
             .debug_selector(|| "batch.run.controls".to_owned());
         if finished && page.is_update_check() {
             let count = page.upgrade_selection.len();
@@ -3678,7 +3678,7 @@ impl ShelluneView {
             let cancelling = page.state() == RunState::Cancelling;
             if page.state() == RunState::Paused {
                 controls = controls.child(
-                    components::compact_button(ux.batch_run_resume, Variant::Secondary, metrics)
+                    components::compact_button(ux.batch_run_resume, Variant::Ghost, metrics)
                         .id("batch.run.resume")
                         .debug_selector(|| "batch.run.resume".to_owned())
                         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -3689,7 +3689,7 @@ impl ShelluneView {
                 controls = controls.child(
                     components::button_with_state(
                         ux.batch_run_pause,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         if cancelling {
                             ControlState::Disabled
                         } else {
@@ -3738,7 +3738,7 @@ impl ShelluneView {
         }
         if page.can_retry() && library::unfinished_hosts(page.run()) > 0 {
             controls = controls.child(
-                components::compact_button(ux.batch_run_retry, Variant::Secondary, metrics)
+                components::compact_button(ux.batch_run_retry, Variant::Ghost, metrics)
                     .id("batch.run.retry")
                     .debug_selector(|| "batch.run.retry".to_owned())
                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -3768,7 +3768,7 @@ impl ShelluneView {
                         ux.batch_close
                     },
                     if page.is_update_check() {
-                        Variant::Secondary
+                        Variant::Ghost
                     } else {
                         Variant::Primary
                     },
@@ -3880,7 +3880,8 @@ impl ShelluneView {
             .into_any_element()
         } else {
             let count = matching_hosts.len();
-            let row_height = metrics.scale(RUN_HOST_ROW_HEIGHT);
+            let row_height =
+                metrics.scale(RUN_HOST_ROW_HEIGHT) + metrics.roomy(0.0, spacing::TIGHT);
             let list_height = (row_height * count as f32).min(metrics.scale(RUN_HOSTS_MAX_HEIGHT));
             let weak: WeakEntity<Self> = cx.entity().downgrade();
             let vlist = uniform_list("batch.run.hosts", count, move |range, _window, app| {
@@ -4144,7 +4145,7 @@ impl ShelluneView {
             .flex_col()
             .flex_1()
             .min_w(metrics.scale(RUN_HOSTS_MIN_WIDTH))
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
             .children(search_box)
             .children(filter_bar)
             .child(list_el)
@@ -4161,7 +4162,7 @@ impl ShelluneView {
             .when(!self.batch_output_expanded, |el| {
                 el.flex_1().min_w(metrics.scale(RUN_SIDE_MIN_WIDTH))
             })
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
             .debug_selector(|| "batch.run.side".to_owned());
         let Some(host) = page.selected() else {
             return column;

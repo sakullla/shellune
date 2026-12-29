@@ -102,6 +102,7 @@ impl ShelluneView {
                 .monitor_stop(
                     components::icon_only_button(Icon::SplitRight, metrics)
                         .flex_none()
+                        .mr(-components::icon_button_inset(metrics))
                         .id("monitor.fullscreen.dock"),
                 )
                 .debug_selector(|| "monitor.fullscreen.dock".to_owned())
@@ -375,6 +376,12 @@ impl ShelluneView {
             .child(pause_btn)
             .child(refresh_btn)
             .children(diagnose)
+            .when(inline, |row| {
+                row.mr(-components::button_inset(
+                    components::ButtonSize::Compact,
+                    metrics,
+                ))
+            })
     }
 
     fn monitor_window_label(&self, window: MonitorTimeWindow) -> &'static str {

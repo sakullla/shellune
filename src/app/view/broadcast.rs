@@ -831,7 +831,7 @@ impl ShelluneView {
                                 if picker_open {
                                     Variant::Primary
                                 } else {
-                                    Variant::Secondary
+                                    Variant::Ghost
                                 },
                                 components::ButtonSize::Compact,
                                 metrics,
@@ -1034,7 +1034,7 @@ impl ShelluneView {
                             if scope == BroadcastPickerScope::CurrentTab {
                                 Variant::Primary
                             } else {
-                                Variant::Secondary
+                                Variant::Ghost
                             },
                             metrics,
                         )
@@ -1059,7 +1059,7 @@ impl ShelluneView {
                                 if scope == BroadcastPickerScope::AllTabs {
                                     Variant::Primary
                                 } else {
-                                    Variant::Secondary
+                                    Variant::Ghost
                                 },
                                 metrics,
                             )

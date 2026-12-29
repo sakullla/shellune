@@ -282,7 +282,7 @@ impl ShelluneView {
                 components::icon_label_button(
                     Icon::Refresh,
                     strings.generate_password,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     metrics,
                 )
                 .id("security.dialog.generate.password")

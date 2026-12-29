@@ -6,7 +6,7 @@ use crate::app::snippets::body_for_terminal;
 use gpui::{StyledText, uniform_list};
 use shellune_core::{Snippet, Template, TemplatePart};
 
-use crate::app::view::snippet_use::COMMAND_ROW_HEIGHT;
+use crate::app::view::snippet_use::command_row_height;
 
 const MIN_LIBRARY_ROWS: usize = 6;
 const MAX_LIBRARY_ROWS: usize = 7;
@@ -84,7 +84,7 @@ impl ShelluneView {
         total: usize,
         available: Pixels,
     ) -> Pixels {
-        let row = metrics.scale(COMMAND_ROW_HEIGHT);
+        let row = command_row_height(metrics);
         row * (available / row).floor().max(1.).min(total as f32)
     }
 
@@ -180,7 +180,7 @@ impl ShelluneView {
             .flex_none()
             .border_r_1()
             .border_color(theme::swatch(palette::BORDER))
-            .pr(metrics.space(spacing::BASE))
+            .pr(metrics.roomy(spacing::BASE, spacing::WIDE))
             .child(search)
             .child(self.command_filters(window, cx))
             .child(list);
@@ -219,7 +219,7 @@ impl ShelluneView {
             .pt(row_gap)
             .min_w_0()
             .flex_none()
-            .gap(metrics.space(spacing::BASE))
+            .gap(metrics.roomy(spacing::BASE, spacing::WIDE))
             .child(left)
             .child(detail);
         let top = ((window.viewport_size().height - height - metrics.scale(LIBRARY_CHROME_HEIGHT))
@@ -527,7 +527,7 @@ impl ShelluneView {
             tip.push_str(keys);
         }
         components::list_row_frame(state, metrics)
-            .h(metrics.scale(COMMAND_ROW_HEIGHT))
+            .h(command_row_height(metrics))
             .cursor_pointer()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector.clone())
@@ -784,6 +784,10 @@ impl ShelluneView {
                     cx,
                     move |this, cx| this.copy_snippet(id, cx),
                 )
+                .mr(-components::button_inset(
+                    components::ButtonSize::Compact,
+                    metrics,
+                ))
                 .tooltip(components::tooltip(copy_hint)),
             );
         let scroll = &self.snippet_panel.preview;
@@ -916,7 +920,7 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(metrics.space(spacing::HALF));
+            .gap(metrics.roomy(spacing::HALF, spacing::TIGHT));
         let platform = crate::app::nav::Platform::current();
         let run_key = crate::app::keymap::keystroke_label(
             &format!("{}-enter", platform.keystroke_modifier()),
@@ -941,7 +945,7 @@ impl ShelluneView {
                 let (key, variant, hint) = if run {
                     (
                         "run",
-                        Variant::Secondary,
+                        Variant::Ghost,
                         format!("{} ({run_key})", ux.snippet_run_hint),
                     )
                 } else {
@@ -980,6 +984,10 @@ impl ShelluneView {
                     cx,
                     move |this, cx| this.draft_batch_from_command(id, cx),
                 )
+                .mr(-components::button_inset(
+                    components::ButtonSize::Compact,
+                    metrics,
+                ))
                 .tooltip(components::tooltip(strings.fill_batch_hint)),
             );
         let bottom = self.snippet_delete_question(id, cx).unwrap_or_else(|| {

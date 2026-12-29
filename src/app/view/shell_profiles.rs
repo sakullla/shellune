@@ -498,7 +498,7 @@ impl ShelluneView {
                                 ring(
                                     components::compact_button(
                                         strings.shells_edit,
-                                        Variant::Secondary,
+                                        Variant::Ghost,
                                         metrics,
                                     ),
                                     ProfileAction::Edit(index),
@@ -672,7 +672,7 @@ impl ShelluneView {
             list = list.child(
                 div().flex().child(
                     ring(
-                        components::compact_button(strings.shells_add, Variant::Secondary, metrics),
+                        components::compact_button(strings.shells_add, Variant::Ghost, metrics),
                         ProfileAction::Add,
                     )
                     .id("settings.shell_profile.add")

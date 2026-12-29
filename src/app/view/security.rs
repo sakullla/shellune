@@ -1519,7 +1519,7 @@ impl ShelluneView {
             .flex_1()
             .min_h_0()
             .when(independent_split, |el| el.overflow_hidden())
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
             .debug_selector(|| "security.page".to_owned())
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.security_workbench_capture_key(event, window, cx) {
@@ -1688,7 +1688,7 @@ impl ShelluneView {
         } else if lock.verifying || !lock.engaged_with(capability) {
             None
         } else {
-            Some(("security.lock.now", strings.lock_now, Variant::Secondary))
+            Some(("security.lock.now", strings.lock_now, Variant::Ghost))
         };
         let status_control = div()
             .flex()
@@ -1780,7 +1780,7 @@ impl ShelluneView {
         } else {
             // While the row above offers to unlock, that is the page's one solid button.
             let variant = match action {
-                Some((_, _, Variant::Primary)) => Variant::Secondary,
+                Some((_, _, Variant::Primary)) => Variant::Ghost,
                 _ => Variant::Primary,
             };
             div().flex().items_center().child(
@@ -5852,7 +5852,7 @@ impl ShelluneView {
                     } else {
                         strings.import_browse_file
                     },
-                    Variant::Secondary,
+                    Variant::Ghost,
                     metrics,
                 )
                 .id("security.dialog.import.browse")
@@ -6546,18 +6546,17 @@ impl ShelluneView {
             let label = kind.label();
             let selected = kind == chosen;
             let selector = format!("security.dialog.kind.{label}");
-            let mut btn = components::compact_button_with_state(
-                if kind.is_post_quantum() {
-                    SharedString::from(format!("{label} ({})", strings.pq_chip))
-                } else {
-                    SharedString::from(label)
-                },
-                Variant::Secondary,
-                if selected {
-                    ControlState::Selected
-                } else {
-                    ControlState::Resting
-                },
+            let mut btn = components::marked_choice(
+                components::compact_button(
+                    if kind.is_post_quantum() {
+                        SharedString::from(format!("{label} ({})", strings.pq_chip))
+                    } else {
+                        SharedString::from(label)
+                    },
+                    Variant::Ghost,
+                    metrics,
+                ),
+                selected,
                 metrics,
             )
             .id(SharedString::from(selector.clone()))

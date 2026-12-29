@@ -154,7 +154,7 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let metrics = self.metrics();
         let words = copy::drawer_ux::drawer_ux_for(self.workspace.locale());
-        let button = components::compact_button("", Variant::Secondary, metrics)
+        let button = components::compact_button("", Variant::Ghost, metrics)
             .max_w(metrics.scale(CHIP_MAX_WIDTH))
             .child(
                 div()

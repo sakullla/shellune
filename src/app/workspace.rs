@@ -737,6 +737,8 @@ pub struct Workspace {
     zoom: Zoom,
     ui_density: UiDensity,
     effective_density: EffectiveDensity,
+    /// The height of the window, which decides how much air a page has.
+    window_height: f32,
     motion: Motion,
     sessions: Section<Session>,
     connection_waits: BTreeMap<SessionId, super::ConnectionWait>,
@@ -805,6 +807,7 @@ impl Workspace {
             zoom: Zoom::default(),
             ui_density: UiDensity::default(),
             effective_density: EffectiveDensity::default(),
+            window_height: f32::INFINITY,
             motion: Motion::default(),
             // The local terminal is implemented, so its section starts as a real,
             // empty result instead of unread work. Which shell can be started is
@@ -1235,6 +1238,7 @@ impl Workspace {
         let resolved =
             resolve_effective_density(self.ui_density, viewport_w, viewport_h, scale_factor);
         self.effective_density = resolved;
+        self.window_height = viewport_h;
         resolved
     }
 
@@ -1250,7 +1254,7 @@ impl Workspace {
 
     /// Metrics derived from the current text scale and effective interface density.
     pub fn metrics(&self) -> Metrics {
-        Metrics::with_density(self.zoom, self.effective_density)
+        Metrics::with_density(self.zoom, self.effective_density).in_window(self.window_height)
     }
 
     /// Cycles the text size through 90%, 100%, 115% and 200%.

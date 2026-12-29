@@ -3204,10 +3204,14 @@ impl ShelluneView {
             .items_center()
             .gap(metrics.scale(spacing::TIGHT));
         if connected {
+            let retry = if offer_sudo {
+                Variant::Ghost
+            } else {
+                Variant::Secondary
+            };
             actions = actions.child(
                 self.monitor_stop(
-                    components::compact_button(ux.retry, Variant::Secondary, metrics)
-                        .id("monitor.retry"),
+                    components::compact_button(ux.retry, retry, metrics).id("monitor.retry"),
                 )
                 .debug_selector(|| "monitor.retry".to_owned())
                 .on_click(cx.listener(|view, _, _, cx| view.monitor_refresh_now(cx))),
@@ -3215,7 +3219,7 @@ impl ShelluneView {
             if offer_sudo {
                 actions = actions.child(
                     self.monitor_stop(
-                        components::compact_button(ux.privilege_sudo, Variant::Secondary, metrics)
+                        components::compact_button(ux.privilege_sudo, Variant::Ghost, metrics)
                             .id("monitor.containers.switch_sudo"),
                     )
                     .debug_selector(|| "monitor.containers.switch_sudo".to_owned())

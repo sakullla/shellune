@@ -352,7 +352,7 @@ impl TerminalPane {
                     .child(
                         components::compact_button_with_state(
                             strings.terminal_block_rerun,
-                            components::Variant::Secondary,
+                            components::Variant::Ghost,
                             components::ControlState::Disabled,
                             metrics,
                         )
@@ -541,7 +541,7 @@ impl TerminalPane {
                             )
                             .block_edit,
                             "terminal.block.detail.edit",
-                            components::Variant::Secondary,
+                            components::Variant::Ghost,
                             block.status == BlockStatus::Running,
                         )
                     } else {

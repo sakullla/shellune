@@ -370,25 +370,21 @@ impl ShelluneView {
             let cancel = format!("{id}.cancel_remaining");
             let conv = conversation.to_owned();
             header = header.child(div().flex_1()).child(
-                components::compact_button(
-                    words.ai_plan_cancel_remaining,
-                    Variant::Secondary,
-                    metrics,
-                )
-                .flex_none()
-                .id(SharedString::from(cancel.clone()))
-                .debug_selector(move || cancel.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Turn::Live(request) = turn
-                        && this
-                            .ai_panel
-                            .streams
-                            .get(&conv)
-                            .is_some_and(|s| s.request_id == request)
-                    {
-                        this.ai_cancel_remaining_plan(&conv, cx);
-                    }
-                })),
+                components::compact_button(words.ai_plan_cancel_remaining, Variant::Ghost, metrics)
+                    .flex_none()
+                    .id(SharedString::from(cancel.clone()))
+                    .debug_selector(move || cancel.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Turn::Live(request) = turn
+                            && this
+                                .ai_panel
+                                .streams
+                                .get(&conv)
+                                .is_some_and(|s| s.request_id == request)
+                        {
+                            this.ai_cancel_remaining_plan(&conv, cx);
+                        }
+                    })),
             );
         }
         let mut activity = div()

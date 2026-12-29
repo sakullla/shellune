@@ -1378,14 +1378,11 @@ impl ShelluneView {
                 components::icon_label_button_sized(
                     icon,
                     label,
-                    if selected {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
+                    Variant::Ghost,
                     components::ButtonSize::Compact,
                     metrics,
                 )
+                .map(|button| components::marked_choice(button, selected, metrics))
                 .h(metrics.hit_target())
             } else {
                 components::toggle_icon_button(icon, selected, metrics).flex_none()

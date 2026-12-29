@@ -605,13 +605,142 @@ fn a_form_keeps_its_room_beside_everything_else(
         }
     };
 
+    // A deletion says what it takes in full: what stands beside it gives way first.
+    let delete_everywhere = |cx: &mut VisualTestContext, beside: &str, shown: &[&str]| {
+        for drawer in [false, true] {
+            settle(cx, design_window(), UiDensity::Auto, Zoom::Regular);
+            if drawer {
+                pick(cx, "files.more", "files.menu.dock");
+                redraw(cx);
+            } else {
+                for selector in shown {
+                    assert!(cx.debug_bounds(selector).is_some(), "{beside}: {selector}");
+                }
+            }
+            for count in [1, 5] {
+                let targets = LONG_NAMES[..count]
+                    .iter()
+                    .map(|(name, kind)| crate::app::files::DeleteTarget::new(*name, *kind))
+                    .collect();
+                cx.update(|_, app| {
+                    view.update(app, |view, cx| {
+                        view.files_ask_delete_many(id, FileSource::Remote, targets, cx)
+                    })
+                });
+                for window in [size(px(720.0), px(480.0)), design_window()] {
+                    for locale in [Locale::English, Locale::Chinese] {
+                        cx.update(|_, app| {
+                            view.update(app, |view, _| {
+                                view.workspace_mut_for_test().set_locale(locale)
+                            })
+                        });
+                        for density in [
+                            UiDensity::Compact,
+                            UiDensity::Regular,
+                            UiDensity::Comfortable,
+                        ] {
+                            for zoom in Zoom::ALL {
+                                settle(cx, window, density, zoom);
+                                let what = format!(
+                                    "deleting {count} beside {beside}, drawer {drawer}, {window:?} {locale:?} {density:?} {zoom:?}"
+                                );
+                                the_form_has_room(cx, FileSource::Remote, &what);
+                                let rows = bounds_of(cx, "files.question.rows");
+                                for words in [
+                                    "files.question.heading",
+                                    "files.question.target",
+                                    "files.question.note",
+                                ] {
+                                    let at = bounds_of(cx, words);
+                                    assert_inside_bounds(at, rows, &format!("{what}: {words}"));
+                                }
+                                if count > 1 {
+                                    let first = bounds_of(cx, "files.question.item.0");
+                                    assert_inside_bounds(first, rows, &format!("{what}: an entry"));
+                                }
+                            }
+                        }
+                    }
+                }
+                cx.update(|_, app| {
+                    view.update(app, |view, _| {
+                        view.workspace_mut_for_test().set_locale(Locale::English)
+                    })
+                });
+                settle(cx, design_window(), UiDensity::Auto, Zoom::Regular);
+                click(cx, "files.question.cancel");
+                redraw(cx);
+            }
+            if drawer {
+                pick(cx, "files.more", "files.menu.dock");
+                redraw(cx);
+            }
+        }
+    };
+
+    // A preview keeps its name and its commands beside a form. Its text stands aside, and
+    // is back at the same line when the form is cancelled.
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.files_open_remote_preview(id, LONG_NAMES[5].0, cx)
+        })
+    });
+    let Some(FileOpRequest::DownloadToTemp {
+        request,
+        remote_path,
+        local_temp_path,
+        ..
+    }) = remote.op_requests().last().cloned()
+    else {
+        panic!("the preview was not fetched");
+    };
+    let body = "A line of the notes.\n\n".repeat(200);
+    std::fs::write(&local_temp_path, &body).expect("a temporary file");
+    remote.reply_op(FileOpResponse::DownloadedToTemp {
+        request,
+        remote_path,
+        local_temp_path,
+        meta: RemoteFileMeta {
+            size: body.len() as u64,
+            modified_unix: Some(1_700_000_000),
+            permissions: Some(0o644),
+        },
+    });
+    pump_files(cx, view);
+    redraw(cx);
+    let text = bounds_of(cx, "files.preview.markdown");
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: text.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    redraw(cx);
+    let read_at = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| view.read(app).files_preview_offset_for_test())
+    };
+    let line = read_at(cx);
+    assert!(line < px(-200.0), "the preview was turned: {line:?}");
+    click(cx, "files.upload");
+    redraw(cx);
+    assert!(cx.debug_bounds("files.edit.bar").is_some());
+    assert!(cx.debug_bounds("files.preview.markdown").is_none());
+    click(cx, "files.question.cancel");
+    redraw(cx);
+    delete_everywhere(cx, "a preview", &["files.preview.markdown"]);
+    assert_eq!(bounds_of(cx, "files.preview.markdown"), text);
+    assert_eq!(read_at(cx), line, "the preview lost its place");
+    click(cx, "files.edit.discard");
+    redraw(cx);
+
     pick(cx, "files.more", "files.menu.bookmarks");
     redraw(cx);
     ask_everywhere(cx, "bookmarks", &["bookmarks.popover"]);
+    delete_everywhere(cx, "bookmarks", &["bookmarks.popover"]);
     click(cx, "bookmarks.close");
     pick(cx, "files.more", "files.menu.search");
     redraw(cx);
     ask_everywhere(cx, "search", &["files.search.panel"]);
+    delete_everywhere(cx, "search", &["files.search.panel"]);
     click(cx, "files.search.back");
     redraw(cx);
 
@@ -646,6 +775,7 @@ fn a_form_keeps_its_room_beside_everything_else(
     pump_files(cx, view);
     redraw(cx);
     ask_everywhere(cx, "an edited file", &["files.edit.bar"]);
+    delete_everywhere(cx, "an edited file", &["files.edit.bar"]);
     click(cx, "files.edit.upload");
     let Some(FileOpRequest::UploadFromTemp { request, .. }) = remote.op_requests().last().cloned()
     else {
@@ -664,6 +794,7 @@ fn a_form_keeps_its_room_beside_everything_else(
         "an edit in conflict",
         &["files.edit.bar", "files.edit.conflict"],
     );
+    delete_everywhere(cx, "an edit in conflict", &["files.edit.conflict"]);
 
     let transfers = TransferAnswers::accepting();
     let channel = transfers.clone();
@@ -683,17 +814,20 @@ fn a_form_keeps_its_room_beside_everything_else(
         redraw(cx);
     }
     assert_eq!(transfers.starts().len(), 6);
+    delete_everywhere(
+        cx,
+        "a conflict and transfers",
+        &["files.edit.conflict", "files.transfers"],
+    );
     pick(cx, "files.more", "files.menu.bookmarks");
     redraw(cx);
-    ask_everywhere(
-        cx,
-        "all of them",
-        &[
-            "files.edit.conflict",
-            "files.transfers",
-            "bookmarks.popover",
-        ],
-    );
+    let all = [
+        "files.edit.conflict",
+        "files.transfers",
+        "bookmarks.popover",
+    ];
+    ask_everywhere(cx, "all of them", &all);
+    delete_everywhere(cx, "all of them", &all);
 }
 
 #[gpui::test]

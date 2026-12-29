@@ -378,7 +378,7 @@ impl TerminalPane {
                 .child(
                     components::compact_button(
                         strings.choose_folder,
-                        components::Variant::Secondary,
+                        components::Variant::Ghost,
                         metrics,
                     )
                     .id("terminal.inband.choose")

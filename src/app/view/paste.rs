@@ -679,7 +679,7 @@ impl ShelluneView {
         let footer = components::modal_footer(metrics)
             .debug_selector(|| "terminal.paste.footer".to_owned())
             .child(components::tab_button(
-                components::button(strings.terminal_paste_cancel, Variant::Secondary, metrics)
+                components::button(strings.terminal_paste_cancel, Variant::Ghost, metrics)
                     .id("terminal.paste.cancel")
                     .tab_index(2)
                     .tooltip(components::tooltip(format!(

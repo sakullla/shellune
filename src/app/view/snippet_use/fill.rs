@@ -582,7 +582,7 @@ impl ShelluneView {
         let batch = fill.offers_batch().then(|| {
             components::compact_button_with_state(
                 strings.fill_batch,
-                Variant::Secondary,
+                Variant::Ghost,
                 state(complete),
                 metrics,
             )

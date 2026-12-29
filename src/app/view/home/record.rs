@@ -24,7 +24,7 @@ fn row_text(
         .min_w(metrics.scale(ROW_TEXT_MIN_WIDTH))
         // The two lines of one record sit closer to each other than to the next record's.
         .line_height(gpui::relative(ROW_LINE_HEIGHT))
-        .gap(metrics.space(spacing::HALF))
+        .gap(metrics.roomy(spacing::HALF, spacing::HAIRLINE))
         .child(
             div()
                 .flex()

@@ -860,10 +860,6 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     redraw(vcx);
     let details = ["cpu", "memory", "disk", "network"]
         .map(|id| -> &'static str { format!("monitor.{id}.detail").leak() });
-    for detail in details {
-        assert!(vcx.debug_bounds(detail).is_some(), "{detail}, open");
-    }
-
     let enter = |vcx: &mut VisualTestContext| {
         let keystroke = gpui::Keystroke::parse("enter").expect("a key");
         vcx.simulate_event(gpui::KeyUpEvent { keystroke });
@@ -877,7 +873,66 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
                 .is_some_and(|st| st.host_expanded)
         })
     };
+    // The page opens on the four values and what is wrong with them. The figures behind a
+    // value are one press away, by pointer or by keyboard.
+    let strained = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, app| {
+            view.update(app, |v, cx| {
+                let mut full = snapshot(shellune_core::monitor::now_unix_ms());
+                full.cpu_percent = Some(96.0);
+                for disk in &mut full.disks {
+                    disk.usage_percent = 95.0;
+                }
+                v.monitor_state_mut_for_test(id)
+                    .apply_resource_snapshot(full);
+                cx.notify();
+            });
+        });
+        redraw(vcx);
+    };
+    let only_the_values = |vcx: &mut VisualTestContext, place: &str| {
+        for detail in details {
+            assert!(vcx.debug_bounds(detail).is_none(), "{detail}, {place}");
+        }
+        for shown in [
+            "monitor.section.cpu.value",
+            "monitor.section.memory.value",
+            "monitor.section.disk.value",
+            "monitor.section.network.value",
+            "monitor.section.cpu.high",
+            "monitor.disk.low",
+            "monitor.section.disk.subject",
+        ] {
+            assert!(vcx.debug_bounds(shown).is_some(), "{shown}, {place}");
+        }
+    };
+    strained(vcx);
+    only_the_values(vcx, "full screen");
+    for (section, detail) in ["cpu", "memory", "disk", "network"].iter().zip(details) {
+        let head: &'static str = format!("monitor.section.{section}").leak();
+        click(vcx, head);
+        redraw(vcx);
+        assert!(vcx.debug_bounds(detail).is_some(), "{detail}, open");
+        // The press left the keyboard on the section, which folds it and unfolds it again.
+        enter(vcx);
+        assert!(vcx.debug_bounds(detail).is_none(), "{detail}, folded");
+        enter(vcx);
+        assert!(vcx.debug_bounds(detail).is_some(), "{detail}, by keyboard");
+        enter(vcx);
+    }
+    only_the_values(vcx, "folded again");
+    click(vcx, "monitor.section.network");
+    redraw(vcx);
+
     // The host facts are the last stop, so Shift+Tab from the page reaches them.
+    vcx.update(|window, app| {
+        let page = view
+            .read(app)
+            .destination_focus(Destination::Monitor)
+            .clone();
+        window.focus(&page);
+    });
+    redraw(vcx);
     assert!(vcx.debug_bounds("monitor.host.details").is_none());
     press_key(vcx, "shift-tab");
     redraw(vcx);
@@ -892,37 +947,28 @@ async fn the_full_screen_monitor_works_from_the_keyboard(cx: &mut TestAppContext
     assert!(!fullscreen(vcx, &view));
     assert!(monitor_open(vcx, &view));
 
-    // Beside the terminal a section is its value and what is wrong; the figures behind it
-    // come with the rest of the section.
-    vcx.update(|_, app| {
-        view.update(app, |v, cx| {
-            let mut full = snapshot(shellune_core::monitor::now_unix_ms());
-            full.cpu_percent = Some(96.0);
-            for disk in &mut full.disks {
-                disk.usage_percent = 95.0;
-            }
-            v.monitor_state_mut_for_test(id)
-                .apply_resource_snapshot(full);
-            cx.notify();
-        });
-    });
+    // What was unfolded in full screen is unfolded beside the terminal, and the reverse.
+    let holds = |vcx: &mut VisualTestContext, open: &[&str], place: &str| {
+        for detail in details {
+            assert_eq!(
+                vcx.debug_bounds(detail).is_some(),
+                open.contains(&detail),
+                "{detail}, {place}"
+            );
+        }
+        assert!(vcx.debug_bounds("monitor.disk.low").is_some(), "{place}");
+    };
+    holds(vcx, &["monitor.network.detail"], "docked");
+    click(vcx, "monitor.section.network");
     redraw(vcx);
-    for detail in details {
-        assert!(vcx.debug_bounds(detail).is_none(), "{detail}, folded");
-    }
-    for warning in [
-        "monitor.section.cpu.high",
-        "monitor.disk.low",
-        "monitor.section.disk.subject",
-    ] {
-        assert!(vcx.debug_bounds(warning).is_some(), "{warning}");
-    }
+    only_the_values(vcx, "docked");
     click(vcx, "monitor.section.memory");
     redraw(vcx);
-    assert!(vcx.debug_bounds("monitor.memory.detail").is_some());
+    holds(vcx, &["monitor.memory.detail"], "docked, memory open");
+    go(vcx);
+    holds(vcx, &["monitor.memory.detail"], "full screen again");
 
     // The process list walks with the arrows.
-    go(vcx);
     vcx.update(|_window, app| {
         view.update(app, |v, cx| {
             v.monitor_state_mut_for_test(id)

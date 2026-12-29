@@ -121,9 +121,10 @@ impl ShelluneView {
                 _ => {
                     let variant = match action {
                         Action::Replace | Action::ReplaceAll => Variant::Danger,
-                        Action::Cancel | Action::KeepAll => Variant::Ghost,
-                        Action::Restart if task.resume_hint().is_some() => Variant::Ghost,
-                        _ => Variant::Secondary,
+                        Action::KeepAll => Variant::Ghost,
+                        // The other answers to a file that is already there.
+                        Action::Keep | Action::Rename => Variant::Secondary,
+                        _ => Variant::Ghost,
                     };
                     components::compact_button(label, variant, metrics)
                 }

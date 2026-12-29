@@ -8330,7 +8330,7 @@ impl ShelluneView {
                                 row.child(
                                     components::compact_button(
                                         strings.jump_to_active_chat,
-                                        Variant::Secondary,
+                                        Variant::Ghost,
                                         metrics,
                                     )
                                     .flex_none()
@@ -9023,7 +9023,7 @@ impl ShelluneView {
                     // The place of every full page's title (`components::page_header`).
                     .px(metrics.space(components::PAGE_MARGIN))
                     .pt(metrics.space(components::PAGE_MARGIN))
-                    .pb(metrics.space(components::PAGE_TITLE_GAP))
+                    .pb(components::page_title_gap(metrics))
                     .debug_selector(|| "ai.thread_bar".to_owned())
                     .child(
                         div()
@@ -9859,7 +9859,7 @@ impl ShelluneView {
                             components::icon_label_button_sized(
                                 Icon::Refresh,
                                 strings.retry,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 ButtonSize::Compact,
                                 metrics,
                             )
@@ -9957,7 +9957,11 @@ impl ShelluneView {
                 components::icon_label_button_sized(
                     Icon::Refresh,
                     ux.storage_retry,
-                    Variant::Secondary,
+                    if offer_settings {
+                        Variant::Ghost
+                    } else {
+                        Variant::Secondary
+                    },
                     ButtonSize::Compact,
                     metrics,
                 )
@@ -10093,7 +10097,7 @@ impl ShelluneView {
                     Icon::Refresh,
                     strings.retry,
                     if unsupported_tools {
-                        Variant::Secondary
+                        Variant::Ghost
                     } else {
                         Variant::Primary
                     },
@@ -13525,7 +13529,7 @@ impl ShelluneView {
                 self.ai_rule_entry(
                     components::compact_button_with_state(
                         strings.host_rule_add,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         if can_write {
                             ControlState::Resting
                         } else {
@@ -13785,7 +13789,7 @@ impl ShelluneView {
                         self.ai_rule_entry(
                             components::compact_button_with_state(
                                 strings.slash_add,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 if can_write {
                                     ControlState::Resting
                                 } else {

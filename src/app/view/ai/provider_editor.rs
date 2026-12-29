@@ -327,7 +327,7 @@ impl ShelluneView {
                         } else {
                             strings.fetch_models
                         },
-                        Variant::Secondary,
+                        Variant::Ghost,
                         if fetching_models {
                             ControlState::Disabled
                         } else {
@@ -479,7 +479,7 @@ impl ShelluneView {
                         .child(
                             components::compact_button_with_state(
                                 strings.add_model_btn,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 if has_input {
                                     ControlState::Resting
                                 } else {

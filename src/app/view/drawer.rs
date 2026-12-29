@@ -532,22 +532,15 @@ impl ShelluneView {
             };
             let selector = format!("drawer.tab.{}", tab.id());
             tab_strip = tab_strip.child(
-                components::compact_button(
-                    text,
-                    if selected {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
-                    metrics,
-                )
-                .flex_none()
-                .id(SharedString::from(selector.clone()))
-                .debug_selector(move || selector.clone())
-                .h(metrics.hit_target())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_bottom_drawer_tab(tab, cx);
-                })),
+                components::compact_button(text, Variant::Ghost, metrics)
+                    .map(|button| components::marked_choice(button, selected, metrics))
+                    .flex_none()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .h(metrics.hit_target())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_bottom_drawer_tab(tab, cx);
+                    })),
             );
         }
 

@@ -5327,7 +5327,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button(
                             strings.popover_open_settings,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             metrics,
                         )
                         .id("mcp.popover.open_settings")
@@ -5357,7 +5357,7 @@ impl ShelluneView {
             );
         if self.mcp_can_retry() {
             actions = actions.child(
-                components::compact_button(redesign.popover_retry, Variant::Secondary, metrics)
+                components::compact_button(redesign.popover_retry, Variant::Ghost, metrics)
                     .id("mcp.popover.retry")
                     .debug_selector(|| "mcp.popover.retry".to_owned())
                     .on_click(cx.listener(|view, _event, _window, cx| {

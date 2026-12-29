@@ -61,7 +61,7 @@ impl ShelluneView {
                 } else {
                     copy::ux_for(locale).files_copy_path
                 },
-                Variant::Secondary,
+                Variant::Ghost,
                 metrics,
             )
             .id(COPY_PATH)

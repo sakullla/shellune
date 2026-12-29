@@ -594,9 +594,9 @@ pub struct SessionMonitorState {
     pub time_window: MonitorTimeWindow,
     /// Currently hovered `(chart, sample_index)` for crosshair + tooltip readout (R8).
     pub chart_hover: Option<(MonitorChartKind, usize)>,
-    /// What the user folded or unfolded, by [`MonitorChartKind`]. An untouched section
-    /// is a summary beside the terminal and whole in full screen (R7).
-    section_open: [Option<bool>; 5],
+    /// The sections the user unfolded, by [`MonitorChartKind`]. The others are summaries,
+    /// beside the terminal and in full screen alike.
+    section_open: [bool; 5],
     /// Whether the per-core bars are shown in the CPU's details; untouched, they are
     /// while there are few enough to read at a glance (R9).
     pub cpu_cores_expanded: Option<bool>,
@@ -681,18 +681,16 @@ impl SessionMonitorState {
         }
     }
 
-    /// Whether a resource section shows its details on this surface (R7).
+    /// Whether a resource section shows its details.
     #[must_use]
-    pub fn section_open(&self, section: MonitorChartKind, fullscreen: bool) -> bool {
-        self.section_open[section as usize].unwrap_or(fullscreen)
+    pub fn section_open(&self, section: MonitorChartKind) -> bool {
+        self.section_open[section as usize]
     }
 
-    /// Folds or unfolds a resource section. What the user chose holds on both surfaces;
-    /// folding one beside the terminal is no more than its summary there, so the full
-    /// screen still opens whole.
-    pub fn toggle_section(&mut self, section: MonitorChartKind, fullscreen: bool) {
-        let open = !self.section_open(section, fullscreen);
-        self.section_open[section as usize] = (open || fullscreen).then_some(open);
+    /// Folds or unfolds a resource section, on both surfaces.
+    pub fn toggle_section(&mut self, section: MonitorChartKind) {
+        let open = &mut self.section_open[section as usize];
+        *open = !*open;
         self.chart_hover = None;
         self.open_dropdown = None;
     }
@@ -1768,17 +1766,6 @@ impl MonitorCenter {
             state
                 .scrolls_mut()
                 .for_each(MonitorScroll::leave_fullscreen);
-            // A picker of a section that is a summary there would stay open unseen.
-            let section = match state.open_dropdown {
-                Some(MonitorDropdown::DiskMount | MonitorDropdown::DiskIoDevice) => {
-                    Some(MonitorChartKind::Disk)
-                }
-                Some(MonitorDropdown::NetIface) => Some(MonitorChartKind::Network),
-                _ => None,
-            };
-            if section.is_some_and(|section| !state.section_open(section, false)) {
-                state.open_dropdown = None;
-            }
             state.port_list.leave_fullscreen();
         }
     }

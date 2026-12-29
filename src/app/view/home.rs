@@ -2147,7 +2147,7 @@ impl ShelluneView {
             .when(!short, |body| body.min_h_0())
             .gap(metrics.space(spacing::TIGHT))
             .px(metrics.space(components::PAGE_MARGIN))
-            .pt(metrics.space(spacing::SNUG))
+            .pt(metrics.roomy(spacing::SNUG, spacing::BASE))
             .pb(metrics.space(spacing::SNUG))
             .children(
                 self.local_error
@@ -2383,7 +2383,7 @@ impl ShelluneView {
             // The page's own answer is the solid button while it has one: the welcome's, or
             // "connect now" for a typed address.
             if self.home_welcome_shown() || self.home_direct_target().is_some() {
-                Variant::Secondary
+                Variant::Ghost
             } else {
                 Variant::Primary
             },
@@ -3448,7 +3448,12 @@ impl ShelluneView {
         }
         let all = components::button_sized(
             strings.hosts_view_all,
-            Variant::Secondary,
+            // An empty group offers a new host beside it.
+            if matches!(self.hosts.section(), HomeSection::Group(_)) {
+                Variant::Ghost
+            } else {
+                Variant::Secondary
+            },
             components::ButtonSize::Compact,
             metrics,
         );
@@ -3491,7 +3496,7 @@ impl ShelluneView {
                         components::icon_label_button(
                             Icon::Plus,
                             strings.primary_hosts,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             metrics,
                         )
                         .h(metrics.compact_control_height())
@@ -3698,7 +3703,7 @@ impl ShelluneView {
     fn host_row_height(&self) -> Pixels {
         let metrics = self.metrics();
         metrics
-            .list_row_min_height()
+            .two_line_row_height()
             .max(metrics.scale(super::HOST_AVATAR_SIZE) + metrics.space(spacing::NARROW))
     }
 

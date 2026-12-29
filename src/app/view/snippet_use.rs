@@ -32,7 +32,12 @@ use crate::app::text_area::TextArea;
 use crate::app::text_field::TextField;
 use crate::app::theme::{self, Tone, palette, spacing};
 
-pub(super) const COMMAND_ROW_HEIGHT: f32 = 54.0;
+const COMMAND_ROW_HEIGHT: f32 = 54.0;
+
+/// The height of one command in the library and in the picker.
+pub(super) fn command_row_height(metrics: crate::app::theme::Metrics) -> gpui::Pixels {
+    metrics.scale(COMMAND_ROW_HEIGHT) + metrics.roomy(0.0, spacing::TIGHT)
+}
 
 /// The same chooser serves a terminal and an individual batch step.
 pub(crate) struct SnippetPicker {

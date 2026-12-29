@@ -594,7 +594,7 @@ impl ShelluneView {
                 files_element_id(source, "mark.download"),
                 Icon::Download,
                 strings.transfers_download,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
                 move |view, cx| view.files_download_marked(id, cx),
             )
@@ -607,7 +607,7 @@ impl ShelluneView {
                 files_element_id(source, "mark.upload"),
                 Icon::Upload,
                 strings.transfers_upload,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
                 move |view, cx| view.files_upload_marked(id, cx),
             )

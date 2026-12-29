@@ -213,7 +213,7 @@ impl ShelluneView {
             panel = panel.child(self.ai_server_row(conversation, index, server, active, cx));
         }
         panel.child(
-            components::compact_button(ux.mcp_manage, Variant::Secondary, metrics)
+            components::compact_button(ux.mcp_manage, Variant::Ghost, metrics)
                 .id("ai.ext_mcp.settings")
                 .debug_selector(|| "ai.ext_mcp.settings".to_owned())
                 .mt(metrics.space(spacing::TIGHT))
@@ -332,7 +332,7 @@ impl ShelluneView {
             );
         if active && reconnect {
             header = header.child(
-                components::compact_button(wb.ext_mcp_reconnect, Variant::Secondary, metrics)
+                components::compact_button(wb.ext_mcp_reconnect, Variant::Ghost, metrics)
                     .id(SharedString::from(format!(
                         "ai.ext_mcp.server.reconnect.{index}"
                     )))

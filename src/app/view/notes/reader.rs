@@ -66,7 +66,7 @@ impl ShelluneView {
                 row.gap(metrics.space(spacing::SNUG))
                     .px(metrics.space(components::PAGE_MARGIN))
                     .pt(metrics.space(components::PAGE_MARGIN))
-                    .pb(metrics.space(components::PAGE_TITLE_GAP))
+                    .pb(components::page_title_gap(metrics))
             })
             .when(!workspace, |row| {
                 row.gap(metrics.space(spacing::HALF))
@@ -134,7 +134,7 @@ impl ShelluneView {
             ControlState::Disabled
         };
         let edit = if words {
-            components::compact_button_with_state(strings.edit, Variant::Secondary, state, metrics)
+            components::compact_button_with_state(strings.edit, Variant::Ghost, state, metrics)
         } else {
             components::icon_only_button_with_state(Icon::Pencil, state, metrics)
         };

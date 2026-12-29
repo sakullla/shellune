@@ -1575,7 +1575,7 @@ impl ShelluneView {
             .w_full()
             .min_w_0()
             .gap(metrics.space(spacing::HAIRLINE))
-            .pb(metrics.space(components::PAGE_TITLE_GAP))
+            .pb(components::page_title_gap(metrics))
             .flex_none()
             .debug_selector(move || format!("settings.{group}.navigation"));
         for &page in pages {
@@ -2076,7 +2076,7 @@ impl ShelluneView {
                         .child(
                             components::compact_button(
                                 ops.highlights_menu_entry,
-                                components::Variant::Secondary,
+                                components::Variant::Ghost,
                                 self.metrics(),
                             )
                             .id("settings.highlight.manage")
@@ -2213,7 +2213,7 @@ impl ShelluneView {
                                         .child(
                                             components::compact_button(
                                                 self.strings().forward_save,
-                                                components::Variant::Secondary,
+                                                components::Variant::Ghost,
                                                 metrics,
                                             )
                                             .id("settings.history_bounds.save")
@@ -2405,7 +2405,7 @@ impl ShelluneView {
                 components::icon_label_button(
                     crate::app::icons::Icon::Import,
                     self.strings().import_open,
-                    components::Variant::Secondary,
+                    components::Variant::Ghost,
                     self.metrics(),
                 )
                 .id("settings.import")
@@ -2428,7 +2428,7 @@ impl ShelluneView {
                 components::icon_label_button(
                     crate::app::icons::Icon::Transfer,
                     copy::backup_for(self.workspace.locale()).export_open,
-                    components::Variant::Secondary,
+                    components::Variant::Ghost,
                     self.metrics(),
                 )
                 .id("settings.backup.export")
@@ -2448,7 +2448,7 @@ impl ShelluneView {
                 components::icon_label_button(
                     crate::app::icons::Icon::FolderOpen,
                     copy::backup_for(self.workspace.locale()).import_open,
-                    components::Variant::Secondary,
+                    components::Variant::Ghost,
                     self.metrics(),
                 )
                 .id("settings.backup.import")
@@ -5223,7 +5223,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button(
                             ux.settings_reset_default,
-                            components::Variant::Secondary,
+                            components::Variant::Ghost,
                             metrics,
                         )
                         .id("settings.policy.reset")

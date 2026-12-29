@@ -3,8 +3,9 @@
 //!
 //! The two buttons stay under the rows. Where the form does not fit in its column, the
 //! rows scroll and the buttons keep their place, so an answer is never out of reach.
-//! What stands around the form gives way before the rows do, and the rows never go below
-//! [`ShelluneView::files_question_min_height`].
+//! What stands around the form gives way before the rows do: a deletion asks for the room
+//! its target and its consequence take ([`ShelluneView::files_question_height`]), and no
+//! form goes below [`ShelluneView::files_question_min_height`].
 use super::*;
 
 type QuestionRows = Vec<(Vec<FilesStop>, Div)>;
@@ -13,8 +14,18 @@ const DELETE_VISIBLE_ROWS: usize = 4;
 const DELETE_LEAST_ROWS: usize = 1;
 /// What a form keeps for its rows whatever else is on screen, before zoom.
 const QUESTION_ROWS_MIN_HEIGHT: f32 = 72.0;
+/// What drawing each row of a form on whole pixels may add to their height.
+const QUESTION_ROUNDING: f32 = 2.0;
 /// The two hairlines around a form.
 const QUESTION_EDGES: f32 = 2.0;
+
+/// What a deletion says of itself.
+struct DeleteWords {
+    /// The whole path of one entry, or how many entries of which folder.
+    target: String,
+    note: String,
+    single: bool,
+}
 
 impl ShelluneView {
     /// The least height of what a form says above its buttons.
@@ -30,6 +41,107 @@ impl ShelluneView {
             + metrics.space(spacing::TIGHT)
             + metrics.space(spacing::SNUG) * 2.0
             + px(QUESTION_EDGES)
+    }
+
+    /// The height an open form asks of what stands around it. A deletion is read before it
+    /// is answered: its heading, its target and what goes with it are all in view, and one
+    /// entry of a longer list. Only a window too short for that scrolls them.
+    pub(super) fn files_question_height(&self, id: SessionId, window: &Window) -> gpui::Pixels {
+        let least = self.files_question_min_height();
+        let Some(words) = self
+            .files_dialog
+            .as_ref()
+            .filter(|dialog| dialog.session() == id)
+            .and_then(|dialog| self.files_delete_words(dialog))
+        else {
+            return least;
+        };
+        let metrics = self.metrics();
+        let gap = metrics.space(spacing::TIGHT);
+        let column = if self.files_side_by_side() {
+            self.files_area_width() * 0.5
+        } else {
+            self.files_area_width()
+        };
+        // The column's padding and the form's own, with their hairlines.
+        let width = (column - metrics.space(spacing::SNUG) * 4.0 - px(QUESTION_EDGES) * 3.0)
+            .max(metrics.hit_target());
+        let height = |text: &str, size: gpui::Pixels, monospace: bool| {
+            let mut style = window.text_style();
+            style.font_size = size.into();
+            if monospace {
+                style.font_family = terminal::monospace_family().into();
+            }
+            let line = style.line_height_in_pixels(window.rem_size());
+            window
+                .text_system()
+                .shape_text(
+                    SharedString::from(text.to_owned()),
+                    size,
+                    &[style.to_run(text.len())],
+                    Some(width),
+                    None,
+                )
+                .map_or(line, |lines| {
+                    lines
+                        .iter()
+                        .fold(px(0.0), |sum, text| sum + text.size(line).height)
+                })
+        };
+        let mut rows = metrics.hit_target()
+            + gap
+            + height(&words.target, metrics.label_size(), words.single)
+            + gap
+            + height(&words.note, metrics.caption_size(), false);
+        if !words.single {
+            rows += gap + metrics.compact_control_height() * DELETE_LEAST_ROWS;
+        }
+        least - self.files_question_rows_min_height()
+            + rows.max(self.files_question_rows_min_height()).ceil()
+            + px(QUESTION_ROUNDING)
+    }
+
+    /// The target of a deletion and what goes with it, as the form says them.
+    fn files_delete_words(&self, dialog: &FilesDialog) -> Option<DeleteWords> {
+        let FilesDialog::Delete {
+            source,
+            directory,
+            entries,
+            ..
+        } = dialog
+        else {
+            return None;
+        };
+        let (source, strings) = (*source, self.strings());
+        if let [only] = entries.as_ref() {
+            let note = match (source, only.is_folder()) {
+                (FileSource::Local, true) => strings.files_delete_recursive_local,
+                (FileSource::Local, false) => strings.files_delete_file_local,
+                (FileSource::Remote, true) => strings.files_delete_recursive,
+                (FileSource::Remote, false) => strings.files_delete_file,
+            };
+            return Some(DeleteWords {
+                target: display_path(source, &join_path(directory, &only.name)),
+                note: note.to_owned(),
+                single: true,
+            });
+        }
+        let folders = dialog.target_folders();
+        let label = copy::fill(
+            strings.files_delete_many_target,
+            &[("count", &entries.len().to_string())],
+        );
+        Some(DeleteWords {
+            target: format!("{label} {}", display_path(source, directory)),
+            note: copy::fill(
+                strings.files_delete_many_note,
+                &[
+                    ("files", &entries.len().saturating_sub(folders).to_string()),
+                    ("folders", &folders.to_string()),
+                ],
+            ),
+            single: false,
+        })
     }
 
     pub(super) fn files_question(
@@ -148,7 +260,12 @@ impl ShelluneView {
                 self.text_button(
                     SharedString::from("files.question.cancel"),
                     strings.files_cancel,
-                    Variant::Secondary,
+                    // A deletion waits for a decision, and both answers are drawn as one.
+                    if danger {
+                        Variant::Secondary
+                    } else {
+                        Variant::Ghost
+                    },
                     cx,
                     |view, cx| view.files_cancel_change(cx),
                 )
@@ -452,8 +569,10 @@ impl ShelluneView {
                 .debug_selector(|| "files.question.note".to_owned())
                 .child(SharedString::from(text))
         };
+        let Some(words) = self.files_delete_words(dialog) else {
+            return;
+        };
         if let [only] = entries.as_ref() {
-            let path = display_path(source, &join_path(directory, &only.name));
             // The heading says what kind of entry goes, which leaves its row to the path.
             if let Some((stops, heading)) = rows.pop() {
                 let kind = div()
@@ -479,23 +598,11 @@ impl ShelluneView {
                     .text_size(metrics.label_size())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .debug_selector(|| "files.question.target".to_owned())
-                    .child(SharedString::from(path)),
+                    .child(SharedString::from(words.target)),
             ));
-            let note = match (source, only.is_folder()) {
-                (FileSource::Local, true) => strings.files_delete_recursive_local,
-                (FileSource::Local, false) => strings.files_delete_file_local,
-                (FileSource::Remote, true) => strings.files_delete_recursive,
-                (FileSource::Remote, false) => strings.files_delete_file,
-            };
-            rows.push((Vec::new(), warning(note.to_owned())));
+            rows.push((Vec::new(), warning(words.note)));
         } else {
             let count = entries.len();
-            let folders = dialog.target_folders();
-            let files = count.saturating_sub(folders);
-            let label = copy::fill(
-                strings.files_delete_many_target,
-                &[("count", &count.to_string())],
-            );
             rows.push((
                 Vec::new(),
                 div()
@@ -504,21 +611,11 @@ impl ShelluneView {
                     .text_size(metrics.label_size())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
                     .debug_selector(|| "files.question.target".to_owned())
-                    .child(SharedString::from(format!(
-                        "{label} {}",
-                        display_path(source, directory)
-                    ))),
+                    .child(SharedString::from(words.target)),
             ));
             // What goes with the entries is said before them: a long list scrolls, and
             // the consequence stays in view.
-            let note = copy::fill(
-                strings.files_delete_many_note,
-                &[
-                    ("files", &files.to_string()),
-                    ("folders", &folders.to_string()),
-                ],
-            );
-            rows.push((Vec::new(), warning(note)));
+            rows.push((Vec::new(), warning(words.note)));
             let items = entries.clone();
             let directory = directory.to_owned();
             let height = metrics.compact_control_height();

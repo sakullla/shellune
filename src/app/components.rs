@@ -33,7 +33,9 @@ use crate::app::theme::{
 pub enum Variant {
     /// The one action the screen is about: a solid accent fill.
     Primary,
-    /// An ordinary command: the panel fill with a strong hairline border.
+    /// An answer to something the user has to decide, or the one command under a message:
+    /// the panel fill with a strong hairline border. A command that shares its row with
+    /// others is a [`Variant::Ghost`].
     Secondary,
     /// A quiet command that only shows its surface under the pointer.
     Ghost,
@@ -364,11 +366,15 @@ pub fn button_face(variant: Variant, state: ControlState) -> ControlFace {
                 resting.ringed(palette::DANGER)
             }
         },
-        ControlState::Disabled => ControlFace::new(
-            Some(palette::DISABLED_SURFACE),
-            Some(palette::BORDER),
-            palette::DISABLED_TEXT,
-        ),
+        ControlState::Disabled => match variant {
+            // A quiet button stays without an edge: the faded word says it is unusable.
+            Variant::Ghost | Variant::Icon => ControlFace::new(None, None, palette::DISABLED_TEXT),
+            _ => ControlFace::new(
+                Some(palette::DISABLED_SURFACE),
+                Some(palette::BORDER),
+                palette::DISABLED_TEXT,
+            ),
+        },
         ControlState::Loading => resting.busy(),
     }
 }
@@ -896,6 +902,9 @@ pub fn button_with_state(
     let face = button_face(variant, state);
     let base = button_frame(ButtonSize::Regular, face, metrics)
         .when(state != ControlState::Disabled, |el| el.cursor_pointer())
+        .when(state == ControlState::Resting, |el| {
+            el.hover(hover_style(button_face(variant, ControlState::Hovered)))
+        })
         .child(label.into());
     let base = match face.mark_token() {
         Some(token) => base.child(mark_bar(token, metrics)),
@@ -918,6 +927,9 @@ pub fn compact_button_with_state(
     let face = button_face(variant, state);
     let base = button_frame(ButtonSize::Compact, face, metrics)
         .when(state != ControlState::Disabled, |el| el.cursor_pointer())
+        .when(state == ControlState::Resting, |el| {
+            el.hover(hover_style(button_face(variant, ControlState::Hovered)))
+        })
         .child(label.into());
     let base = match face.mark_token() {
         Some(token) => base.child(mark_bar(token, metrics)),
@@ -928,6 +940,19 @@ pub fn compact_button_with_state(
     } else {
         base
     }
+}
+
+/// Marks a quiet button as the choice in force, the way a chosen row of a list is marked:
+/// the selected fill and the accent bar on its leading edge. Neither changes its size.
+pub fn marked_choice(button: Div, chosen: bool, metrics: Metrics) -> Div {
+    if !chosen {
+        return button;
+    }
+    button
+        .relative()
+        .bg(theme::swatch(palette::SURFACE_SELECTED))
+        .text_color(theme::swatch(palette::TEXT_PRIMARY))
+        .child(chosen_mark(palette::ACCENT, metrics.space(spacing::NARROW)))
 }
 
 /// A button that leads with an icon.
@@ -2807,9 +2832,9 @@ pub fn modal_footer(metrics: Metrics) -> Div {
         .items_center()
         .justify_end()
         .flex_wrap()
-        .gap(metrics.space(spacing::TIGHT))
+        .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
         .px(metrics.space(spacing::LOOSE))
-        .py(metrics.space(spacing::SNUG))
+        .py(metrics.roomy(spacing::SNUG, spacing::BASE))
         .border_t_1()
         .border_color(theme::swatch(palette::BORDER))
 }
@@ -2818,8 +2843,24 @@ pub fn modal_footer(metrics: Metrics) -> Div {
 /// and zoom (R7).
 pub const PAGE_MARGIN: f32 = spacing::LOOSE;
 
-/// The space between a full page's title and its content, before density and zoom (R7).
-pub const PAGE_TITLE_GAP: f32 = spacing::BASE;
+/// The space between a full page's title and its content (R7).
+pub fn page_title_gap(metrics: Metrics) -> Pixels {
+    metrics.roomy(spacing::BASE, spacing::LOOSE)
+}
+
+/// How far a button's word stands from the button's edge.
+///
+/// A borderless button at the start or the end of a line is moved out by this much
+/// (`.ml(-inset)`, `.mr(-inset)`), so its word lines up with the text above and below it
+/// while the hover fill and the pointer target keep their size.
+pub fn button_inset(size: ButtonSize, metrics: Metrics) -> Pixels {
+    size.padding(metrics) + px(HAIRLINE_WIDTH)
+}
+
+/// [`button_inset`] of a square icon button.
+pub fn icon_button_inset(metrics: Metrics) -> Pixels {
+    (metrics.hit_target() - metrics.small_icon_size()) / 2.0
+}
 
 /// The widest a full page's settings, form or list of names grows, before zoom (R7), so
 /// that what stands at the end of a row is read together with its start. Tables with
@@ -2849,7 +2890,7 @@ pub fn page_header(
         .gap(metrics.space(spacing::SNUG))
         .px(metrics.space(PAGE_MARGIN))
         .pt(metrics.space(PAGE_MARGIN))
-        .pb(metrics.space(PAGE_TITLE_GAP))
+        .pb(page_title_gap(metrics))
         .child(
             div()
                 .flex()
@@ -3410,7 +3451,7 @@ pub fn form_row(metrics: Metrics) -> Div {
         .items_start()
         .w_full()
         .min_w_0()
-        .gap(metrics.space(spacing::SNUG))
+        .gap(metrics.roomy(spacing::SNUG, spacing::BASE))
 }
 
 /// One labelled field of a form: the [`form_label`] above the control, as one cell of a
@@ -3441,7 +3482,7 @@ pub fn form_cell(share: f32, min_width: f32, metrics: Metrics) -> Div {
         .flex_basis(px(0.0))
         .min_w(metrics.scale(min_width))
         .max_w_full()
-        .gap(metrics.space(spacing::NARROW));
+        .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT));
     // Shares are scaled well above one: a row whose shares add up to less than one once
     // a cell stands on its floor would leave part of its room empty.
     cell.style().flex_grow = Some((share * 100.0).max(f32::EPSILON));
@@ -3557,7 +3598,7 @@ pub fn modal_footer_noted(note: Div, actions: Div, metrics: Metrics) -> Div {
                 .ml_auto()
                 .min_w_0()
                 .max_w_full()
-                .gap(metrics.space(spacing::TIGHT)),
+                .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG)),
         )
 }
 
@@ -5145,10 +5186,23 @@ mod tests {
     fn every_button_state_keeps_its_label_readable() {
         for variant in VARIANTS {
             for state in ControlState::ALL {
-                assert_readable(
-                    &format!("{variant:?} {state:?}"),
-                    button_face(variant, state),
-                );
+                let face = button_face(variant, state);
+                assert_readable(&format!("{variant:?} {state:?}"), face);
+                // A quiet button has an edge only for the keyboard and for a refusal, and
+                // each of its states can be told from its rest.
+                if matches!(variant, Variant::Ghost | Variant::Icon) {
+                    let edged = matches!(state, ControlState::Focused | ControlState::Invalid);
+                    assert_eq!(
+                        face.border_token().is_some(),
+                        edged,
+                        "{variant:?} {state:?}"
+                    );
+                    assert_eq!(
+                        face == button_face(variant, ControlState::Resting),
+                        state == ControlState::Resting,
+                        "{variant:?} {state:?}"
+                    );
+                }
             }
         }
     }

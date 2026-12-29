@@ -1065,7 +1065,7 @@ impl ShelluneView {
         let button = components::icon_label_button(
             Icon::Plus,
             self.strings().host_jump_add,
-            Variant::Secondary,
+            Variant::Ghost,
             metrics,
         )
         .h(metrics.compact_control_height())
@@ -1407,7 +1407,10 @@ impl ShelluneView {
         let strings = self.strings();
         let ux = copy::ux();
         let auth = draft.auth();
-        let mut column = div().flex().flex_col().gap(metrics.scale(spacing::SNUG));
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(metrics.roomy(spacing::SNUG, spacing::BASE));
         let keyboard = &self.host_editor_controls;
         let (secret_label, remember_label) = if auth.needs_passphrase() {
             (
@@ -1687,7 +1690,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button(
                             security.generate_key,
-                            components::Variant::Secondary,
+                            components::Variant::Ghost,
                             metrics,
                         )
                         .id("hosts.auth.managed.generate")
@@ -1705,7 +1708,7 @@ impl ShelluneView {
                     .child(
                         components::compact_button(
                             security.import_key,
-                            components::Variant::Secondary,
+                            components::Variant::Ghost,
                             metrics,
                         )
                         .id("hosts.auth.managed.import")
@@ -4663,9 +4666,9 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::WIDE))
             .px(metrics.space(spacing::LOOSE))
-            .py(metrics.space(spacing::BASE))
+            .py(metrics.roomy(spacing::BASE, spacing::WIDE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.handle_tag_chip_backspace(true, event, window, cx) {
                     cx.stop_propagation();
@@ -4974,9 +4977,9 @@ impl ShelluneView {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::SNUG, spacing::WIDE))
             .px(metrics.space(spacing::LOOSE))
-            .py(metrics.space(spacing::BASE))
+            .py(metrics.roomy(spacing::BASE, spacing::WIDE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.handle_tag_chip_backspace(false, event, window, cx) {
                     cx.stop_propagation();

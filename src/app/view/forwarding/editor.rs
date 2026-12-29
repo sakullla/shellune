@@ -52,7 +52,7 @@ impl ShelluneView {
             div()
                 .flex()
                 .flex_col()
-                .gap(metrics.scale(spacing::NARROW))
+                .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
                 .debug_selector(move || selector.to_owned())
                 .child(field_label(label))
                 .child(
@@ -77,8 +77,8 @@ impl ShelluneView {
         };
 
         let mut form = components::inline_form(Tone::Accent, metrics)
-            .gap(metrics.space(spacing::TIGHT))
-            .p(metrics.space(spacing::SNUG))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
+            .p(metrics.roomy(spacing::SNUG, spacing::BASE))
             .debug_selector(|| "forwards.form".to_owned())
             .child(components::form_heading(
                 if editor.id.is_some() {
@@ -92,7 +92,7 @@ impl ShelluneView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(metrics.scale(spacing::NARROW))
+                    .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
                     .child(field_label(ux.fwd_type))
                     .child(
                         div()
@@ -139,7 +139,7 @@ impl ShelluneView {
                             .flex_col()
                             .flex_1()
                             .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.scale(spacing::NARROW))
+                            .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
                             .child(field_label(ux.fwd_through))
                             .child(host_control),
                     )
@@ -149,7 +149,7 @@ impl ShelluneView {
                             .flex_col()
                             .flex_1()
                             .min_w(metrics.scale(FORWARD_ROW_WORDS_MIN))
-                            .gap(metrics.scale(spacing::NARROW))
+                            .gap(metrics.roomy(spacing::NARROW, spacing::TIGHT))
                             .debug_selector(|| "forwards.label".to_owned())
                             .child(field_label(ux.fwd_label))
                             .child(self.forward_label.clone()),
@@ -196,7 +196,7 @@ impl ShelluneView {
                 .flex()
                 .justify_end()
                 .flex_wrap()
-                .gap(metrics.scale(spacing::TIGHT))
+                .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
                 .child(
                     self.text_button(
                         SharedString::from("forwards.form.close"),
@@ -214,7 +214,7 @@ impl ShelluneView {
                     self.text_button(
                         SharedString::from("forwards.save"),
                         strings.forward_save,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         cx,
                         |view, cx| view.save_forward(cx),
                     )

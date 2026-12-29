@@ -319,6 +319,7 @@ fn reach_form_control(cx: &mut VisualTestContext, selector: &str) {
             "hosts.key.",
             "hosts.remember",
             "hosts.editor.advanced",
+            "hosts.editor.tab.",
             "connection.field.",
             "connection.auth.",
             "connection.editor.advanced",

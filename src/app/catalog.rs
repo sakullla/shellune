@@ -200,11 +200,7 @@ fn feedback(metrics: Metrics) -> Div {
         components::inline_banner_frame(tone, icon, metrics)
             .child(div().flex_1().min_w_0().truncate().child(words))
             .rounded(gpui::px(theme::radius::MEDIUM))
-            .child(components::compact_button(
-                action,
-                Variant::Secondary,
-                metrics,
-            ))
+            .child(components::compact_button(action, Variant::Ghost, metrics))
             .child(components::icon_only_button(Icon::Close, metrics))
     };
     section("Feedback", metrics)
@@ -276,7 +272,7 @@ fn lists(metrics: Metrics) -> Div {
                         .into_any_element(),
                 ),
                 actions: Some(
-                    components::compact_button("Connect", Variant::Secondary, metrics)
+                    components::compact_button("Connect", Variant::Ghost, metrics)
                         .into_any_element(),
                 ),
                 reveal_actions: Some(SharedString::from(format!("catalog.row.{name}"))),

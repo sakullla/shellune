@@ -289,7 +289,7 @@ impl ShelluneView {
                         .justify_between()
                         .child(components::form_label(ux.fwd_filter_all_hosts, metrics))
                         .child(
-                            components::compact_button(ux.fwd_cancel, Variant::Secondary, metrics)
+                            components::compact_button(ux.fwd_cancel, Variant::Ghost, metrics)
                                 .id("forwards.host_filter.cancel")
                                 .debug_selector(|| "forwards.host_filter.cancel".to_owned())
                                 .on_click(cx.listener(|v, _, window, cx| {
@@ -633,7 +633,7 @@ impl ShelluneView {
             let button = components::icon_label_button_sized(
                 Icon::Refresh,
                 label,
-                Variant::Secondary,
+                Variant::Ghost,
                 components::ButtonSize::Compact,
                 metrics,
             )
@@ -1110,11 +1110,7 @@ impl ShelluneView {
                     } else {
                         strings.forward_start
                     },
-                    if active {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
+                    Variant::Ghost,
                     components::ButtonSize::Compact,
                     metrics,
                 )

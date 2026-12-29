@@ -466,7 +466,7 @@ impl ShelluneView {
                         crate::app::copy::shared_for(self.workspace.locale()).toast_open_note
                     }
                 };
-                components::compact_button(label, components::Variant::Secondary, metrics)
+                components::compact_button(label, components::Variant::Ghost, metrics)
                     .id(("toast.action", id as usize))
                     .debug_selector(move || format!("toast.action.{index}"))
                     .on_click(cx.listener(move |view, _event, _window, cx| {

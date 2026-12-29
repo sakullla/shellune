@@ -510,7 +510,7 @@ impl Manager {
                     .child(self.button(
                         format!("templates.preview.{index}"),
                         words.get("Preview", "预览"),
-                        Variant::Secondary,
+                        Variant::Ghost,
                         cx,
                         move |this, window, cx| this.navigate(Page::Preview(index), window, cx),
                     )),
@@ -665,7 +665,7 @@ impl Manager {
                     .child(self.button(
                         format!("templates.assign.{i}"),
                         self.words.get("Use once", "仅本次使用"),
-                        Variant::Secondary,
+                        Variant::Ghost,
                         cx,
                         move |this, window, cx| {
                             this.replacements.insert(pane, target.clone());
@@ -793,14 +793,14 @@ impl Render for Manager {
                     .child(self.button(
                         "templates.rename",
                         words.get("Rename", "重命名"),
-                        Variant::Secondary,
+                        Variant::Ghost,
                         cx,
                         move |this, window, cx| this.navigate(Page::Rename(index), window, cx),
                     ))
                     .child(self.button(
                         "templates.delete",
                         words.get("Delete", "删除"),
-                        Variant::Secondary,
+                        Variant::Ghost,
                         cx,
                         move |this, window, cx| this.navigate(Page::Delete(index), window, cx),
                     ))

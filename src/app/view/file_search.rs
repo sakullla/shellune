@@ -281,7 +281,7 @@ impl ShelluneView {
                 self.text_button(
                     "files.search.stop".into(),
                     words.stop,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     cx,
                     move |view, cx| {
                         view.files.stop_search(id);

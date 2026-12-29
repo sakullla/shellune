@@ -1130,7 +1130,7 @@ impl ShelluneView {
                     SharedString::from("session.close"),
                     Icon::Close,
                     strings.session_close,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     cx,
                     move |view, cx| view.request_close_session(id, cx),
                 )
@@ -2293,7 +2293,7 @@ impl ShelluneView {
             .gap(metrics.space(spacing::SNUG))
             .pl(metrics.space(spacing::LOOSE))
             .pr(metrics.space(spacing::BASE))
-            .pt(metrics.space(spacing::BASE))
+            .pt(metrics.roomy(spacing::BASE, spacing::WIDE))
             .pb(metrics.space(if has_subtitle {
                 spacing::HAIRLINE
             } else {
@@ -3470,7 +3470,7 @@ impl ShelluneView {
                 }
                 let scroll = self.snippet_panel.scroll().0.borrow().base_handle.clone();
                 let page = (scroll.bounds().size.height
-                    / self.metrics().scale(super::snippet_use::COMMAND_ROW_HEIGHT))
+                    / super::snippet_use::command_row_height(self.metrics()))
                 .floor()
                 .max(1.) as usize;
                 match key {
@@ -3680,7 +3680,7 @@ impl ShelluneView {
                                 "snippets.retry".into(),
                                 Icon::Refresh,
                                 labels.retry_read,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 cx,
                                 Self::retry_command_library,
                             ))
@@ -3747,7 +3747,7 @@ impl ShelluneView {
                 {
                     Variant::Primary
                 } else {
-                    Variant::Secondary
+                    Variant::Ghost
                 },
                 cx,
                 |this, cx| this.open_snippet_editor(None, cx),
@@ -3764,7 +3764,13 @@ impl ShelluneView {
                 ux.snippet_new,
                 key("n")
             )));
-            components::modal_footer(metrics).child(new_button)
+            let ghost = count > 0;
+            components::modal_footer(metrics).child(new_button.when(ghost, |button| {
+                button.mr(-components::button_inset(
+                    components::ButtonSize::Compact,
+                    metrics,
+                ))
+            }))
         });
         let footer = footer.or_else(|| {
             self.snippet_panel

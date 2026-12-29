@@ -7,8 +7,8 @@ pub(super) use list::RowCommand;
 
 use super::*;
 
-/// How much sooner than an open form the bars above it give up their height.
-const ABOVE_QUESTION_SHRINK: f32 = 1000.0;
+/// How much sooner than an open form what stands above it gives up its height.
+const ABOVE_QUESTION_SHRINK: f32 = 1_000_000.0;
 
 impl ShelluneView {
     /// What a column keeps for an open form: its least height and the margins around it.
@@ -53,6 +53,23 @@ impl ShelluneView {
             } else {
                 px(0.0)
             })
+            // The form asks for the height its words take. What stands above gives way for
+            // it down to nothing, and only then does the form scroll.
+            .when(asking, |panes| {
+                let least = self.files_question_min_height();
+                let room = if in_drawer {
+                    least + metrics.space(spacing::HALF) * 2.0
+                } else {
+                    // The path stands above the form, and between them the gap of what
+                    // gave way there.
+                    self.files_question_room()
+                        + metrics.hit_target()
+                        + metrics.space(spacing::HAIRLINE) * 2.0
+                        + metrics.space(spacing::TIGHT)
+                        + px(components::HAIRLINE_WIDTH) * 2.0
+                };
+                panes.flex_basis(room - least + self.files_question_height(id, window))
+            })
             .min_w_0()
             .overflow_hidden()
             // A removed selector keeps its last bounds, so the mode has to be a
@@ -87,12 +104,7 @@ impl ShelluneView {
                 .bg(theme::swatch(palette::CHROME))
                 .child(self.files_toolbar_controls(id, tabs, room, cx))
         });
-        // An open form keeps its room: the bars above it scroll in what it leaves.
-        let remote_edit_bar = self.files_remote_edit_bar(id, cx).map(|bar| {
-            bar.when(asking, |bar| {
-                bar.flex_shrink().min_h_0().overflow_y_scroll()
-            })
-        });
+        let remote_edit_bar = self.files_remote_edit_bar(id, asking, cx);
 
         // In the drawer the queue has its own tab. Keep the first file stationary
         // and put a link to the current job below the two directories.
@@ -107,6 +119,21 @@ impl ShelluneView {
             };
             self.transfer_strip(id, window.viewport_size().height * cap_share, cx)
         });
+        // An open form keeps its room: the bars above it scroll together in what it leaves.
+        let bars = [remote_edit_bar, transfers].into_iter().flatten();
+        let (above, bars) = if asking {
+            let mut above = div()
+                .id("files.above_question")
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .overflow_y_scroll()
+                .children(bars.map(|bar| bar.flex_shrink_0()));
+            above.style().flex_shrink = Some(ABOVE_QUESTION_SHRINK);
+            (Some(above), None)
+        } else {
+            (None, Some(bars))
+        };
 
         div()
             .id("files.panes")
@@ -120,8 +147,8 @@ impl ShelluneView {
             .overflow_hidden()
             .bg(theme::swatch(palette::CANVAS))
             .children(toolbar)
-            .children(remote_edit_bar)
-            .children(transfers)
+            .children(above)
+            .children(bars.into_iter().flatten())
             .child(panes)
             .when(has_transfers && in_drawer, |el| {
                 el.child(self.drawer_transfer_summary(id, cx))
@@ -207,7 +234,7 @@ impl ShelluneView {
                                 files_element_id(source, "failure.scp.upload"),
                                 Icon::Upload,
                                 words.scp_upload,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 cx,
                                 move |view, cx| view.files_ask_upload(id, cx),
                             )
@@ -219,7 +246,7 @@ impl ShelluneView {
                                 files_element_id(source, "failure.scp.download"),
                                 Icon::Download,
                                 words.scp_download,
-                                Variant::Secondary,
+                                Variant::Ghost,
                                 cx,
                                 move |view, cx| view.files_ask_download(id, None, cx),
                             )
@@ -266,7 +293,7 @@ impl ShelluneView {
             actions = actions.child(self.text_button(
                 files_element_id(source, "failure.reconnect"),
                 strings.session_reconnect,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
                 move |view, cx| view.reconnect_session(id, cx),
             ));

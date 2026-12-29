@@ -1731,6 +1731,8 @@ pub struct ShelluneView {
     files_delete_scroll: UniformListScrollHandle,
     /// The rows of the open question, above its two buttons.
     files_question_scroll: gpui::ScrollHandle,
+    /// Where the open preview is read, kept while a file form stands in its place.
+    files_preview_scroll: gpui::ScrollHandle,
     files_search_scroll: UniformListScrollHandle,
     /// Focus of the file view's keyboard stops (R4), in the order [`files_stops`] gives.
     ///
@@ -4898,6 +4900,7 @@ impl ShelluneView {
             files_remote_list_scroll: UniformListScrollHandle::new(),
             files_delete_scroll: UniformListScrollHandle::new(),
             files_question_scroll: gpui::ScrollHandle::new(),
+            files_preview_scroll: gpui::ScrollHandle::new(),
             files_search_scroll: UniformListScrollHandle::new(),
             files_bar: file_browser::toolbar::BarState::new(cx),
             side_panel_held: None,
@@ -18087,7 +18090,7 @@ impl ShelluneView {
                     .child(self.text_button(
                         SharedString::from("hosts.import.preview"),
                         strings.import_preview,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         cx,
                         |view, cx| view.preview_import(cx),
                     )),
@@ -21541,7 +21544,7 @@ impl ShelluneView {
             for (idx, (id, name, body)) in items.into_iter().enumerate() {
                 let preview = crate::app::snippets::body_preview(&body, 72);
                 chips = chips.child(
-                    components::compact_button(name, Variant::Secondary, metrics)
+                    components::compact_button(name, Variant::Ghost, metrics)
                         .id(SharedString::from(format!(
                             "terminal.snippet_quick_bar.item.{idx}"
                         )))
@@ -23769,7 +23772,14 @@ impl ShelluneView {
 
     fn next_preview_generation(&mut self) -> u64 {
         self.preview_generation_counter = self.preview_generation_counter.wrapping_add(1);
+        self.files_preview_scroll = gpui::ScrollHandle::new();
         self.preview_generation_counter
+    }
+
+    /// How far the open preview is turned, for tests.
+    #[cfg(test)]
+    pub fn files_preview_offset_for_test(&self) -> gpui::Pixels {
+        self.files_preview_scroll.offset().y
     }
 
     /// Releases any GPU texture owned by a preview body so closing/replacing previews never leaks VRAM (R4).
@@ -24975,9 +24985,12 @@ impl ShelluneView {
     }
 
     /// Renders the SFTP multi-format read-only preview or external-edit auto-upload watch bar (R3, R4, R9).
+    /// While `asking`, a form of the file view is open: a preview keeps its title and its
+    /// commands, and its text is back where it was once the form is answered.
     fn files_remote_edit_bar(
         &self,
         id: SessionId,
+        asking: bool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let edit = self.active_remote_edit_for(id)?;
@@ -25077,7 +25090,7 @@ impl ShelluneView {
             ) {
                 let rp_cancel = remote_path.clone();
                 header = header.child(
-                    components::compact_button(sftp_ux.preview_cancel, Variant::Secondary, metrics)
+                    components::compact_button(sftp_ux.preview_cancel, Variant::Ghost, metrics)
                         .id("files.preview.cancel")
                         .debug_selector(|| "files.preview.cancel".to_owned())
                         .on_click(cx.listener(move |view, _event, _window, cx| {
@@ -25157,7 +25170,7 @@ impl ShelluneView {
                 header = header.child(
                     components::compact_button(
                         sftp_ux.local_preview_reveal,
-                        Variant::Secondary,
+                        Variant::Ghost,
                         metrics,
                     )
                     .id("files.preview.reveal")
@@ -25171,30 +25184,22 @@ impl ShelluneView {
             } else {
                 let rp_dl = remote_path.clone();
                 header = header.child(
-                    components::compact_button(
-                        sftp_ux.preview_download,
-                        Variant::Secondary,
-                        metrics,
-                    )
-                    .id("files.preview.download")
-                    .debug_selector(|| "files.preview.download".to_owned())
-                    .on_click(cx.listener(move |view, _event, _window, cx| {
-                        view.files_ask_download_remote_path(id, rp_dl.clone(), cx);
-                    })),
+                    components::compact_button(sftp_ux.preview_download, Variant::Ghost, metrics)
+                        .id("files.preview.download")
+                        .debug_selector(|| "files.preview.download".to_owned())
+                        .on_click(cx.listener(move |view, _event, _window, cx| {
+                            view.files_ask_download_remote_path(id, rp_dl.clone(), cx);
+                        })),
                 );
             }
             let rp_ext = remote_path.clone();
             header = header.child(
-                components::compact_button(
-                    sftp_ux.preview_open_external,
-                    Variant::Secondary,
-                    metrics,
-                )
-                .id("files.edit.switch_external")
-                .debug_selector(|| "files.edit.switch_external".to_owned())
-                .on_click(cx.listener(move |view, _event, _window, cx| {
-                    view.files_open_preview_externally(id, &rp_ext, cx);
-                })),
+                components::compact_button(sftp_ux.preview_open_external, Variant::Ghost, metrics)
+                    .id("files.edit.switch_external")
+                    .debug_selector(|| "files.edit.switch_external".to_owned())
+                    .on_click(cx.listener(move |view, _event, _window, cx| {
+                        view.files_open_preview_externally(id, &rp_ext, cx);
+                    })),
             );
             let rp_close = remote_path.clone();
             header = header.child(
@@ -25236,7 +25241,7 @@ impl ShelluneView {
                     } else {
                         sftp_ux.edit_pause_auto
                     },
-                    Variant::Secondary,
+                    Variant::Ghost,
                     metrics,
                 )
                 .id("files.edit.toggle_pause")
@@ -25457,7 +25462,7 @@ impl ShelluneView {
                         .child(SharedString::from(msg)),
                 );
             }
-        } else if let Some(body) = &edit.preview_body {
+        } else if let Some(body) = edit.preview_body.as_ref().filter(|_| !asking) {
             bar = bar.child(self.render_preview_body(
                 id,
                 &remote_path,
@@ -25487,6 +25492,7 @@ impl ShelluneView {
             .debug_selector(|| "files.edit.preview_body".to_owned())
             .max_h(metrics.scale(REMOTE_PREVIEW_MAX_HEIGHT))
             .overflow_y_scroll()
+            .track_scroll(&self.files_preview_scroll)
             .px(metrics.space(spacing::TIGHT))
             .py(metrics.space(spacing::HALF))
             .rounded(metrics.radius_small())
@@ -25750,7 +25756,7 @@ impl ShelluneView {
                             .child(
                                 components::compact_button(
                                     sftp_ux.preview_open_external,
-                                    Variant::Secondary,
+                                    Variant::Ghost,
                                     metrics,
                                 )
                                 .id("files.preview.fallback.open_external")
@@ -26275,7 +26281,7 @@ impl ShelluneView {
     /// them are folders, and that a folder goes with its contents - because a
     /// confirmation that only counts the entries cannot be checked by the person
     /// answering it.
-    fn files_ask_delete_many(
+    pub(super) fn files_ask_delete_many(
         &mut self,
         id: SessionId,
         source: FileSource,
@@ -28662,7 +28668,7 @@ impl ShelluneView {
                 SharedString::from("terminal.failure.unlock"),
                 Icon::Unlock,
                 security.lock_unlock,
-                Variant::Secondary,
+                Variant::Ghost,
                 cx,
                 |view, cx| {
                     view.security_begin(Vec::new(), cx);
@@ -28684,7 +28690,7 @@ impl ShelluneView {
                 actions = actions.child(self.text_button(
                     SharedString::from("terminal.failure.next"),
                     strings.session_close,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     cx,
                     move |view, cx| view.request_close_session(id, cx),
                 ));

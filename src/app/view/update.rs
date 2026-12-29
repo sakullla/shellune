@@ -843,7 +843,7 @@ impl ShelluneView {
             } else {
                 strings.check
             },
-            Variant::Secondary,
+            Variant::Ghost,
             check_state,
             metrics,
         )

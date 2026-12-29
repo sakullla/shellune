@@ -1088,7 +1088,7 @@ impl ShelluneView {
                 }
                 _ => components::compact_button_with_state(
                     label,
-                    Variant::Secondary,
+                    Variant::Ghost,
                     if active {
                         components::ControlState::Selected
                     } else {
@@ -1202,6 +1202,7 @@ impl ShelluneView {
                                         .id(SharedString::from(selector.clone()))
                                         .debug_selector(move || selector.clone())
                                         .cursor_pointer()
+                                        .min_h(metrics.two_line_row_height())
                                         .child(
                                             div()
                                                 .flex()
@@ -1279,7 +1280,7 @@ impl ShelluneView {
                     .min_h_0()
                     .px(metrics.space(components::PAGE_MARGIN))
                     .pb(metrics.space(spacing::SNUG))
-                    .gap(metrics.space(spacing::TIGHT))
+                    .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
                     .child(bar)
                     .child(list_area)
                     .into_any_element()
@@ -1300,7 +1301,7 @@ impl ShelluneView {
                     .overflow_y_scroll()
                     .px(metrics.space(components::PAGE_MARGIN))
                     .pb(metrics.space(spacing::SNUG))
-                    .gap(metrics.space(spacing::TIGHT))
+                    .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
                     .child(
                         div()
                             .font_weight(metrics.medium_weight())
@@ -1342,7 +1343,7 @@ impl ShelluneView {
                     .overflow_hidden()
                     .px(metrics.space(components::PAGE_MARGIN))
                     .pb(metrics.space(spacing::SNUG))
-                    .gap(metrics.space(spacing::TIGHT));
+                    .gap(metrics.roomy(spacing::TIGHT, spacing::BASE));
 
                 if let Some(find) = &browser.find {
                     container = container

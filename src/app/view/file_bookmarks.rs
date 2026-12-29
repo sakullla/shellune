@@ -497,11 +497,7 @@ impl ShelluneView {
                     } else {
                         words.star_current
                     },
-                    if current_starred {
-                        Variant::Secondary
-                    } else {
-                        Variant::Ghost
-                    },
+                    Variant::Ghost,
                     components::ButtonSize::Compact,
                     metrics,
                 )
@@ -699,7 +695,7 @@ impl ShelluneView {
             let variant = if primary {
                 Variant::Primary
             } else {
-                Variant::Secondary
+                Variant::Ghost
             };
             footer = footer.child(
                 components::compact_button(label, variant, metrics)

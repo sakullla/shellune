@@ -331,7 +331,7 @@ impl ShelluneView {
         let copy = public_key.to_owned();
         let gap = metrics.space(spacing::TIGHT);
         let mut actions = div().flex().items_center().flex_wrap().gap(gap).child(
-            components::compact_button(strings.copy_public_key, Variant::Secondary, metrics)
+            components::compact_button(strings.copy_public_key, Variant::Ghost, metrics)
                 .id("security.rotation.copy")
                 .debug_selector(|| "security.rotation.copy".to_owned())
                 .on_click(cx.listener(move |view, _, _, cx| {

@@ -20,7 +20,7 @@ impl ShelluneView {
     pub(super) fn vault_row_height(&self) -> Pixels {
         let metrics = self.metrics();
         metrics
-            .list_row_min_height()
+            .two_line_row_height()
             .max(metrics.control_height() + metrics.space(spacing::NARROW))
     }
 
@@ -129,7 +129,7 @@ impl ShelluneView {
                         &[("count", &self.vault_attention_count().to_string())],
                     );
                     components::tab_button(
-                        components::compact_button("", Variant::Secondary, metrics)
+                        components::compact_button("", Variant::Ghost, metrics)
                             .child(icons::icon(
                                 components::tone_icon(Tone::Warning),
                                 metrics.small_icon_size(),
@@ -152,7 +152,7 @@ impl ShelluneView {
                 Tool::Clear => components::tab_button(
                     components::compact_button(
                         format!("{} ×", filter.label(strings)),
-                        Variant::Secondary,
+                        Variant::Ghost,
                         metrics,
                     )
                     .id("security.filter.clear"),
@@ -323,7 +323,7 @@ impl ShelluneView {
             .flex()
             .min_w_0()
             .w_full()
-            .gap(metrics.space(spacing::BASE))
+            .gap(metrics.roomy(spacing::BASE, spacing::LOOSE))
             .debug_selector(|| "security.split".to_owned())
             .flex_1()
             .min_h(metrics.scale(MIN_LIST_HEIGHT))
@@ -437,7 +437,7 @@ impl ShelluneView {
             .min_w_0()
             // The two lines of one record sit closer to each other than to the next one's.
             .line_height(gpui::relative(ROW_LINE_HEIGHT))
-            .gap(metrics.space(spacing::HALF));
+            .gap(metrics.roomy(spacing::HALF, spacing::HAIRLINE));
         let mut line = div()
             .flex()
             .w_full()

@@ -18,9 +18,9 @@ impl ShelluneView {
             .flex_none()
             .min_w_0()
             .w_full()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
             .px(metrics.space(spacing::BASE))
-            .py(gap);
+            .py(metrics.roomy(spacing::SNUG, spacing::BASE));
         let (name, subtitle, referencing, actions) = match record {
             SecurityRecord::Key(id) => {
                 let meta = content.key(id)?.meta();
@@ -144,7 +144,8 @@ impl ShelluneView {
             .items_center()
             .gap(gap)
             .min_w_0()
-            .p(gap)
+            .px(metrics.space(spacing::BASE))
+            .py(gap)
             .border_b_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .child(
@@ -173,16 +174,19 @@ impl ShelluneView {
                             .child(subtitle),
                     ),
             )
-            .child(self.row_icon_button(
-                "security.detail.close".into(),
-                Icon::Close,
-                strings.close,
-                false,
-                cx,
-                |view, cx| {
-                    view.security_close_detail(cx);
-                },
-            ));
+            .child(
+                self.row_icon_button(
+                    "security.detail.close".into(),
+                    Icon::Close,
+                    strings.close,
+                    false,
+                    cx,
+                    |view, cx| {
+                        view.security_close_detail(cx);
+                    },
+                )
+                .mr(-components::icon_button_inset(metrics)),
+            );
         let references = self.security_references(&referencing, record, cx);
         let scroll = self.security.detail_scroll.clone();
         let content = div()
@@ -290,16 +294,19 @@ impl ShelluneView {
         }
         if let Some((button, tip)) = copy_control {
             let text = value.to_owned();
-            heading = heading.child(self.row_icon_button(
-                button.into(),
-                Icon::Copy,
-                tip,
-                false,
-                cx,
-                move |view, cx| {
-                    view.copy_text(text.clone(), cx);
-                },
-            ));
+            heading = heading.child(
+                self.row_icon_button(
+                    button.into(),
+                    Icon::Copy,
+                    tip,
+                    false,
+                    cx,
+                    move |view, cx| {
+                        view.copy_text(text.clone(), cx);
+                    },
+                )
+                .mr(-components::icon_button_inset(metrics)),
+            );
             line = components::copy_on_click(line, value);
         }
         div()
@@ -308,7 +315,7 @@ impl ShelluneView {
             .flex_col()
             .min_w_0()
             .w_full()
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(metrics.roomy(spacing::HAIRLINE, spacing::NARROW))
             .child(heading)
             .child(line.child(value.to_owned()))
     }
@@ -405,9 +412,9 @@ impl ShelluneView {
             .flex_col()
             .min_w_0()
             .w_full()
-            .gap(metrics.space(spacing::HALF))
+            .gap(metrics.roomy(spacing::HALF, spacing::TIGHT))
             .px(metrics.space(spacing::BASE))
-            .py(metrics.space(spacing::SNUG))
+            .py(metrics.roomy(spacing::SNUG, spacing::BASE))
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
             .debug_selector(|| "security.detail.references".to_owned())
@@ -517,6 +524,10 @@ impl ShelluneView {
                                     }
                                 },
                             )
+                            .mr(-components::button_inset(
+                                components::ButtonSize::Compact,
+                                metrics,
+                            ))
                             .when(busy, |el| el.opacity(0.45)),
                         )
                     });
@@ -542,14 +553,15 @@ impl ShelluneView {
             .w_full()
             .flex_wrap()
             .items_center()
-            .gap(metrics.space(spacing::HALF))
-            .px(metrics.space(spacing::TIGHT))
-            .py(metrics.scale(spacing::SNUG))
+            .gap(metrics.roomy(spacing::HALF, spacing::HAIRLINE))
+            .pl(metrics.space(spacing::BASE)
+                - components::button_inset(components::ButtonSize::Compact, metrics))
+            .pr(metrics.roomy(spacing::TIGHT, spacing::BASE))
+            .py(metrics.roomy(spacing::SNUG, spacing::BASE))
             .debug_selector(|| "security.detail.actions".to_owned());
         for (index, (action, label, disabled_reason)) in actions.iter().copied().enumerate() {
             let selector = format!("security.detail.action.{index}");
             let label = label.trim_end_matches('…');
-            let reserved = components::compact_label_reserved_width(label, metrics);
             let state = if disabled_reason.is_some() || busy {
                 ControlState::Disabled
             } else {
@@ -563,15 +575,10 @@ impl ShelluneView {
             ) {
                 Variant::Danger
             } else {
-                Variant::Secondary
+                Variant::Ghost
             };
             let button = components::compact_button_with_state(label, variant, state, metrics)
-                .min_w(reserved)
-                .max_w_full()
-                .flex_shrink()
-                .whitespace_normal()
-                .h(gpui::auto())
-                .min_h(metrics.compact_control_height())
+                .flex_none()
                 .id(SharedString::from(selector.clone()))
                 .debug_selector({
                     let selector = selector.clone();

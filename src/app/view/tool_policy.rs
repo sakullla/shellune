@@ -445,7 +445,7 @@ impl ShelluneView {
                     )),
             )
             .child(
-                components::compact_button(strings.open_mcp_settings, Variant::Secondary, metrics)
+                components::compact_button(strings.open_mcp_settings, Variant::Ghost, metrics)
                     .id("settings.tool_policy.open_mcp")
                     .debug_selector(|| "settings.tool_policy.open_mcp".to_owned())
                     .on_click(cx.listener(|view, _event, window, cx| {
@@ -633,7 +633,7 @@ impl ShelluneView {
                     .child(field),
             )
             .child(
-                components::compact_button(strings.list_add, Variant::Secondary, metrics)
+                components::compact_button(strings.list_add, Variant::Ghost, metrics)
                     .flex_none()
                     .id(SharedString::from(format!(
                         "settings.tool_policy.{slug}.add"

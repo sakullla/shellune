@@ -77,10 +77,14 @@ impl ShelluneView {
                 .flex_wrap()
                 .items_center()
                 .gap(metrics.space(spacing::TIGHT))
+                .ml(-components::button_inset(
+                    components::ButtonSize::Compact,
+                    metrics,
+                ))
                 .child(
                     components::compact_button_with_state(
                         self.batch_label("Check updates", "检查更新"),
-                        Variant::Secondary,
+                        Variant::Ghost,
                         if enabled {
                             ControlState::Resting
                         } else {
@@ -97,7 +101,7 @@ impl ShelluneView {
                 .child(
                     components::compact_button(
                         self.batch_label("Templates", "任务模板"),
-                        Variant::Secondary,
+                        Variant::Ghost,
                         metrics,
                     )
                     .id("batch.templates")
@@ -322,7 +326,7 @@ impl ShelluneView {
             .flex_none()
             .px(metrics.space(components::PAGE_MARGIN))
             .pb(metrics.space(components::PAGE_MARGIN))
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
             .debug_selector(|| "batch.review".to_owned())
             .child(
                 div()
@@ -392,6 +396,7 @@ impl ShelluneView {
             .flex()
             .flex_col()
             .flex_none()
+            .gap(metrics.roomy(0.0, spacing::TIGHT))
             .max_h(metrics.scale(HOSTS_MAX_HEIGHT))
             .overflow_y_scroll();
         for target in task.targets() {
@@ -434,7 +439,7 @@ impl ShelluneView {
                             } else {
                                 self.batch_label("Show built-in commands", "查看内置命令")
                             },
-                            Variant::Secondary,
+                            Variant::Ghost,
                             metrics,
                         )
                         .id("batch.review.commands")
@@ -506,7 +511,7 @@ impl ShelluneView {
                         } else {
                             self.batch_label("Back to editor", "返回编辑")
                         },
-                        Variant::Secondary,
+                        Variant::Ghost,
                         metrics,
                     )
                     .id("batch.review.back")

@@ -2842,7 +2842,12 @@ pub fn resolve_effective_density(
 pub struct Metrics {
     zoom: Zoom,
     density: EffectiveDensity,
+    /// Whether the window is tall enough for the wider steps of [`Metrics::roomy`].
+    tall: bool,
 }
+
+/// The least window height, before zoom, that has room for the wider gaps of a page.
+const ROOMY_MIN_HEIGHT: f32 = 600.0;
 
 /// Smallest edge a primary pointer target may have, in logical pixels (R4).
 ///
@@ -2879,7 +2884,29 @@ impl Metrics {
     /// Metrics with independent [`Zoom`] text scale and [`EffectiveDensity`] layout density.
     #[must_use]
     pub const fn with_density(zoom: Zoom, density: EffectiveDensity) -> Self {
-        Self { zoom, density }
+        Self {
+            zoom,
+            density,
+            tall: true,
+        }
+    }
+
+    /// The same metrics for a window `height` tall: a short one keeps the closer gaps, so
+    /// that its content and its buttons stay in view.
+    #[must_use]
+    pub fn in_window(self, height: f32) -> Self {
+        Self {
+            tall: height >= ROOMY_MIN_HEIGHT * self.zoom.factor(),
+            ..self
+        }
+    }
+
+    /// A gap of a full page or a dialog: `wide` where there is room, and `close` in the
+    /// Compact density and in a short window. Both are steps of [`spacing`].
+    #[must_use]
+    pub fn roomy(self, close: f32, wide: f32) -> Pixels {
+        let roomy = self.tall && !matches!(self.density, EffectiveDensity::Compact);
+        self.space(if roomy { wide } else { close })
     }
 
     /// Active text scale preference.
@@ -2968,6 +2995,11 @@ impl Metrics {
     pub fn list_row_min_height(self) -> Pixels {
         self.chrome_scale(LIST_ROW_MIN_HEIGHT_BASE)
             .max(px(HIT_TARGET))
+    }
+
+    /// Height of a page's row of two lines, with air above and below them.
+    pub fn two_line_row_height(self) -> Pixels {
+        self.list_row_min_height() + self.roomy(0.0, spacing::SNUG)
     }
 
     /// Least height of a [`crate::app::components::toolbar_row`], floored at [`HIT_TARGET`].
@@ -3472,8 +3504,94 @@ mod guard {
         (scale, px, stray)
     }
 
+    /// The buttons with a border, by the file below `src/app` that draws them: how many are
+    /// answers to something the user has to decide, and how many stand alone under a
+    /// message. A command that shares its row with others is a quiet button without one.
+    const BORDERED_BUTTONS: &[(&str, usize, usize)] = &[
+        ("view.rs", 2, 0),
+        ("view/ai.rs", 0, 2),
+        ("view/ai/history.rs", 0, 1),
+        ("view/ai/history_question.rs", 1, 0),
+        ("view/ai/inspector.rs", 0, 1),
+        ("view/ai/review.rs", 3, 0),
+        ("view/ai/review/files.rs", 2, 0),
+        ("view/automation.rs", 0, 1),
+        ("view/batch.rs", 2, 3),
+        ("view/batch/library.rs", 1, 1),
+        ("view/batch/maintenance.rs", 2, 0),
+        ("view/batch/results.rs", 0, 1),
+        ("view/batch/templates/dialog.rs", 1, 0),
+        ("view/connection/actions.rs", 4, 0),
+        ("view/data_guard.rs", 0, 1),
+        ("view/desktop.rs", 0, 1),
+        ("view/desktop/certificate.rs", 1, 0),
+        ("view/desktop/status.rs", 0, 1),
+        ("view/drawer/blocks.rs", 0, 1),
+        ("view/file_browser/list.rs", 0, 3),
+        ("view/file_browser/question.rs", 1, 0),
+        ("view/forwarding.rs", 2, 0),
+        ("view/forwarding/rules.rs", 1, 1),
+        ("view/home.rs", 0, 2),
+        ("view/host_dialog.rs", 0, 7),
+        ("view/host_dialog/chrome.rs", 1, 0),
+        ("view/import.rs", 0, 1),
+        ("view/mcp.rs", 2, 1),
+        ("view/monitor.rs", 1, 2),
+        ("view/monitor/ports.rs", 0, 1),
+        ("view/monitor/processes.rs", 0, 1),
+        ("view/monitor/runtime.rs", 0, 1),
+        ("view/notes.rs", 1, 3),
+        ("view/overlays.rs", 1, 0),
+        ("view/overlays/command_palette.rs", 0, 1),
+        ("view/overlays/history.rs", 0, 2),
+        ("view/overlays/rename.rs", 0, 1),
+        ("view/overlays/tabs.rs", 0, 1),
+        ("view/proxy_form.rs", 0, 1),
+        ("view/security.rs", 0, 2),
+        ("view/security/inspector.rs", 1, 0),
+        ("view/security/library.rs", 0, 1),
+        ("view/security/trust/table.rs", 0, 1),
+        ("view/settings/shortcuts.rs", 0, 1),
+        ("view/shell.rs", 1, 0),
+        ("view/shell/commands.rs", 0, 1),
+        ("view/shell/commands/editor.rs", 1, 0),
+        ("view/snippet_use/picker.rs", 0, 2),
+        ("view/sync.rs", 4, 0),
+        ("view/transfer_details/center.rs", 0, 1),
+        ("view/transfer_details/rows.rs", 1, 0),
+    ];
+
+    /// The bordered buttons the views draw, by file.
+    fn bordered_buttons() -> Vec<(String, usize)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        let mut found = Vec::new();
+        for file in files {
+            let name = file
+                .strip_prefix(&root)
+                .expect("below the root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            // The component itself and the page that shows every one of them.
+            if name == "components.rs" || name == "catalog.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("a source file is readable");
+            let count = non_test_code(&text)
+                .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .filter(|word| *word == "Secondary")
+                .count();
+            if count > 0 {
+                found.push((name, count));
+            }
+        }
+        found.sort();
+        found
+    }
+
     #[test]
-    fn views_use_theme_tokens_for_colours_and_lengths() {
+    fn views_use_theme_tokens_and_border_only_the_listed_buttons() {
         let (scale, px, stray) = survey();
         assert!(
             stray.is_empty(),
@@ -3488,6 +3606,16 @@ mod guard {
             px <= PX_BASELINE,
             "{px} bare px(<number>) calls, above the baseline of {PX_BASELINE}: name the \
              length with a metric or a spacing token"
+        );
+        let listed: Vec<_> = BORDERED_BUTTONS
+            .iter()
+            .map(|(file, decisions, alone)| ((*file).to_owned(), decisions + alone))
+            .collect();
+        assert_eq!(
+            bordered_buttons(),
+            listed,
+            "a button in a row with others has no border; list a new exception here and in \
+             docs/verification/ui"
         );
     }
 }

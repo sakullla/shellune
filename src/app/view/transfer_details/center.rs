@@ -131,7 +131,7 @@ impl ShelluneView {
         {
             let button = components::compact_button(
                 copy::ux_for(self.workspace.locale()).transfers_clear_finished,
-                Variant::Secondary,
+                Variant::Ghost,
                 metrics,
             )
             .id("transfers.center.clear_finished")

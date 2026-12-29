@@ -117,7 +117,7 @@ impl ShelluneView {
         } else {
             self.batch_label("Choose hosts", "选择主机")
         };
-        components::compact_button(label, Variant::Secondary, self.metrics())
+        components::compact_button(label, Variant::Ghost, self.metrics())
             .id("batch.targets.toggle")
             .debug_selector(|| "batch.targets.toggle".into())
             .on_click(cx.listener(|this, _, window, cx| {
@@ -173,7 +173,7 @@ impl ShelluneView {
         let mut column = div()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
             .min_w_0()
             .debug_selector(|| "batch.targets".to_owned())
             .child(
@@ -238,13 +238,10 @@ impl ShelluneView {
         });
         let selected_only = components::compact_button(
             self.batch_label("Selected only", "只看已选"),
-            if only {
-                Variant::Secondary
-            } else {
-                Variant::Ghost
-            },
+            Variant::Ghost,
             metrics,
         )
+        .map(|button| components::marked_choice(button, only, metrics))
         .id("batch.targets.only")
         .debug_selector(|| "batch.targets.only".into())
         .on_click(cx.listener(|this, _, _, cx| {
@@ -278,7 +275,11 @@ impl ShelluneView {
                         .flex()
                         .items_center()
                         .flex_wrap()
-                        .justify_between()
+                        .gap(metrics.space(spacing::TIGHT))
+                        .ml(-components::button_inset(
+                            components::ButtonSize::Compact,
+                            metrics,
+                        ))
                         .child(toggle)
                         .child(selected_only)
                         .child(clear),
@@ -304,7 +305,7 @@ impl ShelluneView {
         } else {
             let weak = cx.entity().downgrade();
             let cursor = focused.then_some(self.batch_target_cursor.min(matches - 1));
-            let row_height = metrics.scale(ROW_HEIGHT);
+            let row_height = metrics.scale(ROW_HEIGHT) + metrics.roomy(0.0, spacing::TIGHT);
             let mut list = uniform_list("batch.targets.rows", matches, move |range, _, app| {
                 let Some(view) = weak.upgrade() else {
                     return Vec::new();
@@ -362,6 +363,7 @@ impl ShelluneView {
                                         .flex_1()
                                         .min_w_0()
                                         .flex_col()
+                                        .gap(metrics.roomy(0.0, spacing::HALF))
                                         .child(
                                             div()
                                                 .truncate()
@@ -406,7 +408,9 @@ impl ShelluneView {
             column = column.child(
                 div()
                     .relative()
-                    .w_full()
+                    // The hover fill starts outside the column, so the boxes line up
+                    // with the heading and the search above them.
+                    .ml(-metrics.space(spacing::TIGHT))
                     .h(row_height * matches.min(max_rows) as f32)
                     .overflow_hidden()
                     .child(list)

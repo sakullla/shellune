@@ -2770,7 +2770,7 @@ impl ShelluneView {
                     row.child(
                         crate::app::components::compact_button(
                             strings.pane_connect_all,
-                            Variant::Secondary,
+                            Variant::Ghost,
                             metrics,
                         )
                         .id(SharedString::from(format!("pane.connect_all.{pane}")))
