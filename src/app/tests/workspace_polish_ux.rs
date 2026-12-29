@@ -121,11 +121,14 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
                 &format!("{density:?} {inner}"),
             );
         }
+        let long_card = format!("catalog.card.{}", crate::app::catalog::LONG_CARD_TITLE);
+        let long_end = format!("{long_card}.end");
         for (inner, outer) in [
             ("catalog.settings.row.0", "catalog.settings"),
             ("catalog.settings.row.1", "catalog.settings"),
             ("catalog.table.node", "catalog.table"),
             ("catalog.table.last", "catalog.table"),
+            (long_end.as_str(), long_card.as_str()),
         ] {
             let (inside, card) = (bounds_of(page, inner), bounds_of(page, outer));
             let clear = px(3.0);

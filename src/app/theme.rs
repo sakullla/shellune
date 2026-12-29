@@ -3795,6 +3795,7 @@ mod tests {
     #[test]
     fn all_six_ui_theme_presets_pass_wcag_aa_and_layer_monotonicity() {
         use super::{Appearance, TerminalScheme, UiThemePreset, blend_srgb};
+        use crate::app::components;
 
         assert_eq!(UiThemePreset::ALL.len(), 6);
         assert_eq!(UiThemePreset::from_id("unknown_preset"), None);
@@ -3946,6 +3947,45 @@ mod tests {
                     focus_ratio >= GRAPHIC,
                     "{label}: focus_ring on {sname} is {focus_ratio:.2}:1 < {GRAPHIC}:1"
                 );
+            }
+
+            // The figure of a value bar, on its track and on the bar itself, in a table row in
+            // each of its states; the mark of a share that is too high stands out from the bar.
+            let shown = |token| super::resolve_token(token, preset, appearance).0;
+            let ink = shown(components::VALUE_BAR_INK);
+            let rows = std::iter::once(("resting", p.card))
+                .chain(veils.map(|(name, (veil, alpha))| (name, blend_srgb(veil, alpha, p.card))));
+            for (row, ground) in rows {
+                let (veil, alpha) = p.surface_hover;
+                let track = blend_srgb(veil, alpha, ground);
+                let on_track = contrast::ratio(ink, track);
+                assert!(
+                    on_track >= BODY,
+                    "{label}: value on its track in a {row} row is {on_track:.2}:1 < {BODY}:1"
+                );
+                for (name, hue) in [
+                    ("cpu", palette::CHART_CPU),
+                    ("memory", palette::CHART_MEMORY),
+                    ("disk", palette::CHART_DISK),
+                    ("down", palette::CHART_DOWN),
+                    ("up", palette::CHART_UP),
+                    ("accent", palette::ACCENT),
+                    ("danger", palette::DANGER),
+                ] {
+                    let bar = blend_srgb(shown(hue), components::VALUE_BAR_WASH, track);
+                    let ratio = contrast::ratio(ink, bar);
+                    assert!(
+                        ratio >= BODY,
+                        "{label}: value on a {name} bar in a {row} row is {ratio:.2}:1 < {BODY}:1"
+                    );
+                    if hue == palette::DANGER {
+                        let mark = contrast::ratio(shown(hue), bar);
+                        assert!(
+                            mark >= GRAPHIC,
+                            "{label}: high mark in a {row} row is {mark:.2}:1 < {GRAPHIC}:1"
+                        );
+                    }
+                }
             }
 
             // 4. Placeholder >= 3.0:1 on every resting layer and clearly below muted.

@@ -456,15 +456,21 @@ const TABLE_STATE_WIDTH: f32 = 84.0;
 /// The height of a chart colour's sample line, before zoom.
 const CHART_SAMPLE_HEIGHT: f32 = 3.0;
 
+/// A title longer than its card, which gives way to what stands at the end of the line.
+pub const LONG_CARD_TITLE: &str =
+    "Full disk on backup-frankfurt-01.internal.example.com, mounted for the nightly archive";
+
 /// Cards with a title and a leading figure, and the colours of the charts on one.
 fn cards(metrics: Metrics) -> Div {
-    let chevron = || {
-        icons::icon(
-            Icon::ChevronRight,
-            metrics.small_icon_size(),
-            theme::swatch(palette::TEXT_MUTED),
-        )
-        .into_any_element()
+    let chevron = |title: &'static str| {
+        div()
+            .debug_selector(move || format!("catalog.card.{title}.end"))
+            .child(icons::icon(
+                Icon::ChevronRight,
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_MUTED),
+            ))
+            .into_any_element()
     };
     let charts = [
         ("CPU", palette::CHART_CPU),
@@ -479,7 +485,7 @@ fn cards(metrics: Metrics) -> Div {
             .child(components::card_heading(
                 title,
                 Some("/".into()),
-                Some(chevron()),
+                Some(chevron(title)),
                 metrics,
             ))
             .child(
@@ -531,7 +537,7 @@ fn cards(metrics: Metrics) -> Div {
                     })),
             ),
         )
-        .child(resource("Full", "93.0", palette::DANGER))
+        .child(resource(LONG_CARD_TITLE, "93.0", palette::DANGER))
 }
 
 /// The tabs, a titled card of settings and the entries that stand on the page.
@@ -654,7 +660,7 @@ fn tables(metrics: Metrics) -> Div {
                 .child(row("cargo", Some(("96.2%", 0.962)), ControlState::Resting))
                 .child(row("node", Some(("38.0%", 0.38)), ControlState::Focused))
                 .child(row("postgres", None, ControlState::Resting))
-                .child(row("last", Some(("4.5%", 0.045)), ControlState::Selected)),
+                .child(row("last", Some(("93.5%", 0.935)), ControlState::Selected)),
         )
         .child(components::card(metrics).child(components::empty_state(
             Icon::Search,

@@ -5228,8 +5228,13 @@ mod cards {
     use gpui::FontFeatures;
     use std::sync::Arc;
 
-    /// How strongly a [`value_bar`] is washed with its colour.
-    const VALUE_BAR_WASH: f32 = 0.22;
+    /// How strongly a [`value_bar`] is washed with its colour, in percent. The theme's
+    /// preset test holds the figure to body contrast on it.
+    pub const VALUE_BAR_WASH: u8 = 22;
+
+    /// The figure of a [`value_bar`], whatever its colour: a coloured figure on a wash of
+    /// its own colour is too faint to read.
+    pub const VALUE_BAR_INK: Token = palette::TEXT_PRIMARY;
 
     /// The narrowest the words of a [`card_row`] become before its control moves under them.
     const CARD_ROW_WORDS_MIN_WIDTH: f32 = 160.0;
@@ -5251,7 +5256,8 @@ mod cards {
     }
 
     /// The first line of a [`card`]: its title, a quiet `note` beside it (a mount point, an
-    /// interface) and what stands at the far end (a chevron, a command).
+    /// interface) and what stands at the far end (a chevron, a command). A long title is cut
+    /// short; what stands at the end keeps its place.
     ///
     /// The caller makes it a button where pressing the title opens the card.
     pub fn card_heading(
@@ -5269,8 +5275,8 @@ mod cards {
             .gap(metrics.space(spacing::TIGHT))
             .child(
                 div()
-                    .flex_none()
-                    .max_w_full()
+                    .flex_initial()
+                    .min_w_0()
                     .truncate()
                     .text_size(metrics.emphasis_size())
                     .font_weight(metrics.title_weight())
@@ -5286,7 +5292,7 @@ mod cards {
                     .text_color(theme::swatch(palette::TEXT_MUTED))
                     .children(note.map(line_text)),
             )
-            .children(end)
+            .children(end.map(|end| div().flex().flex_none().child(end)))
     }
 
     /// The leading figure of a card, with its unit a step smaller on the same baseline.
@@ -5589,8 +5595,9 @@ mod cards {
 
     /// A share in a table: the figure over a bar as long as `fraction` (0 to 1) of the cell.
     ///
-    /// `hue` colours the bar. [`palette::DANGER`] colours the figure too, for a share that is
-    /// too high; the caller says so in words where the row is described.
+    /// `hue` colours the bar. [`palette::DANGER`] is for a share that is too high: the figure
+    /// is heavier and a solid mark stands at the start of the bar, so it is told by more than
+    /// its colour. The caller says so in words where the row is described.
     pub fn value_bar(
         text: impl Into<SharedString>,
         fraction: f32,
@@ -5603,11 +5610,7 @@ mod cards {
         } else {
             0.0
         };
-        let ink = if hue == palette::DANGER {
-            palette::DANGER
-        } else {
-            palette::TEXT_PRIMARY
-        };
+        let too_high = hue == palette::DANGER;
         tabular(
             div()
                 .relative()
@@ -5615,7 +5618,8 @@ mod cards {
                 .w(metrics.scale(width))
                 .rounded(metrics.radius_small())
                 .bg(theme::swatch(palette::SURFACE_HOVER))
-                .text_color(theme::swatch(ink)),
+                .text_color(theme::swatch(VALUE_BAR_INK))
+                .when(too_high, |cell| cell.font_weight(metrics.title_weight())),
         )
         .child(
             div()
@@ -5626,8 +5630,14 @@ mod cards {
                 .bottom_0()
                 .w(gpui::relative(fraction))
                 .rounded(metrics.radius_small())
-                .bg(theme::faded(theme::swatch(hue), VALUE_BAR_WASH)),
+                .bg(theme::faded(
+                    theme::swatch(hue),
+                    f32::from(VALUE_BAR_WASH) / 100.0,
+                )),
         )
+        .when(too_high, |cell| {
+            cell.child(chosen_mark(hue, px(0.0)).debug_selector(|| "value.high".to_owned()))
+        })
         .child(
             div()
                 .relative()
