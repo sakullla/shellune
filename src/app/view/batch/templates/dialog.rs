@@ -394,41 +394,45 @@ impl ShelluneView {
         let l = |a, b| self.batch_label(a, b);
         let m = self.metrics();
         let query = b.query.read(cx).text().trim().to_lowercase();
-        body = body
-            .child(b.input("batch.templates.search", &b.query, cx))
-            .child(
-                row(m)
-                    .child(components::section_label(
-                        l("Manage templates", "管理模板"),
-                        m,
-                    ))
-                    .child(b.button(
-                        "batch.templates.create",
-                        l("New template", "新建模板"),
-                        Create,
-                        Ghost,
-                        m,
-                        cx,
-                    ))
-                    .child(b.button(
-                        "batch.templates.reload",
-                        l("Reload", "重新加载"),
-                        Reload,
-                        Ghost,
-                        m,
-                        cx,
-                    ))
-                    .when(!query.is_empty(), |r| {
-                        r.child(b.button(
-                            "batch.templates.clear",
-                            l("Clear search", "清空搜索"),
-                            Clear,
-                            Ghost,
-                            m,
-                            cx,
-                        ))
-                    }),
+        let search = b.input("batch.templates.search", &b.query, cx);
+        let mut commands = vec![
+            b.button(
+                "batch.templates.create",
+                l("New template", "新建模板"),
+                Create,
+                Ghost,
+                m,
+                cx,
+            )
+            .into_any_element(),
+            b.button(
+                "batch.templates.reload",
+                l("Reload", "重新加载"),
+                Reload,
+                Ghost,
+                m,
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if !query.is_empty() {
+            commands.push(
+                b.button(
+                    "batch.templates.clear",
+                    l("Clear search", "清空搜索"),
+                    Clear,
+                    Ghost,
+                    m,
+                    cx,
+                )
+                .into_any_element(),
             );
+        }
+        body = body.child(components::filter_bar(
+            Some(search.into_any_element()),
+            commands,
+            m,
+        ));
         if let Some(message) = b.notice {
             body = body.child(
                 components::form_hint(message, m)

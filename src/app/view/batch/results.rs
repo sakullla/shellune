@@ -440,7 +440,6 @@ impl ShelluneView {
         let mut actions = div()
             .flex()
             .items_center()
-            .flex_wrap()
             .mr(-components::button_inset(
                 components::ButtonSize::Compact,
                 metrics,
@@ -532,15 +531,7 @@ impl ShelluneView {
                 cx.notify();
             },
         ));
-        let heading = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(metrics.space(spacing::TIGHT))
-            .child(components::section_label(ux.batch_run_output, metrics))
-            .child(actions);
-        (heading, body)
+        (actions, body)
     }
 }
 

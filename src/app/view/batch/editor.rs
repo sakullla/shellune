@@ -42,6 +42,8 @@ pub(crate) struct BatchUi {
     pub(super) library_commands: ItemScroll<shellune_core::BatchTaskId>,
     pub(super) run_output: ItemScroll<(BatchRunId, HostId, bool)>,
     pub(super) history_output: ItemScroll<(BatchRunId, HostId, bool)>,
+    pub(super) run_timeline: ItemScroll<(BatchRunId, HostId)>,
+    pub(super) history_timeline: ItemScroll<(BatchRunId, HostId)>,
     pub(super) run_stderr: Option<(BatchRunId, HostId)>,
     pub(super) history_stderr: Option<(BatchRunId, HostId)>,
     pub(super) history_expanded: bool,
@@ -209,25 +211,28 @@ impl ShelluneView {
         let ui = &self.batch.ui;
         let (inner, outer) = match self.batch.view() {
             BatchCenterView::Editor | BatchCenterView::ActiveRun if self.batch.review.is_some() => {
-                (Some(&ui.review_targets), &ui.review_scroll)
+                (vec![&ui.review_targets], &ui.review_scroll)
             }
-            BatchCenterView::Editor => (None, &self.batch_editor_scroll),
-            BatchCenterView::Library => (Some(&ui.library_commands.scroll), &ui.library_scroll),
+            BatchCenterView::Editor => (Vec::new(), &self.batch_editor_scroll),
+            BatchCenterView::Library => (vec![&ui.library_commands.scroll], &ui.library_scroll),
             BatchCenterView::ActiveRun => (
-                self.batch
-                    .run()
-                    .and_then(BatchRunPage::selected)
-                    .map(|_| &ui.run_output.scroll),
+                match self.batch.run().and_then(BatchRunPage::selected) {
+                    Some(_) => vec![&ui.run_output.scroll, &ui.run_timeline.scroll],
+                    None => Vec::new(),
+                },
                 &ui.run_scroll,
             ),
             BatchCenterView::History if self.batch.stored_open().is_some() => (
-                self.batch.stored_host().map(|_| &ui.history_output.scroll),
+                match self.batch.stored_host() {
+                    Some(_) => vec![&ui.history_output.scroll, &ui.history_timeline.scroll],
+                    None => Vec::new(),
+                },
                 &ui.history_detail_scroll,
             ),
-            BatchCenterView::History => (None, &ui.history_list_scroll),
+            BatchCenterView::History => (Vec::new(), &ui.history_list_scroll),
             BatchCenterView::Closed => return false,
         };
-        if let Some(scroll) = inner {
+        for scroll in inner {
             let before = scroll.offset();
             super::super::scroll_by_key(scroll, key);
             if scroll.offset() != before && !matches!(key, "home" | "end") {

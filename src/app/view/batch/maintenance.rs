@@ -320,13 +320,8 @@ impl ShelluneView {
             self.batch_label("Concurrent", "并发"),
             task.concurrency()
         );
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .px(metrics.space(components::PAGE_MARGIN))
-            .pb(metrics.space(components::PAGE_MARGIN))
-            .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
+        let mut body = self
+            .batch_body()
             .debug_selector(|| "batch.review".to_owned())
             .child(
                 div()
@@ -334,13 +329,16 @@ impl ShelluneView {
                     .items_center()
                     .flex_wrap()
                     .gap(metrics.space(spacing::TIGHT))
-                    .child(components::form_hint(
-                        copy::fill_count(
-                            self.batch_label("{count} hosts", "{count} 台主机"),
-                            task.targets().len(),
-                        ),
-                        metrics,
-                    ))
+                    .child(
+                        div()
+                            .text_size(metrics.emphasis_size())
+                            .font_weight(metrics.title_weight())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(copy::fill_count(
+                                self.batch_label("{count} hosts", "{count} 台主机"),
+                                task.targets().len(),
+                            )),
+                    )
                     .child(if task.concurrency() > 1 {
                         components::status_words(concurrent, Tone::Warning, metrics)
                     } else {
@@ -361,6 +359,7 @@ impl ShelluneView {
                 .debug_selector(|| "batch.review.queue".into()),
             );
         }
+        let mut warnings = Vec::new();
         if task.steps()[first..]
             .iter()
             .any(|s| s.operation() == Some(Op::Upgrade))
@@ -369,7 +368,7 @@ impl ShelluneView {
                 "Package updates may restart services. Check backups and maintenance windows. Requires root or passwordless sudo.",
                 "软件包升级可能重启服务。请确认备份和维护窗口，登录用户需要 root 或免密 sudo 权限。",
             );
-            body = body.child(components::form_hint(warning, metrics));
+            warnings.push(warning);
         }
         if reboots || resuming {
             let warning = if reboots {
@@ -383,12 +382,20 @@ impl ShelluneView {
                     "重新登录并核对上次重启结果，再继续剩余步骤。不会再次请求重启。",
                 )
             };
-            body = body.child(components::banner(Tone::Warning, metrics).child(warning));
+            warnings.push(warning);
         }
-        body = body.child(components::section_label(
-            self.batch_label("Destinations", "目标主机"),
-            metrics,
-        ));
+        if !warnings.is_empty() {
+            body = body.child(
+                components::banner(Tone::Warning, metrics)
+                    .debug_selector(|| "batch.review.warnings".into())
+                    .children(
+                        warnings
+                            .into_iter()
+                            .map(|warning| div().whitespace_normal().child(warning)),
+                    ),
+            );
+        }
+        let wide = self.batch_has_columns();
         let mut targets = div()
             .id("batch.review.targets")
             .debug_selector(|| "batch.review.targets".into())
@@ -397,7 +404,11 @@ impl ShelluneView {
             .flex_col()
             .flex_none()
             .gap(metrics.roomy(0.0, spacing::TIGHT))
-            .max_h(metrics.scale(HOSTS_MAX_HEIGHT))
+            .max_h(metrics.scale(if wide {
+                HOSTS_BESIDE_MAX_HEIGHT
+            } else {
+                HOSTS_MAX_HEIGHT
+            }))
             .overflow_y_scroll();
         for target in task.targets() {
             let resume = if target.resume_boot().is_some() {
@@ -405,55 +416,94 @@ impl ShelluneView {
             } else {
                 ""
             };
-            targets = targets.child(div().flex_none().text_size(metrics.label_size()).child(
-                format!(
-                    "{}   {}   ·   {} {}{resume}",
-                    target.label(),
-                    target.destination(),
-                    self.batch_label("From step", "起始步骤"),
-                    target.starts_at() + 1
-                ),
-            ));
-        }
-        let expanded = self.batch.show_builtin_commands;
-        body =
-            body.child(div().relative().flex_none().child(targets).child(
-                crate::app::scrollbar::bar(
-                    "batch.review.targets.scroll",
-                    self.batch.ui.review_targets.clone(),
-                ),
-            ))
-            .child(
+            targets = targets.child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(metrics.space(spacing::SNUG))
-                    .child(components::section_label(
-                        self.batch_label("Execution order", "执行顺序"),
-                        metrics,
-                    ))
+                    .flex_none()
+                    .flex_wrap()
+                    .items_baseline()
+                    .min_w_0()
+                    .gap_x(metrics.space(spacing::TIGHT))
+                    .py(metrics.space(spacing::HALF))
                     .child(
-                        components::compact_button(
-                            if expanded {
-                                self.batch_label("Hide built-in commands", "收起内置命令")
-                            } else {
-                                self.batch_label("Show built-in commands", "查看内置命令")
-                            },
-                            Variant::Ghost,
-                            metrics,
-                        )
-                        .id("batch.review.commands")
-                        .debug_selector(|| "batch.review.commands".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.batch.show_builtin_commands = !this.batch.show_builtin_commands;
-                            cx.notify();
-                        })),
-                    ),
+                        div()
+                            .text_size(metrics.label_size())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(target.label().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(metrics.caption_size())
+                            .font_family(crate::app::terminal::monospace_family())
+                            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                            .child(target.destination()),
+                    )
+                    .child(components::form_hint(
+                        format!(
+                            "{} {}{resume}",
+                            self.batch_label("From step", "起始步骤"),
+                            target.starts_at() + 1
+                        ),
+                        metrics,
+                    )),
             );
+        }
+        let expanded = self.batch.show_builtin_commands;
+        let targets =
+            components::card(metrics)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_h(metrics.compact_control_height())
+                        .child(components::section_label(
+                            self.batch_label("Destinations", "目标主机"),
+                            metrics,
+                        )),
+                )
+                .child(div().relative().flex_none().child(targets).child(
+                    crate::app::scrollbar::bar(
+                        "batch.review.targets.scroll",
+                        self.batch.ui.review_targets.clone(),
+                    ),
+                ));
+        let mut order = components::card(metrics).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .mr(-components::button_inset(
+                    components::ButtonSize::Compact,
+                    metrics,
+                ))
+                .gap(metrics.space(spacing::SNUG))
+                .child(components::section_label(
+                    self.batch_label("Execution order", "执行顺序"),
+                    metrics,
+                ))
+                .child(
+                    components::compact_button(
+                        if expanded {
+                            self.batch_label("Hide built-in commands", "收起内置命令")
+                        } else {
+                            self.batch_label("Show built-in commands", "查看内置命令")
+                        },
+                        Variant::Ghost,
+                        metrics,
+                    )
+                    .id("batch.review.commands")
+                    .debug_selector(|| "batch.review.commands".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.batch.show_builtin_commands = !this.batch.show_builtin_commands;
+                        cx.notify();
+                    })),
+                ),
+        );
 
         for (i, step) in task.steps().iter().enumerate().skip(first) {
             if !pending(i) {
-                body = body.child(div().text_size(metrics.label_size()).child(format!(
+                order = order.child(div().text_size(metrics.label_size()).child(format!(
                     "{:02}   {}",
                     i + 1,
                     self.batch_label(
@@ -476,7 +526,7 @@ impl ShelluneView {
             {
                 command = format!("{check}\n{command}");
             }
-            body = body.child(
+            order = order.child(
                 div()
                     .flex()
                     .flex_none()
@@ -502,6 +552,21 @@ impl ShelluneView {
                     }),
             );
         }
+        let body = body.child(
+            div()
+                .flex()
+                .gap(metrics.space(spacing::SNUG))
+                .map(|columns| {
+                    if wide {
+                        columns
+                            .items_start()
+                            .child(targets.flex_1())
+                            .child(order.flex_1())
+                    } else {
+                        columns.flex_col().child(targets).child(order)
+                    }
+                }),
+        );
         let footer = components::modal_footer(metrics)
             .child(
                 self.editor_button(
@@ -541,6 +606,7 @@ impl ShelluneView {
             );
         self.batch_workspace_card(
             "batch.dialog",
+            None,
             ModalContent {
                 header,
                 subtitle: None,

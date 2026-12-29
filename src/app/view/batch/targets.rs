@@ -3,7 +3,9 @@ use std::collections::HashSet;
 
 use super::*;
 
-const ROW_HEIGHT: f32 = 48.0;
+const ROW_HEIGHT: f32 = 44.0;
+/// What the window holds above and below the list beside the steps, before zoom.
+const AROUND_THE_LIST: f32 = 400.0;
 
 impl ShelluneView {
     pub(super) fn batch_label(&self, english: &'static str, chinese: &'static str) -> &'static str {
@@ -145,10 +147,11 @@ impl ShelluneView {
         let retry = self.batch.is_retry();
         let compact = !wide && !self.batch_targets_expanded;
         if compact && !retry {
-            return div()
-                .flex()
+            return components::card(metrics)
+                .flex_row()
                 .items_center()
                 .flex_wrap()
+                .py(metrics.space(spacing::SNUG))
                 .gap(metrics.space(spacing::TIGHT))
                 .debug_selector(|| "batch.targets".into())
                 .child(components::section_label(ux.batch_targets_section, metrics))
@@ -170,11 +173,8 @@ impl ShelluneView {
         let hidden = count.saturating_sub(visible.iter().filter(|(_, checked)| *checked).count());
         let only = self.batch.selected_only();
         let searching = !search.text().trim().is_empty();
-        let mut column = div()
-            .flex()
-            .flex_col()
+        let mut column = components::card(metrics)
             .gap(metrics.roomy(spacing::TIGHT, spacing::SNUG))
-            .min_w_0()
             .debug_selector(|| "batch.targets".to_owned())
             .child(
                 div()
@@ -404,7 +404,13 @@ impl ShelluneView {
             .w_full()
             .h_full();
             list = list.debug_selector(|| "batch.targets.rows".into());
-            let max_rows = if wide { 6 } else { 3 };
+            // Beside the steps the list grows with the window, so a tall one is put to use.
+            let max_rows = if wide {
+                let room = self.viewport_height - metrics.scale(AROUND_THE_LIST);
+                ((room / row_height) as usize).max(6)
+            } else {
+                3
+            };
             column = column.child(
                 div()
                     .relative()

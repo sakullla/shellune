@@ -25,6 +25,11 @@ use std::sync::{
 const PAGE_BYTES: u64 = 4096;
 /// Streaming read chunk size when decoding raw ANSI/OSC logs into display lines.
 const DECODE_CHUNK_BYTES: usize = 64 * 1024;
+/// The widest a list of recordings or runs grows, before zoom: what stands at the end of an
+/// entry is still read together with its name.
+pub(super) const RECORDS_MAX_WIDTH: f32 = 1200.0;
+/// The height of one recording in the catalog, before zoom.
+const ENTRY_HEIGHT: f32 = 56.0;
 /// Maximum height of the `logs.hit` match card above the continuous viewer.
 const HIT_CARD_MAX_HEIGHT: f32 = 96.0;
 /// Width of the monospace line-number gutter in the continuous log viewer.
@@ -1160,6 +1165,7 @@ impl ShelluneView {
                             })
                             .collect(),
                     );
+                    let card_height = metrics.scale(ENTRY_HEIGHT);
                     let list = gpui::uniform_list(
                         "logs.catalog.list",
                         count,
@@ -1198,11 +1204,12 @@ impl ShelluneView {
                                     } else {
                                         entry.target.clone()
                                     };
-                                    components::list_row_frame(state, metrics)
+                                    let card = components::entry_card(state, metrics)
+                                        .w_full()
+                                        .h(card_height)
                                         .id(SharedString::from(selector.clone()))
                                         .debug_selector(move || selector.clone())
                                         .cursor_pointer()
-                                        .min_h(metrics.two_line_row_height())
                                         .child(
                                             div()
                                                 .flex()
@@ -1242,7 +1249,13 @@ impl ShelluneView {
                                         )
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             view.preview_session_log(index, cx)
-                                        }))
+                                        }));
+                                    super::home::entry_line(
+                                        [card.into_any_element()],
+                                        1,
+                                        card_height,
+                                        metrics,
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         }),
@@ -1251,17 +1264,16 @@ impl ShelluneView {
                     .flex_1()
                     .w_full()
                     .min_h_0();
-                    div()
+                    super::home::entry_list_frame(metrics)
                         .id("logs.browser.body")
                         .debug_selector(|| "logs.browser.body".to_owned())
-                        .flex()
-                        .flex_col()
                         .flex_1()
-                        .w_full()
-                        .min_w_0()
                         .min_h_0()
-                        .overflow_hidden()
                         .child(list)
+                        .child(crate::app::scrollbar::for_list(
+                            "logs.catalog.scroll",
+                            &browser.list_scroll,
+                        ))
                         .into_any_element()
                 };
 
@@ -1273,7 +1285,7 @@ impl ShelluneView {
                     .flex_1()
                     .w_full()
                     .max_w(
-                        metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)
+                        metrics.scale(RECORDS_MAX_WIDTH)
                             + metrics.space(components::PAGE_MARGIN) * 2.0,
                     )
                     .min_w_0()
@@ -1303,47 +1315,41 @@ impl ShelluneView {
                     .pb(metrics.space(spacing::SNUG))
                     .gap(metrics.roomy(spacing::TIGHT, spacing::BASE))
                     .child(
-                        div()
-                            .font_weight(metrics.medium_weight())
-                            .child(strings.options),
-                    )
-                    .child(caption().whitespace_normal().child(strings.privacy))
-                    .child(
-                        div().flex().child(
-                            components::segmented(metrics)
-                                .child(button(Action::Format(false)))
-                                .child(button(Action::Format(true))),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(metrics.space(spacing::TIGHT))
-                            .child(
-                                caption()
-                                    .flex_1()
-                                    .whitespace_normal()
-                                    .child(path.display().to_string()),
-                            )
-                            .child(button(Action::ChooseFolder)),
+                        components::card_section(
+                            "logs.options.card",
+                            strings.options,
+                            Some(strings.privacy),
+                            [
+                                components::card_row(
+                                    ux.settings_session_logs_format,
+                                    None,
+                                    components::segmented(metrics)
+                                        .child(button(Action::Format(false)))
+                                        .child(button(Action::Format(true))),
+                                    metrics,
+                                )
+                                .into_any_element(),
+                                components::card_row(
+                                    ux.settings_session_logs_folder,
+                                    Some(path.display().to_string().into()),
+                                    button(Action::ChooseFolder),
+                                    metrics,
+                                )
+                                .into_any_element(),
+                            ],
+                            metrics,
+                        )
+                        .max_w(metrics.scale(components::PAGE_CONTENT_MAX_WIDTH)),
                     )
                     .into_any_element()
             }
             Page::Preview(preview) => {
-                let mut container = div()
-                    .id("logs.browser.body")
-                    .debug_selector(|| "logs.browser.body".to_owned())
-                    .flex()
-                    .flex_col()
+                let mut container = components::card(metrics)
+                    .debug_selector(|| "logs.preview.card".to_owned())
                     .flex_1()
                     .w_full()
-                    .min_w_0()
                     .min_h_0()
-                    .overflow_hidden()
-                    .px(metrics.space(components::PAGE_MARGIN))
-                    .pb(metrics.space(spacing::SNUG))
-                    .gap(metrics.roomy(spacing::TIGHT, spacing::BASE));
+                    .gap(metrics.space(spacing::TIGHT));
 
                 if let Some(find) = &browser.find {
                     container = container
@@ -1440,7 +1446,8 @@ impl ShelluneView {
                                         .flex_1()
                                         .min_w_0()
                                         .whitespace_normal()
-                                        .font_weight(metrics.medium_weight())
+                                        .text_size(metrics.emphasis_size())
+                                        .font_weight(metrics.title_weight())
                                         .debug_selector(|| "logs.source".into())
                                         .child(preview.entry.source.clone()),
                                 )
@@ -1635,7 +1642,19 @@ impl ShelluneView {
                 } else {
                     div()
                 };
-                container.child(viewer).into_any_element()
+                div()
+                    .id("logs.browser.body")
+                    .debug_selector(|| "logs.browser.body".to_owned())
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .w_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .px(metrics.space(components::PAGE_MARGIN))
+                    .pb(metrics.space(spacing::BASE))
+                    .child(container.child(viewer))
+                    .into_any_element()
             }
         };
 

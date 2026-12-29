@@ -51,6 +51,78 @@ fn batch_hosts() -> Vec<HostConfig> {
     ]
 }
 
+/// The hosts and the output of a run share a wide page and stand under each other in a
+/// narrow one, below a state that never scrolls away. `page` is `batch.run` or
+/// `batch.history`, with one host's output on screen.
+fn assert_run_layout(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    page: &str,
+    overview: &str,
+) {
+    let handle = cx.update(|_, app| view.read(app).batch_page_scroll_for_test());
+    let at = |cx: &mut VisualTestContext, part: &str| bounds_of(cx, &format!("{page}{part}"));
+    for zoom in crate::app::theme::Zoom::ALL {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx));
+        });
+        cx.simulate_resize(size(px(1120.0), px(720.0)));
+        redraw(cx);
+        let (hosts, card) = (at(cx, ".hosts"), at(cx, ".output.card"));
+        let (output, foot) = (at(cx, ".output"), at(cx, ".footer"));
+        assert!(hosts.right() <= card.left(), "{page} {zoom:?}: beside");
+        assert!(
+            foot.top() - card.bottom() < px(28.0) && card.bottom() <= foot.top(),
+            "{page} {zoom:?}: the card reaches the foot"
+        );
+        assert!(
+            output.size.height > px(110.0),
+            "{page} {zoom:?}: {output:?}"
+        );
+        assert_eq!(
+            handle.max_offset().height,
+            px(0.0),
+            "{page} {zoom:?}: the panes scroll, not the page"
+        );
+        let expand = format!("{page}.output.expand");
+        click(cx, &expand);
+        redraw(cx);
+        assert!(at(cx, ".output").size.width > output.size.width * 1.4);
+        click(cx, &expand);
+        redraw(cx);
+        assert_eq!(at(cx, ".output"), output, "the hosts come back beside it");
+
+        // Too low for the panes, the page scrolls and the card still holds all its parts.
+        cx.simulate_resize(size(px(1120.0), px(480.0)));
+        redraw(cx);
+        let (card, times) = (at(cx, ".output.card"), at(cx, ".timeline"));
+        assert!(times.bottom() <= card.bottom(), "{page} {zoom:?}: low");
+
+        cx.simulate_resize(size(px(720.0), px(480.0)));
+        redraw(cx);
+        let (hosts, card) = (at(cx, ".hosts"), at(cx, ".output.card"));
+        assert!(hosts.bottom() <= card.top(), "{page} {zoom:?}: stacked");
+        let state = bounds_of(cx, overview);
+        handle.set_offset(gpui::point(px(0.0), -handle.max_offset().height));
+        redraw(cx);
+        assert_eq!(bounds_of(cx, overview), state, "the state stays in view");
+        let (body, times) = (at(cx, ".body"), at(cx, ".timeline"));
+        assert!(state.bottom() <= body.top(), "{page} {zoom:?}");
+        assert!(
+            times.bottom() <= body.bottom() && times.bottom() > body.top(),
+            "{page} {zoom:?}: the last of it can be reached"
+        );
+        handle.set_offset(gpui::point(px(0.0), px(0.0)));
+    }
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_zoom_for_test(crate::app::theme::Zoom::Regular, cx);
+        });
+    });
+    cx.simulate_resize(design_window());
+    redraw(cx);
+}
+
 /// The fixture hosts a test raises as the batch's targets, all with the same script.
 fn fixture_plan(
     labels: &[&str],
@@ -234,6 +306,7 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
         cx.debug_bounds("batch.run.explanation").is_some(),
         "a pause says what it does not stop"
     );
+    assert_run_layout(cx, &view, "batch.run", "batch.run.status");
 
     click(cx, "batch.run.cancel");
     assert!(settle_batch(cx, &view, |view| {
@@ -450,6 +523,8 @@ async fn a_restart_marks_the_run_interrupted_and_the_history_shows_what_it_finis
     click(cx, "batch.history.row.0");
     cx.run_until_parked();
     bounds_of(cx, "batch.history.diagnostics");
+    bounds_of(cx, "batch.history.problem_step.1");
+    assert_run_layout(cx, &view, "batch.history", "batch.history.overview");
     assert!(cx.debug_bounds("batch.more").is_none());
     click(cx, "batch.history.retry");
     cx.run_until_parked();
