@@ -645,7 +645,7 @@ impl ShelluneView {
                 .flex_col()
                 .min_w_0()
                 .min_h_0()
-                .bg(theme::swatch(palette::CANVAS))
+                .bg(theme::swatch(super::super::PAGE_FLOOR))
                 .p(metrics.space(components::PAGE_MARGIN))
                 .child(
                     div()

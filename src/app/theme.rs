@@ -43,6 +43,7 @@ use shellune_core::{SessionFailure, SessionKind, SessionState, TabAccent, Transf
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum PaletteSlot {
     Canvas,
+    Page,
     Chrome,
     Surface,
     Card,
@@ -98,6 +99,11 @@ enum PaletteSlot {
     SyntaxVariable,
     SyntaxKey,
     SyntaxFlag,
+    ChartCpu,
+    ChartMemory,
+    ChartDisk,
+    ChartDown,
+    ChartUp,
     HostInk(u8),
     TabAccent(u8),
 }
@@ -237,6 +243,8 @@ pub mod dark {
     /// terminal's own background, a step deeper than the panels, so the sidebar and the
     /// title bar read as a layer above the list and the terminal.
     pub const CANVAS: u32 = 0x0e1014;
+    /// The ground of a full page, which its cards lie on: the deepest layer there is.
+    pub const PAGE: u32 = 0x0e1014;
     /// The title bar, the tab strip, the sidebar and the status bar: the panel layer.
     pub const CHROME: u32 = 0x171a22;
     /// Panels, inputs, rows and cards.
@@ -310,6 +318,12 @@ pub mod dark {
     pub const SYNTAX_VARIABLE: u32 = 0xa0abff;
     pub const SYNTAX_KEY: u32 = 0x67d4dc;
     pub const SYNTAX_FLAG: u32 = 0xf5a97f;
+    /// The lines of the charts, one hue for each resource.
+    pub const CHART_CPU: u32 = 0xa0abff;
+    pub const CHART_MEMORY: u32 = 0x67dba3;
+    pub const CHART_DISK: u32 = 0xf2b45c;
+    pub const CHART_DOWN: u32 = 0x72bdf5;
+    pub const CHART_UP: u32 = 0xc5a8fa;
     /// The ink of a host tile's letters or system mark, one hue every 30 degrees,
     /// built in OKLCH at one lightness and a low chroma (L 0.80, C 0.085). The tile
     /// itself stays neutral; only the mark carries the hue, so a list is told apart
@@ -332,6 +346,8 @@ pub mod dark {
 /// panel (border 8%, strong border 14%).
 pub mod light {
     pub const CANVAS: u32 = 0xfcfcff;
+    /// The ground of a full page: the sidebar's cool grey, so a white card stands on it.
+    pub const PAGE: u32 = 0xf3f4fa;
     pub const CHROME: u32 = 0xf3f4fa;
     pub const SURFACE: u32 = 0xf3f4fa;
     /// Cards and resting controls are white sheets on light paper, not grey slabs.
@@ -394,6 +410,12 @@ pub mod light {
     pub const SYNTAX_VARIABLE: u32 = 0x4450e0;
     pub const SYNTAX_KEY: u32 = 0x0e6471;
     pub const SYNTAX_FLAG: u32 = 0x9f2c3f;
+    /// The lines of the charts: the same hues as in the dark, deep enough for a white card.
+    pub const CHART_CPU: u32 = 0x4450e0;
+    pub const CHART_MEMORY: u32 = 0x0f8a5a;
+    pub const CHART_DISK: u32 = 0xb86800;
+    pub const CHART_DOWN: u32 = 0x1475cc;
+    pub const CHART_UP: u32 = 0x8652d6;
     /// The same twelve hues as the dark inks, deep enough for light paper
     /// (L 0.47, C 0.11).
     pub const HOST_INKS: [u32; 12] = [
@@ -453,6 +475,9 @@ pub mod palette {
     tokens! {
         /// The window's floor: the content area and the frame around the terminal.
         CANVAS => Canvas;
+        /// The ground of a full page, under its cards. Terminals and splits keep
+        /// [`CANVAS`]. [`CARD`] is at least one visible step off it in every preset.
+        PAGE => Page;
         /// The chrome: the title bar, the tab strip, the sidebar and the status bar.
         /// It is the panel layer, the same value as [`SURFACE`].
         CHROME => Chrome;
@@ -568,6 +593,23 @@ pub mod palette {
         SYNTAX_KEY => SyntaxKey;
         /// Markdown code-block syntax token: CLI flags and options.
         SYNTAX_FLAG => SyntaxFlag;
+        /// The processor's line in a chart. Like every chart colour it keeps the graphic
+        /// floor on [`CARD`] and names a resource, never a state: a value that has gone
+        /// too high is drawn in [`DANGER`] instead.
+        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+        CHART_CPU => ChartCpu;
+        /// The memory's line in a chart.
+        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+        CHART_MEMORY => ChartMemory;
+        /// The disk's line in a chart.
+        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+        CHART_DISK => ChartDisk;
+        /// What the network receives, in a chart.
+        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+        CHART_DOWN => ChartDown;
+        /// What the network sends, in a chart.
+        #[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+        CHART_UP => ChartUp;
     }
 
     /// A surface under the pointer: a veil over whatever layer it is on.
@@ -779,6 +821,7 @@ pub mod weight {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PresetPalette {
     canvas: u32,
+    page: u32,
     chrome: u32,
     surface: u32,
     card: u32,
@@ -834,6 +877,11 @@ struct PresetPalette {
     syntax_variable: u32,
     syntax_key: u32,
     syntax_flag: u32,
+    chart_cpu: u32,
+    chart_memory: u32,
+    chart_disk: u32,
+    chart_down: u32,
+    chart_up: u32,
     host_inks: [u32; 12],
     tab_accents: [u32; 6],
 }
@@ -842,6 +890,7 @@ impl PresetPalette {
     const fn resolve(&self, slot: PaletteSlot) -> (u32, u8) {
         match slot {
             PaletteSlot::Canvas => (self.canvas, 100),
+            PaletteSlot::Page => (self.page, 100),
             PaletteSlot::Chrome => (self.chrome, 100),
             PaletteSlot::Surface => (self.surface, 100),
             PaletteSlot::Card => (self.card, 100),
@@ -897,6 +946,11 @@ impl PresetPalette {
             PaletteSlot::SyntaxVariable => (self.syntax_variable, 100),
             PaletteSlot::SyntaxKey => (self.syntax_key, 100),
             PaletteSlot::SyntaxFlag => (self.syntax_flag, 100),
+            PaletteSlot::ChartCpu => (self.chart_cpu, 100),
+            PaletteSlot::ChartMemory => (self.chart_memory, 100),
+            PaletteSlot::ChartDisk => (self.chart_disk, 100),
+            PaletteSlot::ChartDown => (self.chart_down, 100),
+            PaletteSlot::ChartUp => (self.chart_up, 100),
             PaletteSlot::HostInk(index) => (self.host_inks[index as usize], 100),
             PaletteSlot::TabAccent(index) => (self.tab_accents[index as usize], 100),
         }
@@ -905,6 +959,7 @@ impl PresetPalette {
 
 const DEFAULT_DARK_PALETTE: PresetPalette = PresetPalette {
     canvas: dark::CANVAS,
+    page: dark::PAGE,
     chrome: dark::CHROME,
     surface: dark::SURFACE,
     card: dark::CARD,
@@ -960,12 +1015,18 @@ const DEFAULT_DARK_PALETTE: PresetPalette = PresetPalette {
     syntax_variable: dark::SYNTAX_VARIABLE,
     syntax_key: dark::SYNTAX_KEY,
     syntax_flag: dark::SYNTAX_FLAG,
+    chart_cpu: dark::CHART_CPU,
+    chart_memory: dark::CHART_MEMORY,
+    chart_disk: dark::CHART_DISK,
+    chart_down: dark::CHART_DOWN,
+    chart_up: dark::CHART_UP,
     host_inks: dark::HOST_INKS,
     tab_accents: dark::TAB_ACCENTS,
 };
 
 const DEFAULT_LIGHT_PALETTE: PresetPalette = PresetPalette {
     canvas: light::CANVAS,
+    page: light::PAGE,
     chrome: light::CHROME,
     surface: light::SURFACE,
     card: light::CARD,
@@ -1021,6 +1082,11 @@ const DEFAULT_LIGHT_PALETTE: PresetPalette = PresetPalette {
     syntax_variable: light::SYNTAX_VARIABLE,
     syntax_key: light::SYNTAX_KEY,
     syntax_flag: light::SYNTAX_FLAG,
+    chart_cpu: light::CHART_CPU,
+    chart_memory: light::CHART_MEMORY,
+    chart_disk: light::CHART_DISK,
+    chart_down: light::CHART_DOWN,
+    chart_up: light::CHART_UP,
     host_inks: light::HOST_INKS,
     tab_accents: light::TAB_ACCENTS,
 };
@@ -1028,9 +1094,10 @@ const DEFAULT_LIGHT_PALETTE: PresetPalette = PresetPalette {
 /// Deep Carbon Dark preset (`obsidian`): deeper floor with crisp ice-azure accent.
 const OBSIDIAN_PALETTE: PresetPalette = PresetPalette {
     canvas: 0x0a_0c_10,
+    page: 0x0a_0c_10,
     chrome: 0x11_14_1a,
     surface: 0x11_14_1a,
-    card: 0x11_14_1a,
+    card: 0x15_19_21,
     raised: 0x18_1c_24,
     overlay: 0x1f_24_2e,
     surface_hover: (0xff_ff_ff, 5),
@@ -1038,7 +1105,7 @@ const OBSIDIAN_PALETTE: PresetPalette = PresetPalette {
     surface_pressed: (0xff_ff_ff, 10),
     border: 0x22_24_2a,
     border_strong: 0x2e_30_36,
-    border_subtle: 0x18_1b_21,
+    border_subtle: 0x1d_20_27,
     surface_sunken: 0x0d_0f_14,
     segment_track: 0x0b_0d_12,
     segment_thumb: 0x25_2b_36,
@@ -1083,6 +1150,11 @@ const OBSIDIAN_PALETTE: PresetPalette = PresetPalette {
     syntax_variable: 0x76_ba_ff,
     syntax_key: 0x66_d7_df,
     syntax_flag: 0xf6_aa_80,
+    chart_cpu: 0x76_ba_ff,
+    chart_memory: 0x6a_d6_a4,
+    chart_disk: 0xf0_b4_60,
+    chart_down: 0x5c_d0_df,
+    chart_up: 0xc6_a9_fb,
     host_inks: dark::HOST_INKS,
     tab_accents: dark::TAB_ACCENTS,
 };
@@ -1090,6 +1162,7 @@ const OBSIDIAN_PALETTE: PresetPalette = PresetPalette {
 /// Warm Alabaster Light preset (`warm_paper`): Flexoki-inspired warm paper with deep cobalt accent.
 const WARM_PAPER_PALETTE: PresetPalette = PresetPalette {
     canvas: 0xfa_f8_f4,
+    page: 0xf1_ee_e8,
     chrome: 0xf1_ee_e8,
     surface: 0xf1_ee_e8,
     card: 0xff_ff_ff,
@@ -1145,6 +1218,11 @@ const WARM_PAPER_PALETTE: PresetPalette = PresetPalette {
     syntax_variable: 0x1d_4e_d8,
     syntax_key: 0x0d_61_6e,
     syntax_flag: 0x9c_2a_3c,
+    chart_cpu: 0x1d_4e_d8,
+    chart_memory: 0x1a_7f_4c,
+    chart_disk: 0xb0_62_00,
+    chart_down: 0x0b_7a_94,
+    chart_up: 0x84_4f_c9,
     host_inks: light::HOST_INKS,
     tab_accents: light::TAB_ACCENTS,
 };
@@ -1152,9 +1230,10 @@ const WARM_PAPER_PALETTE: PresetPalette = PresetPalette {
 /// Deep Indigo-Slate Dark preset (`tokyo_night`): linked to `TerminalScheme::TokyoNight`.
 const TOKYO_NIGHT_PALETTE: PresetPalette = PresetPalette {
     canvas: 0x16_16_1e,
+    page: 0x16_16_1e,
     chrome: 0x1a_1b_26,
     surface: 0x1a_1b_26,
-    card: 0x1a_1b_26,
+    card: 0x1f_21_2e,
     raised: 0x21_23_31,
     overlay: 0x27_2a_3b,
     surface_hover: (0xff_ff_ff, 5),
@@ -1162,7 +1241,7 @@ const TOKYO_NIGHT_PALETTE: PresetPalette = PresetPalette {
     surface_pressed: (0xff_ff_ff, 10),
     border: 0x2a_2b_35,
     border_strong: 0x36_36_40,
-    border_subtle: 0x21_22_2d,
+    border_subtle: 0x26_28_33,
     surface_sunken: 0x13_14_1c,
     segment_track: 0x13_14_1d,
     segment_thumb: 0x2e_32_48,
@@ -1207,6 +1286,11 @@ const TOKYO_NIGHT_PALETTE: PresetPalette = PresetPalette {
     syntax_variable: 0x86_ae_fb,
     syntax_key: 0x7d_cf_ff,
     syntax_flag: 0xf7_b2_86,
+    chart_cpu: 0x86_ae_fb,
+    chart_memory: 0x9e_ce_6a,
+    chart_disk: 0xe5_b0_68,
+    chart_down: 0x7d_cf_ff,
+    chart_up: 0xc6_a8_fa,
     host_inks: dark::HOST_INKS,
     tab_accents: dark::TAB_ACCENTS,
 };
@@ -1214,9 +1298,10 @@ const TOKYO_NIGHT_PALETTE: PresetPalette = PresetPalette {
 /// Espresso-Slate Dark preset (`catppuccin_mocha`): linked to `TerminalScheme::CatppuccinMocha`.
 const CATPPUCCIN_MOCHA_PALETTE: PresetPalette = PresetPalette {
     canvas: 0x18_18_25,
+    page: 0x18_18_25,
     chrome: 0x1e_1e_2e,
     surface: 0x1e_1e_2e,
-    card: 0x1e_1e_2e,
+    card: 0x22_22_34,
     raised: 0x25_25_38,
     overlay: 0x2c_2c_42,
     surface_hover: (0xff_ff_ff, 5),
@@ -1224,7 +1309,7 @@ const CATPPUCCIN_MOCHA_PALETTE: PresetPalette = PresetPalette {
     surface_pressed: (0xff_ff_ff, 10),
     border: 0x2e_2e_3d,
     border_strong: 0x39_39_47,
-    border_subtle: 0x25_25_34,
+    border_subtle: 0x29_29_39,
     surface_sunken: 0x14_14_20,
     segment_track: 0x15_15_22,
     segment_thumb: 0x34_34_4e,
@@ -1269,6 +1354,11 @@ const CATPPUCCIN_MOCHA_PALETTE: PresetPalette = PresetPalette {
     syntax_variable: 0x89_b4_fa,
     syntax_key: 0x94_e2_d5,
     syntax_flag: 0xfa_b3_87,
+    chart_cpu: 0x89_b4_fa,
+    chart_memory: 0xa6_e3_a1,
+    chart_disk: 0xfa_b3_87,
+    chart_down: 0x89_dc_eb,
+    chart_up: 0xcb_a6_f7,
     host_inks: dark::HOST_INKS,
     tab_accents: dark::TAB_ACCENTS,
 };
@@ -1276,6 +1366,7 @@ const CATPPUCCIN_MOCHA_PALETTE: PresetPalette = PresetPalette {
 /// Soft Cool-Milk Light preset (`catppuccin_latte`): linked to `TerminalScheme::CatppuccinLatte`.
 const CATPPUCCIN_LATTE_PALETTE: PresetPalette = PresetPalette {
     canvas: 0xef_f1_f5,
+    page: 0xe6_e9_ef,
     chrome: 0xe6_e9_ef,
     surface: 0xe6_e9_ef,
     card: 0xff_ff_ff,
@@ -1331,6 +1422,11 @@ const CATPPUCCIN_LATTE_PALETTE: PresetPalette = PresetPalette {
     syntax_variable: 0x1b_4f_d1,
     syntax_key: 0x0b_5e_6b,
     syntax_flag: 0x96_25_3b,
+    chart_cpu: 0x1b_4f_d1,
+    chart_memory: 0x2b_85_1c,
+    chart_disk: 0xb8_60_0a,
+    chart_down: 0x0b_7c_91,
+    chart_up: 0x84_39_e0,
     host_inks: light::HOST_INKS,
     tab_accents: light::TAB_ACCENTS,
 };
@@ -3730,6 +3826,7 @@ mod tests {
             let p = preset.palette(appearance);
             let layers = [
                 ("canvas", p.canvas),
+                ("page", p.page),
                 ("chrome", p.chrome),
                 ("surface", p.surface),
                 ("card", p.card),
@@ -3770,6 +3867,26 @@ mod tests {
                         "{label}: light sunken well must sit below card"
                     );
                 }
+            }
+            // A card is told from the page it lies on, by its fill alone, and every line
+            // of a chart from the card.
+            let card_step = contrast::ratio(p.card, p.page);
+            assert!(
+                lum(p.card) > lum(p.page) && card_step >= FILL_STEP,
+                "{label}: card on page is {card_step:.3}:1 below {FILL_STEP}:1"
+            );
+            for (name, line) in [
+                ("cpu", p.chart_cpu),
+                ("memory", p.chart_memory),
+                ("disk", p.chart_disk),
+                ("down", p.chart_down),
+                ("up", p.chart_up),
+            ] {
+                let ratio = contrast::ratio(line, p.card);
+                assert!(
+                    ratio >= GRAPHIC,
+                    "{label}: chart {name} on card is {ratio:.2}:1 < {GRAPHIC}:1"
+                );
             }
             // Subtle hairline sits strictly between card and border.
             let card_lum = lum(p.card);

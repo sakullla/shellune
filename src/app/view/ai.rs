@@ -7490,9 +7490,8 @@ impl ShelluneView {
     }
 
     /// Renders the full-screen Built-in AI workspace (`Destination::Ai`): one
-    /// `workspace_inset_sheet` chat canvas. The conversations are in the sidebar (R1).
+    /// `workspace_page` chat canvas. The conversations are in the sidebar (R1).
     pub(super) fn ai_fullscreen_page(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
         let mode = AiSurfaceMode::Fullscreen {
             sidebar_visible: self.workbench_left_effective_mode()
                 == crate::app::workbench::WorkbenchLeftMode::Expanded,
@@ -7506,7 +7505,7 @@ impl ShelluneView {
             .min_h_0()
             .overflow_hidden()
             .child(self.ai_panel_body(mode, px(0.0), Some(window), cx));
-        let sheet = super::workspace_inset_sheet(canvas, Some("ai.fullscreen.sheet"), metrics);
+        let sheet = super::workspace_page(canvas, Some("ai.fullscreen.sheet"));
 
         let workspace_row = div()
             .relative()

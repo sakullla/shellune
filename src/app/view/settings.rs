@@ -1392,7 +1392,7 @@ impl ShelluneView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(theme::swatch(palette::CANVAS))
+            .bg(theme::swatch(super::PAGE_FLOOR))
             .child(page)
     }
 

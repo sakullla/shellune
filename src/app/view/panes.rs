@@ -1183,7 +1183,7 @@ impl ShelluneView {
             .min_h_0()
             // A page with no terminal on it - a connection being set up - shows this
             // floor.
-            .bg(theme::swatch(super::PAGE_FLOOR))
+            .bg(theme::swatch(palette::CANVAS))
             .relative();
         if let Some(reason) = &self.local_error {
             column = column.child(

@@ -4769,11 +4769,9 @@ impl ShelluneView {
         })
     }
 
-    /// Width inside a full page's sheet with a sidebar of `sidebar` beside it.
+    /// Width of a full page with a sidebar of `sidebar` beside it.
     pub(super) fn page_sheet_width(&self, sidebar: Pixels) -> Pixels {
-        let gutter = self.metrics().space(super::SESSION_SHEET_GUTTER);
-        let borders = px(components::HAIRLINE_WIDTH * 2.);
-        (self.viewport_width - sidebar - gutter - borders).max(px(0.))
+        (self.viewport_width - sidebar).max(px(0.))
     }
 
     /// Whether the list and the current document fit beside the full sidebar. Where they
@@ -4997,7 +4995,7 @@ impl ShelluneView {
             })
             .child(workspace_body);
 
-        let sheet = super::workspace_inset_sheet(sheet_inner, Some("notes.sheet"), metrics);
+        let sheet = super::workspace_page(sheet_inner, Some("notes.sheet"));
 
         div()
             .relative()

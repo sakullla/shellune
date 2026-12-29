@@ -107,6 +107,35 @@ async fn t8_multi_density_viewports_home_settings_terminal_layout_en_zh_dark_lig
             "{density:?}: the content starts under the title"
         );
         assert!(page.debug_bounds("catalog.switch.state").is_some());
+        // The pieces of a page keep to their column, and what a card holds keeps clear of
+        // its edge, so that no fill shows a square corner and no ring is cut.
+        for (inner, outer) in [
+            ("catalog.card.Disk", "catalog.piece.0"),
+            ("catalog.settings", "catalog.piece.1"),
+            ("catalog.entry.Chosen entry", "catalog.piece.1"),
+            ("catalog.table", "catalog.piece.2"),
+        ] {
+            assert_inside_bounds(
+                bounds_of(page, inner),
+                bounds_of(page, outer),
+                &format!("{density:?} {inner}"),
+            );
+        }
+        for (inner, outer) in [
+            ("catalog.settings.row.0", "catalog.settings"),
+            ("catalog.settings.row.1", "catalog.settings"),
+            ("catalog.table.node", "catalog.table"),
+            ("catalog.table.last", "catalog.table"),
+        ] {
+            let (inside, card) = (bounds_of(page, inner), bounds_of(page, outer));
+            let clear = px(3.0);
+            assert!(
+                inside.left() >= card.left() + clear
+                    && inside.right() <= card.right() - clear
+                    && inside.bottom() <= card.bottom() - clear,
+                "{density:?}: {inner} {inside:?} reaches the edge of {card:?}"
+            );
+        }
     }
     cx.update(|_window, app| {
         view.update(app, |view, cx| {
@@ -744,6 +773,13 @@ async fn one_sidebar_switches_pages_and_lists_the_categories_of_each(cx: &mut Te
                     content.left() - column.right() <= px(2.0),
                     "{tag}: nothing stands between them, {content:?}"
                 );
+                if !terminal {
+                    assert!(
+                        content.right() >= window.width - px(1.0)
+                            && content.bottom() >= window.height - px(1.0),
+                        "{tag}: a page reaches the window's edges, {content:?}"
+                    );
+                }
             }
             // The switches stay in view whatever the categories take.
             for switch in pages.map(|page| page.1).into_iter().chain([

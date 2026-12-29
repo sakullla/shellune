@@ -1362,9 +1362,7 @@ impl ShelluneView {
     }
 
     fn batch_sheet_width(&self) -> gpui::Pixels {
-        self.viewport_width
-            - self.workbench_left_inline_width()
-            - self.metrics().space(super::SESSION_SHEET_GUTTER)
+        self.viewport_width - self.workbench_left_inline_width()
     }
 
     fn batch_has_columns(&self) -> bool {
@@ -1376,7 +1374,7 @@ impl ShelluneView {
     }
 
     /// Renders the non-blocking Batch workspace (`Destination::Batch`) inside the
-    /// workspace inset sheet (R2).
+    /// full page's ground (R2).
     pub(super) fn batch_workspace_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         use crate::app::batch::BatchCenterView;
         let surface = match self.batch.view() {
@@ -1389,7 +1387,7 @@ impl ShelluneView {
         };
         let scope = self.batch.ui.scope.get_or_init(|| cx.focus_handle());
         let surface = surface.id("batch.workspace.scope").track_focus(scope);
-        super::workspace_inset_sheet(surface, Some("batch.workspace.sheet"), self.metrics())
+        super::workspace_page(surface, Some("batch.workspace.sheet"))
     }
 
     /// Non-blocking workspace card for Batch surfaces preserving all header/body/footer

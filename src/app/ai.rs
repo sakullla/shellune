@@ -1386,7 +1386,7 @@ pub struct AiInspector {
 /// Presentation surface for the Built-in AI Assistant body (R4, R6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiSurfaceMode {
-    /// Full-screen `Destination::Ai` workspace rendered inside `workspace_inset_sheet`.
+    /// Full-screen `Destination::Ai` workspace rendered inside `workspace_page`.
     Fullscreen {
         /// Whether the sidebar lists the conversations beside the sheet.
         sidebar_visible: bool,

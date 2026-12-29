@@ -1018,7 +1018,7 @@ impl ShelluneView {
                     None,
                     metrics,
                 ));
-            return super::workspace_inset_sheet(empty, Some("logs.workspace.sheet"), metrics);
+            return super::workspace_page(empty, Some("logs.workspace.sheet"));
         };
         let ux = copy::ux_for(self.workspace.locale());
         let strings = copy::session_logs_for(self.workspace.locale());
@@ -1661,7 +1661,7 @@ impl ShelluneView {
             )
             .child(main_content)
             .child(footer.flex_none().w_full());
-        super::workspace_inset_sheet(surface, Some("logs.workspace.sheet"), metrics)
+        super::workspace_page(surface, Some("logs.workspace.sheet"))
     }
 }
 

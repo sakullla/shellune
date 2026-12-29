@@ -2059,7 +2059,6 @@ impl ShelluneView {
         if self.workspace.destination() == Destination::Monitor {
             self.viewport_width
                 - self.workbench_left_inline_width()
-                - metrics.space(super::SESSION_SHEET_GUTTER)
                 - monitor_page_inset(metrics) * 2.0
         } else {
             self.right_dock_tool_width(DockTool::Monitor)
@@ -2270,7 +2269,6 @@ impl ShelluneView {
     /// Renders the full-screen monitor: the panel's own body on the sheet the AI and
     /// Notes pages use (R8).
     pub(super) fn monitor_fullscreen_page(&mut self, cx: &mut Context<Self>) -> Div {
-        let metrics = self.metrics();
         let surface = self.monitor_surface(true, cx).overflow_hidden();
         div()
             .flex()
@@ -2278,10 +2276,9 @@ impl ShelluneView {
             .min_w_0()
             .min_h_0()
             .debug_selector(|| "monitor.fullscreen".to_owned())
-            .child(super::workspace_inset_sheet(
+            .child(super::workspace_page(
                 surface,
                 Some("monitor.fullscreen.sheet"),
-                metrics,
             ))
     }
 

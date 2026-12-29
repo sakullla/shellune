@@ -21402,8 +21402,7 @@ impl ShelluneView {
     fn destination_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let destination = self.workspace.destination();
         if destination == Destination::Settings {
-            // The settings sit on the same inset sheet as the hosts, AI, Notes and sessions.
-            let metrics = self.metrics();
+            // The settings stand on the same ground as the hosts, AI, Notes and sessions.
             return div()
                 .id("settings.frame")
                 .flex()
@@ -21412,7 +21411,7 @@ impl ShelluneView {
                 .min_w_0()
                 .min_h_0()
                 .bg(theme::swatch(palette::CHROME))
-                .child(workspace_inset_sheet(self.settings_page(cx), None, metrics));
+                .child(workspace_page(self.settings_page(cx), None));
         }
         if destination == Destination::Ai && self.ai_enabled {
             return div()
@@ -31887,9 +31886,9 @@ fn overlay_layer() -> Div {
     div().absolute().top_0().left_0()
 }
 
-/// The floor of the pages a tab opens onto that are not a terminal: the hosts home and
-/// a connection being set up, which both paint it from here so they cannot drift apart.
-pub(super) const PAGE_FLOOR: theme::Token = palette::CANVAS;
+/// The ground of every full page, which its cards lie on. Terminals, splits and a
+/// connection being set up in a tab stand on `palette::CANVAS` instead.
+pub(super) const PAGE_FLOOR: theme::Token = palette::PAGE;
 
 /// The pill every tab of the strip shares (R2, ADR-7).
 ///
@@ -32015,7 +32014,10 @@ fn tab_focus_ring(tab: Stateful<Div>, index: usize, metrics: Metrics) -> Statefu
         div()
             .absolute()
             .inset_0()
-            .rounded((metrics.radius_medium() - px(SHEET_HAIRLINE)).max(px(SHEET_HAIRLINE)))
+            .rounded(
+                (metrics.radius_medium() - px(components::HAIRLINE_WIDTH))
+                    .max(px(components::HAIRLINE_WIDTH)),
+            )
             .border_1()
             .border_color(ring)
             .debug_selector(move || format!("session.tab.focus.{index}")),
@@ -32257,90 +32259,27 @@ const AVATAR_TEXT_SHARE: f32 = 0.9;
 /// The system's mark, as a share of the tile's edge.
 const AVATAR_MARK_SHARE: f32 = 0.5;
 
-/// The width of a sheet's edge: one device-independent pixel, unscaled like every
-/// hairline.
-const SHEET_HAIRLINE: f32 = 1.0;
-
-/// The rounded corners of an inset sheet, laid over what the sheet holds.
+/// A full page's ground beside the sidebar: flat, edge to edge, with no corner, border or
+/// shadow of its own, so the cards on it are the only containers of the page (R5).
 ///
-/// A sheet clips its contents to its rectangle, not to its curve, so anything inside
-/// that paints its own background - the terminal's floor, a banner, a split - would
-/// show a square corner past the rounded edge. This overlay is a thick chrome border
-/// whose inner curve is the sheet's own, so it covers exactly what lies outside the
-/// curve and nothing inside it, and the hairline is drawn again on top. It has no
-/// handlers, so the pointer passes through it.
-pub(super) fn sheet_corners(metrics: Metrics) -> Div {
-    let reach = metrics.radius_xlarge();
-    let edge = reach - px(SHEET_HAIRLINE);
+/// The sidebar draws the one hairline between them. Switching pages never moves the
+/// ground, and a page is exactly as wide as the window less the sidebar.
+pub(super) fn workspace_page(content: impl IntoElement, selector: Option<&'static str>) -> Div {
     div()
-        .debug_selector(|| "sheet.corners".to_owned())
-        .absolute()
-        .top(-reach)
-        .left(-reach)
-        .right(-reach)
-        .bottom(-reach)
-        .border(reach)
-        .border_color(theme::swatch(palette::CHROME))
-        .rounded(edge + reach)
-        .child(
-            div()
-                .absolute()
-                .top(-px(SHEET_HAIRLINE))
-                .left(-px(SHEET_HAIRLINE))
-                .right(-px(SHEET_HAIRLINE))
-                .bottom(-px(SHEET_HAIRLINE))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .rounded(reach),
-        )
-}
-
-/// Wraps a workspace's main content inside the unified Chrome-framed inset sheet (R3).
-///
-/// Every full page shares this exact outer paper grammar: a raised `XLARGE`-rounded
-/// `PAGE_FLOOR` sheet with a hairline `BORDER` and `sheet_corners` overlay, inset from the
-/// right and bottom chrome by `SESSION_SHEET_GUTTER`. On its left it meets the sidebar, so
-/// switching pages never moves the sheet (R7).
-pub(super) fn workspace_inset_sheet(
-    content: impl IntoElement,
-    selector: Option<&'static str>,
-    metrics: Metrics,
-) -> Div {
-    let gutter = metrics.space(SESSION_SHEET_GUTTER);
-    div()
+        .when_some(selector, |page, name| {
+            page.debug_selector(move || name.to_owned())
+        })
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
         .size_full()
         .min_w_0()
         .min_h_0()
-        .pr(gutter)
-        .pb(gutter)
-        .child(
-            div()
-                .when_some(selector, |sheet, name| {
-                    sheet.debug_selector(move || name.to_owned())
-                })
-                .flex()
-                .flex_col()
-                .flex_1()
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .rounded(metrics.radius_xlarge())
-                .bg(theme::swatch(PAGE_FLOOR))
-                .border_1()
-                .border_color(theme::swatch(palette::BORDER))
-                .elevation(theme::Elevation::Raised)
-                .overflow_hidden()
-                .relative()
-                .child(content)
-                .child(sheet_corners(metrics)),
-        )
+        .overflow_hidden()
+        .bg(theme::swatch(PAGE_FLOOR))
+        .child(content)
 }
-
-/// The band of chrome around the session sheet, on its right and bottom.
-const SESSION_SHEET_GUTTER: f32 = 8.0;
 
 /// How much of its own hue a host tile is washed with on light paper.
 const AVATAR_WASH_LIGHT: f32 = 0.12;

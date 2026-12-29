@@ -2213,11 +2213,12 @@ pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) 
     move |_window, cx| cx.new(|_cx| Tooltip { text: text.clone() }).into()
 }
 
-/// A card: a block of content on the surface layer, resting on the page at a low
-/// elevation.
+/// A card: a block of content resting on a page's ground at a low elevation.
 ///
-/// It is the one container a page groups its content in - a settings section, a home
-/// tile, a status panel - so the corner, edge and shadow of every card agree.
+/// It is the one container a page groups its content in - a settings section, a resource,
+/// a table - so the corner, edge, padding and shadow of every card agree. It never holds
+/// another card, and it does not clip its content: see [`card_heading`] and the pieces
+/// beside it for what goes into one.
 pub fn card(metrics: Metrics) -> Div {
     div()
         .flex()
@@ -5210,6 +5211,441 @@ mod redesign {
     }
 }
 
+// The pieces a full page is laid out with live in their own module.
+#[allow(unused_imports)]
+pub use cards::*;
+
+/// What stands on a full page: cards and what goes into them (R5).
+///
+/// A page is a flat ground with cards on it, and a card never holds another card. A card
+/// does not clip what is inside it, so a focus ring is never cut. Its corners stay clean
+/// because nothing filled reaches its edge: the rows of a [`table_card`] and everything in
+/// a [`card`] are inset from it. Keep it that way when adding to one: no `overflow_hidden`
+/// on the card, and a scrolled list goes inside its padding.
+#[cfg_attr(not(any(test, feature = "ui-capture")), allow(dead_code))]
+mod cards {
+    use super::*;
+    use gpui::FontFeatures;
+    use std::sync::Arc;
+
+    /// How strongly a [`value_bar`] is washed with its colour.
+    const VALUE_BAR_WASH: f32 = 0.22;
+
+    /// The narrowest the words of a [`card_row`] become before its control moves under them.
+    const CARD_ROW_WORDS_MIN_WIDTH: f32 = 160.0;
+
+    /// The narrowest the search of a [`filter_bar`] becomes before the choices wrap.
+    const FILTER_SEARCH_MIN_WIDTH: f32 = 160.0;
+
+    /// The widest the search of a [`filter_bar`] grows.
+    const FILTER_SEARCH_MAX_WIDTH: f32 = 360.0;
+
+    /// Gives every digit in `element` one width, so a figure that changes does not shift
+    /// what stands beside it. A font without such digits draws its own.
+    pub fn tabular<E: Styled>(mut element: E) -> E {
+        element
+            .text_style()
+            .get_or_insert_with(Default::default)
+            .font_features = Some(FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])));
+        element
+    }
+
+    /// The first line of a [`card`]: its title, a quiet `note` beside it (a mount point, an
+    /// interface) and what stands at the far end (a chevron, a command).
+    ///
+    /// The caller makes it a button where pressing the title opens the card.
+    pub fn card_heading(
+        title: impl Into<SharedString>,
+        note: Option<SharedString>,
+        end: Option<AnyElement>,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(metrics.emphasis_size())
+                    .font_weight(metrics.title_weight())
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(line_text(title)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .children(note.map(line_text)),
+            )
+            .children(end)
+    }
+
+    /// The leading figure of a card, with its unit a step smaller on the same baseline.
+    ///
+    /// `ink` is the primary text in the ordinary case and [`palette::DANGER`] for a value
+    /// that is too high. The digits are [`tabular`].
+    pub fn big_number(
+        value: impl Into<SharedString>,
+        unit: Option<SharedString>,
+        ink: Token,
+        metrics: Metrics,
+    ) -> Div {
+        tabular(
+            div()
+                .flex()
+                .flex_none()
+                .items_baseline()
+                .gap(metrics.space(spacing::HALF))
+                .whitespace_nowrap()
+                .text_color(theme::swatch(ink)),
+        )
+        .child(
+            div()
+                .text_size(metrics.heading_size())
+                .font_weight(metrics.title_weight())
+                .child(line_text(value)),
+        )
+        .children(unit.map(|unit| {
+            div()
+                .text_size(metrics.label_size())
+                .when(ink == palette::TEXT_PRIMARY, |unit| {
+                    unit.text_color(theme::swatch(palette::TEXT_MUTED))
+                })
+                .child(line_text(unit))
+        }))
+    }
+
+    /// The faint line between two rows of one card.
+    pub fn card_divider() -> Div {
+        div()
+            .flex_none()
+            .w_full()
+            .h(px(HAIRLINE_WIDTH))
+            .bg(theme::swatch(palette::BORDER_SUBTLE))
+    }
+
+    /// A card that holds rows, set apart by a [`card_divider`].
+    ///
+    /// Row `i` is `<selector>.row.<i>` and the card `<selector>`, as in [`plain_section`].
+    /// The room beside a row is the card's padding: a highlight may reach
+    /// [`spacing::TIGHT`] into it on either side.
+    pub fn card_rows(
+        selector: &'static str,
+        rows: impl IntoIterator<Item = AnyElement>,
+        metrics: Metrics,
+    ) -> Div {
+        card(metrics)
+            .debug_selector(move || selector.to_owned())
+            .flex_none()
+            .w_full()
+            .gap(px(0.0))
+            .py(metrics.space(spacing::HAIRLINE))
+            .children(rows.into_iter().enumerate().map(|(index, row)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .when(index > 0, |slot| slot.child(card_divider()))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("{selector}.row.{index}"))
+                            .w_full()
+                            .min_w_0()
+                            .py(metrics.space(spacing::SNUG))
+                            .child(row),
+                    )
+            }))
+    }
+
+    /// A titled group of settings: the heading on the page, its rows in one card under it.
+    /// `<selector>` and `<selector>.row.<i>` name the card and its rows.
+    pub fn card_section(
+        selector: &'static str,
+        title: impl Into<SharedString>,
+        note: Option<&str>,
+        rows: impl IntoIterator<Item = AnyElement>,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(
+                settings_section_heading(title, note, metrics).px(metrics.space(spacing::HAIRLINE)),
+            )
+            .child(card_rows(selector, rows, metrics))
+    }
+
+    /// One setting in a [`card_rows`]: its name and an optional sentence on the left, its
+    /// control on the right. A control that does not fit beside the words moves under them.
+    pub fn card_row(
+        name: impl Into<SharedString>,
+        hint: Option<SharedString>,
+        control: impl IntoElement,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_w_0()
+            .min_h(metrics.compact_control_height())
+            .gap(metrics.space(spacing::SNUG))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(metrics.scale(CARD_ROW_WORDS_MIN_WIDTH))
+                    .max_w_full()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(
+                        div()
+                            .text_size(metrics.body_size())
+                            .font_weight(metrics.medium_weight())
+                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                            .child(name.into()),
+                    )
+                    .children(hint.map(|hint| {
+                        div()
+                            .whitespace_normal()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child(hint)
+                    })),
+            )
+            .child(div().flex().flex_col().min_w_0().child(control))
+    }
+
+    /// One host, key, task or recording as a small card of its own, for lists whose items
+    /// stand on the page. It must not stand inside a [`card`]: there, use [`list_row_frame`].
+    ///
+    /// The caller lays out its content and gives it its width, so entries can stand in
+    /// columns. The chosen one carries the accent bar.
+    pub fn entry_card(state: ControlState, metrics: Metrics) -> Div {
+        let laid = |state: ControlState| {
+            let face = row_face(state);
+            let fill =
+                theme::swatch_over(face.fill_token().unwrap_or(palette::CARD), palette::CARD);
+            (face, fill)
+        };
+        let (face, fill) = laid(state);
+        // The veils of the pointer and the selection lie on the card, not on the page.
+        let base = painted(
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .min_w_0()
+                .min_h(metrics.two_line_row_height())
+                .gap(metrics.space(spacing::SNUG))
+                .px(metrics.space(spacing::SNUG))
+                .py(metrics.space(spacing::TIGHT))
+                .rounded(metrics.radius_large())
+                .elevation(Elevation::Raised),
+            face,
+        )
+        .bg(fill);
+        let base = if state == ControlState::Resting {
+            let (hovered, fill) = laid(ControlState::Hovered);
+            base.hover(move |style| style.bg(fill).border_color(hovered.border_color()))
+        } else {
+            base
+        };
+        match face.mark_token() {
+            Some(token) => base.child(chosen_mark(token, metrics.space(spacing::SNUG))),
+            None => base,
+        }
+    }
+
+    /// The tabs of a page or a dialog: the views of one subject. The tabs of open sessions
+    /// are the window's own strip.
+    ///
+    /// It is a [`segmented`] track, so a tab and a choice look the same everywhere. Where the
+    /// tabs should fill their column, give the track `w_full` and each tab `flex_1`.
+    pub fn page_tabs(metrics: Metrics) -> Div {
+        segmented(metrics)
+    }
+
+    /// One tab of [`page_tabs`]. The caller adds its id, its press and [`tab_button`].
+    pub fn page_tab(label: impl Into<SharedString>, selected: bool, metrics: Metrics) -> Div {
+        segment(label, selected, metrics)
+            .justify_center()
+            .whitespace_nowrap()
+    }
+
+    /// The line of controls above a list: the search on the left, the choices on the right.
+    /// It is one line while both fit; then the choices wrap under the search.
+    pub fn filter_bar(
+        search: Option<AnyElement>,
+        choices: impl IntoIterator<Item = AnyElement>,
+        metrics: Metrics,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT))
+            .children(search.map(|search| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(metrics.scale(FILTER_SEARCH_MIN_WIDTH))
+                    .max_w(metrics.scale(FILTER_SEARCH_MAX_WIDTH))
+                    .child(search)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .min_w_0()
+                    .ml_auto()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .children(choices),
+            )
+    }
+
+    /// The card a table stands in: a [`card`] whose padding is so small that, with the
+    /// rows' own, their words line up with the words of the cards around it, while the fill
+    /// of a chosen row still keeps clear of the card's corners.
+    pub fn table_card(metrics: Metrics) -> Div {
+        card(metrics)
+            .gap(px(0.0))
+            .p(metrics.space(spacing::HAIRLINE))
+    }
+
+    /// The heading of a table. It stays above the scrolled rows; its cells are
+    /// [`table_cell`]s of the same widths as theirs.
+    pub fn table_head(metrics: Metrics) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .min_h(metrics.compact_control_height())
+            .gap(metrics.space(spacing::TIGHT))
+            // The rows keep a clear edge of one pixel, which moves their words by as much.
+            .px(metrics.space(spacing::SNUG) + px(HAIRLINE_WIDTH))
+            .mb(metrics.space(spacing::HALF))
+            .border_b_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .whitespace_nowrap()
+            .text_size(metrics.caption_size())
+            .font_weight(metrics.medium_weight())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+    }
+
+    /// One row of a table: a [`compact_row_frame`] in the table's text size.
+    pub fn table_row(state: ControlState, metrics: Metrics) -> Div {
+        compact_row_frame(state, false, metrics)
+            // The glow of the ring is painted under the whole row; without a fill of its own
+            // the focused row would be tinted by it.
+            .when(state == ControlState::Focused, |row| {
+                row.bg(theme::swatch(palette::CARD))
+            })
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+    }
+
+    /// One cell of a [`table_head`] or a [`table_row`]: `width` before zoom, or the room
+    /// that is left. The heading and the rows use the same widths, so a column keeps its
+    /// edges.
+    pub fn table_cell(width: Option<f32>, metrics: Metrics) -> Div {
+        let cell = div().min_w_0().truncate();
+        match width {
+            Some(width) => cell.flex_none().w(metrics.scale(width)),
+            None => cell.flex_1(),
+        }
+    }
+
+    /// A figure in a table: at the right of its cell, in digits of one width.
+    pub fn table_figure(text: impl Into<SharedString>, width: f32, metrics: Metrics) -> Div {
+        tabular(table_cell(Some(width), metrics))
+            .text_right()
+            .child(text.into())
+    }
+
+    /// A share in a table: the figure over a bar as long as `fraction` (0 to 1) of the cell.
+    ///
+    /// `hue` colours the bar. [`palette::DANGER`] colours the figure too, for a share that is
+    /// too high; the caller says so in words where the row is described.
+    pub fn value_bar(
+        text: impl Into<SharedString>,
+        fraction: f32,
+        hue: Token,
+        width: f32,
+        metrics: Metrics,
+    ) -> Div {
+        let fraction = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ink = if hue == palette::DANGER {
+            palette::DANGER
+        } else {
+            palette::TEXT_PRIMARY
+        };
+        tabular(
+            div()
+                .relative()
+                .flex_none()
+                .w(metrics.scale(width))
+                .rounded(metrics.radius_small())
+                .bg(theme::swatch(palette::SURFACE_HOVER))
+                .text_color(theme::swatch(ink)),
+        )
+        .child(
+            div()
+                .debug_selector(|| "value.bar".to_owned())
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(gpui::relative(fraction))
+                .rounded(metrics.radius_small())
+                .bg(theme::faded(theme::swatch(hue), VALUE_BAR_WASH)),
+        )
+        .child(
+            div()
+                .relative()
+                .px(metrics.space(spacing::NARROW))
+                .text_right()
+                .whitespace_nowrap()
+                .child(text.into()),
+        )
+    }
+
+    /// What stands in a cell without a value: a dash quieter than any figure beside it.
+    pub fn no_value() -> Div {
+        div()
+            .text_color(theme::swatch(palette::TEXT_PLACEHOLDER))
+            .child("–")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5224,8 +5660,10 @@ mod tests {
     const VARIANTS: [Variant; 7] = Variant::ALL;
 
     /// The layers a control can be drawn on.
-    const LAYERS: [Token; 5] = [
+    const LAYERS: [Token; 7] = [
         palette::CANVAS,
+        palette::PAGE,
+        palette::CARD,
         palette::CHROME,
         palette::SURFACE,
         palette::RAISED,

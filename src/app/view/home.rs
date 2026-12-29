@@ -96,10 +96,6 @@ const MENU_MIN_HEIGHT: f32 = 120.0;
 /// size.
 const FILTER_PANEL_WIDTH: f32 = 380.0;
 
-/// The hairlines at the two sides of the page's sheet: one device-independent pixel
-/// each, unscaled like every hairline.
-const SHEET_EDGES: f32 = 2.0;
-
 /// The widest the welcome's words run before they wrap.
 const WELCOME_WORDS_MAX_WIDTH: f32 = 460.0;
 
@@ -1021,12 +1017,7 @@ impl ShelluneView {
     pub(super) fn home_records_width(&self) -> Pixels {
         let metrics = self.metrics();
         let left_width = self.workbench_left_inline_width();
-        let gutter = metrics.space(super::SESSION_SHEET_GUTTER);
-        let sheet_edges = gutter + px(SHEET_EDGES);
-        self.viewport_width
-            - left_width
-            - sheet_edges
-            - metrics.space(components::PAGE_MARGIN * 2.0)
+        self.viewport_width - left_width - metrics.space(components::PAGE_MARGIN * 2.0)
     }
 
     /// The keyboard counts the direct preview first. It wraps independently
@@ -1379,10 +1370,10 @@ impl ShelluneView {
             .child(self.home_entrance(self.home_card(main), "startup.page.list", 1))
     }
 
-    /// One continuous inset sheet from the search field to the last row, matching
+    /// One continuous ground from the search field to the last row, matching
     /// AI, Runbooks, Monitor, and Settings framing (R1).
     fn home_card(&self, main: Stateful<Div>) -> Div {
-        super::workspace_inset_sheet(main, Some("home.card"), self.metrics())
+        super::workspace_page(main, Some("home.card"))
     }
 
     /// The hosts page's categories in the sidebar: All, Favorites, Recent, the vault and the

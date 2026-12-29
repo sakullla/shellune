@@ -385,6 +385,8 @@ fn surfaces(metrics: Metrics) -> Div {
 fn swatches(metrics: Metrics) -> Div {
     let tokens = [
         palette::CANVAS,
+        palette::PAGE,
+        palette::CARD,
         palette::SURFACE,
         palette::RAISED,
         palette::OVERLAY,
@@ -400,6 +402,11 @@ fn swatches(metrics: Metrics) -> Div {
         palette::WARNING,
         palette::DANGER,
         palette::INFO,
+        palette::CHART_CPU,
+        palette::CHART_MEMORY,
+        palette::CHART_DISK,
+        palette::CHART_DOWN,
+        palette::CHART_UP,
     ];
     let mut strip = samples(metrics).gap(metrics.scale(spacing::HAIRLINE));
     for token in tokens {
@@ -437,8 +444,229 @@ fn swatches(metrics: Metrics) -> Div {
     )
 }
 
-/// The whole catalogue: four columns of sections on the window's floor, scrolling when
-/// the window is shorter than the page.
+/// How the first band of the page - the pieces a full page is made of - shares its width.
+const PAGE_PIECES: usize = 3;
+const PAGE_PIECE_SHARE: f32 = 0.32;
+const PAGE_PIECE_MIN_WIDTH: f32 = 300.0;
+
+/// The widths of the sample table's columns, before zoom.
+const TABLE_SHARE_WIDTH: f32 = 64.0;
+const TABLE_STATE_WIDTH: f32 = 84.0;
+
+/// The height of a chart colour's sample line, before zoom.
+const CHART_SAMPLE_HEIGHT: f32 = 3.0;
+
+/// Cards with a title and a leading figure, and the colours of the charts on one.
+fn cards(metrics: Metrics) -> Div {
+    let chevron = || {
+        icons::icon(
+            Icon::ChevronRight,
+            metrics.small_icon_size(),
+            theme::swatch(palette::TEXT_MUTED),
+        )
+        .into_any_element()
+    };
+    let charts = [
+        ("CPU", palette::CHART_CPU),
+        ("Memory", palette::CHART_MEMORY),
+        ("Disk", palette::CHART_DISK),
+        ("Down", palette::CHART_DOWN),
+        ("Up", palette::CHART_UP),
+    ];
+    let resource = |title: &'static str, value: &'static str, ink| {
+        components::card(metrics)
+            .debug_selector(move || format!("catalog.card.{title}"))
+            .child(components::card_heading(
+                title,
+                Some("/".into()),
+                Some(chevron()),
+                metrics,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(components::big_number(
+                        value,
+                        Some("%".into()),
+                        ink,
+                        metrics,
+                    ))
+                    .child(
+                        div()
+                            .text_size(metrics.caption_size())
+                            .text_color(theme::swatch(palette::TEXT_MUTED))
+                            .child("287 / 466 GiB"),
+                    ),
+            )
+    };
+    section("Cards", metrics)
+        .child(
+            resource("Disk", "61.6", palette::TEXT_PRIMARY).child(
+                div()
+                    .flex()
+                    .w_full()
+                    .gap(metrics.space(spacing::TIGHT))
+                    .children(charts.map(|(name, hue)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(metrics.space(spacing::HAIRLINE))
+                            .child(
+                                div()
+                                    .h(metrics.scale(CHART_SAMPLE_HEIGHT))
+                                    .rounded_full()
+                                    .bg(theme::swatch(hue)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(metrics.caption_size())
+                                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                                    .child(name),
+                            )
+                    })),
+            ),
+        )
+        .child(resource("Full", "93.0", palette::DANGER))
+}
+
+/// The tabs, a titled card of settings and the entries that stand on the page.
+fn page_rows(metrics: Metrics) -> Div {
+    let entry = |name: &'static str, state| {
+        components::entry_card(state, metrics)
+            .debug_selector(move || format!("catalog.entry.{name}"))
+            .w_full()
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(components::status_words("Ready", Tone::Positive, metrics))
+    };
+    section("Tabs, settings and entries", metrics)
+        .child(
+            div().flex().child(
+                components::page_tabs(metrics)
+                    .child(components::page_tab("Resources", true, metrics))
+                    .child(components::page_tab("Processes", false, metrics))
+                    .child(components::page_tab("Ports", false, metrics)),
+            ),
+        )
+        .child(components::card_section(
+            "catalog.settings",
+            "Keepalive",
+            None,
+            [
+                components::card_row(
+                    "Keepalive",
+                    Some("A silent connection is closed after 90 seconds".into()),
+                    components::switch(true, metrics),
+                    metrics,
+                )
+                .into_any_element(),
+                components::card_row(
+                    "Attempts",
+                    None,
+                    components::segmented(metrics)
+                        .child(components::segment("3", false, metrics))
+                        .child(components::segment("5", true, metrics)),
+                    metrics,
+                )
+                .into_any_element(),
+            ],
+            metrics,
+        ))
+        .child(entry("Entry", ControlState::Resting))
+        .child(entry("Chosen entry", ControlState::Selected))
+        .child(entry("Focused entry", ControlState::Focused))
+}
+
+/// The filter bar, a table in its card and an empty one.
+fn tables(metrics: Metrics) -> Div {
+    let row = |name: &'static str, share: Option<(&'static str, f32)>, state| {
+        components::table_row(state, metrics)
+            .debug_selector(move || format!("catalog.table.{name}"))
+            .child(
+                components::table_cell(None, metrics)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(name),
+            )
+            .child(
+                components::table_cell(Some(TABLE_STATE_WIDTH), metrics)
+                    .child(components::status_words("Running", Tone::Positive, metrics)),
+            )
+            .child(match share {
+                Some((text, fraction)) => components::value_bar(
+                    text,
+                    fraction,
+                    if fraction >= 0.9 {
+                        palette::DANGER
+                    } else {
+                        palette::CHART_CPU
+                    },
+                    TABLE_SHARE_WIDTH,
+                    metrics,
+                ),
+                None => components::table_cell(Some(TABLE_SHARE_WIDTH), metrics)
+                    .text_right()
+                    .child(components::no_value()),
+            })
+            .child(components::table_figure("4242", TABLE_SHARE_WIDTH, metrics))
+    };
+    section("Filter bar, table and empty state", metrics)
+        .child(components::filter_bar(
+            Some(
+                components::search_field(
+                    placeholder("Search processes", metrics),
+                    None,
+                    None,
+                    ControlState::Resting,
+                    metrics,
+                )
+                .into_any_element(),
+            ),
+            [components::segmented(metrics)
+                .child(components::segment("All", true, metrics))
+                .child(components::segment("Mine", false, metrics))
+                .into_any_element()],
+            metrics,
+        ))
+        .child(
+            components::table_card(metrics)
+                .debug_selector(|| "catalog.table".to_owned())
+                .child(
+                    components::table_head(metrics)
+                        .child(components::table_cell(None, metrics).child("Name"))
+                        .child(
+                            components::table_cell(Some(TABLE_STATE_WIDTH), metrics).child("State"),
+                        )
+                        .child(
+                            components::table_cell(Some(TABLE_SHARE_WIDTH), metrics)
+                                .text_right()
+                                .child("CPU"),
+                        )
+                        .child(
+                            components::table_cell(Some(TABLE_SHARE_WIDTH), metrics)
+                                .text_right()
+                                .child("PID"),
+                        ),
+                )
+                .child(row("cargo", Some(("96.2%", 0.962)), ControlState::Resting))
+                .child(row("node", Some(("38.0%", 0.38)), ControlState::Focused))
+                .child(row("postgres", None, ControlState::Resting))
+                .child(row("last", Some(("4.5%", 0.045)), ControlState::Selected)),
+        )
+        .child(components::card(metrics).child(components::empty_state(
+            Icon::Search,
+            "No matching process",
+            Some("Try another word".into()),
+            None,
+            metrics,
+        )))
+}
+
+/// The whole catalogue: the pieces of a page, then four columns of sections, on a full
+/// page's ground, scrolling when the window is shorter than the page.
 pub fn design_catalog(metrics: Metrics) -> gpui::Stateful<Div> {
     let columns: [Vec<Div>; COLUMNS] = [
         vec![buttons(metrics), labels(metrics)],
@@ -467,12 +695,30 @@ pub fn design_catalog(metrics: Metrics) -> gpui::Stateful<Div> {
                 .children(sections),
         );
     }
+    let pieces: [Div; PAGE_PIECES] = [cards(metrics), page_rows(metrics), tables(metrics)];
+    let mut band = div()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .justify_between()
+        .gap_y(metrics.scale(spacing::LOOSE))
+        .w_full()
+        .min_w_0();
+    for (index, piece) in pieces.into_iter().enumerate() {
+        band = band.child(
+            piece
+                .debug_selector(move || format!("catalog.piece.{index}"))
+                .flex_none()
+                .w(gpui::relative(PAGE_PIECE_SHARE))
+                .min_w(metrics.scale(PAGE_PIECE_MIN_WIDTH)),
+        );
+    }
     div()
         .id("catalog")
         .debug_selector(|| "catalog".to_owned())
         .size_full()
         .overflow_y_scroll()
-        .bg(theme::swatch(palette::CANVAS))
+        .bg(theme::swatch(palette::PAGE))
         .text_color(theme::swatch(palette::TEXT_PRIMARY))
         .text_size(metrics.body_size())
         // The catalogue is a full page itself, so its own head is the sample.
@@ -493,8 +739,12 @@ pub fn design_catalog(metrics: Metrics) -> gpui::Stateful<Div> {
         ))
         .child(
             div()
+                .flex()
+                .flex_col()
+                .gap(metrics.scale(spacing::LOOSE))
                 .px(metrics.space(components::PAGE_MARGIN))
                 .pb(metrics.space(components::PAGE_MARGIN))
+                .child(band)
                 .child(grid),
         )
 }
