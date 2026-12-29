@@ -680,6 +680,7 @@ impl ShelluneView {
             .child(SharedString::from(self.saved_ssh_target(host)))
     }
 
+    /// Fills the form that is being opened, and shows it from its first row.
     fn fill_forward_fields(
         &mut self,
         label: &str,
@@ -689,6 +690,7 @@ impl ShelluneView {
         target_port: &str,
         cx: &mut Context<Self>,
     ) {
+        self.forward_rules.open_form();
         self.mark_forward_issue(None, cx);
         self.forward_label.update(cx, |field, cx| {
             field.set_text(label, cx);

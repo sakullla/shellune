@@ -8,6 +8,14 @@ const BLOCK_STATUS_WIDTH: f32 = 80.0;
 const BLOCK_STATUS_SHORT_WIDTH: f32 = 28.0;
 /// A panel narrower than this gives its room to the commands, before zoom.
 const BLOCK_PANEL_NARROW: f32 = 760.0;
+/// How much of the panel the list keeps beside open details, and the same in a narrow one.
+const BLOCK_LIST_SHARE: f32 = 0.37;
+const BLOCK_NARROW_LIST_SHARE: f32 = 0.42;
+/// A panel narrower than this has no room for a command in the list beside open details,
+/// before zoom: the list keeps the marks and codes alone.
+const BLOCK_PANEL_MARKS: f32 = 420.0;
+/// The most lines of the command the lowest panel makes room for above its output.
+const DETAIL_COMMAND_LINES: f32 = 2.0;
 
 /// How much a row of commands says beside the command itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,7 +26,14 @@ pub(in crate::app) enum BlockRowFace {
     Untimed,
     /// The status as its mark and exit code, where the command needs the room.
     Short,
+    /// [`Self::Short`] alone. A tooltip says the command.
+    Mark,
 }
+
+/// The last [`DetailAction::folds_at`]: all that can go to the "More" menu is there.
+const DETAIL_FOLDS: u8 = 3;
+/// A failed status is drawn heavier than its words are measured.
+const STATUS_WEIGHT_SLACK: f32 = 1.1;
 
 impl TerminalPane {
     /// Whether the five filters fold into one drop-down: they do when their tabs,
@@ -58,6 +73,179 @@ impl TerminalPane {
         let room =
             panel.width - f32::from(metrics.scale(spacing::TIGHT) * 4.0 + metrics.hit_target());
         tabs > room
+    }
+
+    /// What the panel spends above the list and the details: its own edges, the filters
+    /// and the find bar.
+    pub(super) fn block_panel_reserved(&self, metrics: Metrics) -> f32 {
+        let gap = metrics.scale(spacing::HAIRLINE);
+        let search = if self.search_open {
+            metrics.compact_control_height()
+                + metrics.space(spacing::HALF) * 2.0
+                + px(components::HAIRLINE_WIDTH * 2.0)
+                + gap
+        } else {
+            px(0.0)
+        };
+        f32::from(
+            gap * 2.0
+                + block_header_height(metrics)
+                + gap
+                + search
+                + px(components::HAIRLINE_WIDTH),
+        )
+    }
+
+    /// The width of the list beside open details in a panel `panel` wide.
+    fn block_list_width(panel: f32, metrics: Metrics) -> f32 {
+        if px(panel) < metrics.scale(BLOCK_PANEL_MARKS) {
+            return f32::from(
+                metrics.space(spacing::SNUG) * 2.0
+                    + metrics.scale(BLOCK_STATUS_SHORT_WIDTH + spacing::TIGHT),
+            );
+        }
+        let share = if px(panel) < metrics.scale(BLOCK_PANEL_NARROW) {
+            BLOCK_NARROW_LIST_SHARE
+        } else {
+            BLOCK_LIST_SHARE
+        };
+        (panel - f32::from(metrics.scale(spacing::TIGHT)) * 2.0) * share
+    }
+
+    /// Measures how the open details fit the panel (R5): which actions stand beside the
+    /// status and which go to the "More" menu, and the height everything that must be
+    /// seen takes. The words are measured, so no width is assumed for a language.
+    pub(super) fn detail_fit(&self, window: &Window, metrics: Metrics) -> DetailFit {
+        let Some(block) = self
+            .block_details
+            .and_then(|id| self.core.command_block_meta(id))
+        else {
+            return DetailFit::default();
+        };
+        let strings = self.locale.strings();
+        let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
+        let caption = metrics.caption_size();
+        let label = metrics.label_size();
+        let width = |text: &str, size| caption_width(window, text, size) + LAYOUT_SLACK;
+        let line = |size: Pixels| {
+            let style = window.text_style();
+            let height = style.line_height.to_pixels(size.into(), window.rem_size());
+            f32::from(height).ceil()
+        };
+        let space = |base: f32| f32::from(metrics.space(base));
+
+        let (panel, frame) = self.overlay_frame_size(metrics);
+        let narrow = px(panel) < metrics.scale(BLOCK_PANEL_NARROW);
+        let detail = panel
+            - f32::from(metrics.scale(spacing::TIGHT)) * 2.0
+            - Self::block_list_width(panel, metrics)
+            - space(spacing::TIGHT);
+        let room = detail - space(spacing::TIGHT) * 2.0;
+
+        // The status, its time and the gap to the actions, by its mark and by its words.
+        let dot = f32::from(metrics.scale(components::STATUS_DOT_SIZE)) + space(spacing::NARROW);
+        let time = space(spacing::TIGHT) + width(&duration_label(block.duration), caption);
+        let status = |words: &str| dot + width(words, caption) * STATUS_WEIGHT_SLACK + time;
+        let code = match block.status {
+            BlockStatus::Exited(code) => code.to_string(),
+            BlockStatus::Running | BlockStatus::Unknown => String::new(),
+        };
+        let short = status(&code).max(f32::from(metrics.scale(BLOCK_STATUS_SHORT_WIDTH)) + time);
+
+        let button = f32::from(metrics.hit_target());
+        let actions = self.all_detail_actions();
+        let icons_from = |folded: u8| {
+            // The close button stands after the actions.
+            let count = 1 + actions
+                .iter()
+                .filter(|action| action.folds_at().is_none_or(|rank| rank > folded))
+                .count();
+            (button + space(spacing::HAIRLINE)) * count as f32
+        };
+        let (folded, stacked) = (0..=DETAIL_FOLDS)
+            .find(|folded| short + icons_from(*folded) <= room)
+            .map(|folded| (folded, false))
+            .unwrap_or_else(|| {
+                let folded = (0..DETAIL_FOLDS)
+                    .find(|folded| icons_from(*folded) - space(spacing::HAIRLINE) <= room);
+                (folded.unwrap_or(DETAIL_FOLDS), true)
+            });
+
+        let reason = self.rerun_block_reason(block.id).map_or(0.0, |reason| {
+            (width(reason, caption) / room.max(1.0)).ceil() * line(caption)
+        });
+        let command = self
+            .core
+            .command_block_command(block.id)
+            .unwrap_or_default();
+        let mut style = window.text_style();
+        style.font_family = monospace_family().into();
+        let command = command
+            .lines()
+            .take(DETAIL_COMMAND_LINES as usize)
+            .map(|text| {
+                // Enough of a long line to fill the room it is given.
+                let text: String = text.chars().take(400).collect();
+                let run = style.to_run(text.len());
+                let shaped = window.text_system().layout_line(&text, label, &[run], None);
+                let room = (detail - space(spacing::SNUG) * 2.0).max(1.0);
+                (f32::from(shaped.width) / room).ceil().max(1.0)
+            })
+            .sum::<f32>()
+            .clamp(1.0, DETAIL_COMMAND_LINES);
+        let height = |actions: f32, icons: bool, tight: bool| {
+            let row_gap = space(detail_row_gap(icons));
+            let reason = if reason > 0.0 { row_gap + reason } else { 0.0 };
+            let (edge, inner) = detail_margins(tight);
+            space(edge) * 2.0
+                + actions
+                + reason
+                + components::HAIRLINE_WIDTH
+                + space(inner) * 2.0
+                + line(label) * (command + DETAIL_OUTPUT_LINES)
+        };
+        // A roomy panel keeps its words and margins, on two lines when the words need them.
+        let words = !narrow && {
+            let labels = actions
+                .iter()
+                .map(|action| match action {
+                    DetailAction::EditCommand => {
+                        crate::app::copy::terminal_linkage_ux::terminal_linkage_for(self.locale)
+                            .block_edit
+                    }
+                    DetailAction::Rerun => strings.terminal_block_rerun,
+                    DetailAction::AskAi => ux.block_ask,
+                    DetailAction::Explain => ux.block_explain_label,
+                    DetailAction::Fix => ux.block_fix_label,
+                    DetailAction::More => "",
+                })
+                .filter(|label| !label.is_empty())
+                .map(|label| f32::from(components::segment_reserved_width(label, metrics)));
+            let whole = status(&block_status_label(block.status, strings))
+                + labels
+                    .map(|label| label + space(spacing::NARROW))
+                    .sum::<f32>()
+                + (button + space(spacing::NARROW)) * 2.0;
+            let rows = if whole <= room { 1.0 } else { 2.0 };
+            let row = button * rows + space(spacing::NARROW) * (rows - 1.0);
+            height(row, false, false) + self.block_panel_reserved(metrics) <= frame / 2.0
+        };
+        if words {
+            return DetailFit::default();
+        }
+        let row = if stacked {
+            button + space(detail_row_gap(true)) + line(caption)
+        } else {
+            button
+        };
+        let tight = height(row, true, false) + self.block_panel_reserved(metrics) > frame / 2.0;
+        DetailFit {
+            folded,
+            icons: true,
+            stacked,
+            tight,
+            height: height(row, true, tight).ceil(),
+        }
     }
 
     /// The panel floating over the grid: the find bar and the command blocks (R1).
@@ -129,31 +317,26 @@ impl TerminalPane {
             return panel;
         }
 
-        let gap = metrics.scale(spacing::HAIRLINE);
-        let padding = metrics.scale(spacing::HAIRLINE) * 2.0;
-        let search_height = if self.search_open {
-            metrics.compact_control_height()
-                + metrics.space(spacing::HALF) * 2.0
-                + px(components::HAIRLINE_WIDTH * 2.0)
-                + gap
-        } else {
-            px(0.0)
-        };
-        let reserved = padding
-            + block_header_height(metrics)
-            + gap
-            + search_height
-            + px(components::HAIRLINE_WIDTH);
-        let height = (px(frame.height) - reserved).max(metrics.scale(BLOCK_ROW_HEIGHT));
+        let fit = self.block_detail_fit.get();
+        // Below what the details must show the panel scrolls rather than cutting them.
+        let height = px(frame.height - self.block_panel_reserved(metrics))
+            .max(metrics.scale(BLOCK_ROW_HEIGHT))
+            .max(px(fit.height));
         panel = panel.child(self.block_header(metrics, strings, viewport, cx));
         let narrow = px(frame.width) < metrics.scale(BLOCK_PANEL_NARROW);
-        let rows = self.block_rows_region(metrics, strings, height, narrow, cx);
+        let face = match self.block_details {
+            None => BlockRowFace::Full,
+            Some(_) if px(frame.width) < metrics.scale(BLOCK_PANEL_MARKS) => BlockRowFace::Mark,
+            Some(_) if narrow => BlockRowFace::Short,
+            Some(_) => BlockRowFace::Untimed,
+        };
+        let rows = self.block_rows_region(metrics, strings, height, face, cx);
         let Some(id) = self.block_details else {
             return panel.child(rows);
         };
 
         let detail = if let Some(block) = self.core.command_block(id) {
-            self.block_details_view(block, metrics, !at_top, narrow, viewport, cx)
+            self.block_details_view(block, metrics, !at_top, viewport, cx)
         } else {
             self.gone_block_details_view(id, metrics, strings)
         };
@@ -165,7 +348,7 @@ impl TerminalPane {
                 .flex_none()
                 .gap(metrics.space(spacing::TIGHT))
                 .debug_selector(|| "terminal.blocks.split".to_owned())
-                .child(rows.w(gpui::relative(if narrow { 0.42 } else { 0.37 })))
+                .child(rows.w(px(Self::block_list_width(frame.width, metrics))))
                 .child(
                     div()
                         .relative()
@@ -189,7 +372,7 @@ impl TerminalPane {
         metrics: Metrics,
         strings: &'static crate::app::copy::Strings,
         available: Pixels,
-        narrow: bool,
+        face: BlockRowFace,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let region = div()
@@ -318,11 +501,7 @@ impl TerminalPane {
                         command,
                         selected: selected == Some(index),
                         details_open: details == Some(row.id),
-                        face: match (details, narrow) {
-                            (None, _) => BlockRowFace::Full,
-                            (Some(_), false) => BlockRowFace::Untimed,
-                            (Some(_), true) => BlockRowFace::Short,
-                        },
+                        face,
                     },
                     row_height,
                     &weak,
@@ -406,14 +585,14 @@ impl TerminalPane {
         block: CommandBlock,
         metrics: Metrics,
         upward: bool,
-        narrow: bool,
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let id = block.id;
+        let (_, inner) = detail_margins(self.block_detail_fit.get().tight);
         let strings = self.locale.strings();
         let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
-        let header = self.block_detail_actions_row(&block, metrics, upward, narrow, viewport, cx);
+        let header = self.block_detail_actions_row(&block, metrics, upward, viewport, cx);
         let command = if block.command.trim().is_empty() {
             SharedString::from(ux.block_command_missing)
         } else {
@@ -427,9 +606,9 @@ impl TerminalPane {
             .size_full()
             .flex()
             .flex_col()
-            .gap(metrics.space(spacing::TIGHT))
+            .gap(metrics.space(inner))
             .px(metrics.space(spacing::SNUG))
-            .py(metrics.space(spacing::TIGHT))
+            .py(metrics.space(inner))
             .debug_selector(|| "terminal.block.detail.reader".to_owned())
             .child(
                 div()
@@ -511,39 +690,43 @@ impl TerminalPane {
         }
     }
 
-    /// The details' actions on one wrapping line: run again, send to the assistant
-    /// when it is on, and "More" for the copies and the note (R5).
+    /// The details' actions: run again, send to the assistant when it is on, and "More"
+    /// for the copies and the note (R5).
     ///
-    /// Two labelled buttons at most stand in the open details; the rest are one
-    /// press away in the menu, which the keyboard reaches the same way. Run again is
-    /// disabled with its reason beside it when it cannot run, not hidden.
+    /// They stand on one line as long as they can: in a narrow panel as icons, with those
+    /// that still have no room in the menu, which the keyboard reaches the same way
+    /// ([`Self::detail_fit`]). The line wraps rather than cutting anything. Run again is
+    /// disabled when it cannot run, not hidden, and its reason has a line of its own.
     fn block_detail_actions_row(
         &self,
         block: &CommandBlock,
         metrics: Metrics,
         upward: bool,
-        narrow: bool,
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let id = block.id;
+        let DetailFit {
+            icons,
+            stacked,
+            tight,
+            ..
+        } = self.block_detail_fit.get();
+        let (edge, _) = detail_margins(tight);
         let strings = self.locale.strings();
         let rerun_reason = self.rerun_block_reason(id);
         let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
         let mut row = div()
             .flex()
             .flex_none()
-            .when(!narrow, |row| row.flex_wrap())
+            .flex_wrap()
             .items_center()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(if narrow {
-                spacing::HAIRLINE
-            } else {
-                spacing::NARROW
-            }))
+            .justify_end()
+            .gap(metrics.space(detail_row_gap(icons)))
             .px(metrics.space(spacing::TIGHT))
-            .py(metrics.space(spacing::NARROW))
+            .py(metrics.space(edge))
             .border_b_1()
             .border_color(theme::swatch(shell_palette::BORDER))
             .debug_selector(|| "terminal.block.detail.actions".to_owned())
@@ -551,18 +734,12 @@ impl TerminalPane {
                 div()
                     .flex()
                     .items_center()
-                    .map(|status| {
-                        // A long time gives way to the actions.
-                        if narrow {
-                            status.min_w_0().overflow_hidden().whitespace_nowrap()
-                        } else {
-                            status.flex_none()
-                        }
-                    })
+                    .flex_none()
+                    .when(stacked, |status| status.w_full())
                     .mr_auto()
                     .gap(metrics.space(spacing::TIGHT))
                     .debug_selector(|| "terminal.block.detail.status".to_owned())
-                    .child(if narrow {
+                    .child(if icons {
                         block_status_short(block.status, metrics)
                     } else {
                         block_status(block.status, strings, metrics)
@@ -575,9 +752,8 @@ impl TerminalPane {
                             .child(SharedString::from(duration_label(block.duration))),
                     ),
             );
-        // In a narrow panel the actions stay on one line as icons, named by tooltips.
         let face = |icon: Icon, label: &'static str| {
-            if narrow {
+            if icons {
                 components::icon_only_button(icon, metrics)
             } else {
                 components::compact_button(label, components::Variant::Ghost, metrics)
@@ -612,7 +788,7 @@ impl TerminalPane {
                     } else {
                         components::ControlState::Resting
                     };
-                    if narrow {
+                    if icons {
                         let icon = if edit { Icon::Pencil } else { Icon::Play };
                         components::icon_only_button_with_state(icon, state, metrics)
                     } else {
@@ -621,9 +797,7 @@ impl TerminalPane {
                     .shadow(ring)
                     .id(selector)
                     .debug_selector(move || selector.to_owned())
-                    .when(narrow, |control| {
-                        control.tooltip(components::tooltip(label))
-                    })
+                    .when(icons, |control| control.tooltip(components::tooltip(label)))
                     .when(!disabled, |control| {
                         control.on_click(cx.listener(move |this, _, _, cx| {
                             this.run_detail_action(id, action, cx);
@@ -761,6 +935,7 @@ impl TerminalPane {
     ) -> gpui::Div {
         let id = block.id;
         let strings = self.locale.strings();
+        let ux = crate::app::copy::terminal_pane_ux::terminal_pane_ux_for(self.locale);
         let mut menu = components::menu_card("terminal.block.detail.more.menu", metrics);
         for (index, item) in self.detail_menu_items().into_iter().enumerate() {
             let (label, icon, selector) = match item {
@@ -792,14 +967,38 @@ impl TerminalPane {
                     Icon::File,
                     "terminal.block.detail.save_note",
                 ),
+                DetailMenuItem::Action(action) => match action {
+                    DetailAction::EditCommand => (
+                        crate::app::copy::terminal_linkage_ux::terminal_linkage_for(self.locale)
+                            .block_edit,
+                        Icon::Pencil,
+                        "terminal.block.detail.edit",
+                    ),
+                    DetailAction::AskAi => {
+                        (ux.block_ask, Icon::Sparkle, "terminal.block.detail.ask_ai")
+                    }
+                    DetailAction::Explain => (
+                        ux.block_explain_label,
+                        Icon::Info,
+                        "terminal.block.detail.explain",
+                    ),
+                    DetailAction::Fix => (
+                        ux.block_fix_label,
+                        Icon::Settings,
+                        "terminal.block.detail.fix",
+                    ),
+                    // They never leave their place beside the status.
+                    DetailAction::Rerun | DetailAction::More => continue,
+                },
             };
+            let enabled = self.detail_menu_item_enabled(id, item);
             let selected = self.blocks_focused && self.blocks_part == BlocksPart::DetailMenu(index);
             menu = menu.child(
                 components::menu_entry_selected(
                     label,
                     selector,
                     Some(icon),
-                    true,
+                    enabled,
                     false,
                     selected,
                     metrics,
@@ -1086,6 +1285,8 @@ fn block_row_element(
     } else {
         command
     };
+    let whole = SharedString::from(command.clone());
+    let marked = face == BlockRowFace::Mark;
     let command = components::line_text(command);
     let weak_row = weak.clone();
     let weak_details = weak.clone();
@@ -1109,7 +1310,8 @@ fn block_row_element(
         })
         .debug_selector(move || format!("terminal.block.{}", id.get()))
         .on_click(toggle)
-        .child(
+        .when(marked, |row| row.tooltip(components::tooltip(whole)))
+        .children((!marked).then(|| {
             components::icon_only_button(
                 if details_open {
                     Icon::ChevronDown
@@ -1129,8 +1331,8 @@ fn block_row_element(
                 // reach it, or the details would open and close in one press.
                 cx.stop_propagation();
                 let _ = weak_details.update(cx, |pane, cx| pane.toggle_block_details(id, cx));
-            }),
-        )
+            })
+        }))
 }
 
 fn block_status_label(status: BlockStatus, strings: &crate::app::copy::Strings) -> String {
@@ -1138,6 +1340,25 @@ fn block_status_label(status: BlockStatus, strings: &crate::app::copy::Strings) 
         BlockStatus::Running => strings.terminal_block_running.to_owned(),
         BlockStatus::Unknown => strings.terminal_block_unknown.to_owned(),
         BlockStatus::Exited(code) => format!("{} {code}", strings.terminal_block_exit),
+    }
+}
+
+/// The gap between the details' actions, before density.
+const fn detail_row_gap(icons: bool) -> f32 {
+    if icons {
+        spacing::HAIRLINE
+    } else {
+        spacing::NARROW
+    }
+}
+
+/// The margins over and under the details' actions, and those round the command and
+/// between it and its output, before density.
+const fn detail_margins(tight: bool) -> (f32, f32) {
+    if tight {
+        (spacing::HALF, spacing::HAIRLINE)
+    } else {
+        (spacing::NARROW, spacing::TIGHT)
     }
 }
 
@@ -1164,22 +1385,26 @@ pub(in crate::app) fn block_row(
     components::compact_row_frame(state, false, metrics)
         .overflow_hidden()
         .cursor_pointer()
-        .child(if face == BlockRowFace::Short {
-            block_status_short(row.status, metrics)
-        } else {
-            block_status(row.status, strings, metrics).min_w(metrics.scale(BLOCK_STATUS_WIDTH))
-        })
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(monospace_family())
-                .text_size(metrics.label_size())
-                .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
-                .debug_selector(|| "terminal.block.command".to_owned())
-                .child(command),
+            if matches!(face, BlockRowFace::Short | BlockRowFace::Mark) {
+                block_status_short(row.status, metrics)
+            } else {
+                block_status(row.status, strings, metrics).min_w(metrics.scale(BLOCK_STATUS_WIDTH))
+            },
         )
+        .when(face != BlockRowFace::Mark, |line| {
+            line.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(monospace_family())
+                    .text_size(metrics.label_size())
+                    .text_color(theme::swatch(shell_palette::TEXT_PRIMARY))
+                    .debug_selector(|| "terminal.block.command".to_owned())
+                    .child(command),
+            )
+        })
         .when(face == BlockRowFace::Full, |line| {
             line.child(
                 div()

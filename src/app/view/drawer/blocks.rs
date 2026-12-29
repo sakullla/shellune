@@ -647,12 +647,20 @@ impl ShelluneView {
                       disabled: Option<&'static str>,
                       tooltip: Option<&'static str>| {
             let name = format!("drawer.blocks.detail.{key}");
+            // An icon has no words of its own, so why it is off follows what it does.
+            let tip = match (tooltip, disabled) {
+                (Some(label), Some(reason)) if locale == copy::Locale::Chinese => {
+                    Some(SharedString::from(format!("{label}：{reason}")))
+                }
+                (Some(label), Some(reason)) => {
+                    Some(SharedString::from(format!("{label}: {reason}")))
+                }
+                (label, reason) => reason.or(label).map(SharedString::from),
+            };
             let control = body
                 .id(SharedString::from(name.clone()))
                 .debug_selector(move || format!("drawer.blocks.detail.{key}"))
-                .when_some(disabled.or(tooltip), |button, tip| {
-                    button.tooltip(components::tooltip(tip))
-                });
+                .when_some(tip, |button, tip| button.tooltip(components::tooltip(tip)));
             if disabled.is_some() {
                 control.opacity(0.5).cursor_default()
             } else {

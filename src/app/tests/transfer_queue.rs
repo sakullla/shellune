@@ -2,7 +2,7 @@
 
 //! Interactions shared by the transfer strip and queue drawer.
 use super::*;
-use shellune_core::{TransferEvent, TransferId};
+use shellune_core::{SplitAxis, TransferEvent, TransferId};
 
 fn enqueue(
     cx: &mut VisualTestContext,
@@ -363,6 +363,18 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
         bounds_of(cx, "forwards.form.rows"),
         "the field to put right",
     );
+    // The next form starts at its first row, wherever this one was left.
+    let first = bounds_of(cx, "forwards.form.rows").top();
+    let label = bounds_of(cx, "forwards.label").top();
+    assert!(label < first, "the error scrolled the form: {label:?}");
+    click(cx, "forwards.form.close");
+    click(cx, "forwards.new");
+    redraw(cx);
+    assert_inside_bounds(
+        bounds_of(cx, "forwards.label"),
+        bounds_of(cx, "forwards.form.rows"),
+        "the second row of a new form",
+    );
     click(cx, "forwards.form.close");
 
     let finished = "\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07out\r\n\x1b]133;D;2\x07";
@@ -424,4 +436,110 @@ async fn the_first_keyboard_choice_for_a_conflict_keeps_the_existing_file(cx: &m
     let row = height(cx, "terminal.block.detail.close");
     let actions = height(cx, "terminal.block.detail.actions");
     assert!(actions < row * 2.0, "{actions} for buttons of {row}");
+
+    // Whatever the pane leaves the details, every command stands whole in them or is in
+    // their menu, and how the command ended and why it cannot run again are said whole.
+    let pane = cx.update(|_, app| view.read(app).pane_for_test(id).unwrap().clone());
+    let failed = b"\x1b]133;A\x07$ \x1b]133;B\x07cargo test\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\r\n\x1b]133;D;101\x07";
+    let running = b"\x1b]133;A\x07$ \x1b]133;B\x07tail -f log\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\nfour\r\n";
+    cx.update(|_, app| {
+        pane.update(app, |pane, cx| {
+            pane.set_ai_enabled(true, cx);
+            pane.feed_live_for_test(failed, cx);
+            pane.feed_live_for_test(running, cx);
+        })
+    });
+    let part = |cx: &mut VisualTestContext, name: &str| {
+        cx.debug_bounds(Box::leak(
+            format!("terminal.block.detail.{name}").into_boxed_str(),
+        ))
+    };
+    let small = (720.0, 480.0);
+    let mut folded = 0;
+    for (split, ended) in [(false, false), (true, false), (true, true), (false, true)] {
+        match (split, ended) {
+            (true, false) => cx.update(|window, app| {
+                view.update(app, |view, cx| {
+                    view.split_active_for_test(SplitAxis::LeftRight, window, cx)
+                })
+            }),
+            (true, true) => {
+                cx.update(|_, app| pane.update(app, |pane, cx| pane.end_for_test(cx)));
+            }
+            // The new pane is the active one.
+            (false, true) => click(cx, "pane.close"),
+            (false, false) => {}
+        }
+        cx.run_until_parked();
+        for (block, window, zoom, density, locale) in [2_u64, 3]
+            .into_iter()
+            .flat_map(|b| [small, (1120.0, 720.0), (1120.0, 480.0)].map(|w| (b, w)))
+            .flat_map(|(b, w)| [Zoom::Regular, Zoom::Comfortable].map(|z| (b, w, z)))
+            .flat_map(|(b, w, z)| {
+                [theme::UiDensity::Regular, theme::UiDensity::Comfortable].map(|d| (b, w, z, d))
+            })
+            .flat_map(|(b, w, z, d)| [Locale::English, Locale::Chinese].map(|l| (b, w, z, d, l)))
+        {
+            let case = format!(
+                "command {block}, split {split}, ended {ended}, {window:?} {zoom:?} {density:?} {locale:?}"
+            );
+            set(cx, zoom, density, window);
+            cx.update(|_, app| {
+                view.update(app, |view, cx| {
+                    view.workspace_mut_for_test().set_locale(locale);
+                    view.clear_toasts_for_test(cx);
+                });
+                pane.update(app, |pane, cx| {
+                    pane.set_locale(locale, cx);
+                    pane.open_block_details_for_test(block, cx);
+                });
+            });
+            redraw(cx);
+            redraw(cx);
+            let detail = bounds_of(cx, &format!("terminal.block.detail.{block}"));
+            assert_inside_bounds(detail, bounds_of(cx, "terminal.blocks"), &case);
+            let failed = block == 2;
+            let always = ["status", "duration", "rerun", "more", "close", "command"];
+            let reason = (ended || !failed).then_some("rerun_reason");
+            for name in always.into_iter().chain(reason) {
+                let bounds = part(cx, name).unwrap_or_else(|| panic!("{case}: {name}"));
+                assert_inside_bounds(bounds, detail, &format!("{case}: {name}"));
+            }
+            let output = bounds_of(cx, "terminal.block.detail.output");
+            let lines = (detail.bottom() - output.top()) / (output.size.height / 4.0);
+            assert!(lines >= 2.0, "{case}: {lines} lines of output");
+            // What has no room beside the status is a line of the menu.
+            let mut hidden = Vec::new();
+            for name in ["edit", "ask_ai", "explain", "fix"] {
+                match part(cx, name) {
+                    Some(bounds) => {
+                        assert_inside_bounds(bounds, detail, &format!("{case}: {name}"))
+                    }
+                    None if failed || matches!(name, "edit" | "ask_ai") => hidden.push(name),
+                    None => {}
+                }
+            }
+            if hidden.is_empty() {
+                continue;
+            }
+            folded += 1;
+            click(cx, "terminal.block.detail.more");
+            redraw(cx);
+            let screen = gpui::Bounds::new(Default::default(), size(px(window.0), px(window.1)));
+            for name in &hidden {
+                let bounds = part(cx, name).unwrap_or_else(|| panic!("{case}: {name}"));
+                assert_inside_bounds(bounds, screen, &format!("{case}: {name} in the menu"));
+            }
+            if !failed && hidden.contains(&"edit") {
+                // A running command is not edited from the menu either.
+                click(cx, "terminal.block.detail.edit");
+                redraw(cx);
+                assert!(part(cx, "edit").is_some(), "{case}: the menu stays open");
+            }
+            // A press outside closes it: in a low window the menu can lie over its button.
+            cx.simulate_click(point(px(4.0), px(4.0)), Modifiers::default());
+            redraw(cx);
+        }
+    }
+    assert!(folded > 0, "some panes have no room for every command");
 }

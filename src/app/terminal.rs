@@ -155,6 +155,8 @@ const BLOCK_ROW_HEIGHT: f32 = 32.0;
 const BLOCK_LIST_ROWS: usize = 5;
 const BLOCK_PANEL_HEIGHT: f32 = 284.0;
 const BLOCK_DETAIL_HEIGHT: f32 = 380.0;
+/// The lines of output open details show in the lowest panel.
+const DETAIL_OUTPUT_LINES: f32 = 2.0;
 
 /// The gap between the scroll position thumb and the grid's right edge.
 const SCROLL_THUMB_INSET: f32 = 2.0;
@@ -2472,6 +2474,8 @@ pub struct TerminalPane {
     /// narrow to hold every filter on one line. Measured each frame the panel is drawn
     /// and read by the keyboard (R5).
     block_filters_folded: std::cell::Cell<bool>,
+    /// How the open details fit the panel.
+    block_detail_fit: std::cell::Cell<DetailFit>,
     /// Whether the folded filters' list is open.
     block_filter_menu_open: bool,
     /// Whether the open details' "More" menu - the copies and the note - is open (R5).
@@ -3779,6 +3783,23 @@ struct BlockMenusDrawn {
     filters: bool,
 }
 
+/// How the open details fit the panel, measured each frame before the panel is laid
+/// out and read by the keyboard (R5).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DetailFit {
+    /// The actions of this rank and below stand in the "More" menu
+    /// ([`DetailAction::folds_at`]).
+    folded: u8,
+    /// The actions are icons, named by their tooltips.
+    icons: bool,
+    /// The status has a line of its own above the actions.
+    stacked: bool,
+    /// The panel is low: the details keep only the smallest margins.
+    tight: bool,
+    /// The height the actions, the command and [`DETAIL_OUTPUT_LINES`] of its output take.
+    height: f32,
+}
+
 /// One stop of the command blocks panel's keyboard order (ADR-6).
 ///
 /// The order is the filters, then the row list, then the detail actions of an open
@@ -3841,6 +3862,19 @@ enum DetailAction {
     More,
 }
 
+impl DetailAction {
+    /// The [`DetailFit::folded`] from which the action is in the "More" menu. What sends
+    /// a question at once goes first; running again keeps its place, beside its reason.
+    const fn folds_at(self) -> Option<u8> {
+        match self {
+            Self::Explain | Self::Fix => Some(1),
+            Self::AskAi => Some(2),
+            Self::EditCommand => Some(3),
+            Self::Rerun | Self::More => None,
+        }
+    }
+}
+
 /// One command of the details' "More" menu (R5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailMenuItem {
@@ -3848,6 +3882,8 @@ enum DetailMenuItem {
     CopyOutput,
     CopyBoth,
     SaveNote,
+    /// An action a narrow panel has no room for beside the others.
+    Action(DetailAction),
 }
 
 /// Where a panel's floating menu opens beside the control that opened it.
@@ -4116,6 +4152,7 @@ impl TerminalPane {
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
             block_filters_folded: std::cell::Cell::new(false),
+            block_detail_fit: std::cell::Cell::new(DetailFit::default()),
             block_filter_menu_open: false,
             block_more_open: false,
             block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
@@ -4299,6 +4336,7 @@ impl TerminalPane {
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
             block_filters_folded: std::cell::Cell::new(false),
+            block_detail_fit: std::cell::Cell::new(DetailFit::default()),
             block_filter_menu_open: false,
             block_more_open: false,
             block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
@@ -4482,6 +4520,7 @@ impl TerminalPane {
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
             block_filters_folded: std::cell::Cell::new(false),
+            block_detail_fit: std::cell::Cell::new(DetailFit::default()),
             block_filter_menu_open: false,
             block_more_open: false,
             block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
@@ -4662,6 +4701,7 @@ impl TerminalPane {
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
             block_filters_folded: std::cell::Cell::new(false),
+            block_detail_fit: std::cell::Cell::new(DetailFit::default()),
             block_filter_menu_open: false,
             block_more_open: false,
             block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
@@ -4867,6 +4907,7 @@ impl TerminalPane {
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
             block_filters_folded: std::cell::Cell::new(false),
+            block_detail_fit: std::cell::Cell::new(DetailFit::default()),
             block_filter_menu_open: false,
             block_more_open: false,
             block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
@@ -5142,6 +5183,7 @@ impl TerminalPane {
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
             block_filters_folded: std::cell::Cell::new(false),
+            block_detail_fit: std::cell::Cell::new(DetailFit::default()),
             block_filter_menu_open: false,
             block_more_open: false,
             block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
@@ -5736,6 +5778,7 @@ impl TerminalPane {
             blocks_part: BlocksPart::default(),
             block_filter_cursor: 0,
             block_filters_folded: std::cell::Cell::new(false),
+            block_detail_fit: std::cell::Cell::new(DetailFit::default()),
             block_filter_menu_open: false,
             block_more_open: false,
             block_menus_drawn: std::cell::Cell::new(BlockMenusDrawn::default()),
@@ -10666,9 +10709,46 @@ impl TerminalPane {
         }
     }
 
+    /// The actions drawn beside the status, in the keyboard's order.
+    fn detail_actions(&self) -> Vec<DetailAction> {
+        let mut actions = self.all_detail_actions();
+        actions.retain(|action| !self.detail_action_folded(*action));
+        actions
+    }
+
+    /// Whether the panel is too narrow for the action, which is then in the "More" menu.
+    fn detail_action_folded(&self, action: DetailAction) -> bool {
+        action
+            .folds_at()
+            .is_some_and(|rank| rank <= self.block_detail_fit.get().folded)
+    }
+
+    /// Takes the measure of the details for this frame. The keyboard stays on its action,
+    /// or goes to "More" with it; an open menu whose commands changed closes.
+    fn set_detail_fit(&mut self, fit: DetailFit) {
+        if self.block_detail_fit.get().folded == fit.folded {
+            self.block_detail_fit.set(fit);
+            return;
+        }
+        let held = match self.blocks_part {
+            BlocksPart::Detail(index) => self.detail_actions().get(index).copied(),
+            _ => None,
+        };
+        self.block_detail_fit.set(fit);
+        self.block_more_open = false;
+        if matches!(
+            self.blocks_part,
+            BlocksPart::Detail(_) | BlocksPart::DetailMenu(_)
+        ) {
+            let actions = self.detail_actions();
+            let at = actions.iter().position(|action| Some(*action) == held);
+            self.blocks_part = BlocksPart::Detail(at.unwrap_or(actions.len() - 1));
+        }
+    }
+
     /// Keep the first tab stop safe. Only an explicit choice to run again
     /// can send anything to the shell, even when the command finishes.
-    fn detail_actions(&self) -> Vec<DetailAction> {
+    fn all_detail_actions(&self) -> Vec<DetailAction> {
         let mut actions = vec![DetailAction::EditCommand, DetailAction::Rerun];
         if self.ai_enabled {
             actions.push(DetailAction::AskAi);
@@ -10689,7 +10769,8 @@ impl TerminalPane {
         actions
     }
 
-    /// Copies and optional notes in display order.
+    /// Copies, optional notes and the actions with no room of their own, in display order.
+    /// These come last, so that a command that ends moves none of the lines above them.
     fn detail_menu_items(&self) -> Vec<DetailMenuItem> {
         let mut items = vec![
             DetailMenuItem::CopyCommand,
@@ -10699,6 +10780,12 @@ impl TerminalPane {
         if self.notes_enabled {
             items.push(DetailMenuItem::SaveNote);
         }
+        items.extend(
+            self.all_detail_actions()
+                .into_iter()
+                .filter(|action| self.detail_action_folded(*action))
+                .map(DetailMenuItem::Action),
+        );
         items
     }
 
@@ -10851,7 +10938,7 @@ impl TerminalPane {
         action: DetailAction,
         cx: &mut Context<Self>,
     ) {
-        if self.block_details != Some(id) || !self.detail_actions().contains(&action) {
+        if self.block_details != Some(id) || !self.all_detail_actions().contains(&action) {
             return;
         }
         match action {
@@ -10884,6 +10971,9 @@ impl TerminalPane {
         item: DetailMenuItem,
         cx: &mut Context<Self>,
     ) {
+        if !self.detail_menu_item_enabled(id, item) {
+            return;
+        }
         self.block_more_open = false;
         if matches!(self.blocks_part, BlocksPart::DetailMenu(_)) {
             self.blocks_part = BlocksPart::Detail(self.detail_actions().len() - 1);
@@ -10897,8 +10987,19 @@ impl TerminalPane {
             DetailMenuItem::CopyOutput => self.copy_block_part(id, CopyPart::Output, cx),
             DetailMenuItem::CopyBoth => self.copy_block_part(id, CopyPart::Both, cx),
             DetailMenuItem::SaveNote => self.save_block_to_note(id, cx),
+            DetailMenuItem::Action(action) => self.run_detail_action(id, action, cx),
         }
         cx.notify();
+    }
+
+    /// Whether a line of the "More" menu does anything now: a running command cannot be
+    /// taken into the editor, there or from its button.
+    fn detail_menu_item_enabled(&self, id: CommandBlockId, item: DetailMenuItem) -> bool {
+        item != DetailMenuItem::Action(DetailAction::EditCommand)
+            || self
+                .core
+                .command_block_meta(id)
+                .is_none_or(|meta| meta.status != BlockStatus::Running)
     }
 
     /// The actions stay pinned above the independently scrolling command and
@@ -14004,6 +14105,20 @@ impl TerminalPane {
             })
     }
 
+    /// Opens the details of a listed command, as a click on its row does.
+    #[cfg(test)]
+    pub fn open_block_details_for_test(&mut self, block: u64, cx: &mut Context<Self>) {
+        self.refresh_listed_ids();
+        let id = self.listed_ids.as_ref().and_then(|cached| {
+            let rows = cached.rows.as_ref().ok()?;
+            rows.iter().map(|row| row.id).find(|id| id.get() == block)
+        });
+        if let Some(id) = id.filter(|id| self.block_details != Some(*id)) {
+            self.toggle_block_details(id, cx);
+        }
+        cx.notify();
+    }
+
     /// Ends the pane's session the way a lost connection does, for the tests of what
     /// a terminal that is over still answers.
     #[cfg(test)]
@@ -15160,7 +15275,9 @@ impl TerminalPane {
     ///
     /// It is never more than half of the grid's frame, so the terminal it floats over
     /// keeps at least half of its rows in view, and never less than the header and
-    /// one row of blocks, so a short frame still lists a command (R5).
+    /// one row of blocks, so a short frame still lists a command (R5). Open details ask
+    /// for what their actions, the command and the first of its output take, so that a
+    /// short frame still reads one.
     fn overlay_panel_height(&self, metrics: Metrics, frame_height: f32) -> f32 {
         let cap = if self.window_search.is_none() && self.core.shows_command_blocks() {
             f32::from(metrics.scale(if self.block_details.is_some() {
@@ -15176,6 +15293,11 @@ impl TerminalPane {
             metrics.scale(spacing::HAIRLINE * 3.0 + BLOCK_ROW_HEIGHT)
                 + blocks::block_header_height(metrics),
         );
+        let floor = if self.block_details.is_some() && self.window_search.is_none() {
+            floor.max(self.block_detail_fit.get().height + self.block_panel_reserved(metrics))
+        } else {
+            floor
+        };
         cap.min((frame_height / 2.0).max(floor))
     }
 
@@ -17223,6 +17345,10 @@ impl Render for TerminalPane {
         // strip under the grid, which the padding below gives up or gives back. The
         // viewport measured after this frame resizes the grid like any pane resize.
         let (_, frame_height) = self.overlay_frame_size(metrics);
+        if show_blocks {
+            let fit = self.detail_fit(window, metrics);
+            self.set_detail_fit(fit);
+        }
         let overlay_layout = self.overlay_layout(metrics, show_blocks, pill.as_ref());
         self.failure_hint_strip = overlay_layout.failure_hint.and_then(|_| {
             failure_hint_strip(

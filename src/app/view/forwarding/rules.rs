@@ -26,6 +26,12 @@ pub(in crate::app::view) struct Rules {
 }
 
 impl Rules {
+    /// Starts a form at its first row, wherever the last one was left.
+    pub(super) fn open_form(&mut self) {
+        self.form_scroll = gpui::ScrollHandle::new();
+        self.form_row.set(None);
+    }
+
     pub(super) fn leave_list(&mut self) {
         self.cursor = None;
     }
