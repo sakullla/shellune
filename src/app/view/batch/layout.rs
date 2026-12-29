@@ -6,14 +6,6 @@ use shellune_core::HostRun;
 
 /// The least height of the two panes; in a lower window the page scrolls instead.
 const PANES_MIN_HEIGHT: f32 = 250.0;
-/// What an output card needs besides its step times and its reason.
-const OUTPUT_CARD_MIN_HEIGHT: f32 = 170.0;
-/// The height of one step time.
-const TIMELINE_ROW_HEIGHT: f32 = 24.0;
-/// The height a changed host key takes above the output, with both fingerprints.
-const CHANGED_KEY_HEIGHT: f32 = 250.0;
-/// The height any other question takes there.
-const QUESTION_HEIGHT: f32 = 90.0;
 /// The least height of a list of entries that fills the page.
 const ENTRIES_MIN_HEIGHT: f32 = 150.0;
 /// The part of the width the first of the two panes takes.
@@ -24,6 +16,10 @@ const OUTPUT_MIN_HEIGHT: f32 = 72.0;
 const TIMELINE_MAX_HEIGHT: f32 = 116.0;
 /// The tallest a reason grows above an output that fills its card.
 const REASON_MAX_HEIGHT: f32 = 72.0;
+/// Below these heights only one line of a run's state stays above the scroll: in a page of
+/// two panes, and in a narrow one, where the same words take more lines.
+const LOW_WIDE_HEIGHT: f32 = 560.0;
+const LOW_NARROW_HEIGHT: f32 = 670.0;
 /// The least width of the words of an overview before its commands move under them.
 const OVERVIEW_WORDS_MIN_WIDTH: f32 = 280.0;
 /// The least width of a host's name before the commands of its output move under it.
@@ -43,6 +39,22 @@ pub(super) struct OutputCard<'a> {
 }
 
 impl ShelluneView {
+    /// Whether the window is too low to keep more than one line above the scroll.
+    pub(super) fn batch_is_low(&self) -> bool {
+        let least = if self.batch_has_columns() {
+            LOW_WIDE_HEIGHT
+        } else {
+            LOW_NARROW_HEIGHT
+        };
+        self.viewport_height < self.metrics().scale(least)
+    }
+
+    /// The switch as the first thing of the scrolled body, where the title line has no room
+    /// for it and the window is too low to keep it above the scroll.
+    pub(super) fn batch_scrolled_switch(&self, cx: &mut Context<Self>) -> Option<Div> {
+        (!self.batch_inline_tabs() && self.batch_is_low()).then(|| self.batch_surface_switch(cx))
+    }
+
     /// What stands between the title and the scrolled body, so it is always in view: the
     /// switch where the title line has no room for it, and the state of a run.
     pub(super) fn batch_pinned(
@@ -51,7 +63,8 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let metrics = self.metrics();
-        let switch = (!self.batch_inline_tabs()).then(|| self.batch_surface_switch(cx));
+        let low = self.batch_is_low();
+        let switch = (!self.batch_inline_tabs() && !low).then(|| self.batch_surface_switch(cx));
         (switch.is_some() || overview.is_some()).then(|| {
             div()
                 .flex()
@@ -61,10 +74,47 @@ impl ShelluneView {
                 .min_w_0()
                 .gap(metrics.space(spacing::TIGHT))
                 .px(metrics.space(components::PAGE_MARGIN))
-                .pb(metrics.space(spacing::SNUG))
+                .pb(metrics.space(if low { spacing::HALF } else { spacing::SNUG }))
                 .children(switch)
                 .children(overview)
         })
+    }
+
+    /// The state of a run in the one line a low window keeps above the scroll.
+    pub(super) fn batch_state_line(&self, state: Div, facts: Vec<Div>) -> Div {
+        let metrics = self.metrics();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .gap(metrics.space(spacing::SNUG))
+            .child(state)
+            .children(facts.into_iter().map(|fact| {
+                fact.min_w_0()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            }))
+    }
+
+    /// The foot of a run: its commands, and the note beside them. In a low window the note
+    /// ends the scrolled body instead, so the foot stays one line.
+    pub(super) fn batch_foot(&self, note: Div, actions: Div) -> (Option<Div>, Div) {
+        let metrics = self.metrics();
+        if self.batch_is_low() {
+            let note = div()
+                .flex_none()
+                .whitespace_normal()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .child(note);
+            (Some(note), components::modal_footer(metrics).child(actions))
+        } else {
+            let foot = components::modal_footer_noted(note, actions, metrics);
+            (None, foot)
+        }
     }
 
     /// The scrolled body of a surface: as tall as the page, or taller where its content is.
@@ -82,54 +132,48 @@ impl ShelluneView {
             .pb(metrics.space(spacing::BASE))
     }
 
-    /// The least height, before zoom, at which the output pane of `host` shows all its parts.
-    pub(super) fn batch_output_min_height(
-        host: Option<&HostRun>,
-        question: Option<&crate::app::batch::BatchQuestion>,
-    ) -> f32 {
-        use crate::app::batch::BatchQuestion;
-        let steps = host.map_or(0, |host| host.steps().len());
-        let reason = host.and_then(results::failure_detail).is_some();
-        OUTPUT_CARD_MIN_HEIGHT
-            + (TIMELINE_ROW_HEIGHT * steps as f32).min(TIMELINE_MAX_HEIGHT)
-            + if reason { REASON_MAX_HEIGHT } else { 0.0 }
-            + match question {
-                Some(BatchQuestion::HostKey {
-                    previous: Some(_), ..
-                }) => CHANGED_KEY_HEIGHT,
-                Some(_) => QUESTION_HEIGHT,
-                None => 0.0,
-            }
-    }
-
     /// Two panes side by side over the height the page has left. Each scrolls on its own.
     ///
-    /// They are laid out inside a box of a known height, so a long list or output in them
-    /// never makes the page taller. `least` is the height, before zoom, the second one needs.
-    pub(super) fn batch_panes(&self, first: Option<Div>, second: Option<Div>, least: f32) -> Div {
+    /// The second one is as tall as what it always shows, whatever the density and the
+    /// wrapping make of that, and the page scrolls where the window is lower. Its scrolled
+    /// parts and the whole first pane take the height without asking for any
+    /// ([`Self::batch_filling`]), so a long list or output never makes the page taller.
+    pub(super) fn batch_panes(&self, first: Option<Div>, second: Option<Div>) -> Div {
         let metrics = self.metrics();
-        let both = first.is_some() && second.is_some();
+        let both = second.is_some();
+        div()
+            .flex()
+            .flex_grow()
+            .flex_shrink_0()
+            .w_full()
+            .min_h(metrics.scale(PANES_MIN_HEIGHT))
+            .gap(metrics.space(spacing::SNUG))
+            .children(first.map(|pane| {
+                div()
+                    .relative()
+                    .min_w_0()
+                    .map(|area| {
+                        if both {
+                            area.flex_none().w(gpui::relative(FIRST_PANE_SHARE))
+                        } else {
+                            area.flex_1()
+                        }
+                    })
+                    .child(pane.absolute().inset_0())
+            }))
+            .children(second.map(|pane| pane.flex_1().min_w_0()))
+    }
+
+    /// A scrolled part that takes the height its card has left, and at least
+    /// [`OUTPUT_MIN_HEIGHT`] whatever is in it.
+    pub(super) fn batch_filling(&self, part: impl IntoElement) -> Div {
         div()
             .relative()
-            .flex_1()
+            .flex_grow()
+            .flex_shrink_0()
             .w_full()
-            .min_h(metrics.scale(least.max(PANES_MIN_HEIGHT)))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .gap(metrics.space(spacing::SNUG))
-                    .children(first.map(|pane| {
-                        let pane = pane.h_full().min_w_0();
-                        if both {
-                            pane.flex_none().w(gpui::relative(FIRST_PANE_SHARE))
-                        } else {
-                            pane.flex_1()
-                        }
-                    }))
-                    .children(second.map(|pane| pane.h_full().flex_1().min_w_0())),
-            )
+            .min_h(self.metrics().scale(OUTPUT_MIN_HEIGHT))
+            .child(div().absolute().inset_0().child(part))
     }
 
     /// A list of entry cards over the height that is left, with its scrollbar.
@@ -271,10 +315,7 @@ impl ShelluneView {
             .children(notes)
             .children(reason)
             .child(if fill {
-                output
-                    .flex_1()
-                    .min_h(metrics.scale(OUTPUT_MIN_HEIGHT))
-                    .h_auto()
+                self.batch_filling(output.h_full())
             } else {
                 output
             })
@@ -352,7 +393,7 @@ impl ShelluneView {
     pub(super) fn batch_overview_line(
         &self,
         name: Option<Stateful<Div>>,
-        state: Div,
+        state: Option<Div>,
         facts: Vec<Div>,
         actions: Vec<AnyElement>,
     ) -> Div {
@@ -371,7 +412,7 @@ impl ShelluneView {
                     .font_weight(metrics.title_weight())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
             }))
-            .child(state)
+            .children(state)
             .children(facts.into_iter().map(|fact| {
                 fact.flex_none()
                     .text_size(metrics.caption_size())

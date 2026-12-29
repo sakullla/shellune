@@ -123,6 +123,86 @@ fn assert_run_layout(
     redraw(cx);
 }
 
+/// At every density, size of text and language, a run keeps its foot in the window and room
+/// to read above it, and each card holds what is in it. `page` is as for
+/// [`assert_run_layout`]; `answers` says that the chosen host asks about a changed key.
+fn assert_run_fits(
+    cx: &mut VisualTestContext,
+    view: &Entity<ShelluneView>,
+    page: &str,
+    actions: &[&str],
+    answers: bool,
+) {
+    use crate::app::theme::{UiDensity, Zoom};
+    let handle = cx.update(|_, app| view.read(app).batch_page_scroll_for_test());
+    let at = |cx: &mut VisualTestContext, part: &str| bounds_of(cx, &format!("{page}{part}"));
+    let looks = UiDensity::ALL.into_iter().flat_map(|density| {
+        Zoom::ALL.into_iter().flat_map(move |zoom| {
+            [Locale::Chinese, Locale::English].map(|locale| (density, zoom, locale))
+        })
+    });
+    for (density, zoom, locale) in looks {
+        cx.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.workspace_mut_for_test().set_locale(locale);
+                view.set_ui_density_for_test(density, cx);
+                view.set_zoom_for_test(zoom, cx);
+            });
+        });
+        for (width, height) in [
+            (720.0, 480.0),
+            (720.0, 600.0),
+            (720.0, 760.0),
+            (1000.0, 600.0),
+            (1120.0, 480.0),
+            (1120.0, 720.0),
+        ] {
+            let case = format!("{page} {density:?} {zoom:?} {locale:?} {width}x{height}");
+            cx.simulate_resize(size(px(width), px(height)));
+            handle.set_offset(gpui::point(px(0.0), px(0.0)));
+            redraw(cx);
+            let (body, foot) = (at(cx, ".body"), at(cx, ".footer"));
+            // Positions are rounded to half a pixel.
+            assert!(foot.bottom() <= px(height + 1.0), "{case}: {foot:?}");
+            assert!(
+                body.bottom() <= foot.top() + px(1.0),
+                "{case}: {body:?} {foot:?}"
+            );
+            assert!(body.size.height >= px(225.0), "{case}: {body:?}");
+            for action in actions {
+                assert_inside_bounds(at(cx, action), foot, &format!("{case} {action}"));
+            }
+            handle.set_offset(gpui::point(px(0.0), -handle.max_offset().height));
+            redraw(cx);
+            let (card, times) = (at(cx, ".output.card"), at(cx, ".timeline"));
+            assert!(times.bottom() < card.bottom(), "{case}: {times:?} {card:?}");
+            if width > 900.0 || !answers {
+                assert!(
+                    times.bottom() <= body.bottom(),
+                    "{case}: {times:?} {body:?}"
+                );
+            }
+            if answers {
+                let asked = at(cx, ".key.changed");
+                assert!(asked.bottom() <= card.top(), "{case}: {asked:?} {card:?}");
+                for answer in ["batch.key.copy", "batch.key.reject", "batch.key.accept"] {
+                    assert_inside_bounds(bounds_of(cx, answer), asked, &format!("{case} {answer}"));
+                }
+            }
+        }
+    }
+    handle.set_offset(gpui::point(px(0.0), px(0.0)));
+    cx.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.workspace_mut_for_test().set_locale(Locale::English);
+            view.set_ui_density_for_test(UiDensity::Auto, cx);
+            view.set_zoom_for_test(Zoom::Regular, cx);
+        });
+    });
+    cx.simulate_resize(design_window());
+    redraw(cx);
+}
+
 /// The fixture hosts a test raises as the batch's targets, all with the same script.
 fn fixture_plan(
     labels: &[&str],
@@ -258,6 +338,28 @@ async fn a_preview_without_confirmation_opens_no_connection(cx: &mut TestAppCont
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert!(copied.is_some_and(|text| text.contains("build-01")));
     assert!(!drawn(cx, "batch.more.diagnostics"));
+
+    // A host that comes back from its reboot with another key: both keys and the three
+    // answers stand in their own box above the output, however the words wrap.
+    click(cx, "batch.run.close.action");
+    let boot = "7f3a1c52-0d4e-4b7a-9a63-2f1f6c0e8d11\n";
+    let mut script = HostScript::new(vec![StepScript::ok(boot), StepScript::ok("")]);
+    script.changed_key = true;
+    let _run = cx.update(|_window, app| {
+        view.update(app, |view, cx| {
+            view.capture_batch_select(1, cx);
+            view.capture_batch_preview(cx);
+            view.capture_batch_maintenance(&[shellune_core::MaintenanceStep::Reboot], cx);
+            view.capture_batch_start(fixture_plan(&["build-01", "api-02", "edge-03"], script), cx)
+        })
+    });
+    assert!(settle_batch(cx, &view, |view| {
+        view.batch_panel().run().is_some_and(|page| {
+            page.selected()
+                .is_some_and(|host| page.question(host).is_some())
+        })
+    }));
+    assert_run_fits(cx, &view, "batch.run", &[".controls"], true);
 }
 
 #[gpui::test]
@@ -267,24 +369,23 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
     let dir = TempDir::new("batch-cancel");
     seed(&dir.store(), batch_hosts());
     let (view, cx) = hosts_view(cx, dir.store());
-    preview_batch(cx, &view, 2);
+    preview_batch(cx, &view, 3);
     write_commands(cx, &["sleep 1"]);
 
     use crate::app::view::batch::fixture::{HostScript, StepScript};
     let holding = HostScript::new(vec![StepScript::holding("started\n")]);
     let (_factory, gate) = cx.update(|_window, app| {
         view.update(app, |view, cx| {
-            view.capture_batch_start(fixture_plan(&["build-01", "api-02"], holding), cx)
+            let failing = HostScript::new(vec![StepScript::failing(3, "no such unit\n")]);
+            let plan = fixture_plan(&["build-01", "api-02"], holding).host("edge-03", failing);
+            view.capture_batch_start(plan, cx)
         })
     });
-    // Both hosts are inside the command, which the fixture holds.
+    // One host failed. Both others are inside the command, which the fixture holds.
     assert!(settle_batch(cx, &view, |view| {
-        view.batch_panel().run().is_some_and(|page| {
-            page.run()
-                .hosts()
-                .iter()
-                .all(|host| host.state() == shellune_core::HostState::Running)
-        })
+        view.batch_panel()
+            .run()
+            .is_some_and(|page| page.running_hosts() == 2 && page.failed_hosts() == 1)
     }));
 
     click(cx, "batch.run.filter.running");
@@ -307,6 +408,24 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
         "a pause says what it does not stop"
     );
     assert_run_layout(cx, &view, "batch.run", "batch.run.status");
+    let buttons = [".resume", ".cancel", ".background"];
+    assert_run_fits(cx, &view, "batch.run", &buttons, false);
+
+    // The chosen host leaves what a wide output was narrowed to. The hosts come back with
+    // the way to clear it, for no output is left that could be made narrow again.
+    cx.simulate_resize(size(px(720.0), px(1000.0)));
+    redraw(cx);
+    click(cx, "batch.run.output.expand");
+    type_into(cx, "batch.run.search", "edge-03");
+    cx.simulate_resize(design_window());
+    redraw(cx);
+    assert!(cx.debug_bounds("batch.run.output.card").is_none());
+    bounds_of(cx, "batch.run.search");
+    click(cx, "batch.run.clear_filters");
+    redraw(cx);
+    assert!(cx.debug_bounds("batch.run.hosts").is_none(), "wide again");
+    click(cx, "batch.run.output.expand");
+    click(cx, "batch.run.filter.running");
 
     click(cx, "batch.run.cancel");
     assert!(settle_batch(cx, &view, |view| {
@@ -330,6 +449,9 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
         );
     });
 
+    let buttons = [".pause", ".cancel", ".background"];
+    assert_run_fits(cx, &view, "batch.run", &buttons, false);
+
     // The command ends only when the fixture lets it, and only then is the run cancelled.
     gate.release();
     assert!(settle_batch(cx, &view, |view| {
@@ -343,7 +465,9 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
         assert!(page.run().hosts().iter().all(|host| {
             matches!(
                 host.state(),
-                shellune_core::HostState::Cancelled | shellune_core::HostState::Skipped
+                shellune_core::HostState::Cancelled
+                    | shellune_core::HostState::Skipped
+                    | shellune_core::HostState::Failed
             )
         }));
     });
@@ -525,6 +649,8 @@ async fn a_restart_marks_the_run_interrupted_and_the_history_shows_what_it_finis
     bounds_of(cx, "batch.history.diagnostics");
     bounds_of(cx, "batch.history.problem_step.1");
     assert_run_layout(cx, &view, "batch.history", "batch.history.overview");
+    let buttons = [".diagnostics", ".dismiss"];
+    assert_run_fits(cx, &view, "batch.history", &buttons, false);
     assert!(cx.debug_bounds("batch.more").is_none());
     click(cx, "batch.history.retry");
     cx.run_until_parked();

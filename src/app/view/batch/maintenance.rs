@@ -646,10 +646,13 @@ impl ShelluneView {
             lines
         };
         let copy_key = fingerprint.to_owned();
+        // As wide as the box, so the height of the box counts the lines the answers wrap to.
         let actions = div()
             .flex()
             .flex_wrap()
+            .w_full()
             .gap(metrics.space(spacing::TIGHT))
+            .debug_selector(|| "batch.key.actions".into())
             .child(
                 components::compact_button(
                     self.batch_label("Copy new key", "复制新指纹"),
@@ -691,8 +694,6 @@ impl ShelluneView {
             "请通过控制台或管理员独立核对新指纹。仅本次任务使用，不修改已保存的信任记录。",
         );
         components::banner(Tone::Danger, metrics)
-            .flex_col()
-            .items_start()
             .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "batch.run.key.changed".to_owned())
             .child(

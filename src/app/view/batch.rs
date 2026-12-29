@@ -1737,7 +1737,7 @@ impl ShelluneView {
             "batch.library.close",
             cx,
         );
-        let mut body = self.batch_body();
+        let mut body = self.batch_body().children(self.batch_scrolled_switch(cx));
         if let Some(problem) = self.batch.problem() {
             body = body.child(
                 components::banner(Tone::Danger, metrics)
@@ -1842,7 +1842,7 @@ impl ShelluneView {
                 body = body.child(search);
                 body = if wide {
                     let list = div().flex().flex_col().child(list);
-                    body.child(self.batch_panes(Some(list), Some(preview), 0.0))
+                    body.child(self.batch_panes(Some(list), Some(preview)))
                 } else {
                     body.child(list).child(preview)
                 };
@@ -2135,9 +2135,11 @@ impl ShelluneView {
             )
             .child(components::card_divider())
             .child(if fill {
-                div().relative().flex_1().min_h_0().child(details).child(
-                    crate::app::scrollbar::bar("batch.library.code.scroll", scroll),
-                )
+                self.batch_filling(details)
+                    .child(crate::app::scrollbar::bar(
+                        "batch.library.code.scroll",
+                        scroll,
+                    ))
             } else {
                 div().child(details)
             })
@@ -2154,7 +2156,7 @@ impl ShelluneView {
             "batch.history.close",
             cx,
         );
-        let mut body = self.batch_body();
+        let mut body = self.batch_body().children(self.batch_scrolled_switch(cx));
         if let Some(problem) = self.batch.problem() {
             body = body.child(
                 components::banner(Tone::Danger, metrics)
@@ -2175,12 +2177,19 @@ impl ShelluneView {
             .stored_open()
             .and_then(|id| self.batch.history().entry(id))
             .and_then(crate::app::batch::HistoryEntry::summary);
-        let overview = opened.map(|run| self.batch_history_overview(run, cx));
+        let (overview, details) = opened
+            .map(|run| self.batch_history_overview(run, cx))
+            .unzip();
+        body = body
+            .when(opened.is_some() && self.batch_is_low(), |body| {
+                body.pt(metrics.space(spacing::TIGHT))
+            })
+            .children(details.flatten());
         body = body.child(match opened {
             Some(run) => self.batch_history_detail(run, cx),
             None => self.batch_history_list(cx),
         });
-        let footer = components::modal_footer_noted(
+        let (note, footer) = self.batch_foot(
             div()
                 .debug_selector(|| "batch.history.note".to_owned())
                 .child(if self.batch.stored_open().is_some() {
@@ -2231,8 +2240,8 @@ impl ShelluneView {
                             })),
                     ),
             ),
-            metrics,
         );
+        body = body.children(note);
         self.batch_workspace_card(
             "batch.history",
             self.batch_pinned(overview, cx),
@@ -2457,7 +2466,14 @@ impl ShelluneView {
 
     /// The state of one stored run, above its hosts: its name, how it ended, why, and the
     /// way back and to a retry.
-    fn batch_history_overview(&self, run: &shellune_core::BatchRun, cx: &mut Context<Self>) -> Div {
+    ///
+    /// The first part stays above the scroll. In a low window that is one line, and the
+    /// second part, which scrolls, has the rest.
+    fn batch_history_overview(
+        &self,
+        run: &shellune_core::BatchRun,
+        cx: &mut Context<Self>,
+    ) -> (Div, Option<Div>) {
         let ux = copy::ux();
         let metrics = self.metrics();
         let id = run.id();
@@ -2515,36 +2531,44 @@ impl ShelluneView {
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.back_to_history_list(cx);
             }));
-        let line = self.batch_overview_line(
-            Some(
-                div()
-                    .id("batch.history.detail.title")
-                    .tooltip(components::tooltip(name.clone()))
-                    .child(SharedString::from(name)),
-            ),
-            components::status_words(
-                run_state_text(run.state(), ux),
-                run_state_tone(run.state()),
-                metrics,
-            ),
-            vec![
-                div()
-                    .debug_selector(|| "batch.history.detail.when".to_owned())
-                    .child(SharedString::from(when)),
-                div().child(copy::fill_count(
-                    ux.batch_count_steps,
-                    run.task().steps().len(),
-                )),
-            ],
-            vec![back.into_any_element(), retry.into_any_element()],
+        let title = div()
+            .id("batch.history.detail.title")
+            .tooltip(components::tooltip(name.clone()))
+            .child(SharedString::from(name));
+        let state = components::status_words(
+            run_state_text(run.state(), ux),
+            run_state_tone(run.state()),
+            metrics,
         );
-        components::card(metrics)
+        let facts = vec![
+            div()
+                .debug_selector(|| "batch.history.detail.when".to_owned())
+                .child(SharedString::from(when)),
+            div().child(copy::fill_count(
+                ux.batch_count_steps,
+                run.task().steps().len(),
+            )),
+        ];
+        let actions = vec![back.into_any_element(), retry.into_any_element()];
+        let card = components::card(metrics)
             .flex_none()
             .py(metrics.space(spacing::SNUG))
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::HAIRLINE));
+        let failure = self.batch_failure_line("batch.history", run, self.batch.stored_host());
+        if self.batch_is_low() {
+            let line = self.batch_overview_line(Some(title), None, Vec::new(), actions);
+            return (
+                self.batch_state_line(state, facts)
+                    .debug_selector(|| "batch.history.overview".to_owned()),
+                Some(card.child(line).children(failure)),
+            );
+        }
+        let line = self.batch_overview_line(Some(title), Some(state), facts, actions);
+        let card = card
             .debug_selector(|| "batch.history.overview".to_owned())
             .child(line)
-            .children(self.batch_failure_line("batch.history", run, self.batch.stored_host()))
+            .children(failure);
+        (card, None)
     }
 
     /// One stored run in full: its hosts, their steps, the exit statuses, the timeline
@@ -2764,13 +2788,13 @@ impl ShelluneView {
         let list = self.batch_hosts_card(controls, rows, height);
         let output = self.batch_history_output(run, wide, cx);
         let expanded = self.batch.ui.history_expanded;
-        let host = selected.and_then(|id| run.host(id));
-        let least = Self::batch_output_min_height(host, None);
         match (wide, expanded) {
             // The wide output takes the whole page, and the hosts come back with the
-            // command that made it wide.
-            (true, true) => page.child(self.batch_panes(None, Some(output), least)),
-            (true, false) => page.child(self.batch_panes(Some(list), Some(output), least)),
+            // command that made it wide. Without a host there is no output to widen.
+            (true, _) => {
+                let list = (!expanded || selected.is_none()).then_some(list);
+                page.child(self.batch_panes(list, Some(output)))
+            }
             (false, true) => page.child(output).child(list),
             (false, false) => page.child(list).child(output),
         }
@@ -2901,15 +2925,18 @@ impl ShelluneView {
             .when(wide, |pane| {
                 pane.flex_none().w(metrics.scale(SIDEBAR_WIDTH))
             });
-        let body = self.batch_body().child(
-            div()
-                .flex()
-                .gap(metrics.space(spacing::SNUG))
-                .when(wide, |el| el.items_start())
-                .when(!wide, |el| el.flex_col())
-                .child(targets)
-                .child(editor),
-        );
+        let body = self
+            .batch_body()
+            .children(self.batch_scrolled_switch(cx))
+            .child(
+                div()
+                    .flex()
+                    .gap(metrics.space(spacing::SNUG))
+                    .when(wide, |el| el.items_start())
+                    .when(!wide, |el| el.flex_col())
+                    .child(targets)
+                    .child(editor),
+            );
         let summary = labels::run_meta(
             ux,
             self.batch.target_count(),
@@ -3345,7 +3372,15 @@ impl ShelluneView {
             "batch.run.close",
             cx,
         );
-        let mut body = self.batch_body().children(self.batch_queue_section(cx));
+        let (status, details) = self.batch_run_status(page, cx);
+        let mut body = self
+            .batch_body()
+            .when(self.batch_is_low(), |body| {
+                body.pt(metrics.space(spacing::TIGHT))
+            })
+            .children(self.batch_scrolled_switch(cx))
+            .children(details)
+            .children(self.batch_queue_section(cx));
         if let Some(problem) = page.problem() {
             body = body.child(
                 components::banner(Tone::Danger, metrics)
@@ -3373,13 +3408,10 @@ impl ShelluneView {
         let side = self.batch_run_side(page, wide, cx);
         body = match (wide, expanded || reviewing_key) {
             (true, _) => {
-                let hosts = (!expanded).then(|| self.batch_run_hosts(page, wide, cx));
-                let id = page.selected();
-                let least = Self::batch_output_min_height(
-                    id.and_then(|id| page.run().host(id)),
-                    id.and_then(|id| page.question(id)),
-                );
-                body.child(self.batch_panes(hosts, side, least))
+                // Without a host there is no output, and nothing else to clear the filter.
+                let hosts =
+                    (!expanded || side.is_none()).then(|| self.batch_run_hosts(page, wide, cx));
+                body.child(self.batch_panes(hosts, side))
             }
             (false, true) => body
                 .children(side)
@@ -3388,7 +3420,7 @@ impl ShelluneView {
                 .child(self.batch_run_hosts(page, wide, cx))
                 .children(side),
         };
-        let footer = components::modal_footer_noted(
+        let (note, footer) = self.batch_foot(
             div()
                 .debug_selector(|| "batch.run.note".to_owned())
                 .child(if page.is_update_check() {
@@ -3412,11 +3444,11 @@ impl ShelluneView {
             // In one row of its own: a width rounded down would wrap the last button
             // below the footer.
             div().child(self.batch_run_controls(page, cx).flex_none()),
-            metrics,
         );
+        body = body.children(note);
         self.batch_workspace_card(
             "batch.run",
-            self.batch_pinned(Some(self.batch_run_status(page, cx)), cx),
+            self.batch_pinned(Some(status), cx),
             ModalContent {
                 header,
                 subtitle: None,
@@ -3428,7 +3460,10 @@ impl ShelluneView {
     }
 
     /// The state line, determinate progress bar, quick trust jump, and state explanation.
-    fn batch_run_status(&self, page: &BatchRunPage, cx: &mut Context<Self>) -> Div {
+    ///
+    /// The first part stays above the scroll. In a low window that is one line with the
+    /// bar, and the second part, which scrolls, has the rest.
+    fn batch_run_status(&self, page: &BatchRunPage, cx: &mut Context<Self>) -> (Div, Option<Div>) {
         let ux = copy::ux();
         let metrics = self.metrics();
         let tone = run_state_tone(page.state());
@@ -3471,57 +3506,77 @@ impl ShelluneView {
                 .into_any_element(),
             );
         }
-        let line = self.batch_overview_line(
-            name.map(|name| {
-                div()
-                    .id("batch.run.name")
-                    .debug_selector(|| "batch.run.name".to_owned())
-                    .tooltip(components::tooltip(name.clone()))
-                    .child(name)
-            }),
-            components::status_words(self.batch_run_label(page.state()), tone, metrics),
-            vec![
-                div()
-                    .debug_selector(|| "batch.run.progress".to_owned())
-                    .child(SharedString::from(text)),
-            ],
-            actions,
-        );
-        let mut column = components::card(metrics)
-            .flex_none()
-            .py(metrics.space(spacing::SNUG))
-            .gap(metrics.space(spacing::TIGHT))
-            .debug_selector(|| "batch.run.status".to_owned())
-            .child(line)
-            .child(
-                div()
-                    .w_full()
-                    .debug_selector(|| "batch.run.progress.bar".to_owned())
-                    .child(components::progress_bar(
-                        "batch.run.progress.bar",
-                        components::Progress::Determinate(page.progress_fraction()),
-                        metrics,
-                    )),
-            )
-            .children(self.batch_failure_line("batch.run", page.run(), page.selected()));
+        let name = name.map(|name| {
+            div()
+                .id("batch.run.name")
+                .debug_selector(|| "batch.run.name".to_owned())
+                .tooltip(components::tooltip(name.clone()))
+                .child(name)
+        });
+        let state = components::status_words(self.batch_run_label(page.state()), tone, metrics);
+        let facts = vec![
+            div()
+                .debug_selector(|| "batch.run.progress".to_owned())
+                .child(SharedString::from(text)),
+        ];
+        let bar = div()
+            .w_full()
+            .debug_selector(|| "batch.run.progress.bar".to_owned())
+            .child(components::progress_bar(
+                "batch.run.progress.bar",
+                components::Progress::Determinate(page.progress_fraction()),
+                metrics,
+            ));
+        let failure = self.batch_failure_line("batch.run", page.run(), page.selected());
         // The state's own sentence, where it changes what the user expects: a pause is
         // not a stop, and a cancel is a request until the remote command has ended.
         let explanation = match page.state() {
             RunState::Paused => Some(ux.batch_run_paused),
             RunState::Cancelling => Some(ux.batch_run_cancelling),
             _ => None,
-        };
-        if let Some(explanation) = explanation {
-            column = column.child(
-                div()
-                    .debug_selector(|| "batch.run.explanation".to_owned())
-                    .whitespace_normal()
-                    .text_size(metrics.label_size())
-                    .text_color(tone.text())
-                    .child(explanation),
-            );
         }
-        column
+        .map(|explanation| {
+            div()
+                .debug_selector(|| "batch.run.explanation".to_owned())
+                .whitespace_normal()
+                .text_size(metrics.label_size())
+                .text_color(tone.text())
+                .child(explanation)
+        });
+        let card = components::card(metrics)
+            .flex_none()
+            .py(metrics.space(spacing::SNUG))
+            .gap(metrics.space(spacing::TIGHT));
+        if self.batch_is_low() {
+            let status = div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(metrics.space(spacing::HALF))
+                .debug_selector(|| "batch.run.status".to_owned())
+                .child(self.batch_state_line(state, facts))
+                .child(bar);
+            // Without a name, the words that say why stand beside the commands.
+            let (beside, failure, explanation) = match (&name, failure, explanation) {
+                (None, Some(failure), explanation) => (Some(failure), None, explanation),
+                (None, None, explanation) => (explanation, None, None),
+                (Some(_), failure, explanation) => (None, failure, explanation),
+            };
+            let line = (name.is_some() || beside.is_some() || !actions.is_empty()).then(|| {
+                let beside = beside.map(|words| words.flex_1());
+                self.batch_overview_line(name, beside, Vec::new(), actions)
+            });
+            let details = (line.is_some() || failure.is_some() || explanation.is_some())
+                .then(|| card.children(line).children(failure).children(explanation));
+            return (status, details);
+        }
+        let card = card
+            .debug_selector(|| "batch.run.status".to_owned())
+            .child(self.batch_overview_line(name, Some(state), facts, actions))
+            .child(bar)
+            .children(failure)
+            .children(explanation);
+        (card, None)
     }
 
     /// Pause, resume, cancel, retry and close, in the state the run allows.
@@ -4161,7 +4216,11 @@ impl ShelluneView {
             timeline_scroll: self.batch.ui.run_timeline.for_item((page.run().id(), host)),
             fill,
         });
-        Some(column.child(if fill { card.flex_1().min_h_0() } else { card }))
+        Some(column.child(if fill {
+            card.flex_grow().flex_shrink_0()
+        } else {
+            card
+        }))
     }
 }
 
