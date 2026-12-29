@@ -497,6 +497,9 @@ async fn pausing_holds_new_steps_and_cancelling_waits_for_the_command_to_end(
     });
     cx.run_until_parked();
     assert_eq!(filter(cx), None, "nothing runs, so all hosts are shown");
+    // A cancelled run still says how many hosts failed.
+    let buttons = [".diagnostics", ".close.action"];
+    assert_run_fits(cx, &view, "batch.run", &buttons, false);
 }
 
 #[gpui::test]

@@ -10158,6 +10158,8 @@ ai_strings! {
     host_rule_empty: "No host-specific rules configured.", "尚未配置按主机规则。";
     /// Host rules no saved hosts hint
     host_rule_no_hosts: "Save a host first to attach host-specific rules.", "请先保存主机后再配置按主机规则。";
+    /// A host rule whose host is not in the book: deleted, or the book could not be read
+    host_rule_missing: "Host not found", "找不到这台主机";
     /// Choose host for host rule
     host_rule_pick_host: "Select host", "选择目标主机";
     /// Toast: system rules saved
