@@ -226,6 +226,23 @@ fn choosing_an_example_keeps_a_draft_and_an_ime_candidate_never_submits_it(
         cx.update(|_, app| view.read(app).ai_prompt_text_for_test(app).unwrap())
     };
     assert_eq!(text(cx), expected);
+    // The keyboard reaches the suggestions from the composer, and Enter takes one.
+    cx.update(|window, app| {
+        view.update(app, |view, cx| {
+            view.set_ai_prompt_for_test("", cx);
+            view.focus_ai_prompt_for_test(window, cx);
+        });
+    });
+    redraw(cx);
+    let last = crate::app::copy::ai_for(Locale::English).example_three;
+    for key in ["shift-tab", "shift-tab", "tab"] {
+        press_key(cx, key);
+        redraw(cx);
+    }
+    activate_focused_button(cx);
+    assert_eq!(text(cx), last);
+    cx.update(|_, app| view.update(app, |view, cx| view.set_ai_prompt_for_test(&expected, cx)));
+    cx.run_until_parked();
     let area = cx.update(|window, app| {
         let area = view.read(app).ai_prompt_area_for_test().unwrap();
         area.update(app, |area, cx| {
@@ -338,8 +355,8 @@ fn ai_provider_saved_key_needs_a_fresh_destination_decision_for_every_request(
     assert!(server.recorded_requests().is_empty());
 }
 
-/// The chat and the notes show their text first: both start where every page has its title
-/// and stop at a readable width, a reply carries no name of the assistant and no table
+/// The chat and the notes show their text first: both have their title where every page has
+/// it and stop at a readable width, the chat in one centred column, a reply carries no name of the assistant and no table
 /// size, a model names its provider only where another has the same one, and what a note is
 /// and the rarer formats wait in a menu (R7, R8).
 #[gpui::test]
@@ -430,7 +447,8 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
         click(cx, "nav.ai");
         redraw(cx);
         redraw(cx);
-        let sheet = bounds_of(cx, "ai.fullscreen.sheet").origin;
+        let page = bounds_of(cx, "ai.fullscreen.sheet");
+        let sheet = page.origin;
         let title = bounds_of(
             cx,
             if wide {
@@ -439,18 +457,23 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
                 "ai.thread.trigger.label"
             },
         );
-        for (text, bounds) in [
-            ("title", title),
-            ("reply", bounds_of(cx, "ai.msg.3")),
-            ("composer", bounds_of(cx, "ai.composer")),
-        ] {
+        assert!(
+            (title.left() - sheet.x - place.x).abs() <= px(1.),
+            "{tag}: the chat's title: {title:?}"
+        );
+        // The answer and the composer are one column in the middle of the page, as wide as
+        // is comfortable to read or as the page's margins leave.
+        let reply = bounds_of(cx, "ai.msg.3");
+        let composer = bounds_of(cx, "ai.composer");
+        let width = (px(760.) * zoom.factor()).min(page.size.width - place.x * 2.);
+        for (text, bounds) in [("reply", reply), ("composer", composer)] {
             assert!(
-                (bounds.left() - sheet.x - place.x).abs() <= px(1.),
-                "{tag}: the chat's {text}: {bounds:?}"
+                (bounds.center().x - page.center().x).abs() <= px(1.),
+                "{tag}: the chat's {text} is centred: {bounds:?} in {page:?}"
             );
             assert!(
-                bounds.size.width <= px(761.) * zoom.factor(),
-                "{tag}: {text}"
+                (bounds.size.width - width).abs() <= px(2.),
+                "{tag}: the chat's {text} is {width:?} wide: {bounds:?}"
             );
         }
         assert!(
@@ -497,9 +520,48 @@ fn chat_and_notes_start_at_the_page_title_and_put_the_rest_in_menus(cx: &mut Tes
     }
     press_key(cx, "escape");
 
-    // Four format buttons; the others work from the menu, by the keyboard as well.
+    // The editor has three rows of controls: its tools, what the note is, and Save. Where
+    // there is less room the common formats join the menu and nothing leaves the page (R7).
     click(cx, "notes.detail.edit");
     redraw(cx);
+    for (window, zoom) in [
+        (size(px(720.), px(480.)), Zoom::Comfortable),
+        (size(px(1120.), px(720.)), Zoom::Regular),
+    ] {
+        cx.simulate_resize(window);
+        cx.update(|_, app| view.update(app, |view, cx| view.set_zoom_for_test(zoom, cx)));
+        redraw(cx);
+        redraw(cx);
+        let sheet = bounds_of(cx, "notes.fullscreen.canvas");
+        for part in [
+            "notes.editor.mode",
+            "notes.editor.toolbar",
+            "notes.editor.find",
+            "notes.editor.title",
+            "notes.editor.tags_input",
+            "notes.editor.unsaved",
+            "notes.editor.saved",
+            "notes.editor.save",
+        ] {
+            if let Some(bounds) = cx.debug_bounds(part) {
+                assert_inside_bounds(bounds, sheet, &format!("{window:?}: {part}"));
+            }
+        }
+        let modes = bounds_of(cx, "notes.editor.mode").center().y;
+        for part in ["notes.editor.toolbar", "notes.editor.find"] {
+            assert!(
+                (bounds_of(cx, part).center().y - modes).abs() <= px(1.),
+                "{part}"
+            );
+        }
+    }
+    let title = bounds_of(cx, "notes.editor.title");
+    let meta = bounds_of(cx, "notes.editor.meta");
+    assert!(
+        (title.center().y - meta.center().y).abs() <= px(1.),
+        "{title:?} {meta:?}"
+    );
+    // Four format buttons; the others work from the menu, by the keyboard as well.
     let hidden = [
         "notes.editor.fmt.h2",
         "notes.editor.fmt.code",

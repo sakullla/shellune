@@ -170,6 +170,11 @@ locale_table! {
         /// Tooltip of the mode switch: the mode in force and what each mode does.
         mode_hint: "Mode: {mode}. Assistant can use terminal and file tools; sensitive actions ask for your approval. Pure Chat only talks and calls no tools. Click to switch.",
             "当前模式：{mode}。排障助手可调用终端、文件等工具，敏感操作需你审批；纯聊天只对话，不调用任何工具。点击切换。";
+        /// The two groups of a provider's form (R10).
+        provider_connection_group: "Connection", "连接";
+        provider_models_group: "Models", "模型";
+        /// The heading of an empty conversation (R7).
+        empty_title: "What are you working on?", "今天想解决什么问题？";
         /// The one line of an empty conversation (R6).
         empty_hint: "Ask anything. Terminal text is sent only when you attach it.", "直接提问即可，终端内容只在你附加后才会发送。";
         /// Empty page suggestion: attach the active terminal's recent output and ask.

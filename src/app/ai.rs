@@ -1717,6 +1717,8 @@ pub struct AiPanelState {
     pub(crate) capture_tail: Rc<ChatTail>,
     /// Keyboard focus of the transcript, reached from the composer by Shift+Tab.
     pub transcript_focus: Option<FocusHandle>,
+    /// The keyboard's places on the empty page's suggestions, in the order drawn.
+    pub suggestion_focus: Vec<FocusHandle>,
     /// Last offset observed while deciding whether the reader follows the end.
     pub last_scroll_offset: Pixels,
     /// The conversation whose empty page the transcript last drew. The empty page opens
@@ -1829,6 +1831,7 @@ impl AiPanelState {
             #[cfg(feature = "ui-capture")]
             capture_tail: Rc::default(),
             transcript_focus: None,
+            suggestion_focus: Vec::new(),
             last_scroll_offset: px(0.0),
             empty_page_conversation: None,
             keyboard_reply: None,

@@ -40,8 +40,14 @@ impl ShelluneView {
     }
 
     /// Bold, code block and checklist, and one menu with every other format, the templates
-    /// and the saved commands (R8).
-    pub(super) fn notes_editor_toolbar(&self, editor: &NoteEditor, cx: &mut Context<Self>) -> Div {
+    /// and the saved commands (R8). Without room for the three, `quick` is off and the menu
+    /// holds them too (R7).
+    pub(super) fn notes_editor_toolbar(
+        &self,
+        editor: &NoteEditor,
+        quick: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let strings = copy::notes_for(self.workspace.locale());
         let metrics = self.metrics();
         let ink = theme::swatch(palette::TEXT_SECONDARY);
@@ -68,6 +74,32 @@ impl ShelluneView {
                 this.notes_apply_format(format, window, cx);
             }))
         };
+        let common = [
+            (
+                "notes.editor.fmt.bold",
+                strings.fmt_bold,
+                "**text**",
+                strings.fmt_bold_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::Bold,
+            ),
+            (
+                "notes.editor.fmt.code_block",
+                strings.fmt_code_block,
+                "```",
+                strings.fmt_code_block_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::CodeBlock,
+            ),
+            (
+                "notes.editor.fmt.checklist",
+                strings.fmt_checklist,
+                "- [ ]",
+                strings.fmt_checklist_hint,
+                strings.fmt_group_text,
+                MarkdownFormat::Checklist,
+            ),
+        ];
         let more_fmt_entries = [
             (
                 "notes.editor.fmt.h1",
@@ -194,7 +226,11 @@ impl ShelluneView {
                 }),
         ];
         let mut actions = vec![MenuAction::Templates, MenuAction::Snippets];
-        for (id, label, detail, hint, group, format) in more_fmt_entries {
+        for (id, label, detail, hint, group, format) in common
+            .into_iter()
+            .filter(|_| !quick)
+            .chain(more_fmt_entries)
+        {
             items.push(
                 PickerItem::new(id, label)
                     .detail(detail)
@@ -361,41 +397,44 @@ impl ShelluneView {
             .flex()
             .flex_none()
             .items_center()
-            .w_full()
-            .min_w_0()
             .gap(metrics.space(spacing::HALF))
-            .p(metrics.space(spacing::HAIRLINE))
             .debug_selector(|| "notes.editor.toolbar".to_owned())
-            .child(
-                button(
-                    "notes.editor.fmt.bold",
-                    strings.fmt_bold_hint,
-                    MarkdownFormat::Bold,
-                    cx,
+            .when(quick, |row| {
+                row.child(
+                    button(
+                        "notes.editor.fmt.bold",
+                        strings.fmt_bold_hint,
+                        MarkdownFormat::Bold,
+                        cx,
+                    )
+                    .text_size(metrics.label_size())
+                    .font_weight(FontWeight::BOLD)
+                    .child("B"),
                 )
-                .text_size(metrics.label_size())
-                .font_weight(FontWeight::BOLD)
-                .child("B"),
-            )
-            .child(
-                button(
-                    "notes.editor.fmt.code_block",
-                    strings.fmt_code_block_hint,
-                    MarkdownFormat::CodeBlock,
-                    cx,
+                .child(
+                    button(
+                        "notes.editor.fmt.code_block",
+                        strings.fmt_code_block_hint,
+                        MarkdownFormat::CodeBlock,
+                        cx,
+                    )
+                    .font_family(monospace_family())
+                    .child("</>"),
                 )
-                .font_family(monospace_family())
-                .child("</>"),
-            )
-            .child(
-                button(
-                    "notes.editor.fmt.checklist",
-                    strings.fmt_checklist_hint,
-                    MarkdownFormat::Checklist,
-                    cx,
+                .child(
+                    button(
+                        "notes.editor.fmt.checklist",
+                        strings.fmt_checklist_hint,
+                        MarkdownFormat::Checklist,
+                        cx,
+                    )
+                    .child(icons::icon(
+                        Icon::Check,
+                        metrics.small_icon_size(),
+                        ink,
+                    )),
                 )
-                .child(icons::icon(Icon::Check, metrics.small_icon_size(), ink)),
-            )
+            })
             .child(more)
     }
 }

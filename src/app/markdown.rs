@@ -647,6 +647,9 @@ pub struct MarkdownOptions {
     /// Whether code blocks offer only Copy: a reply still being written can be copied,
     /// but its Insert and Run wait for the finished text (R4).
     pub copy_only_code: bool,
+    /// Whether the document itself lies on a sheet of the card's colour. Its code and tables
+    /// are then flat wells, not cards (R7).
+    pub on_sheet: bool,
 }
 
 impl MarkdownOptions {
@@ -668,7 +671,15 @@ impl MarkdownOptions {
             find_scroll: None,
             labeled_code: None,
             copy_only_code: false,
+            on_sheet: false,
         }
+    }
+
+    /// The same document drawn on a sheet of the card's colour (R7).
+    #[must_use]
+    pub fn on_sheet(mut self, on_sheet: bool) -> Self {
+        self.on_sheet = on_sheet;
+        self
     }
 
     /// The same document whose code blocks offer only Copy (R4).
@@ -1034,18 +1045,10 @@ fn image_card(
     let safe = is_safe_url(url);
     let card_selector = SharedString::from(format!("{block_id}.image"));
     let alt_trimmed = alt.trim();
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
+    let mut card = block_card(options, metrics)
         .gap(metrics.scale(spacing::HAIRLINE))
-        .px(metrics.scale(spacing::TIGHT))
-        .py(metrics.scale(spacing::NARROW))
-        .rounded(px(radius::MEDIUM))
-        .border_1()
-        .border_color(theme::swatch(palette::BORDER))
-        .bg(theme::swatch(palette::SURFACE))
+        .px(metrics.scale(spacing::SNUG))
+        .py(metrics.scale(spacing::TIGHT))
         .debug_selector(move || card_selector.to_string())
         .child(
             div()
@@ -1421,11 +1424,6 @@ fn table_block(
                         .in_scroll_area(&handle),
                 );
             cell.style().flex_grow = Some(width.growth(metrics));
-            if col > 0 {
-                cell = cell
-                    .border_l_1()
-                    .border_color(theme::swatch(palette::BORDER_SUBTLE));
-            }
             cell_align(col, cell)
         };
 
@@ -1434,10 +1432,9 @@ fn table_block(
         .flex_row()
         .w_full()
         .min_w_0()
-        .bg(theme::swatch(palette::SURFACE_HOVER))
         .font_weight(FontWeight::SEMIBOLD)
         .text_size(metrics.text_scale(TABLE_FONT_SIZE))
-        .text_color(theme::swatch(palette::TEXT_PRIMARY));
+        .text_color(theme::swatch(palette::TEXT_SECONDARY));
     for col in 0..col_count {
         let inlines = headers.get(col).map(Vec::as_slice).unwrap_or(&[]);
         let cell_id = SharedString::from(format!("{block_id}.th.{col}"));
@@ -1462,6 +1459,7 @@ fn table_block(
             .min_w_0()
             .border_t_1()
             .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .rounded(metrics.radius_small())
             .hover(|row| row.bg(theme::swatch(palette::SURFACE_HOVER)))
             .text_size(metrics.text_scale(TABLE_FONT_SIZE))
             .text_color(theme::swatch(palette::TEXT_PRIMARY));
@@ -1509,13 +1507,10 @@ fn table_block(
         table_inner.children(body)
     };
 
-    let frame = div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(radius::MEDIUM))
-        .border_1()
-        .border_color(theme::swatch(palette::BORDER))
-        .bg(theme::swatch(palette::SURFACE))
+    // The rows keep clear of the corners, so the fill under the pointer never shows square
+    // ones over them.
+    let frame = block_card(options, metrics)
+        .p(metrics.space(spacing::HAIRLINE))
         .overflow_hidden();
 
     let scroll_selector = scroll_id.to_string();
@@ -2346,6 +2341,24 @@ fn word_bounds_at(text: &str, index: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// The frame of a code block, a table or an image: the window's card on a page or a panel,
+/// and a flat well where the document itself is a sheet, so no card stands on another.
+fn block_card(options: &MarkdownOptions, metrics: Metrics) -> Div {
+    let card = if options.on_sheet {
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .rounded(metrics.radius_large())
+            .border_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .bg(theme::swatch(palette::SURFACE_SUNKEN))
+    } else {
+        components::card(metrics).gap(Pixels::ZERO).p(Pixels::ZERO)
+    };
+    card.flex_none().w_full()
+}
+
 /// A fenced code block where it stands in the text: its language, its buttons and the
 /// syntax-highlighted code in the terminal's face with dual-axis scrolling.
 fn code_card(
@@ -2401,15 +2414,7 @@ fn code_card(
     let scroll_handle = scroll_handle_for(&code_id);
     let hbar_id = SharedString::from(format!("{body_prefix}.code.body.{index}.hbar"));
     let vbar_id = SharedString::from(format!("{body_prefix}.code.body.{index}.vbar"));
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_w_0()
-        .rounded(px(radius::MEDIUM))
-        .border_1()
-        .border_color(theme::swatch(palette::BORDER))
-        .bg(theme::swatch(palette::CANVAS))
+    block_card(options, metrics)
         .overflow_hidden()
         .debug_selector(move || format!("{prefix}.code_block.{index}"))
         .child(
@@ -2437,8 +2442,8 @@ fn code_card(
                         .max_h(metrics.scale(CODE_MAX_HEIGHT))
                         .overflow_scroll()
                         .whitespace_nowrap()
-                        .px(metrics.scale(spacing::TIGHT))
-                        .py(metrics.scale(spacing::NARROW))
+                        .px(metrics.scale(spacing::SNUG))
+                        .py(metrics.scale(spacing::TIGHT))
                         .font_family(monospace_family())
                         .text_size(metrics.caption_size())
                         .text_color(theme::swatch(palette::TEXT_PRIMARY))
@@ -2486,10 +2491,10 @@ fn code_header_frame(
         .min_w_0()
         .h(metrics.compact_control_height())
         .gap(metrics.scale(spacing::HALF))
-        .pl(metrics.scale(spacing::TIGHT))
+        .pl(metrics.scale(spacing::SNUG))
         .pr(metrics.scale(spacing::HALF))
         .border_b_1()
-        .border_color(theme::swatch(palette::BORDER))
+        .border_color(theme::swatch(palette::BORDER_SUBTLE))
         .child(
             div()
                 .flex_1()

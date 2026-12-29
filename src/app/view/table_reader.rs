@@ -243,7 +243,7 @@ impl ShelluneView {
             cx,
             Self::close_table_reader,
         );
-        let mut options = self.markdown_options("table.reader", cx);
+        let mut options = self.markdown_options("table.reader", cx).on_sheet(true);
         options.expanded_table = Some(markdown::ExpandedTable {
             columns: reader.columns.clone(),
             horizontal: reader.horizontal.clone(),

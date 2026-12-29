@@ -386,8 +386,8 @@ impl ShelluneView {
                             .font_family(crate::app::terminal::monospace_family())
                             .text_size(metrics.label_size())
                             .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .bg(theme::swatch(palette::CANVAS))
-                            .p(metrics.scale(spacing::HALF))
+                            .bg(theme::swatch(palette::SURFACE_SUNKEN))
+                            .p(metrics.scale(spacing::TIGHT))
                             .rounded(px(radius::SMALL))
                             .debug_selector(|| "ai.approval.payload".to_owned()),
                     );
@@ -480,19 +480,14 @@ impl ShelluneView {
                     view.ai_approve_pending_tool(&conv_approve, id, ApprovalScope::Once, cx)
                 })),
             );
-        div()
-            .flex()
-            .flex_col()
+        components::card(metrics)
             .flex_shrink()
             .min_h_0()
             .w_full()
-            .min_w_0()
             .gap(metrics.scale(spacing::HALF))
             .p(metrics.scale(spacing::SNUG))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
+            // The colour of the edge says a decision waits, and a red one that it is risky.
             .border_color(theme::faded(theme::swatch(accent), 0.45))
-            .bg(theme::swatch(palette::RAISED))
             .overflow_hidden()
             .tab_group()
             .track_focus(&pending.review_focus)

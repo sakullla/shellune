@@ -592,12 +592,15 @@ impl ShelluneView {
                 )
                 .child(control)
         };
-        let mut fields = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::SNUG));
+        let column = || {
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(metrics.space(spacing::SNUG))
+        };
+        let mut fields = column();
         if editor.id.is_none() || expanded {
             fields = fields.child(labelled(
                 strings.field_preset,
@@ -632,13 +635,13 @@ impl ShelluneView {
             fields = fields.child(self.provider_check(editor, ProviderCheck::Reuse, cx));
         }
 
+        let mut models = column().child(field(strings.field_model, 2).child(model_row));
+        models = models.children(ai_inline_problem(
+            "settings.ai.editor.model.problem",
+            editor.model_problem.as_deref(),
+            metrics,
+        ));
         fields = fields
-            .child(field(strings.field_model, 2).child(model_row))
-            .children(ai_inline_problem(
-                "settings.ai.editor.model.problem",
-                editor.model_problem.as_deref(),
-                metrics,
-            ))
             .child(field(strings.field_api_key, 3).child(api_key_control))
             .child(
                 div()
@@ -671,22 +674,13 @@ impl ShelluneView {
             fields = fields.child(self.provider_check(editor, ProviderCheck::Clear, cx));
         }
 
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .gap(metrics.space(spacing::SNUG))
-            .capture_key_down(cx.listener(Self::ai_provider_key))
-            .debug_selector(|| "settings.ai.editor".to_owned())
-            .child(fields)
+        let models = models
             .children(fetch_status)
             .children(model_catalog)
             .child(field(strings.field_models_extra, 5).child(extra_models_section));
         // The generation options stay folded behind one disclosure: few providers
         // need them.
-        form = form.child(
+        let mut options = column().child(
             components::disclosure(
                 expanded,
                 if zh {
@@ -746,9 +740,24 @@ impl ShelluneView {
                         )
                         .child(div().flex().child(effort_row)),
                 );
-            form = form.child(advanced);
+            options = options.child(advanced);
         }
-        form
+        let ux = copy::ai_ux::ai_ux_for(self.workspace.locale());
+        column()
+            .flex_none()
+            .gap(metrics.space(spacing::LOOSE))
+            .capture_key_down(cx.listener(Self::ai_provider_key))
+            .debug_selector(|| "settings.ai.editor".to_owned())
+            .child(self.ai_settings_group(
+                "ai-provider-connection",
+                ux.provider_connection_group,
+                vec![fields],
+            ))
+            .child(self.ai_settings_group(
+                "ai-provider-models",
+                ux.provider_models_group,
+                vec![models, options],
+            ))
     }
 
     pub(in crate::app::view) fn ai_provider_footer(
@@ -967,10 +976,11 @@ impl ShelluneView {
                         )
                     }),
             )
+            // The two answers stay on one line: wrapped, Save fell below a short window.
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .flex_none()
                     .items_center()
                     .gap(metrics.scale(spacing::TIGHT))
                     .child(
@@ -1170,12 +1180,12 @@ impl ShelluneView {
             if self.key_transfer_source(editor, cx).is_some() {
                 order.push(&editor.reuse_focus);
             }
-            order.push(editor.model.read(cx).focus_handle());
-            order.push(&editor.fetch_focus);
             order.push(editor.api_key.read(cx).focus_handle());
             if self.saved_key_source(editor, cx).is_some() {
                 order.push(&editor.clear_focus);
             }
+            order.push(editor.model.read(cx).focus_handle());
+            order.push(&editor.fetch_focus);
             if editor.model_choices(cx).total > 0 {
                 order.push(&editor.catalog_focus);
                 if editor.model_dropdown_open {

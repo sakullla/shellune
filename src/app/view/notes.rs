@@ -133,6 +133,18 @@ const MAX_TAG_SUGGESTIONS: usize = 6;
 /// Docked editors offer separate Edit and Preview views when the split cannot fit.
 const NOTE_EDITOR_SPLIT_MIN_WIDTH: f32 = 700.0;
 
+/// The room the editor's title and its scope and tags ask for, before zoom: they share one
+/// row where both fit, and the tags go under the title where they do not (R7).
+const EDITOR_TITLE_WIDTH: f32 = 180.0;
+const EDITOR_META_WIDTH: f32 = 320.0;
+
+/// The narrowest editor whose one row of tools holds the common formats beside the modes
+/// and the search, before zoom; a narrower one keeps every format in the menu (R7).
+const EDITOR_QUICK_FORMATS_MIN_WIDTH: f32 = 320.0;
+
+/// The same for the head of the side panel, which also holds the panel's own buttons.
+const EDITOR_SIDE_QUICK_FORMATS_MIN_WIDTH: f32 = 380.0;
+
 /// Minimum width of the inline tag input inside the compact metadata band, before zoom.
 const TAG_INPUT_MIN_WIDTH: f32 = 96.0;
 
@@ -188,7 +200,7 @@ pub(super) const AI_MODAL_WIDTH: f32 = 580.0;
 /// Surface framing options for [`ShelluneView::notes_editor_view`].
 #[derive(Clone, Copy, Debug, Default)]
 struct NotesEditorSurface {
-    /// Frameless full-screen editorial canvas inside the workspace inset sheet.
+    /// The full page's editor, straight on the document's sheet.
     frameless_workspace: bool,
     /// Show the dock-back-to-side-panel button on the editor header (only when a terminal is open).
     show_dock: bool,
@@ -4788,19 +4800,24 @@ impl ShelluneView {
         ) >= metrics.scale(NOTES_LIST_WIDTH + detail)
     }
 
+    /// The width of the full page's document beside the list, inside its margins.
+    fn notes_document_width(&self) -> Pixels {
+        let metrics = self.metrics();
+        let sheet = self.page_sheet_width(self.workbench_left_inline_width());
+        let list = if self.notes.notes().is_empty() {
+            px(0.)
+        } else {
+            metrics.scale(NOTES_LIST_WIDTH)
+        };
+        sheet - list - metrics.scale(2.0 * components::PAGE_MARGIN)
+    }
+
     fn notes_editor_split_available(&self, window: &Window) -> bool {
         let metrics = self.metrics();
         let width = window.viewport_size().width;
         if self.workspace.destination() == Destination::Notes && self.tool.is_none() {
-            let sheet_width = self.page_sheet_width(self.workbench_left_inline_width());
-            let list_width = if self.notes.notes().is_empty() {
-                px(0.)
-            } else {
-                metrics.scale(NOTES_LIST_WIDTH)
-            };
-            return sheet_width - list_width
-                >= metrics
-                    .scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH + 2.0 * components::PAGE_MARGIN);
+            return self.notes_document_width()
+                >= metrics.scale(NOTE_WORKSPACE_EDITOR_SPLIT_MIN_WIDTH);
         }
         let margin = metrics.scale(spacing::LOOSE).min(px(spacing::BASE));
         let dialog = metrics.scale(NOTES_MODAL_WIDTH).min(width - margin * 2.0);
@@ -4889,7 +4906,7 @@ impl ShelluneView {
             == crate::app::workbench::WorkbenchLeftMode::Expanded;
         let can_dock = self.can_dock_to_side_panel();
 
-        // Read/write error banners span cleanly at the top of the inset sheet.
+        // Read/write error banners span cleanly at the top of the page.
         let mut banners = div()
             .flex()
             .flex_col()
@@ -4929,6 +4946,7 @@ impl ShelluneView {
                 .debug_selector(|| "notes.workspace.three_pane".to_owned())
                 .child(self.notes_workspace_list_pane(&visible, filters_beside, cx));
         }
+        // The document is a sheet beside the list, which stays on the page's ground (R7).
         let canvas = div()
             .flex()
             .flex_col()
@@ -4936,6 +4954,9 @@ impl ShelluneView {
             .min_w_0()
             .h_full()
             .min_h_0()
+            .when(editing.is_some() || selected.is_some(), |sheet| {
+                sheet.bg(theme::swatch(palette::CARD))
+            })
             .debug_selector(|| "notes.fullscreen.canvas".to_owned());
         if let Some(editor) = editing {
             workspace_body = workspace_body.child(
@@ -5743,8 +5764,19 @@ impl ShelluneView {
         let strings = copy::notes_for(self.workspace.locale());
         let (leading, actions) = if let Some(editor) = self.notes_panel.editor.as_ref() {
             (
-                self.notes_editor_modes(editor.shown_mode(false), false, cx)
-                    .flex_1(),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(metrics.space(spacing::HALF))
+                    .child(self.notes_editor_modes(editor.shown_mode(false), false, cx))
+                    .when(editor.shown_mode(false) != NoteEditorMode::Preview, |row| {
+                        let quick = self
+                            .right_dock_tool_width(crate::app::workbench::DockTool::Notes)
+                            >= metrics.scale(EDITOR_SIDE_QUICK_FORMATS_MIN_WIDTH);
+                        row.child(self.notes_editor_toolbar(editor, quick, cx))
+                    }),
                 div().flex_none().child(self.notes_editor_find_button(cx)),
             )
         } else if let Some(note) = self.notes_side_note() {
@@ -7873,7 +7905,8 @@ impl ShelluneView {
         // writable), and `{{var}}` code blocks routed through parameter fill (R3, R5, R6).
         if !blocks_for_detail.is_empty() {
             let options = self.notes_markdown_find(
-                self.notes_reader_markdown_options(id, cx),
+                self.notes_reader_markdown_options(id, cx)
+                    .on_sheet(workspace),
                 &self.notes_panel.detail_scroll,
                 total_matches,
             );
@@ -8392,7 +8425,8 @@ impl ShelluneView {
         let title_cell = div()
             .flex()
             .flex_col()
-            .flex_none()
+            .flex_1()
+            .flex_basis(metrics.scale(EDITOR_TITLE_WIDTH))
             .debug_selector(|| "notes.editor.title".to_owned())
             .min_w_0()
             .gap(metrics.scale(spacing::HALF))
@@ -8519,8 +8553,8 @@ impl ShelluneView {
         let mut meta_cell = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .w_full()
+            .flex_1()
+            .flex_basis(metrics.scale(EDITOR_META_WIDTH))
             .min_w_0()
             .gap(metrics.scale(spacing::HAIRLINE))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -8596,10 +8630,14 @@ impl ShelluneView {
                 .w_full()
                 .min_w_0()
                 .debug_selector(|| "notes.editor.header".to_owned())
-                .child(
-                    self.notes_editor_modes(effective_mode, split_available, cx)
-                        .flex_1(),
-                )
+                .child(self.notes_editor_modes(effective_mode, split_available, cx))
+                .when(effective_mode != NoteEditorMode::Preview, |bar| {
+                    let quick = !frameless_workspace
+                        || self.notes_document_width()
+                            >= metrics.scale(EDITOR_QUICK_FORMATS_MIN_WIDTH);
+                    bar.child(self.notes_editor_toolbar(editor, quick, cx))
+                })
+                .child(div().flex_1())
                 .child(self.notes_editor_find_button(cx))
                 .when(frameless_workspace && show_dock, |bar| {
                     bar.child(self.notes_fullscreen_dock_button(cx))
@@ -8641,12 +8679,13 @@ impl ShelluneView {
             .track_scroll(&editor.fields_scroll)
             .relative()
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_start()
             .flex_shrink()
             .min_h_0()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
+            .gap(metrics.space(spacing::TIGHT))
             .overflow_y_scroll()
             .child(title_cell)
             .child(meta_cell)
@@ -8655,9 +8694,6 @@ impl ShelluneView {
                 "notes.editor.fields.scrollbar",
                 editor.fields_scroll.clone(),
             ));
-
-        let toolbar = (effective_mode != NoteEditorMode::Preview)
-            .then(|| self.notes_editor_toolbar(editor, cx));
 
         let preview_doc = (effective_mode != NoteEditorMode::Edit)
             .then(|| parse_markdown_cached(editor.body.read(cx).text()));
@@ -8699,8 +8735,7 @@ impl ShelluneView {
                         this.notes_scroll_key(&editor.preview_scroll, &event.keystroke.key, cx);
                     }
                 }))
-                .p(metrics.space(spacing::SNUG))
-                .bg(theme::swatch(palette::CANVAS));
+                .p(metrics.space(spacing::SNUG));
             if preview_blocks.is_empty() {
                 pane = pane.child(
                     div()
@@ -8714,6 +8749,7 @@ impl ShelluneView {
                 );
             } else {
                 let options = MarkdownOptions::new("notes.preview", locale)
+                    .on_sheet(true)
                     .with_table_actions(Self::table_handler(cx))
                     .with_copied_key(self.active_copied_feedback())
                     .with_selection(self.markdown_selection.clone());
@@ -8811,7 +8847,8 @@ impl ShelluneView {
                 .size_0()
             });
 
-        // Unified editor card (frameless in full-screen document canvas, bordered in modal/side panel).
+        // On the full page the text lies straight on the document's sheet; in the dialog and
+        // the side panel it is a card of its own.
         let body_invalid = editor.body_problem.is_some();
         let show_starter_templates = frameless_workspace
             && !self.notes_panel.find_open
@@ -8828,9 +8865,8 @@ impl ShelluneView {
                 .gap(metrics.scale(spacing::HAIRLINE))
                 .px(metrics.scale(spacing::TIGHT))
                 .py(metrics.scale(spacing::HAIRLINE))
-                .bg(theme::swatch(palette::RAISED))
                 .border_b_1()
-                .border_color(theme::faded(theme::swatch(palette::BORDER), 0.7))
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 .debug_selector(|| "notes.editor.templates".to_owned())
                 .child(
                     div()
@@ -8891,7 +8927,7 @@ impl ShelluneView {
             self.notes_find_bar(editor_count, cx)
                 .px(metrics.space(spacing::HALF))
                 .border_b_1()
-                .border_color(theme::swatch(palette::BORDER))
+                .border_color(theme::swatch(palette::BORDER_SUBTLE))
         });
 
         let body_card = div()
@@ -8905,21 +8941,19 @@ impl ShelluneView {
             .map(|card| {
                 if frameless_workspace && !body_invalid {
                     card.border_t_1()
-                        .border_color(theme::swatch(palette::BORDER))
-                        .bg(theme::swatch(palette::CANVAS))
+                        .border_color(theme::swatch(palette::BORDER_SUBTLE))
                 } else {
-                    card.rounded(px(radius::MEDIUM))
+                    card.rounded(metrics.radius_large())
                         .border_1()
                         .border_color(theme::swatch(if body_invalid {
                             palette::DANGER
                         } else {
-                            palette::BORDER_STRONG
+                            palette::BORDER
                         }))
-                        .bg(theme::swatch(palette::CANVAS))
+                        .bg(theme::swatch(palette::CARD))
                 }
             })
             .overflow_hidden()
-            .children(toolbar)
             .children(editor_find_bar)
             .children(starter_bar)
             .child(body_content)
@@ -8951,7 +8985,7 @@ impl ShelluneView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .gap(metrics.space(spacing::NARROW))
+            .gap(metrics.space(spacing::TIGHT))
             .debug_selector(|| "notes.editor".to_owned())
             .map(|column| match height {
                 Some(height) => column.flex_none().h(height),

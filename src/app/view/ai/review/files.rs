@@ -266,19 +266,13 @@ impl ShelluneView {
         let files = self.review_file_list(batch, &key, &labels, cx);
         let body = self.review_file_preview(batch, cx);
         let actions = self.review_file_actions(batch, &key, high, cx);
-        div()
-            .flex()
-            .flex_col()
+        components::card(metrics)
             .flex_shrink()
             .min_h_0()
             .w_full()
-            .min_w_0()
             .gap(metrics.space(spacing::HALF))
-            .p(metrics.space(spacing::TIGHT))
-            .rounded(px(radius::MEDIUM))
-            .border_1()
+            .p(metrics.space(spacing::SNUG))
             .border_color(theme::faded(accent, 0.45))
-            .bg(theme::swatch(palette::RAISED))
             .overflow_hidden()
             .tab_group()
             .track_focus(&batch.review_focus)
@@ -361,11 +355,8 @@ impl ShelluneView {
                     .w_full()
                     .min_w_0()
                     .pr(metrics.space(spacing::HALF))
-                    .bg(theme::swatch(if selected {
-                        palette::ACCENT_TINT
-                    } else {
-                        palette::RAISED
-                    }))
+                    .rounded(metrics.radius_small())
+                    .when(selected, |row| row.bg(theme::swatch(palette::ACCENT_TINT)))
                     .when(!selected, |row| {
                         row.hover(|s| s.bg(theme::swatch(palette::SURFACE_HOVER)))
                     })
@@ -575,7 +566,9 @@ impl ShelluneView {
                 line(text)
                     .font_family(crate::app::terminal::monospace_family())
                     .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    .bg(theme::swatch(palette::CANVAS))
+                    .bg(theme::swatch(palette::SURFACE_SUNKEN))
+                    .p(metrics.scale(spacing::TIGHT))
+                    .rounded(metrics.radius_small())
                     .debug_selector(|| "ai.diff_review.payload".to_owned()),
             );
         }
