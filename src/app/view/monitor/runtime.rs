@@ -39,78 +39,75 @@ impl ShelluneView {
         let mut root = table::page("monitor.services", metrics);
 
         let service_priv = state.map(|s| s.service_privilege).unwrap_or_default();
-        let narrow = self.monitor_surface_width(metrics) < metrics.scale(MONITOR_NARROW_WIDTH);
-        if let Some(field) = self.monitor_services_filter_field.as_ref() {
-            let mut top_row = table::margin(metrics)
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(metrics.space(spacing::HAIRLINE))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(metrics.scale(MONITOR_FILTER_MIN_WIDTH))
-                        .debug_selector(|| "monitor.services.filter".to_owned())
-                        .child(field.clone()),
+        let width = self.monitor_surface_width(metrics);
+        let narrow = width < metrics.scale(MONITOR_NARROW_WIDTH);
+        let search = self.monitor_services_filter_field.as_ref().map(|field| {
+            div()
+                .debug_selector(|| "monitor.services.filter".to_owned())
+                .child(field.clone())
+                .into_any_element()
+        });
+        // Local sessions always use the current user.
+        let privileges = (!local).then(|| {
+            let user_label = if narrow {
+                ux.privilege_user_short
+            } else {
+                ux.privilege_user
+            };
+            let sudo_label = if narrow {
+                PRIVILEGE_SUDO_SHORT
+            } else {
+                ux.privilege_sudo
+            };
+            let mut choices = monitor_choices(metrics)
+                .id("monitor.services.priv.group")
+                .debug_selector(|| "monitor.services.priv.group".to_owned())
+                .tooltip(components::tooltip(ux.privilege_hint));
+            for (privilege, label, tag) in [
+                (ServicePrivilege::CurrentUser, user_label, "user"),
+                (ServicePrivilege::Sudo, sudo_label, "sudo"),
+            ] {
+                let chip = monitor_choice(
+                    format!("monitor.services.priv.{tag}"),
+                    label,
+                    service_priv == privilege,
+                    metrics,
+                )
+                .when(narrow, |chip| chip.px(metrics.space(spacing::HAIRLINE)));
+                let busy = state.is_some_and(|st| st.service_action_busy);
+                choices = choices.child(
+                    chip.when(busy, |chip| chip.opacity(0.45).cursor_default())
+                        .when(!busy, |chip| {
+                            self.monitor_stop(chip)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                                    if st.service_privilege != privilege && !st.service_action_busy
+                                    {
+                                        st.service_privilege = privilege;
+                                        st.pending_confirm = None;
+                                        st.service_notice = None;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
                 );
-            if !local {
-                let user_label = if narrow {
-                    ux.privilege_user_short
-                } else {
-                    ux.privilege_user
-                };
-                let sudo_label = if narrow {
-                    PRIVILEGE_SUDO_SHORT
-                } else {
-                    ux.privilege_sudo
-                };
-                let mut choices = monitor_choices(metrics)
-                    .id("monitor.services.priv.group")
-                    .debug_selector(|| "monitor.services.priv.group".to_owned())
-                    .tooltip(components::tooltip(ux.privilege_hint));
-                for (privilege, label, tag) in [
-                    (ServicePrivilege::CurrentUser, user_label, "user"),
-                    (ServicePrivilege::Sudo, sudo_label, "sudo"),
-                ] {
-                    let chip = monitor_choice(
-                        format!("monitor.services.priv.{tag}"),
-                        label,
-                        service_priv == privilege,
-                        metrics,
-                    )
-                    .when(narrow, |chip| chip.px(metrics.space(spacing::HAIRLINE)));
-                    let busy = state.is_some_and(|st| st.service_action_busy);
-                    choices = choices.child(
-                        chip.when(busy, |chip| chip.opacity(0.45).cursor_default())
-                            .when(!busy, |chip| {
-                                self.monitor_stop(chip).on_click(cx.listener(
-                                    move |view, _, _, cx| {
-                                        let st =
-                                            view.monitor.ensure(session_id, &view.monitor_prefs);
-                                        if st.service_privilege != privilege
-                                            && !st.service_action_busy
-                                        {
-                                            st.service_privilege = privilege;
-                                            st.pending_confirm = None;
-                                            st.service_notice = None;
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                            }),
-                    );
-                }
-                top_row = top_row.child(choices);
             }
-            root = root.child(top_row);
-        }
-
-        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
-            root = root.child(table::margin(metrics).child(problem));
-        }
+            choices.into_any_element()
+        });
+        let problem = self
+            .monitor_problem(session_id, kind, connected, metrics, cx)
+            .map(|problem| table::margin(metrics).child(problem));
 
         let Some(st) = state else {
-            return root.child(table::margin(metrics).child(monitor_placeholders(4, metrics)));
+            return root
+                .child(table::toolbar(
+                    search,
+                    privileges.into_iter().collect(),
+                    width,
+                    metrics,
+                ))
+                .children(problem)
+                .child(table::margin(metrics).child(monitor_placeholders(4, metrics)));
         };
 
         let wide = self.monitor_two_columns(metrics);
@@ -144,9 +141,26 @@ impl ShelluneView {
             filter_chips = filter_chips.child(chip);
         }
 
+        let manager = st.services.data().map(|overview| {
+            div()
+                .flex_none()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::TEXT_MUTED))
+                .debug_selector(|| "monitor.services.summary".to_owned())
+                .child(overview.manager.label())
+                .into_any_element()
+        });
+        let choices = manager
+            .into_iter()
+            .chain([filter_chips.into_any_element()])
+            .chain(privileges)
+            .collect();
+        root = root
+            .child(table::toolbar(search, choices, width, metrics))
+            .children(problem);
+
         let overview = match &st.services {
             MonitorModuleStatus::NotProbed => {
-                root = root.child(table::margin(metrics).flex().child(filter_chips));
                 if connected && st.last_error.is_none() {
                     return root
                         .child(table::margin(metrics).child(monitor_waiting(st, 4, ux, metrics)));
@@ -154,7 +168,6 @@ impl ShelluneView {
                 return root;
             }
             MonitorModuleStatus::Unavailable { reason } => {
-                root = root.child(table::margin(metrics).flex().child(filter_chips));
                 return root.child(table::margin(metrics).child(
                     self.monitor_module_degraded_card(
                         "monitor.services.unavailable",
@@ -167,7 +180,6 @@ impl ShelluneView {
                 ));
             }
             MonitorModuleStatus::Error { detail } => {
-                root = root.child(table::margin(metrics).flex().child(filter_chips));
                 return root.child(table::margin(metrics).child(
                     self.monitor_module_degraded_card(
                         "monitor.services.error",
@@ -183,24 +195,6 @@ impl ShelluneView {
         };
 
         let manager = overview.manager;
-        root = root.child(
-            table::margin(metrics)
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(metrics.space(spacing::HAIRLINE))
-                .child(filter_chips)
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_MUTED))
-                        .debug_selector(|| "monitor.services.summary".to_owned())
-                        .child(manager.label()),
-                ),
-        );
-
         if let Some((tone, msg)) = st.service_notice.as_ref() {
             root = root.child(
                 table::margin(metrics)
@@ -228,19 +222,17 @@ impl ShelluneView {
                     )),
             );
         }
-        let mut list = div()
-            .id("monitor.services.list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(st.services_scroll.handle(fullscreen))
-            .debug_selector(|| "monitor.services.list".to_owned());
+        let mut list = table::rows(
+            "monitor.services.list",
+            st.services_scroll.handle(fullscreen),
+        );
 
         if services.is_empty() {
-            list = list.child(monitor_empty_row(wb.monitor_services_empty, metrics));
+            list = list.child(monitor_empty_table(
+                wb.monitor_services_empty,
+                None,
+                metrics,
+            ));
         } else {
             for (idx, svc) in services.into_iter().take(MAX_PROCESS_ROWS).enumerate() {
                 list = list.child(self.monitor_service_row(
@@ -267,8 +259,8 @@ impl ShelluneView {
             .when(wide, |row| {
                 row.child(table::cell(None, metrics).child(ux.service_description))
             })
-            .child(table::cell(Some(table::COL_WORD_WIDTH), metrics).child(ux.process_state));
-        root.child(table::frame(metrics).child(heading).child(list))
+            .child(table::state_cell(metrics).child(ux.process_state));
+        root.child(table::frame(metrics).child(table::card(metrics).child(heading).child(list)))
     }
 
     /// One service. Restarting (or starting) it and its log are at hand while the row is
@@ -292,10 +284,10 @@ impl ShelluneView {
         } = surface;
         let ux = monitor_ux_for(self.workspace.locale());
         let wb = workbench_ux_for(self.workspace.locale());
-        let lifecycle = |action: ServiceAction, cx: &mut Context<Self>| {
+        let lifecycle = |action: ServiceAction, variant: Variant, cx: &mut Context<Self>| {
             let unit = svc.name.clone();
             let sel = format!("monitor.service.{}.{idx}", action.id());
-            components::compact_button(service_action_label(action, ux), Variant::Ghost, metrics)
+            components::compact_button(service_action_label(action, ux), variant, metrics)
                 .px(metrics.space(spacing::TIGHT))
                 .id(SharedString::from(sel.clone()))
                 .debug_selector(move || sel.clone())
@@ -314,10 +306,10 @@ impl ShelluneView {
                 })
                 .into_any_element()
         };
-        let logs = |cx: &mut Context<Self>| {
+        let logs = |variant: Variant, cx: &mut Context<Self>| {
             (manager == ServiceManagerKind::Systemd).then(|| {
                 let unit = svc.name.clone();
-                components::compact_button(ux.action_logs, Variant::Ghost, metrics)
+                components::compact_button(ux.action_logs, variant, metrics)
                     .px(metrics.space(spacing::TIGHT))
                     .id(SharedString::from(format!("monitor.service.logs.{idx}")))
                     .tooltip(components::tooltip(wb.monitor_services_view_logs))
@@ -364,7 +356,7 @@ impl ShelluneView {
                     .tooltip(components::tooltip(svc.name.clone())),
             )
             .when(wide, |row| {
-                row.child(table::cell(None, metrics).child(svc.description.clone()))
+                row.child(table::text(&svc.description, None, metrics))
             })
             .child(table::state(label, tone, metrics))
             .when(!selected, |row| {
@@ -373,29 +365,34 @@ impl ShelluneView {
                 } else {
                     ServiceAction::Start
                 };
-                let first = first.supported_by(manager).then(|| lifecycle(first, cx));
+                let first = first
+                    .supported_by(manager)
+                    .then(|| lifecycle(first, Variant::Ghost, cx));
                 row.child(table::quick(
                     format!("monitor.service.quick.{idx}"),
-                    self.monitor_floor(),
-                    first.into_iter().chain(logs(cx)),
+                    first.into_iter().chain(logs(Variant::Ghost, cx)),
                     metrics,
                 ))
             });
         if !selected {
-            return table::slot(row, None);
+            return table::slot(row, None, metrics);
         }
 
-        let mut commands = table::commands(metrics)
-            .debug_selector(move || format!("monitor.service.actions.{idx}"));
+        let (mut ordinary, mut dangerous) = (Vec::new(), Vec::new());
         for &action in service_actions(svc.state) {
-            if action.supported_by(manager) {
-                commands = commands.child(lifecycle(action, cx));
+            if !action.supported_by(manager) {
+                continue;
+            }
+            if action == ServiceAction::Stop {
+                dangerous.push(lifecycle(action, Variant::Danger, cx));
+            } else {
+                ordinary.push(lifecycle(action, Variant::Soft, cx));
             }
         }
-        commands = commands.children(logs(cx));
+        ordinary.extend(logs(Variant::Soft, cx));
         if self.ai_enabled {
             let svc_for_ai = svc.clone();
-            commands = commands.child(
+            ordinary.push(
                 self.monitor_ask_ai_button(
                     format!("monitor.service.ask_ai.{idx}"),
                     wb.monitor_ask_ai_service,
@@ -403,9 +400,12 @@ impl ShelluneView {
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.monitor_ask_ai_about_service(session_id, kind, manager, &svc_for_ai, cx);
-                })),
+                }))
+                .into_any_element(),
             );
         }
+        let commands = table::commands(ordinary, dangerous, metrics)
+            .debug_selector(move || format!("monitor.service.actions.{idx}"));
         let mut state = svc.state.label().to_owned();
         if !svc.sub_state.is_empty() && svc.sub_state != state {
             state.push_str(" / ");
@@ -425,7 +425,7 @@ impl ShelluneView {
                 metrics,
             ))
             .child(commands);
-        table::slot(row, Some(details))
+        table::slot(row, Some(details), metrics)
     }
 
     /// Isolated inline degraded explanation card for one unavailable R9 sub-module (R9).

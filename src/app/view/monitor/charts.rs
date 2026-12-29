@@ -82,16 +82,39 @@ fn chart_summary(metrics: Metrics) -> Div {
         .gap(metrics.space(spacing::HAIRLINE))
 }
 
-/// Draws one normalized series and the light area under it. A missing sample breaks the
-/// line instead of drawing a zero.
+/// How strongly the area under a line is filled: at the top of the plot and at its floor.
+const AREA_WASH: (f32, f32) = (0.26, 0.04);
+
+/// The direction of the area's wash, in degrees: from the top down.
+const AREA_WASH_ANGLE: f32 = 180.0;
+
+/// The three faint lines of a plot: its top, its middle and its floor.
+fn paint_grid(bounds: Bounds<Pixels>, inset: f32, window: &mut Window) {
+    let color = theme::faded(theme::swatch(palette::BORDER), 0.7);
+    let width = f32::from(bounds.size.width);
+    let height = (f32::from(bounds.size.height) - CHART_PAD * 2.0).max(1.0);
+    for frac in [0.0_f32, 0.5_f32, 1.0_f32] {
+        let y = bounds.origin.y + px(CHART_PAD + height * frac);
+        let mut grid = PathBuilder::stroke(px(MONITOR_SPARKLINE_GRID_STROKE));
+        grid.move_to(point(bounds.origin.x + px(inset), y));
+        grid.line_to(point(bounds.origin.x + px(width - inset), y));
+        if let Ok(path) = grid.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// Draws one normalized series and the light area under it, `inset` from either side. A
+/// missing sample breaks the line instead of drawing a zero.
 fn paint_series(
     bounds: Bounds<Pixels>,
+    inset: f32,
     positions: &[f32],
     points: &[Option<f32>],
     color: gpui::Rgba,
     window: &mut Window,
 ) {
-    let inner_w = (f32::from(bounds.size.width) - CHART_PAD * 2.0).max(1.0);
+    let inner_w = (f32::from(bounds.size.width) - inset * 2.0).max(1.0);
     let inner_h = (f32::from(bounds.size.height) - CHART_PAD * 2.0).max(1.0);
     let baseline = bounds.origin.y + px(CHART_PAD + inner_h);
     let drawn: Vec<Option<gpui::Point<Pixels>>> = positions
@@ -100,7 +123,7 @@ fn paint_series(
         .map(|(x, value)| {
             value.map(|value| {
                 point(
-                    bounds.origin.x + px(CHART_PAD + x * inner_w),
+                    bounds.origin.x + px(inset + x * inner_w),
                     baseline - px(inner_h * value.clamp(0.0, 1.0)),
                 )
             })
@@ -131,7 +154,14 @@ fn paint_series(
         area.line_to(point(last.x, baseline));
         area.close();
         if let Ok(path) = area.build() {
-            window.paint_path(path, theme::faded(color, 0.10));
+            window.paint_path(
+                path,
+                gpui::linear_gradient(
+                    AREA_WASH_ANGLE,
+                    gpui::linear_color_stop(theme::faded(color, AREA_WASH.0), 0.0),
+                    gpui::linear_color_stop(theme::faded(color, AREA_WASH.1), 1.0),
+                ),
+            );
         }
         if let Ok(path) = line.build() {
             window.paint_path(path, color);
@@ -139,14 +169,15 @@ fn paint_series(
     }
 }
 
-/// The small trend of a folded section: the same lines as the full chart, without its
-/// scale and its readout. Nothing until there are two samples.
+/// The trend of a folded card, from edge to edge of its content: the same lines as the full
+/// chart, without its scale and its readout. Nothing until there are two samples.
 fn sparkline(positions: Vec<f32>, series: Vec<(Vec<Option<f32>>, gpui::Rgba)>) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
+            paint_grid(bounds, 0.0, window);
             for (points, color) in &series {
-                paint_series(bounds, &positions, points, *color, window);
+                paint_series(bounds, 0.0, &positions, points, *color, window);
             }
         },
     )
@@ -187,7 +218,7 @@ pub(super) fn rate_sparkline(
 }
 
 impl ShelluneView {
-    /// Interactive `0..=100%` chart with Y-axis scale labels, `Now / Peak / Avg` summary,
+    /// Interactive `0..=100%` chart with Y-axis scale labels, `Avg / Peak` summary,
     /// `None` gap breaks, and mouse-hover crosshair + timestamp/value tooltip (R8).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn monitor_interactive_percent_chart(
@@ -226,11 +257,6 @@ impl ShelluneView {
             .collect();
         let stats_line = chart_summary(metrics)
             .child(chart_stat(
-                wb.monitor_stat_now,
-                format_percent(series.last()?.1, ux.metric_unavailable),
-                metrics,
-            ))
-            .child(chart_stat(
                 wb.monitor_stat_avg,
                 format_percent(stats.average, ux.metric_unavailable),
                 metrics,
@@ -255,7 +281,7 @@ impl ShelluneView {
         ))
     }
 
-    /// Interactive dual-series byte-rate chart with Y-axis unit scale, `Now / Peak / Avg`
+    /// Interactive dual-series byte-rate chart with Y-axis unit scale, `Avg / Peak`
     /// summary, `None` gap breaks, and mouse-hover crosshair + tooltip (R8).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn monitor_interactive_rate_chart(
@@ -396,15 +422,15 @@ impl ShelluneView {
         cx: &mut Context<Self>,
     ) -> Div {
         let kind_id = kind.id();
-        let grid_color = theme::faded(theme::swatch(palette::BORDER), 0.7);
         let crosshair_color = theme::faded(theme::swatch(palette::TEXT_SECONDARY), 0.75);
         let point_count = positions.len();
         let view_weak = cx.entity().downgrade();
 
         let plot = div()
+            .relative()
             .flex_1()
             .min_w_0()
-            .h(metrics.scale(height))
+            .min_h(metrics.scale(height))
             .debug_selector(move || format!("monitor.chart.{kind_id}.canvas"))
             .child(
                 canvas(
@@ -421,18 +447,9 @@ impl ShelluneView {
                         let inner_h = (h - pad * 2.0).max(1.0);
                         let baseline_y = bounds.origin.y + px(pad + inner_h);
 
-                        for frac in [0.0_f32, 0.5_f32, 1.0_f32] {
-                            let y = bounds.origin.y + px(pad + inner_h * frac);
-                            let mut grid = PathBuilder::stroke(px(MONITOR_SPARKLINE_GRID_STROKE));
-                            grid.move_to(point(bounds.origin.x + px(pad), y));
-                            grid.line_to(point(bounds.origin.x + px(w - pad), y));
-                            if let Ok(path) = grid.build() {
-                                window.paint_path(path, grid_color);
-                            }
-                        }
-
+                        paint_grid(bounds, pad, window);
                         for (points, color) in &series {
-                            paint_series(bounds, &positions, points, *color, window);
+                            paint_series(bounds, pad, &positions, points, *color, window);
                         }
 
                         // Hover vertical crosshair + active point markers.
@@ -501,6 +518,7 @@ impl ShelluneView {
                         );
                     },
                 )
+                .absolute()
                 .size_full(),
             );
 
@@ -510,7 +528,6 @@ impl ShelluneView {
             .flex_col()
             .flex_none()
             .justify_between()
-            .h(metrics.scale(height))
             .pl(metrics.scale(spacing::HAIRLINE))
             .text_right()
             .whitespace_nowrap()
@@ -567,15 +584,19 @@ impl ShelluneView {
                 )
             });
 
+        // In a card with room left the plot grows into it.
         div()
             .flex()
             .flex_col()
+            .flex_grow()
+            .flex_shrink_0()
             .gap(metrics.scale(spacing::HAIRLINE))
             .debug_selector(move || format!("monitor.chart.{kind_id}"))
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .flex_grow()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .gap(metrics.scale(spacing::HAIRLINE))

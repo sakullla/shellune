@@ -4,7 +4,6 @@ use super::menu::MonitorRow;
 use super::*;
 use gpui::MouseButton;
 
-const PROCESS_TOOLBAR_WIDTH: f32 = 700.0;
 const COMMAND_EXTRA_WIDTH: f32 = 96.0;
 const COMMAND_LINE_MAX_HEIGHT: f32 = 112.0;
 
@@ -30,33 +29,23 @@ impl ShelluneView {
 
         let mut root = table::page("monitor.processes", metrics);
 
-        let wide = self.monitor_surface_width(metrics) >= metrics.scale(PROCESS_TOOLBAR_WIDTH);
-        let mut toolbar = table::margin(metrics)
-            .flex()
-            .gap(metrics.space(spacing::TIGHT))
-            .when(wide, |row| row.items_center())
-            .when(!wide, |row| row.flex_col());
-        if let Some(field) = self.monitor_process_filter_field.as_ref() {
-            toolbar = toolbar.child(
-                div()
-                    .min_w_0()
-                    .when(wide, |field| field.flex_1())
-                    .debug_selector(|| "monitor.processes.filter".to_owned())
-                    .child(field.clone()),
-            );
-        }
-
-        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
-            root = root.child(table::margin(metrics).child(problem));
-        }
+        let width = self.monitor_surface_width(metrics);
+        let search = self.monitor_process_filter_field.as_ref().map(|field| {
+            div()
+                .debug_selector(|| "monitor.processes.filter".to_owned())
+                .child(field.clone())
+                .into_any_element()
+        });
+        let problem = self
+            .monitor_problem(session_id, kind, connected, metrics, cx)
+            .map(|problem| table::margin(metrics).child(problem));
 
         let Some(st) = state else {
-            return root.child(table::margin(metrics).child(monitor_placeholders(6, metrics)));
+            return root
+                .child(table::toolbar(search, Vec::new(), width, metrics))
+                .children(problem)
+                .child(table::margin(metrics).child(monitor_placeholders(6, metrics)));
         };
-        if let Some((tone, msg)) = st.process_notice.as_ref() {
-            root =
-                root.child(table::margin(metrics).child(monitor_notice_strip(*tone, msg, metrics)));
-        }
 
         let list_data = st.process_list();
         let total = st.processes.len();
@@ -97,14 +86,6 @@ impl ShelluneView {
         let active_preset = st.process_filter_preset;
         let view_mode = st.process_view_mode;
         let wb = workbench_ux_for(self.workspace.locale());
-        let mut preset_row = div()
-            .flex()
-            .flex_none()
-            .when(!wide, |row| row.flex_wrap())
-            .items_center()
-            .justify_between()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .debug_selector(|| "monitor.processes.presets".to_owned());
         let mut preset_chips =
             monitor_choices(metrics).debug_selector(|| "monitor.processes.preset".to_owned());
         for preset in ProcessFilterPreset::ALL {
@@ -132,9 +113,8 @@ impl ShelluneView {
             preset_chips = preset_chips.child(chip);
         }
 
-        let mut mode_chips = monitor_choices(metrics)
-            .ml_auto()
-            .debug_selector(|| "monitor.processes.view_mode".to_owned());
+        let mut mode_chips =
+            monitor_choices(metrics).debug_selector(|| "monitor.processes.view_mode".to_owned());
         for mode in [ProcessViewMode::Table, ProcessViewMode::Tree] {
             let label = match mode {
                 ProcessViewMode::Table => wb.monitor_process_view_table,
@@ -155,12 +135,22 @@ impl ShelluneView {
                 });
             mode_chips = mode_chips.child(chip);
         }
-        preset_row = preset_row.child(preset_chips).child(mode_chips);
-
         // The total says nothing by itself; what a filter or the cap leaves out and a
         // zombie do.
         root = root
-            .child(toolbar.child(preset_row))
+            .child(table::toolbar(
+                search,
+                vec![
+                    preset_chips.into_any_element(),
+                    mode_chips.into_any_element(),
+                ],
+                width,
+                metrics,
+            ))
+            .children(problem)
+            .children(st.process_notice.as_ref().map(|(tone, msg)| {
+                table::margin(metrics).child(monitor_notice_strip(*tone, msg, metrics))
+            }))
             .children((!counts.is_empty()).then(|| {
                 table::margin(metrics)
                     .whitespace_normal()
@@ -179,16 +169,10 @@ impl ShelluneView {
         let heading =
             self.monitor_process_header(session_id, sort_key, sort_desc, columns, metrics, cx);
 
-        let mut list = div()
-            .id("monitor.processes.list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(st.processes_scroll.handle(fullscreen))
-            .debug_selector(|| "monitor.processes.list".to_owned());
+        let mut list = table::rows(
+            "monitor.processes.list",
+            st.processes_scroll.handle(fullscreen),
+        );
 
         let selected_pid = st.selected_pid;
         let actions_open = st.open_dropdown == Some(MonitorDropdown::ProcessActions);
@@ -203,33 +187,24 @@ impl ShelluneView {
             {
                 list = list.child(monitor_waiting(st, 6, ux, metrics));
             } else if st.sampled_at_ms(MonitorTab::Processes).is_some() {
-                list = list.child(monitor_empty_row(ux.process_empty, metrics));
-                if st.process_filter_active() {
-                    list = list.child(
-                        div().flex().child(
-                            self.monitor_stop(
-                                components::compact_button(
-                                    ux.process_reset,
-                                    Variant::Secondary,
-                                    metrics,
-                                )
-                                .id("monitor.processes.clear_filters"),
-                            )
-                            .debug_selector(|| "monitor.processes.clear_filters".to_owned())
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                                    st.process_filter.clear();
-                                    st.process_filter_preset = ProcessFilterPreset::All;
-                                    st.open_dropdown = None;
-                                    st.processes_scroll.handle(fullscreen).scroll_to_item(0);
-                                    view.monitor_sync_filter_fields(cx);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                    );
-                }
+                let reset = st.process_filter_active().then(|| {
+                    self.monitor_stop(
+                        components::compact_button(ux.process_reset, Variant::Secondary, metrics)
+                            .id("monitor.processes.clear_filters"),
+                    )
+                    .debug_selector(|| "monitor.processes.clear_filters".to_owned())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                        st.process_filter.clear();
+                        st.process_filter_preset = ProcessFilterPreset::All;
+                        st.open_dropdown = None;
+                        st.processes_scroll.handle(fullscreen).scroll_to_item(0);
+                        view.monitor_sync_filter_fields(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                });
+                list = list.child(monitor_empty_table(ux.process_empty, reset, metrics));
             }
         }
         for (tree, proc) in &list_data.rows {
@@ -257,10 +232,10 @@ impl ShelluneView {
                     cx,
                 )
             });
-            list = list.child(table::slot(row, details));
+            list = list.child(table::slot(row, details, metrics));
         }
 
-        root.child(table::frame(metrics).child(heading).child(list))
+        root.child(table::frame(metrics).child(table::card(metrics).child(heading).child(list)))
     }
 
     fn monitor_process_header(
@@ -296,6 +271,13 @@ impl ShelluneView {
             if right {
                 cell = cell.text_right();
             }
+            if width == Some(table::COL_WORD_WIDTH) {
+                cell = cell.pl(metrics.space(spacing::NARROW));
+            }
+            // Over the figures, which stand inside their bars.
+            if matches!(key, Some(ProcessSortKey::Cpu | ProcessSortKey::Mem)) {
+                cell = cell.pr(metrics.space(spacing::NARROW));
+            }
             match key {
                 Some(key) => {
                     let sel = format!("monitor.processes.sort.{}", key.id());
@@ -317,6 +299,7 @@ impl ShelluneView {
                     .into_any_element(),
             }
         };
+        let share_width = columns.share_width();
         let mut cells = vec![
             column(
                 Some(ProcessSortKey::Pid),
@@ -339,7 +322,12 @@ impl ShelluneView {
             ));
         }
         if wide {
-            cells.push(column(None, ux.process_state, Some(COL_STATE_WIDTH), false));
+            cells.push(column(
+                None,
+                ux.process_state,
+                Some(table::COL_WORD_WIDTH),
+                false,
+            ));
             cells.push(column(
                 None,
                 ux.process_elapsed,
@@ -350,13 +338,13 @@ impl ShelluneView {
         cells.push(column(
             Some(ProcessSortKey::Cpu),
             SORT_CPU,
-            Some(COL_PCT_WIDTH),
+            Some(share_width),
             true,
         ));
         cells.push(column(
             Some(ProcessSortKey::Mem),
             ux.sort_mem,
-            Some(COL_PCT_WIDTH),
+            Some(share_width),
             true,
         ));
         if columns != ProcessColumns::Narrow {
@@ -386,16 +374,6 @@ impl ShelluneView {
     ) -> Stateful<Div> {
         let ux = monitor_ux_for(self.workspace.locale());
         let pid = proc.pid;
-        let number = |text: String, width: f32| table::figure(text, width, metrics);
-        let user = if proc.user.trim().is_empty() {
-            ux.metric_unavailable.to_owned()
-        } else {
-            proc.user.clone()
-        };
-        let rss = proc.rss_kib.map_or_else(
-            || ux.metric_unavailable.to_owned(),
-            |kib| format_bytes(kib.saturating_mul(1024)),
-        );
         let ancestor_only = tree_row.is_some_and(|r| !r.is_direct_match);
         let name_color = if ancestor_only {
             palette::TEXT_MUTED
@@ -492,7 +470,7 @@ impl ShelluneView {
                 MouseButton::Right,
                 self.monitor_row_menu_listener(session_id, MonitorRow::Process(pid), cx),
             )
-            .child(number(pid.to_string(), COL_PID_WIDTH))
+            .child(table::figure(Some(pid.to_string()), COL_PID_WIDTH, metrics))
             .child(name_cell);
         let wide = columns == ProcessColumns::Wide;
         if wide {
@@ -508,66 +486,36 @@ impl ShelluneView {
             );
         }
         if columns != ProcessColumns::Narrow {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .w(metrics.scale(COL_USER_WIDTH))
-                    .truncate()
-                    .child(user),
-            );
+            row = row.child(table::text(&proc.user, Some(COL_USER_WIDTH), metrics));
         }
         if wide {
-            let state = if proc.state.trim().is_empty() {
-                ux.metric_unavailable.to_owned()
-            } else {
-                proc.state.clone()
-            };
-            let elapsed = proc
-                .elapsed
-                .clone()
-                .unwrap_or_else(|| ux.metric_unavailable.to_owned());
             row = row
-                .child(
-                    div()
-                        .flex_none()
-                        .w(metrics.scale(COL_STATE_WIDTH))
-                        .truncate()
-                        .child(state),
-                )
-                .child(number(elapsed, COL_ELAPSED_WIDTH));
+                .child(process_state(&proc.state, ux, metrics))
+                .child(table::figure(
+                    proc.elapsed.clone(),
+                    COL_ELAPSED_WIDTH,
+                    metrics,
+                ));
         }
-        let meter = |value: Option<f32>, color: theme::Token| {
-            let pct = value.filter(|n| n.is_finite() && *n >= 0.0);
-            div()
-                .flex_none()
-                .relative()
-                .w(metrics.scale(COL_PCT_WIDTH))
-                .pb(metrics.space(spacing::HALF))
-                .when_some(pct.filter(|p| *p >= 5.0), |meter, percent| {
-                    meter.child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .bottom_0()
-                            .h(metrics.scale(spacing::HALF))
-                            .rounded_full()
-                            .w(gpui::relative((percent / 100.0).min(1.0)))
-                            .bg(theme::faded(theme::swatch(color), 0.75)),
-                    )
-                })
-                .child(
-                    number(format_percent(pct, ux.metric_unavailable), COL_PCT_WIDTH)
-                        .relative()
-                        .when(pct.is_none(), |text| {
-                            text.text_color(theme::swatch(palette::TEXT_MUTED))
-                        }),
-                )
-        };
+        let share_width = columns.share_width();
         row = row
-            .child(meter(proc.cpu_percent, palette::ACCENT))
-            .child(meter(proc.mem_percent, palette::POSITIVE));
+            .child(table::share(
+                proc.cpu_percent,
+                palette::CHART_CPU,
+                share_width,
+                metrics,
+            ))
+            .child(table::share(
+                proc.mem_percent,
+                palette::CHART_MEMORY,
+                share_width,
+                metrics,
+            ));
         if columns != ProcessColumns::Narrow {
-            row = row.child(number(rss, COL_RSS_WIDTH));
+            let rss = proc
+                .rss_kib
+                .map(|kib| format_bytes(kib.saturating_mul(1024)));
+            row = row.child(table::figure(rss, COL_RSS_WIDTH, metrics));
         }
         row
     }
@@ -585,7 +533,7 @@ impl ShelluneView {
     ) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
         let pid = proc.pid;
-        let placeholder = ux.metric_unavailable;
+        let placeholder = table::MISSING;
         let text_or = |value: &str| {
             if value.trim().is_empty() {
                 placeholder.to_owned()
@@ -622,72 +570,71 @@ impl ShelluneView {
         let cmd_for_copy = command_line.clone();
         let pid_key = format!("monitor.pid.{session_id:?}.{pid}");
         let cmd_key = format!("monitor.cmd.{session_id:?}.{pid}");
-        let mut actions = table::commands(metrics)
-            .child(
+        let copy_pid = self
+            .monitor_stop(
+                components::compact_button(
+                    if self.is_copied_feedback(&pid_key) {
+                        ux.copied
+                    } else {
+                        ux.copy_pid
+                    },
+                    Variant::Soft,
+                    metrics,
+                )
+                .id(SharedString::from(format!(
+                    "monitor.process.copy_pid.{pid}"
+                ))),
+            )
+            .debug_selector(|| "monitor.process.copy_pid".to_owned())
+            .on_click(cx.listener(move |view, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(pid.to_string()));
+                view.mark_copied_feedback(pid_key.clone(), cx);
+            }));
+        let copy_command = self
+            .monitor_stop(
+                components::compact_button(
+                    if self.is_copied_feedback(&cmd_key) {
+                        ux.copied
+                    } else {
+                        ux.copy_command
+                    },
+                    Variant::Soft,
+                    metrics,
+                )
+                .id(SharedString::from(format!(
+                    "monitor.process.copy_cmd.{pid}"
+                ))),
+            )
+            .debug_selector(|| "monitor.process.copy_cmd".to_owned())
+            .on_click(cx.listener(move |view, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd_for_copy.clone()));
+                view.mark_copied_feedback(cmd_key.clone(), cx);
+            }));
+        let mut ordinary = vec![copy_pid.into_any_element(), copy_command.into_any_element()];
+        if self.ai_enabled {
+            let proc_for_ai = proc.clone();
+            ordinary.push(
                 self.monitor_stop(
-                    components::compact_button(
-                        if self.is_copied_feedback(&pid_key) {
-                            ux.copied
-                        } else {
-                            ux.copy_pid
-                        },
-                        Variant::Ghost,
+                    components::icon_label_button_sized(
+                        Icon::Sparkle,
+                        ux.ask_ai,
+                        Variant::Soft,
+                        components::ButtonSize::Compact,
                         metrics,
                     )
-                    .id(SharedString::from(format!(
-                        "monitor.process.copy_pid.{pid}"
-                    ))),
+                    .id(SharedString::from(format!("monitor.process.ask_ai.{pid}"))),
                 )
-                .debug_selector(|| "monitor.process.copy_pid".to_owned())
+                .debug_selector(|| "monitor.process.ask_ai".to_owned())
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(pid.to_string()));
-                    view.mark_copied_feedback(pid_key.clone(), cx);
-                })),
-            )
-            .child(
-                self.monitor_stop(
-                    components::compact_button(
-                        if self.is_copied_feedback(&cmd_key) {
-                            ux.copied
-                        } else {
-                            ux.copy_command
-                        },
-                        Variant::Ghost,
-                        metrics,
-                    )
-                    .id(SharedString::from(format!(
-                        "monitor.process.copy_cmd.{pid}"
-                    ))),
-                )
-                .debug_selector(|| "monitor.process.copy_cmd".to_owned())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(cmd_for_copy.clone()));
-                    view.mark_copied_feedback(cmd_key.clone(), cx);
-                })),
-            )
-            .when(self.ai_enabled, |row| {
-                let proc_for_ai = proc.clone();
-                row.child(
-                    self.monitor_stop(
-                        components::icon_label_button_sized(
-                            Icon::Sparkle,
-                            ux.ask_ai,
-                            Variant::Ghost,
-                            components::ButtonSize::Compact,
-                            metrics,
-                        )
-                        .id(SharedString::from(format!("monitor.process.ask_ai.{pid}"))),
-                    )
-                    .debug_selector(|| "monitor.process.ask_ai".to_owned())
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.monitor_ask_ai_about_process(session_id, kind, &proc_for_ai, cx);
-                    })),
-                )
-            });
+                    view.monitor_ask_ai_about_process(session_id, kind, &proc_for_ai, cx);
+                }))
+                .into_any_element(),
+            );
+        }
 
         let available = process_actions_for(kind);
         let mut menu = None;
-        if let [only] = available {
+        let dangerous = if let [only] = available {
             // A platform with a single action (Windows: End process) shows it directly.
             let action = *only;
             let selector = process_action_selector(action);
@@ -708,14 +655,16 @@ impl ShelluneView {
             } else {
                 button.opacity(0.45).cursor_default()
             };
-            actions = actions.child(button);
+            button.into_any_element()
         } else {
             let trigger = monitor_dropdown_trigger(
                 "monitor.process.actions",
                 ux.send_signal.to_owned(),
                 actions_open,
                 metrics,
-            );
+            )
+            .bg(theme::swatch(palette::DANGER_TINT))
+            .text_color(theme::swatch(palette::DANGER));
             // The menu opens even while actions are unavailable, so the platform's signals
             // stay discoverable; its rows only act on a live session (R2).
             let trigger = self
@@ -724,7 +673,6 @@ impl ShelluneView {
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.monitor_toggle_dropdown(session_id, MonitorDropdown::ProcessActions, cx);
                 }));
-            actions = actions.child(trigger);
             if actions_open {
                 let items = available
                     .iter()
@@ -748,7 +696,8 @@ impl ShelluneView {
                     cx,
                 ));
             }
-        }
+            trigger.into_any_element()
+        };
 
         table::details(metrics)
             .child(facts)
@@ -763,7 +712,21 @@ impl ShelluneView {
                     .debug_selector(|| "monitor.process.cmdline".to_owned())
                     .child(command_line),
             )
-            .child(actions)
+            .child(table::commands(ordinary, vec![dangerous], metrics))
             .children(menu)
     }
+}
+
+/// The state of a process in a word: the first letter `ps` gives, whatever follows it.
+fn process_state(state: &str, ux: &MonitorUxStrings, metrics: Metrics) -> Div {
+    let (word, tone) = match state.trim().chars().next() {
+        Some('R') => (ux.process_filter_running, Tone::Positive),
+        Some('S') => (ux.state_sleeping, Tone::Neutral),
+        Some('I') => (ux.state_idle, Tone::Neutral),
+        Some('D' | 'U') => (ux.state_io_wait, Tone::Warning),
+        Some('T' | 't') => (ux.state_stopped, Tone::Warning),
+        Some('Z') => (ux.state_zombie, Tone::Danger),
+        _ => return table::text(state, Some(table::COL_WORD_WIDTH), metrics),
+    };
+    table::state(word, tone, metrics)
 }

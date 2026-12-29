@@ -34,20 +34,14 @@ impl ShelluneView {
         let mut root = table::page("monitor.ports", metrics);
 
         let wide = self.monitor_two_columns(metrics);
-        let mut filters = table::margin(metrics)
-            .flex()
-            .gap(metrics.space(spacing::TIGHT))
-            .when(wide, |row| row.items_center())
-            .when(!wide, |row| row.flex_col());
-        if let Some(field) = self.monitor_ports_filter_field.as_ref() {
-            filters = filters.child(
-                div()
-                    .min_w_0()
-                    .when(wide, |field| field.flex_1())
-                    .debug_selector(|| "monitor.ports.filter".to_owned())
-                    .child(field.clone()),
-            );
-        }
+        let width = self.monitor_surface_width(metrics);
+        let search = self.monitor_ports_filter_field.as_ref().map(|field| {
+            div()
+                .debug_selector(|| "monitor.ports.filter".to_owned())
+                .child(field.clone())
+                .into_any_element()
+        });
+        let mut choices = Vec::new();
         if let Some(st) = state
             && st.ports.data().is_some()
         {
@@ -73,9 +67,9 @@ impl ShelluneView {
                     })),
                 );
             }
-            filters = filters.child(div().flex().flex_none().child(scopes));
+            choices.push(scopes.into_any_element());
         }
-        root = root.child(filters);
+        root = root.child(table::toolbar(search, choices, width, metrics));
 
         if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
             root = root.child(table::margin(metrics).child(problem));
@@ -121,41 +115,33 @@ impl ShelluneView {
         }
 
         if st.port_list.is_empty() {
-            if st.port_list.query().trim().is_empty() && st.port_list.scope() == PortScope::All {
-                return root
-                    .child(table::margin(metrics).child(monitor_empty_row(ux.port_idle, metrics)));
-            }
-            return root.child(
-                table::margin(metrics)
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(metrics.space(spacing::SNUG))
-                    .child(monitor_empty_row(wb.monitor_ports_empty, metrics))
-                    .child(
-                        self.monitor_stop(
-                            components::compact_button(
-                                ux.process_reset,
-                                Variant::Secondary,
-                                metrics,
-                            )
+            let unfiltered =
+                st.port_list.query().trim().is_empty() && st.port_list.scope() == PortScope::All;
+            let (words, reset) = if unfiltered {
+                (ux.port_idle, None)
+            } else {
+                let reset = self
+                    .monitor_stop(
+                        components::compact_button(ux.process_reset, Variant::Secondary, metrics)
                             .id("monitor.ports.reset")
                             .debug_selector(|| "monitor.ports.reset".to_owned()),
-                        )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                if let Some(st) = view.monitor.get_mut(session_id) {
-                                    st.set_port_filter(String::new(), PortScope::All);
-                                }
-                                if let Some(field) = view.monitor_ports_filter_field.as_ref() {
-                                    field.update(cx, |field, cx| field.set_text(String::new(), cx));
-                                    window.focus(field.read(cx).focus_handle());
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(st) = view.monitor.get_mut(session_id) {
+                            st.set_port_filter(String::new(), PortScope::All);
+                        }
+                        if let Some(field) = view.monitor_ports_filter_field.as_ref() {
+                            field.update(cx, |field, cx| field.set_text(String::new(), cx));
+                            window.focus(field.read(cx).focus_handle());
+                        }
+                        cx.notify();
+                    }));
+                (wb.monitor_ports_empty, Some(reset.into_any_element()))
+            };
+            return root
+                .child(table::frame(metrics).child(
+                    table::card(metrics).child(monitor_empty_table(words, reset, metrics)),
+                ));
         }
         let surface = PortSurface {
             session_id,
@@ -198,24 +184,28 @@ impl ShelluneView {
             .when(wide, |row| {
                 row.child(table::cell(Some(PORT_STATE_WIDTH), metrics).child(ux.process_state))
             });
+        let height = metrics.compact_control_height() * st.port_list.len() as f32;
         root.child(
-            table::frame(metrics)
-                .child(heading)
-                .child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .debug_selector(|| "monitor.ports.list".to_owned())
-                        .child(rows)
-                        .child(crate::app::scrollbar::for_list(
-                            "monitor.ports.scrollbar",
-                            &scroll,
-                        )),
-                )
-                .children(chosen),
+            table::frame(metrics).child(
+                table::card(metrics)
+                    .child(heading)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_initial()
+                            .h(height)
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .debug_selector(|| "monitor.ports.list".to_owned())
+                            .child(rows)
+                            .child(crate::app::scrollbar::for_list(
+                                "monitor.ports.scrollbar",
+                                &scroll,
+                            )),
+                    )
+                    .children(chosen),
+            ),
         )
     }
 
@@ -255,7 +245,7 @@ impl ShelluneView {
             .is_some_and(|st| st.selected_port.as_ref() == Some(&key));
         let (bind, copy_key) = Self::port_copy_key(session_id, entry);
         let copied = self.is_copied_feedback(&copy_key);
-        let owner = port_owner(entry, ux);
+        let owner = port_owner(entry);
         let mut quick = vec![
             self.monitor_stop(
                 components::icon_only_button(
@@ -287,6 +277,10 @@ impl ShelluneView {
         }
 
         table::row(selected, metrics)
+            // Its details stand under the list, on the same fill.
+            .when(selected, |row| {
+                row.bg(theme::swatch(palette::SURFACE_SELECTED))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 self.monitor_row_menu_listener(session_id, MonitorRow::Port(key.clone()), cx),
@@ -314,18 +308,16 @@ impl ShelluneView {
                     .font_family(crate::app::terminal::monospace_family()),
             )
             .child(
-                table::cell(None, metrics)
+                table::text(owner.as_deref().unwrap_or_default(), None, metrics)
                     .id(("monitor.port.process", idx))
-                    .tooltip(components::tooltip(owner.clone()))
-                    .child(owner),
+                    .when_some(owner, |cell, owner| {
+                        cell.tooltip(components::tooltip(owner))
+                    }),
             )
-            .when(wide, |row| {
-                row.child(table::cell(Some(PORT_STATE_WIDTH), metrics).child(port_state(entry, ux)))
-            })
+            .when(wide, |row| row.child(port_state(entry, metrics)))
             .when(!selected, |row| {
                 row.child(table::quick(
                     format!("monitor.port.quick.{idx}"),
-                    self.monitor_floor(),
                     quick,
                     metrics,
                 ))
@@ -347,35 +339,36 @@ impl ShelluneView {
         let ux = monitor_ux_for(self.workspace.locale());
         let wb = workbench_ux_for(self.workspace.locale());
         let (bind, copy_key) = Self::port_copy_key(session_id, entry);
-        let mut commands = table::commands(metrics).child(
-            self.monitor_stop(
+        let copy = self
+            .monitor_stop(
                 components::compact_button(
                     if self.is_copied_feedback(&copy_key) {
                         ux.copied
                     } else {
                         ux.copy_endpoint
                     },
-                    Variant::Ghost,
+                    Variant::Soft,
                     metrics,
                 )
                 .id("monitor.port.details.copy"),
             )
             .debug_selector(|| "monitor.port.details.copy".to_owned())
-            .on_click(self.port_copy_listener(bind.clone(), copy_key, cx)),
-        );
+            .on_click(self.port_copy_listener(bind.clone(), copy_key, cx));
+        let mut commands = vec![copy.into_any_element()];
         if surface.forwards(entry) {
-            commands = commands.child(
+            commands.push(
                 self.monitor_stop(
-                    components::compact_button(wb.monitor_forward_port, Variant::Ghost, metrics)
+                    components::compact_button(wb.monitor_forward_port, Variant::Soft, metrics)
                         .id("monitor.port.details.forward"),
                 )
                 .debug_selector(|| "monitor.port.details.forward".to_owned())
-                .on_click(self.port_forward_listener(session_id, entry, cx)),
+                .on_click(self.port_forward_listener(session_id, entry, cx))
+                .into_any_element(),
             );
         }
         if self.ai_enabled {
             let entry_for_ai = entry.clone();
-            commands = commands.child(
+            commands.push(
                 self.monitor_ask_ai_button(
                     "monitor.port.ask_ai".to_owned(),
                     wb.monitor_ask_ai_port,
@@ -383,23 +376,58 @@ impl ShelluneView {
                 )
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.monitor_ask_ai_about_port(session_id, kind, &entry_for_ai, cx);
-                })),
+                }))
+                .into_any_element(),
             );
         }
-        table::details(metrics)
-            .border_t_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .debug_selector(|| "monitor.port.details".to_owned())
-            .child(table::facts(
-                "monitor.port.fact",
-                [
-                    (ux.port_address, bind),
-                    (ux.process_state, port_state(entry, ux)),
-                    (ux.port_owner, port_owner(entry, ux)),
-                ],
-                metrics,
-            ))
-            .child(commands)
+        let state = entry.state.trim();
+        let title = div()
+            .flex()
+            .min_w_0()
+            .gap(metrics.space(spacing::TIGHT))
+            .debug_selector(|| "monitor.port.details.title".to_owned())
+            .font_family(crate::app::terminal::monospace_family())
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .child(entry.protocol.label().to_ascii_uppercase()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .child(bind),
+            );
+        table::chosen(metrics)
+            .mt(metrics.space(spacing::HAIRLINE))
+            .child(
+                table::details(metrics)
+                    .pt(metrics.space(spacing::TIGHT))
+                    .debug_selector(|| "monitor.port.details".to_owned())
+                    .child(title)
+                    .child(table::facts(
+                        "monitor.port.fact",
+                        [
+                            (
+                                ux.process_state,
+                                if state.is_empty() {
+                                    table::MISSING.to_owned()
+                                } else {
+                                    state.to_owned()
+                                },
+                            ),
+                            (
+                                ux.port_owner,
+                                port_owner(entry).unwrap_or_else(|| table::MISSING.to_owned()),
+                            ),
+                        ],
+                        metrics,
+                    ))
+                    .child(table::commands(commands, Vec::new(), metrics)),
+            )
     }
 
     fn port_copy_listener(
@@ -436,19 +464,28 @@ impl PortSurface {
     }
 }
 
-fn port_owner(entry: &NetworkPortEntry, ux: &MonitorUxStrings) -> String {
+fn port_owner(entry: &NetworkPortEntry) -> Option<String> {
     match (entry.pid, entry.process_name.as_deref()) {
-        (Some(pid), Some(name)) => format!("{name} ({pid})"),
-        (Some(pid), None) => format!("PID {pid}"),
-        (None, Some(name)) => name.to_owned(),
-        (None, None) => ux.metric_unavailable.to_owned(),
+        (Some(pid), Some(name)) => Some(format!("{name} ({pid})")),
+        (Some(pid), None) => Some(format!("PID {pid}")),
+        (None, name) => name.map(str::to_owned),
     }
 }
 
-fn port_state(entry: &NetworkPortEntry, ux: &MonitorUxStrings) -> String {
-    if entry.state.trim().is_empty() {
-        ux.metric_unavailable.to_owned()
-    } else {
-        entry.state.clone()
+/// The state of a socket as the host names it, with its mark.
+fn port_state(entry: &NetworkPortEntry, metrics: Metrics) -> Div {
+    let state = entry.state.trim();
+    if state.is_empty() {
+        return table::text(state, Some(PORT_STATE_WIDTH), metrics);
     }
+    let tone = if state.to_ascii_uppercase().starts_with("LISTEN") {
+        Tone::Positive
+    } else {
+        Tone::Neutral
+    };
+    table::cell(Some(PORT_STATE_WIDTH), metrics).child(monitor_state_label(
+        state.to_owned(),
+        tone,
+        metrics,
+    ))
 }

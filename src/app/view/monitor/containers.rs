@@ -88,9 +88,14 @@ impl ShelluneView {
         let ux = monitor_ux_for(self.workspace.locale());
         let wb = workbench_ux_for(self.workspace.locale());
         let state = self.monitor.get(session_id);
-        let header = self.monitor_container_header(session_id, kind, metrics, cx);
-        let mut root =
-            table::page("monitor.containers", metrics).child(table::margin(metrics).child(header));
+        let mut root = table::page("monitor.containers", metrics)
+            .child(self.monitor_container_toolbar(session_id, kind, metrics, cx));
+        if state.is_some_and(|st| st.open_dropdown == Some(MonitorDropdown::ContainerTarget)) {
+            root = root.child(
+                table::margin(metrics)
+                    .child(self.monitor_container_target_menu(session_id, kind, metrics, cx)),
+            );
+        }
 
         if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
             root = root.child(table::margin(metrics).child(problem));
@@ -140,15 +145,9 @@ impl ShelluneView {
                     heading.push(plain(ux.image_label));
                 }
                 for label in [SORT_CPU, ux.sort_mem] {
-                    heading.push(
-                        table::cell(Some(COL_PCT_WIDTH), metrics)
-                            .text_right()
-                            .child(label),
-                    );
+                    heading.push(table::share_heading(label, share_width(wide), metrics));
                 }
-                heading.push(
-                    table::cell(Some(table::COL_WORD_WIDTH), metrics).child(ux.process_state),
-                );
+                heading.push(table::state_cell(metrics).child(ux.process_state));
                 let rows = st
                     .filtered_containers()
                     .into_iter()
@@ -205,16 +204,19 @@ impl ShelluneView {
                             )
                             .child(table::name(reference.clone(), metrics))
                             .when(wide, |row| {
-                                row.child(table::cell(None, metrics).child(image.created.clone()))
+                                row.child(table::text(&image.created, None, metrics))
                             })
-                            .child(table::figure(image.size.clone(), COL_RSS_WIDTH, metrics));
+                            .child(table::figure(
+                                (!image.size.is_empty()).then(|| image.size.clone()),
+                                COL_RSS_WIDTH,
+                                metrics,
+                            ));
                         let details = selected.then(|| {
                             let remove = components::compact_button(
                                 ux.action_remove,
-                                Variant::Ghost,
+                                Variant::Danger,
                                 metrics,
                             )
-                            .text_color(theme::swatch(palette::DANGER))
                             .id("monitor.img.remove")
                             .debug_selector(|| "monitor.img.remove".to_owned())
                             .when(!can_act, |b| b.opacity(0.45).cursor_default())
@@ -241,9 +243,13 @@ impl ShelluneView {
                                     ],
                                     metrics,
                                 ))
-                                .child(table::commands(metrics).child(remove))
+                                .child(table::commands(
+                                    Vec::new(),
+                                    vec![remove.into_any_element()],
+                                    metrics,
+                                ))
                         });
-                        table::slot(row, details)
+                        table::slot(row, details, metrics)
                     })
                     .collect();
                 (heading, rows)
@@ -264,9 +270,10 @@ impl ShelluneView {
                                 .id(("monitor.network", index))
                                 .tooltip(components::tooltip(format!("{} · {}", net.name, net.id)))
                                 .child(table::name(net.name.clone(), metrics))
-                                .child(table::cell(None, metrics).child(net.driver.clone()))
-                                .child(table::cell(None, metrics).child(net.scope.clone())),
+                                .child(table::text(&net.driver, None, metrics))
+                                .child(table::text(&net.scope, None, metrics)),
                             None,
+                            metrics,
                         )
                     })
                     .collect(),
@@ -286,44 +293,38 @@ impl ShelluneView {
                                     volume.name, volume.driver, volume.mountpoint
                                 )))
                                 .child(table::name(volume.name.clone(), metrics))
-                                .child(table::cell(None, metrics).child(volume.mountpoint.clone())),
+                                .child(table::text(&volume.mountpoint, None, metrics)),
                             None,
+                            metrics,
                         )
                     })
                     .collect(),
             ),
         };
 
-        let list = div()
-            .id("monitor.containers.list")
-            .debug_selector(|| "monitor.containers.list".to_owned())
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(st.container_scrolls[sub_tab as usize].handle(fullscreen))
-            .when(rows.is_empty(), |list| {
-                list.child(
-                    div()
-                        .px(metrics.space(spacing::SNUG))
-                        .child(monitor_empty_row(ux.container_empty, metrics)),
-                )
-            })
-            .children(rows);
+        let list = table::rows(
+            "monitor.containers.list",
+            st.container_scrolls[sub_tab as usize].handle(fullscreen),
+        )
+        .when(rows.is_empty(), |list| {
+            list.child(monitor_empty_table(ux.container_empty, None, metrics))
+        })
+        .children(rows);
         root.child(
-            table::frame(metrics)
-                .child(
-                    table::heading(metrics)
-                        .debug_selector(|| "monitor.containers.columns".to_owned())
-                        .children(heading),
-                )
-                .child(list),
+            table::frame(metrics).child(
+                table::card(metrics)
+                    .child(
+                        table::heading(metrics)
+                            .debug_selector(|| "monitor.containers.columns".to_owned())
+                            .children(heading),
+                    )
+                    .child(list),
+            ),
         )
     }
 
-    fn monitor_container_header(
+    /// The search, what is listed, and the engine it is read from, on one line (R3).
+    fn monitor_container_toolbar(
         &self,
         session_id: SessionId,
         kind: MonitorSourceKind,
@@ -332,111 +333,21 @@ impl ShelluneView {
     ) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
         let state = self.monitor.get(session_id);
-        let engine_pref = state.map(|s| s.engine_pref).unwrap_or_default();
-        let privilege = state.map(|s| s.privilege).unwrap_or_default();
         let sub_tab = state.map(|s| s.container_sub_tab).unwrap_or_default();
-        let action_busy = state.is_some_and(|s| s.container_action_busy);
-        let local = kind == MonitorSourceKind::Local;
-        let narrow = self.monitor_surface_width(metrics) < metrics.scale(MONITOR_NARROW_WIDTH);
-        let docker_label = if narrow {
-            ENGINE_DOCKER_SHORT
-        } else {
-            ux.engine_docker
-        };
-        let podman_label = if narrow {
-            ENGINE_PODMAN_SHORT
-        } else {
-            ux.engine_podman
-        };
-        let user_label = if narrow {
-            ux.privilege_user_short
-        } else {
-            ux.privilege_user
-        };
-        let sudo_label = if narrow {
-            PRIVILEGE_SUDO_SHORT
-        } else {
-            ux.privilege_sudo
-        };
+        let width = self.monitor_surface_width(metrics);
+        let narrow = width < metrics.scale(MONITOR_NARROW_WIDTH);
+        let search = self.monitor_container_filter_field.as_ref().map(|field| {
+            div()
+                .debug_selector(|| "monitor.containers.filter".to_owned())
+                .child(field.clone())
+                .into_any_element()
+        });
 
-        let mut engines =
-            monitor_choices(metrics).debug_selector(|| "monitor.containers.engine".to_owned());
-        for (pref, label, tag) in [
-            (ContainerEnginePreference::Auto, ux.engine_auto, "auto"),
-            (ContainerEnginePreference::Docker, docker_label, "docker"),
-            (ContainerEnginePreference::Podman, podman_label, "podman"),
-        ] {
-            let chip = monitor_choice(
-                format!("monitor.containers.engine.{tag}"),
-                label,
-                engine_pref == pref,
-                metrics,
-            )
-            .when(narrow, |chip| chip.px(metrics.space(spacing::HAIRLINE)));
-            engines = engines.child(
-                chip.when(action_busy, |chip| chip.opacity(0.45).cursor_default())
-                    .when(!action_busy, |chip| {
-                        self.monitor_stop(chip)
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                                if st.set_container_target(pref, st.privilege) {
-                                    view.monitor_sync_polling(true, cx);
-                                    cx.notify();
-                                }
-                            }))
-                    }),
-            );
-        }
-        let mut engine_bar = div()
-            .flex()
-            .flex_wrap()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .justify_between()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "monitor.containers.controls".to_owned())
-            .child(engines);
-        // Local sessions always use the current user.
-        if !local {
-            let mut privileges = monitor_choices(metrics)
-                .id("monitor.containers.priv.group")
-                .debug_selector(|| "monitor.containers.priv.group".to_owned())
-                .tooltip(components::tooltip(ux.privilege_hint));
-            for (choice, label, tag) in [
-                (ContainerPrivilege::CurrentUser, user_label, "user"),
-                (ContainerPrivilege::Sudo, sudo_label, "sudo"),
-            ] {
-                let chip = monitor_choice(
-                    format!("monitor.containers.priv.{tag}"),
-                    label,
-                    privilege == choice,
-                    metrics,
-                )
-                .when(narrow, |chip| chip.px(metrics.space(spacing::HAIRLINE)));
-                privileges = privileges.child(
-                    chip.when(action_busy, |chip| chip.opacity(0.45).cursor_default())
-                        .when(!action_busy, |chip| {
-                            self.monitor_stop(chip)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                                    if st.set_container_target(st.engine_pref, choice) {
-                                        view.monitor_sync_polling(true, cx);
-                                        cx.notify();
-                                    }
-                                }))
-                        }),
-                );
-            }
-            engine_bar = engine_bar.child(privileges);
-        }
-
-        let cramped = self.monitor_surface_width(metrics) < metrics.scale(SUB_TABS_WIDTH);
+        let cramped = width < metrics.scale(SUB_TABS_WIDTH);
         // The four names are wider than the narrowest panel. There the track takes a line of
         // its own, and wraps inside that known width.
         let mut sub_tabs = monitor_choices(metrics)
-            .when(cramped, |track| track.w_full().flex_wrap())
+            .when(cramped, |track| track.flex_shrink().w_full().flex_wrap())
             .debug_selector(|| "monitor.containers.sub".to_owned());
         for tab in ContainerSubTab::ALL {
             let active = tab == sub_tab;
@@ -464,34 +375,157 @@ impl ShelluneView {
             );
         }
 
-        let mut sub_row = div()
-            .flex()
-            .flex_wrap()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "monitor.containers.sub_row".to_owned())
-            .child(sub_tabs);
-        if let Some(field) = self.monitor_container_filter_field.as_ref() {
-            sub_row = sub_row.child(
-                div()
-                    .flex_1()
-                    .min_w(metrics.scale(MONITOR_FILTER_MIN_WIDTH))
-                    .debug_selector(|| "monitor.containers.filter".to_owned())
-                    .child(field.clone()),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap(metrics.space(spacing::HAIRLINE))
+        let open =
+            state.is_some_and(|st| st.open_dropdown == Some(MonitorDropdown::ContainerTarget));
+        let target = self
+            .monitor_stop(
+                components::select_trigger(
+                    container_target_label(state, kind, ux),
+                    None,
+                    open,
+                    true,
+                    components::TriggerShape::default(),
+                    metrics,
+                )
+                .text_size(metrics.caption_size())
+                .id("monitor.containers.target"),
+            )
+            .debug_selector(|| "monitor.containers.target".to_owned())
+            .tooltip(components::tooltip(if kind == MonitorSourceKind::Local {
+                ux.engine_label.to_owned()
+            } else {
+                format!("{} · {}", ux.engine_label, ux.privilege_label)
+            }))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.monitor_toggle_dropdown(session_id, MonitorDropdown::ContainerTarget, cx);
+            }));
+        let (search, choices) = if table::on_one_line(width, metrics) {
+            let choices = vec![sub_tabs.into_any_element(), target.into_any_element()];
+            (search, choices)
+        } else {
+            // A panel has room for the engine beside the search, not beside the four lists.
+            let line = div()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .gap(metrics.space(spacing::NARROW))
+                .children(search.map(|search| div().flex_1().min_w_0().child(search)))
+                .child(target);
+            (
+                Some(line.into_any_element()),
+                vec![sub_tabs.into_any_element()],
+            )
+        };
+        table::toolbar(search, choices, width, metrics)
             .debug_selector(|| "monitor.containers.header".to_owned())
-            .child(engine_bar)
-            .child(sub_row)
+    }
+
+    /// Which engine is asked, and as whom.
+    fn monitor_container_target_menu(
+        &self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let state = self.monitor.get(session_id);
+        let engine_pref = state.map(|s| s.engine_pref).unwrap_or_default();
+        let privilege = state.map(|s| s.privilege).unwrap_or_default();
+        let busy = state.is_some_and(|s| s.container_action_busy);
+        let choice = |selector: String,
+                      label: &'static str,
+                      active: bool,
+                      target: (
+            Option<ContainerEnginePreference>,
+            Option<ContainerPrivilege>,
+        ),
+                      cx: &mut Context<Self>| {
+            let chip = monitor_choice(selector, label, active, metrics);
+            if busy {
+                return chip.opacity(0.45).cursor_default();
+            }
+            self.monitor_stop(chip)
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
+                    let engine = target.0.unwrap_or(st.engine_pref);
+                    let privilege = target.1.unwrap_or(st.privilege);
+                    st.open_dropdown = None;
+                    if st.set_container_target(engine, privilege) {
+                        view.monitor_sync_polling(true, cx);
+                    }
+                    cx.notify();
+                }))
+        };
+        let engines = [
+            (ContainerEnginePreference::Auto, ux.engine_auto, "auto"),
+            (
+                ContainerEnginePreference::Docker,
+                ENGINE_DOCKER_SHORT,
+                "docker",
+            ),
+            (
+                ContainerEnginePreference::Podman,
+                ENGINE_PODMAN_SHORT,
+                "podman",
+            ),
+        ];
+        let names = engines.map(|(_, label, _)| label.to_owned());
+        let chips = engines
+            .into_iter()
+            .map(|(pref, label, tag)| {
+                choice(
+                    format!("monitor.containers.engine.{tag}"),
+                    label,
+                    engine_pref == pref,
+                    (Some(pref), None),
+                    cx,
+                )
+            })
+            .collect();
+        let mut menu = super::header::monitor_menu_card("monitor.containers.controls", metrics)
+            .child(self.monitor_menu_group(
+                ux.engine_label,
+                &names,
+                monitor_choices(metrics).debug_selector(|| "monitor.containers.engine".to_owned()),
+                chips,
+                metrics,
+            ));
+        // Local sessions always use the current user.
+        if kind != MonitorSourceKind::Local {
+            let privileges = [
+                (ContainerPrivilege::CurrentUser, ux.privilege_user, "user"),
+                (ContainerPrivilege::Sudo, ux.privilege_sudo, "sudo"),
+            ];
+            let names = privileges.map(|(_, label, _)| label.to_owned());
+            let chips = privileges
+                .into_iter()
+                .map(|(value, label, tag)| {
+                    choice(
+                        format!("monitor.containers.priv.{tag}"),
+                        label,
+                        privilege == value,
+                        (None, Some(value)),
+                        cx,
+                    )
+                })
+                .collect();
+            menu = menu
+                .child(
+                    self.monitor_menu_group(
+                        ux.privilege_label,
+                        &names,
+                        monitor_choices(metrics)
+                            .debug_selector(|| "monitor.containers.priv.group".to_owned()),
+                        chips,
+                        metrics,
+                    ),
+                )
+                .child(
+                    monitor_detail_line(ux.privilege_hint.to_owned(), metrics).whitespace_normal(),
+                );
+        }
+        menu
     }
 
     /// One container. Its log and shell are at hand while the row is pointed at; choosing
@@ -501,12 +535,8 @@ impl ShelluneView {
         let (metrics, session_id, item) = (row.metrics, row.session_id, row.item);
         let cid = item.id.clone();
         let selected = row.expanded;
-        let percent = |value: Option<f32>| {
-            table::figure(
-                format_percent(value, ux.metric_unavailable),
-                COL_PCT_WIDTH,
-                metrics,
-            )
+        let share = |value: Option<f32>, hue: theme::Token| {
+            table::share(value, hue, share_width(row.wide), metrics)
         };
         let pick = cid.clone();
         let selector = cid.clone();
@@ -537,20 +567,26 @@ impl ShelluneView {
                     table::cell(None, metrics).child(format!("{} · {}", item.image, item.status)),
                 )
             })
-            .child(percent(row.stats.and_then(|stats| stats.cpu_percent)))
-            .child(percent(row.stats.and_then(|stats| stats.mem_percent)))
+            .child(share(
+                row.stats.and_then(|stats| stats.cpu_percent),
+                palette::CHART_CPU,
+            ))
+            .child(share(
+                row.stats.and_then(|stats| stats.mem_percent),
+                palette::CHART_MEMORY,
+            ))
             .child(container_state_label(&item.state, ux, metrics))
             .when(!selected, |line| {
                 line.child(table::quick(
                     format!("monitor.ctr.quick.{cid}"),
-                    self.monitor_floor(),
-                    self.monitor_container_terminals(row, "quick.", cx),
+                    self.monitor_container_terminals(row, "quick.", Variant::Ghost, cx),
                     metrics,
                 ))
             });
         table::slot(
             line,
             selected.then(|| self.monitor_container_details(row, cx)),
+            metrics,
         )
     }
 
@@ -629,6 +665,7 @@ impl ShelluneView {
         &self,
         row: &ContainerRow<'_>,
         place: &'static str,
+        variant: Variant,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let ux = monitor_ux_for(self.workspace.locale());
@@ -645,8 +682,7 @@ impl ShelluneView {
                 let open_cid = cid.clone();
                 let open_name = row.name().to_owned();
                 let key = cid.clone();
-                components::compact_button(label, Variant::Ghost, metrics)
-                    .px(metrics.space(spacing::TIGHT))
+                components::compact_button(label, variant, metrics)
                     .id(SharedString::from(format!(
                         "monitor.ctr.{place}{tag}.{cid}"
                     )))
@@ -680,19 +716,21 @@ impl ShelluneView {
         let cid = &row.item.id;
         let lifecycle = container_lifecycle(row.running(), ux);
         let key = cid.clone();
-        let mut commands = table::commands(metrics)
-            .debug_selector(move || format!("monitor.ctr.actions.{key}"))
-            .children(self.monitor_container_terminals(row, "", cx));
+        let mut ordinary = self.monitor_container_terminals(row, "", Variant::Soft, cx);
+        let mut dangerous = Vec::new();
         for (action, label, tag) in lifecycle {
             let act_cid = cid.clone();
             let act_cname = row.name().to_owned();
-            let btn = components::compact_button(label, Variant::Ghost, metrics)
+            // What stops or removes the container stands apart from the rest.
+            let harmful = action == ContainerAction::Stop || action.requires_confirmation();
+            let variant = if harmful {
+                Variant::Danger
+            } else {
+                Variant::Soft
+            };
+            let btn = components::compact_button(label, variant, metrics)
                 .id(SharedString::from(format!("monitor.ctr.{tag}.{cid}")))
                 .debug_selector(move || format!("monitor.ctr.{tag}"))
-                .px(metrics.space(spacing::TIGHT))
-                .when(action.requires_confirmation(), |btn| {
-                    btn.text_color(theme::swatch(palette::DANGER))
-                })
                 .when(!can_act, |btn| btn.opacity(0.45).cursor_default())
                 .when(can_act, |btn| {
                     self.monitor_stop(btn)
@@ -708,13 +746,17 @@ impl ShelluneView {
                             );
                         }))
                 });
-            commands = commands.child(btn);
+            if harmful {
+                dangerous.push(btn.into_any_element());
+            } else {
+                ordinary.push(btn.into_any_element());
+            }
         }
         if self.ai_enabled {
             let item_for_ai = row.item.clone();
             let stats_for_ai = row.stats.cloned();
             let mounts_for_ai = row.mounts.map(<[ContainerMountSummary]>::to_vec);
-            commands = commands.child(
+            ordinary.push(
                 self.monitor_ask_ai_button(
                     format!("monitor.ctr.ask_ai.{cid}"),
                     wb.monitor_ask_ai_container,
@@ -729,10 +771,12 @@ impl ShelluneView {
                         mounts_for_ai.as_deref(),
                         cx,
                     );
-                })),
+                }))
+                .into_any_element(),
             );
         }
-        commands
+        table::commands(ordinary, dangerous, metrics)
+            .debug_selector(move || format!("monitor.ctr.actions.{key}"))
     }
 
     fn monitor_container_ports(
@@ -821,6 +865,40 @@ impl ShelluneView {
             None
         }
     }
+}
+
+/// The width of a share: with room for its bar in a wide table.
+const fn share_width(wide: bool) -> f32 {
+    if wide { COL_SHARE_WIDTH } else { COL_PCT_WIDTH }
+}
+
+/// The engine that answered, or the one that is asked for, and the privilege where it is not
+/// the user's own.
+fn container_target_label(
+    state: Option<&SessionMonitorState>,
+    kind: MonitorSourceKind,
+    ux: &MonitorUxStrings,
+) -> String {
+    let name = |engine: ContainerEngine| match engine {
+        ContainerEngine::Docker => ENGINE_DOCKER_SHORT,
+        ContainerEngine::Podman => ENGINE_PODMAN_SHORT,
+    };
+    let answered = state
+        .and_then(|st| st.container_overview.as_ref())
+        .map(|overview| name(overview.engine));
+    let mut label = match state.map(|st| st.engine_pref).unwrap_or_default() {
+        ContainerEnginePreference::Auto => answered.unwrap_or(ux.engine_auto),
+        ContainerEnginePreference::Docker => ENGINE_DOCKER_SHORT,
+        ContainerEnginePreference::Podman => ENGINE_PODMAN_SHORT,
+    }
+    .to_owned();
+    if kind != MonitorSourceKind::Local
+        && state.is_some_and(|st| st.privilege == ContainerPrivilege::Sudo)
+    {
+        label.push_str(" · ");
+        label.push_str(PRIVILEGE_SUDO_SHORT);
+    }
+    label
 }
 
 fn container_state_label(state: &str, ux: &MonitorUxStrings, metrics: Metrics) -> Div {

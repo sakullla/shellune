@@ -547,6 +547,8 @@ pub enum MonitorDropdown {
     NetIface,
     /// The "Send signal" / process action menu of the selected process row.
     ProcessActions,
+    /// The engine and the privilege in the toolbar of the Containers tab.
+    ContainerTarget,
 }
 
 /// The exact rows shown and visited by the keyboard, with matching and capped
@@ -588,8 +590,6 @@ pub struct SessionMonitorState {
     pub open_dropdown: Option<MonitorDropdown>,
 
     // --- Resources (R1, R8, R9) ---
-    /// Whether the host facts at the end of the page are unfolded (R7).
-    pub host_expanded: bool,
     /// Selected chart history time window (`1m` / `5m` / `15m`, R8).
     pub time_window: MonitorTimeWindow,
     /// Currently hovered `(chart, sample_index)` for crosshair + tooltip readout (R8).

@@ -42,10 +42,11 @@ locale_table! {
         status_waiting: "Waiting for data", "等待采样";
         status_retrying: "Retrying", "重试中";
         paused_empty: "Sampling is paused. Refresh once or resume to see this view.", "采样已暂停。可单次刷新，或继续自动采样以查看此页。";
-        paused_note: "Sampling is paused. The last data is kept.", "采样已暂停，显示最后一次的数据。";
+        paused_note: "Paused. Showing the last data.", "采样已暂停，显示最后一次的数据。";
         time_range: "Time range", "时间范围";
         interval_seconds: "Interval (s)", "间隔（秒）";
         refresh_once: "Take one sample while paused", "采样一次，保持暂停";
+        status_offline: "Offline", "已断开";
         status_stopped: "Stopped · {reason}", "已停止 · {reason}";
         reason_disconnected: "disconnected", "连接已断开";
         reason_errors: "repeated errors", "连续失败";
@@ -63,7 +64,8 @@ locale_table! {
         cpu_breakdown: "User {user} · Sys {sys} · I/O {iowait}", "用户 {user} · 系统 {sys} · I/O {iowait}";
         memory_available: "Avail {avail}", "可用 {avail}";
         memory_cached: "Cache {cache}", "缓存 {cache}";
-        disk_other_high: "{count} other mount(s) low on space (≥85%)", "另有 {count} 个挂载点空间不足（≥85%）";
+        disk_other_high: "{count} other low on space", "另有 {count} 个挂载点空间不足";
+        disk_other_short: "{count} more", "另有 {count} 个";
         diagnose_with_ai: "Diagnose with AI", "AI 诊断";
         diagnose_with_ai_hint: "Add redacted metrics and the top CPU processes to your AI draft.", "将脱敏后的资源摘要和 CPU 占用靠前的进程附到 AI 草稿。";
         diagnose_metrics_hint: "Add redacted metrics to your AI draft. No recent process sample is available.", "将脱敏后的资源摘要附到 AI 草稿。暂无近期进程样本。";
@@ -138,7 +140,9 @@ locale_table! {
         arch_label: "Arch", "架构";
         uptime_label: "Uptime", "运行时长";
         load_label: "Load (1/5/15)", "负载（1/5/15）";
-        cpu_label: "CPU", "CPU 占用";
+        load_short: "load", "负载";
+        trend_collecting: "Collecting samples…", "正在采集…";
+        trend_missing: "No trend yet", "暂无趋势";
         cpu_warming: "Sampling…", "计算中…";
         memory_label: "Memory", "内存";
         swap_label: "Swap", "交换分区";
@@ -182,6 +186,11 @@ locale_table! {
         confirm_kill_action: "Send KILL", "确认 KILL";
 
         // Services and containers
+        state_sleeping: "Sleeping", "休眠";
+        state_io_wait: "I/O wait", "等待 I/O";
+        state_idle: "Idle", "空闲";
+        state_stopped: "Stopped", "已停止";
+        state_zombie: "Zombie", "僵尸";
         state_inactive: "Inactive", "未运行";
         state_starting: "Starting", "启动中";
         state_stopping: "Stopping", "停止中";
@@ -201,6 +210,8 @@ locale_table! {
         block_io_label: "Disk I/O", "磁盘读写";
 
         // Containers tab
+        engine_label: "Engine", "容器引擎";
+        privilege_label: "Run as", "运行权限";
         engine_auto: "Auto", "自动";
         engine_docker: "Docker", "Docker 引擎";
         engine_podman: "Podman", "Podman 引擎";

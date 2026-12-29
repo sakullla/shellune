@@ -1,21 +1,23 @@
-//! The four resource sections and the host's facts (R7, ADR-8).
+//! The four resource cards and the host's facts (R1, R2, ADR-8).
 //!
-//! Each section is a summary - its name, the current value and a small trend, with what
-//! needs attention under it - and opens into the figures behind the value, the whole
-//! chart and the details.
+//! Each card says its value, the figure behind it and the trend without being asked, with
+//! what needs attention beside its name, and opens into the scale of the chart and the rest
+//! of the details.
 
 use super::*;
 
 use shellune_ssh::monitor::ResourceSnapshot;
 
-/// Room of the small trend beside a value, before scaling. It gives way first.
-const SPARK_WIDTH: f32 = 96.0;
-const SPARK_HEIGHT: f32 = 28.0;
-/// One height for the summaries of a page: that of the two rates of the network, so two
-/// summaries side by side stand on one line.
-const PAGE_SUMMARY_HEIGHT: f32 = 40.0;
-/// One edge for all four values, whatever their unit.
-const VALUE_WIDTH: f32 = 92.0;
+/// The same word in every language, so it is not in the copy.
+const CPU_TITLE: &str = "CPU";
+/// The line of a card's value, before scaling, whatever stands in it.
+const READING_HEIGHT: f32 = 30.0;
+/// The height of the trend in a panel and on a page: the least, and the most it grows to
+/// where the window has room left.
+const PANEL_TREND_HEIGHTS: (f32, f32) = (36.0, 120.0);
+const PAGE_TREND_HEIGHTS: (f32, f32) = (64.0, 320.0);
+/// The names of the host's facts where they stand one under another.
+const FACT_NAME_WIDTH: f32 = 92.0;
 /// The least one processor core needs for its name and its figure.
 const CORE_MIN_WIDTH: f32 = 104.0;
 /// The most cores shown without being asked for.
@@ -47,19 +49,71 @@ impl ResourceData<'_> {
     fn open(&self, section: MonitorChartKind) -> bool {
         self.state.section_open(section)
     }
+
+    /// What stands in for a trend that has no two points to join, in its place: the usage as
+    /// a bar where there is one, and why there is no line.
+    fn no_trend(&self, bar: Option<Div>) -> AnyElement {
+        let sampling = self.connected && self.state.should_poll() && !self.trends;
+        let words = if sampling {
+            self.ux.trend_collecting
+        } else {
+            self.ux.trend_missing
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .justify_center()
+            .gap(self.metrics.space(spacing::NARROW))
+            .border_y_1()
+            .border_color(theme::swatch(palette::BORDER_SUBTLE))
+            .debug_selector(|| "monitor.trend.missing".to_owned())
+            .children(bar)
+            .child(monitor_detail_line(words.to_owned(), self.metrics))
+            .into_any_element()
+    }
+
+    /// The trend of a usage, or its bar.
+    fn usage_trend(
+        &self,
+        series: Option<&TrendSeriesF32>,
+        usage: Option<f32>,
+        color: gpui::Rgba,
+    ) -> AnyElement {
+        series
+            .and_then(|series| charts::percent_sparkline(series, color))
+            .unwrap_or_else(|| {
+                self.no_trend(usage.map(|usage| monitor_progress_bar(usage, color, self.metrics)))
+            })
+    }
 }
 
-/// What a section says of itself: all but `line` while it is folded.
+/// What a card says of itself, folded or not, but for `line`.
 struct Summary {
-    title: String,
-    /// Which of several things the value is of, where the notes do not make sense without.
+    title: &'static str,
+    /// Which of several things the value is of.
     subject: Option<String>,
-    /// The usage the section is about, for the sections that have one.
+    /// The usage the card is about, for those that have one.
     usage: Option<f32>,
     value: Div,
-    trend: Option<AnyElement>,
-    /// The figures behind the value, said once the section is open.
+    /// The figure behind the value, on its line.
+    brief: Option<String>,
+    /// What the figure leaves out, under the pointer.
+    hint: Option<String>,
+    trend: AnyElement,
+    /// The figures the folded card does not say, once it is open. Empty when there are none.
     line: String,
+    /// What is wrong, beside the name.
+    alerts: Vec<AnyElement>,
+}
+
+/// The line of a usage: its own hue until it is high.
+fn trend_color(usage: Option<f32>, hue: theme::Token) -> gpui::Rgba {
+    theme::swatch(if is_high(usage) { palette::DANGER } else { hue })
+}
+
+fn is_high(usage: Option<f32>) -> bool {
+    usage.is_some_and(|usage| usage >= MONITOR_HIGH_USAGE_PERCENT)
 }
 
 impl ShelluneView {
@@ -76,7 +130,24 @@ impl ShelluneView {
         let state = self.monitor.get(session_id);
         let two_columns = self.monitor_two_columns(metrics);
 
-        let mut content = div()
+        let gap = if fullscreen {
+            metrics.roomy(spacing::SNUG, spacing::BASE)
+        } else {
+            metrics.space(spacing::TIGHT)
+        };
+        // The column is at least as tall as the room, so the cards share what is left of it.
+        let mut board = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h_full()
+            .min_w_0()
+            .gap(gap)
+            .debug_selector(|| "monitor.sections".to_owned());
+        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
+            board = board.child(problem);
+        }
+        let content = div()
             .id("monitor.resources.scroll")
             .flex()
             .flex_col()
@@ -87,32 +158,35 @@ impl ShelluneView {
             .when_some(state, |content, state| {
                 content.track_scroll(state.resources_scroll.handle(fullscreen))
             })
-            .px(metrics.space(spacing::HAIRLINE))
-            .py(metrics.space(spacing::HAIRLINE))
+            .px(metrics.space(spacing::SNUG))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .pb(if fullscreen {
+                metrics.roomy(spacing::SNUG, spacing::LOOSE)
+            } else {
+                metrics.space(spacing::SNUG)
+            })
             .debug_selector(|| "monitor.resources".to_owned());
 
-        if let Some(problem) = self.monitor_problem(session_id, kind, connected, metrics, cx) {
-            content = content.child(
-                div()
-                    .flex_none()
-                    .px(metrics.space(spacing::TIGHT))
-                    .py(metrics.space(spacing::HAIRLINE))
-                    .child(problem),
-            );
-        }
-
-        let Some(st) = state else {
-            return content.child(monitor_placeholders(4, metrics));
-        };
-        let Some(snap) = st.latest_resource.as_ref() else {
-            if connected && st.last_error.is_none() {
-                content = content.child(
-                    div()
-                        .p(metrics.space(spacing::TIGHT))
-                        .child(monitor_waiting(st, 4, ux, metrics)),
-                );
-            }
-            return content;
+        let Some((st, snap)) = state.and_then(|st| Some((st, st.latest_resource.as_ref()?))) else {
+            let waiting = state.is_none_or(|st| connected && st.last_error.is_none());
+            let paused = state.is_some_and(|st| st.paused && !st.in_flight);
+            return content.child(board.when(waiting, |board| {
+                if paused {
+                    return board.child(
+                        components::card(metrics)
+                            .child(monitor_empty_row(ux.paused_empty, metrics))
+                            .debug_selector(|| "monitor.paused.empty".to_owned()),
+                    );
+                }
+                let cards =
+                    [CPU_TITLE, ux.memory_label, ux.disk_label, ux.network_label].map(|title| {
+                        let card = resource_card(fullscreen, metrics)
+                            .child(components::card_heading(title, None, None, metrics))
+                            .child(monitor_placeholders(2, metrics));
+                        (card, false)
+                    });
+                board.children(card_rows(cards.into(), two_columns, gap, None))
+            }));
         };
 
         let data = ResourceData {
@@ -127,42 +201,55 @@ impl ShelluneView {
             two_columns,
             trends: st.sampler.history().len() >= 2,
         };
-        let sections = vec![
-            self.monitor_cpu_section(&data, cx),
-            self.monitor_memory_section(&data, cx),
-            self.monitor_disk_section(&data, cx),
-            self.monitor_net_section(&data, cx),
+        let cards = vec![
+            (
+                self.monitor_cpu_section(&data, cx),
+                data.open(MonitorChartKind::Cpu),
+            ),
+            (
+                self.monitor_memory_section(&data, cx),
+                data.open(MonitorChartKind::Memory),
+            ),
+            (
+                self.monitor_disk_section(&data, cx),
+                data.open(MonitorChartKind::Disk),
+            ),
+            (
+                self.monitor_net_section(&data, cx),
+                data.open(MonitorChartKind::Network),
+            ),
         ];
         let load_not_applicable =
             kind == MonitorSourceKind::Local && !ProcessPlatform::current().has_load_average();
-        let host = self.monitor_host_section(
-            session_id,
-            &snap.host,
-            st.host_expanded,
-            load_not_applicable,
-            metrics,
-            cx,
-        );
-        let rows = monitor_columns(sections, two_columns, metrics)
-            .into_iter()
-            .chain([host])
-            .map(IntoElement::into_any_element);
+        let locale = self.workspace.locale();
         content.child(
-            components::plain_section("monitor.sections", None, None, rows, metrics)
-                .flex_none()
-                .when(fullscreen, |sections| {
-                    sections.gap(metrics.roomy(spacing::HAIRLINE, spacing::TIGHT))
-                }),
+            board
+                .children(card_rows(
+                    cards,
+                    two_columns,
+                    gap,
+                    Some(folded_card_max_height(fullscreen, metrics)),
+                ))
+                .child(monitor_host_card(
+                    &snap.host,
+                    load_not_applicable,
+                    fullscreen,
+                    two_columns,
+                    locale,
+                    metrics,
+                )),
         )
     }
 
-    /// One section: the summary is the button that opens the details, `notes` stay in
-    /// view either way.
+    /// One card: its name is the button that opens the details, `notes` stay in view either
+    /// way. `chart` is the whole chart, which takes the place of the trend once it is open.
+    #[allow(clippy::too_many_arguments)]
     fn monitor_section(
         &self,
         data: &ResourceData<'_>,
         section: MonitorChartKind,
         summary: Summary,
+        chart: Option<Div>,
         notes: Vec<Div>,
         details: Vec<Div>,
         cx: &mut Context<Self>,
@@ -170,79 +257,18 @@ impl ShelluneView {
         let (metrics, ux, session_id) = (data.metrics, data.ux, data.session_id);
         let open = data.open(section);
         let id = section.id();
-        let high = summary
-            .usage
-            .is_some_and(|usage| usage >= MONITOR_HIGH_USAGE_PERCENT);
-        let line = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(if data.fullscreen {
-                metrics.roomy(spacing::TIGHT, spacing::BASE)
-            } else {
-                metrics.space(spacing::TIGHT)
-            })
-            .min_h(if data.fullscreen {
-                metrics.scale(SPARK_HEIGHT) + metrics.roomy(0.0, PAGE_SUMMARY_HEIGHT - SPARK_HEIGHT)
-            } else {
-                metrics.scale(SPARK_HEIGHT)
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(metrics.space(spacing::TIGHT))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.label_size())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                            .child(summary.title),
-                    )
-                    .children(summary.subject.map(|subject| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(metrics.caption_size())
-                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                            .debug_selector(move || format!("monitor.section.{id}.subject"))
-                            .child(subject)
-                    }))
-                    // High usage is said in a word, not only in colour (R3).
-                    .when(high, |name| {
-                        name.child(
-                            monitor_state_label(ux.high_usage, Tone::Danger, metrics)
-                                .debug_selector(move || format!("monitor.section.{id}.high")),
-                        )
-                    }),
-            )
-            // The whole chart below says it better once the section is open.
-            .when(!open, |line| {
-                line.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .w(metrics.scale(SPARK_WIDTH))
-                        .min_w_0()
-                        .h(metrics.scale(SPARK_HEIGHT))
-                        .debug_selector(move || format!("monitor.section.{id}.trend"))
-                        .children(summary.trend),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .justify_end()
-                    .w(metrics.scale(VALUE_WIDTH))
-                    .debug_selector(move || format!("monitor.section.{id}.value"))
-                    .child(summary.value),
-            )
-            .child(icons::icon(
+        let mut end = Vec::new();
+        // High usage is said in a word, not only in colour (R1). A disk says it is full.
+        if is_high(summary.usage) && section != MonitorChartKind::Disk {
+            end.push(
+                monitor_state_label(ux.high_usage, Tone::Danger, metrics)
+                    .debug_selector(move || format!("monitor.section.{id}.high"))
+                    .into_any_element(),
+            );
+        }
+        end.extend(summary.alerts);
+        end.push(
+            icons::icon(
                 if open {
                     Icon::ChevronDown
                 } else {
@@ -250,15 +276,33 @@ impl ShelluneView {
                 },
                 metrics.small_icon_size(),
                 theme::swatch(palette::TEXT_MUTED),
-            ));
-        let head = self
-            .monitor_stop(div().id(SharedString::from(format!("monitor.section.{id}"))))
-            .debug_selector(move || format!("monitor.section.{id}"))
+            )
+            .into_any_element(),
+        );
+        let end = div()
             .flex()
-            .flex_col()
-            .min_w_0()
-            .gap(metrics.space(spacing::HALF))
-            .px(metrics.space(spacing::TIGHT))
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .children(end)
+            .into_any_element();
+        let out = metrics.space(spacing::NARROW);
+        let head = self
+            .monitor_stop(
+                components::card_heading(
+                    summary.title,
+                    summary.subject.map(SharedString::from),
+                    Some(end),
+                    metrics,
+                )
+                .id(SharedString::from(format!("monitor.section.{id}"))),
+            )
+            .debug_selector(move || format!("monitor.section.{id}"))
+            .w_auto()
+            // The fill under the pointer reaches past the words, which keep the card's edge.
+            .mx(-out)
+            .px(out)
+            .h(px(theme::HIT_TARGET).max(metrics.scale(theme::HIT_TARGET)))
             .rounded(metrics.radius_small())
             .cursor_pointer()
             .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
@@ -272,8 +316,49 @@ impl ShelluneView {
                     .ensure(session_id, &view.monitor_prefs)
                     .toggle_section(section);
                 cx.notify();
-            }))
-            .child(line);
+            }));
+        let reading = div()
+            .flex()
+            .flex_none()
+            .items_baseline()
+            .justify_between()
+            .min_w_0()
+            .h(metrics.scale(READING_HEIGHT))
+            .line_height(metrics.scale(READING_HEIGHT))
+            .gap(metrics.space(spacing::SNUG))
+            .child(
+                summary
+                    .value
+                    .debug_selector(move || format!("monitor.section.{id}.value")),
+            )
+            .children(summary.brief.map(|brief| {
+                components::tabular(div())
+                    .id(SharedString::from(format!("monitor.section.{id}.brief")))
+                    .min_w_0()
+                    .truncate()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_MUTED))
+                    .debug_selector(move || format!("monitor.section.{id}.brief"))
+                    .when_some(summary.hint, |brief, hint| {
+                        brief.tooltip(components::tooltip(hint))
+                    })
+                    .child(brief)
+            }));
+        let (least, most) = trend_heights(data.fullscreen);
+        let trend = match chart {
+            Some(chart) => chart.max_h(metrics.scale(PAGE_TREND_HEIGHTS.1)),
+            // The trend and what stands in for it take the same room, so a card keeps its
+            // height when the second sample arrives.
+            None => div()
+                .relative()
+                .flex_grow()
+                .flex_shrink_0()
+                .w_full()
+                .min_h(metrics.scale(least))
+                .max_h(metrics.scale(most))
+                .debug_selector(move || format!("monitor.section.{id}.trend"))
+                .child(div().absolute().inset_0().child(summary.trend)),
+        };
         let figures = (open && !summary.line.is_empty()).then(|| {
             reading_detail(summary.line, metrics)
                 .debug_selector(move || format!("monitor.{id}.detail"))
@@ -283,20 +368,18 @@ impl ShelluneView {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .min_w_0()
-                    .gap(metrics.space(spacing::NARROW))
-                    .px(metrics.space(spacing::TIGHT))
+                    .gap(metrics.space(spacing::TIGHT))
                     .debug_selector(move || format!("monitor.section.{id}.{name}"))
                     .children(children)
             })
         };
-        div()
+        resource_card(data.fullscreen, metrics)
             .debug_selector(move || format!("monitor.card.{id}"))
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap(metrics.space(spacing::NARROW))
             .child(head)
+            .child(reading)
+            .child(trend)
             .children(body(notes, "notes"))
             .children(
                 open.then(|| body(figures.into_iter().chain(details).collect(), "details"))
@@ -313,35 +396,41 @@ impl ShelluneView {
             ux,
             ..
         } = *data;
-        let color = theme::swatch(palette::ACCENT);
+        let color = trend_color(snapshot.cpu_percent, palette::CHART_CPU);
         let series = data.trends.then(|| state.cpu_series());
         let missing = if state.cpu_is_warming() {
             ux.cpu_warming
         } else {
             ux.metric_unavailable
         };
-        let mut line = Vec::new();
-        if let Some(cores) = snapshot.host.cpu_cores {
-            line.push(copy::fill(ux.cores_unit, &[("count", &cores.to_string())]));
-        }
-        if let Some([one, five, fifteen]) = snapshot.host.load_avg {
-            line.push(format!(
-                "{} {one:.2} / {five:.2} / {fifteen:.2}",
-                ux.load_label
-            ));
-        }
+        let figures = |load_label: &str| {
+            let cores = snapshot
+                .host
+                .cpu_cores
+                .map(|cores| copy::fill(ux.cores_unit, &[("count", &cores.to_string())]));
+            let load = snapshot.host.load_avg.map(|[one, five, fifteen]| {
+                format!("{load_label} {one:.2} / {five:.2} / {fifteen:.2}")
+            });
+            let figures: Vec<_> = cores.into_iter().chain(load).collect();
+            figures.join(" · ")
+        };
+        let brief = figures(ux.load_short);
         let summary = Summary {
-            title: ux.cpu_label.to_owned(),
+            title: CPU_TITLE,
             subject: None,
             usage: snapshot.cpu_percent,
             value: usage_value(snapshot.cpu_percent, missing, metrics),
-            trend: usage_trend(series.as_ref(), snapshot.cpu_percent, color, metrics),
-            line: line.join(" · "),
+            hint: snapshot.host.load_avg.map(|_| figures(ux.load_label)),
+            brief: (!brief.is_empty()).then_some(brief),
+            trend: data.usage_trend(series.as_ref(), snapshot.cpu_percent, color),
+            line: String::new(),
+            alerts: Vec::new(),
         };
 
         let mut details = Vec::new();
+        let mut chart = None;
         if data.open(MonitorChartKind::Cpu) {
-            details.extend(series.and_then(|series| {
+            chart = series.and_then(|series| {
                 self.monitor_interactive_percent_chart(
                     session_id,
                     MonitorChartKind::Cpu,
@@ -353,7 +442,7 @@ impl ShelluneView {
                     metrics,
                     cx,
                 )
-            }));
+            });
             if let Some(breakdown) = snapshot.cpu_breakdown {
                 details.push(reading_detail(
                     copy::fill(
@@ -373,6 +462,7 @@ impl ShelluneView {
             data,
             MonitorChartKind::Cpu,
             summary,
+            chart,
             Vec::new(),
             details,
             cx,
@@ -420,68 +510,73 @@ impl ShelluneView {
             }));
         let mut parts = vec![div().child(toggle)];
         if expanded {
-            let share = if data.two_columns { 2.0 } else { 1.0 };
-            let room =
-                self.monitor_surface_width(metrics) / share - metrics.space(spacing::SNUG) * 2.0;
+            // The page's margins, the gap between two cards and the cards' own padding.
+            let margin = metrics.space(spacing::SNUG) * 2.0;
+            let padding = metrics.space(spacing::BASE) * 2.0;
+            let width = self.monitor_surface_width(metrics) - margin;
+            let room = if data.two_columns {
+                (width - metrics.space(spacing::BASE)) / 2.0 - padding
+            } else {
+                width - padding
+            };
             let cols = ((room / metrics.scale(CORE_MIN_WIDTH)).floor() as usize).clamp(1, 8);
             let mut grid = div()
                 .flex()
                 .flex_col()
-                .gap(metrics.scale(spacing::HAIRLINE))
+                .gap(metrics.space(spacing::TIGHT))
                 .debug_selector(|| "monitor.cpu.cores.grid".to_owned());
             for chunk in cores.chunks(cols) {
                 let mut row = div()
                     .flex()
                     .w_full()
                     .min_w_0()
-                    .gap(metrics.scale(spacing::TIGHT));
+                    .gap(metrics.space(spacing::BASE));
                 for core in chunk {
                     let core_idx = core.core_index;
                     let pct_text = format_percent(core.usage_percent, ux.metric_unavailable);
                     let pct = core.usage_percent.unwrap_or(0.0).clamp(0.0, 100.0);
-                    row = row.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(metrics.scale(spacing::HAIRLINE))
-                            .debug_selector(move || format!("monitor.cpu.core.{core_idx}"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(metrics.caption_size())
-                                    .font_family(crate::app::terminal::monospace_family())
-                                    .child(
-                                        div()
-                                            .text_color(theme::swatch(palette::TEXT_MUTED))
-                                            .child(core.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                            .child(pct_text),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(metrics.scale(PER_CORE_BAR_HEIGHT))
-                                    .rounded(px(radius::SMALL))
-                                    .bg(theme::swatch(palette::SURFACE_HOVER))
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(gpui::relative(pct / 100.0))
-                                            .bg(usage_fill(pct, theme::swatch(palette::ACCENT))),
-                                    ),
-                            ),
-                    );
+                    row =
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(metrics.scale(spacing::HAIRLINE))
+                                .debug_selector(move || format!("monitor.cpu.core.{core_idx}"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(metrics.caption_size())
+                                        .child(
+                                            div()
+                                                .text_color(theme::swatch(palette::TEXT_MUTED))
+                                                .child(core.label.clone()),
+                                        )
+                                        .child(
+                                            components::tabular(div())
+                                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                                                .child(pct_text),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(metrics.scale(PER_CORE_BAR_HEIGHT))
+                                        .rounded(px(radius::SMALL))
+                                        .bg(theme::swatch(palette::SURFACE_HOVER))
+                                        .overflow_hidden()
+                                        .child(div().h_full().w(gpui::relative(pct / 100.0)).bg(
+                                            usage_fill(pct, theme::swatch(palette::CHART_CPU)),
+                                        )),
+                                ),
+                        );
                 }
-                grid = grid.child(row);
+                // A short last row keeps the columns of the others.
+                let missing = cols.min(cores.len()) - chunk.len();
+                grid = grid.child(row.children((0..missing).map(|_| div().flex_1())));
             }
             parts.push(grid);
         }
@@ -497,44 +592,51 @@ impl ShelluneView {
             ux,
             ..
         } = *data;
-        let color = theme::swatch(palette::POSITIVE);
         let series = data.trends.then(|| state.memory_series());
         let usage = snapshot.memory.map(|m| m.usage_percent);
-        let line = snapshot.memory.map_or_else(
-            || ux.metric_unavailable.to_owned(),
-            |m| {
-                let mut line = format!(
-                    "{} / {} · {}",
-                    format_bytes(m.used_bytes),
-                    format_bytes(m.total_bytes),
-                    copy::fill(
-                        ux.memory_available,
-                        &[("avail", &format_bytes(m.available_bytes))],
-                    )
-                );
-                if let Some(cached) = m.cached_bytes {
-                    line.push_str(" · ");
-                    line.push_str(&copy::fill(
-                        ux.memory_cached,
-                        &[("cache", &format_bytes(cached))],
-                    ));
-                }
-                line
-            },
-        );
-        let trend = usage_trend(series.as_ref(), usage, color, metrics);
+        let color = trend_color(usage, palette::CHART_MEMORY);
+        let line = snapshot.memory.map_or_else(String::new, |m| {
+            let mut line = copy::fill(
+                ux.memory_available,
+                &[("avail", &format_bytes(m.available_bytes))],
+            );
+            if let Some(cached) = m.cached_bytes {
+                line.push_str(" · ");
+                line.push_str(&copy::fill(
+                    ux.memory_cached,
+                    &[("cache", &format_bytes(cached))],
+                ));
+            }
+            line
+        });
+        let trend = series
+            .as_ref()
+            .and_then(|series| charts::percent_sparkline(series, color))
+            .unwrap_or_else(|| {
+                data.no_trend(
+                    snapshot
+                        .memory
+                        .map(|memory| monitor_memory_progress_bar(memory, metrics)),
+                )
+            });
         let summary = Summary {
-            title: ux.memory_label.to_owned(),
+            title: ux.memory_label,
             subject: None,
             usage,
             value: usage_value(usage, ux.metric_unavailable, metrics),
+            brief: snapshot
+                .memory
+                .map(|m| used_of_total(m.used_bytes, m.total_bytes)),
+            hint: None,
             trend,
             line,
+            alerts: Vec::new(),
         };
 
         let mut details = Vec::new();
+        let mut chart = None;
         if data.open(MonitorChartKind::Memory) {
-            let chart = series.and_then(|series| {
+            chart = series.and_then(|series| {
                 self.monitor_interactive_percent_chart(
                     session_id,
                     MonitorChartKind::Memory,
@@ -547,11 +649,6 @@ impl ShelluneView {
                     cx,
                 )
             });
-            details.extend(chart.or_else(|| {
-                snapshot
-                    .memory
-                    .map(|memory| monitor_memory_progress_bar(memory, metrics))
-            }));
             if let Some(swap) = snapshot.swap {
                 details.push(
                     div()
@@ -598,80 +695,11 @@ impl ShelluneView {
             data,
             MonitorChartKind::Memory,
             summary,
+            chart,
             Vec::new(),
             details,
             cx,
         )
-    }
-
-    /// The host's facts, folded until asked for: they rarely change and are not what a
-    /// look at the monitor is for (R7).
-    fn monitor_host_section(
-        &self,
-        session_id: SessionId,
-        host: &HostSystemInfo,
-        expanded: bool,
-        load_not_applicable: bool,
-        metrics: Metrics,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let locale = self.workspace.locale();
-        let ux = monitor_ux_for(locale);
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(metrics.space(spacing::HAIRLINE))
-            .debug_selector(|| "monitor.host".to_owned())
-            .child(
-                self.monitor_stop(
-                    // Its name stands under the names of the sections and its arrow under
-                    // theirs, rather than an arrow in front of the name.
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
-                        .min_w_0()
-                        .min_h(metrics.hit_target())
-                        .px(metrics.space(spacing::TIGHT))
-                        .rounded(metrics.radius_small())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::swatch(palette::SURFACE_HOVER)))
-                        .child(
-                            div()
-                                .text_size(metrics.label_size())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                                .child(ux.host_info),
-                        )
-                        .child(icons::icon(
-                            if expanded {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::TEXT_MUTED),
-                        ))
-                        .id("monitor.host.toggle"),
-                )
-                .debug_selector(|| "monitor.host.toggle".to_owned())
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    let st = view.monitor.ensure(session_id, &view.monitor_prefs);
-                    st.host_expanded = !st.host_expanded;
-                    cx.notify();
-                })),
-            )
-            .when(expanded, |section| {
-                section.child(monitor_host_card(
-                    host,
-                    load_not_applicable,
-                    locale,
-                    ux,
-                    metrics,
-                ))
-            })
     }
 
     /// One dropdown for the mount point: system volumes left out, `/` first, long paths
@@ -752,7 +780,6 @@ impl ShelluneView {
             ..
         } = *data;
         let section = MonitorChartKind::Disk;
-        let color = theme::swatch(palette::ACCENT);
         let selected = state.selected_disk_mount.as_deref();
         let ranked = ranked_disks(&snapshot.disks);
         let active = selected
@@ -760,50 +787,36 @@ impl ShelluneView {
             .or_else(|| ranked.first().copied());
         let Some(disk) = active else {
             let summary = Summary {
-                title: ux.disk_label.to_owned(),
+                title: ux.disk_label,
                 subject: None,
                 usage: None,
                 value: usage_value(None, ux.metric_unavailable, metrics),
-                trend: None,
-                line: ux.no_disks.to_owned(),
+                brief: Some(ux.no_disks.to_owned()),
+                hint: None,
+                trend: data.no_trend(None),
+                line: String::new(),
+                alerts: Vec::new(),
             };
             let details = if data.open(section) {
                 self.monitor_disk_io(data, cx).into_iter().collect()
             } else {
                 Vec::new()
             };
-            return self.monitor_section(data, section, summary, Vec::new(), details, cx);
+            return self.monitor_section(data, section, summary, None, Vec::new(), details, cx);
         };
         let open = data.open(section);
+        let color = trend_color(Some(disk.usage_percent), palette::CHART_DISK);
         let series = data.trends.then(|| state.selected_disk_series());
-        let summary = Summary {
-            title: ux.disk_label.to_owned(),
-            subject: (!open).then(|| disk.mount_point.clone()),
-            usage: Some(disk.usage_percent),
-            value: usage_value(Some(disk.usage_percent), ux.metric_unavailable, metrics),
-            trend: usage_trend(series.as_ref(), Some(disk.usage_percent), color, metrics),
-            line: format!(
-                "{} · {} / {} · {}",
-                disk.mount_point,
-                format_bytes(disk.used_bytes),
-                format_bytes(disk.total_bytes),
-                copy::fill(
-                    ux.disk_available,
-                    &[("free", &format_bytes(disk.available_bytes))],
-                )
-            ),
-        };
-
+        let mut alerts = Vec::new();
         let low = disk.usage_percent >= MONITOR_LOW_DISK_PERCENT;
-        let mut files = self.monitor_open_mount(data, &disk.mount_point, cx);
-        let mut notes = Vec::new();
         if low {
-            notes.push(
+            alerts.push(
                 div()
                     .flex()
-                    .min_w_0()
+                    .flex_none()
                     .items_center()
-                    .gap(metrics.space(spacing::NARROW))
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .whitespace_nowrap()
                     .text_size(metrics.caption_size())
                     .text_color(theme::swatch(palette::WARNING))
                     .debug_selector(|| "monitor.disk.low".to_owned())
@@ -812,64 +825,48 @@ impl ShelluneView {
                         metrics.small_icon_size(),
                         theme::swatch(palette::WARNING),
                     ))
-                    .child(div().flex_1().min_w_0().truncate().child(copy::fill(
+                    .child(copy::fill(
                         ux.disk_low,
                         &[("free", &format_bytes(disk.available_bytes))],
-                    )))
-                    .children(files.take()),
+                    ))
+                    .into_any_element(),
             );
         }
-        let other_low = ranked.iter().filter(|d| {
-            d.mount_point != disk.mount_point && d.usage_percent >= MONITOR_LOW_DISK_PERCENT
-        });
-        let count = other_low.clone().count();
-        if let Some(fullest) = other_low.max_by(|a, b| a.usage_percent.total_cmp(&b.usage_percent))
-        {
-            let mount = fullest.mount_point.clone();
-            let usage = format_percent(Some(fullest.usage_percent), ux.metric_unavailable);
-            let hint = copy::fill(ux.disk_jump, &[("mount", &mount), ("usage", &usage)]);
-            notes.push(
-                div().flex().child(
-                    self.monitor_stop(div().id("monitor.disk.other_high"))
-                        .flex()
-                        .items_center()
-                        .h(metrics.hit_target())
-                        .gap(metrics.space(spacing::NARROW))
-                        .rounded(metrics.radius_small())
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::WARNING))
-                        .hover(|style| style.bg(theme::swatch(palette::WARNING_TINT)))
-                        .debug_selector(|| "monitor.disk.other_high".to_owned())
-                        .cursor_pointer()
-                        .tooltip(components::tooltip(hint))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let state = view.monitor.ensure(session_id, &view.monitor_prefs);
-                            state.selected_disk_mount = Some(mount.clone());
-                            state.open_dropdown = None;
-                            state.chart_hover = None;
-                            cx.notify();
-                        }))
-                        .child(icons::icon(
-                            Icon::AlertTriangle,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::WARNING),
-                        ))
-                        .child(copy::fill(
-                            ux.disk_other_high,
-                            &[("count", &count.to_string())],
-                        ))
-                        .child(icons::icon(
-                            Icon::ArrowRight,
-                            metrics.small_icon_size(),
-                            theme::swatch(palette::WARNING),
-                        )),
-                ),
-            );
+        let mut notes = Vec::new();
+        if let Some(others) = self.monitor_other_low_disks(data, &ranked, &disk.mount_point, cx) {
+            // A panel has room for one of the two beside the name.
+            if low && !data.two_columns {
+                notes.push(div().flex().child(others));
+            } else {
+                alerts.push(others.into_any_element());
+            }
         }
+        let files = self.monitor_open_mount(data, &disk.mount_point, cx);
+        let summary = Summary {
+            title: ux.disk_label,
+            subject: Some(disk.mount_point.clone()),
+            usage: Some(disk.usage_percent),
+            value: usage_value(Some(disk.usage_percent), ux.metric_unavailable, metrics),
+            brief: Some(used_of_total(disk.used_bytes, disk.total_bytes)),
+            // A long path is cut beside the name.
+            hint: Some(disk.mount_point.clone()),
+            trend: data.usage_trend(series.as_ref(), Some(disk.usage_percent), color),
+            // The warning about a full disk says what is left.
+            line: if low {
+                String::new()
+            } else {
+                copy::fill(
+                    ux.disk_available,
+                    &[("free", &format_bytes(disk.available_bytes))],
+                )
+            },
+            alerts,
+        };
 
+        let mut chart = None;
         let mut details = Vec::new();
         if open {
-            details.extend(series.and_then(|series| {
+            chart = series.and_then(|series| {
                 self.monitor_interactive_percent_chart(
                     session_id,
                     section,
@@ -881,7 +878,7 @@ impl ShelluneView {
                     metrics,
                     cx,
                 )
-            }));
+            });
             let picking = state.open_dropdown == Some(MonitorDropdown::DiskMount);
             let mut controls = div()
                 .ml(-metrics.space(spacing::TIGHT))
@@ -911,7 +908,72 @@ impl ShelluneView {
             }
             details.extend(self.monitor_disk_io(data, cx));
         }
-        self.monitor_section(data, section, summary, notes, details, cx)
+        self.monitor_section(data, section, summary, chart, notes, details, cx)
+    }
+
+    /// Names how many mounts other than `shown` are low on space, and shows the fullest.
+    fn monitor_other_low_disks(
+        &self,
+        data: &ResourceData<'_>,
+        ranked: &[&DiskMountUsage],
+        shown: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (metrics, ux, session_id) = (data.metrics, data.ux, data.session_id);
+        let low = |disk: &DiskMountUsage| disk.usage_percent >= MONITOR_LOW_DISK_PERCENT;
+        let others: Vec<_> = ranked
+            .iter()
+            .filter(|disk| disk.mount_point != shown && low(disk))
+            .collect();
+        let fullest = others
+            .iter()
+            .max_by(|a, b| a.usage_percent.total_cmp(&b.usage_percent))?;
+        // Beside the warning about the mount that is shown, "one more" says enough.
+        let words = if data.two_columns && ranked.iter().any(|d| d.mount_point == shown && low(d)) {
+            ux.disk_other_short
+        } else {
+            ux.disk_other_high
+        };
+        let mount = fullest.mount_point.clone();
+        let usage = format_percent(Some(fullest.usage_percent), ux.metric_unavailable);
+        let hint = copy::fill(ux.disk_jump, &[("mount", &mount), ("usage", &usage)]);
+        Some(
+            self.monitor_stop(div().id("monitor.disk.other_high"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(theme::HIT_TARGET))
+                .px(metrics.space(spacing::NARROW))
+                .gap(metrics.space(spacing::HAIRLINE))
+                .rounded(metrics.radius_small())
+                .whitespace_nowrap()
+                .text_size(metrics.caption_size())
+                .text_color(theme::swatch(palette::WARNING))
+                .bg(theme::swatch(palette::WARNING_TINT))
+                .debug_selector(|| "monitor.disk.other_high".to_owned())
+                .cursor_pointer()
+                .tooltip(components::tooltip(hint))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    // It stands on the card's own button.
+                    cx.stop_propagation();
+                    let state = view.monitor.ensure(session_id, &view.monitor_prefs);
+                    state.selected_disk_mount = Some(mount.clone());
+                    state.open_dropdown = None;
+                    state.chart_hover = None;
+                    cx.notify();
+                }))
+                .child(icons::icon(
+                    Icon::AlertTriangle,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::WARNING),
+                ))
+                .child(copy::fill(words, &[("count", &others.len().to_string())]))
+                .child(icons::icon(
+                    Icon::ArrowRight,
+                    metrics.small_icon_size(),
+                    theme::swatch(palette::WARNING),
+                )),
+        )
     }
 
     /// The way from a mount point to its files, on a host whose files can be browsed.
@@ -994,13 +1056,13 @@ impl ShelluneView {
                             .child(monitor_legend_kv_row(
                                 wb.monitor_disk_io_read,
                                 rate_text(rate.read_bytes_per_sec, ux.metric_unavailable),
-                                theme::swatch(palette::ACCENT),
+                                theme::swatch(palette::CHART_DOWN),
                                 metrics,
                             ))
                             .child(monitor_legend_kv_row(
                                 wb.monitor_disk_io_write,
                                 rate_text(rate.write_bytes_per_sec, ux.metric_unavailable),
-                                theme::swatch(palette::POSITIVE),
+                                theme::swatch(palette::CHART_UP),
                                 metrics,
                             )),
                     );
@@ -1011,12 +1073,12 @@ impl ShelluneView {
                             (
                                 wb.monitor_disk_io_read,
                                 read_series,
-                                theme::swatch(palette::ACCENT),
+                                theme::swatch(palette::CHART_DOWN),
                             ),
                             (
                                 wb.monitor_disk_io_write,
                                 write_series,
-                                theme::swatch(palette::POSITIVE),
+                                theme::swatch(palette::CHART_UP),
                             ),
                             chart_hover,
                             trend_height,
@@ -1187,48 +1249,73 @@ impl ShelluneView {
         } = *data;
         let section = MonitorChartKind::Network;
         let colors = (
-            theme::swatch(palette::ACCENT),
-            theme::swatch(palette::POSITIVE),
+            theme::swatch(palette::CHART_DOWN),
+            theme::swatch(palette::CHART_UP),
         );
         let Some(net) = state.active_interface(&snapshot.net) else {
             let summary = Summary {
-                title: ux.network_label.to_owned(),
+                title: ux.network_label,
                 subject: None,
                 usage: None,
                 value: usage_value(None, ux.metric_unavailable, metrics),
-                trend: None,
-                line: ux.no_interfaces.to_owned(),
+                brief: Some(ux.no_interfaces.to_owned()),
+                hint: None,
+                trend: data.no_trend(None),
+                line: String::new(),
+                alerts: Vec::new(),
             };
-            return self.monitor_section(data, section, summary, Vec::new(), Vec::new(), cx);
+            return self.monitor_section(data, section, summary, None, Vec::new(), Vec::new(), cx);
         };
         let series = data.trends.then(|| state.selected_net_series());
         let rate = |arrow: &'static str, rate: Option<f64>, color: gpui::Rgba| {
+            let figure = match rate.filter(|rate| rate.is_finite() && *rate >= 0.0) {
+                Some(rate) => {
+                    let text = format_rate(Some(rate));
+                    let (value, unit) = text.split_once(' ').unwrap_or((&text, ""));
+                    components::big_number(
+                        value.to_owned(),
+                        Some(unit.to_owned().into()),
+                        palette::TEXT_PRIMARY,
+                        metrics,
+                    )
+                }
+                None => missing_value(ux.metric_unavailable, metrics),
+            };
             div()
                 .flex()
-                .justify_end()
+                .flex_none()
+                .items_center()
                 .gap(metrics.space(spacing::HAIRLINE))
-                .whitespace_nowrap()
-                .child(div().text_color(color).child(arrow))
-                .child(rate_text(rate, ux.metric_unavailable))
+                .child(
+                    div()
+                        .text_size(metrics.title_size())
+                        .font_weight(metrics.title_weight())
+                        .text_color(color)
+                        .child(arrow),
+                )
+                .child(figure)
         };
         let summary = Summary {
-            title: ux.network_label.to_owned(),
-            subject: None,
+            title: ux.network_label,
+            subject: Some(net.name.clone()),
             usage: None,
             value: div()
                 .flex()
-                .flex_col()
-                .text_size(metrics.caption_size())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                .flex_1()
+                .min_w_0()
+                .justify_between()
+                .gap(metrics.space(spacing::TIGHT))
                 .child(rate("↓", net.rx_bytes_per_sec, colors.0))
                 .child(rate("↑", net.tx_bytes_per_sec, colors.1)),
+            brief: None,
+            hint: None,
             trend: series
                 .as_ref()
-                .and_then(|series| charts::rate_sparkline(series, colors)),
+                .and_then(|series| charts::rate_sparkline(series, colors))
+                .unwrap_or_else(|| data.no_trend(None)),
+            alerts: Vec::new(),
             line: format!(
-                "{} · {} {} {} · {} {}",
-                net.name,
+                "{} {} {} · {} {}",
                 ux.net_total,
                 ux.net_rx,
                 format_bytes(net.rx_bytes_total),
@@ -1238,8 +1325,9 @@ impl ShelluneView {
         };
 
         let mut details = Vec::new();
+        let mut chart = None;
         if data.open(section) {
-            details.extend(series.and_then(|(rx, tx)| {
+            chart = series.and_then(|(rx, tx)| {
                 self.monitor_interactive_rate_chart(
                     session_id,
                     section,
@@ -1251,7 +1339,7 @@ impl ShelluneView {
                     metrics,
                     cx,
                 )
-            }));
+            });
             if snapshot.net.len() > 1 {
                 let picking = state.open_dropdown == Some(MonitorDropdown::NetIface);
                 details.push(
@@ -1274,30 +1362,90 @@ impl ShelluneView {
                 );
             }
         }
-        self.monitor_section(data, section, summary, Vec::new(), details, cx)
+        self.monitor_section(data, section, summary, chart, Vec::new(), details, cx)
     }
 }
 
-/// `sections` one under another, or two to a row when there is room (R8).
-fn monitor_columns(sections: Vec<Div>, two_columns: bool, metrics: Metrics) -> Vec<Div> {
-    if !two_columns {
-        return sections;
+/// One card of the page, or a closer one in the panel.
+fn resource_card(fullscreen: bool, metrics: Metrics) -> Div {
+    components::card(metrics)
+        .gap(card_gap(metrics))
+        .p(card_padding(fullscreen, metrics))
+}
+
+fn card_padding(fullscreen: bool, metrics: Metrics) -> Pixels {
+    metrics.space(if fullscreen {
+        spacing::BASE
+    } else {
+        spacing::SNUG
+    })
+}
+
+/// Between the lines of a card.
+fn card_gap(metrics: Metrics) -> Pixels {
+    metrics.space(spacing::HAIRLINE)
+}
+
+/// The least and the most height of a trend.
+const fn trend_heights(fullscreen: bool) -> (f32, f32) {
+    if fullscreen {
+        PAGE_TREND_HEIGHTS
+    } else {
+        PANEL_TREND_HEIGHTS
     }
-    let mut rows = Vec::with_capacity(sections.len().div_ceil(2));
-    let mut sections = sections.into_iter();
-    while let Some(left) = sections.next() {
-        let right = sections.next().unwrap_or_else(div);
+}
+
+/// How tall a folded card grows: its name, its value and the tallest trend.
+fn folded_card_max_height(fullscreen: bool, metrics: Metrics) -> Pixels {
+    card_padding(fullscreen, metrics) * 2.0
+        + px(components::HAIRLINE_WIDTH) * 2.0
+        + metrics.scale(theme::HIT_TARGET + READING_HEIGHT + trend_heights(fullscreen).1)
+        + card_gap(metrics) * 2.0
+}
+
+/// `cards`, each with whether it is open, one under another, or two to a row when there is
+/// room (R1). The rows share the height that is left, and one without an open card stops at
+/// `max`. Folded cards of a row are even; beside an open one, a card keeps its own height, so
+/// that no trend is stretched to the length of another card's details.
+fn card_rows(
+    cards: Vec<(Div, bool)>,
+    two_columns: bool,
+    gap: Pixels,
+    max: Option<Pixels>,
+) -> Vec<Div> {
+    let mut rows = Vec::with_capacity(cards.len());
+    let mut cards = cards.into_iter().peekable();
+    while cards.peek().is_some() {
+        let row: Vec<_> = cards
+            .by_ref()
+            .take(if two_columns { 2 } else { 1 })
+            .collect();
+        let opened = row.iter().filter(|(_, open)| *open).count();
         rows.push(
             div()
                 .flex()
+                .flex_grow()
+                .flex_shrink_0()
                 .w_full()
                 .min_w_0()
-                .gap(metrics.roomy(spacing::WIDE, spacing::SPACIOUS))
-                .child(left.flex_1())
-                .child(right.flex_1()),
+                .gap(gap)
+                .when_some(max.filter(|_| opened == 0), |row, max| row.max_h(max))
+                .children(row.into_iter().map(|(card, open)| {
+                    let fills = opened == 0 || (open && opened == 1);
+                    // The same box around either, so that the columns stay equally wide.
+                    div().flex().flex_col().flex_1().min_w_0().child(if fills {
+                        card.flex_grow().flex_shrink_0()
+                    } else {
+                        card.flex_none()
+                    })
+                })),
         );
     }
     rows
+}
+
+fn used_of_total(used: u64, total: u64) -> String {
+    format!("{} / {}", format_bytes(used), format_bytes(total))
 }
 
 /// A disclosure without an edge: it stands among a section's own lines.
@@ -1310,32 +1458,28 @@ fn quiet_disclosure(open: bool, title: impl Into<SharedString>, metrics: Metrics
 
 /// The current usage, amber from [`MONITOR_WARNING_USAGE_PERCENT`] and red from
 /// [`MONITOR_HIGH_USAGE_PERCENT`].
-fn usage_value(percent: Option<f32>, missing: &str, metrics: Metrics) -> Div {
-    let value = div().whitespace_nowrap().font_weight(FontWeight::SEMIBOLD);
+fn usage_value(percent: Option<f32>, missing: &'static str, metrics: Metrics) -> Div {
     match percent.filter(|p| p.is_finite()) {
-        Some(percent) => value
-            .text_size(metrics.title_size())
-            .text_color(usage_fill(percent, theme::swatch(palette::TEXT_PRIMARY)))
-            .child(format_percent(Some(percent), missing)),
-        None => value
-            .text_size(metrics.caption_size())
-            .text_color(theme::swatch(palette::TEXT_MUTED))
-            .child(missing.to_owned()),
+        Some(percent) => {
+            let ink = match usage_tone(percent) {
+                Tone::Danger => palette::DANGER,
+                Tone::Warning => palette::WARNING,
+                _ => palette::TEXT_PRIMARY,
+            };
+            components::big_number(format!("{percent:.1}"), Some("%".into()), ink, metrics)
+        }
+        None => missing_value(missing, metrics),
     }
 }
 
-/// The small trend, or the usage as a bar until there are two samples to join.
-fn usage_trend(
-    series: Option<&TrendSeriesF32>,
-    usage: Option<f32>,
-    color: gpui::Rgba,
-    metrics: Metrics,
-) -> Option<AnyElement> {
-    series
-        .and_then(|series| charts::percent_sparkline(series, color))
-        .or_else(|| {
-            usage.map(|usage| monitor_progress_bar(usage, color, metrics).into_any_element())
-        })
+/// The word in the place of a value that was not reported.
+fn missing_value(word: &'static str, metrics: Metrics) -> Div {
+    div()
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(metrics.label_size())
+        .text_color(theme::swatch(palette::TEXT_MUTED))
+        .child(word)
 }
 
 fn reading_detail(text: String, metrics: Metrics) -> Div {
@@ -1429,7 +1573,7 @@ fn monitor_progress_bar(percent: f32, fill: gpui::Rgba, metrics: Metrics) -> Div
 
 fn monitor_memory_progress_bar(memory: MemoryUsage, metrics: Metrics) -> Div {
     let used_pct = memory.usage_percent.clamp(0.0, 100.0);
-    let fill = usage_fill(memory.usage_percent, theme::swatch(palette::POSITIVE));
+    let fill = trend_color(Some(memory.usage_percent), palette::CHART_MEMORY);
     let cached_pct = memory
         .cached_bytes
         .filter(|_| memory.total_bytes > 0)
@@ -1454,32 +1598,26 @@ fn monitor_memory_progress_bar(memory: MemoryUsage, metrics: Metrics) -> Div {
         })
 }
 
-/// Host identity as a key-value grid; the load average is labelled 1/5/15 and, where the
-/// platform has none (Windows), says "Not applicable" instead of 0 (R2, R3).
+/// The host's facts: side by side on a page, one under another in a panel (R2). The load
+/// average is labelled 1/5/15 and, where the platform has none (Windows), says "Not
+/// applicable" instead of 0.
 fn monitor_host_card(
     host: &HostSystemInfo,
     load_not_applicable: bool,
+    fullscreen: bool,
+    side_by_side: bool,
     locale: copy::Locale,
-    ux: &MonitorUxStrings,
     metrics: Metrics,
 ) -> Div {
-    let missing = || ux.metric_unavailable.to_owned();
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .gap(metrics.space(spacing::HAIRLINE))
-        .px(metrics.space(spacing::TIGHT))
-        .debug_selector(|| "monitor.host.details".to_owned());
+    let ux = monitor_ux_for(locale);
     let kernel = match (host.kernel.as_ref(), host.arch.as_ref()) {
-        (Some(kernel), Some(arch)) => format!("{kernel} ({arch})"),
-        (Some(kernel), None) => kernel.clone(),
-        (None, Some(arch)) => arch.clone(),
-        (None, None) => missing(),
+        (Some(kernel), Some(arch)) => Some(format!("{kernel} ({arch})")),
+        (kernel, arch) => kernel.or(arch).cloned(),
     };
     let load = if load_not_applicable {
-        ux.load_not_applicable.to_owned()
+        Some(ux.load_not_applicable.to_owned())
     } else {
-        host.load_avg.map_or_else(missing, |load| {
+        host.load_avg.map(|load| {
             let base = format!("{:.2} / {:.2} / {:.2}", load[0], load[1], load[2]);
             match host.cpu_cores {
                 Some(cores) => format!(
@@ -1490,12 +1628,9 @@ fn monitor_host_card(
             }
         })
     };
-    let pairs: [(&str, String); 5] = [
-        (
-            ux.hostname_label,
-            host.hostname.clone().unwrap_or_else(missing),
-        ),
-        (ux.os_label, host.os_name.clone().unwrap_or_else(missing)),
+    let facts = [
+        (ux.hostname_label, host.hostname.clone()),
+        (ux.os_label, host.os_name.clone()),
         (
             if host.kernel.is_some() {
                 ux.kernel_label
@@ -1506,13 +1641,67 @@ fn monitor_host_card(
         ),
         (
             ux.uptime_label,
-            host.uptime_secs
-                .map_or_else(missing, |secs| format_uptime(secs, locale)),
+            host.uptime_secs.map(|secs| format_uptime(secs, locale)),
         ),
         (ux.load_label, load),
-    ];
-    for (key, value) in pairs {
-        card = card.child(monitor_kv_row(key, value, metrics));
-    }
-    card
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (name, value))| {
+        let missing = value.is_none();
+        let value = value.unwrap_or_else(|| ux.metric_unavailable.to_owned());
+        let name = div()
+            .flex_none()
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_MUTED))
+            .child(name);
+        let value = div()
+            .id(("monitor.host.fact", index))
+            .min_w_0()
+            .truncate()
+            .text_color(theme::swatch(if missing {
+                palette::TEXT_MUTED
+            } else {
+                palette::TEXT_PRIMARY
+            }))
+            .tooltip(components::tooltip(value.clone()))
+            .child(value);
+        let fact = div()
+            .flex()
+            .min_w_0()
+            .debug_selector(move || format!("monitor.host.fact.{index}"));
+        if side_by_side {
+            // As wide as its words, with an equal share of what is left.
+            fact.flex_col()
+                .flex_grow()
+                .flex_shrink()
+                .gap(metrics.space(spacing::HALF))
+                .child(name)
+                .child(value.text_size(metrics.label_size()))
+        } else {
+            fact.items_center()
+                .gap(metrics.space(spacing::TIGHT))
+                .child(name.w(metrics.scale(FACT_NAME_WIDTH)))
+                .child(value.flex_1().text_size(metrics.caption_size()))
+        }
+    });
+    resource_card(fullscreen, metrics)
+        .flex_none()
+        .gap(metrics.space(spacing::TIGHT))
+        .debug_selector(|| "monitor.host".to_owned())
+        .child(components::card_heading(ux.host_info, None, None, metrics))
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .debug_selector(|| "monitor.host.details".to_owned())
+                .map(|list| {
+                    if side_by_side {
+                        list.gap(metrics.space(spacing::LOOSE))
+                    } else {
+                        list.flex_col().gap(metrics.space(spacing::HAIRLINE))
+                    }
+                })
+                .children(facts),
+        )
 }

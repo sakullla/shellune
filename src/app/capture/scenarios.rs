@@ -225,6 +225,9 @@ impl Scenario {
                 crate::app::DEFAULT_WINDOW_SIZE
             }
             "files-split" => (1680.0, 940.0),
+            "monitor-fullscreen-1080p" => (1920.0, 1080.0),
+            // Every component of the catalogue in one shot.
+            "design-catalog" => (1440.0, 1500.0),
             // Multi-density IDE workbench verification matrix (R1-R10):
             // 1920x1080@100%, 1536x864 (1080p@125%), 2560x1440.
             "workbench-home-1080p" | "workbench-terminal-1080p" => (1920.0, 1080.0),
@@ -5443,7 +5446,7 @@ macro_rules! monitor_list {
             title: concat!("监控 · ", $label),
             category: Category::Terminal,
             fixture: "display-only terminal with synthetic telemetry",
-            evidence: "checks list columns and actions. No live operations or sampling",
+            evidence: "checks the one line of controls, the table in its card, and the chosen row's details with the harmful commands apart. No live operations or sampling",
             start: || page(Destination::LocalShells),
             prepare: nothing,
             install: |view, window, cx| {
@@ -7482,8 +7485,8 @@ pub const SCENARIOS: &[Scenario] = &[
         id: "monitor-side",
         title: "监控 · 终端侧栏（资源）",
         category: Category::Terminal,
-        fixture: "one display-only local terminal with the Monitor docked beside it holding a fixed resource snapshot; polling frozen",
-        evidence: "shows the Monitor's own header (target, status, last update), the sub-tab bar with interval dropdown and the resource cards; nothing of this machine was sampled",
+        fixture: "one display-only local terminal with the Monitor docked beside it holding a minute of fixed resource samples; polling frozen",
+        evidence: "shows the title, the last sample's age and the controls in one row, the tabs in the next, and four resource cards with value, key figure and trend in view; nothing of this machine was sampled",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_monitor_side,
@@ -7496,7 +7499,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "监控 · 本机进程",
         category: Category::Terminal,
         fixture: "one display-only local terminal with this machine's Monitor on Processes holding a fixed list with one row open; polling frozen",
-        evidence: "shows the sortable process table, fixed-width numeric columns, key-value details and the Send signal menu trigger; no process was signalled",
+        evidence: "shows the sortable process table in its card, shares over their bars, and the chosen row with its details and commands on one fill; no process was signalled",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_monitor_local,
@@ -7512,10 +7515,10 @@ pub const SCENARIOS: &[Scenario] = &[
     monitor_list!("containers-side", "侧栏容器", Containers, false),
     Scenario {
         id: "monitor-trends-side",
-        title: "监控 · 侧栏趋势",
+        title: "监控 · 侧栏详情",
         category: Category::Terminal,
-        fixture: "a display-only terminal with synthetic resource samples",
-        evidence: "checks layout and graph rendering with polling frozen",
+        fixture: "the monitor-side fixture with the processor's and the disk's cards open",
+        evidence: "shows the whole charts with their scale, every core, the mount picker and the disk's reads and writes; polling frozen",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: |view, window, cx| {
@@ -7528,15 +7531,31 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         id: "monitor-trends-fullscreen",
-        title: "监控 · 全屏趋势",
+        title: "监控 · 全屏详情",
         category: Category::Terminal,
-        fixture: "a display-only terminal with synthetic resource samples",
-        evidence: "checks layout and graph rendering with polling frozen",
+        fixture: "the monitor-fullscreen fixture with the processor's and the disk's cards open",
+        evidence: "shows the whole charts with their scale, every core, the mount picker and the disk's reads and writes; polling frozen",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: |view, window, cx| {
             show_terminal(view, window, cx)?;
             view.capture_monitor_trends(crate::app::monitor::MonitorTab::Resources, true, cx)
+        },
+        ready: |view, _| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, true)
+        },
+    },
+    Scenario {
+        id: "monitor-first-sample",
+        title: "监控 · 首次采样",
+        category: Category::Terminal,
+        fixture: "the monitor-fullscreen fixture with a single sample",
+        evidence: "shows what stands in for a trend until there are two samples, in cards of the same height; polling frozen",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: |view, window, cx| {
+            show_terminal(view, window, cx)?;
+            view.capture_monitor_first_sample(true, cx)
         },
         ready: |view, _| {
             view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, true)
@@ -7599,7 +7618,20 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "监控 · 全屏（资源）",
         category: Category::Terminal,
         fixture: "the monitor-side fixture expanded to the whole window; polling frozen",
-        evidence: "shows the resource cards in two columns, the folded host facts and the dock-back control; nothing of this machine was sampled",
+        evidence: "shows the four resource cards in two columns with their trends filling the height, the host's facts side by side and the dock-back control; nothing of this machine was sampled",
+        start: || page(Destination::LocalShells),
+        prepare: nothing,
+        install: show_monitor_fullscreen,
+        ready: |view, _cx| {
+            view.capture_monitor_ready(crate::app::monitor::MonitorTab::Resources, true)
+        },
+    },
+    Scenario {
+        id: "monitor-fullscreen-1080p",
+        title: "监控 · 全屏资源（1920×1080）",
+        category: Category::Terminal,
+        fixture: "the monitor-fullscreen fixture at 1920x1080; polling frozen",
+        evidence: "shows the trends taking the height a large window has left; nothing of this machine was sampled",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_monitor_fullscreen,
@@ -7612,7 +7644,7 @@ pub const SCENARIOS: &[Scenario] = &[
         title: "监控 · 全屏（进程）",
         category: Category::Terminal,
         fixture: "the monitor-local fixture expanded to the whole window; polling frozen",
-        evidence: "shows the process table with its command line, state and run time columns; no process was signalled",
+        evidence: "shows the process table in its card with the command line, state and run time columns, and one line of controls; no process was signalled",
         start: || page(Destination::LocalShells),
         prepare: nothing,
         install: show_monitor_fullscreen_processes,
@@ -9461,12 +9493,13 @@ pub const SCENARIOS: &[Scenario] = &[
         category: Category::Design,
         fixture: "no data; the window draws the component catalogue (src/app/catalog.rs) \
                   instead of a page, with fixed English sample words",
-        evidence: "shows every shared component in its states on the token v2 palette: \
-                   buttons, fields, search, choices, labels, banners, progress, skeleton, \
-                   sidebar, list rows, menu, toast and status card; hover is drawn from \
-                   the hovered face rather than a pointer, the indeterminate bar is the \
-                   still form a capture's reduced motion draws, and nothing on the page \
-                   is wired to an action",
+        evidence: "shows every shared component in its states on the token v2 palette, in one \
+                   tall window: buttons, fields, search, choices, labels, banners, progress, \
+                   skeleton, sidebar, list rows, menu, toast and status card, then the page \
+                   ground with its cards, tabs, table, figures and chart colours; hover is \
+                   drawn from the hovered face rather than a pointer, the indeterminate bar \
+                   is the still form a capture's reduced motion draws, and nothing on the \
+                   page is wired to an action",
         start: || page(Destination::Hosts),
         prepare: nothing,
         install: show_catalog,

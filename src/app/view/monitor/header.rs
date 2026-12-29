@@ -3,13 +3,38 @@
 use super::*;
 use crate::app::workbench::RightDockLayout;
 
-const INLINE_STATUS_MIN_WIDTH: f32 = 600.0;
-const TARGET_AND_STATUS_MIN_WIDTH: f32 = 152.0;
-const ENGLISH_TABS_MIN_WIDTH: f32 = 390.0;
+/// The page from which the status and the controls stand beside its title. A narrower one
+/// keeps the status there and has the controls beside the tabs.
+const PAGE_CONTROLS_MIN_WIDTH: f32 = 860.0;
+
+/// The longest an age under a minute gets, so that the layout does not follow the clock.
+const LONGEST_FRESH_AGE_MS: u64 = 59_000;
+
+/// How the controls of the sampling are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controls {
+    /// Beside a page's title: the range and the interval, and the assistant by name.
+    Named,
+    /// Icons, with the interval alone.
+    Icons,
+    /// Icons, with the status on the menu of the interval.
+    Merged,
+    /// That menu alone, holding everything else.
+    Folded,
+}
+
+/// The state of the sampling in words.
+struct SamplingStatus {
+    tone: Tone,
+    /// The whole of it.
+    full: String,
+    /// A few words, for the panel; the notice under the header says the rest.
+    short: &'static str,
+}
 
 impl ShelluneView {
-    /// In a narrow dock the sampling status sits next to the refresh controls.
-    /// Larger surfaces can show it in the title bar, leaving a single row for tabs.
+    /// The title with the state of the sampling and its controls, and the tabs under it: two
+    /// rows on the page and beside a terminal (R4).
     pub(super) fn monitor_panel_header(
         &self,
         target: Option<(SessionId, MonitorSourceKind)>,
@@ -18,160 +43,261 @@ impl ShelluneView {
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
+        let header = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .debug_selector(|| "monitor.header".to_owned());
+        if fullscreen {
+            self.monitor_page_head(header, target, connected, metrics, cx)
+        } else {
+            self.monitor_side_head(header, target, connected, metrics, cx)
+        }
+    }
+
+    fn monitor_page_head(
+        &self,
+        header: Div,
+        target: Option<(SessionId, MonitorSourceKind)>,
+        connected: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let locale = self.workspace.locale();
         let ux = monitor_ux_for(locale);
-        let shared = copy::shared_for(locale);
-        // In a shared column the dock switcher takes the leading title slot.
-        // Keep the host visible beside the sampling status in that layout.
-        let integrated = !fullscreen
-            && matches!(
-                self.right_dock_layout(),
-                RightDockLayout::SingleTabbed | RightDockLayout::NarrowFull
-            )
-            && self.effective_right_dock_tools().len() > 1;
-        let inline = self.monitor_surface_width(metrics) >= metrics.scale(INLINE_STATUS_MIN_WIDTH)
-            && !integrated
-            && connected
-            && target.is_some_and(|(id, _)| {
-                self.monitor
-                    .get(id)
-                    .is_some_and(|state| !state.polling_stopped)
-            });
-        let mut status = target.and_then(|(id, _)| {
-            self.monitor
-                .get(id)
-                .map(|state| status_line(state, connected, inline, locale, metrics))
-        });
-
-        // The full screen is a page, and its title is the page's.
-        let mut title_row = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(metrics.scale(spacing::TIGHT))
-            .when(!fullscreen, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.label_size())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                        .debug_selector(|| "monitor.header.title".to_owned())
-                        .child(ux.panel_title),
-                )
-            });
-        if let Some((session_id, kind)) = target {
-            let label = self.monitor_target_label(session_id, kind);
-            let target_label = div()
+        let state = target.and_then(|(id, _)| self.monitor.get(id));
+        let wide = self.monitor_surface_width(metrics) >= metrics.scale(PAGE_CONTROLS_MIN_WIDTH);
+        let name = target.map(|(id, kind)| {
+            let label = self.monitor_target_label(id, kind);
+            div()
                 .id("monitor.header.target")
                 .debug_selector(|| "monitor.header.target".to_owned())
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(if inline {
-                    metrics.label_size()
-                } else {
-                    metrics.caption_size()
-                })
+                .text_size(metrics.label_size())
                 .text_color(theme::swatch(palette::TEXT_SECONDARY))
                 .tooltip(components::tooltip(format!("{}: {label}", ux.target_label)))
-                .child(label);
-            if integrated {
-                status = Some(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w(metrics.scale(TARGET_AND_STATUS_MIN_WIDTH))
-                        .items_center()
-                        .gap(metrics.space(spacing::TIGHT))
-                        .child(target_label)
-                        .children(status.take()),
-                );
+                .child(label)
+        });
+        let status = state.map(|state| status_line(state, connected, locale, metrics));
+        let mut controls = target.zip(state).map(|((id, kind), state)| {
+            let form = if wide {
+                Controls::Named
             } else {
-                title_row = title_row.child(target_label);
-            }
-        }
-
-        if inline {
-            title_row = title_row.children(status.take());
-        }
-
-        let head = if fullscreen {
-            let dock = self
-                .monitor_stop(
-                    components::icon_only_button(Icon::SplitRight, metrics)
-                        .flex_none()
-                        .mr(-components::icon_button_inset(metrics))
-                        .id("monitor.fullscreen.dock"),
-                )
-                .debug_selector(|| "monitor.fullscreen.dock".to_owned())
-                .tooltip(components::tooltip(shared.dock_side_panel))
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.dock_fullscreen_to_side_panel(SessionSidePanel::Monitor, window, cx);
-                }));
-            components::page_header(
+                Controls::Icons
+            };
+            self.monitor_controls(id, kind, state, connected, form, metrics, cx)
+        });
+        let dock = self
+            .monitor_stop(
+                components::icon_only_button(Icon::SplitRight, metrics)
+                    .flex_none()
+                    .mr(-components::icon_button_inset(metrics))
+                    .id("monitor.fullscreen.dock"),
+            )
+            .debug_selector(|| "monitor.fullscreen.dock".to_owned())
+            .tooltip(components::tooltip(
+                copy::shared_for(locale).dock_side_panel,
+            ))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.dock_fullscreen_to_side_panel(SessionSidePanel::Monitor, window, cx);
+            }));
+        // The name gives way, so the status and the controls end at the page's margin.
+        let beside = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .children(name)
+            .children(status)
+            .children(wide.then(|| controls.take()).flatten());
+        header
+            .child(components::page_header(
                 ux.panel_title,
-                Some(title_row.into_any_element()),
+                Some(beside.into_any_element()),
                 Some(dock.into_any_element()),
                 metrics,
-            )
-        } else {
-            self.side_panel_header_row(
-                SessionSidePanel::Monitor,
-                title_row.into_any_element(),
-                None,
-                cx,
-            )
-        };
-
-        let mut header = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .debug_selector(|| "monitor.header".to_owned())
-            .child(head);
-
-        if let Some((session_id, kind)) = target
-            && let Some(state) = self.monitor.get(session_id)
-        {
-            let tabs = self.monitor_sub_tab_bar(state, status.is_some(), metrics, cx);
-            let controls =
-                self.monitor_controls(session_id, kind, state, connected, inline, metrics, cx);
-            // The tabs keep their whole names; where all does not fit in one row, what
-            // is left goes to a second one (R7).
-            header = header.child(
+            ))
+            .children(state.map(|state| {
                 div()
                     .flex()
                     .flex_none()
                     .flex_wrap()
                     .items_center()
-                    .px(if fullscreen {
-                        metrics.space(components::PAGE_MARGIN)
-                    } else {
-                        metrics.scale(spacing::SNUG)
-                    })
-                    .when(status.is_some(), |row| {
-                        row.pb(metrics.space(spacing::HAIRLINE))
-                            .gap_y(metrics.space(spacing::HAIRLINE))
-                    })
-                    .when(!fullscreen, |row| {
-                        row.border_b_1()
-                            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-                    })
+                    .justify_between()
+                    .gap(metrics.space(spacing::HAIRLINE))
+                    .px(metrics.space(components::PAGE_MARGIN))
+                    .pb(metrics.space(spacing::SNUG))
                     .debug_selector(|| "monitor.tab_row".to_owned())
-                    .child(tabs)
-                    .children(status)
-                    .child(controls),
-            );
-        }
-        header
+                    .child(self.monitor_sub_tab_bar(state, None, metrics, cx))
+                    .children(controls)
+            }))
     }
 
+    fn monitor_side_head(
+        &self,
+        header: Div,
+        target: Option<(SessionId, MonitorSourceKind)>,
+        connected: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = self.workspace.locale();
+        let ux = monitor_ux_for(locale);
+        let watched = target.and_then(|(id, kind)| Some((id, kind, self.monitor.get(id)?)));
+        // In a shared column the dock's own tabs take the place of the title, so what the
+        // title would carry moves into the menu.
+        let integrated = self.monitor_dock_integrated();
+        let form = self.monitor_side_controls(metrics);
+        let mut title = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.space(spacing::TIGHT))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.label_size())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::swatch(palette::TEXT_PRIMARY))
+                    .debug_selector(|| "monitor.header.title".to_owned())
+                    .child(ux.panel_title),
+            );
+        if let Some((id, kind, state)) = watched
+            && form == Controls::Icons
+        {
+            title = title.child(self.monitor_short_status(id, kind, state, connected, metrics));
+        }
+        let controls = watched.map(|(id, kind, state)| {
+            self.monitor_controls(id, kind, state, connected, form, metrics, cx)
+                .when(integrated, |controls| controls.flex_1().justify_end())
+                .into_any_element()
+        });
+        let room = self.monitor_surface_width(metrics) - metrics.space(spacing::SNUG) * 2.0;
+        header
+            .child(
+                self.side_panel_header_row(
+                    SessionSidePanel::Monitor,
+                    title.into_any_element(),
+                    controls,
+                    cx,
+                )
+                .border_b_0(),
+            )
+            .children(watched.map(|(_, _, state)| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .px(metrics.space(spacing::SNUG))
+                    .pb(metrics.space(spacing::NARROW))
+                    .debug_selector(|| "monitor.tab_row".to_owned())
+                    .child(self.monitor_sub_tab_bar(state, Some(room), metrics, cx))
+            }))
+    }
+
+    /// The fullest form of the controls that fits in the panel's one row with the title and
+    /// the last sample's age.
+    fn monitor_side_controls(&self, metrics: Metrics) -> Controls {
+        if self.monitor_dock_integrated() {
+            return Controls::Folded;
+        }
+        let locale = self.workspace.locale();
+        let ux = monitor_ux_for(locale);
+        let caption = metrics.caption_size();
+        let age = format_age(LONGEST_FRESH_AGE_MS, 0, locale);
+        let interval = self.monitor_interval_label(ux);
+        // The interval, pause, refresh and the assistant; then expand and close.
+        let icons = metrics.hit_target() * 5.0;
+        let merged = words_width(ux.panel_title, metrics.label_size())
+            + metrics.scale(STATUS_DOT_SIZE)
+            + words_width(&age, caption)
+            + metrics.small_icon_size()
+            + icons
+            // The panel's margins, the gaps around the status and inside the interval, and
+            // those between the controls.
+            + metrics.space(spacing::SNUG) * 2.0
+            + metrics.space(spacing::TIGHT) * 2.0
+            + metrics.space(spacing::NARROW) * 3.0
+            + metrics.space(spacing::HALF) * 3.0
+            + metrics.space(spacing::HAIRLINE) * 3.0;
+        let width = self.monitor_surface_width(metrics);
+        if merged + words_width(&interval, caption) + metrics.space(spacing::TIGHT) <= width {
+            Controls::Icons
+        } else if merged <= width {
+            Controls::Merged
+        } else {
+            Controls::Folded
+        }
+    }
+
+    fn monitor_interval_label(&self, ux: &MonitorUxStrings) -> String {
+        copy::fill(
+            ux.settings_interval_unit,
+            &[("secs", &self.monitor_prefs.interval_secs().to_string())],
+        )
+    }
+
+    /// The mark of the sampling's state and the age of the last sample, or a few words where
+    /// it is not live. The tooltip says the whole of it with the target's name.
+    fn monitor_short_status(
+        &self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        state: &SessionMonitorState,
+        connected: bool,
+        metrics: Metrics,
+    ) -> Stateful<Div> {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let status = monitor_status(state, connected, ux);
+        let (words, fresh) = self.monitor_short_words(state, &status);
+        div()
+            .id("monitor.header.sampling")
+            .debug_selector(|| "monitor.header.sampling".to_owned())
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(metrics.space(spacing::NARROW))
+            .text_size(metrics.caption_size())
+            .text_color(theme::swatch(palette::TEXT_SECONDARY))
+            .tooltip(components::tooltip(format!(
+                "{} · {}",
+                self.monitor_target_label(session_id, kind),
+                status.full
+            )))
+            .child(sampling_dot(status.tone, metrics))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .debug_selector(move || short_status_selector(fresh))
+                    .child(words),
+            )
+    }
+
+    /// What the panel says of the sampling, and whether that is the age of the last sample.
+    fn monitor_short_words(
+        &self,
+        state: &SessionMonitorState,
+        status: &SamplingStatus,
+    ) -> (String, bool) {
+        match state.sampled_at_ms(state.active_tab) {
+            Some(at) if status.tone == Tone::Positive => {
+                (format_age(now_unix_ms(), at, self.workspace.locale()), true)
+            }
+            _ => (status.short.to_owned(), false),
+        }
+    }
+
+    /// The five views of the monitor. In a panel `room` wide they fill its row, and wrap
+    /// where even the small names do not fit.
     fn monitor_sub_tab_bar(
         &self,
         state: &SessionMonitorState,
-        stacked: bool,
+        room: Option<Pixels>,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -179,82 +305,61 @@ impl ShelluneView {
         let ux = monitor_ux_for(locale);
         let wb = workbench_ux_for(locale);
         let active_tab = state.active_tab;
-        let compact = stacked
-            && locale == copy::Locale::English
-            && self.monitor_surface_width(metrics) < metrics.scale(ENGLISH_TABS_MIN_WIDTH);
-        let mut tabs = div()
-            .flex()
-            .items_center()
-            .when(!compact, |tabs| tabs.gap(metrics.space(spacing::HAIRLINE)))
-            // A row of its own wraps where the panel is too narrow for the names. Beside the
-            // controls the tabs are as wide as their names, where rounding would wrap the
-            // last one, so they stay on one line and the controls move down instead.
-            .map(|bar| {
-                if stacked {
-                    bar.flex_wrap().min_w_0().w_full()
-                } else {
-                    bar.flex_none()
-                }
+        let tabs: Vec<_> = self
+            .monitor_prefs
+            .enabled_tabs()
+            .into_iter()
+            .map(|tab| {
+                let label = match tab {
+                    MonitorTab::Resources => ux.tab_resources,
+                    MonitorTab::Processes => ux.tab_processes,
+                    MonitorTab::Ports => wb.monitor_tab_ports,
+                    MonitorTab::Containers => ux.tab_containers,
+                    MonitorTab::Services => wb.monitor_tab_services,
+                };
+                (tab, label)
             })
-            .debug_selector(|| "monitor.tabs".to_owned());
-
-        for tab in self.monitor_prefs.enabled_tabs() {
-            let active = tab == active_tab;
-            let label = match tab {
-                MonitorTab::Resources => ux.tab_resources,
-                MonitorTab::Processes => ux.tab_processes,
-                MonitorTab::Ports => wb.monitor_tab_ports,
-                MonitorTab::Containers => ux.tab_containers,
-                MonitorTab::Services => wb.monitor_tab_services,
-            };
-            let sel = format!("monitor.tab.{}", tab.id());
-            let mut btn = self
-                .monitor_stop(div().id(SharedString::from(sel.clone())))
-                .debug_selector(move || sel.clone())
-                .flex_none()
-                .whitespace_nowrap()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(metrics.scale(
-                    if compact && matches!(tab, MonitorTab::Services | MonitorTab::Ports) {
-                        spacing::HALF
-                    } else if stacked {
-                        spacing::TIGHT
-                    } else {
-                        spacing::SNUG
-                    },
-                ))
-                .h(metrics.control_height())
-                .border_b_2()
-                .border_color(gpui::transparent_black())
-                .text_size(if stacked {
-                    metrics.caption_size()
-                } else {
-                    metrics.label_size()
-                })
-                .cursor_pointer()
-                .child(label);
-            if active {
-                btn = btn
-                    .border_color(theme::swatch(palette::ACCENT))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::swatch(palette::ACCENT_ON_TINT));
-            } else {
-                btn = btn
-                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                    .hover(|s| {
-                        s.bg(theme::swatch(palette::SURFACE_HOVER))
-                            .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                    })
-                    .on_click(cx.listener(move |view, _, _, cx| {
+            .collect();
+        let needed = |size: Pixels| {
+            let each = metrics.space(spacing::HAIRLINE) * 2.0
+                + metrics.space(spacing::HALF)
+                + px(components::HAIRLINE_WIDTH) * 2.0;
+            tabs.iter().fold(
+                metrics.space(spacing::HALF) + px(components::HAIRLINE_WIDTH) * 2.0,
+                |sum, (_, label)| sum + words_width(label, size) + each,
+            )
+        };
+        let size = if room.is_none_or(|room| needed(metrics.label_size()) <= room) {
+            metrics.label_size()
+        } else {
+            metrics.caption_size()
+        };
+        let track = match room {
+            None => components::page_tabs(metrics),
+            Some(room) if needed(size) <= room => components::page_tabs(metrics).w_full(),
+            Some(_) => components::segmented_lines(metrics),
+        };
+        track
+            .debug_selector(|| "monitor.tabs".to_owned())
+            .children(tabs.into_iter().map(|(tab, label)| {
+                let active = tab == active_tab;
+                let selector = format!("monitor.tab.{}", tab.id());
+                self.monitor_stop(
+                    components::page_tab(label, active, metrics)
+                        .text_size(size)
+                        .when(room.is_some(), |tab| {
+                            tab.flex_grow().px(metrics.space(spacing::HAIRLINE))
+                        })
+                        .when(room.is_none(), |tab| tab.px(metrics.space(spacing::SNUG)))
+                        .id(SharedString::from(selector.clone())),
+                )
+                .debug_selector(move || selector.clone())
+                .when(!active, |button| {
+                    button.on_click(cx.listener(move |view, _, _, cx| {
                         view.monitor_select_tab(tab, cx);
-                    }));
-            }
-            tabs = tabs.child(btn);
-        }
-
-        tabs
+                    }))
+                })
+            }))
     }
 
     /// The one group that says how the monitor samples: the time range and interval in
@@ -266,25 +371,33 @@ impl ShelluneView {
         kind: MonitorSourceKind,
         state: &SessionMonitorState,
         connected: bool,
-        inline: bool,
+        form: Controls,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
-        let paused = state.paused;
-        let in_flight = state.in_flight;
         let resources = state.active_tab == MonitorTab::Resources;
-        let every = copy::fill(
-            ux.settings_interval_unit,
-            &[("secs", &self.monitor_prefs.interval_secs().to_string())],
-        );
-        let (label, hint) = if resources {
-            (
-                format!("{} · {every}", self.monitor_window_label(state.time_window)),
-                format!("{} · {}", ux.time_range, ux.settings_interval_label),
-            )
+        let every = self.monitor_interval_label(ux);
+        let hint = if resources {
+            format!("{} · {}", ux.time_range, ux.settings_interval_label)
         } else {
-            (every, ux.settings_interval_label.to_owned())
+            ux.settings_interval_label.to_owned()
+        };
+        let status = monitor_status(state, connected, ux);
+        let (label, hint) = match form {
+            Controls::Named if resources => (
+                format!("{} · {every}", self.monitor_window_label(state.time_window)),
+                hint,
+            ),
+            Controls::Named | Controls::Icons => (every, hint),
+            Controls::Merged | Controls::Folded => (
+                self.monitor_short_words(state, &status).0,
+                format!(
+                    "{} · {}\n{hint}",
+                    self.monitor_target_label(session_id, kind),
+                    status.full
+                ),
+            ),
         };
         let timing = self
             .monitor_stop(monitor_dropdown_trigger(
@@ -298,6 +411,56 @@ impl ShelluneView {
                 view.monitor_toggle_dropdown(session_id, MonitorDropdown::Interval, cx);
             }));
 
+        let row = div()
+            .debug_selector(|| "monitor.tab_controls".to_owned())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(metrics.space(spacing::HALF));
+        let merged = matches!(form, Controls::Merged | Controls::Folded);
+        let row = if merged {
+            let (_, fresh) = self.monitor_short_words(state, &status);
+            row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .debug_selector(move || short_status_selector(fresh))
+                    .child(sampling_dot(status.tone, metrics))
+                    .child(timing),
+            )
+        } else {
+            row.child(timing)
+        };
+        if form == Controls::Folded {
+            return row;
+        }
+        row.children(self.monitor_sampling_buttons(
+            session_id,
+            kind,
+            state,
+            connected,
+            form == Controls::Named,
+            metrics,
+            cx,
+        ))
+    }
+
+    /// Pause, one refresh, and the assistant while there is something to ask it about.
+    #[allow(clippy::too_many_arguments)]
+    fn monitor_sampling_buttons(
+        &self,
+        session_id: SessionId,
+        kind: MonitorSourceKind,
+        state: &SessionMonitorState,
+        connected: bool,
+        named: bool,
+        metrics: Metrics,
+        cx: &mut Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let ux = monitor_ux_for(self.workspace.locale());
+        let paused = state.paused;
+        let in_flight = state.in_flight;
         let pause_btn =
             components::icon_only_button(if paused { Icon::Play } else { Icon::Pause }, metrics)
                 .id("monitor.pause")
@@ -346,7 +509,7 @@ impl ShelluneView {
             } else {
                 ux.diagnose_metrics_hint
             };
-            let action = if inline {
+            let action = if named {
                 components::icon_label_button_sized(
                     Icon::Sparkle,
                     ux.diagnose_with_ai,
@@ -365,23 +528,9 @@ impl ShelluneView {
                 }))
         });
 
-        div()
-            .debug_selector(|| "monitor.tab_controls".to_owned())
-            .flex()
-            .flex_none()
-            .ml_auto()
-            .items_center()
-            .gap(metrics.scale(spacing::HAIRLINE))
-            .child(timing)
-            .child(pause_btn)
-            .child(refresh_btn)
-            .children(diagnose)
-            .when(inline, |row| {
-                row.mr(-components::button_inset(
-                    components::ButtonSize::Compact,
-                    metrics,
-                ))
-            })
+        let mut buttons = vec![pause_btn, refresh_btn];
+        buttons.extend(diagnose);
+        buttons
     }
 
     fn monitor_window_label(&self, window: MonitorTimeWindow) -> &'static str {
@@ -398,45 +547,17 @@ impl ShelluneView {
     pub(super) fn monitor_timing_menu(
         &self,
         session_id: SessionId,
+        kind: MonitorSourceKind,
         state: &SessionMonitorState,
+        connected: bool,
         metrics: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = self.workspace.locale();
         let ux = monitor_ux_for(locale);
         let wb = workbench_ux_for(locale);
-        // In a panel narrower than a group of choices, the group takes the whole line and
-        // wraps inside it, instead of running past the panel's edge.
-        let room = self.monitor_surface_width(metrics) - metrics.space(spacing::SNUG) * 2.0;
         let group = |label: &'static str, names: Vec<String>, choices: Vec<Stateful<Div>>| {
-            let gap = metrics.space(spacing::HALF);
-            let reserved = names
-                .iter()
-                .map(|name| {
-                    components::segment_reserved_width(name, metrics).max(metrics.hit_target())
-                        + gap
-                })
-                .fold(gap * 2.0, |sum, width| sum + width);
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(metrics.space(spacing::HAIRLINE))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(metrics.caption_size())
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .child(label),
-                )
-                .child(
-                    monitor_choices(metrics)
-                        .when(reserved > room, |track| {
-                            track.flex_shrink().w_full().min_w_0().flex_wrap()
-                        })
-                        .children(choices),
-                )
+            self.monitor_menu_group(label, &names, monitor_choices(metrics), choices, metrics)
         };
         let range = (state.active_tab == MonitorTab::Resources).then(|| {
             let choices = MonitorTimeWindow::ALL.into_iter().map(|window| {
@@ -500,116 +621,185 @@ impl ShelluneView {
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.set_monitor_status_pill_enabled(!watching, cx);
             }));
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(metrics.space(spacing::NARROW))
-            .px(metrics.space(spacing::SNUG))
-            .py(metrics.space(spacing::TIGHT))
-            .border_b_1()
-            .border_color(theme::swatch(palette::BORDER_SUBTLE))
-            .debug_selector(|| "monitor.interval.menu".to_owned())
+        let folded = self.workspace.destination() != Destination::Monitor
+            && self.monitor_side_controls(metrics) == Controls::Folded;
+        let buttons = folded.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .gap(metrics.space(spacing::HALF))
+                .children(self.monitor_sampling_buttons(
+                    session_id, kind, state, connected, false, metrics, cx,
+                ))
+        });
+        monitor_menu_card("monitor.interval.menu", metrics)
             .children(range)
             .child(intervals)
-            .child(div().flex().ml(-metrics.space(spacing::TIGHT)).child(watch))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .ml(-metrics.space(spacing::TIGHT))
+                    .child(watch)
+                    .children(buttons),
+            )
+    }
+
+    /// One group of a [`monitor_menu_card`]: what is chosen, and the choices at the end of its
+    /// line. In a panel narrower than the choices they take the whole line and wrap inside
+    /// it, instead of running past the panel's edge.
+    pub(super) fn monitor_menu_group(
+        &self,
+        label: &'static str,
+        names: &[String],
+        track: Div,
+        choices: Vec<Stateful<Div>>,
+        metrics: Metrics,
+    ) -> Div {
+        // The panel's margins, then the card's padding and edges.
+        let room = self.monitor_surface_width(metrics)
+            - metrics.space(spacing::SNUG) * 4.0
+            - px(components::HAIRLINE_WIDTH) * 2.0;
+        let gap = metrics.space(spacing::HALF);
+        let reserved = names
+            .iter()
+            .map(|name| {
+                components::segment_reserved_width(name, metrics).max(metrics.hit_target()) + gap
+            })
+            .fold(gap * 2.0, |sum, width| sum + width);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(metrics.space(spacing::HAIRLINE))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(metrics.caption_size())
+                    .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                    .child(label),
+            )
+            .child(
+                track
+                    .when(reserved > room, |track| {
+                        track.flex_shrink().w_full().min_w_0().flex_wrap()
+                    })
+                    .children(choices),
+            )
+    }
+
+    /// Whether the dock's own tabs stand where the panel's title would.
+    fn monitor_dock_integrated(&self) -> bool {
+        matches!(
+            self.right_dock_layout(),
+            RightDockLayout::SingleTabbed | RightDockLayout::NarrowFull
+        ) && self.effective_right_dock_tools().len() > 1
     }
 }
 
+/// The card a menu of the header or of a toolbar opens in, in the flow of the panel.
+pub(super) fn monitor_menu_card(selector: &'static str, metrics: Metrics) -> Div {
+    components::card(metrics)
+        .flex_none()
+        .gap(metrics.space(spacing::TIGHT))
+        .p(metrics.space(spacing::SNUG))
+        .debug_selector(move || selector.to_owned())
+}
+
+/// About how wide `text` is drawn at `size`: a full em for a wide glyph, and what the letters
+/// of an interface font take on average for the others.
+fn words_width(text: &str, size: Pixels) -> Pixels {
+    const LETTER_EM: f32 = 0.56;
+    let ems: f32 = text
+        .chars()
+        .map(|ch| if ch.is_ascii() { LETTER_EM } else { 1.0 })
+        .sum();
+    size * ems
+}
+
+fn short_status_selector(fresh: bool) -> String {
+    if fresh {
+        "monitor.header.updated".to_owned()
+    } else {
+        "monitor.header.status".to_owned()
+    }
+}
+
+fn sampling_dot(tone: Tone, metrics: Metrics) -> Div {
+    components::status_dot(tone, metrics)
+}
+
+/// The state of the sampling on a page: its mark, its word and the age of the last sample.
 fn status_line(
     state: &SessionMonitorState,
     connected: bool,
-    inline: bool,
     locale: copy::Locale,
     metrics: Metrics,
 ) -> Div {
     let ux = monitor_ux_for(locale);
-    let (tone, status) = monitor_status(state, connected, ux);
+    let status = monitor_status(state, connected, ux);
     let sampled = state.sampled_at_ms(state.active_tab);
     let stale = ((!connected || state.polling_stopped) && sampled.is_some())
         || state.sample_predates_connection(state.active_tab);
-    let dot = match tone {
-        Tone::Positive => palette::POSITIVE,
-        Tone::Warning => palette::WARNING,
-        Tone::Danger => palette::DANGER,
-        _ => palette::TEXT_MUTED,
-    };
-    let mut line = div()
+    div()
         .flex()
         .flex_none()
         .items_center()
-        .when(!inline, |line| {
-            components::with_slack(line.flex_wrap().max_w_full())
-        })
         .gap(metrics.space(spacing::NARROW))
-        .mr(metrics.space(spacing::TIGHT))
+        .whitespace_nowrap()
         .text_size(metrics.caption_size())
         .debug_selector(|| "monitor.header.sampling".to_owned())
+        .child(sampling_dot(status.tone, metrics))
         .child(
             div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(metrics.space(spacing::NARROW))
-                .child(
-                    div()
-                        .flex_none()
-                        .size(metrics.scale(STATUS_DOT_SIZE))
-                        .rounded_full()
-                        .bg(theme::swatch(dot)),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(theme::swatch(palette::TEXT_SECONDARY))
-                        .debug_selector(|| "monitor.header.status".to_owned())
-                        .child(status),
-                ),
-        );
-    if let Some(at) = sampled {
-        let age = format_age(now_unix_ms(), at, locale);
-        let updated = if inline {
-            copy::fill(ux.updated_ago, &[("age", &age)])
-        } else {
-            age
-        };
-        line = line.child(
-            div()
+                .text_color(theme::swatch(palette::TEXT_SECONDARY))
+                .debug_selector(|| "monitor.header.status".to_owned())
+                .child(status.full),
+        )
+        .children(sampled.map(|at| {
+            components::tabular(div())
                 .id("monitor.header.updated")
-                .flex_none()
-                .whitespace_nowrap()
                 .tooltip(components::tooltip(format!(
                     "{} UTC",
                     format_sample_clock(at)
                 )))
                 .text_color(theme::swatch(palette::TEXT_MUTED))
                 .debug_selector(|| "monitor.header.updated".to_owned())
-                .child(updated),
-        );
-    }
-    line.when(stale, |row| {
-        row.child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .text_color(theme::swatch(palette::WARNING))
-                .debug_selector(|| "monitor.stale".to_owned())
-                .child(ux.stale_badge),
-        )
-    })
+                .child(format_age(now_unix_ms(), at, locale))
+        }))
+        .when(stale, |row| {
+            row.child(
+                div()
+                    .text_color(theme::swatch(palette::WARNING))
+                    .debug_selector(|| "monitor.stale".to_owned())
+                    .child(ux.stale_badge),
+            )
+        })
 }
 
 fn monitor_status(
     state: &SessionMonitorState,
     connected: bool,
-    ux: &MonitorUxStrings,
-) -> (Tone, String) {
-    let stopped = |reason: &str| copy::fill(ux.status_stopped, &[("reason", reason)]);
+    ux: &'static MonitorUxStrings,
+) -> SamplingStatus {
+    let stopped = |tone: Tone, reason: &'static str, short: &'static str| SamplingStatus {
+        tone,
+        full: copy::fill(ux.status_stopped, &[("reason", reason)]),
+        short,
+    };
+    let plain = |tone: Tone, words: &'static str| SamplingStatus {
+        tone,
+        full: words.to_owned(),
+        short: words,
+    };
     if !connected {
-        return (Tone::Danger, stopped(ux.reason_disconnected));
+        return stopped(Tone::Danger, ux.reason_disconnected, ux.status_offline);
     }
     if state.paused {
-        return (Tone::Neutral, ux.status_paused.to_owned());
+        return plain(Tone::Neutral, ux.status_paused);
     }
     if state.polling_stopped {
         let reason = match state.last_error.as_ref() {
@@ -628,15 +818,15 @@ fn monitor_status(
                 }
             }
         };
-        return (Tone::Warning, stopped(reason));
+        return stopped(Tone::Warning, reason, ux.state_stopped);
     }
     if state.consecutive_failures > 0 {
-        return (Tone::Warning, ux.status_retrying.to_owned());
+        return plain(Tone::Warning, ux.status_retrying);
     }
     if state.sampled_at_ms(state.active_tab).is_none()
         || state.sample_predates_connection(state.active_tab)
     {
-        return (Tone::Neutral, ux.status_waiting.to_owned());
+        return plain(Tone::Neutral, ux.status_waiting);
     }
-    (Tone::Positive, ux.status_live.to_owned())
+    plain(Tone::Positive, ux.status_live)
 }

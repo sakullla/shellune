@@ -186,8 +186,6 @@ const PORT_PROTO_WIDTH: f32 = 40.0;
 /// name keeps room beside the fixed ones (R3).
 const MONITOR_NARROW_WIDTH: f32 = 460.0;
 
-/// Minimum usable width of inline Monitor filter fields before wrapping onto their own line (R8).
-const MONITOR_FILTER_MIN_WIDTH: f32 = 112.0;
 const PROCESS_REGULAR_MIN_WIDTH: f32 = 500.0;
 const CONTAINER_FILTER_FULL_LABEL_MIN_WIDTH: f32 = 650.0;
 const CONFIRM_DETAILS_MAX_HEIGHT: f32 = 96.0;
@@ -221,10 +219,11 @@ const PLACEHOLDER_ROW_HEIGHT: f32 = 28.0;
 /// Fixed widths of the process table's columns, before zoom scaling (R3). Each holds its
 /// heading with the sort arrow in both languages.
 const COL_PID_WIDTH: f32 = 56.0;
-const COL_PCT_WIDTH: f32 = 60.0;
+const COL_PCT_WIDTH: f32 = 62.0;
+/// A share in a wide table, where its bar has room.
+const COL_SHARE_WIDTH: f32 = 88.0;
 const COL_USER_WIDTH: f32 = 72.0;
 const COL_RSS_WIDTH: f32 = 76.0;
-const COL_STATE_WIDTH: f32 = 48.0;
 const COL_ELAPSED_WIDTH: f32 = 88.0;
 
 /// Most stops outside the monitor one Tab steps over.
@@ -242,6 +241,16 @@ enum ProcessColumns {
     Regular,
     /// Also the command line, the state and the run time.
     Wide,
+}
+
+impl ProcessColumns {
+    /// The width of a share of the processor or the memory.
+    const fn share_width(self) -> f32 {
+        match self {
+            Self::Narrow => COL_PCT_WIDTH,
+            Self::Regular | Self::Wide => COL_SHARE_WIDTH,
+        }
+    }
 }
 
 /// Where one session's samples come from, with what reaching it needs (R2).
@@ -2065,15 +2074,6 @@ impl ShelluneView {
         }
     }
 
-    /// What the monitor stands on: the page in full screen, the panel beside a terminal.
-    fn monitor_floor(&self) -> theme::Token {
-        if self.workspace.destination() == Destination::Monitor {
-            super::PAGE_FLOOR
-        } else {
-            palette::SURFACE
-        }
-    }
-
     /// Whether the cards stand in two columns (R8).
     fn monitor_two_columns(&self, metrics: Metrics) -> bool {
         self.monitor_surface_width(metrics) >= metrics.scale(MONITOR_TWO_COLUMN_WIDTH)
@@ -2330,8 +2330,8 @@ impl ShelluneView {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(theme::swatch(self.monitor_floor()))
-            .when(fullscreen, |panel| panel.rounded(px(radius::XLARGE)))
+            // Its cards stand on the ground of a page, beside a terminal as well.
+            .bg(theme::swatch(super::PAGE_FLOOR))
             .track_focus(self.destination_focus(Destination::Monitor))
             .capture_key_down(cx.listener(Self::monitor_tab_key))
             .on_key_down(cx.listener(Self::monitor_list_key))
@@ -2405,7 +2405,17 @@ impl ShelluneView {
             });
         if let Some(state) = self.monitor.get(session_id) {
             if state.open_dropdown == Some(MonitorDropdown::Interval) {
-                content = content.child(self.monitor_timing_menu(session_id, state, metrics, cx));
+                content =
+                    content.child(
+                        div()
+                            .flex_none()
+                            .px(metrics.space(spacing::SNUG))
+                            .pt(metrics.space(spacing::HAIRLINE))
+                            .pb(metrics.space(spacing::TIGHT))
+                            .child(self.monitor_timing_menu(
+                                session_id, kind, state, connected, metrics, cx,
+                            )),
+                    );
             }
             // Without a sample the tab itself says why it is empty.
             if connected
@@ -2425,7 +2435,8 @@ impl ShelluneView {
                 div()
                     .flex_none()
                     .px(metrics.space(spacing::SNUG))
-                    .pt(metrics.space(spacing::SNUG))
+                    .pt(metrics.space(spacing::HAIRLINE))
+                    .pb(metrics.space(spacing::TIGHT))
                     .child(self.monitor_disconnected_card(session_id, metrics, cx)),
             );
         }
@@ -2447,16 +2458,20 @@ impl ShelluneView {
     /// Says that what is shown stands still, with the way on beside it (R7).
     fn monitor_paused_note(&self, metrics: Metrics, cx: &mut Context<Self>) -> Div {
         let ux = monitor_ux_for(self.workspace.locale());
-        div()
-            .flex()
-            .flex_none()
+        let note = components::card(metrics)
+            .flex_row()
             .items_center()
             .gap(metrics.space(spacing::TIGHT))
             .px(metrics.space(spacing::SNUG))
-            .pt(metrics.space(spacing::HAIRLINE))
+            .py(metrics.space(spacing::NARROW))
             .text_size(metrics.caption_size())
             .text_color(theme::swatch(palette::TEXT_SECONDARY))
             .debug_selector(|| "monitor.paused".to_owned())
+            .child(icons::icon(
+                Icon::Pause,
+                metrics.small_icon_size(),
+                theme::swatch(palette::TEXT_MUTED),
+            ))
             .child(div().flex_1().min_w_0().child(ux.paused_note))
             .child(
                 self.monitor_stop(
@@ -2465,7 +2480,13 @@ impl ShelluneView {
                 )
                 .debug_selector(|| "monitor.paused.resume".to_owned())
                 .on_click(cx.listener(|view, _, _, cx| view.monitor_toggle_pause(cx))),
-            )
+            );
+        div()
+            .flex_none()
+            .px(metrics.space(spacing::SNUG))
+            .pt(metrics.space(spacing::HAIRLINE))
+            .pb(metrics.space(spacing::TIGHT))
+            .child(note)
     }
 
     /// The assistant's offer among the commands of a chosen row.
@@ -2480,7 +2501,7 @@ impl ShelluneView {
             components::icon_label_button_sized(
                 Icon::Sparkle,
                 ux.ask_ai,
-                Variant::Ghost,
+                Variant::Soft,
                 components::ButtonSize::Compact,
                 metrics,
             )
@@ -3337,8 +3358,8 @@ impl ShelluneView {
         }
     }
 
-    /// Opens the Monitor beside the active display-only terminal on `tab`, holding a fixed
-    /// resource snapshot and process list. Polling is frozen so nothing of this machine is
+    /// Opens the Monitor beside the active display-only terminal on `tab`, holding a minute of
+    /// fixed resource samples and a process list. Polling is frozen so nothing of this machine is
     /// sampled into the shot (ADR-3).
     #[cfg(feature = "ui-capture")]
     pub fn capture_monitor_state(
@@ -3347,7 +3368,7 @@ impl ShelluneView {
         fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.capture_monitor_fixture_state(tab, fullscreen, false, cx)
+        self.capture_monitor_fixture_state(tab, fullscreen, cx)
     }
 
     /// Puts the shown monitor into one of the states in which it stops sampling: paused
@@ -3397,7 +3418,8 @@ impl ShelluneView {
         Ok(())
     }
 
-    /// Like the initial snapshot, with one minute of synthetic history for the charts.
+    /// The same samples with the cards of the processor and the disk open: every core, and
+    /// what the block devices read and write.
     #[cfg(feature = "ui-capture")]
     pub fn capture_monitor_trends(
         &mut self,
@@ -3405,7 +3427,27 @@ impl ShelluneView {
         fullscreen: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.capture_monitor_fixture_state(tab, fullscreen, true, cx)
+        self.capture_monitor_fixture_state(tab, fullscreen, cx)?;
+        if let Some(state) = self.active.and_then(|id| self.monitor.get_mut(id)) {
+            state.toggle_section(MonitorChartKind::Cpu);
+            state.toggle_section(MonitorChartKind::Disk);
+        }
+        Ok(())
+    }
+
+    /// The monitor right after it was opened: one sample, so no trend yet.
+    #[cfg(feature = "ui-capture")]
+    pub fn capture_monitor_first_sample(
+        &mut self,
+        fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.capture_monitor_fixture_state(MonitorTab::Resources, fullscreen, cx)?;
+        if let Some(state) = self.active.and_then(|id| self.monitor.get_mut(id)) {
+            state.sampler = Default::default();
+            state.apply_extended_resource_snapshot(capture_monitor_sample(now_unix_ms(), 23.4));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "ui-capture")]
@@ -3413,7 +3455,6 @@ impl ShelluneView {
         &mut self,
         tab: MonitorTab,
         fullscreen: bool,
-        trends: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let id = self
@@ -3424,29 +3465,31 @@ impl ShelluneView {
         if self.session_side_panel != Some(SessionSidePanel::Monitor) {
             return Err("the monitor panel did not open beside the terminal".to_owned());
         }
-        let (snapshot, processes) = capture_monitor_fixture(now_unix_ms());
+        let now = now_unix_ms();
+        let (_, processes) = capture_monitor_fixture(now);
         let state = self.monitor.ensure(id, &self.monitor_prefs);
         state.select_tab(tab);
-        if trends {
-            let cpu = [
-                12., 16., 13., 10., 28., 32., 24., 14., 18., 45., 67., 55., 27., 21., 23., 20.,
-                30., 44., 39., 29.,
-            ];
-            for (idx, pct) in cpu.iter().enumerate() {
-                let mut earlier = snapshot.clone();
-                earlier.captured_at_ms -= (cpu.len() - idx) as u64 * 3_000;
-                earlier.cpu_percent = Some(*pct);
-                if let Some(memory) = earlier.memory.as_mut() {
-                    memory.usage_percent -= [6., 5., 3., 2., 0.][idx / 4];
-                }
-                if let Some(net) = earlier.net.first_mut() {
-                    net.rx_bytes_per_sec = Some(f64::from(cpu[(idx + 2) % cpu.len()]) * 48_000.);
-                    net.tx_bytes_per_sec = Some(f64::from(*pct) * 12_000.);
-                }
-                state.apply_resource_snapshot(earlier);
+        let cpu = [
+            12., 16., 13., 10., 28., 32., 24., 14., 18., 45., 67., 55., 27., 21., 23., 20., 30.,
+            44., 39., 29.,
+        ];
+        for (idx, pct) in cpu.iter().enumerate() {
+            let mut earlier = capture_monitor_sample(now - (cpu.len() - idx) as u64 * 3_000, *pct);
+            if let Some(memory) = earlier.base.memory.as_mut() {
+                memory.usage_percent -= [6., 5., 3., 2., 0.][idx / 4];
             }
+            let wave = f64::from(cpu[(idx + 2) % cpu.len()]);
+            if let Some(net) = earlier.base.net.first_mut() {
+                net.rx_bytes_per_sec = Some(wave * 48_000.);
+                net.tx_bytes_per_sec = Some(f64::from(*pct) * 12_000.);
+            }
+            if let MonitorModuleStatus::Available(rates) = &mut earlier.disk_io {
+                rates[0].read_bytes_per_sec = Some(f64::from(*pct) * 900_000.);
+                rates[0].write_bytes_per_sec = Some(wave * 260_000.);
+            }
+            state.apply_extended_resource_snapshot(earlier);
         }
-        state.apply_resource_snapshot(snapshot);
+        state.apply_extended_resource_snapshot(capture_monitor_sample(now, 23.4));
         state.apply_processes(processes);
         state.selected_pid = Some(4242);
         capture_monitor_module(state, tab)?;
@@ -3654,6 +3697,57 @@ fn capture_monitor_fixture(
     (snapshot, processes)
 }
 
+/// One sample of [`capture_monitor_fixture`]'s workstation with the processor at `cpu`, its
+/// cores and its block devices.
+#[cfg(feature = "ui-capture")]
+fn capture_monitor_sample(
+    now_ms: u64,
+    cpu: f32,
+) -> shellune_core::monitor::ExtendedResourceSnapshot {
+    use shellune_core::monitor::{CpuBreakdown, CpuCoreUsage, DiskIoRate};
+
+    let (mut base, _) = capture_monitor_fixture(now_ms);
+    base.cpu_percent = Some(cpu);
+    base.cpu_breakdown = Some(CpuBreakdown {
+        user_percent: cpu * 0.7,
+        system_percent: cpu * 0.25,
+        iowait_percent: cpu * 0.05,
+    });
+    let cores = [
+        1.9, 1.6, 1.3, 1.1, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2_f32,
+    ];
+    let cpu_cores = cores
+        .iter()
+        .enumerate()
+        .map(|(index, share)| CpuCoreUsage {
+            core_index: u32::try_from(index).unwrap_or_default(),
+            label: format!("cpu{index}"),
+            usage_percent: Some((cpu * share).min(100.0)),
+            user_percent: None,
+            system_percent: None,
+            iowait_percent: None,
+        })
+        .collect();
+    let gib = 1024 * 1024 * 1024_u64;
+    let device = |name: &str, read: f64, write: f64, busy: f32| DiskIoRate {
+        device: name.to_owned(),
+        read_bytes_total: 812 * gib,
+        write_bytes_total: 377 * gib,
+        read_bytes_per_sec: Some(read),
+        write_bytes_per_sec: Some(write),
+        busy_percent: Some(busy),
+        active: read > 0.0,
+    };
+    shellune_core::monitor::ExtendedResourceSnapshot {
+        base,
+        cpu_cores: MonitorModuleStatus::Available(cpu_cores),
+        disk_io: MonitorModuleStatus::Available(vec![
+            device("disk0", 21_600_000.0, 6_400_000.0, 18.0),
+            device("disk5", 0.0, 0.0, 0.0),
+        ]),
+    }
+}
+
 /// Display-only runtime data. These strings are parsed entirely in memory.
 #[cfg(feature = "ui-capture")]
 fn capture_monitor_module(state: &mut SessionMonitorState, tab: MonitorTab) -> Result<(), String> {
@@ -3858,29 +3952,6 @@ fn monitor_state_label(label: impl Into<SharedString>, tone: Tone, metrics: Metr
         .child(label.into())
 }
 
-fn monitor_kv_row(key: &str, value: String, metrics: Metrics) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(metrics.scale(spacing::TIGHT))
-        .text_size(metrics.caption_size())
-        .child(
-            div()
-                .flex_none()
-                .text_color(theme::swatch(palette::TEXT_MUTED))
-                .child(key.to_owned()),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_right()
-                .text_color(theme::swatch(palette::TEXT_PRIMARY))
-                .child(value),
-        )
-}
-
 fn monitor_detail_line(text: String, metrics: Metrics) -> Div {
     div()
         .min_w_0()
@@ -3970,6 +4041,12 @@ fn monitor_empty_row(text: &'static str, metrics: Metrics) -> Div {
         .text_color(theme::swatch(palette::TEXT_MUTED))
         .debug_selector(|| "monitor.empty".to_owned())
         .child(text)
+}
+
+/// A table without rows: why, and what helps where something does.
+fn monitor_empty_table(words: &'static str, action: Option<AnyElement>, metrics: Metrics) -> Div {
+    components::empty_state(Icon::Search, words, None, action, metrics)
+        .debug_selector(|| "monitor.empty".to_owned())
 }
 
 const MONITOR_SPARKLINE_HEIGHT: f32 = 84.0;
